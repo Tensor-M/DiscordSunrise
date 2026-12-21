@@ -1,0 +1,43 @@
+[package]
+name = "sunrise-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ts-strip = [
+    "dep:oxc_allocator",
+    "dep:oxc_codegen",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+    "dep:oxc_transformer",
+]
+
+[dependencies]
+sunrise-abi.workspace = true
+sunrise-css.workspace = true
+bitflags.workspace = true
+crossbeam-channel.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rquickjs.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+wasmtime.workspace = true
+oxc_allocator = { workspace = true, optional = true }
+oxc_codegen = { workspace = true, optional = true }
+oxc_parser = { workspace = true, optional = true }
+oxc_semantic = { workspace = true, optional = true }
+oxc_span = { workspace = true, optional = true }
+oxc_transformer = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,29 @@
+/**
+ * @name Wallpaper Legacy Fixture
+ * @author Sunrise Test Suite
+ * @description Legacy wallpaper theme fixture testing Tier-A --app-bg and --backdrop-blur extraction.
+ * @version 2.0.1
+ * @source https://example.invalid/wallpaper-legacy
+ */
+
+:root {
+  --app-bg: url("assets/ocean-night.png");
+  --background-image: url("assets/ocean-night.png");
+  --wallpaper-opacity: 0.5;
+  --wallpaper-blur: 10px;
+  --backdrop-blur: 16px;
+  --background-primary: rgba(10, 18, 28, 0.55);
+  --background-secondary: rgba(8, 14, 24, 0.65);
+  --background-tertiary: rgba(6, 10, 18, 0.72);
+  --channeltextarea-background: rgba(16, 24, 38, 0.75);
+  --text-normal: #ebf3ff;
+  --text-muted: #8ea5c4;
+  --brand-500: #4f8ef7;
+  --interactive-normal: #adc2de;
+  --interactive-hover: #f2f7ff;
+  --font-primary: "Segoe UI", sans-serif;
+}
+
+.appMount__51fd7 .bg__960e4 {
+  background: transparent;
+}

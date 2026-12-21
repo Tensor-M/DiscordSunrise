@@ -1,0 +1,26 @@
+[
+  {
+    "id": "silent-typing",
+    "name": "SilentTyping",
+    "version": "1.0.0",
+    "description": "Prevents Discord from broadcasting your typing status in channels and DMs.",
+    "readme_markdown": "# SilentTyping\n\nPrevents Discord from broadcasting your typing status in channels, threads, and direct messages.\n\n## Features\n- Registers its own `keyboard` and `keyboard-slash` SVG icons directly into the composer.\n- Mounts a toggle button at the `left-of-gift` or `right-of-emoji` chatbar anchor with zero core hardcoding.\n- Installs a generic `POST /channels/*/typing` endpoint rule (`drop` or `pass`).\n- Provides the `/silenttyping` slash command (`on`, `off`, or `status`).\n\n> Disabling or uninstalling SilentTyping unmounts its chatbar icon and removes the endpoint rule immediately.\n\n```text\n/silenttyping on\n/silenttyping status\n```",
+    "authors": [
+      "Sunrise Team"
+    ],
+    "author_profiles": [
+      {
+        "name": "Sunrise Team",
+        "role": "Maintainer"
+      }
+    ],
+    "discord_server": "https://discord.gg/sunrise-plugins",
+    "permissions": [
+      "REST_INTERCEPT",
+      "COMMANDS",
+      "UI_SLOTS"
+    ],
+    "subscribed_events": [],
+    "entry": "silent-typing.js"
+  }
+]

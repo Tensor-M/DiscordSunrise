@@ -1,0 +1,1735 @@
+function toSnowflake(id) {
+  return String(id);
+}
+var nextHandlerSeed = 1000;
+function allocateHandlerId() {
+  return nextHandlerSeed++;
+}
+function parseColor(input) {
+  if (typeof input !== "string")
+    return input;
+  const s = input.trim();
+  if (s.startsWith("#")) {
+    const hex = s.slice(1);
+    if (hex.length === 3) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      return { Rgba: [r, g, b, 255] };
+    }
+    if (hex.length === 6) {
+      return {
+        Rgba: [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16),
+          255
+        ]
+      };
+    }
+    if (hex.length === 8) {
+      return {
+        Rgba: [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16),
+          parseInt(hex.slice(6, 8), 16)
+        ]
+      };
+    }
+  }
+  const rgbaMatch = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+  if (rgbaMatch) {
+    const r = Math.max(0, Math.min(255, Math.round(Number(rgbaMatch[1]))));
+    const g = Math.max(0, Math.min(255, Math.round(Number(rgbaMatch[2]))));
+    const b = Math.max(0, Math.min(255, Math.round(Number(rgbaMatch[3]))));
+    const aRaw = rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]);
+    const a = aRaw <= 1 ? Math.round(Math.max(0, Math.min(1, aRaw)) * 255) : Math.max(0, Math.min(255, Math.round(aRaw)));
+    return { Rgba: [r, g, b, a] };
+  }
+  return { Token: s };
+}
+function normalizeEdges(input) {
+  if (typeof input === "number") {
+    return { top: input, right: input, bottom: input, left: input };
+  }
+  if (Array.isArray(input)) {
+    return { top: input[0], right: input[1], bottom: input[0], left: input[1] };
+  }
+  return input;
+}
+function normalizeStyle(input) {
+  if (!input)
+    return {};
+  const out = {};
+  if (input.direction !== undefined)
+    out.direction = input.direction;
+  if (input.gap !== undefined)
+    out.gap = input.gap;
+  if (input.padding !== undefined)
+    out.padding = normalizeEdges(input.padding);
+  if (input.margin !== undefined)
+    out.margin = normalizeEdges(input.margin);
+  if (input.width !== undefined)
+    out.width = input.width;
+  if (input.height !== undefined)
+    out.height = input.height;
+  if (input.radius !== undefined)
+    out.radius = input.radius;
+  if (input.bg !== undefined)
+    out.bg = parseColor(input.bg);
+  if (input.fg !== undefined)
+    out.fg = parseColor(input.fg);
+  const bw = input.border_width ?? input.borderWidth;
+  if (bw !== undefined)
+    out.border_width = bw;
+  const bc = input.border_color ?? input.borderColor;
+  if (bc !== undefined)
+    out.border_color = parseColor(bc);
+  if (input.opacity !== undefined)
+    out.opacity = input.opacity;
+  const fs = input.font_size ?? input.fontSize;
+  if (fs !== undefined)
+    out.font_size = fs;
+  const fw = input.font_weight ?? input.fontWeight;
+  if (fw !== undefined)
+    out.font_weight = fw;
+  if (input.monospace !== undefined)
+    out.monospace = input.monospace;
+  return out;
+}
+function collectClasses(props) {
+  if (!props)
+    return [];
+  const out = [];
+  if (props.classes)
+    out.push(...props.classes);
+  const raw = props.className ?? props.class;
+  if (raw) {
+    for (const cls of raw.split(/\s+/)) {
+      if (cls)
+        out.push(cls);
+    }
+  }
+  return out;
+}
+function normalizeChildren(input) {
+  if (input === null || input === undefined || typeof input === "boolean")
+    return [];
+  if (Array.isArray(input)) {
+    const out = [];
+    for (const item of input) {
+      out.push(...normalizeChildren(item));
+    }
+    return out;
+  }
+  if (typeof input === "string" || typeof input === "number") {
+    return [makeNode({ Text: String(input) })];
+  }
+  if (input.tag === "fragment") {
+    return input.children;
+  }
+  return [input];
+}
+function makeNode(tag, props, children) {
+  const clickCb = typeof props?.onClick === "function" ? props.onClick : undefined;
+  const changeCb = typeof props?.onChange === "function" ? props.onChange : undefined;
+  const onClick = typeof props?.onClick === "number" ? props.onClick : clickCb ? allocateHandlerId() : null;
+  const onChange = typeof props?.onChange === "number" ? props.onChange : changeCb ? allocateHandlerId() : null;
+  const merged = children && children.length > 0 ? children : props?.children;
+  return {
+    tag,
+    id: props?.id,
+    style: normalizeStyle(props?.style),
+    classes: collectClasses(props),
+    onClick,
+    onChange,
+    clickCallback: clickCb,
+    changeCallback: changeCb,
+    children: normalizeChildren(merged)
+  };
+}
+function normalizeOptions(opts) {
+  if (!opts)
+    return [];
+  return opts.map((entry) => Array.isArray(entry) ? entry : [entry.value, entry.label]);
+}
+var Fragment = Symbol.for("sunrise.fragment");
+var ui = {
+  box(props, ...children) {
+    return makeNode("Box", props, children);
+  },
+  row(props, ...children) {
+    return makeNode("Row", { ...props, style: { direction: "Row", ...props?.style } }, children);
+  },
+  column(props, ...children) {
+    return makeNode("Column", { ...props, style: { direction: "Column", ...props?.style } }, children);
+  },
+  scrollView(props, ...children) {
+    return makeNode("ScrollView", props, children);
+  },
+  spacer(props) {
+    return makeNode("Spacer", props);
+  },
+  divider(props) {
+    return makeNode("Divider", props);
+  },
+  text(content, props) {
+    return makeNode({ Text: content }, props);
+  },
+  icon(name, props) {
+    return makeNode({ Icon: name }, props);
+  },
+  image(url, width, height, props) {
+    return makeNode({ Image: { url, width: width ?? null, height: height ?? null } }, props);
+  },
+  button(labelOrProps, opts) {
+    const props = typeof labelOrProps === "string" ? { label: labelOrProps, ...opts } : labelOrProps;
+    const variant = props.variant ?? "primary";
+    const btnNode = makeNode({
+      Button: {
+        label: props.label,
+        variant,
+        disabled: Boolean(props.disabled)
+      }
+    }, {
+      id: props.icon ? undefined : props.id,
+      onClick: props.onClick,
+      style: props.icon ? undefined : props.style,
+      classes: props.icon ? ["sunrise-btn", `sunrise-btn-${variant}`] : props.classes,
+      className: props.icon ? undefined : props.className
+    });
+    if (!props.icon)
+      return btnNode;
+    return makeNode("Row", {
+      id: props.id,
+      classes: ["sunrise-btn-with-icon", `sunrise-btn-${variant}`, ...props.classes ?? []],
+      className: props.className,
+      style: { direction: "Row", gap: 6, ...props.style }
+    }, [makeNode({ Icon: props.icon }), btnNode]);
+  },
+  switch(props) {
+    const toggleNode = makeNode({ Toggle: Boolean(props.checked) }, {
+      id: props.label || props.description ? undefined : props.id,
+      classes: props.label || props.description ? props.disabled ? ["sunrise-switch", "sunrise-disabled"] : ["sunrise-switch"] : props.disabled ? ["sunrise-switch", "sunrise-disabled", ...props.classes ?? []] : ["sunrise-switch", ...props.classes ?? []],
+      className: props.label || props.description ? undefined : props.className,
+      style: props.label || props.description ? undefined : props.style,
+      onChange: props.disabled ? undefined : props.onChange
+    });
+    if (!props.label && !props.description)
+      return toggleNode;
+    const textChildren = [];
+    if (props.label) {
+      textChildren.push(makeNode({ Text: props.label }, { classes: ["sunrise-switch-label"] }));
+    }
+    if (props.description) {
+      textChildren.push(makeNode({ Text: props.description }, { classes: ["sunrise-switch-desc"] }));
+    }
+    return makeNode("Row", {
+      id: props.id,
+      classes: ["sunrise-switch-row", ...props.classes ?? []],
+      className: props.className,
+      style: { direction: "Row", gap: 12, ...props.style }
+    }, [
+      makeNode("Column", { style: { direction: "Column", gap: 2 } }, textChildren),
+      toggleNode
+    ]);
+  },
+  toggle(value, props) {
+    return makeNode({ Toggle: value }, props);
+  },
+  textInput(props) {
+    return makeNode({
+      Input: {
+        value: props.value,
+        placeholder: props.placeholder ?? "",
+        password: Boolean(props.password)
+      }
+    }, {
+      id: props.id,
+      onChange: props.onChange,
+      style: props.style,
+      classes: ["sunrise-text-input", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  input(value, placeholder = "", opts) {
+    return makeNode({ Input: { value, placeholder, password: Boolean(opts?.password) } }, { onChange: opts?.onChange, style: opts?.style, classes: opts?.classes });
+  },
+  select(selectedOrProps, options, props) {
+    if (typeof selectedOrProps === "object") {
+      return makeNode({
+        Select: {
+          selected: selectedOrProps.selected,
+          options: normalizeOptions(selectedOrProps.options)
+        }
+      }, {
+        id: selectedOrProps.id,
+        onChange: selectedOrProps.onChange,
+        style: selectedOrProps.style,
+        classes: ["sunrise-select", ...selectedOrProps.classes ?? []],
+        className: selectedOrProps.className
+      });
+    }
+    return makeNode({ Select: { selected: selectedOrProps, options: normalizeOptions(options) } }, props);
+  },
+  slider(valueOrProps, min, max, step = 1, props) {
+    if (typeof valueOrProps === "object") {
+      return makeNode({
+        Slider: {
+          value: valueOrProps.value,
+          min: valueOrProps.min,
+          max: valueOrProps.max,
+          step: valueOrProps.step ?? 1
+        }
+      }, {
+        id: valueOrProps.id,
+        onChange: valueOrProps.onChange,
+        style: valueOrProps.style,
+        classes: ["sunrise-slider", ...valueOrProps.classes ?? []],
+        className: valueOrProps.className
+      });
+    }
+    return makeNode({ Slider: { value: valueOrProps, min: min ?? 0, max: max ?? 100, step } }, props);
+  },
+  tabs(props) {
+    const items = props.tabs.map((tab) => {
+      const isActive = tab.id === props.activeId;
+      const label = tab.badge !== undefined ? `${tab.label} (${tab.badge})` : tab.label;
+      return makeNode({
+        Button: {
+          label,
+          variant: isActive ? "tab-active" : "tab",
+          disabled: false
+        }
+      }, {
+        classes: isActive ? ["sunrise-tab", "sunrise-tab-active"] : ["sunrise-tab"],
+        onClick: props.onChange ? () => props.onChange?.(tab.id) : undefined
+      });
+    });
+    return makeNode("Row", {
+      id: props.id,
+      classes: ["sunrise-tabs", ...props.classes ?? []],
+      className: props.className,
+      style: { direction: "Row", gap: 16, ...props.style }
+    }, items);
+  },
+  card(props, ...children) {
+    const body = [];
+    if (props?.title) {
+      body.push(makeNode({ Text: props.title }, { classes: ["sunrise-card-title"], style: { fontSize: 15, fontWeight: 600 } }));
+    }
+    if (props?.subtitle) {
+      body.push(makeNode({ Text: props.subtitle }, { classes: ["sunrise-card-subtitle"], style: { fontSize: 13 } }));
+    }
+    if (props?.children)
+      body.push(props.children);
+    body.push(...children);
+    return makeNode("Column", {
+      id: props?.id,
+      classes: ["sunrise-card", ...props?.classes ?? []],
+      className: props?.className,
+      style: { direction: "Column", gap: 10, padding: 16, radius: 8, borderWidth: 1, ...props?.style }
+    }, body);
+  },
+  badge(text, props) {
+    return makeNode({ Badge: text }, props);
+  },
+  tooltip(text, props, ...children) {
+    return makeNode({ Tooltip: text }, props, children);
+  },
+  codeBlock(language, code, props) {
+    return makeNode({ CodeBlock: { language, code } }, { ...props, style: { monospace: true, ...props?.style } });
+  },
+  fragment(...children) {
+    return makeNode("fragment", undefined, children);
+  }
+};
+function flattenTree(rootNode, startId = 1) {
+  const nodes = [];
+  const handlers = new Map;
+  if (!rootNode) {
+    return { root: null, nodes, handlers };
+  }
+  const actualRoot = rootNode.tag === "fragment" ? makeNode("Box", undefined, rootNode.children) : rootNode;
+  let nextId = startId;
+  const visit = (vnode) => {
+    const id = vnode.id ?? nextId++;
+    const childIds = [];
+    for (const child of vnode.children) {
+      if (child.tag === "fragment") {
+        for (const sub of child.children) {
+          childIds.push(visit(sub));
+        }
+      } else {
+        childIds.push(visit(child));
+      }
+    }
+    if (vnode.onClick !== null && vnode.clickCallback) {
+      handlers.set(vnode.onClick, vnode.clickCallback);
+    }
+    if (vnode.onChange !== null && vnode.changeCallback) {
+      handlers.set(vnode.onChange, vnode.changeCallback);
+    }
+    nodes.push({
+      id,
+      widget_type: vnode.tag === "fragment" ? "Box" : vnode.tag,
+      style: vnode.style,
+      classes: vnode.classes,
+      on_click: vnode.onClick,
+      on_change: vnode.onChange,
+      children: childIds
+    });
+    return id;
+  };
+  const root = visit(actualRoot);
+  return { root, nodes, handlers };
+}
+
+var hostOverride = null;
+function getRawHost() {
+  if (hostOverride)
+    return hostOverride;
+  const g = globalThis;
+  if (!g.__sunrise_host) {
+    throw new Error("sunrise host bridge is not initialized");
+  }
+  return g.__sunrise_host;
+}
+function parseJsonOrNull(raw) {
+  if (raw === null || raw === undefined || raw === "")
+    return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function normalizeOutcome(result) {
+  if (result === null || result === undefined || result === "Pass")
+    return null;
+  if (result === "Drop")
+    return JSON.stringify("Drop");
+  if (typeof result === "object" && "MutateJson" in result) {
+    return JSON.stringify(result);
+  }
+  return JSON.stringify({ MutateJson: JSON.stringify(result) });
+}
+function createSunriseClient(pluginIdOverride, defaultMetaScope) {
+  const resolveHost = () => getRawHost();
+  const scopeOf = (scope) => scope ?? defaultMetaScope ?? pluginIdOverride ?? resolveHost().pluginId;
+  const pluginIdOf = () => pluginIdOverride ?? resolveHost().pluginId;
+  const gateway = {
+    on(eventName, handler) {
+      const host = resolveHost();
+      const id = host.gateway.on(eventName, (eventJson) => {
+        const event = parseJsonOrNull(eventJson);
+        if (!event)
+          return null;
+        const payload = parseJsonOrNull(event.payload_json) ?? {};
+        const outcome = handler(payload, event);
+        return normalizeOutcome(outcome);
+      });
+      return () => host.gateway.off(id);
+    },
+    replay(eventName, payload) {
+      const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
+      resolveHost().gateway.replay(eventName, raw);
+    }
+  };
+  const rest = {
+    onRequest(handler) {
+      const host = resolveHost();
+      let active = true;
+      host.rest.onRequest((reqJson) => {
+        if (!active)
+          return null;
+        const req = parseJsonOrNull(reqJson);
+        if (!req)
+          return null;
+        const out = handler(req);
+        if (out === false || out === "cancel")
+          return false;
+        if (!out)
+          return null;
+        return JSON.stringify(out);
+      });
+      return () => {
+        active = false;
+      };
+    },
+    onResponse(handler) {
+      const host = resolveHost();
+      let active = true;
+      host.rest.onResponse((reqJson, respJson) => {
+        if (!active)
+          return null;
+        const req = parseJsonOrNull(reqJson);
+        const resp = parseJsonOrNull(respJson);
+        if (!req || !resp)
+          return null;
+        const out = handler(req, resp);
+        if (!out)
+          return null;
+        return JSON.stringify(out);
+      });
+      return () => {
+        active = false;
+      };
+    },
+    send(method, path, options) {
+      const host = resolveHost();
+      const headersJson = options?.headers ? JSON.stringify(options.headers) : undefined;
+      const bodyStr = options?.body === undefined || options?.body === null ? null : typeof options.body === "string" ? options.body : JSON.stringify(options.body);
+      const raw = host.rest.send(method, path, headersJson, bodyStr);
+      return parseJsonOrNull(raw) ?? { status: 0, headers: {}, body: "" };
+    },
+    get(path, headers) {
+      return rest.send("GET", path, { headers });
+    },
+    post(path, body, headers) {
+      return rest.send("POST", path, { headers, body });
+    },
+    put(path, body, headers) {
+      return rest.send("PUT", path, { headers, body });
+    },
+    patch(path, body, headers) {
+      return rest.send("PATCH", path, { headers, body });
+    },
+    delete(path, headers) {
+      return rest.send("DELETE", path, { headers });
+    }
+  };
+  const store = {
+    currentUserId: () => resolveHost().store.currentUserId(),
+    getUser: (id) => parseJsonOrNull(resolveHost().store.getUser(toSnowflake(id))),
+    getGuild: (id) => parseJsonOrNull(resolveHost().store.getGuild(toSnowflake(id))),
+    getChannel: (id) => parseJsonOrNull(resolveHost().store.getChannel(toSnowflake(id))),
+    getMember: (guildId, userId) => parseJsonOrNull(resolveHost().store.getMember(toSnowflake(guildId), toSnowflake(userId))),
+    getMessage: (id) => parseJsonOrNull(resolveHost().store.getMessage(toSnowflake(id))),
+    getVoiceState: (userId) => parseJsonOrNull(resolveHost().store.getVoiceState(toSnowflake(userId))),
+    getPresence: (userId) => parseJsonOrNull(resolveHost().store.getPresence(toSnowflake(userId))),
+    getRelationships: () => parseJsonOrNull(resolveHost().store.getRelationships()) ?? [],
+    isMessageDeleted: (id) => resolveHost().store.isMessageDeleted(toSnowflake(id)),
+    getMessageEdits: (id) => parseJsonOrNull(resolveHost().store.getMessageEdits(toSnowflake(id))) ?? [],
+    getReadState: (channelId) => parseJsonOrNull(resolveHost().store.getReadState(toSnowflake(channelId))),
+    getTyping: (channelId) => parseJsonOrNull(resolveHost().store.getTyping(toSnowflake(channelId))) ?? [],
+    stats: () => parseJsonOrNull(resolveHost().store.stats())
+  };
+  const meta = {
+    get: (id, key, scope) => parseJsonOrNull(resolveHost().meta.get(scopeOf(scope), toSnowflake(id), key)),
+    set: (id, key, value, scope) => resolveHost().meta.set(scopeOf(scope), toSnowflake(id), key, JSON.stringify(value)),
+    remove: (id, key, scope) => resolveHost().meta.remove(scopeOf(scope), toSnowflake(id), key),
+    snapshot: (id, scope) => parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id))) ?? {},
+    clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope)
+  };
+  const slots = {
+    mount(slotId, targetId, tree, opts) {
+      const host = resolveHost();
+      const flat = flattenTree(tree);
+      for (const [handlerId, callback] of flat.handlers.entries()) {
+        host.slots.onEvent(handlerId, (eventJson) => {
+          const event = parseJsonOrNull(eventJson) ?? "Click";
+          callback(event);
+        });
+      }
+      const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
+      host.slots.mount(slotId, toSnowflake(targetId), JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
+      return () => host.slots.unmount(slotId);
+    },
+    mountTemplate(slotId, def) {
+      const host = resolveHost();
+      let onClickId = null;
+      if (typeof def.onClick === "number") {
+        onClickId = def.onClick;
+      } else if (typeof def.onClick === "function") {
+        onClickId = allocateHandlerId();
+        const cb = def.onClick;
+        host.slots.onEvent(onClickId, (eventJson) => {
+          cb(parseJsonOrNull(eventJson) ?? "Click");
+        });
+      }
+      const template = {
+        plugin_id: pluginIdOf(),
+        slot_id: slotId,
+        when_expr: def.when ?? null,
+        badge_text: def.badgeText ?? null,
+        fg_expr: def.fg ?? null,
+        bg_expr: def.bg ?? null,
+        classes: def.classes ?? [],
+        style: normalizeStyle(def.style),
+        on_click: onClickId
+      };
+      host.slots.mountTemplate(JSON.stringify(template));
+      return () => host.slots.unmount(slotId);
+    },
+    unmount: (slotId) => resolveHost().slots.unmount(slotId),
+    status: (slotId) => resolveHost().slots.status(slotId),
+    onEvent(handlerId, handler) {
+      resolveHost().slots.onEvent(handlerId, (eventJson) => {
+        handler(parseJsonOrNull(eventJson) ?? "Click");
+      });
+    }
+  };
+  let nextRuleSeq = 1;
+  const makeRuleId = (prefix, provided) => provided ?? `${pluginIdOf()}:${prefix}:${nextRuleSeq++}`;
+  const bindTreeHandlers = (host, tree, startId = 1) => {
+    const flat = flattenTree(tree, startId);
+    for (const [handlerId, callback] of flat.handlers.entries()) {
+      host.slots.onEvent(handlerId, (eventJson) => {
+        callback(parseJsonOrNull(eventJson) ?? "Click");
+      });
+    }
+    return flat;
+  };
+  const bindClick = (host, onClick) => {
+    if (typeof onClick === "number")
+      return onClick;
+    const id = allocateHandlerId();
+    if (typeof onClick === "function") {
+      host.slots.onEvent(id, (eventJson) => {
+        onClick(parseJsonOrNull(eventJson) ?? "Click");
+      });
+    }
+    return id;
+  };
+  const mountedButtons = new Map;
+  const normalizeIconPath = (name) => {
+    const cleaned = name.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!cleaned || cleaned.includes("..") || cleaned.includes("\\")) {
+      throw new Error(`invalid icon name: ${name}`);
+    }
+    if (cleaned.startsWith("sunrise/icons/")) {
+      return cleaned.endsWith(".svg") ? cleaned : `${cleaned}.svg`;
+    }
+    const fileName = cleaned.endsWith(".svg") ? cleaned : `${cleaned}.svg`;
+    return `sunrise/icons/${pluginIdOf()}/${fileName}`;
+  };
+  const applyIconRef = (icon, isActiveSlot, target) => {
+    if (icon === undefined)
+      return;
+    if (icon === null) {
+      if (isActiveSlot) {
+        target.active_icon_id = null;
+        target.active_svg_asset_path = null;
+      } else {
+        target.icon_id = 0;
+        target.svg_asset_path = null;
+      }
+      return;
+    }
+    if (typeof icon === "number") {
+      if (isActiveSlot) {
+        target.active_icon_id = icon;
+        target.active_svg_asset_path = null;
+      } else {
+        target.icon_id = icon;
+        target.svg_asset_path = null;
+      }
+      return;
+    }
+    const assetPath = icon.includes("/") ? icon : normalizeIconPath(icon);
+    if (isActiveSlot) {
+      target.active_icon_id = null;
+      target.active_svg_asset_path = assetPath;
+    } else {
+      target.icon_id = 0;
+      target.svg_asset_path = assetPath;
+    }
+  };
+  const net = {
+    setEndpointRule(opts) {
+      const host = resolveHost();
+      const spec = {
+        rule_id: opts.id,
+        plugin_id: pluginIdOf(),
+        method: opts.method.toUpperCase(),
+        path_pattern: opts.pathPattern,
+        action: opts.action
+      };
+      host.net?.setEndpointRule(JSON.stringify(spec));
+      return () => host.net?.removeEndpointRule(opts.id);
+    },
+    removeEndpointRule(ruleId) {
+      resolveHost().net?.removeEndpointRule(ruleId);
+    }
+  };
+  const gui = {
+    prepend(selector, tree, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("prepend", ruleId);
+      const flat = bindTreeHandlers(host, tree);
+      host.gui?.prepend(id, selector, JSON.stringify(flat.nodes));
+      return () => host.gui?.removeRule(id);
+    },
+    append(selector, tree, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("append", ruleId);
+      const flat = bindTreeHandlers(host, tree);
+      host.gui?.append(id, selector, JSON.stringify(flat.nodes));
+      return () => host.gui?.removeRule(id);
+    },
+    replaceChildren(selector, tree, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("replace", ruleId);
+      const flat = bindTreeHandlers(host, tree);
+      host.gui?.replaceChildren(id, selector, JSON.stringify(flat.nodes));
+      return () => host.gui?.removeRule(id);
+    },
+    removeChildren(selector, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("clear", ruleId);
+      host.gui?.removeChildren(id, selector);
+      return () => host.gui?.removeRule(id);
+    },
+    hide(selector, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("hide", ruleId);
+      host.gui?.hide(id, selector);
+      return () => host.gui?.removeRule(id);
+    },
+    patchStyle(selector, style, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("style", ruleId);
+      host.gui?.patchStyle(id, selector, JSON.stringify(normalizeStyle(style)));
+      return () => host.gui?.removeRule(id);
+    },
+    removeRule(ruleId) {
+      resolveHost().gui?.removeRule(ruleId);
+    },
+    registerSvgAsset(assetPath, svgSource) {
+      resolveHost().gui?.registerSvgAsset(assetPath, svgSource);
+    },
+    registerSvgIcon(name, svgXml) {
+      const assetPath = normalizeIconPath(name);
+      resolveHost().gui?.registerSvgAsset(assetPath, svgXml);
+      return assetPath;
+    },
+    addChatbarButton(opts) {
+      const host = resolveHost();
+      const handlerId = bindClick(host, opts.onClick);
+      const spec = {
+        button_id: opts.id,
+        plugin_id: pluginIdOf(),
+        anchor: opts.anchor ?? "left-of-gift",
+        tooltip: opts.tooltip,
+        icon_id: opts.iconId ?? 287,
+        active_icon_id: opts.activeIconId ?? null,
+        svg_asset_path: opts.svgAssetPath ?? null,
+        active_svg_asset_path: opts.activeSvgAssetPath ?? null,
+        active: Boolean(opts.active),
+        handler_id: handlerId
+      };
+      mountedButtons.set(opts.id, spec);
+      host.gui?.addChatbarButton(JSON.stringify(spec));
+      return () => {
+        mountedButtons.delete(opts.id);
+        host.gui?.removeChatbarButton(opts.id);
+      };
+    },
+    removeChatbarButton(buttonId) {
+      mountedButtons.delete(buttonId);
+      resolveHost().gui?.removeChatbarButton(buttonId);
+    },
+    mountChatbarButton(opts) {
+      const host = resolveHost();
+      const handlerId = bindClick(host, opts.onClick);
+      const spec = {
+        button_id: opts.id,
+        plugin_id: pluginIdOf(),
+        anchor: opts.anchor ?? "left-of-gift",
+        tooltip: opts.tooltip,
+        icon_id: 0,
+        active_icon_id: null,
+        svg_asset_path: null,
+        active_svg_asset_path: null,
+        active: Boolean(opts.active),
+        handler_id: handlerId
+      };
+      applyIconRef(opts.icon, false, spec);
+      applyIconRef(opts.activeIcon, true, spec);
+      mountedButtons.set(opts.id, spec);
+      host.gui?.addChatbarButton(JSON.stringify(spec));
+      return () => {
+        mountedButtons.delete(opts.id);
+        host.gui?.removeChatbarButton(opts.id);
+      };
+    },
+    updateChatbarButton(opts) {
+      const host = resolveHost();
+      const prev = mountedButtons.get(opts.id);
+      const spec = prev ? { ...prev } : {
+        button_id: opts.id,
+        plugin_id: pluginIdOf(),
+        anchor: opts.anchor ?? "left-of-gift",
+        tooltip: opts.tooltip ?? "",
+        icon_id: 0,
+        active_icon_id: null,
+        svg_asset_path: null,
+        active_svg_asset_path: null,
+        active: Boolean(opts.active),
+        handler_id: bindClick(host, opts.onClick)
+      };
+      if (opts.anchor !== undefined)
+        spec.anchor = opts.anchor;
+      if (opts.tooltip !== undefined)
+        spec.tooltip = opts.tooltip;
+      if (opts.active !== undefined)
+        spec.active = Boolean(opts.active);
+      if (prev && opts.onClick !== undefined) {
+        spec.handler_id = bindClick(host, opts.onClick);
+      }
+      applyIconRef(opts.icon, false, spec);
+      applyIconRef(opts.activeIcon, true, spec);
+      mountedButtons.set(opts.id, spec);
+      host.gui?.addChatbarButton(JSON.stringify(spec));
+    },
+    unmountChatbarButton(buttonId) {
+      mountedButtons.delete(buttonId);
+      resolveHost().gui?.removeChatbarButton(buttonId);
+    },
+    addContextMenuItem(opts) {
+      const host = resolveHost();
+      const handlerId = bindClick(host, opts.onClick);
+      const spec = {
+        item_id: opts.id,
+        plugin_id: pluginIdOf(),
+        label: opts.label,
+        danger: Boolean(opts.danger),
+        handler_id: handlerId
+      };
+      host.gui?.addContextMenuItem(JSON.stringify(spec));
+    },
+    registerSettingsSection(opts) {
+      const host = resolveHost();
+      const flat = bindTreeHandlers(host, opts.tree);
+      const spec = {
+        section_id: opts.id,
+        plugin_id: pluginIdOf(),
+        title: opts.title,
+        description: opts.description ?? "",
+        root: flat.root,
+        nodes: flat.nodes
+      };
+      host.gui?.registerSettingsSection(JSON.stringify(spec));
+    },
+    openModal(opts) {
+      const host = resolveHost();
+      const bodyFlat = bindTreeHandlers(host, opts.body, 1);
+      const maxBodyId = bodyFlat.nodes.reduce((max, n) => n.id > max ? n.id : max, 0);
+      const footerFlat = opts.footer ? bindTreeHandlers(host, opts.footer, maxBodyId + 1) : null;
+      const onCloseId = opts.onClose !== undefined ? bindClick(host, opts.onClose) : null;
+      const spec = {
+        modal_id: opts.id,
+        plugin_id: pluginIdOf(),
+        title: opts.title,
+        subtitle: opts.subtitle ?? null,
+        size: opts.size ?? "md",
+        body_root: bodyFlat.root,
+        body_nodes: bodyFlat.nodes,
+        footer_root: footerFlat ? footerFlat.root : null,
+        footer_nodes: footerFlat ? footerFlat.nodes : [],
+        on_close: onCloseId
+      };
+      host.gui?.openModal?.(JSON.stringify(spec));
+      return () => host.gui?.closeModal?.(opts.id);
+    },
+    closeModal(modalId) {
+      resolveHost().gui?.closeModal?.(modalId);
+    },
+    setSilentTyping(enabled) {
+      resolveHost().gui?.setSilentTyping(Boolean(enabled));
+    },
+    clearAll() {
+      resolveHost().gui?.clearAll();
+    }
+  };
+  const styles = {
+    add(styleId, cssSource, layer = 1) {
+      const host = resolveHost();
+      host.styles.add(styleId, cssSource, layer);
+      return () => host.styles.remove(styleId);
+    },
+    remove: (styleId) => resolveHost().styles.remove(styleId),
+    setEnabled: (styleId, enabled) => resolveHost().styles.setEnabled(styleId, enabled)
+  };
+  const storage = {
+    get: (key) => parseJsonOrNull(resolveHost().storage.get(key)),
+    set: (key, value, ttlSecs) => resolveHost().storage.set(key, JSON.stringify(value), ttlSecs),
+    delete: (key) => resolveHost().storage.delete(key),
+    listKeys: (prefix) => parseJsonOrNull(resolveHost().storage.listKeys(prefix)) ?? [],
+    bytesUsed: () => resolveHost().storage.bytesUsed()
+  };
+  const secrets = {
+    get: (key) => resolveHost().secrets.get(key),
+    set: (key, value) => resolveHost().secrets.set(key, value),
+    delete: (key) => resolveHost().secrets.delete(key)
+  };
+  const commands = {
+    register(def, handler) {
+      const host = resolveHost();
+      const full = {
+        plugin_id: def.plugin_id ?? pluginIdOf(),
+        name: def.name,
+        description: def.description,
+        options: def.options
+      };
+      host.commands.register(JSON.stringify(full), (invJson) => {
+        const inv = parseJsonOrNull(invJson);
+        if (!inv) {
+          return JSON.stringify({ ok: false, reply_text: "invalid invocation", send_content: null });
+        }
+        const args = parseJsonOrNull(inv.args_json) ?? {};
+        const out = handler(inv, args);
+        if (!out) {
+          return JSON.stringify({ ok: true, reply_text: null, send_content: null });
+        }
+        if (typeof out === "string") {
+          return JSON.stringify({ ok: true, reply_text: out, send_content: null });
+        }
+        return JSON.stringify(out);
+      });
+      return () => host.commands.unregisterAll();
+    },
+    unregisterAll: () => resolveHost().commands.unregisterAll()
+  };
+  const keybinds = {
+    register(def) {
+      const host = resolveHost();
+      const full = {
+        action_id: def.action_id,
+        plugin_id: def.plugin_id ?? pluginIdOf(),
+        label: def.label,
+        shortcut: def.shortcut
+      };
+      host.keybinds.register(JSON.stringify(full));
+      return () => host.keybinds.unregisterAll();
+    },
+    unregisterAll: () => resolveHost().keybinds.unregisterAll()
+  };
+  const rpc = {
+    setActivity: (activity) => resolveHost().rpc.setActivity(JSON.stringify(activity)),
+    clearActivity: () => resolveHost().rpc.clearActivity()
+  };
+  const notices = {
+    show: (level, message, durationMs = 4000) => resolveHost().notices.show(level, message, durationMs),
+    info: (message, durationMs) => resolveHost().notices.show("Info", message, durationMs),
+    success: (message, durationMs) => resolveHost().notices.show("Success", message, durationMs),
+    warning: (message, durationMs) => resolveHost().notices.show("Warning", message, durationMs),
+    error: (message, durationMs) => resolveHost().notices.show("Error", message, durationMs)
+  };
+  return {
+    get pluginId() {
+      return pluginIdOf();
+    },
+    capabilities: () => resolveHost().capabilities(),
+    log: (level, message) => resolveHost().log(level, message),
+    fetch: (url, options) => {
+      const raw = resolveHost().fetch(url, options ? JSON.stringify(options) : undefined);
+      return parseJsonOrNull(raw);
+    },
+    gateway,
+    rest,
+    net,
+    store,
+    meta,
+    slots,
+    gui,
+    styles,
+    storage,
+    secrets,
+    commands,
+    keybinds,
+    rpc,
+    notices
+  };
+}
+var OptionType = {
+  BOOLEAN: 0,
+  STRING: 1,
+  NUMBER: 2,
+  BIGINT: 3,
+  SELECT: 4,
+  SLIDER: 5,
+  COMPONENT: 6,
+  CUSTOM: 7,
+  COLOR: 8,
+  KEYBIND: 9,
+  SECRET: 10,
+  BUTTON: 11
+};
+function defaultForOption(def) {
+  if ("default" in def && def.default !== undefined)
+    return def.default;
+  if (def.options && def.options.length > 0) {
+    const marked = def.options.find((o) => o.default);
+    return marked ? marked.value : def.options[0].value;
+  }
+  switch (def.type) {
+    case OptionType.BOOLEAN:
+      return false;
+    case OptionType.STRING:
+    case OptionType.COLOR:
+    case OptionType.KEYBIND:
+    case OptionType.SECRET:
+      return "";
+    case OptionType.NUMBER:
+    case OptionType.SLIDER:
+      return def.min ?? 0;
+    default:
+      return null;
+  }
+}
+function definePluginSettings(def) {
+  const backing = {};
+  const listeners = new Set;
+  const initDefaults = () => {
+    for (const key of Object.keys(def)) {
+      backing[key] = defaultForOption(def[key]);
+    }
+  };
+  initDefaults();
+  const notify = (key, value) => {
+    def[key]?.onChange?.(value);
+    for (const listener of listeners) {
+      listener(key, value);
+    }
+  };
+  const store = new Proxy(backing, {
+    get(target, prop) {
+      if (typeof prop === "string")
+        return target[prop];
+      return;
+    },
+    set(target, prop, value) {
+      if (typeof prop !== "string")
+        return false;
+      target[prop] = value;
+      notify(prop, value);
+      return true;
+    }
+  });
+  return {
+    def,
+    store,
+    plain: backing,
+    use() {
+      return store;
+    },
+    load(values) {
+      for (const [key, value] of Object.entries(values)) {
+        if (key in def) {
+          backing[key] = value;
+        }
+      }
+    },
+    set(key, value) {
+      backing[key] = value;
+      notify(key, value);
+    },
+    reset() {
+      initDefaults();
+      for (const key of Object.keys(def)) {
+        notify(key, backing[key]);
+      }
+    },
+    onChange(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }
+  };
+}
+function slugifyPluginId(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase();
+}
+function definePlugin(def) {
+  const id = def.id ?? slugifyPluginId(def.name);
+  let cleanup = null;
+  let managedStyleOff = null;
+  let activeCtx = null;
+  const ensureCtx = (ctx) => {
+    if (ctx) {
+      activeCtx = ctx;
+      return ctx;
+    }
+    if (activeCtx)
+      return activeCtx;
+    activeCtx = createSunriseClient(id, id);
+    return activeCtx;
+  };
+  return {
+    id,
+    name: def.name,
+    version: def.version ?? "1.0.0",
+    description: def.description,
+    authors: def.authors ?? [],
+    permissions: def.permissions ?? [],
+    subscribedEvents: def.subscribedEvents ?? [],
+    settings: def.settings,
+    managedStyle: def.managedStyle,
+    start(ctx) {
+      const client = ensureCtx(ctx);
+      if (def.managedStyle) {
+        managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
+      }
+      const res = def.start?.(client);
+      if (typeof res === "function") {
+        cleanup = res;
+      }
+    },
+    stop() {
+      if (cleanup) {
+        try {
+          cleanup();
+        } finally {
+          cleanup = null;
+        }
+      }
+      if (managedStyleOff) {
+        try {
+          managedStyleOff();
+        } finally {
+          managedStyleOff = null;
+        }
+      }
+      def.stop?.();
+    },
+    onGatewayEvent: def.onGatewayEvent ? (event, ctx) => def.onGatewayEvent(event, ensureCtx(ctx)) : undefined,
+    onRestRequest: def.onRestRequest ? (req, ctx) => def.onRestRequest(req, ensureCtx(ctx)) : undefined,
+    onRestResponse: def.onRestResponse ? (req, resp, ctx) => def.onRestResponse(req, resp, ensureCtx(ctx)) : undefined,
+    onUiEvent: def.onUiEvent ? (handlerId, event, ctx) => def.onUiEvent(handlerId, event, ensureCtx(ctx)) : undefined,
+    onCommand: def.onCommand ? (invocation, ctx) => def.onCommand(invocation, ensureCtx(ctx)) : undefined,
+    onSettingChange(key, value, ctx) {
+      if (def.settings && key in def.settings.def) {
+        def.settings.set(key, value);
+      }
+      def.onSettingChange?.(key, value, ensureCtx(ctx));
+    }
+  };
+}
+
+var guiFacade = {
+  prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
+  append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
+  replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector, ruleId) => createSunriseClient().gui.removeChildren(selector, ruleId),
+  hide: (selector, ruleId) => createSunriseClient().gui.hide(selector, ruleId),
+  patchStyle: (selector, style, ruleId) => createSunriseClient().gui.patchStyle(selector, style, ruleId),
+  removeRule: (ruleId) => createSunriseClient().gui.removeRule(ruleId),
+  registerSvgAsset: (assetPath, svgSource) => createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
+  registerSvgIcon: (name, svgXml) => createSunriseClient().gui.registerSvgIcon(name, svgXml),
+  addChatbarButton: (opts) => createSunriseClient().gui.addChatbarButton(opts),
+  removeChatbarButton: (buttonId) => createSunriseClient().gui.removeChatbarButton(buttonId),
+  mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
+  updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
+  unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
+  addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
+  registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
+  openModal: (opts) => createSunriseClient().gui.openModal(opts),
+  closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
+  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
+  clearAll: () => createSunriseClient().gui.clearAll()
+};
+var ui2 = Object.assign({}, ui, { gui: guiFacade });
+
+var preSendListeners = [];
+var preEditListeners = [];
+function slotRegistry(slotId) {
+  const entries = new Map;
+  return {
+    add(id, render, opts) {
+      entries.set(id, { id, render, ...opts });
+      if (opts?.targetId !== undefined) {
+        const node = render({ id, targetId: opts.targetId });
+        createSunriseClient().slots.mount(slotId, opts.targetId, node, {
+          intrinsicSize: opts.intrinsicSize,
+          scrollPolicy: opts.scrollPolicy
+        });
+      }
+      return () => {
+        entries.delete(id);
+        createSunriseClient().slots.unmount(slotId);
+      };
+    },
+    remove(id) {
+      entries.delete(id);
+      createSunriseClient().slots.unmount(slotId);
+    },
+    list() {
+      return Array.from(entries.values());
+    },
+    renderAll(targetId, props = {}) {
+      const results = [];
+      for (const entry of entries.values()) {
+        const node = entry.render({ ...props, targetId });
+        if (node) {
+          results.push(node);
+          createSunriseClient().slots.mount(slotId, targetId, node, {
+            intrinsicSize: entry.intrinsicSize,
+            scrollPolicy: entry.scrollPolicy
+          });
+        }
+      }
+      return results;
+    }
+  };
+}
+var MessageEvents = {
+  addPreSendListener(listener) {
+    preSendListeners.push(listener);
+    return () => MessageEvents.removePreSendListener(listener);
+  },
+  removePreSendListener(listener) {
+    const idx = preSendListeners.indexOf(listener);
+    if (idx >= 0)
+      preSendListeners.splice(idx, 1);
+  },
+  addPreEditListener(listener) {
+    preEditListeners.push(listener);
+    return () => MessageEvents.removePreEditListener(listener);
+  },
+  removePreEditListener(listener) {
+    const idx = preEditListeners.indexOf(listener);
+    if (idx >= 0)
+      preEditListeners.splice(idx, 1);
+  },
+  runPreSend(channelId, message) {
+    for (const listener of preSendListeners) {
+      const res = listener(channelId, message);
+      if (res?.cancel)
+        return false;
+    }
+    return true;
+  },
+  runPreEdit(channelId, messageId, message) {
+    for (const listener of preEditListeners) {
+      const res = listener(channelId, messageId, message);
+      if (res?.cancel)
+        return false;
+    }
+    return true;
+  }
+};
+var Gui = {
+  prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
+  append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
+  replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector, ruleId) => createSunriseClient().gui.removeChildren(selector, ruleId),
+  hide: (selector, ruleId) => createSunriseClient().gui.hide(selector, ruleId),
+  removeRule: (ruleId) => createSunriseClient().gui.removeRule(ruleId),
+  registerSvgAsset: (assetPath, svgSource) => createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
+  addChatbarButton: (opts) => createSunriseClient().gui.addChatbarButton(opts),
+  addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
+  registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
+  openModal: (opts) => createSunriseClient().gui.openModal(opts),
+  closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId)
+};
+function openModal(opts) {
+  return createSunriseClient().gui.openModal(opts);
+}
+function closeModal(modalId) {
+  createSunriseClient().gui.closeModal(modalId);
+}
+function closeAllModals() {
+  createSunriseClient().gui.closeModal();
+}
+var Forms = {
+  FormTitle: (title) => ui2.text(title, { style: { fontSize: 16, fontWeight: 700 } }),
+  FormText: (text) => ui2.text(text, { style: { fontSize: 13 } }),
+  FormSection: (props, ...children) => ui2.card(props, ...children),
+  FormDivider: () => ui2.divider(),
+  FormSwitch: (props) => ui2.switch(props),
+  FormSelect: (props) => ui2.select(props),
+  FormButton: (props) => ui2.button(props),
+  FormTextInput: (props) => ui2.textInput(props)
+};
+var MessageDecorations = slotRegistry("message.time");
+var MessageAccessories = slotRegistry("message.accessory");
+var MessagePopover = slotRegistry("message.popover");
+var ChatButtons = slotRegistry("chatbar.button");
+var HeaderBar = slotRegistry("headerbar.action");
+var MemberListDecorators = slotRegistry("member_list.decorator");
+var ChannelListDecorators = slotRegistry("channel_list.decorator");
+var UserArea = {
+  panels: slotRegistry("user_area.panel"),
+  buttons: slotRegistry("user_area.button")
+};
+var ServerList = slotRegistry("server_list.item");
+var Badges = slotRegistry("profile.badge");
+var contextMenuHandlers = new Map;
+var ContextMenu = {
+  addContextMenuPatch(navId, patch) {
+    const list = contextMenuHandlers.get(navId) ?? [];
+    list.push(patch);
+    contextMenuHandlers.set(navId, list);
+    return () => ContextMenu.removeContextMenuPatch(navId, patch);
+  },
+  removeContextMenuPatch(navId, patch) {
+    const list = contextMenuHandlers.get(navId);
+    if (!list)
+      return;
+    const idx = list.indexOf(patch);
+    if (idx >= 0)
+      list.splice(idx, 1);
+  },
+  build(navId, base = [], data = {}) {
+    const patches = contextMenuHandlers.get(navId) ?? [];
+    let current = base.slice();
+    for (const patch of patches) {
+      const next = patch(current, data);
+      if (Array.isArray(next))
+        current = next;
+    }
+    return current;
+  }
+};
+function mapOptionType(type) {
+  if (typeof type === "string")
+    return type;
+  switch (type) {
+    case 4:
+      return "Integer";
+    case 5:
+      return "Boolean";
+    case 6:
+      return "User";
+    case 7:
+      return "Channel";
+    case 8:
+      return "Role";
+    case 10:
+      return "Number";
+    default:
+      return "String";
+  }
+}
+var Commands = {
+  registerCommand(cmd, pluginId) {
+    const options = (cmd.options ?? []).map((opt) => ({
+      name: opt.name,
+      description: opt.description,
+      option_type: mapOptionType(opt.type),
+      required: Boolean(opt.required)
+    }));
+    return createSunriseClient(pluginId).commands.register({
+      plugin_id: pluginId,
+      name: cmd.name,
+      description: cmd.description,
+      options
+    }, (invocation, rawArgs) => {
+      const argList = Object.entries(rawArgs).map(([name, value]) => ({ name, value }));
+      const out = cmd.execute(argList, {
+        channelId: invocation.channel_id !== null ? String(invocation.channel_id) : null,
+        guildId: invocation.guild_id !== null ? String(invocation.guild_id) : null,
+        invocation
+      });
+      if (!out)
+        return { ok: true, reply_text: null, send_content: null };
+      if (typeof out === "string")
+        return { ok: true, reply_text: out, send_content: null };
+      return out;
+    });
+  },
+  unregisterAll(pluginId) {
+    createSunriseClient(pluginId).commands.unregisterAll();
+  }
+};
+var Styles = {
+  enableStyle(id, css, layer = 1) {
+    return createSunriseClient().styles.add(id, css, layer);
+  },
+  disableStyle(id) {
+    createSunriseClient().styles.remove(id);
+  },
+  toggleStyle(id, enabled) {
+    createSunriseClient().styles.setEnabled(id, enabled);
+  }
+};
+var DataStore = {
+  async get(key) {
+    return createSunriseClient().storage.get(key);
+  },
+  async set(key, value, ttlSecs) {
+    createSunriseClient().storage.set(key, value, ttlSecs);
+  },
+  async del(key) {
+    createSunriseClient().storage.delete(key);
+  },
+  async keys(prefix) {
+    return createSunriseClient().storage.listKeys(prefix);
+  }
+};
+var Notices = {
+  showNotice(message, level = "Info", durationMs = 4000) {
+    createSunriseClient().notices.show(level, message, durationMs);
+  },
+  popNotice() {
+    return;
+  }
+};
+var MessageUpdater = {
+  updateMessage(channelId, messageId) {
+    const msg = createSunriseClient().store.getMessage(messageId);
+    if (!msg)
+      return;
+    createSunriseClient().gateway.replay("MESSAGE_UPDATE", {
+      ...msg,
+      id: String(msg.id),
+      channel_id: String(channelId)
+    });
+  }
+};
+
+function definePlugin2(def) {
+  const disposers = [];
+  const authors = (def.authors ?? []).map((a) => typeof a === "string" ? a : a.name);
+  return definePlugin({
+    name: def.name,
+    description: def.description,
+    authors,
+    permissions: def.permissions ?? ["STORE_READ", "UI_SLOTS", "STYLESHEETS", "COMMANDS", "STORAGE_KV"],
+    settings: def.settings,
+    managedStyle: def.managedStyle,
+    start(ctx) {
+      if (def.commands) {
+        for (const cmd of def.commands) {
+          disposers.push(Commands.registerCommand(cmd, ctx.pluginId));
+        }
+      }
+      if (def.contextMenus) {
+        for (const [navId, patch] of Object.entries(def.contextMenus)) {
+          disposers.push(ContextMenu.addContextMenuPatch(navId, patch));
+        }
+      }
+      if (def.renderMessageAccessory) {
+        disposers.push(MessageAccessories.add(ctx.pluginId, def.renderMessageAccessory));
+      }
+      if (def.renderMessageDecoration) {
+        disposers.push(MessageDecorations.add(ctx.pluginId, def.renderMessageDecoration));
+      }
+      if (def.renderMessagePopoverButton) {
+        disposers.push(MessagePopover.add(ctx.pluginId, def.renderMessagePopoverButton));
+      }
+      if (def.renderChatBarButton) {
+        disposers.push(ChatButtons.add(ctx.pluginId, def.renderChatBarButton));
+      }
+      if (def.renderHeaderBarButton) {
+        disposers.push(HeaderBar.add(ctx.pluginId, def.renderHeaderBarButton));
+      }
+      if (def.renderUserAreaButton) {
+        disposers.push(UserArea.buttons.add(ctx.pluginId, def.renderUserAreaButton));
+      }
+      if (def.renderUserAreaPanel) {
+        disposers.push(UserArea.panels.add(ctx.pluginId, def.renderUserAreaPanel));
+      }
+      if (def.renderServerListItem) {
+        disposers.push(ServerList.add(ctx.pluginId, def.renderServerListItem));
+      }
+      if (def.badges) {
+        for (const badge of def.badges) {
+          disposers.push(Badges.add(badge.id, badge.render));
+        }
+      }
+      const ret = def.start?.(ctx);
+      if (typeof ret === "function") {
+        disposers.push(ret);
+      }
+    },
+    stop() {
+      while (disposers.length > 0) {
+        const fn = disposers.pop();
+        fn?.();
+      }
+      def.stop?.();
+    }
+  });
+}
+var Devs = {
+  sunrise: { name: "Sunrise", id: 100000000000000001n },
+  compat: { name: "Compat", id: 100000000000000002n },
+  community: { name: "Community", id: 100000000000000003n }
+};
+function makeDev(name, id) {
+  return { name, id: typeof id === "bigint" ? id : BigInt(id) };
+}
+var selectedChannelId = null;
+var selectedGuildId = null;
+var channelMessageCache = new Map;
+var knownGuildIds = new Set;
+var knownUserIds = new Set;
+function client() {
+  return createSunriseClient();
+}
+function setSelectedContext(guildId, channelId) {
+  selectedGuildId = guildId;
+  selectedChannelId = channelId;
+}
+function indexMessage(message) {
+  const ch = String(message.channel_id);
+  const existing = channelMessageCache.get(ch) ?? [];
+  const idx = existing.findIndex((m) => String(m.id) === String(message.id));
+  if (idx >= 0) {
+    existing[idx] = message;
+  } else {
+    existing.push(message);
+  }
+  channelMessageCache.set(ch, existing);
+  if (message.guild_id !== null)
+    knownGuildIds.add(String(message.guild_id));
+  knownUserIds.add(String(message.author_id));
+}
+function indexGuildId(guildId) {
+  knownGuildIds.add(String(guildId));
+}
+function indexUserId(userId) {
+  knownUserIds.add(String(userId));
+}
+function resetCompatStoreState() {
+  selectedChannelId = null;
+  selectedGuildId = null;
+  channelMessageCache.clear();
+  knownGuildIds.clear();
+  knownUserIds.clear();
+}
+var UserStore = {
+  getCurrentUser() {
+    const id = client().store.currentUserId();
+    return id ? client().store.getUser(id) : null;
+  },
+  getUser(id) {
+    return client().store.getUser(id);
+  },
+  getUsers() {
+    const out = {};
+    for (const id of knownUserIds) {
+      const user = client().store.getUser(id);
+      if (user)
+        out[id] = user;
+    }
+    const selfId = client().store.currentUserId();
+    if (selfId) {
+      const self = client().store.getUser(selfId);
+      if (self)
+        out[selfId] = self;
+    }
+    return out;
+  }
+};
+var GuildStore = {
+  getGuild(id) {
+    return client().store.getGuild(id);
+  },
+  getGuilds() {
+    const out = {};
+    for (const id of knownGuildIds) {
+      const guild = client().store.getGuild(id);
+      if (guild)
+        out[id] = guild;
+    }
+    return out;
+  },
+  getRoles(guildId) {
+    return client().store.getGuild(guildId)?.roles ?? {};
+  },
+  getRole(guildId, roleId) {
+    const roles = client().store.getGuild(guildId)?.roles;
+    if (!roles)
+      return null;
+    return roles[String(roleId)] ?? null;
+  }
+};
+var ChannelStore = {
+  getChannel(id) {
+    return client().store.getChannel(id);
+  },
+  getDMFromUserId(userId) {
+    const target = String(userId);
+    for (const id of channelMessageCache.keys()) {
+      const ch = client().store.getChannel(id);
+      if (ch && ch.guild_id === null && ch.name === target)
+        return ch;
+    }
+    return null;
+  }
+};
+var GuildMemberStore = {
+  getMember(guildId, userId) {
+    return client().store.getMember(guildId, userId);
+  },
+  getNick(guildId, userId) {
+    return client().store.getMember(guildId, userId)?.nick ?? null;
+  },
+  getSelfMember(guildId) {
+    const selfId = client().store.currentUserId();
+    if (!selfId)
+      return null;
+    return client().store.getMember(guildId, selfId);
+  },
+  getMemberHighestRole(guildId, userId) {
+    const guild = client().store.getGuild(guildId);
+    const member = client().store.getMember(guildId, userId);
+    if (!guild || !member)
+      return null;
+    let best = null;
+    for (const roleId of member.roles) {
+      const role = guild.roles[String(roleId)];
+      if (!role)
+        continue;
+      if (!best || role.position > best.position) {
+        best = role;
+      }
+    }
+    return best;
+  }
+};
+var MessageStore = {
+  getMessage(_channelId, messageId) {
+    return client().store.getMessage(messageId);
+  },
+  getMessages(channelId) {
+    return channelMessageCache.get(String(channelId)) ?? [];
+  },
+  isDeleted(messageId) {
+    return client().store.isMessageDeleted(messageId);
+  },
+  getEdits(messageId) {
+    return client().store.getMessageEdits(messageId);
+  }
+};
+var VoiceStateStore = {
+  getVoiceStateForUser(userId) {
+    return client().store.getVoiceState(userId);
+  },
+  getVoiceState(_guildId, userId) {
+    return client().store.getVoiceState(userId);
+  },
+  isInChannel(userId, channelId) {
+    const vs = client().store.getVoiceState(userId);
+    return Boolean(vs && vs.channel_id !== null && String(vs.channel_id) === String(channelId));
+  }
+};
+var PresenceStore = {
+  getPresence(userId) {
+    return client().store.getPresence(userId);
+  },
+  getStatus(userId) {
+    return client().store.getPresence(userId)?.status ?? "offline";
+  },
+  getClientStatus(userId) {
+    const p = client().store.getPresence(userId);
+    if (!p)
+      return {};
+    const out = {};
+    if (p.desktop_status)
+      out.desktop = p.desktop_status;
+    if (p.mobile_status)
+      out.mobile = p.mobile_status;
+    if (p.web_status)
+      out.web = p.web_status;
+    return out;
+  },
+  getActivities(userId) {
+    return client().store.getPresence(userId)?.activities ?? [];
+  }
+};
+var RelationshipStore = {
+  getRelationships() {
+    return client().store.getRelationships();
+  },
+  getRelationshipType(userId) {
+    const target = String(userId);
+    const rel = client().store.getRelationships().find((r) => String(r.user_id) === target);
+    return rel ? rel.relationship_type : 0;
+  },
+  isFriend(userId) {
+    return RelationshipStore.getRelationshipType(userId) === 1;
+  },
+  isBlocked(userId) {
+    return RelationshipStore.getRelationshipType(userId) === 2;
+  },
+  getFriendIDs() {
+    return client().store.getRelationships().filter((r) => r.relationship_type === 1).map((r) => String(r.user_id));
+  }
+};
+var SelectedChannelStore = {
+  getChannelId() {
+    return selectedChannelId;
+  },
+  getCurrentlySelectedChannelId() {
+    return selectedChannelId;
+  },
+  getGuildId() {
+    return selectedGuildId;
+  },
+  getVoiceChannelId() {
+    const selfId = client().store.currentUserId();
+    if (!selfId)
+      return null;
+    const vs = client().store.getVoiceState(selfId);
+    return vs?.channel_id !== null && vs?.channel_id !== undefined ? String(vs.channel_id) : null;
+  }
+};
+var ReadStateStore = {
+  getReadState(channelId) {
+    return client().store.getReadState(channelId);
+  },
+  getMentionCount(channelId) {
+    return client().store.getReadState(channelId)?.mention_count ?? 0;
+  }
+};
+var TypingStore = {
+  getTypingUsers(channelId) {
+    return client().store.getTyping(channelId);
+  },
+  isTyping(channelId, userId) {
+    const target = String(userId);
+    return client().store.getTyping(channelId).some((t) => String(t.user_id) === target);
+  }
+};
+export {
+  setSelectedContext,
+  resetCompatStoreState,
+  openModal,
+  makeDev,
+  indexUserId,
+  indexMessage,
+  indexGuildId,
+  definePluginSettings,
+  definePlugin2 as definePlugin,
+  closeModal,
+  closeAllModals,
+  VoiceStateStore,
+  UserStore,
+  UserArea,
+  TypingStore,
+  Styles,
+  ServerList,
+  SelectedChannelStore,
+  RelationshipStore,
+  ReadStateStore,
+  PresenceStore,
+  OptionType,
+  Notices,
+  MessageUpdater,
+  MessageStore,
+  MessagePopover,
+  MessageEvents,
+  MessageDecorations,
+  MessageAccessories,
+  MemberListDecorators,
+  HeaderBar,
+  GuildStore,
+  GuildMemberStore,
+  Gui,
+  Forms,
+  Devs,
+  DataStore,
+  ContextMenu,
+  Commands,
+  ChatButtons,
+  ChannelStore,
+  ChannelListDecorators,
+  Badges
+};

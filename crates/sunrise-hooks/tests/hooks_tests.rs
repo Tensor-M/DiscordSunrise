@@ -1,0 +1,1114 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
+use sunrise_abi::{
+    BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
+    CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_GATEWAY_HASHMAP,
+    GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome, LocatorTable,
+    OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_INTERACTIVITY_SIZE, OFF_WINDOW_ELEM_HASH_STACK,
+    OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_LAYOUT_FRAME_STACK, RVA_A11Y_TREE_SNAPSHOT,
+    RVA_ANY_DIV_PREPAINT, RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT,
+    RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
+    RVA_COMPOSER_STICKER,
+    RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN, RVA_DISCORD_BOUNDS_TREE,
+    RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B, RVA_DISCORD_DAMAGE_DIFF,
+    RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
+    RVA_ELEM_ID_GUARD_DROP, RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
+    RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
+    RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
+    RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_MANA_SWITCH, RVA_MANA_TEXT,
+    RVA_MANA_THEME_UPDATE,
+    RVA_NATIVE_BADGE_A, RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID,
+    RVA_NODE_V_FLEX, RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC,
+    RVA_SETTINGS_PAGE_SECTION, RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD,
+    RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR,
+    RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
+    RVA_TAFFY_CACHE_STORE,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
+    RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
+    RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
+    RVA_US_SIDEBAR_ROW_WRAP, SunriseCaps, SyntheticGatewayInjector,
+    SyntheticReplayRequest,
+};
+use sunrise_hooks::*;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows::core::GUID;
+
+fn local_phoenix_exe() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let candidate = std::path::PathBuf::from(base)
+        .join("Discord")
+        .join("phoenix-2.0.101989")
+        .join("Discord.exe");
+    candidate.exists().then_some(candidate)
+}
+
+#[test]
+fn real_phoenix_binary_solver_full_verification() {
+    let Some(exe_path_buf) = local_phoenix_exe() else {
+        return;
+    };
+    let exe_path = exe_path_buf.as_path();
+
+    let pe = PeImage::open_readonly(exe_path).expect("open phoenix PE read-only");
+    assert_eq!(pe.pdata_count(), 2_001_322);
+    assert_eq!(pe.guard_cf_count(), 208_308);
+    assert_eq!(pe.entry_rva, 0x13bed630);
+    assert_eq!(pe.extract_file_version(), "2.0.101989");
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let cache_path = temp_dir.path().join("locators.cache.json");
+
+    let cold = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+        .expect("cold solve against phoenix binary");
+    assert!(!cold.cache_hit);
+    assert!(!cold.fallback_manifest_used);
+
+    let loc = &cold.locators;
+    let expected_rvas: &[(&str, u64)] = &[
+        (RVA_TRACKING_ALLOC, 0x069901c0),
+        (RVA_TRACKING_DEALLOC, 0x06990220),
+        (RVA_GATEWAY_DISPATCH_SINGLE, 0x0cd14d30),
+        (RVA_GATEWAY_LOOKUP, 0x0beb85c0),
+        (RVA_GATEWAY_REGISTRY_BUILDER, 0x0bdf1440),
+        (RVA_HTTP_CLIENT_POLL, 0x00227370),
+        (RVA_HTTP_RESPONSE_POLL, 0x00297deb),
+        (RVA_TAFFY_NODE_STYLE, 0x0cfa5f40),
+        (RVA_TAFFY_COMPUTE_CHILD_LAYOUT, 0x0cf4e140),
+        (RVA_TAFFY_MARK_DIRTY, 0x0cfc4da0),
+        (RVA_TAFFY_CACHE_STORE, 0x12123df0),
+        (RVA_ELEM_ID_PUSH, 0x0b92dd30),
+        (RVA_ELEM_ID_AS_SLICE, 0x0b9d05c0),
+        (RVA_ELEM_ID_GUARD_DROP, 0x0cfdcb40),
+        (RVA_GPUI_DIV_NEW, 0x0cfd50a0),
+        (RVA_GPUI_DIV_INTO_ANY, 0x0ce9e1f0),
+        (RVA_GPUI_DIV_REQUEST_LAYOUT, 0x0cfd58a0),
+        (RVA_GPUI_STYLE_DEFAULT, 0x0cfef7d0),
+        (RVA_GPUI_STYLE_DEBUG_FMT, 0x0cfefa00),
+        (RVA_GPUI_APP_REFRESH_WINDOWS, 0x0b9268b0),
+        (RVA_GPUI_SVG_NEW, 0x0cfd52a0),
+        (RVA_GPUI_SVG_INTO_ANY, 0x0b526590),
+        (RVA_MANA_CX_THEME, 0x0b6d8f80),
+        (RVA_MANA_PALETTE_POOL_80, 0x0b572bf0),
+        (RVA_MANA_PALETTE_POOL_64, 0x0b5731e0),
+        (RVA_MANA_THEME_UPDATE, 0x0b5688d0),
+        (RVA_DISCORD_CACHED_VIEWS_A, 0x0b80d400),
+        (RVA_DISCORD_CACHED_VIEWS_B, 0x0b883000),
+        (RVA_DISCORD_DAMAGE_DIFF, 0x0b99a0d0),
+        (RVA_DISCORD_BOUNDS_TREE, 0x0b8e02f0),
+        (RVA_A11Y_TREE_SNAPSHOT, 0x0b3c5a60),
+        (RVA_LEYLINE_MENU_COPY, 0x0ab28180),
+        (RVA_LEYLINE_TEXT_INPUT_COPY, 0x0aaa9a90),
+        (RVA_SETTINGS_SIDEBAR, 0x0017299a),
+        (RVA_SETTINGS_SIDEBAR_COMMIT, 0x00256368),
+        (RVA_SETTINGS_SIDEBAR_GROW, 0x0025f600),
+        (RVA_DCOMP_SDR_SWAPCHAIN, 0x119efe00),
+        (RVA_DCOMP_HDR_SWAPCHAIN, 0x119feb90),
+        (RVA_DWRITE_INIT, 0x0ee57410),
+        (RVA_ASSET_SOURCE_LOAD, 0x0b4b7d30),
+        (RVA_US_RENDER_NAV_ITEM, 0x0009906b),
+        (RVA_US_SIDEBAR_ROW_WRAP, 0x00046536),
+        (RVA_US_NAV_ITEM_ON_CLICK, 0x00242e50),
+        (RVA_US_ITEM_CLICK, 0x00095e87),
+        (RVA_US_PANE_DISPATCH, 0x0009cfdb),
+        (RVA_US_CONTENT, 0x00097d0d),
+        (RVA_US_CONTENT_HDR, 0x0009718d),
+        (RVA_US_FRAME, 0x0009bb4d),
+        (RVA_SETTINGS_ROW_BUILD, 0x07785728),
+        (RVA_SETTINGS_ROW_WRAP, 0x0778f59d),
+        (RVA_SETTINGS_PAGE_TITLE, 0x07797350),
+        (RVA_SETTINGS_PAGE_DESC, 0x077972af),
+        (RVA_SETTINGS_PAGE_SECTION, 0x0779717a),
+        (RVA_SETTINGS_SECTION_APPEND, 0x07726ae9),
+        (RVA_SETTINGS_BTN_A, 0x077aa582),
+        (RVA_SETTINGS_BTN_B, 0x07726c5f),
+        (RVA_NATIVE_BADGE_A, 0x0a45a390),
+        (RVA_NATIVE_BADGE_B, 0x07554d0e),
+        (RVA_NODE_V_FLEX, 0x0af97d60),
+        (RVA_NODE_H_FLEX, 0x0af95d60),
+        (RVA_NODE_SET_ID, 0x0ab55530),
+        (RVA_NODE_PUSH_ANY, 0x0ab55750),
+        (RVA_ANY_DIV_REQUEST_LAYOUT, 0x0cf945e0),
+        (RVA_ANY_DIV_PREPAINT, 0x0cf940d0),
+        (RVA_ANY_STATEFUL_DIV_PAINT, 0x0cf907c0),
+        (RVA_DIV_LAYOUT_CORE, 0x0b840fc0),
+        (RVA_SHARED_STRING_INTO_ANY, 0x0ce9dfe0),
+        (RVA_DIV_SET_ID_STR, 0x0b7eb680),
+        (RVA_DIV_SET_TEXT, 0x0b1e2ff0),
+        (RVA_MANA_SWITCH, 0x0b4ea480),
+        (RVA_MANA_TEXT, 0x00af2258),
+        (RVA_MANA_ICON_INTO_ANY, 0x079816d9),
+        (RVA_COMPOSER_APPS, 0x05d3dea0),
+        (RVA_COMPOSER_STICKER, 0x02f95750),
+        (RVA_COMPOSER_GIFT_MOUNT_RENDER, 0x01889820),
+        (RVA_HTTP_TYPING_POLL, 0x0c5a2390),
+    ];
+
+    assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
+    let mut mismatches = Vec::new();
+    for &(key, want) in expected_rvas {
+        let got = loc.rva(key);
+        if got != Some(want) {
+            mismatches.push(format!(
+                "rva[{key}]: got {:?}, want Some(0x{:x})",
+                got.map(|v| format!("0x{v:x}")),
+                want
+            ));
+        }
+    }
+
+    let expected_globals: &[(&str, u64)] = &[
+        (GLOBAL_TRACKING_LIVE_BYTES, 0x206674c8),
+        (GLOBAL_GATEWAY_HASHMAP, 0x205607d0),
+        (GLOBAL_ACTION_LIST_HEAD, 0x20667ba0),
+    ];
+    assert_eq!(expected_globals.len(), CANONICAL_GLOBAL_KEYS.len());
+    for &(key, want) in expected_globals {
+        let got = loc.global(key);
+        if got != Some(want) {
+            mismatches.push(format!(
+                "global[{key}]: got {:?}, want Some(0x{:x})",
+                got.map(|v| format!("0x{v:x}")),
+                want
+            ));
+        }
+    }
+
+    let expected_offsets: &[(&str, usize)] = &[
+        (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),
+        (OFF_WINDOW_ELEM_HASH_STACK, 0x4168),
+        (OFF_WINDOW_LAYOUT_FRAME_STACK, 0x18e0),
+        (OFF_DIV_SIZE, 136),
+        (OFF_INTERACTIVITY_SIZE, 1272),
+        (OFF_DIV_CHILDREN, 64),
+    ];
+    assert_eq!(expected_offsets.len(), CANONICAL_OFFSET_KEYS.len());
+    for &(key, want) in expected_offsets {
+        let got = loc.offset(key);
+        if got != Some(want) {
+            mismatches.push(format!("offset[{key}]: got {got:?}, want Some({want})"));
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "solver mismatches:\n{}\ntimings: {:?}",
+        mismatches.join("\n"),
+        cold.timings
+    );
+
+    assert_eq!(loc.style_map.struct_size, 640);
+    assert_eq!(loc.style_map.interactivity_style_ptr_offset, 0x448);
+    assert!(loc.style_map.validate_bounds());
+    assert!(loc.style_map.fields.len() >= 35);
+    assert_eq!(loc.style_map.field("text"), Some(0));
+    assert_eq!(loc.style_map.field("box_shadow"), Some(208));
+    assert_eq!(loc.style_map.field("aspect_ratio"), Some(232));
+    assert_eq!(loc.style_map.field("scrollbar_width"), Some(264));
+    assert_eq!(loc.style_map.field("border_widths"), Some(272));
+    assert_eq!(loc.style_map.field("corner_radii"), Some(304));
+    assert_eq!(loc.style_map.field("background"), Some(336));
+    assert_eq!(loc.style_map.field("padding"), Some(408));
+    assert_eq!(loc.style_map.field("inset"), Some(456));
+    assert_eq!(loc.style_map.field("size"), Some(488));
+    assert_eq!(loc.style_map.field("min_size"), Some(504));
+    assert_eq!(loc.style_map.field("max_size"), Some(520));
+    assert_eq!(loc.style_map.field("margin"), Some(536));
+    assert_eq!(loc.style_map.field("grid_location"), Some(576));
+    assert_eq!(loc.style_map.field("overflow"), Some(624));
+    assert_eq!(loc.style_map.field("visibility"), Some(626));
+    assert_eq!(loc.style_map.field("position"), Some(629));
+    assert_eq!(loc.style_map.field("display"), Some(631));
+    assert_eq!(loc.style_map.field("flex_direction"), Some(632));
+
+    let expected_caps = SunriseCaps::tier0() | SunriseCaps::tier1() | SunriseCaps::tier2();
+    assert_eq!(loc.caps(), expected_caps);
+
+    assert_eq!(cold.telemetry_choke_points.sentry_hook_minidump, Some(0x11ce9390));
+    assert_eq!(cold.telemetry_choke_points.live_minidump_writer, Some(0x11ceab0e));
+    assert_eq!(cold.telemetry_choke_points.metrics_v2_submit, Some(0x0c585ff0));
+    assert_eq!(cold.telemetry_choke_points.as_rva_list().len(), 3);
+
+    let warm = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+        .expect("warm cache load");
+    assert!(warm.cache_hit);
+    assert_eq!(warm.locators, cold.locators);
+    assert!(
+        warm.timings.total_ms < 5.0,
+        "warm cache reload took {:.2} ms (budget < 5 ms)",
+        warm.timings.total_ms
+    );
+
+    eprintln!(
+        "Phoenix solver verified {}/{} RVAs, 3/3 globals, 6/6 offsets, {} StyleRefinement fields; cold={:.1} ms (fp={:.1}, reloc+str={:.1}, text={:.1}, graph={:.1}, style={:.1}), warm={:.2} ms",
+        expected_rvas.len(),
+        CANONICAL_RVA_KEYS.len(),
+        loc.style_map.fields.len(),
+        cold.timings.total_ms,
+        cold.timings.fingerprint_ms,
+        cold.timings.reloc_and_strings_ms,
+        cold.timings.text_xref_harvest_ms,
+        cold.timings.graph_solve_ms,
+        cold.timings.style_recovery_ms,
+        warm.timings.total_ms
+    );
+}
+
+#[test]
+fn iced_x86_relocation_and_live_trampoline_execution() {
+    let target_va = 0x14000_1000u64;
+    let trampoline_va = target_va + 0x0010_0000u64;
+    let sample_prologue: &[u8] = &[
+        0x48, 0x83, 0xEC, 0x28,
+        0x48, 0x8D, 0x05, 0x00, 0x10, 0x00, 0x00,
+        0x48, 0x89, 0xC8,
+        0x48, 0x83, 0xC4, 0x28,
+        0xC3,
+    ];
+    let relocated = relocate_prologue(target_va, sample_prologue, trampoline_va, ABS_JMP_LEN)
+        .expect("relocate RIP-relative prologue");
+    assert_eq!(relocated.stolen_bytes.len(), 14);
+    assert_eq!(relocated.resume_va, target_va + 14);
+    assert!(relocated.trampoline_bytes.len() > ABS_JMP_LEN);
+    let tail = &relocated.trampoline_bytes[relocated.trampoline_bytes.len() - ABS_JMP_LEN..];
+    assert_eq!(tail, encode_abs_jmp_x64(target_va + 14));
+
+    let thunk = build_entrypoint_trampoline_thunk(0x1122_3344_5566_7788, 0x153b_ed63_0);
+    assert!(thunk.len() >= 48);
+    assert_eq!(&thunk[thunk.len() - ABS_JMP_LEN..], encode_abs_jmp_x64(0x153b_ed63_0));
+
+    let mut rip_add_code: Vec<u8> = vec![
+        0x48, 0x8B, 0x05, 0x19, 0x00, 0x00, 0x00,
+        0x48, 0x01, 0xC8,
+        0x48, 0x01, 0xD0,
+        0x90, 0x90,
+        0xC3,
+    ];
+    rip_add_code.resize(32, 0x90);
+    rip_add_code.extend_from_slice(&5u64.to_le_bytes());
+
+    let target_slab = ExecutableSlab::allocate(&rip_add_code).expect("alloc executable target");
+    type AddFn = unsafe extern "C" fn(u64, u64) -> u64;
+    let target_fn: AddFn = unsafe { std::mem::transmute(target_slab.address()) };
+    assert_eq!(unsafe { target_fn(10, 20) }, 35);
+
+    static DETOUR_TRAMP: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn add_detour(a: u64, b: u64) -> u64 {
+        let orig: AddFn = unsafe { std::mem::transmute(DETOUR_TRAMP.load(Ordering::Acquire)) };
+        unsafe { orig(a, b) + 100 }
+    }
+
+    let detour = unsafe { InlineDetour::new(target_slab.address(), add_detour as *const () as usize) }
+        .expect("create inline detour with RIP-relative relocation");
+    DETOUR_TRAMP.store(detour.trampoline_va(), Ordering::Release);
+    detour.install().expect("install inline detour");
+    assert_eq!(unsafe { target_fn(10, 20) }, 135);
+    detour.remove().expect("remove inline detour");
+    assert_eq!(unsafe { target_fn(10, 20) }, 35);
+
+    let entry_stub_code: &[u8] = &[
+        0x48, 0x89, 0xC8,
+        0x48, 0x01, 0xD0,
+        0x48, 0x83, 0xC0, 0x07,
+        0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0xC3,
+    ];
+    let entry_slab = ExecutableSlab::allocate(entry_stub_code).expect("alloc 18B entry stub");
+    static ENTRY_CALLBACK_FIRED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn test_entry_cb() {
+        ENTRY_CALLBACK_FIRED.fetch_add(1, Ordering::AcqRel);
+    }
+    ENTRY_CALLBACK_FIRED.store(0, Ordering::Release);
+    let entry_detour = unsafe { EntryPointDetour::install_at_va(entry_slab.address(), test_entry_cb) }
+        .expect("install entrypoint detour on 18B stub");
+    assert_eq!(entry_detour.entry_va(), entry_slab.address());
+    assert!(entry_detour.original_bytes().len() >= ABS_JMP_LEN);
+    let entry_fn: AddFn = unsafe { std::mem::transmute(entry_slab.address()) };
+    assert_eq!(unsafe { entry_fn(11, 22) }, 40);
+    assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
+    assert_eq!(unsafe { entry_fn(11, 22) }, 40);
+    assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn ed25519_signed_fallback_manifest_verification() {
+    let secret_bytes = [7u8; 32];
+    let signing_key = SigningKey::from_bytes(&secret_bytes);
+    let pubkey_bytes = signing_key.verifying_key().to_bytes();
+
+    let mut locators = LocatorTable::default();
+    locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x069901c0);
+    let sha = "a".repeat(64);
+
+    let signed = sign_fallback_manifest(&sha, 1_766_000_000, locators.clone(), &signing_key)
+        .expect("sign manifest");
+    let raw = serde_json::to_vec(&signed).expect("serialize manifest");
+
+    let verified = verify_fallback_manifest(&raw, &sha, &pubkey_bytes).expect("verify manifest");
+    assert_eq!(verified, locators);
+
+    assert!(verify_fallback_manifest(&raw, &"b".repeat(64), &pubkey_bytes).is_err());
+
+    let mut wrong_key = pubkey_bytes;
+    wrong_key[0] ^= 0xFF;
+    assert!(verify_fallback_manifest(&raw, &sha, &wrong_key).is_err());
+
+    let mut tampered = signed.clone();
+    tampered.locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x1234);
+    let tampered_raw = serde_json::to_vec(&tampered).expect("serialize tampered");
+    assert!(verify_fallback_manifest(&tampered_raw, &sha, &pubkey_bytes).is_err());
+}
+
+#[test]
+fn tracking_allocator_bridge_tracks_live_bytes_zero_leak() {
+    static MOCK_LIVE: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "C" fn mock_alloc(size: usize, align: usize) -> *mut u8 {
+        let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if !ptr.is_null() {
+            MOCK_LIVE.fetch_add(size as u64, Ordering::AcqRel);
+        }
+        ptr
+    }
+
+    unsafe extern "C" fn mock_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if !ptr.is_null() {
+            MOCK_LIVE.fetch_sub(size as u64, Ordering::AcqRel);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+
+    MOCK_LIVE.store(0, Ordering::Release);
+    let bridge = unsafe {
+        TrackingAllocatorBridge::from_raw_fns(mock_alloc, mock_dealloc, &MOCK_LIVE)
+    }
+    .expect("create tracking bridge");
+
+    {
+        let alloc = bridge.alloc_bytes(b"{\"op\":0,\"t\":\"MESSAGE_CREATE\"}").unwrap();
+        assert_eq!(bridge.read_live_bytes(), 29);
+        assert_eq!(alloc.len(), 29);
+    }
+    assert_eq!(bridge.read_live_bytes(), 0);
+}
+
+#[test]
+fn sandbox_shield_registry_and_known_folder_filters() {
+    let hkcu = HKEY_CURRENT_USER.0 as usize;
+    let hklm = HKEY_LOCAL_MACHINE.0 as usize;
+
+    assert!(should_block_hkcu_registry(
+        hkcu,
+        r"Software\Microsoft\Windows\Windows Error Reporting\RuntimeExceptionHelperModules"
+    ));
+    assert!(should_block_hkcu_registry(hkcu, r"SOFTWARE\Classes\discord"));
+    assert!(!should_block_hkcu_registry(hkcu, r"Software\DiscordSunrise\Settings"));
+    assert!(!should_block_hkcu_registry(
+        hklm,
+        r"SOFTWARE\Classes\discord"
+    ));
+
+    let guid = GUID::from_u128(0x3EB685DB_65F9_4CF6_A03A_E3EF65729F3D);
+    assert!(!is_readonly_system_known_folder(&guid));
+    let redirected = resolve_sandbox_known_folder(Path::new(r"C:\Temp\.sandbox\known-folders"), &guid);
+    assert!(
+        redirected
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"known-folders\3eb685db-65f9-4cf6-a03a-e3ef65729f3d")
+    );
+
+    let program_files = GUID::from_u128(0x905E63B6_C1BF_494E_B29C_65B732D3D21A);
+    let system32 = GUID::from_u128(0x1AC14E77_02E7_4E5D_B744_2EB1AE5198B7);
+    let windows_dir = GUID::from_u128(0xF38BF404_1D43_42F2_9305_67DE0B28FC23);
+    let fonts_dir = GUID::from_u128(0xFD228CB7_AE11_4AE3_864C_16F3910AB8FE);
+    assert!(is_readonly_system_known_folder(&program_files));
+    assert!(is_readonly_system_known_folder(&system32));
+    assert!(is_readonly_system_known_folder(&windows_dir));
+    assert!(is_readonly_system_known_folder(&fonts_dir));
+
+    let profile_dir = sandbox_profile_dir(Path::new(r"C:\Temp\.sandbox\known-folders"));
+    assert!(
+        profile_dir
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(r"known-folders\5e6c858f-0e22-4760-9afe-ea3317b67173")
+    );
+    let mut needed = 0u32;
+    assert_eq!(fill_wide_profile_buffer(&profile_dir, None, &mut needed), Err(122));
+    assert!(needed > 10);
+    let mut small = vec![0u16; (needed as usize) - 1];
+    let mut small_cap = small.len() as u32;
+    assert_eq!(
+        fill_wide_profile_buffer(&profile_dir, Some(&mut small), &mut small_cap),
+        Err(122)
+    );
+    assert_eq!(small_cap, needed);
+    let mut exact = vec![0u16; needed as usize];
+    let mut exact_cap = exact.len() as u32;
+    assert_eq!(
+        fill_wide_profile_buffer(&profile_dir, Some(&mut exact), &mut exact_cap),
+        Ok(())
+    );
+    assert_eq!(exact_cap, needed);
+    assert_eq!(*exact.last().unwrap(), 0);
+    let decoded = String::from_utf16_lossy(&exact[..exact.len() - 1]);
+    assert_eq!(decoded, profile_dir.to_string_lossy());
+}
+
+#[test]
+fn veh_boot_state_attribution_lock_free() {
+    reset_prologue_registry();
+    let mut state = BootState::new(9001, 123_456);
+    state.set_active_hook(5, "taffy_node_style");
+    let mut raw = state.to_bytes();
+    assert_eq!(raw.len(), BOOT_STATE_SIZE);
+
+    configure_veh_context(raw.as_mut_ptr(), 0x7FF7_1000_0000, 0x0020_0000, 0x14000_0000, false);
+    register_patched_prologue(0x14CFA_5F40, 16, 11, "taffy_compute_child_layout")
+        .expect("register prologue");
+
+    assert!(!unsafe {
+        attribute_fault_raw(raw.as_mut_ptr(), STATUS_ACCESS_VIOLATION, 0x14000_5000, 0x14000_6000)
+    });
+    assert!(!unsafe {
+        attribute_fault_raw(raw.as_mut_ptr(), 0x4001_0006, 0x7FF7_1000_1234, 0)
+    });
+
+    assert!(unsafe {
+        attribute_fault_raw(raw.as_mut_ptr(), STATUS_STACK_BUFFER_OVERRUN, 0x14CFA_5F45, 0)
+    });
+    let parsed = BootState::from_bytes(&raw).expect("parse boot state");
+    assert_eq!(parsed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(parsed.fault_code, STATUS_STACK_BUFFER_OVERRUN);
+    assert_eq!(parsed.fault_hook_id, 11);
+    assert_eq!(parsed.fault_hook_str(), "taffy_compute_child_layout");
+    assert_eq!(parsed.fault_rip, 0x14CFA_5F45);
+    assert_eq!(parsed.fault_rva, 0x0CFA_5F45);
+}
+
+#[test]
+fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
+    assert_eq!(GW_THUNKS.len(), 512);
+    let distinct: std::collections::HashSet<usize> =
+        GW_THUNKS.iter().map(|f| *f as usize).collect();
+    assert_eq!(distinct.len(), 512);
+
+    static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_JSON_LEN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn mock_gw_handler(
+        out_ret: *mut u8,
+        _state: *mut u8,
+        payload: *const u8,
+        _events_vec: *mut u8,
+    ) -> *mut u8 {
+        ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+        if !payload.is_null() {
+            let env = unsafe { &*(payload as *const GwPayloadEnvelope) };
+            LAST_JSON_LEN.store(env.json_len, Ordering::Release);
+        }
+        if !out_ret.is_null() {
+            unsafe {
+                std::ptr::write_bytes(out_ret, 0xAB, 96);
+            }
+        }
+        out_ret
+    }
+
+    unsafe extern "C-unwind" fn panicking_orig_handler(
+        _out_ret: *mut u8,
+        _state: *mut u8,
+        _payload: *const u8,
+        _events_vec: *mut u8,
+    ) -> *mut u8 {
+        ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+        panic!("simulated fault inside orig");
+    }
+
+    struct TestInterceptor {
+        mode: &'static str,
+    }
+    impl GatewayInterceptor for TestInterceptor {
+        fn intercept(&self, _event: &GatewayEvent) -> GatewayInterceptOutcome {
+            match self.mode {
+                "pass" => GatewayInterceptOutcome::Pass,
+                "drop" => GatewayInterceptOutcome::Drop,
+                "mutate" => GatewayInterceptOutcome::MutateJson("{\"id\":\"mutated_999\"}".to_owned()),
+                "panic_before" => panic!("plugin panic before orig"),
+                _ => GatewayInterceptOutcome::Pass,
+            }
+        }
+    }
+
+    reset_gw_thunk_slots();
+    let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
+    let panicking_fn: GwHandler = unsafe { std::mem::transmute(panicking_orig_handler as *const ()) };
+    let slot_panic_orig = register_gw_thunk_slot("TYPING_START", 2, panicking_fn).unwrap();
+
+    let json = b"{\"id\":\"123\"}";
+    let env = GwPayloadEnvelope {
+        header: [0u8; 16],
+        json_ptr: json.as_ptr(),
+        json_len: json.len(),
+    };
+
+    let mut out = [0u8; 96];
+    ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
+    let ret = unsafe {
+        GW_THUNKS[slot_normal](
+            out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            (&env as *const GwPayloadEnvelope) as *const u8,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ret, out.as_mut_ptr());
+    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(LAST_JSON_LEN.load(Ordering::Acquire), json.len());
+    assert!(out.iter().all(|&b| b == 0xAB));
+
+    out.fill(0xFF);
+    ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "drop" })));
+    unsafe {
+        GW_THUNKS[slot_normal](
+            out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            (&env as *const GwPayloadEnvelope) as *const u8,
+            std::ptr::null_mut(),
+        );
+    }
+    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 0);
+    assert!(out.iter().all(|&b| b == 0));
+
+    static MUT_LIVE: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "C" fn mut_alloc(size: usize, align: usize) -> *mut u8 {
+        let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if !ptr.is_null() {
+            MUT_LIVE.fetch_add(size as u64, Ordering::AcqRel);
+        }
+        ptr
+    }
+    unsafe extern "C" fn mut_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if !ptr.is_null() {
+            MUT_LIVE.fetch_sub(size as u64, Ordering::AcqRel);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+    MUT_LIVE.store(0, Ordering::Release);
+    let mut_bridge =
+        unsafe { TrackingAllocatorBridge::from_raw_fns(mut_alloc, mut_dealloc, &MUT_LIVE) }
+            .unwrap();
+    register_global_allocator(mut_bridge);
+
+    out.fill(0);
+    ORIG_CALLS.store(0, Ordering::Release);
+    LAST_JSON_LEN.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "mutate" })));
+    unsafe {
+        GW_THUNKS[slot_normal](
+            out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            (&env as *const GwPayloadEnvelope) as *const u8,
+            std::ptr::null_mut(),
+        );
+    }
+    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(LAST_JSON_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
+    assert_eq!(mut_bridge.read_live_bytes(), 0);
+    assert!(out.iter().all(|&b| b == 0xAB));
+
+    out.fill(0);
+    ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "panic_before" })));
+    unsafe {
+        GW_THUNKS[slot_normal](
+            out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            (&env as *const GwPayloadEnvelope) as *const u8,
+            std::ptr::null_mut(),
+        );
+    }
+    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert!(out.iter().all(|&b| b == 0xAB));
+
+    ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
+    let mut phase = sunrise_abi::DispatchPhase::BeforeOrig;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        dispatch_thunk_slot(
+            slot_panic_orig,
+            out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            (&env as *const GwPayloadEnvelope) as *const u8,
+            std::ptr::null_mut(),
+            &mut phase,
+        );
+    }));
+    assert!(res.is_err());
+    assert_eq!(phase, sunrise_abi::DispatchPhase::InOrig);
+    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    set_gateway_interceptor(None);
+
+    let queue = SyntheticReplayQueue::global();
+    queue
+        .enqueue_synthetic_dispatch(SyntheticReplayRequest {
+            event_name: "MESSAGE_UPDATE".to_owned(),
+            payload_json: "{\"id\":\"1\"}".to_owned(),
+            source_plugin: "message-logger".to_owned(),
+        })
+        .expect("enqueue synthetic replay");
+    assert!(queue.pending_count() >= 1);
+
+    let mut raw_buf = vec![0x80u8; 16 * 32 + 32];
+    let ctrl_ptr = unsafe { raw_buf.as_mut_ptr().add(16 * 32) };
+    let ev_name = b"MESSAGE_CREATE";
+    unsafe {
+        *ctrl_ptr.add(0) = 0x12;
+        let bucket_ptr = (ctrl_ptr as *mut usize).sub(4);
+        *bucket_ptr.add(0) = ev_name.as_ptr() as usize;
+        *bucket_ptr.add(1) = ev_name.len();
+        *bucket_ptr.add(2) = mock_gw_handler as *const () as usize;
+        *bucket_ptr.add(3) = 3;
+    }
+    let hb = HashbrownRawTable40 {
+        bucket_mask: 15,
+        ctrl: ctrl_ptr,
+        growth_left: 10,
+        items: 1,
+        hasher_state: 0,
+    };
+    assert!(validate_hashbrown_header(&hb, 1));
+    reset_gw_thunk_slots();
+    let patched = unsafe { patch_gateway_hashbrown_table(&hb) }.expect("patch hashbrown");
+    assert_eq!(patched, 1);
+    let patched_handler = unsafe { *((ctrl_ptr as *const usize).sub(4).add(2)) };
+    assert_eq!(patched_handler, GW_THUNKS[0] as usize);
+
+    static SINGLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SINGLE_SEEN_LEN: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn mock_single_dispatch(
+        out_sret: *mut u8,
+        _state: *mut u8,
+        _lookup: *const GwLookup,
+        json_ptr: *const u8,
+        json_len: usize,
+    ) -> *mut u8 {
+        SINGLE_CALLS.fetch_add(1, Ordering::AcqRel);
+        if !json_ptr.is_null() {
+            SINGLE_SEEN_LEN.store(json_len, Ordering::Release);
+        }
+        if !out_sret.is_null() {
+            unsafe {
+                std::ptr::write_bytes(out_sret, 0x55, 32);
+            }
+        }
+        out_sret
+    }
+
+    let ev_name_bytes = b"MESSAGE_CREATE";
+    let lk = GwLookup {
+        name_ptr: ev_name_bytes.as_ptr(),
+        name_len: ev_name_bytes.len(),
+        fn_ptr: 0x1000,
+        domain_id: 7,
+        _pad: [0; 7],
+    };
+    let raw_json = b"{\"content\":\"hi\"}";
+    let mut single_out = [0u8; 64];
+    let mut single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
+    SINGLE_CALLS.store(0, Ordering::Release);
+    SINGLE_SEEN_LEN.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
+    unsafe {
+        dispatch_single_with_fns(
+            mock_single_dispatch,
+            None,
+            single_out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &lk,
+            raw_json.as_ptr(),
+            raw_json.len(),
+            &mut single_phase,
+        );
+    }
+    assert_eq!(SINGLE_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), raw_json.len());
+    assert_eq!(single_phase, sunrise_abi::DispatchPhase::AfterOrig);
+
+    single_out.fill(0xAA);
+    SINGLE_CALLS.store(0, Ordering::Release);
+    single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "drop" })));
+    unsafe {
+        dispatch_single_with_fns(
+            mock_single_dispatch,
+            None,
+            single_out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &lk,
+            raw_json.as_ptr(),
+            raw_json.len(),
+            &mut single_phase,
+        );
+    }
+    assert_eq!(SINGLE_CALLS.load(Ordering::Acquire), 0);
+    let skipped_words = unsafe { std::ptr::read_unaligned(single_out.as_ptr() as *const [u64; 4]) };
+    assert_eq!(skipped_words, SKIPPED_DISPATCH_SRET);
+
+    SINGLE_CALLS.store(0, Ordering::Release);
+    SINGLE_SEEN_LEN.store(0, Ordering::Release);
+    single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
+    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "mutate" })));
+    unsafe {
+        dispatch_single_with_fns(
+            mock_single_dispatch,
+            None,
+            single_out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &lk,
+            raw_json.as_ptr(),
+            raw_json.len(),
+            &mut single_phase,
+        );
+    }
+    assert_eq!(SINGLE_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
+    assert_eq!(mut_bridge.read_live_bytes(), 0);
+    set_gateway_interceptor(None);
+}
+
+#[test]
+fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
+    let fake_ca_der = b"SUNRISE-EPHEMERAL-CA-DER-BYTES";
+    let mut hasher = Sha256::new();
+    hasher.update(fake_ca_der);
+    let pin: [u8; 32] = hasher.finalize().into();
+
+    assert!(should_allow_pinned_loopback_cert(
+        &[b"leaf-der", fake_ca_der],
+        Some("discord.com"),
+        &pin
+    ));
+    assert!(should_allow_pinned_loopback_cert(
+        &[fake_ca_der],
+        Some("gateway.discord.gg"),
+        &pin
+    ));
+    assert!(!should_allow_pinned_loopback_cert(
+        &[fake_ca_der],
+        Some("example.com"),
+        &pin
+    ));
+    assert!(!should_allow_pinned_loopback_cert(
+        &[b"wrong-ca"],
+        Some("discord.com"),
+        &pin
+    ));
+    assert!(!should_allow_pinned_loopback_cert(
+        &[fake_ca_der],
+        Some("sentry.discord.com"),
+        &pin
+    ));
+
+    let launcher = Path::new(r"C:\Sunrise\sunrise-launcher.exe");
+    match classify_process_launch(
+        Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
+        Some(r#""Discord.exe" --start-minimized"#),
+        Some(launcher),
+        true,
+    ) {
+        ProcessLaunchDecision::BounceThroughLauncher {
+            launcher_exe,
+            command_line,
+        } => {
+            assert_eq!(launcher_exe, launcher);
+            assert!(command_line.contains(r#"--exe "C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe""#));
+            assert!(command_line.contains("-- --start-minimized"));
+        }
+        other => panic!("expected BounceThroughLauncher, got {other:?}"),
+    }
+    assert_eq!(
+        classify_process_launch(
+            Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\discord_media.exe"),
+            None,
+            Some(launcher),
+            true,
+        ),
+        ProcessLaunchDecision::PassThrough
+    );
+    assert!(matches!(
+        classify_process_launch(
+            Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord Helper (Crash Handler).exe"),
+            None,
+            Some(launcher),
+            true,
+        ),
+        ProcessLaunchDecision::BlockCrashReporter { .. }
+    ));
+    let crash_env = vec!["CRASH_REPORTER=1".to_owned(), "CRASH_PARENT=1234".to_owned()];
+    assert!(has_crash_reporter_env(&crash_env));
+    assert!(matches!(
+        classify_process_launch_with_env(
+            Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
+            None,
+            &crash_env,
+            Some(launcher),
+            true,
+        ),
+        ProcessLaunchDecision::BlockCrashReporter { .. }
+    ));
+    assert_eq!(
+        classify_process_launch(
+            Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
+            Some(r#""Discord.exe" --start-inactive --multi-instance"#),
+            Some(launcher),
+            true,
+        ),
+        ProcessLaunchDecision::PassThrough
+    );
+
+    assert!(is_blocked_telemetry_url("https://discord.com/api/v9/science"));
+    assert!(is_blocked_telemetry_url("https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/"));
+    assert!(is_blocked_telemetry_url("https://o64374.ingest.sentry.io/api/4505053715759104/minidump/?sentry_key=abc"));
+    assert!(is_blocked_telemetry_url("/api/v9/metrics/v2"));
+    assert!(is_blocked_telemetry_url("/sentry/events"));
+    assert!(is_blocked_telemetry_url("/api/v9/error-reporting"));
+    assert!(is_blocked_telemetry_request("POST", "/api/v9/guilds/1234/analytics/overview", &[]));
+    assert!(!is_blocked_telemetry_request("GET", "/api/v9/guilds/1234/analytics/overview", &[]));
+    assert!(is_blocked_telemetry_request(
+        "POST",
+        "https://discord.com/custom",
+        &[("Sentry-Auth".to_owned(), "Sentry sentry_version=7".to_owned())]
+    ));
+    assert!(!is_blocked_telemetry_url("https://discord.com/api/v9/client-integrity"));
+    assert!(!is_blocked_telemetry_url("https://discord.com/api/v9/channels/123/messages"));
+    assert!(is_crash_reporter_spawn("Discord Helper (Crash Handler).exe", ""));
+    assert!(!is_crash_reporter_spawn("discord_media.exe", "--pipe foo"));
+
+    assert_eq!(unsafe { suppress_sentry_hook_minidump_stub(1, 2, 3, 4) }, 2);
+    let mut dump_sret = [0u64; 4];
+    let ret_ptr = unsafe {
+        suppress_live_minidump_stub(dump_sret.as_mut_ptr() as *mut u8, std::ptr::null(), 0)
+    };
+    assert_eq!(ret_ptr, dump_sret.as_mut_ptr() as *mut u8);
+    assert_eq!(dump_sret[0], u64::MAX);
+
+    static ACTION_NAME_A: &[u8] = b"sunrise::ToggleDrawer";
+    static ACTION_NAME_B: &[u8] = b"sunrise::OpenPicker";
+    unsafe extern "C" fn dummy_action_builder() {}
+    unsafe extern "C" fn ctor_a() -> ActionDescriptor {
+        ActionDescriptor {
+            name_ptr: ACTION_NAME_A.as_ptr(),
+            name_len: ACTION_NAME_A.len(),
+            builder_ptr: dummy_action_builder as *const () as usize,
+            type_id_or_vtable: 0x1111,
+            aliases_ptr: std::ptr::null(),
+            aliases_len: 0,
+        }
+    }
+    unsafe extern "C" fn ctor_b() -> ActionDescriptor {
+        ActionDescriptor {
+            name_ptr: ACTION_NAME_B.as_ptr(),
+            name_len: ACTION_NAME_B.len(),
+            builder_ptr: dummy_action_builder as *const () as usize,
+            type_id_or_vtable: 0x2222,
+            aliases_ptr: std::ptr::null(),
+            aliases_len: 0,
+        }
+    }
+    unsafe extern "C" fn ctor_invalid() -> ActionDescriptor {
+        ActionDescriptor {
+            name_ptr: ACTION_NAME_A.as_ptr(),
+            name_len: ACTION_NAME_A.len(),
+            builder_ptr: 0,
+            type_id_or_vtable: 0,
+            aliases_ptr: std::ptr::null(),
+            aliases_len: 0,
+        }
+    }
+
+    let mut head: *mut ActionListNode = std::ptr::null_mut();
+    let registrar = unsafe { ActionListRegistrar::from_raw_head(&mut head) }.unwrap();
+    assert!(registrar.register_action(ctor_invalid).is_err());
+    registrar.register_action(ctor_a).unwrap();
+    registrar.register_action(ctor_b).unwrap();
+    assert_eq!(registrar.registered_count(), 2);
+    assert!(!head.is_null());
+    let first_ctor_slot = unsafe { (*head).ctor_slot };
+    assert!(!first_ctor_slot.is_null());
+    assert_eq!(unsafe { *first_ctor_slot } as usize, ctor_b as *const () as usize);
+    let walked = unsafe { walk_action_list(&head) };
+    assert_eq!(walked.len(), 2);
+    let names: Vec<String> = walked
+        .iter()
+        .map(|d| {
+            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
+            String::from_utf8_lossy(s).into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["sunrise::OpenPicker", "sunrise::ToggleDrawer"]);
+
+    let _unused: BTreeMap<String, usize> = BTreeMap::new();
+}
+
+#[test]
+fn http_typing_poll_endpoint_rule_detour_zero_leak() {
+    static INNER_DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ALIGN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn mock_inner_drop(ptr: *mut u8) {
+        if !ptr.is_null() {
+            INNER_DROP_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    unsafe extern "C" fn mock_typing_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if !ptr.is_null() {
+            DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+            DEALLOC_BYTES.fetch_add(size, Ordering::AcqRel);
+            DEALLOC_ALIGN.store(align, Ordering::Release);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+
+    let orig_poll_stub: &[u8] = &[
+        0xC6, 0x41, 0x20, 0x03,
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0xC3,
+    ];
+    let slab = ExecutableSlab::allocate(orig_poll_stub).expect("alloc typing poll stub");
+    let poll_fn: HttpTypingPollFn = unsafe { std::mem::transmute(slab.address()) };
+
+    let hook = unsafe {
+        HttpTypingPollHook::install_at_va(
+            slab.address(),
+            Some(mock_typing_dealloc as *const () as usize),
+        )
+    }
+    .expect("install http_typing_poll detour");
+    assert!(hook.is_installed());
+
+    let vtable: [usize; 3] = [mock_inner_drop as *const () as usize, 64, 8];
+
+    INNER_DROP_CALLS.store(0, Ordering::Release);
+    DEALLOC_CALLS.store(0, Ordering::Release);
+    DEALLOC_BYTES.store(0, Ordering::Release);
+    reset_suppressed_endpoint_count();
+    clear_all_endpoint_rules();
+    assert!(!is_typing_drop_fast_path_active());
+    assert!(!should_drop_endpoint("POST", "/channels/99/typing"));
+
+    let mut fut_disabled = [0u64; 8];
+    let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+    let p_disabled = unsafe { std::alloc::alloc_zeroed(layout) };
+    fut_disabled[0] = p_disabled as u64;
+    fut_disabled[1] = vtable.as_ptr() as u64;
+    fut_disabled[2] = 99;
+    fut_disabled[4] = 0;
+
+    let res_disabled = unsafe { poll_fn(fut_disabled.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+    assert_eq!(res_disabled, 1);
+    assert_eq!(fut_disabled[4] as u8, 3);
+    assert_eq!(INNER_DROP_CALLS.load(Ordering::Acquire), 0);
+    assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
+    assert_eq!(suppressed_endpoint_count(), 0);
+    unsafe { std::alloc::dealloc(p_disabled, layout) };
+
+    upsert_endpoint_rule(EndpointRuleSpec {
+        rule_id: "suppress-typing".to_owned(),
+        plugin_id: "test-plugin".to_owned(),
+        method: "POST".to_owned(),
+        path_pattern: "/channels/*/typing".to_owned(),
+        action: EndpointRuleAction::Drop,
+    });
+    assert!(is_typing_drop_fast_path_active());
+    assert!(should_drop_endpoint("POST", "/channels/99/typing"));
+    assert!(should_drop_endpoint("POST", "/api/v9/channels/99/typing"));
+    assert!(!should_drop_endpoint("GET", "/channels/99/typing"));
+
+    let mut fut_suppressed = [0u64; 8];
+    let p_suppressed = unsafe { std::alloc::alloc_zeroed(layout) };
+    fut_suppressed[0] = p_suppressed as u64;
+    fut_suppressed[1] = vtable.as_ptr() as u64;
+    fut_suppressed[2] = 99;
+    fut_suppressed[4] = 0;
+
+    let res_suppressed =
+        unsafe { poll_fn(fut_suppressed.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+    assert_eq!(res_suppressed, 0);
+    assert_eq!(fut_suppressed[4] as u8, 1);
+    assert_eq!(INNER_DROP_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(DEALLOC_BYTES.load(Ordering::Acquire), 64);
+    assert_eq!(DEALLOC_ALIGN.load(Ordering::Acquire), 8);
+    assert_eq!(suppressed_endpoint_count(), 1);
+
+    let mut fut_inflight = [0u64; 8];
+    fut_inflight[2] = 99;
+    fut_inflight[4] = 3;
+    let res_inflight =
+        unsafe { poll_fn(fut_inflight.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+    assert_eq!(res_inflight, 1);
+    assert_eq!(INNER_DROP_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(suppressed_endpoint_count(), 1);
+
+    upsert_endpoint_rule(EndpointRuleSpec {
+        rule_id: "allow-ch-42".to_owned(),
+        plugin_id: "test-plugin".to_owned(),
+        method: "POST".to_owned(),
+        path_pattern: "/channels/42/typing".to_owned(),
+        action: EndpointRuleAction::Pass,
+    });
+    assert!(is_typing_drop_fast_path_active());
+    assert!(!should_drop_endpoint("POST", "/channels/42/typing"));
+    assert!(should_drop_endpoint("POST", "/channels/99/typing"));
+
+    let mut fut_allowed = [0u64; 8];
+    let p_allowed = unsafe { std::alloc::alloc_zeroed(layout) };
+    fut_allowed[0] = p_allowed as u64;
+    fut_allowed[1] = vtable.as_ptr() as u64;
+    fut_allowed[2] = 42;
+    fut_allowed[4] = 0;
+    let res_allowed = unsafe { poll_fn(fut_allowed.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+    assert_eq!(res_allowed, 1);
+    assert_eq!(fut_allowed[4] as u8, 3);
+    assert_eq!(suppressed_endpoint_count(), 1);
+    unsafe { std::alloc::dealloc(p_allowed, layout) };
+
+    let mut fut_other = [0u64; 8];
+    let p_other = unsafe { std::alloc::alloc_zeroed(layout) };
+    fut_other[0] = p_other as u64;
+    fut_other[1] = vtable.as_ptr() as u64;
+    fut_other[2] = 777;
+    fut_other[4] = 0;
+    let res_other = unsafe { poll_fn(fut_other.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+    assert_eq!(res_other, 0);
+    assert_eq!(fut_other[4] as u8, 1);
+    assert_eq!(INNER_DROP_CALLS.load(Ordering::Acquire), 2);
+    assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 2);
+    assert_eq!(suppressed_endpoint_count(), 2);
+
+    assert_eq!(clear_plugin_endpoint_rules("test-plugin"), 2);
+    assert!(!is_typing_drop_fast_path_active());
+    assert!(list_endpoint_rules().is_empty());
+    drop(hook);
+}

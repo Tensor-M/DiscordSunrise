@@ -1,0 +1,347 @@
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+pub const PHOENIX_COMPOSITE_ASSET_LOAD_RVA: u32 = 0x0B4B_7D30;
+pub const PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE: [u8; 16] = [
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00,
+];
+
+pub const COW_OPTION_NONE_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFE;
+pub const COW_OPTION_BORROWED_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+pub const SUNRISE_ICON_ASSET_PATH: &str = "icons/sunrise.svg";
+pub const SUNRISE_ICON_ALIAS_ID: u16 = 466;
+pub const SUNRISE_ICON_ALIAS_DEFAULT_PATH: &str = "icons/PaymentTypeEpsUberweisung.svg";
+pub const SUNRISE_ICON_ALIAS_SECONDARY_PATH: &str = "icons/PaymentTypeGiropay.svg";
+pub static SUNRISE_ICON_SVG_BYTES: &[u8] = include_bytes!("../../../assets/sunrise-icon.svg");
+
+const MIN_VALID_USER_PTR: usize = 0x10000;
+const MAX_ASSET_PATH_LEN: usize = 512;
+
+pub type FnCompositeAssetLoad = unsafe extern "C" fn(
+    out: *mut [u64; 3],
+    self_ptr: *const u8,
+    path_ptr: *const u8,
+    path_len: usize,
+) -> *mut [u64; 3];
+
+struct PinnedAssetRegistry {
+    by_path: FxHashMap<String, &'static [u8]>,
+    plugin_paths: FxHashMap<String, Vec<String>>,
+    icon_alias_path: Option<String>,
+    arena: Vec<Box<[u8]>>,
+}
+
+impl PinnedAssetRegistry {
+    fn new() -> Self {
+        let mut by_path = FxHashMap::default();
+        by_path.insert(SUNRISE_ICON_ASSET_PATH.to_owned(), SUNRISE_ICON_SVG_BYTES);
+        by_path.insert(
+            SUNRISE_ICON_ALIAS_DEFAULT_PATH.to_owned(),
+            SUNRISE_ICON_SVG_BYTES,
+        );
+        Self {
+            by_path,
+            plugin_paths: FxHashMap::default(),
+            icon_alias_path: Some(SUNRISE_ICON_ALIAS_DEFAULT_PATH.to_owned()),
+            arena: Vec::new(),
+        }
+    }
+
+    fn insert_owned(&mut self, plugin_id: Option<&str>, path: String, bytes: Vec<u8>) -> &'static [u8] {
+        let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let slice_ref: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(boxed.as_ptr(), boxed.len()) };
+        self.arena.push(boxed);
+        self.by_path.insert(path.clone(), slice_ref);
+        let owner = plugin_id
+            .map(str::to_owned)
+            .or_else(|| infer_plugin_id_from_asset_path(&path));
+        if let Some(pid) = owner {
+            let entry = self.plugin_paths.entry(pid).or_default();
+            if !entry.iter().any(|existing| existing == &path) {
+                entry.push(path);
+            }
+        }
+        slice_ref
+    }
+
+    fn insert_static(&mut self, path: String, bytes: &'static [u8]) {
+        self.by_path.insert(path, bytes);
+    }
+
+    fn remove_plugin(&mut self, plugin_id: &str) -> usize {
+        let Some(paths) = self.plugin_paths.remove(plugin_id) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for path in paths {
+            if path != SUNRISE_ICON_ASSET_PATH
+                && self.icon_alias_path.as_deref() != Some(path.as_str())
+                && self.by_path.remove(&path).is_some()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn set_sunrise_icon_alias(&mut self, alias_path: Option<String>) {
+        if let Some(old) = self.icon_alias_path.take() {
+            if old != SUNRISE_ICON_ASSET_PATH {
+                self.by_path.remove(&old);
+            }
+        }
+        if let Some(alias) = alias_path {
+            if !alias.is_empty() {
+                self.by_path.insert(alias.clone(), SUNRISE_ICON_SVG_BYTES);
+                self.icon_alias_path = Some(alias);
+            }
+        }
+    }
+
+    fn lookup(&self, path: &str) -> Option<&'static [u8]> {
+        self.by_path.get(path).copied()
+    }
+}
+
+fn infer_plugin_id_from_asset_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("sunrise/icons/")?;
+    let (pid, _) = rest.split_once('/')?;
+    if pid.is_empty() {
+        None
+    } else {
+        Some(pid.to_owned())
+    }
+}
+
+pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.starts_with("sunrise/") || trimmed.starts_with("icons/") {
+        return trimmed.to_owned();
+    }
+    let clean = trimmed.trim_start_matches('/').trim_end_matches(".svg");
+    format!("sunrise/icons/{plugin_id}/{clean}.svg")
+}
+
+static ASSET_REGISTRY: OnceLock<RwLock<PinnedAssetRegistry>> = OnceLock::new();
+static ORIG_COMPOSITE_ASSET_LOAD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ASSET_HOOK_ACTIVE: AtomicBool = AtomicBool::new(true);
+static ASSET_INTERCEPT_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn registry() -> &'static RwLock<PinnedAssetRegistry> {
+    ASSET_REGISTRY.get_or_init(|| RwLock::new(PinnedAssetRegistry::new()))
+}
+
+pub fn composite_asset_load_hook_target() -> *const c_void {
+    sunrise_composite_asset_load_detour as *const c_void
+}
+
+pub fn install_composite_asset_load_orig_ptr(orig: *mut c_void) {
+    if !orig.is_null() {
+        ORIG_COMPOSITE_ASSET_LOAD.store(orig, Ordering::Release);
+    }
+}
+
+pub fn is_composite_asset_hook_installed() -> bool {
+    !ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire).is_null()
+        && ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_asset_hook_active(active: bool) {
+    ASSET_HOOK_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn is_asset_hook_active() -> bool {
+    ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn asset_intercept_hits() -> u64 {
+    ASSET_INTERCEPT_HITS.load(Ordering::Relaxed)
+}
+
+pub fn register_custom_asset(path: impl Into<String>, bytes: Vec<u8>) -> &'static [u8] {
+    registry().write().insert_owned(None, path.into(), bytes)
+}
+
+pub fn register_plugin_svg_asset(
+    plugin_id: &str,
+    name_or_path: &str,
+    bytes: Vec<u8>,
+) -> (String, &'static [u8]) {
+    let normalized = normalize_plugin_svg_asset_path(plugin_id, name_or_path);
+    let pinned = registry()
+        .write()
+        .insert_owned(Some(plugin_id), normalized.clone(), bytes);
+    (normalized, pinned)
+}
+
+pub fn unregister_plugin_assets(plugin_id: &str) -> usize {
+    registry().write().remove_plugin(plugin_id)
+}
+
+pub fn register_static_asset(path: impl Into<String>, bytes: &'static [u8]) {
+    registry().write().insert_static(path.into(), bytes);
+}
+
+pub fn set_sunrise_icon_alias_path(alias_path: Option<String>) {
+    registry().write().set_sunrise_icon_alias(alias_path);
+}
+
+pub const MAX_ROTATED_SVG_ANGLE_DEG: i16 = 14;
+
+pub fn quantize_svg_angle_deg(angle_deg: f32) -> i16 {
+    if !angle_deg.is_finite() {
+        return 0;
+    }
+    let rounded = angle_deg.round() as i16;
+    rounded.clamp(-MAX_ROTATED_SVG_ANGLE_DEG, MAX_ROTATED_SVG_ANGLE_DEG)
+}
+
+fn parse_svg_viewbox_center(open_tag: &str) -> (f32, f32) {
+    let lower = open_tag.to_ascii_lowercase();
+    let Some(idx) = lower.find("viewbox") else {
+        return (12.0, 12.0);
+    };
+    let rest = &open_tag[idx + 7..];
+    let Some(q_start) = rest.find(['"', '\'']) else {
+        return (12.0, 12.0);
+    };
+    let quote = rest.as_bytes()[q_start] as char;
+    let after = &rest[q_start + 1..];
+    let Some(q_end) = after.find(quote) else {
+        return (12.0, 12.0);
+    };
+    let nums: Vec<f32> = after[..q_end]
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        (nums[0] + nums[2] * 0.5, nums[1] + nums[3] * 0.5)
+    } else {
+        (12.0, 12.0)
+    }
+}
+
+pub fn wrap_svg_with_center_rotation(svg_bytes: &[u8], angle_deg: i16) -> Option<Vec<u8>> {
+    let clamped = angle_deg.clamp(-MAX_ROTATED_SVG_ANGLE_DEG, MAX_ROTATED_SVG_ANGLE_DEG);
+    if clamped == 0 {
+        return Some(svg_bytes.to_vec());
+    }
+    let src = std::str::from_utf8(svg_bytes).ok()?;
+    let svg_open_idx = src.find("<svg")?;
+    let open_end_rel = src[svg_open_idx..].find('>')?;
+    let open_end = svg_open_idx + open_end_rel;
+    let close_idx = src.rfind("</svg>")?;
+    if close_idx <= open_end {
+        return None;
+    }
+    let open_tag = &src[svg_open_idx..=open_end];
+    let (cx, cy) = parse_svg_viewbox_center(open_tag);
+    let safe_scale = 1.0 - 0.06 * (clamped.abs() as f32 / MAX_ROTATED_SVG_ANGLE_DEG as f32);
+    let mut out = String::with_capacity(src.len() + 112);
+    out.push_str(&src[..=open_end]);
+    out.push_str(&format!(
+        "<g transform=\"translate({cx:.2} {cy:.2}) rotate({clamped}) scale({safe_scale:.4}) translate({nx:.2} {ny:.2})\">",
+        nx = -cx,
+        ny = -cy,
+    ));
+    out.push_str(&src[open_end + 1..close_idx]);
+    out.push_str("</g>");
+    out.push_str(&src[close_idx..]);
+    Some(out.into_bytes())
+}
+
+pub fn resolve_rotated_svg_asset(base_path: &str, angle_deg: i16) -> String {
+    let clamped = angle_deg.clamp(-MAX_ROTATED_SVG_ANGLE_DEG, MAX_ROTATED_SVG_ANGLE_DEG);
+    if clamped == 0 || base_path.is_empty() {
+        return base_path.to_owned();
+    }
+    let rotated_path = format!("{base_path}#rot={clamped}");
+    if registry().read().lookup(&rotated_path).is_some() {
+        return rotated_path;
+    }
+    let Some(base_bytes) = lookup_custom_asset(base_path) else {
+        return base_path.to_owned();
+    };
+    let Some(rotated_bytes) = wrap_svg_with_center_rotation(base_bytes, clamped) else {
+        return base_path.to_owned();
+    };
+    let owner = infer_plugin_id_from_asset_path(base_path);
+    registry()
+        .write()
+        .insert_owned(owner.as_deref(), rotated_path.clone(), rotated_bytes);
+    rotated_path
+}
+
+pub fn lookup_custom_asset(path: &str) -> Option<&'static [u8]> {
+    if path == SUNRISE_ICON_ASSET_PATH {
+        return Some(SUNRISE_ICON_SVG_BYTES);
+    }
+    registry().read().lookup(path)
+}
+
+pub unsafe fn verify_composite_asset_load_prologue(module_base: usize) -> bool {
+    if module_base < MIN_VALID_USER_PTR {
+        return false;
+    }
+    let addr = module_base.saturating_add(PHOENIX_COMPOSITE_ASSET_LOAD_RVA as usize);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            addr as *const u8,
+            PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE.len(),
+        )
+    };
+    bytes == PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE
+}
+
+pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
+    out: *mut [u64; 3],
+    self_ptr: *const u8,
+    path_ptr: *const u8,
+    path_len: usize,
+) -> *mut [u64; 3] {
+    if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
+        && !out.is_null()
+        && (path_ptr as usize) >= MIN_VALID_USER_PTR
+        && path_len > 0
+        && path_len <= MAX_ASSET_PATH_LEN
+    {
+        let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+        if let Ok(path_str) = std::str::from_utf8(raw) {
+            let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
+                Some(SUNRISE_ICON_SVG_BYTES)
+            } else if path_str.starts_with("sunrise/") || path_str.starts_with("icons/") {
+                registry().try_read().and_then(|g| g.lookup(path_str))
+            } else {
+                None
+            };
+            if let Some(bytes) = matched {
+                unsafe {
+                    (*out)[0] = COW_OPTION_BORROWED_TAG;
+                    (*out)[1] = bytes.as_ptr() as u64;
+                    (*out)[2] = bytes.len() as u64;
+                }
+                ASSET_INTERCEPT_HITS.fetch_add(1, Ordering::Relaxed);
+                return out;
+            }
+        }
+    }
+    let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
+    if !orig_raw.is_null() {
+        let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
+        return unsafe { orig(out, self_ptr, path_ptr, path_len) };
+    }
+    if !out.is_null() {
+        unsafe {
+            (*out)[0] = COW_OPTION_NONE_TAG;
+            (*out)[1] = 0;
+            (*out)[2] = 0;
+        }
+    }
+    out
+}

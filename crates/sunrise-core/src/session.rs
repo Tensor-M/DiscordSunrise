@@ -1,0 +1,2075 @@
+use parking_lot::{Mutex, RwLock};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use sunrise_abi::{
+    BootPhase, BootStage, CommandResult, GatewayEvent, GatewayInterceptOutcome, HandlerId,
+    HostBridge, LayerOrder, LocatorTable, PluginManifest, PluginPermission, PluginSettingDef,
+    RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
+    StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
+};
+use sunrise_css::{
+    CompileOptions, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
+    import_legacy_theme,
+};
+use sunrise_data::{
+    DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport, LoopbackProxy,
+    LoopbackProxyConfig, MarketplaceClient, MarketplaceConfig, MarketplaceEntry,
+    MarketplaceEntryPatch, MarketplaceSource, ReportReason, ReportSubmissionOutcome,
+    RestHookOutcome, RestResponseHookOutcome, RestTransport, UpstreamOverride,
+};
+use sunrise_gpui::FrameStepOutput;
+use sunrise_gpui::chatbar::register_chatbar_click_callback;
+use sunrise_gpui::drawer::{
+    DiagnosticsSnapshot, DrawerCommand, DrawerPluginEntry, DrawerThemeEntry,
+};
+use sunrise_gpui::native_settings::{
+    NativeAuthorBadge, NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
+    NativeSettingsAction, NativeSettingsPageSnapshot, NativeThemeRow, invalidate_phoenix_window,
+    register_native_settings_action_callback, set_settings_error_banner,
+    update_native_settings_snapshot,
+};
+use sunrise_gpui::prepaint::register_plugin_click_callback;
+use sunrise_gpui::slots::BoundsTreeSnapshot;
+use sunrise_gpui::splicer::PhoenixHostOps;
+use sunrise_hooks::should_drop_endpoint;
+use sunrise_hooks::telemetry_guard::{
+    blocked_telemetry_count, is_telemetry_guard_enabled,
+};
+use sunrise_runtime::{
+    ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
+    SlotEvalResult, SunriseRuntime, WasmHostConfig,
+};
+
+use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
+use crate::error::CoreError;
+
+#[derive(Debug, Clone, Deserialize)]
+struct DistManifestEntry {
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    subscribed_events: Vec<String>,
+    entry: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedThemeInfo {
+    pub id: String,
+    pub name: String,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub is_legacy: bool,
+    pub rule_count: usize,
+    pub has_wallpaper: bool,
+    pub diagnostics: Vec<ThemeImportDiagnostic>,
+}
+
+pub struct SunriseSessionConfig {
+    pub data_dir: PathBuf,
+    pub plugins_dist_dir: Option<PathBuf>,
+    pub wasm_plugins_dir: Option<PathBuf>,
+    pub themes_dir: Option<PathBuf>,
+    pub marketplace_dir: Option<PathBuf>,
+    pub locators: LocatorTable,
+    pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
+    pub rest_transport: Option<Arc<dyn RestTransport>>,
+    pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    pub rpc: Option<Arc<IpcRpcClient>>,
+    pub enable_loopback_proxy: bool,
+    pub upstream_override: Option<UpstreamOverride>,
+    pub sandbox_mode: bool,
+    pub telemetry_blocker_enabled: bool,
+    pub live_gateway_replay: bool,
+    pub boot_stage: BootStage,
+    pub build_version: String,
+}
+
+impl SunriseSessionConfig {
+    pub fn headless(data_dir: impl Into<PathBuf>) -> Self {
+        let mut locators = LocatorTable::default();
+        locators.set_caps(sunrise_abi::SunriseCaps::all());
+        Self {
+            data_dir: data_dir.into(),
+            plugins_dist_dir: None,
+            wasm_plugins_dir: None,
+            themes_dir: None,
+            marketplace_dir: None,
+            locators,
+            host_ops: None,
+            rest_transport: None,
+            external_fetch: None,
+            rpc: Some(Arc::new(IpcRpcClient::mock().0)),
+            enable_loopback_proxy: false,
+            upstream_override: None,
+            sandbox_mode: true,
+            telemetry_blocker_enabled: true,
+            live_gateway_replay: false,
+            boot_stage: BootStage::NormalBoot,
+            build_version: "2.0.101989".to_owned(),
+        }
+    }
+}
+
+const CONFIG_DISABLED_PLUGINS: &str = "_sunrise_disabled_plugins";
+const CONFIG_ENABLED_THEMES: &str = "_sunrise_enabled_themes";
+
+#[derive(Debug, Clone)]
+struct LoadedPluginSource {
+    path: PathBuf,
+    manifest: PluginManifest,
+    is_wasm: bool,
+    wasm_scopes: Vec<String>,
+}
+
+pub struct SunriseCoreSession {
+    data_dir: PathBuf,
+    bridge: Arc<SunriseHostBridge>,
+    runtime: Arc<SunriseRuntime>,
+    marketplace: Arc<MarketplaceClient>,
+    marketplace_status: RwLock<String>,
+    plugin_categories: RwLock<BTreeMap<String, String>>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    proxy: Mutex<Option<LoopbackProxy>>,
+    ephemeral_ca: Option<Arc<EphemeralCa>>,
+    stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
+    loaded_manifests: RwLock<Vec<PluginManifest>>,
+    loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
+    plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
+    boot_stage: BootStage,
+    build_version: String,
+}
+
+struct DefaultExternalFetchHandler {
+    telemetry_blocker: Arc<sunrise_data::TelemetryBlocker>,
+}
+
+impl ExternalFetchHandler for DefaultExternalFetchHandler {
+    fn fetch(
+        &self,
+        _plugin_id: &str,
+        url: &str,
+        _options_json: Option<&str>,
+    ) -> Result<String, sunrise_runtime::RuntimeError> {
+        let host = url
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| url.trim().strip_prefix("http://"))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|hp| hp.split(':').next());
+        if let Some(h) = host {
+            if self.telemetry_blocker.check_connect_host(h).is_some() {
+                return Ok(r#"{"status":403,"headers":{"x-sunrise-blocked":"telemetry"},"body":""}"#.to_owned());
+            }
+        }
+        Ok(r#"{"status":503,"headers":{},"body":""}"#.to_owned())
+    }
+}
+
+impl SunriseCoreSession {
+    pub fn new(config: SunriseSessionConfig) -> Result<Arc<Self>, CoreError> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("sunrise-async")
+                .enable_all()
+                .build()?,
+        );
+
+        let rest_transport = match config.rest_transport {
+            Some(t) => Some(t),
+            None if !config.sandbox_mode => HttpRestTransport::discord_https(tokio_rt.handle().clone())
+                .ok()
+                .map(|t| Arc::new(t) as Arc<dyn RestTransport>),
+            None => None,
+        };
+
+        let rpc = config.rpc.unwrap_or_else(|| {
+            if config.sandbox_mode {
+                Arc::new(IpcRpcClient::mock().0)
+            } else {
+                Arc::new(IpcRpcClient::auto())
+            }
+        });
+
+        let bridge_cfg = SunriseBridgeConfig {
+            data_dir: config.data_dir.clone(),
+            kv_quota_bytes: DEFAULT_PLUGIN_QUOTA_BYTES,
+            locators: config.locators,
+            host_ops: config.host_ops,
+            rest_transport,
+            rpc: Some(rpc.clone()),
+            live_gateway_replay: config.live_gateway_replay,
+            telemetry_blocker_enabled: config.telemetry_blocker_enabled,
+        };
+        let bridge = Arc::new(SunriseHostBridge::new(bridge_cfg)?);
+
+        let runtime_cfg = RuntimeConfig {
+            js: JsHostConfig::default(),
+            wasm: WasmHostConfig {
+                cache_dir: Some(config.data_dir.join("wasm-cache")),
+                ..WasmHostConfig::default()
+            },
+        };
+        let external_fetch: Option<Arc<dyn ExternalFetchHandler>> =
+            Some(config.external_fetch.unwrap_or_else(|| {
+                Arc::new(DefaultExternalFetchHandler {
+                    telemetry_blocker: bridge.telemetry_blocker().clone(),
+                })
+            }));
+        let runtime = Arc::new(SunriseRuntime::new(
+            runtime_cfg,
+            bridge.clone() as Arc<dyn HostBridge>,
+            rpc,
+            external_fetch,
+        )?);
+        bridge.attach_runtime_meta(runtime.meta().clone());
+
+        let rt_for_gw: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
+        bridge.gateway_pipeline().register_inbound_fn(
+            "sunrise-runtime",
+            0,
+            EventPredicate::allow_all_including_high_frequency(),
+            move |event| {
+                let Some(rt) = rt_for_gw.upgrade() else {
+                    return GatewayInterceptOutcome::Pass;
+                };
+                match rt.dispatch_gateway_event(event) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(error = %err, event = %event.name, "gateway plugin dispatch failed");
+                        GatewayInterceptOutcome::Pass
+                    }
+                }
+            },
+        );
+
+        let rt_for_rest_req: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
+        bridge
+            .rest_pipeline()
+            .register_request_hook("sunrise-runtime", move |_caller, req| {
+                if should_drop_endpoint(req.method.as_str(), &req.path) {
+                    return RestHookOutcome::Cancel(RestResponse {
+                        status: 204,
+                        headers: BTreeMap::from([(
+                            "x-sunrise-cancelled".to_owned(),
+                            "endpoint-rule".to_owned(),
+                        )]),
+                        body: String::new(),
+                    });
+                }
+                let Some(rt) = rt_for_rest_req.upgrade() else {
+                    return RestHookOutcome::Pass;
+                };
+                match rt.dispatch_rest_request(req) {
+                    Ok(None) => RestHookOutcome::Cancel(RestResponse {
+                        status: 204,
+                        headers: BTreeMap::from([(
+                            "x-sunrise-cancelled".to_owned(),
+                            "plugin".to_owned(),
+                        )]),
+                        body: String::new(),
+                    }),
+                    Ok(Some(next)) if next != *req => RestHookOutcome::MutateRequest(next),
+                    Ok(Some(_)) => RestHookOutcome::Pass,
+                    Err(err) => {
+                        tracing::warn!(error = %err, path = %req.path, "rest request hook failed");
+                        RestHookOutcome::Pass
+                    }
+                }
+            });
+
+        let rt_for_rest_resp: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
+        bridge
+            .rest_pipeline()
+            .register_response_hook("sunrise-runtime", move |_caller, req, resp| {
+                let Some(rt) = rt_for_rest_resp.upgrade() else {
+                    return RestResponseHookOutcome::Pass;
+                };
+                match rt.dispatch_rest_response(req, resp) {
+                    Ok(next) if next != *resp => RestResponseHookOutcome::MutateResponse(next),
+                    Ok(_) => RestResponseHookOutcome::Pass,
+                    Err(err) => {
+                        tracing::warn!(error = %err, path = %req.path, "rest response hook failed");
+                        RestResponseHookOutcome::Pass
+                    }
+                }
+            });
+
+        let (ephemeral_ca, proxy) = if config.enable_loopback_proxy {
+            let ca = Arc::new(EphemeralCa::generate()?);
+            let mut proxy_cfg = LoopbackProxyConfig::new(
+                ca.clone(),
+                bridge.gateway_pipeline().clone(),
+                bridge.rest_pipeline().clone(),
+                bridge.rate_limits().clone(),
+            )?
+            .with_shadow_store(bridge.shadow_store().clone());
+            if let Some(upstream) = config.upstream_override {
+                proxy_cfg = proxy_cfg.with_upstream_override(upstream);
+            }
+            let started = tokio_rt.block_on(LoopbackProxy::start(proxy_cfg))?;
+            (Some(ca), Some(started))
+        } else {
+            (None, None)
+        };
+
+        let mut mp_cfg = MarketplaceConfig::new(&config.data_dir);
+        if let Some(mp_dir) = config.marketplace_dir.clone() {
+            mp_cfg.local_catalog_dir = Some(mp_dir);
+        }
+        let marketplace = Arc::new(MarketplaceClient::with_runtime(
+            mp_cfg,
+            tokio_rt.handle().clone(),
+        )?);
+        let _ = marketplace.ensure_developer_identity(Some("Local Developer".to_owned()));
+        ensure_local_sample_owned_entry(&marketplace, &config.data_dir);
+        let initial_mp_status = match marketplace.load_index() {
+            Ok(idx) => format!(
+                "{} • {} packages",
+                marketplace_source_label(marketplace.last_source()),
+                idx.plugins.len()
+            ),
+            Err(_) => "Catalog unavailable".to_owned(),
+        };
+
+        let session = Arc::new(Self {
+            data_dir: config.data_dir,
+            bridge,
+            runtime,
+            marketplace,
+            marketplace_status: RwLock::new(initial_mp_status),
+            plugin_categories: RwLock::new(BTreeMap::new()),
+            tokio_rt,
+            proxy: Mutex::new(proxy),
+            ephemeral_ca,
+            stylesheet_watcher: Mutex::new(None),
+            loaded_manifests: RwLock::new(Vec::new()),
+            loaded_themes: RwLock::new(Vec::new()),
+            plugin_sources: RwLock::new(BTreeMap::new()),
+            boot_stage: config.boot_stage,
+            build_version: config.build_version,
+        });
+
+        if let Some(dist_dir) = config.plugins_dist_dir {
+            if dist_dir.join("manifest.json").is_file() {
+                let _ = session.load_plugins_from_dist(&dist_dir)?;
+            }
+        }
+        let _ = session.load_installed_marketplace_plugins();
+        if let Some(wasm_dir) = config.wasm_plugins_dir {
+            let _ = session.load_wasm_plugins_from_dir(&wasm_dir);
+        }
+        if let Some(themes_dir) = config.themes_dir {
+            let _ = session.load_themes_from_dir(&themes_dir, false);
+        }
+
+        session.refresh_drawer_diagnostics(BootPhase::RuntimeBoot, 0);
+        Ok(session)
+    }
+
+    pub fn marketplace(&self) -> &Arc<MarketplaceClient> {
+        &self.marketplace
+    }
+
+    pub fn marketplace_status(&self) -> String {
+        self.marketplace_status.read().clone()
+    }
+
+    pub fn refresh_marketplace(&self) -> Result<usize, CoreError> {
+        ensure_local_sample_owned_entry(&self.marketplace, &self.data_dir);
+        match self.marketplace.load_index() {
+            Ok(idx) => {
+                let count = idx.plugins.len();
+                *self.marketplace_status.write() = format!(
+                    "{} • {} packages",
+                    marketplace_source_label(self.marketplace.last_source()),
+                    count
+                );
+                self.sync_native_settings_snapshot();
+                Ok(count)
+            }
+            Err(err) => {
+                *self.marketplace_status.write() = format!("Refresh failed: {err}");
+                self.sync_native_settings_snapshot();
+                Err(err.into())
+            }
+        }
+    }
+
+    pub fn load_installed_marketplace_plugins(&self) -> Result<Vec<String>, CoreError> {
+        let records = self.marketplace.list_installed()?;
+        let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        let mut loaded_ids = Vec::new();
+        for rec in records {
+            let dir = PathBuf::from(&rec.installed_dir);
+            let manifest_path = dir.join("manifest.json");
+            let entry_path = if dir.join(&rec.entry).is_file() {
+                dir.join(&rec.entry)
+            } else {
+                dir.join(format!("{}.js", rec.id))
+            };
+            if !manifest_path.is_file() || !entry_path.is_file() {
+                continue;
+            }
+            let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_str::<DistManifestEntry>(&raw_manifest) else {
+                continue;
+            };
+            let Ok(source) = std::fs::read_to_string(&entry_path) else {
+                continue;
+            };
+            let category = entry
+                .category
+                .clone()
+                .or_else(|| self.lookup_catalog_category(&entry.id))
+                .unwrap_or_else(|| infer_plugin_category(&entry.id).to_owned());
+            self.plugin_categories
+                .write()
+                .insert(entry.id.clone(), category);
+            let permissions = parse_permission_names(&entry.permissions);
+            let manifest = PluginManifest {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                description: entry.description.clone(),
+                authors: entry.authors.clone(),
+                entry: entry.entry.clone(),
+                builtin: false,
+                is_wasm: false,
+                permissions,
+                subscribed_events: entry.subscribed_events.clone(),
+            };
+            self.plugin_sources.write().insert(
+                manifest.id.clone(),
+                LoadedPluginSource {
+                    path: entry_path.clone(),
+                    manifest: manifest.clone(),
+                    is_wasm: false,
+                    wasm_scopes: Vec::new(),
+                },
+            );
+            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let (enabled, settings_defs, settings_values) = if is_disabled {
+                (false, Vec::new(), BTreeMap::new())
+            } else {
+                let mut broker = PermissionBroker::from_manifest(&manifest);
+                if permissions.contains(PluginPermission::REST_SEND) {
+                    broker = broker.with_rest_write(true);
+                }
+                if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
+                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                        Ok(b) => broker = b,
+                        Err(err) => {
+                            tracing::warn!(plugin = %manifest.id, error = %err, "marketplace plugin allowlist failed");
+                            continue;
+                        }
+                    }
+                }
+                if let Err(err) = self.runtime.load_js_plugin_with_broker(
+                    manifest.clone(),
+                    broker,
+                    &source,
+                    &manifest.entry,
+                ) {
+                    tracing::warn!(plugin = %manifest.id, error = %err, "failed to start installed marketplace plugin");
+                    continue;
+                }
+                let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
+                (true, defs, vals)
+            };
+            {
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                drawer.plugins.retain(|p| p.manifest.id != manifest.id);
+                drawer.plugins.push(DrawerPluginEntry {
+                    manifest: manifest.clone(),
+                    enabled,
+                    settings_defs,
+                    settings_values,
+                });
+            }
+            {
+                let mut list = self.loaded_manifests.write();
+                list.retain(|m| m.id != manifest.id);
+                list.push(manifest);
+            }
+            loaded_ids.push(entry.id);
+        }
+        if !loaded_ids.is_empty() {
+            self.sync_native_settings_snapshot();
+        }
+        Ok(loaded_ids)
+    }
+
+    pub fn install_marketplace_plugin(&self, plugin_id: &str) -> Result<PluginManifest, CoreError> {
+        let pkg = self.marketplace.install(plugin_id)?;
+        let raw_manifest = std::fs::read_to_string(&pkg.manifest_path)?;
+        let entry: DistManifestEntry = serde_json::from_str(&raw_manifest)?;
+        let source = std::fs::read_to_string(&pkg.entry_path)?;
+        let category = entry
+            .category
+            .clone()
+            .or_else(|| self.lookup_catalog_category(&entry.id))
+            .unwrap_or_else(|| infer_plugin_category(&entry.id).to_owned());
+        self.plugin_categories
+            .write()
+            .insert(entry.id.clone(), category);
+
+        let permissions = parse_permission_names(&entry.permissions);
+        let manifest = PluginManifest {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            description: entry.description.clone(),
+            authors: entry.authors.clone(),
+            entry: entry.entry.clone(),
+            builtin: false,
+            is_wasm: false,
+            permissions,
+            subscribed_events: entry.subscribed_events.clone(),
+        };
+        let mut broker = PermissionBroker::from_manifest(&manifest);
+        if permissions.contains(PluginPermission::REST_SEND) {
+            broker = broker.with_rest_write(true);
+        }
+        if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
+            broker = broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id))?;
+        }
+        self.runtime.load_js_plugin_with_broker(
+            manifest.clone(),
+            broker,
+            &source,
+            &manifest.entry,
+        )?;
+        let (settings_defs, settings_values) = self.sync_plugin_settings_from_js(&manifest.id);
+
+        self.plugin_sources.write().insert(
+            manifest.id.clone(),
+            LoadedPluginSource {
+                path: pkg.entry_path,
+                manifest: manifest.clone(),
+                is_wasm: false,
+                wasm_scopes: Vec::new(),
+            },
+        );
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            drawer.plugins.retain(|p| p.manifest.id != manifest.id);
+            drawer.plugins.push(DrawerPluginEntry {
+                manifest: manifest.clone(),
+                enabled: true,
+                settings_defs,
+                settings_values,
+            });
+        }
+        {
+            let mut list = self.loaded_manifests.write();
+            list.retain(|m| m.id != manifest.id);
+            list.push(manifest.clone());
+        }
+        let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        disabled.retain(|d| d != &manifest.id);
+        self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
+        *self.marketplace_status.write() = format!("Installed {} {}", manifest.name, manifest.version);
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
+        Ok(manifest)
+    }
+
+    pub fn uninstall_marketplace_plugin(&self, plugin_id: &str) -> Result<bool, CoreError> {
+        let _ = self.runtime.unload_plugin(plugin_id);
+        let removed = self.marketplace.uninstall(plugin_id)?;
+        self.plugin_sources.write().remove(plugin_id);
+        self.plugin_categories.write().remove(plugin_id);
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            drawer.plugins.retain(|p| p.manifest.id != plugin_id);
+        }
+        {
+            let mut list = self.loaded_manifests.write();
+            list.retain(|m| m.id != plugin_id);
+        }
+        let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        disabled.retain(|d| d != plugin_id);
+        self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
+        *self.marketplace_status.write() = format!("Uninstalled {plugin_id}");
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
+        Ok(removed)
+    }
+
+    pub fn submit_marketplace_report(
+        &self,
+        plugin_id: &str,
+        reason: &str,
+        details: &str,
+    ) -> Result<ReportSubmissionOutcome, CoreError> {
+        let parsed = parse_report_reason(reason);
+        let eff_details = if details.trim().is_empty() {
+            format!("User submitted {} report for {plugin_id}", parsed.as_str())
+        } else {
+            details.to_owned()
+        };
+        let outcome = self
+            .marketplace
+            .submit_report(plugin_id, parsed, &eff_details)?;
+        *self.marketplace_status.write() = match &outcome {
+            ReportSubmissionOutcome::SentRemote { status } => {
+                format!("Report sent for {plugin_id} (HTTP {status})")
+            }
+            ReportSubmissionOutcome::QueuedOffline { .. } => {
+                format!("Report recorded locally for {plugin_id}")
+            }
+        };
+        self.sync_native_settings_snapshot();
+        Ok(outcome)
+    }
+
+    pub fn update_owned_marketplace_listing(
+        &self,
+        plugin_id: &str,
+        description: String,
+        discord_server: Option<String>,
+        readme_markdown: String,
+    ) -> Result<MarketplaceEntry, CoreError> {
+        let patch = MarketplaceEntryPatch {
+            id: plugin_id.to_owned(),
+            name: None,
+            version: None,
+            description: if description.trim().is_empty() {
+                None
+            } else {
+                Some(description)
+            },
+            readme_markdown: if readme_markdown.trim().is_empty() {
+                None
+            } else {
+                Some(readme_markdown)
+            },
+            authors: None,
+            discord_server: Some(discord_server.filter(|s| !s.trim().is_empty())),
+        };
+        let updated = self.marketplace.update_owned_listing(patch)?;
+        *self.marketplace_status.write() = format!("Updated listing for {}", updated.name);
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
+        Ok(updated)
+    }
+
+    fn lookup_catalog_category(&self, plugin_id: &str) -> Option<String> {
+        self.marketplace.cached_index().and_then(|idx| {
+            idx.plugins
+                .iter()
+                .find(|e| e.id == plugin_id)
+                .map(|e| e.category.as_str().to_owned())
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn bridge(&self) -> &Arc<SunriseHostBridge> {
+        &self.bridge
+    }
+
+    pub fn runtime(&self) -> &Arc<SunriseRuntime> {
+        &self.runtime
+    }
+
+    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.tokio_rt.handle().clone()
+    }
+
+    pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {
+        self.proxy.lock().as_ref().map(LoopbackProxy::local_addr)
+    }
+
+    pub fn loopback_proxy_url(&self) -> Option<String> {
+        self.proxy.lock().as_ref().map(LoopbackProxy::proxy_url)
+    }
+
+    pub fn ca_thumbprint_sha256(&self) -> Option<[u8; 32]> {
+        self.ephemeral_ca
+            .as_ref()
+            .map(|ca| ca.ca_thumbprint_sha256())
+    }
+
+    pub fn ephemeral_ca(&self) -> Option<&Arc<EphemeralCa>> {
+        self.ephemeral_ca.as_ref()
+    }
+
+    pub fn loaded_manifests(&self) -> Vec<PluginManifest> {
+        self.loaded_manifests.read().clone()
+    }
+
+    pub fn loaded_themes(&self) -> Vec<LoadedThemeInfo> {
+        self.loaded_themes.read().clone()
+    }
+
+    pub fn load_plugins_from_dist(&self, dist_dir: &Path) -> Result<Vec<String>, CoreError> {
+        let manifest_path = dist_dir.join("manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path)?;
+        let entries: Vec<DistManifestEntry> = serde_json::from_str(&raw)?;
+        let mut loaded_ids = Vec::with_capacity(entries.len());
+
+        let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        for entry in entries {
+            let bundle_path = dist_dir.join(&entry.entry);
+            let source = match std::fs::read_to_string(&bundle_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(plugin = %entry.id, error = %err, "failed to read js plugin bundle");
+                    continue;
+                }
+            };
+            let category = entry
+                .category
+                .clone()
+                .or_else(|| self.lookup_catalog_category(&entry.id))
+                .unwrap_or_else(|| infer_plugin_category(&entry.id).to_owned());
+            self.plugin_categories
+                .write()
+                .insert(entry.id.clone(), category);
+            let permissions = parse_permission_names(&entry.permissions);
+            let manifest = PluginManifest {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                description: entry.description.clone(),
+                authors: entry.authors.clone(),
+                entry: entry.entry.clone(),
+                builtin: true,
+                is_wasm: false,
+                permissions,
+                subscribed_events: entry.subscribed_events.clone(),
+            };
+            self.plugin_sources.write().insert(
+                manifest.id.clone(),
+                LoadedPluginSource {
+                    path: bundle_path.clone(),
+                    manifest: manifest.clone(),
+                    is_wasm: false,
+                    wasm_scopes: Vec::new(),
+                },
+            );
+
+            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let (enabled, settings_defs, settings_values) = if is_disabled {
+                (false, Vec::new(), BTreeMap::new())
+            } else {
+                let mut broker = PermissionBroker::from_manifest(&manifest);
+                if permissions.contains(PluginPermission::REST_SEND) {
+                    broker = broker.with_rest_write(true);
+                }
+                if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
+                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                        Ok(b) => broker = b,
+                        Err(err) => {
+                            tracing::warn!(plugin = %entry.id, error = %err, "failed to configure fetch allowlist");
+                            continue;
+                        }
+                    }
+                }
+                if let Err(err) = self.runtime.load_js_plugin_with_broker(
+                    manifest.clone(),
+                    broker,
+                    &source,
+                    &entry.entry,
+                ) {
+                    tracing::warn!(plugin = %entry.id, error = %err, "failed to start js plugin");
+                    continue;
+                }
+                let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
+                (true, defs, vals)
+            };
+
+            {
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                drawer.plugins.retain(|p| p.manifest.id != manifest.id);
+                drawer.plugins.push(DrawerPluginEntry {
+                    manifest: manifest.clone(),
+                    enabled,
+                    settings_defs,
+                    settings_values,
+                });
+            }
+            {
+                let mut list = self.loaded_manifests.write();
+                list.retain(|m| m.id != manifest.id);
+                list.push(manifest);
+            }
+            loaded_ids.push(entry.id);
+        }
+        self.sync_native_settings_snapshot();
+        Ok(loaded_ids)
+    }
+
+    pub fn sync_plugin_settings_from_js(
+        &self,
+        plugin_id: &str,
+    ) -> (Vec<PluginSettingDef>, BTreeMap<String, serde_json::Value>) {
+        let probe = r#"
+(function() {
+    var p = globalThis.__sunrise_plugin;
+    if (!p || !p.settings || !p.settings.def) return JSON.stringify({ defs: [], values: {} });
+    var defs = [];
+    var values = {};
+    var defMap = p.settings.def;
+    var store = p.settings.store || {};
+    var keys = Object.keys(defMap);
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var d = defMap[k];
+        if (!d) continue;
+        var defVal = d.default !== undefined ? d.default : null;
+        if (defVal === null && Array.isArray(d.options) && d.options.length > 0) {
+            var marked = null;
+            for (var m = 0; m < d.options.length; m++) {
+                if (d.options[m] && d.options[m].default) { marked = d.options[m]; break; }
+            }
+            defVal = (marked || d.options[0]).value;
+        }
+        var val = store[k] !== undefined ? store[k] : defVal;
+        values[k] = val;
+        var choices = [];
+        if (Array.isArray(d.options)) {
+            for (var j = 0; j < d.options.length; j++) {
+                var o = d.options[j];
+                choices.push({ label: String(o.label || o.value || ""), value: String(o.value || "") });
+            }
+        }
+        var optType = (d.type === undefined || d.type === null) ? "String" : String(d.type);
+        defs.push({
+            key: k,
+            label: String(d.title || d.label || k),
+            description: String(d.description || ""),
+            option_type: optType,
+            default_json: JSON.stringify(defVal),
+            choices: choices,
+            min: typeof d.min === "number" ? d.min : null,
+            max: typeof d.max === "number" ? d.max : null,
+            step: typeof d.step === "number" ? d.step : null,
+            restart_needed: Boolean(d.restartNeeded)
+        });
+    }
+    return JSON.stringify({ defs: defs, values: values });
+})()
+"#;
+
+        let Ok(raw) = self.runtime.js_host().eval_plugin_script(plugin_id, probe) else {
+            return (Vec::new(), BTreeMap::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return (Vec::new(), BTreeMap::new());
+        };
+
+        let mut defs = Vec::new();
+        if let Some(arr) = parsed.get("defs").and_then(serde_json::Value::as_array) {
+            for item in arr {
+                let key = item
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if key.is_empty() {
+                    continue;
+                }
+                let option_type = parse_option_type(
+                    item.get("option_type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("String"),
+                );
+                let choices = item
+                    .get("choices")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .map(|c| SettingSelectChoice {
+                                label: c
+                                    .get("label")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                value: c
+                                    .get("value")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                defs.push(PluginSettingDef {
+                    key,
+                    label: item
+                        .get("label")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    description: item
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    option_type,
+                    default_json: item
+                        .get("default_json")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("null")
+                        .to_owned(),
+                    choices,
+                    min: item.get("min").and_then(serde_json::Value::as_f64),
+                    max: item.get("max").and_then(serde_json::Value::as_f64),
+                    step: item.get("step").and_then(serde_json::Value::as_f64),
+                    restart_needed: item
+                        .get("restart_needed")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+        }
+
+        let mut values = BTreeMap::new();
+        if let Some(obj) = parsed.get("values").and_then(serde_json::Value::as_object) {
+            for (k, v) in obj {
+                values.insert(k.clone(), v.clone());
+            }
+        }
+
+        let mut persisted_overrides = Vec::new();
+        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(plugin_id) {
+            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
+                for (k, v) in saved {
+                    let differs = values.get(&k) != Some(&v);
+                    values.insert(k.clone(), v.clone());
+                    if differs {
+                        persisted_overrides.push((k, v));
+                    }
+                }
+            }
+        }
+
+        for (k, v) in &values {
+            self.bridge.sync_plugin_setting(plugin_id, k, v.clone());
+        }
+        for (k, v) in persisted_overrides {
+            if let Ok(v_json) = serde_json::to_string(&v) {
+                let _ = self
+                    .runtime
+                    .js_host()
+                    .notify_setting_change(plugin_id, &k, &v_json);
+            }
+        }
+        (defs, values)
+    }
+
+    pub fn load_wasm_plugin(
+        &self,
+        plugin_id: &str,
+        scopes: &[&str],
+        wasm_path: &Path,
+    ) -> Result<String, CoreError> {
+        let bytes = std::fs::read(wasm_path)?;
+        let broker = PermissionBroker::from_scopes(plugin_id, scopes)?;
+        let info = self
+            .runtime
+            .wasm_host()
+            .load_wasm_plugin_bytes(plugin_id, broker.clone(), &bytes)?;
+        let manifest = PluginManifest {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            version: info.version.clone(),
+            description: info.description.clone(),
+            authors: vec!["Sunrise".to_owned()],
+            entry: wasm_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("{plugin_id}.wasm")),
+            builtin: true,
+            is_wasm: true,
+            permissions: broker.permissions(),
+            subscribed_events: Vec::new(),
+        };
+        self.plugin_sources.write().insert(
+            manifest.id.clone(),
+            LoadedPluginSource {
+                path: wasm_path.to_path_buf(),
+                manifest: manifest.clone(),
+                is_wasm: true,
+                wasm_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            },
+        );
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            drawer.plugins.retain(|p| p.manifest.id != manifest.id);
+            drawer.plugins.push(DrawerPluginEntry {
+                manifest: manifest.clone(),
+                enabled: true,
+                settings_defs: Vec::new(),
+                settings_values: BTreeMap::new(),
+            });
+        }
+        self.loaded_manifests.write().push(manifest);
+        self.sync_native_settings_snapshot();
+        Ok(info.id)
+    }
+
+    pub fn load_wasm_plugins_from_dir(&self, dir: &Path) -> Result<Vec<String>, CoreError> {
+        let mut loaded = Vec::new();
+        if !dir.is_dir() {
+            return Ok(loaded);
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("wasm") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("wasm-plugin");
+                let plugin_id = stem
+                    .trim_start_matches("sunrise_wasm_")
+                    .replace('_', "-");
+                if let Ok(id) = self.load_wasm_plugin(&plugin_id, &["ui:slots"], &path) {
+                    loaded.push(id);
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_theme_file(&self, path: &Path, enabled: bool) -> Result<LoadedThemeInfo, CoreError> {
+        let source = std::fs::read_to_string(path)?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("theme.css");
+        let is_legacy = file_name.ends_with(".theme.css") && !file_name.ends_with(".sunrise.css");
+        let id = file_name
+            .trim_end_matches(".sunrise.css")
+            .trim_end_matches(".theme.css")
+            .trim_end_matches(".css")
+            .to_owned();
+
+        let (sheet, name, author, description) = if is_legacy {
+            let compiled = import_legacy_theme(&source, &id, None, path.parent());
+            let name = compiled
+                .metadata
+                .name
+                .clone()
+                .unwrap_or_else(|| id.clone());
+            let author = compiled.metadata.author.clone();
+            let desc = compiled.metadata.description.clone();
+            (compiled, name, author, desc)
+        } else {
+            let opts = CompileOptions {
+                id: &id,
+                default_layer: LayerOrder::Theme,
+                base_dir: path.parent(),
+                load_fonts: false,
+                ..CompileOptions::default()
+            };
+            let compiled = compile_stylesheet_with_options(&source, &opts);
+            (compiled, id.clone(), Some("Sunrise".to_owned()), None)
+        };
+        let info = LoadedThemeInfo {
+            id: id.clone(),
+            name: name.clone(),
+            author: author.clone(),
+            description: description.clone(),
+            is_legacy,
+            rule_count: sheet.rules.len(),
+            has_wallpaper: sheet.wallpaper.is_some(),
+            diagnostics: sheet.diagnostics.clone(),
+        };
+
+        self.bridge.upsert_stylesheet(sheet)?;
+        if !enabled {
+            self.bridge.set_stylesheet_enabled(&id, false)?;
+        }
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            drawer.themes.retain(|t| t.id != id);
+            drawer.themes.push(DrawerThemeEntry {
+                id: id.clone(),
+                name,
+                author,
+                description,
+                enabled,
+                is_legacy,
+                diagnostics: info.diagnostics.clone(),
+            });
+        }
+        {
+            let mut list = self.loaded_themes.write();
+            list.retain(|t| t.id != id);
+            list.push(info.clone());
+        }
+        self.sync_native_settings_snapshot();
+        Ok(info)
+    }
+
+    pub fn load_themes_from_dir(
+        &self,
+        dir: &Path,
+        enable_first_sunrise: bool,
+    ) -> Result<Vec<LoadedThemeInfo>, CoreError> {
+        let mut results = Vec::new();
+        if !dir.is_dir() {
+            return Ok(results);
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("css"))
+            .collect();
+        files.sort();
+        let persisted_themes = self.load_string_set_config(CONFIG_ENABLED_THEMES);
+        let mut enabled_any = false;
+        for path in files {
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let theme_id = file_name
+                .trim_end_matches(".sunrise.css")
+                .trim_end_matches(".theme.css")
+                .trim_end_matches(".css");
+            let is_sunrise = file_name.ends_with(".sunrise.css");
+            let persisted_on = persisted_themes.iter().any(|t| t == theme_id);
+            let enable = persisted_on || (enable_first_sunrise && is_sunrise && !enabled_any);
+            if enable {
+                enabled_any = true;
+            }
+            results.push(self.load_theme_file(&path, enable)?);
+        }
+        Ok(results)
+    }
+
+    pub fn start_stylesheet_watcher(
+        &self,
+        sources: Vec<WatchSource>,
+        debounce: Duration,
+    ) -> Result<(), CoreError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let gpui = self.bridge.gpui().clone();
+        let sources_for_cb = sources.clone();
+        let watcher = StylesheetWatcher::start(
+            sources,
+            debounce,
+            Some(Arc::new(move |evt| {
+                if evt.error.is_some() {
+                    return;
+                }
+                for src in &sources_for_cb {
+                    if let Ok(raw) = std::fs::read_to_string(&src.path) {
+                        let sheet = if src.is_legacy_theme {
+                            import_legacy_theme(&raw, &src.id, src.alias_map.as_ref(), src.path.parent())
+                        } else {
+                            compile_stylesheet_with_options(
+                                &raw,
+                                &CompileOptions {
+                                    id: &src.id,
+                                    default_layer: src.layer,
+                                    base_dir: src.path.parent(),
+                                    load_fonts: false,
+                                    ..CompileOptions::default()
+                                },
+                            )
+                        };
+                        let _ = gpui.upsert_stylesheet(sheet);
+                    }
+                }
+            })),
+        )?;
+        let initial = (*watcher.snapshot()).clone();
+        let _ = self.bridge.gpui().upsert_stylesheet(initial);
+        *self.stylesheet_watcher.lock() = Some(watcher);
+        Ok(())
+    }
+
+    pub fn reload_watched_stylesheets_now(&self) -> Result<Option<u64>, CoreError> {
+        let guard = self.stylesheet_watcher.lock();
+        let Some(watcher) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let evt = watcher.reload_now()?;
+        let snap = (*watcher.snapshot()).clone();
+        self.bridge.gpui().upsert_stylesheet(snap)?;
+        Ok(Some(evt.compile_us))
+    }
+
+    pub fn process_gateway_event(
+        &self,
+        event: &GatewayEvent,
+    ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
+        self.bridge.dispatch_inbound_gateway(event)
+    }
+
+    pub fn process_rest_request(
+        &self,
+        caller: &str,
+        host: Option<&str>,
+        request: &RestRequest,
+    ) -> RestHookOutcome {
+        self.bridge
+            .rest_pipeline()
+            .run_request_hooks_for_host(caller, host, request)
+    }
+
+    pub fn process_rest_response(
+        &self,
+        caller: &str,
+        request: &RestRequest,
+        response: &RestResponse,
+    ) -> RestResponse {
+        self.bridge
+            .rest_pipeline()
+            .run_response_hooks(caller, request, response)
+    }
+
+    pub fn execute_command(
+        &self,
+        input: &str,
+        channel_id: Option<Snowflake>,
+        guild_id: Option<Snowflake>,
+    ) -> Result<Option<CommandResult>, CoreError> {
+        Ok(self.runtime.execute_command(input, channel_id, guild_id)?)
+    }
+
+    pub fn evaluate_slot(
+        &self,
+        slot_id: &str,
+        target_id: Snowflake,
+    ) -> Vec<SlotEvalResult> {
+        self.runtime.slots().evaluate_slot(
+            slot_id,
+            target_id,
+            Some(self.bridge.shadow_store().as_ref()),
+        )
+    }
+
+    pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
+        let locators = self.bridge.gpui().locators.read().clone();
+        let tel_stats = self.bridge.telemetry_blocker().stats();
+        let guard_blocks = blocked_telemetry_count();
+        let slots = self.bridge.gpui().slots.slot_diagnostics();
+        let mut drawer = self.bridge.gpui().drawer.lock();
+        drawer.diagnostics = DiagnosticsSnapshot {
+            caps: locators.caps(),
+            boot_stage: self.boot_stage,
+            boot_phase,
+            quarantined_hooks: locators.quarantined_hooks,
+            slots,
+            allocator_live_bytes: live_bytes,
+            build_version: self.build_version.clone(),
+            telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
+            blocked_telemetry_requests: tel_stats.total,
+            blocked_crash_reports: tel_stats.crash_reports + tel_stats.sentry + guard_blocks,
+        };
+        drop(drawer);
+        self.sync_native_settings_snapshot();
+    }
+
+    pub fn sync_native_settings_snapshot(&self) {
+        let tel_stats = self.bridge.telemetry_blocker().stats();
+        let guard_blocks = blocked_telemetry_count();
+        let quarantined_count = self.bridge.gpui().locators.read().quarantined_hooks.len();
+        let categories = self.plugin_categories.read().clone();
+        let (plugins, themes, installed_ids) = {
+            let drawer = self.bridge.gpui().drawer.lock();
+            let installed_ids: Vec<String> =
+                drawer.plugins.iter().map(|p| p.manifest.id.clone()).collect();
+            let plugins = drawer
+                .plugins
+                .iter()
+                .map(|p| {
+                    let cat = categories
+                        .get(&p.manifest.id)
+                        .cloned()
+                        .or_else(|| self.lookup_catalog_category(&p.manifest.id))
+                        .unwrap_or_else(|| infer_plugin_category(&p.manifest.id).to_owned());
+                    let settings = p
+                        .settings_defs
+                        .iter()
+                        .map(|def| {
+                            let val = p.settings_values.get(&def.key);
+                            let bool_value = match def.option_type {
+                                SettingOptionType::Boolean => Some(
+                                    val.and_then(serde_json::Value::as_bool)
+                                        .or_else(|| {
+                                            serde_json::from_str::<bool>(&def.default_json).ok()
+                                        })
+                                        .unwrap_or(false),
+                                ),
+                                _ => None,
+                            };
+                            let text_value = match val {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                                None => serde_json::from_str::<String>(&def.default_json)
+                                    .unwrap_or_else(|_| def.default_json.clone()),
+                            };
+                            let select_options: Vec<(String, String)> = def
+                                .choices
+                                .iter()
+                                .map(|c| (c.value.clone(), c.label.clone()))
+                                .collect();
+                            let selected_value = if !select_options.is_empty() {
+                                text_value.clone()
+                            } else {
+                                String::new()
+                            };
+                            let slider = match def.option_type {
+                                SettingOptionType::Slider
+                                | SettingOptionType::Number
+                                | SettingOptionType::Integer => {
+                                    let cur = val
+                                        .and_then(serde_json::Value::as_f64)
+                                        .or_else(|| serde_json::from_str::<f64>(&def.default_json).ok())
+                                        .unwrap_or(def.min.unwrap_or(0.0));
+                                    let min = def.min.unwrap_or(0.0);
+                                    let max = def.max.unwrap_or(100.0).max(min);
+                                    let step = def.step.unwrap_or(1.0).max(0.01);
+                                    Some((cur as f32, min as f32, max as f32, step as f32))
+                                }
+                                _ => None,
+                            };
+                            NativePluginSettingItem {
+                                key: def.key.clone(),
+                                label: def.label.clone(),
+                                description: def.description.clone(),
+                                bool_value,
+                                text_value,
+                                select_options,
+                                selected_value,
+                                slider,
+                            }
+                        })
+                        .collect();
+                    NativePluginRow {
+                        id: p.manifest.id.clone(),
+                        name: p.manifest.name.clone(),
+                        version: p.manifest.version.clone(),
+                        description: p.manifest.description.clone(),
+                        category: cat,
+                        enabled: p.enabled,
+                        settings,
+                    }
+                })
+                .collect();
+            let themes = drawer
+                .themes
+                .iter()
+                .map(|t| NativeThemeRow {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    description: t.description.clone().unwrap_or_default(),
+                    enabled: t.enabled,
+                })
+                .collect();
+            (plugins, themes, installed_ids)
+        };
+        let persisted_installed: Vec<String> = self
+            .marketplace
+            .list_installed()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let marketplace_rows: Vec<NativeMarketplaceEntry> = self
+            .marketplace
+            .cached_index()
+            .map(|idx| {
+                idx.plugins
+                    .into_iter()
+                    .map(|e| {
+                        let installed = installed_ids.iter().any(|id| id == &e.id)
+                            || persisted_installed.iter().any(|id| id == &e.id);
+                        let owned_by_user = self.marketplace.is_owned_by_local_user(&e);
+                        let authors = e
+                            .display_authors()
+                            .into_iter()
+                            .map(|a| NativeAuthorBadge {
+                                name: a.name,
+                                role: a.role,
+                            })
+                            .collect();
+                        NativeMarketplaceEntry {
+                            id: e.id,
+                            name: e.name,
+                            version: e.version,
+                            description: e.description,
+                            readme_markdown: e.readme_markdown,
+                            category: e.category.as_str().to_owned(),
+                            authors,
+                            discord_server: e.discord_server,
+                            permissions: e.permissions,
+                            sha256: e.sha256,
+                            verified_signature: e.signature_ed25519.is_some(),
+                            installed,
+                            owned_by_user,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let marketplace_registry_url = self
+            .marketplace
+            .registry_url()
+            .unwrap_or_else(|| "Local Verified Catalog".to_owned());
+        let marketplace_status = self.marketplace_status.read().clone();
+        update_native_settings_snapshot(NativeSettingsPageSnapshot {
+            build_version: self.build_version.clone(),
+            telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
+            blocked_telemetry_count: tel_stats.total + guard_blocks,
+            quarantined_count,
+            plugins,
+            marketplace: marketplace_rows,
+            themes,
+            marketplace_registry_url,
+            marketplace_status,
+        });
+    }
+
+    pub fn handle_native_settings_action(&self, action: &NativeSettingsAction) {
+        match action {
+            NativeSettingsAction::TogglePlugin {
+                plugin_id,
+                next_enabled,
+            } => {
+                self.apply_drawer_command(&DrawerCommand::TogglePlugin {
+                    plugin_id: plugin_id.clone(),
+                    enabled: *next_enabled,
+                });
+            }
+            NativeSettingsAction::TogglePluginSetting {
+                plugin_id,
+                key,
+                next_value,
+            } => {
+                let val_json = if *next_value { "true" } else { "false" };
+                self.apply_drawer_command(&DrawerCommand::UpdatePluginSetting {
+                    plugin_id: plugin_id.clone(),
+                    key: key.clone(),
+                    value_json: val_json.to_owned(),
+                });
+                let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
+                {
+                    if !defs.is_empty() {
+                        entry.settings_defs = defs;
+                    }
+                    entry.settings_values.insert(
+                        key.clone(),
+                        serde_json::Value::Bool(*next_value),
+                    );
+                    for (k, v) in vals {
+                        entry.settings_values.entry(k).or_insert(v);
+                    }
+                }
+            }
+            NativeSettingsAction::UpdatePluginSetting {
+                plugin_id,
+                key,
+                value_json,
+            } => {
+                self.apply_drawer_command(&DrawerCommand::UpdatePluginSetting {
+                    plugin_id: plugin_id.clone(),
+                    key: key.clone(),
+                    value_json: value_json.clone(),
+                });
+                let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+                let parsed_val = serde_json::from_str::<serde_json::Value>(value_json).ok();
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
+                {
+                    if !defs.is_empty() {
+                        entry.settings_defs = defs;
+                    }
+                    if let Some(v) = parsed_val {
+                        entry.settings_values.insert(key.clone(), v);
+                    }
+                    for (k, v) in vals {
+                        entry.settings_values.entry(k).or_insert(v);
+                    }
+                }
+            }
+            NativeSettingsAction::ResetPluginSettings { plugin_id } => {
+                let defaults: Vec<(String, String)> = {
+                    let drawer = self.bridge.gpui().drawer.lock();
+                    drawer
+                        .plugins
+                        .iter()
+                        .find(|p| p.manifest.id == *plugin_id)
+                        .map(|p| {
+                            p.settings_defs
+                                .iter()
+                                .map(|d| (d.key.clone(), d.default_json.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for (key, default_json) in &defaults {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(default_json) {
+                        self.bridge.sync_plugin_setting(plugin_id, key, val);
+                    }
+                    let _ = self
+                        .runtime
+                        .js_host()
+                        .notify_setting_change(plugin_id, key, default_json);
+                    let _ = self
+                        .runtime
+                        .wasm_host()
+                        .on_setting_change(plugin_id, key, default_json);
+                }
+                let all = self.bridge.get_plugin_settings(plugin_id);
+                if let Ok(serialized) = serde_json::to_string(&all) {
+                    let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
+                }
+                let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
+                {
+                    if !defs.is_empty() {
+                        entry.settings_defs = defs;
+                    }
+                    for (key, default_json) in defaults {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&default_json) {
+                            entry.settings_values.insert(key, val);
+                        }
+                    }
+                    for (k, v) in vals {
+                        entry.settings_values.entry(k).or_insert(v);
+                    }
+                }
+            }
+            NativeSettingsAction::ToggleTheme {
+                theme_id,
+                next_enabled,
+            } => {
+                self.apply_drawer_command(&DrawerCommand::ToggleTheme {
+                    theme_id: theme_id.clone(),
+                    enabled: *next_enabled,
+                });
+            }
+            NativeSettingsAction::ToggleTelemetryShield { .. } => {}
+            NativeSettingsAction::InstallMarketplacePlugin { plugin_id } => {
+                match self.install_marketplace_plugin(plugin_id) {
+                    Ok(_) => set_settings_error_banner(None),
+                    Err(err) => {
+                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace install failed");
+                        let msg = format!("Install failed: {err}");
+                        *self.marketplace_status.write() = msg.clone();
+                        set_settings_error_banner(Some(msg));
+                    }
+                }
+            }
+            NativeSettingsAction::UninstallMarketplacePlugin { plugin_id } => {
+                match self.uninstall_marketplace_plugin(plugin_id) {
+                    Ok(_) => set_settings_error_banner(None),
+                    Err(err) => {
+                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace uninstall failed");
+                        let msg = format!("Uninstall failed: {err}");
+                        *self.marketplace_status.write() = msg.clone();
+                        set_settings_error_banner(Some(msg));
+                    }
+                }
+            }
+            NativeSettingsAction::RefreshMarketplace => match self.refresh_marketplace() {
+                Ok(_) => set_settings_error_banner(None),
+                Err(err) => set_settings_error_banner(Some(format!("Refresh failed: {err}"))),
+            },
+            NativeSettingsAction::SubmitMarketplaceReport {
+                plugin_id,
+                reason,
+                details,
+            } => {
+                match self.submit_marketplace_report(plugin_id, reason, details) {
+                    Ok(_) => set_settings_error_banner(None),
+                    Err(err) => {
+                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace report failed");
+                        let msg = format!("Report failed: {err}");
+                        *self.marketplace_status.write() = msg.clone();
+                        set_settings_error_banner(Some(msg));
+                    }
+                }
+            }
+            NativeSettingsAction::UpdateOwnedMarketplaceListing {
+                plugin_id,
+                description,
+                discord_server,
+                readme_markdown,
+            } => {
+                match self.update_owned_marketplace_listing(
+                    plugin_id,
+                    description.clone(),
+                    discord_server.clone(),
+                    readme_markdown.clone(),
+                ) {
+                    Ok(_) => set_settings_error_banner(None),
+                    Err(err) => {
+                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace listing update failed");
+                        let msg = format!("Update failed: {err}");
+                        *self.marketplace_status.write() = msg.clone();
+                        set_settings_error_banner(Some(msg));
+                    }
+                }
+            }
+            NativeSettingsAction::CloseCustomModal { on_close, .. } => {
+                if let Some(hid) = on_close {
+                    for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
+                        let _ = self
+                            .runtime
+                            .dispatch_ui_event(&plugin_id, *hid, UiEvent::Click);
+                    }
+                }
+            }
+            NativeSettingsAction::OpenSafeModeDrawer | NativeSettingsAction::OpenRuntimeConsole => {
+                self.bridge.gpui().open_drawer_live();
+            }
+            NativeSettingsAction::StartElementPicker => {
+                self.apply_drawer_command(&DrawerCommand::StartElementPicker);
+            }
+        }
+        self.sync_native_settings_snapshot();
+    }
+
+    pub fn handle_chatbar_button_click(&self, button_id: &str, handler_id: Option<HandlerId>) {
+        let Some(hid) = handler_id else {
+            return;
+        };
+        let plugin_id = self
+            .bridge
+            .gpui()
+            .chatbar
+            .list_buttons()
+            .into_iter()
+            .find(|b| b.id == button_id)
+            .map(|b| b.plugin_id);
+        let Some(plugin_id) = plugin_id else {
+            return;
+        };
+        let _ = self
+            .runtime
+            .dispatch_ui_event(&plugin_id, hid, UiEvent::Click);
+        let (defs, vals) = self.sync_plugin_settings_from_js(&plugin_id);
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
+                if !defs.is_empty() {
+                    entry.settings_defs = defs;
+                }
+                if !vals.is_empty() {
+                    entry.settings_values = vals;
+                }
+            }
+        }
+        self.sync_native_settings_snapshot();
+    }
+
+    pub fn handle_plugin_click(&self, handler_id: HandlerId) {
+        for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
+            let _ = self
+                .runtime
+                .dispatch_ui_event(&plugin_id, handler_id, UiEvent::Click);
+        }
+        self.sync_native_settings_snapshot();
+    }
+
+    pub fn install_global_ui_callbacks(self: &Arc<Self>) {
+        let weak_settings = Arc::downgrade(self);
+        register_native_settings_action_callback(move |action| {
+            if let Some(session) = weak_settings.upgrade() {
+                session.handle_native_settings_action(&action);
+            }
+        });
+        let weak_chatbar = Arc::downgrade(self);
+        register_chatbar_click_callback(move |button_id, handler_id| {
+            if let Some(session) = weak_chatbar.upgrade() {
+                session.handle_chatbar_button_click(button_id, handler_id);
+            }
+        });
+        let weak_plugin_click = Arc::downgrade(self);
+        register_plugin_click_callback(move |handler_id| {
+            if let Some(session) = weak_plugin_click.upgrade() {
+                session.handle_plugin_click(handler_id);
+            }
+        });
+    }
+
+    pub fn tick_ui_frame(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        pixels_per_point: f32,
+        now_ms: u64,
+        delta_ms: u32,
+        bounds_tree: &BoundsTreeSnapshot,
+    ) -> FrameStepOutput {
+        if self.bridge.gpui().drawer.lock().open {
+            let live_bytes = sunrise_hooks::global_allocator()
+                .map(|a| a.read_live_bytes() as i64)
+                .unwrap_or(0);
+            self.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
+        }
+
+        let bridge = self.bridge.clone();
+        let output = self.bridge.gpui().tick_frame(
+            viewport_w,
+            viewport_h,
+            pixels_per_point,
+            now_ms,
+            delta_ms,
+            bounds_tree,
+            &move |slot_id, sf| bridge.build_template_context(slot_id, sf),
+        );
+
+        for cmd in &output.drawer_commands {
+            self.apply_drawer_command(cmd);
+        }
+
+        let ui_events = self.bridge.gpui().drain_ui_events();
+        for (handler_id, ev) in ui_events {
+            for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
+                let _ = self.runtime.dispatch_ui_event(&plugin_id, handler_id, ev.clone());
+            }
+        }
+        output
+    }
+
+    fn load_string_set_config(&self, key: &str) -> Vec<String> {
+        self.bridge
+            .storage()
+            .configs
+            .get(key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_string_set_config(&self, key: &str, values: &[String]) {
+        if let Ok(raw) = serde_json::to_string(values) {
+            let _ = self.bridge.storage().configs.set(key, &raw);
+        }
+    }
+
+    fn sync_input_router_flags(&self) {
+        let _ = self.bridge.gpui().sync_post_command_state(false);
+    }
+
+    fn reload_plugin_from_source(&self, plugin_id: &str) -> bool {
+        let Some(src) = self.plugin_sources.read().get(plugin_id).cloned() else {
+            return false;
+        };
+        if src.is_wasm {
+            let scope_refs: Vec<&str> = src.wasm_scopes.iter().map(String::as_str).collect();
+            return self.load_wasm_plugin(plugin_id, &scope_refs, &src.path).is_ok();
+        }
+        let Ok(code) = std::fs::read_to_string(&src.path) else {
+            return false;
+        };
+        if self.runtime.js_host().loaded_plugin_ids().iter().any(|id| id == plugin_id) {
+            if self.runtime.js_host().reload_plugin(plugin_id, &code, &src.manifest.entry).is_ok() {
+                let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+                let mut drawer = self.bridge.gpui().drawer.lock();
+                if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
+                    entry.enabled = true;
+                    entry.settings_defs = defs;
+                    entry.settings_values = vals;
+                }
+                return true;
+            }
+            return false;
+        }
+        let mut broker = PermissionBroker::from_manifest(&src.manifest);
+        if src.manifest.permissions.contains(PluginPermission::REST_SEND) {
+            broker = broker.with_rest_write(true);
+        }
+        if src.manifest.permissions.contains(PluginPermission::EXTERNAL_FETCH) {
+            let Ok(b) = broker.with_allowed_hosts(default_builtin_fetch_hosts(plugin_id)) else {
+                return false;
+            };
+            broker = b;
+        }
+        if self
+            .runtime
+            .load_js_plugin_with_broker(src.manifest.clone(), broker, &code, &src.manifest.entry)
+            .is_ok()
+        {
+            let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
+                entry.enabled = true;
+                entry.settings_defs = defs;
+                entry.settings_values = vals;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn apply_drawer_command(&self, cmd: &DrawerCommand) {
+        match cmd {
+            DrawerCommand::ToggleTelemetryShield { .. } => {}
+            DrawerCommand::ApplyQuickCss { css } => {
+                let sheet = compile_stylesheet_with_options(
+                    css,
+                    &CompileOptions {
+                        id: "quick-css.user",
+                        default_layer: LayerOrder::User,
+                        load_fonts: false,
+                        ..CompileOptions::default()
+                    },
+                );
+                let _ = self.bridge.upsert_stylesheet(sheet);
+            }
+            DrawerCommand::ToggleTheme { theme_id, enabled } => {
+                let _ = self.bridge.set_stylesheet_enabled(theme_id, *enabled);
+                let mut enabled_ids = Vec::new();
+                {
+                    let mut drawer = self.bridge.gpui().drawer.lock();
+                    for t in &mut drawer.themes {
+                        if t.id == *theme_id {
+                            t.enabled = *enabled;
+                        }
+                        if t.enabled {
+                            enabled_ids.push(t.id.clone());
+                        }
+                    }
+                }
+                self.save_string_set_config(CONFIG_ENABLED_THEMES, &enabled_ids);
+            }
+            DrawerCommand::UpdatePluginSetting {
+                plugin_id,
+                key,
+                value_json,
+            } => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(value_json) {
+                    self.bridge.sync_plugin_setting(plugin_id, key, val);
+                    let all = self.bridge.get_plugin_settings(plugin_id);
+                    if let Ok(serialized) = serde_json::to_string(&all) {
+                        let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
+                    }
+                }
+                let _ = self
+                    .runtime
+                    .js_host()
+                    .notify_setting_change(plugin_id, key, value_json);
+                let _ = self
+                    .runtime
+                    .wasm_host()
+                    .on_setting_change(plugin_id, key, value_json);
+            }
+            DrawerCommand::UpdateWallpaper { opacity, blur_px } => {
+                {
+                    let mut wl = self.bridge.gpui().underlay.write();
+                    wl.opacity = *opacity;
+                    wl.blur_px = *blur_px;
+                    wl.dirty = true;
+                }
+                let _ = self.bridge.gpui().dcomp.lock().set_underlay_blur_radius(*blur_px);
+            }
+            DrawerCommand::StartElementPicker => {
+                self.bridge.gpui().drawer.lock().set_open(false);
+                self.bridge.gpui().picker.lock().set_active(true);
+            }
+            DrawerCommand::CloseDrawer => {
+                self.bridge.gpui().drawer.lock().set_open(false);
+            }
+            DrawerCommand::TogglePlugin { plugin_id, enabled } => {
+                if !enabled {
+                    let _ = self.runtime.unload_plugin(plugin_id);
+                    let mut drawer = self.bridge.gpui().drawer.lock();
+                    if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id) {
+                        entry.enabled = false;
+                    }
+                } else {
+                    let ok = self.reload_plugin_from_source(plugin_id);
+                    if !ok {
+                        let mut drawer = self.bridge.gpui().drawer.lock();
+                        if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id) {
+                            entry.enabled = false;
+                        }
+                    }
+                }
+                let disabled_ids: Vec<String> = self
+                    .bridge
+                    .gpui()
+                    .drawer
+                    .lock()
+                    .plugins
+                    .iter()
+                    .filter(|p| !p.enabled)
+                    .map(|p| p.manifest.id.clone())
+                    .collect();
+                self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled_ids);
+            }
+            DrawerCommand::ReloadPlugin { plugin_id } => {
+                let _ = self.reload_plugin_from_source(plugin_id);
+            }
+            DrawerCommand::OpenWebViewStudio | DrawerCommand::UnquarantineHook { .. } => {}
+        }
+        self.sync_input_router_flags();
+        self.sync_native_settings_snapshot();
+    }
+
+    pub fn shutdown(&self) {
+        *self.stylesheet_watcher.lock() = None;
+        if let Some(proxy) = self.proxy.lock().take() {
+            self.tokio_rt.block_on(proxy.shutdown());
+        }
+    }
+}
+
+pub fn parse_permission_names(names: &[String]) -> PluginPermission {
+    let mut perms = PluginPermission::empty();
+    for raw in names {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "STORE_READ" => perms |= PluginPermission::STORE_READ,
+            "GATEWAY_LISTEN" => perms |= PluginPermission::GATEWAY_LISTEN,
+            "GATEWAY_MUTATE" => perms |= PluginPermission::GATEWAY_MUTATE,
+            "GATEWAY_REPLAY" => perms |= PluginPermission::GATEWAY_REPLAY,
+            "REST_SEND" => perms |= PluginPermission::REST_SEND,
+            "REST_INTERCEPT" => perms |= PluginPermission::REST_INTERCEPT,
+            "UI_SLOTS" => perms |= PluginPermission::UI_SLOTS,
+            "STYLESHEETS" => perms |= PluginPermission::STYLESHEETS,
+            "STORAGE_KV" => perms |= PluginPermission::STORAGE_KV,
+            "STORAGE_SECRETS" => perms |= PluginPermission::STORAGE_SECRETS,
+            "COMMANDS" => perms |= PluginPermission::COMMANDS,
+            "KEYBINDS" => perms |= PluginPermission::KEYBINDS,
+            "EXTERNAL_FETCH" => perms |= PluginPermission::EXTERNAL_FETCH,
+            "LOCAL_IPC" => perms |= PluginPermission::LOCAL_IPC,
+            _ => {}
+        }
+    }
+    perms
+}
+
+fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
+    match plugin_id {
+        "pronoun-db" => vec!["pronoundb.org".to_owned()],
+        "translate" => vec![
+            "translate.googleapis.com".to_owned(),
+            "api-free.deepl.com".to_owned(),
+            "libretranslate.com".to_owned(),
+        ],
+        "spotify-controls" => vec!["api.spotify.com".to_owned()],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_option_type(raw: &str) -> SettingOptionType {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "boolean" => SettingOptionType::Boolean,
+        "1" | "string" => SettingOptionType::String,
+        "2" | "number" => SettingOptionType::Number,
+        "3" | "integer" | "bigint" => SettingOptionType::Integer,
+        "4" | "select" => SettingOptionType::Select,
+        "5" | "slider" => SettingOptionType::Slider,
+        "6" | "component" => SettingOptionType::Component,
+        "8" | "color" => SettingOptionType::Color,
+        _ => SettingOptionType::String,
+    }
+}
+
+fn infer_plugin_category(plugin_id: &str) -> &'static str {
+    match plugin_id {
+        "silent-typing" | "clear-urls" => "Privacy",
+        "message-logger"
+        | "message-latency"
+        | "translate"
+        | "send-timestamps"
+        | "text-replace"
+        | "typing-indicator" => "Chat",
+        "role-color-everywhere" | "platform-indicators" | "pronoun-db" | "quick-css" => {
+            "Appearance"
+        }
+        _ => "Utility",
+    }
+}
+
+fn marketplace_source_label(source: Option<MarketplaceSource>) -> &'static str {
+    match source {
+        Some(MarketplaceSource::Remote) => "Remote Registry",
+        Some(MarketplaceSource::LocalFallback) => "Local Fallback",
+        Some(MarketplaceSource::Local) | None => "Local Verified Catalog",
+    }
+}
+
+fn parse_report_reason(raw: &str) -> ReportReason {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "malware_suspicious" | "malware" | "suspicious" => ReportReason::MalwareSuspicious,
+        "broken_crashes" | "broken" | "crashes" => ReportReason::BrokenCrashes,
+        "copyright_impersonation" | "copyright" | "impersonation" => {
+            ReportReason::CopyrightImpersonation
+        }
+        "spam_abuse" | "spam" | "abuse" => ReportReason::SpamAbuse,
+        _ => ReportReason::BrokenCrashes,
+    }
+}
+
+fn ensure_local_sample_owned_entry(client: &MarketplaceClient, data_dir: &Path) {
+    let catalog_dir = client.local_catalog_dir();
+    if !catalog_dir.starts_with(data_dir) {
+        return;
+    }
+    let index_path = catalog_dir.join("index.json");
+    if !index_path.is_file() {
+        return;
+    }
+    let Some(local_pub) = client.local_developer_pubkey_hex() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&index_path) else {
+        return;
+    };
+    let Ok(mut idx) = serde_json::from_slice::<sunrise_data::MarketplaceIndex>(&bytes) else {
+        return;
+    };
+    let already_owned = idx.plugins.iter().any(|e| {
+        e.owner_pubkey
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case(&local_pub))
+    });
+    if already_owned {
+        return;
+    }
+    if let Some(sample) = idx
+        .plugins
+        .iter_mut()
+        .find(|e| e.id == "quick-css" && e.owner_pubkey.is_none())
+    {
+        sample.owner_pubkey = Some(local_pub);
+        if let Ok(Some(identity)) = client.load_developer_identity() {
+            if let Ok(key) = identity.to_signing_key() {
+                sample.signature_ed25519 = Some(sunrise_data::sign_entry_ed25519(sample, &key));
+            }
+        }
+        if let Ok(encoded) = serde_json::to_vec_pretty(&idx) {
+            let tmp = index_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, encoded).is_ok() {
+                let _ = std::fs::rename(&tmp, &index_path);
+            }
+        }
+    }
+}

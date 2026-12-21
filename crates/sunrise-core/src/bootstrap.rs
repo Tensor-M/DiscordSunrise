@@ -1,0 +1,736 @@
+use directories::BaseDirs;
+use parking_lot::Mutex;
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use sunrise_abi::{
+    BootPhase, BootStage, LayerOrder, LocatorTable, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
+    RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_MANA_ICON_INTO_ANY, RVA_MANA_SWITCH,
+    RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+};
+use sunrise_css::WatchSource;
+use sunrise_gpui::splicer::{LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps};
+use sunrise_hooks::{
+    EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
+    VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
+    prewarm_cfg_call_thunks, resolve_binary_with_report, restore_entrypoint_prologue,
+    should_enable_telemetry_guard_from_env,
+};
+use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
+use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
+
+use crate::hooks_bridge::{
+    ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
+};
+use crate::qa_pipe::QaPipeServer;
+use crate::session::{SunriseCoreSession, SunriseSessionConfig};
+
+const DLL_PROCESS_DETACH: u32 = 0;
+const DLL_PROCESS_ATTACH: u32 = 1;
+
+static CORE_MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
+static CORE_MODULE_SIZE: AtomicUsize = AtomicUsize::new(0);
+static HOST_MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ENTRY_EXECUTED: AtomicBool = AtomicBool::new(false);
+static ENTRY_DETOUR: OnceLock<Mutex<Option<EntryPointDetour>>> = OnceLock::new();
+static ACTIVE_STATE: OnceLock<Mutex<Option<LiveCoreRuntime>>> = OnceLock::new();
+
+pub struct LiveCoreRuntime {
+    pub boot_state: Option<Arc<BootStateHandle>>,
+    pub hooks: ActiveHooksBundle,
+    pub session: Option<Arc<SunriseCoreSession>>,
+    pub qa_pipe: Option<QaPipeServer>,
+}
+
+pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
+    ACTIVE_STATE
+        .get()
+        .and_then(|cell| cell.lock().as_ref().and_then(|st| st.session.clone()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DllMain(
+    hinst: HMODULE,
+    reason: u32,
+    reserved: *mut c_void,
+) -> BOOL {
+    match reason {
+        DLL_PROCESS_ATTACH => {
+            unsafe {
+                let _ = DisableThreadLibraryCalls(hinst);
+            }
+            let dll_base = hinst.0 as usize;
+            CORE_MODULE_BASE.store(dll_base, Ordering::Release);
+            CORE_MODULE_SIZE.store(unsafe { read_pe_image_size(dll_base) }, Ordering::Release);
+
+            if std::env::var("SUNRISE_SKIP_ENTRYPOINT_HOOK")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                return TRUE;
+            }
+
+            if let Ok(host_base) = current_exe_module_base() {
+                HOST_MODULE_BASE.store(host_base, Ordering::Release);
+                if let Ok(detour) = unsafe {
+                    EntryPointDetour::install_for_module(host_base, sunrise_entrypoint_hook)
+                } {
+                    let cell = ENTRY_DETOUR.get_or_init(|| Mutex::new(None));
+                    *cell.lock() = Some(detour);
+                }
+            }
+            TRUE
+        }
+        DLL_PROCESS_DETACH => {
+            if reserved.is_null() {
+                if let Some(cell) = ACTIVE_STATE.get() {
+                    if let Some(mut live) = cell.lock().take() {
+                        if let Some(mut pipe) = live.qa_pipe.take() {
+                            pipe.stop();
+                        }
+                        if let Some(ref session) = live.session {
+                            session.shutdown();
+                        }
+                        if let Some(ref bs) = live.boot_state {
+                            bs.set_phase(BootPhase::CleanExit);
+                        }
+                        live.session = None;
+                    }
+                }
+            } else if let Some(cell) = ACTIVE_STATE.get() {
+                if let Some(guard) = cell.try_lock() {
+                    if let Some(ref live) = *guard {
+                        if let Some(ref bs) = live.boot_state {
+                            bs.set_phase(BootPhase::CleanExit);
+                        }
+                    }
+                }
+            }
+            TRUE
+        }
+        _ => TRUE,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sunrise_entrypoint_hook() {
+    if ENTRY_EXECUTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = restore_entrypoint_prologue();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_entrypoint_bootstrap));
+}
+
+fn run_entrypoint_bootstrap() {
+    let data_dir = resolve_sunrise_data_dir();
+    init_local_tracing(&data_dir);
+
+    let host_base = {
+        let cached = HOST_MODULE_BASE.load(Ordering::Acquire);
+        if cached != 0 {
+            cached
+        } else {
+            current_exe_module_base().unwrap_or(0)
+        }
+    };
+    let core_base = CORE_MODULE_BASE.load(Ordering::Acquire);
+    let core_size = CORE_MODULE_SIZE.load(Ordering::Acquire);
+
+    let mut boot_handle_opt = BootStateHandle::open_from_env();
+    let boot_ptr = boot_handle_opt
+        .as_mut()
+        .map(BootStateHandle::raw_ptr)
+        .unwrap_or(std::ptr::null_mut());
+    let boot_state = boot_handle_opt.map(Arc::new);
+    if let Some(ref bs) = boot_state {
+        bs.set_phase(BootPhase::EntryHook);
+    }
+
+    let telemetry_enabled = should_enable_telemetry_guard_from_env();
+    let mut hooks = ActiveHooksBundle::default();
+    if let Ok(veh) = VehGuard::install(boot_ptr, core_base, core_size, host_base, telemetry_enabled)
+    {
+        hooks.veh = Some(veh);
+    }
+
+    let isolated = is_sandbox_isolated();
+    if isolated {
+        match unsafe { SandboxShield::install_if_isolated(host_base, None) } {
+            Ok(Some(shield)) => {
+                hooks.sandbox_shield = Some(shield);
+            }
+            _ => {
+                if let Some(ref bs) = boot_state {
+                    bs.set_phase(BootPhase::Crashed);
+                }
+                std::process::exit(0x534E_5201u32 as i32);
+            }
+        }
+    }
+
+    if telemetry_enabled {
+        if let Ok(guard) = unsafe { TelemetryGuard::install(host_base) } {
+            hooks.telemetry_guard = Some(guard);
+        }
+    }
+
+    let launcher_exe = if isolated {
+        None
+    } else {
+        resolve_launcher_exe()
+    };
+    if let Ok(proc_hook) =
+        unsafe { ProcessLaunchHook::install(host_base, launcher_exe, is_telemetry_guard_enabled()) }
+    {
+        hooks.process_launch = Some(proc_hook);
+    }
+
+    let stage = boot_state
+        .as_ref()
+        .map(|bs| bs.stage())
+        .unwrap_or(BootStage::NormalBoot);
+    let quarantined = boot_state
+        .as_ref()
+        .map(|bs| bs.quarantined_hooks())
+        .unwrap_or_default();
+
+    tracing::info!(
+        pid = std::process::id(),
+        data_dir = %data_dir.display(),
+        isolated,
+        telemetry_enabled,
+        ?stage,
+        quarantined_count = quarantined.len(),
+        "sunrise entrypoint bootstrap started"
+    );
+
+    if stage == BootStage::VanillaFallback {
+        if let Some(ref bs) = boot_state {
+            bs.set_phase(BootPhase::Healthy);
+        }
+        store_live_runtime(LiveCoreRuntime {
+            boot_state,
+            hooks,
+            session: None,
+            qa_pipe: None,
+        });
+        return;
+    }
+
+    let cache_path = data_dir.join("locators.cache.json");
+    let choke_cache_path = data_dir.join("telemetry_chokes.cache.json");
+    let (mut locators, telemetry_chokes, build_version) = match std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve_binary_with_report(&exe, Some(&cache_path), None, None).ok())
+    {
+        Some(report) => {
+            let blake3 = report
+                .locators
+                .fingerprint
+                .as_ref()
+                .map(|fp| fp.sampled_blake3.clone())
+                .unwrap_or_default();
+            let version = report
+                .locators
+                .fingerprint
+                .as_ref()
+                .map(|fp| fp.file_version.clone())
+                .unwrap_or_default();
+            let mut chokes = report.telemetry_choke_points;
+            let has_resolved = chokes.sentry_hook_minidump.is_some()
+                || chokes.live_minidump_writer.is_some()
+                || chokes.metrics_v2_submit.is_some();
+            if !has_resolved && !blake3.is_empty() {
+                if let Some(cached) = load_cached_telemetry_chokes(&choke_cache_path, &blake3) {
+                    chokes = cached;
+                }
+            } else if has_resolved && !blake3.is_empty() {
+                save_cached_telemetry_chokes(&choke_cache_path, &blake3, &chokes);
+            }
+            (report.locators, chokes, version)
+        }
+        None => {
+            let mut fallback = LocatorTable::default();
+            fallback.set_caps(SunriseCaps::tier0());
+            (fallback, TelemetryChokePoints::default(), String::new())
+        }
+    };
+
+    if let Some(ref bs) = boot_state {
+        bs.set_phase(BootPhase::LocatorsLoaded);
+    }
+
+    locators.quarantined_hooks = quarantined.clone();
+    if stage == BootStage::MinimalMode {
+        let tier0 = locators.caps() & SunriseCaps::tier0();
+        locators.set_caps(tier0);
+    }
+
+    hooks.upgrade_telemetry_choke_points(
+        host_base,
+        &telemetry_chokes,
+        boot_state.as_ref(),
+        &quarantined,
+    );
+
+    if stage != BootStage::MinimalMode && host_base != 0 {
+        let all_rva_targets: Vec<usize> = locators
+            .rvas
+            .values()
+            .filter(|&&r| r != 0)
+            .map(|&r| host_base.wrapping_add(r as usize))
+            .collect();
+        let _ = prewarm_cfg_call_thunks(&all_rva_targets);
+        let _ = ActiveHooksBundle::install_tracking_allocator(host_base, &locators, &quarantined);
+    }
+
+    let host_ops = if stage != BootStage::MinimalMode {
+        let native_fns = resolve_native_component_fns(host_base, &locators);
+        LivePhoenixHostOps::resolve(host_base, &locators)
+            .ok()
+            .map(|ops| {
+                Arc::new(
+                    ops.with_fn_wrapper(|va| make_cfg_call_thunk(va).unwrap_or(va))
+                        .with_native_components(native_fns),
+                ) as Arc<dyn PhoenixHostOps>
+            })
+    } else {
+        None
+    };
+
+    let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+
+    let marketplace_dir = discover_marketplace_dir(&data_dir);
+    let session_cfg = SunriseSessionConfig {
+        data_dir: data_dir.clone(),
+        plugins_dist_dir: None,
+        wasm_plugins_dir: None,
+        themes_dir: None,
+        marketplace_dir,
+        locators: locators.clone(),
+        host_ops,
+        rest_transport: None,
+        external_fetch: None,
+        rpc: None,
+        enable_loopback_proxy: enable_proxy,
+        upstream_override: None,
+        sandbox_mode: isolated,
+        telemetry_blocker_enabled: telemetry_enabled,
+        live_gateway_replay: true,
+        boot_stage: stage,
+        build_version,
+    };
+
+    let Ok(session) = SunriseCoreSession::new(session_cfg) else {
+        if let Some(ref bs) = boot_state {
+            bs.set_phase(BootPhase::Crashed);
+        }
+        store_live_runtime(LiveCoreRuntime {
+            boot_state,
+            hooks,
+            session: None,
+            qa_pipe: None,
+        });
+        return;
+    };
+
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+
+    if let Some(ref bs) = boot_state {
+        bs.set_phase(BootPhase::HooksInstalling);
+    }
+
+    hooks.install_tier0_hooks(host_base, boot_state.as_ref(), &quarantined, &session);
+    if stage != BootStage::MinimalMode {
+        hooks.install_tier1_and_tier2_hooks(
+            host_base,
+            &locators,
+            boot_state.as_ref(),
+            &quarantined,
+            &session,
+        );
+    }
+
+    tracing::info!(
+        rva_count = locators.rvas.len(),
+        global_count = locators.globals.len(),
+        caps = locators.resolved_caps,
+        dcomp_iat = hooks.dcomp_iat.len(),
+        dwrite_iat = hooks.dwrite_iat.len(),
+        peek_message_iat = hooks.peek_message_iat.len(),
+        seam1 = hooks.seam1_detours.len(),
+        seam3 = hooks.seam3_detours.len(),
+        leyline = hooks.leyline_menu_detour.is_some(),
+        asset_load = hooks.asset_source_detour.is_some(),
+        settings_sidebar_sunrise = hooks.settings_sidebar_detour.is_some(),
+        native_settings = hooks.native_settings_detours.len(),
+        div_request_layout = hooks.div_request_layout_detour.is_some(),
+        div_layout_core = hooks.div_layout_core_detour.is_some(),
+        div_prepaint = hooks.div_prepaint_detour.is_some(),
+        stateful_div_paint = hooks.stateful_div_paint_detour.is_some(),
+        background_focus_iat = hooks.background_focus_iat.len(),
+        composer_gift = hooks.composer_gift_detour.is_some(),
+        composer_apps = hooks.composer_apps_detour.is_some(),
+        gateway_single = hooks.gateway_single.is_some(),
+        gateway_fallback = hooks.gateway_fallback.is_some(),
+        http_polls = hooks.http_polls.is_some(),
+        http_typing_poll = hooks.http_typing_poll.is_some(),
+        action_registrar = hooks.action_registrar.is_some(),
+        telemetry_hooks = hooks
+            .telemetry_guard
+            .as_ref()
+            .map(|g| g.installed_hook_count())
+            .unwrap_or(0),
+        process_launch = hooks.process_launch.is_some(),
+        "sunrise hooks installed"
+    );
+
+    if let Some(ref bs) = boot_state {
+        bs.set_phase(BootPhase::RuntimeBoot);
+    }
+
+    let bg_session = session.clone();
+    let bg_boot = boot_state.clone();
+    let bg_data = data_dir;
+    let _ = std::thread::Builder::new()
+        .name("sunrise-runtime-boot".to_owned())
+        .spawn(move || {
+            boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
+        });
+
+    let qa_pipe = if !isolated {
+        Some(QaPipeServer::start(session.clone(), boot_state.clone()))
+    } else {
+        None
+    };
+
+    store_live_runtime(LiveCoreRuntime {
+        boot_state,
+        hooks,
+        session: Some(session),
+        qa_pipe,
+    });
+}
+
+fn boot_plugins_and_themes_background(
+    session: &Arc<SunriseCoreSession>,
+    data_dir: &Path,
+    boot_state: Option<&Arc<BootStateHandle>>,
+) {
+    let mut js_loaded = 0usize;
+    if let Some(dist_dir) = discover_plugins_dist_dir(data_dir) {
+        match session.load_plugins_from_dist(&dist_dir) {
+            Ok(ids) => {
+                js_loaded = ids.len();
+                tracing::info!(count = js_loaded, dir = %dist_dir.display(), "loaded js plugins");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, dir = %dist_dir.display(), "failed to load js plugins");
+            }
+        }
+    } else {
+        tracing::warn!(data_dir = %data_dir.display(), "js plugins dist dir not found");
+    }
+
+    let installed_loaded = match session.load_installed_marketplace_plugins() {
+        Ok(ids) => {
+            if !ids.is_empty() {
+                tracing::info!(count = ids.len(), "loaded installed marketplace plugins");
+            }
+            ids.len()
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to load installed marketplace plugins");
+            0
+        }
+    };
+
+    let mut wasm_loaded = 0usize;
+    let in_data_wasm = data_dir.join("plugins").join("wasm");
+    if in_data_wasm.is_dir() {
+        match session.load_wasm_plugins_from_dir(&in_data_wasm) {
+            Ok(ids) => {
+                wasm_loaded = ids.len();
+                if wasm_loaded > 0 {
+                    tracing::info!(count = wasm_loaded, dir = %in_data_wasm.display(), "loaded wasm plugins");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, dir = %in_data_wasm.display(), "failed to load wasm plugins");
+            }
+        }
+    }
+
+    let mut themes_loaded = 0usize;
+    let mut watcher_active = false;
+    if let Some(themes_dir) = discover_themes_dir(data_dir) {
+        match session.load_themes_from_dir(&themes_dir, false) {
+            Ok(themes) => {
+                themes_loaded = themes.len();
+                tracing::info!(count = themes_loaded, dir = %themes_dir.display(), "loaded themes");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, dir = %themes_dir.display(), "failed to load themes");
+            }
+        }
+        let mut watch_sources = Vec::new();
+        let quick_css_path = data_dir.join("quick.sunrise.css");
+        if quick_css_path.is_file() {
+            watch_sources.push(WatchSource {
+                id: "quick-css.file".to_owned(),
+                path: quick_css_path,
+                layer: LayerOrder::User,
+                is_legacy_theme: false,
+                alias_map: None,
+            });
+        }
+        if !watch_sources.is_empty() {
+            watcher_active = session
+                .start_stylesheet_watcher(watch_sources, Duration::from_millis(25))
+                .is_ok();
+        }
+    } else {
+        tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
+    }
+
+    let marketplace_entries = session.refresh_marketplace().unwrap_or(0);
+    session.sync_native_settings_snapshot();
+
+    tracing::info!(
+        js_loaded,
+        installed_loaded,
+        wasm_loaded,
+        themes_loaded,
+        marketplace_entries,
+        watcher_active,
+        gui_mutation_rules = session.bridge().gpui().mutations.rule_count(),
+        chatbar_buttons = session.bridge().gpui().chatbar.len(),
+        endpoint_rules = sunrise_hooks::list_endpoint_rules().len(),
+        seam3_active = sunrise_gpui::scope_tree::is_seam3_active(),
+        telemetry_blocker = session.bridge().telemetry_blocker().is_enabled(),
+        telemetry_guard = is_telemetry_guard_enabled(),
+        "sunrise runtime background boot complete"
+    );
+
+    if let Some(bs) = boot_state {
+        bs.heartbeat();
+    }
+}
+
+fn store_live_runtime(live: LiveCoreRuntime) {
+    let cell = ACTIVE_STATE.get_or_init(|| Mutex::new(None));
+    *cell.lock() = Some(live);
+}
+
+#[derive(Clone)]
+struct SharedLogFile(Arc<Mutex<File>>);
+
+struct LockedLogWriter(Arc<Mutex<File>>);
+
+impl Write for LockedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.0.lock();
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.0.lock();
+        guard.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogFile {
+    type Writer = LockedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LockedLogWriter(self.0.clone())
+    }
+}
+
+fn init_local_tracing(data_dir: &Path) {
+    let logs_dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let log_path = logs_dir.join("sunrise.log");
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let writer = SharedLogFile(Arc::new(Mutex::new(file)));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(writer)
+            .try_init();
+        return;
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_target(false)
+        .try_init();
+}
+
+pub fn resolve_sunrise_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SUNRISE_DATA_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if is_sandbox_isolated() {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            return PathBuf::from(local).join("DiscordSunrise");
+        }
+    }
+    if let Some(base) = BaseDirs::new() {
+        return base.data_local_dir().join("DiscordSunrise");
+    }
+    std::env::temp_dir().join("DiscordSunrise")
+}
+
+fn resolve_launcher_exe() -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("SUNRISE_LAUNCHER_EXE").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dll_dir = current_dll_directory()?;
+    let candidate = dll_dir.join("sunrise-launcher.exe");
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    None
+}
+
+fn discover_plugins_dist_dir(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("SUNRISE_PLUGINS_DIR").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.join("manifest.json").is_file() {
+            return Some(p);
+        }
+        let dist = p.join("dist");
+        if dist.join("manifest.json").is_file() {
+            return Some(dist);
+        }
+    }
+    let in_data = data_dir.join("plugins").join("dist");
+    if in_data.join("manifest.json").is_file() {
+        return Some(in_data);
+    }
+    if let Some(dll_dir) = current_dll_directory() {
+        for ancestor in dll_dir.ancestors().take(4) {
+            let candidate = ancestor.join("plugins").join("dist");
+            if candidate.join("manifest.json").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn discover_marketplace_dir(data_dir: &Path) -> Option<PathBuf> {
+    let in_data = data_dir.join("marketplace");
+    if in_data.join("index.json").is_file() {
+        return Some(in_data);
+    }
+    if let Some(dll_dir) = current_dll_directory() {
+        let sibling = dll_dir.join("marketplace");
+        if sibling.join("index.json").is_file() {
+            return Some(sibling);
+        }
+        for ancestor in dll_dir.ancestors().take(4) {
+            let candidate = ancestor.join("marketplace");
+            if candidate.join("index.json").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn discover_themes_dir(data_dir: &Path) -> Option<PathBuf> {
+    let in_data = data_dir.join("themes");
+    if in_data.is_dir() {
+        return Some(in_data);
+    }
+    if let Some(dll_dir) = current_dll_directory() {
+        let sibling = dll_dir.join("themes");
+        if sibling.is_dir() {
+            return Some(sibling);
+        }
+        for ancestor in dll_dir.ancestors().take(4) {
+            let candidate = ancestor.join("plugins").join("themes");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn current_dll_directory() -> Option<PathBuf> {
+    let base = CORE_MODULE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = unsafe {
+        windows::Win32::System::LibraryLoader::GetModuleFileNameW(
+            HMODULE(base as *mut c_void),
+            &mut buf,
+        )
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    full.parent().map(Path::to_path_buf)
+}
+
+fn resolve_host_fn<F: Copy>(module_base: usize, locators: &LocatorTable, key: &str) -> Option<F> {
+    let rva = locators.rva(key)?;
+    if rva == 0 || module_base == 0 {
+        return None;
+    }
+    let raw_va = module_base.wrapping_add(rva as usize);
+    let safe_va = make_cfg_call_thunk(raw_va).ok()?;
+    let ptr = safe_va as *const ();
+    Some(unsafe { std::mem::transmute_copy::<*const (), F>(&ptr) })
+}
+
+fn resolve_native_component_fns(
+    module_base: usize,
+    locators: &LocatorTable,
+) -> NativeComponentFns {
+    NativeComponentFns {
+        div_set_id_str: resolve_host_fn(module_base, locators, RVA_DIV_SET_ID_STR),
+        div_set_text: resolve_host_fn(module_base, locators, RVA_DIV_SET_TEXT),
+        shared_string_into_any: resolve_host_fn(module_base, locators, RVA_SHARED_STRING_INTO_ANY),
+        mana_text: resolve_host_fn(module_base, locators, RVA_MANA_TEXT),
+        mana_switch: resolve_host_fn(module_base, locators, RVA_MANA_SWITCH),
+        mana_icon_into_any: resolve_host_fn(module_base, locators, RVA_MANA_ICON_INTO_ANY),
+        gpui_svg_new: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_NEW),
+        gpui_svg_into_any: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_INTO_ANY),
+    }
+}
+
+unsafe fn read_pe_image_size(module_base: usize) -> usize {
+    if module_base == 0 {
+        return 0;
+    }
+    let dos = unsafe { std::slice::from_raw_parts(module_base as *const u8, 0x40) };
+    if u16::from_le_bytes([dos[0], dos[1]]) != 0x5A4D {
+        return 0;
+    }
+    let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
+    let nt = unsafe { std::slice::from_raw_parts((module_base + e_lfanew) as *const u8, 0x80) };
+    if u32::from_le_bytes([nt[0], nt[1], nt[2], nt[3]]) != 0x0000_4550 {
+        return 0;
+    }
+    u32::from_le_bytes([nt[24 + 56], nt[24 + 57], nt[24 + 58], nt[24 + 59]]) as usize
+}

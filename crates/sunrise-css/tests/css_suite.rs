@@ -1,0 +1,910 @@
+use std::fs;
+use std::hint::black_box;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use smallvec::SmallVec;
+use sunrise_abi::css::{
+    AlignValue, DisplayValue, JustifyValue, LayerOrder, LengthValue, OverflowValue, PositionValue,
+};
+use sunrise_abi::ui::{ColorValue, Edges, FlexDir};
+use sunrise_css::{
+    AliasMap, CompileOptions, CssError, FontFormat, INFINITE_ITERATIONS, MatchNode, SelectorIndex,
+    StylesheetWatcher, WatchSource, compile_stylesheet, compile_stylesheet_with_options,
+    decode_font_spec, decode_font_to_sfnt, eval_calc, eval_color_mix, extract_theme_metadata,
+    import_legacy_theme, merge_stylesheets, parse_nth_child, state_flags,
+};
+use tempfile::TempDir;
+use ttf_parser::Face;
+
+fn sum_u32_be(bytes: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut iter = bytes.chunks_exact(4);
+    for chunk in &mut iter {
+        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    let rem = iter.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(tail));
+    }
+    sum
+}
+
+fn pad4(v: &mut Vec<u8>) {
+    while !v.len().is_multiple_of(4) {
+        v.push(0);
+    }
+}
+
+fn build_minimal_ttf() -> (Vec<u8>, Vec<([u8; 4], Vec<u8>)>) {
+    let head = {
+        let mut b = vec![0u8; 54];
+        b[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        b[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        b[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        b[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        b[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        b[36..38].copy_from_slice(&0i16.to_be_bytes());
+        b[38..40].copy_from_slice(&0i16.to_be_bytes());
+        b[40..42].copy_from_slice(&500i16.to_be_bytes());
+        b[42..44].copy_from_slice(&700i16.to_be_bytes());
+        b[44..46].copy_from_slice(&0u16.to_be_bytes());
+        b[46..48].copy_from_slice(&8u16.to_be_bytes());
+        b[48..50].copy_from_slice(&2i16.to_be_bytes());
+        b[50..52].copy_from_slice(&0i16.to_be_bytes());
+        b[52..54].copy_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    let hhea = {
+        let mut b = vec![0u8; 36];
+        b[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        b[4..6].copy_from_slice(&800i16.to_be_bytes());
+        b[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        b[10..12].copy_from_slice(&600u16.to_be_bytes());
+        b[34..36].copy_from_slice(&1u16.to_be_bytes());
+        b
+    };
+
+    let maxp = {
+        let mut b = vec![0u8; 32];
+        b[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        b[4..6].copy_from_slice(&1u16.to_be_bytes());
+        b
+    };
+
+    let hmtx = {
+        let mut b = Vec::new();
+        b.extend_from_slice(&600u16.to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    let loca = vec![0u8, 0u8, 0u8, 0u8];
+    let glyf = vec![0u8; 4];
+
+    let family_utf16: Vec<u8> = "SunriseTest"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let name = {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&18u16.to_be_bytes());
+        b.extend_from_slice(&3u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&0x0409u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&(family_utf16.len() as u16).to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&family_utf16);
+        b
+    };
+
+    let os2 = {
+        let mut b = vec![0u8; 86];
+        b[0..2].copy_from_slice(&1u16.to_be_bytes());
+        b[2..4].copy_from_slice(&500i16.to_be_bytes());
+        b[4..6].copy_from_slice(&700u16.to_be_bytes());
+        b[6..8].copy_from_slice(&5u16.to_be_bytes());
+        b[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        b[68..70].copy_from_slice(&800i16.to_be_bytes());
+        b[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        b[74..76].copy_from_slice(&800u16.to_be_bytes());
+        b[76..78].copy_from_slice(&200u16.to_be_bytes());
+        b
+    };
+
+    let post = {
+        let mut b = vec![0u8; 32];
+        b[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        b
+    };
+
+    let cmap = {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&3u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&12u32.to_be_bytes());
+        b.extend_from_slice(&4u16.to_be_bytes());
+        b.extend_from_slice(&32u16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&2u16.to_be_bytes());
+        b.extend_from_slice(&2u16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b
+    };
+
+    let mut tables = vec![
+        (*b"OS/2", os2),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name),
+        (*b"post", post),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let num_tables = tables.len() as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    let mut max_pow2 = 0u16;
+    while (1u32 << (max_pow2 + 1)) <= num_tables as u32 {
+        max_pow2 += 1;
+    }
+    let search_range = (1u16 << max_pow2) << 4;
+    let range_shift = (num_tables << 4) - search_range;
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&max_pow2.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let dir_start = out.len();
+    out.resize(dir_start + tables.len() * 16, 0);
+
+    let mut head_offset = 0usize;
+    for (idx, (tag, data)) in tables.iter().enumerate() {
+        let offset = out.len();
+        if tag == b"head" {
+            head_offset = offset;
+        }
+        let checksum = sum_u32_be(data);
+        out.extend_from_slice(data);
+        pad4(&mut out);
+
+        let entry = dir_start + idx * 16;
+        out[entry..entry + 4].copy_from_slice(tag);
+        out[entry + 4..entry + 8].copy_from_slice(&checksum.to_be_bytes());
+        out[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+        out[entry + 12..entry + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    }
+
+    let total_sum = sum_u32_be(&out);
+    let adjust = 0xB1B0_AFBAu32.wrapping_sub(total_sum);
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adjust.to_be_bytes());
+
+    (out, tables)
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 11);
+    out.push(0x78);
+    out.push(0x01);
+    out.push(0x01);
+    let len = data.len() as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn pack_woff1(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let header_size = 44usize;
+    let dir_size = tables.len() * 20;
+    let mut data_section = Vec::new();
+    let mut entries = Vec::new();
+    let mut total_sfnt = 12 + tables.len() * 16;
+
+    for (tag, raw) in tables {
+        let comp = zlib_stored(raw);
+        let (stored, comp_len) = if comp.len() < raw.len() {
+            (comp, true)
+        } else {
+            (raw.clone(), false)
+        };
+        let _ = comp_len;
+        let offset = (header_size + dir_size + data_section.len()) as u32;
+        let orig_checksum = sum_u32_be(raw);
+        entries.push((*tag, offset, stored.len() as u32, raw.len() as u32, orig_checksum));
+        data_section.extend_from_slice(&stored);
+        pad4(&mut data_section);
+        total_sfnt += (raw.len() + 3) & !3;
+    }
+
+    let total_len = (header_size + dir_size + data_section.len()) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(b"wOFF");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(total_sfnt as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    for (tag, off, comp_len, orig_len, checksum) in entries {
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&off.to_be_bytes());
+        out.extend_from_slice(&comp_len.to_be_bytes());
+        out.extend_from_slice(&orig_len.to_be_bytes());
+        out.extend_from_slice(&checksum.to_be_bytes());
+    }
+    out.extend_from_slice(&data_section);
+    out
+}
+
+fn push_uint_base128(out: &mut Vec<u8>, mut val: u32) {
+    let mut bytes = [0u8; 5];
+    let mut count = 0usize;
+    loop {
+        bytes[count] = (val & 0x7F) as u8;
+        val >>= 7;
+        count += 1;
+        if val == 0 {
+            break;
+        }
+    }
+    for i in (0..count).rev() {
+        let mut b = bytes[i];
+        if i != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+}
+
+fn pack_woff2(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut dir = Vec::new();
+    let mut stream = Vec::new();
+    let mut total_sfnt = 12 + tables.len() * 16;
+
+    for (tag, raw) in tables {
+        let flags = if tag == b"glyf" || tag == b"loca" {
+            (3u8 << 6) | 63u8
+        } else {
+            63u8
+        };
+        dir.push(flags);
+        dir.extend_from_slice(tag);
+        push_uint_base128(&mut dir, raw.len() as u32);
+        stream.extend_from_slice(raw);
+        total_sfnt += (raw.len() + 3) & !3;
+    }
+
+    let mut compressed = Vec::new();
+    let params = brotli::enc::BrotliEncoderParams::default();
+    brotli::BrotliCompress(&mut stream.as_slice(), &mut compressed, &params).unwrap();
+
+    let mut pad_len = (4 - ((48 + dir.len() + compressed.len()) % 4)) % 4;
+    if pad_len == 4 {
+        pad_len = 0;
+    }
+    let total_len = (48 + dir.len() + compressed.len() + pad_len) as u32;
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(b"wOF2");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(total_sfnt as u32).to_be_bytes());
+    out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&compressed);
+    out.resize(out.len() + pad_len, 0);
+    out
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn parses_and_compiles_full_sunrisess_features() {
+    let css = r#"
+        @layer theme, plugin, user;
+
+        @wallpaper {
+            url: "wallpapers/nebula.gif";
+            opacity: 0.45;
+            blur: 14px;
+        }
+
+        @keyframes pulse-border {
+            from { opacity: 0.3; padding: 4px; }
+            50% { opacity: 1.0; padding: 8px; }
+            to { opacity: 0.3; padding: 4px; }
+        }
+
+        @layer theme {
+            :root {
+                --brand: #5865f2;
+                --panel-gap: 8px;
+                --surface: color-mix(in srgb, var(--brand) 20%, #101218 80%);
+            }
+            #channel-sidebar-resize {
+                width: 2px;
+                background: var(--brand);
+            }
+        }
+
+        @layer plugin {
+            [id^="message-row-"] {
+                display: flex;
+                flex-direction: column;
+                padding: 4px 12px;
+                margin-bottom: var(--missing-margin, 6px);
+                width: calc(100% - 24px);
+                background: var(--surface);
+            }
+            [id$="-pinned"][id*="message"] {
+                border: 2px solid var(--brand);
+                border-radius: 10px 6px;
+            }
+        }
+
+        @layer user {
+            #app-shell:has(view(voice-connected)) #user-area {
+                border-top: 2px solid #23a55a;
+                animation: pulse-border 2s ease-in-out infinite;
+            }
+            view(member-list) {
+                display: none;
+            }
+            leyline(modal) {
+                position: absolute;
+                overflow: hidden;
+                align-items: center;
+                justify-content: space-between;
+                gap: var(--panel-gap);
+                backdrop-filter: blur(18px) saturate(1.4);
+                background: rgba(20, 22, 30, 0.72);
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+                transition: opacity 140ms ease-out 20ms, background 200ms linear;
+            }
+            [role="button"][label="Send Message"]:not([disabled]):hover {
+                opacity: 0.9;
+                background: color-mix(in srgb, #5865f2 50%, #ffffff 50%);
+            }
+            [id^="message-row-"]:nth-child(2n+1) {
+                background: #1a1b24;
+            }
+            [data-compact="true"] > .row-item + .row-item:first-child {
+                order: 2;
+            }
+        }
+    "#;
+
+    let sheet = compile_stylesheet(css);
+    assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
+    assert_eq!(sheet.rules.len(), 9);
+
+    let wp = sheet.wallpaper.as_ref().expect("wallpaper parsed");
+    assert_eq!(wp.url_or_path, "wallpapers/nebula.gif");
+    assert!((wp.opacity - 0.45).abs() < 1e-4);
+    assert!((wp.blur_px - 14.0).abs() < 1e-4);
+    assert!(wp.animated);
+
+    let kf = sheet.keyframes.get("pulse-border").expect("keyframes parsed");
+    assert_eq!(kf.stops.len(), 3);
+    assert!((kf.stops[1].offset - 0.5).abs() < 1e-4);
+    assert_eq!(kf.stops[1].visual.opacity, Some(1.0));
+
+    let msg_rule = &sheet.rules[1];
+    assert_eq!(msg_rule.layer, LayerOrder::Plugin);
+    assert_eq!(msg_rule.taffy.display, Some(DisplayValue::Flex));
+    assert_eq!(msg_rule.taffy.flex_direction, Some(FlexDir::Column));
+    assert_eq!(msg_rule.taffy.width, Some(LengthValue::Calc { percent: 100.0, px: -24.0 }));
+    assert_eq!(
+        msg_rule.taffy.padding,
+        Some([
+            Some(LengthValue::Px(4.0)),
+            Some(LengthValue::Px(12.0)),
+            Some(LengthValue::Px(4.0)),
+            Some(LengthValue::Px(12.0)),
+        ])
+    );
+    assert_eq!(
+        msg_rule.taffy.margin,
+        Some([None, None, Some(LengthValue::Px(6.0)), None])
+    );
+    assert_eq!(msg_rule.visual.background, Some(ColorValue::Rgba(30, 35, 68, 255)));
+
+    let pinned_rule = &sheet.rules[2];
+    assert_eq!(pinned_rule.visual.border_widths, Some(Edges::all(2.0)));
+    assert_eq!(
+        pinned_rule.visual.corner_radii,
+        Some(Edges { top: 10.0, right: 6.0, bottom: 10.0, left: 6.0 })
+    );
+
+    let pulse_rule = &sheet.rules[3];
+    assert_eq!(pulse_rule.effect.animation_name.as_deref(), Some("pulse-border"));
+    assert_eq!(pulse_rule.effect.animation_duration_ms, Some(2000.0));
+    assert_eq!(pulse_rule.effect.animation_iterations, Some(INFINITE_ITERATIONS));
+
+    let modal_rule = &sheet.rules[5];
+    assert_eq!(modal_rule.taffy.position, Some(PositionValue::Absolute));
+    assert_eq!(modal_rule.taffy.overflow_x, Some(OverflowValue::Hidden));
+    assert_eq!(modal_rule.taffy.align_items, Some(AlignValue::Center));
+    assert_eq!(modal_rule.taffy.justify_content, Some(JustifyValue::SpaceBetween));
+    assert_eq!(modal_rule.taffy.gap_x, Some(LengthValue::Px(8.0)));
+    assert_eq!(modal_rule.effect.backdrop_blur_px, Some(18.0));
+    assert_eq!(modal_rule.effect.transitions.len(), 2);
+    assert_eq!(modal_rule.effect.transitions[0].delay_ms, 20.0);
+    assert_eq!(modal_rule.visual.box_shadow.as_ref().unwrap().len(), 1);
+
+    let json = serde_json::to_string(&sheet).expect("json serialize");
+    let decoded: sunrise_abi::css::CompiledStylesheet =
+        serde_json::from_str(&json).expect("json deserialize");
+    assert_eq!(decoded.rules.len(), sheet.rules.len());
+    assert_eq!(decoded.wallpaper, sheet.wallpaper);
+    assert_eq!(decoded.keyframes, sheet.keyframes);
+}
+
+#[test]
+fn functions_calc_color_mix_nth_child_and_cycles() {
+    assert_eq!(eval_calc("100% - 12px"), Some(LengthValue::Calc { percent: 100.0, px: -12.0 }));
+    assert_eq!(eval_calc("(100% - 24px) / 2"), Some(LengthValue::Calc { percent: 50.0, px: -12.0 }));
+    assert_eq!(eval_calc("2 * (10% + 4px)"), Some(LengthValue::Calc { percent: 20.0, px: 8.0 }));
+    assert_eq!(eval_calc("16px + 1rem"), Some(LengthValue::Px(32.0)));
+    assert_eq!(eval_calc("40% + 60%"), Some(LengthValue::Percent(100.0)));
+
+    let vars = Default::default();
+    assert_eq!(eval_color_mix("in srgb, #ff0000 50%, #0000ff 50%", &vars), Some([128, 0, 128, 255]));
+    assert_eq!(eval_color_mix("in srgb, #ffffff 25%, #000000", &vars), Some([64, 64, 64, 255]));
+    assert_eq!(eval_color_mix("in srgb, #ff0000 50%, transparent", &vars), Some([255, 0, 0, 128]));
+
+    assert_eq!(parse_nth_child("odd"), Some((2, 1)));
+    assert_eq!(parse_nth_child("even"), Some((2, 0)));
+    assert_eq!(parse_nth_child("2n+1"), Some((2, 1)));
+    assert_eq!(parse_nth_child("3n - 2"), Some((3, -2)));
+    assert_eq!(parse_nth_child("-n+3"), Some((-1, 3)));
+    assert_eq!(parse_nth_child("5"), Some((0, 5)));
+
+    let cyclic = compile_stylesheet(":root { --a: var(--b); --b: var(--a); } #x { color: var(--a); }");
+    assert!(cyclic.diagnostics.iter().any(|d| d.message.contains("cycle")));
+}
+
+#[test]
+fn layer_cascade_and_selector_matching_semantics() {
+    let theme_css = compile_stylesheet_with_options(
+        "#target { padding: 4px; color: #111111; }",
+        &CompileOptions {
+            id: "theme",
+            default_layer: LayerOrder::Theme,
+            ..CompileOptions::default()
+        },
+    );
+    let plugin_css = compile_stylesheet_with_options(
+        "#target { padding: 8px; } [id^=\"message-row-\"] { margin-top: 2px; }",
+        &CompileOptions {
+            id: "plugin",
+            default_layer: LayerOrder::Plugin,
+            ..CompileOptions::default()
+        },
+    );
+    let user_css = compile_stylesheet_with_options(
+        "#target { padding: 12px; }
+         #shell:has(view(voice-connected)) > #footer { border-top: 2px solid #23a55a; }
+         #shell > #first + #second:nth-child(2):last-child:not([disabled]):hover { opacity: 0.75; }
+         #shell:has(> #direct-child) { width: 800px; }",
+        &CompileOptions {
+            id: "user",
+            default_layer: LayerOrder::User,
+            ..CompileOptions::default()
+        },
+    );
+    let merged = merge_stylesheets(&[user_css, theme_css, plugin_css], "bundle");
+    let index = SelectorIndex::build(&merged);
+
+    let sym = |s: &str| index.lookup_symbol(s);
+    let nodes = [
+        MatchNode {
+            id_sym: sym("target"),
+            id_str: "target",
+            ..MatchNode::default()
+        },
+        MatchNode {
+            id_sym: sym("shell"),
+            id_str: "shell",
+            children: &[2, 3, 4],
+            ..MatchNode::default()
+        },
+        MatchNode {
+            id_sym: sym("first"),
+            id_str: "first",
+            sibling_index: 1,
+            sibling_count: 3,
+            children: &[5],
+            ..MatchNode::default()
+        },
+        MatchNode {
+            id_sym: sym("second"),
+            id_str: "second",
+            sibling_index: 2,
+            sibling_count: 2,
+            state_flags: state_flags::HOVER,
+            ..MatchNode::default()
+        },
+        MatchNode {
+            id_sym: sym("footer"),
+            id_str: "footer",
+            sibling_index: 3,
+            sibling_count: 3,
+            ..MatchNode::default()
+        },
+        MatchNode {
+            view_tag: sym("voice-connected"),
+            ..MatchNode::default()
+        },
+    ];
+
+    let mut out = SmallVec::new();
+    index.match_node_in_tree(&nodes, &[], None, 0, &mut out);
+    let (taffy, visual, _) = index.resolve_cascade(&out);
+    assert_eq!(taffy.padding, Some([Some(LengthValue::Px(12.0)); 4]));
+    assert_eq!(visual.text_color, Some(ColorValue::Rgba(0x11, 0x11, 0x11, 0xFF)));
+
+    index.match_node_in_tree(&nodes, &[1], None, 4, &mut out);
+    let (_, visual, _) = index.resolve_cascade(&out);
+    assert_eq!(visual.border_widths.unwrap().top, 2.0);
+    assert_eq!(visual.border_color, Some(ColorValue::Rgba(0x23, 0xa5, 0x5a, 0xFF)));
+
+    index.match_node_in_tree(&nodes, &[1], Some(2), 3, &mut out);
+    let (_, visual, _) = index.resolve_cascade(&out);
+    assert_eq!(visual.opacity, Some(0.75));
+
+    index.match_node_in_tree(&nodes, &[], None, 1, &mut out);
+    let (taffy, _, _) = index.resolve_cascade(&out);
+    assert_eq!(taffy.width, None);
+}
+
+#[test]
+fn selector_automaton_200_rules_benchmark() {
+    let mut css = String::with_capacity(16_384);
+    for i in 0..60 {
+        css.push_str(&format!("#exact-node-{i} {{ padding: {}px; }}\n", i % 16));
+    }
+    for i in 0..40 {
+        css.push_str(&format!("[id^=\"widget-prefix-{i}-\"] {{ margin-left: {}px; }}\n", i % 8));
+    }
+    for i in 0..30 {
+        css.push_str(&format!("view(panel-{i}) {{ gap: {}px; }}\n", i % 12));
+    }
+    for i in 0..25 {
+        css.push_str(&format!("leyline(ctrl-{i}) {{ width: {}px; }}\n", 100 + i));
+    }
+    for i in 0..25 {
+        css.push_str(&format!(".cls-{i} {{ opacity: 0.9; }}\n"));
+    }
+    for i in 0..10 {
+        css.push_str(&format!("[role=\"role-{i}\"] {{ border-radius: {}px; }}\n", i + 2));
+    }
+    css.push_str("[id^=\"message-row-\"] { padding: 4px 12px; }\n");
+    css.push_str("[id^=\"message-header-\"]:hover { background: #222430; }\n");
+    css.push_str("[id^=\"message-time-\"] { margin-right: 48px; }\n");
+    css.push_str("[id^=\"member-row-\"] { height: 42px; }\n");
+    css.push_str("#channel-sidebar-resize { width: 2px; }\n");
+    css.push_str("view(member-list) { display: none; }\n");
+    css.push_str("view(server-list) { width: 56px; }\n");
+    css.push_str("leyline(modal) { backdrop-filter: blur(18px); }\n");
+    css.push_str("[role=\"button\"][label=\"Send Message\"] { background: #5865f2; }\n");
+    css.push_str("[id^=\"message-header-\"] > [id^=\"message-time-\"] { opacity: 0.85; }\n");
+    assert_eq!(compile_stylesheet(&css).rules.len(), 200);
+
+    let sheet = compile_stylesheet(&css);
+    let index = SelectorIndex::build(&sheet);
+
+    let view_ml = index.lookup_symbol("member-list");
+    let view_chat = index.lookup_symbol("chat-pane");
+    let role_btn = index.lookup_symbol("button");
+    let label_send = index.lookup_symbol("Send Message");
+    let exact_id = index.lookup_symbol("channel-sidebar-resize");
+    let leyline_modal = index.lookup_symbol("modal");
+    let cls_custom = [index.lookup_symbol("cls-7").unwrap()];
+
+    let stack_msg_time = [
+        MatchNode { view_tag: view_chat, ..MatchNode::default() },
+        MatchNode { id_str: "message-row-123456789012345", ..MatchNode::default() },
+        MatchNode { id_str: "message-header-123456789012345", state_flags: state_flags::HOVER, ..MatchNode::default() },
+        MatchNode { id_str: "message-time-123456789012345", ..MatchNode::default() },
+    ];
+    let stack_member = [
+        MatchNode { view_tag: view_ml, ..MatchNode::default() },
+        MatchNode { id_str: "member-row-987654321098765", ..MatchNode::default() },
+    ];
+    let stack_button = [
+        MatchNode { leyline_tag: leyline_modal, ..MatchNode::default() },
+        MatchNode { role: role_btn, label: label_send, classes: &cls_custom, ..MatchNode::default() },
+    ];
+    let stack_anon = [
+        MatchNode { view_tag: view_chat, ..MatchNode::default() },
+        MatchNode::default(),
+    ];
+    let stack_exact = [
+        MatchNode { id_sym: exact_id, id_str: "channel-sidebar-resize", ..MatchNode::default() },
+    ];
+
+    let samples: [&[MatchNode<'_>]; 8] = [
+        &stack_msg_time,
+        &stack_member,
+        &stack_button,
+        &stack_anon,
+        &stack_exact,
+        &stack_anon,
+        &stack_msg_time,
+        &stack_anon,
+    ];
+
+    let mut out = SmallVec::<[u32; 16]>::new();
+    for _ in 0..10_000 {
+        for s in samples {
+            index.match_stack(black_box(s), &mut out);
+            black_box(out.len());
+        }
+    }
+
+    let rounds = 50_000usize;
+    let total_nodes = (rounds * samples.len()) as f64;
+    let start = Instant::now();
+    let mut matched_total = 0usize;
+    for _ in 0..rounds {
+        for s in samples {
+            index.match_stack(black_box(s), &mut out);
+            matched_total += out.len();
+        }
+    }
+    let elapsed = start.elapsed();
+    let ns_per_node = elapsed.as_nanos() as f64 / total_nodes;
+    eprintln!("selector_benchmark: {total_nodes} nodes in {elapsed:?} => {ns_per_node:.2} ns/node (matches={matched_total})");
+    assert!(matched_total > 0);
+    #[cfg(not(debug_assertions))]
+    assert!(ns_per_node < 80.0, "expected <80 ns/node in release, got {ns_per_node:.2} ns/node");
+}
+
+#[test]
+fn legacy_theme_import_and_alias_map() {
+    let legacy_css = r#"
+        /**
+         * @name Frosted Dusk
+         * @author SunriseThemes
+         * @description Legacy BetterDiscord theme fixture
+         * @version 1.2.0
+         * @source example.invalid/frosted-dusk
+         */
+        :root {
+            --background-primary: #1a1b26;
+            --background-secondary: #16161e;
+            --background-tertiary: #111218;
+            --text-normal: #c0caf5;
+            --text-muted: #787c99;
+            --brand-experiment: #7aa2f7;
+            --interactive-normal: #a9b1d6;
+            --channeltextarea-background: #24283b;
+            --font-primary: "Inter";
+            --app-bg: url("assets/dusk.png");
+            --backdrop-blur: 16px;
+            --background-opacity: 0.6;
+        }
+        .chatContent_abc123 {
+            background: transparent;
+        }
+        .theme-dark .container__2637a {
+            padding: 6px;
+        }
+        div > span {
+            color: var(--text-normal);
+        }
+    "#;
+
+    let meta = extract_theme_metadata(legacy_css);
+    assert_eq!(meta.name.as_deref(), Some("Frosted Dusk"));
+    assert_eq!(meta.author.as_deref(), Some("SunriseThemes"));
+    assert_eq!(meta.version.as_deref(), Some("1.2.0"));
+
+    let imported = import_legacy_theme(legacy_css, "frosted-dusk", None, None);
+    assert_eq!(imported.metadata.name.as_deref(), Some("Frosted Dusk"));
+    assert_eq!(imported.tokens.get("bg.primary").map(String::as_str), Some("#1a1b26"));
+    assert_eq!(imported.tokens.get("bg.secondary").map(String::as_str), Some("#16161e"));
+    assert_eq!(imported.tokens.get("text.primary").map(String::as_str), Some("#c0caf5"));
+    assert_eq!(imported.tokens.get("brand.primary").map(String::as_str), Some("#7aa2f7"));
+    assert_eq!(imported.tokens.get("interactive.normal").map(String::as_str), Some("#a9b1d6"));
+    assert_eq!(imported.tokens.get("bg.channel_textarea").map(String::as_str), Some("#24283b"));
+    assert_eq!(imported.tokens.get("font.primary").map(String::as_str), Some("\"Inter\""));
+
+    let wp = imported.wallpaper.as_ref().expect("wallpaper imported");
+    assert_eq!(wp.url_or_path, "assets/dusk.png");
+    assert!((wp.blur_px - 16.0).abs() < 1e-4);
+    assert!((wp.opacity - 0.6).abs() < 1e-4);
+
+    let warnings: Vec<_> = imported
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == "warning")
+        .collect();
+    assert!(warnings.len() >= 3, "expected chromium selector warnings, got {:?}", imported.diagnostics);
+    assert!(imported.rules.is_empty());
+
+    let alias = AliasMap::from_json(
+        r#"{
+            "name": "phoenix-compat",
+            "version": "1.0.0",
+            "tokens": { "--brand-experiment": "accent.custom" },
+            "selectors": {
+                ".chatContent_abc123": "view(chat-pane)",
+                ".theme-dark .container__2637a": "[id^=\"message-row-\"]"
+            }
+        }"#,
+    )
+    .expect("alias json parses");
+
+    let aliased = import_legacy_theme(legacy_css, "frosted-dusk-aliased", Some(&alias), None);
+    assert_eq!(aliased.rules.len(), 2);
+    assert_eq!(aliased.tokens.get("accent.custom").map(String::as_str), Some("#7aa2f7"));
+}
+
+#[test]
+fn decodes_woff1_woff2_and_data_uri_fonts() {
+    let (ttf, tables) = build_minimal_ttf();
+    let face_orig = Face::parse(&ttf, 0).expect("synthetic TTF valid");
+    assert_eq!(face_orig.number_of_glyphs(), 1);
+
+    let (fmt_ttf, out_ttf) = decode_font_to_sfnt(&ttf).expect("ttf passthrough");
+    assert_eq!(fmt_ttf, FontFormat::Ttf);
+    assert!(Face::parse(&out_ttf, 0).is_ok());
+
+    let woff1 = pack_woff1(&tables);
+    let (fmt1, decoded1) = decode_font_to_sfnt(&woff1).expect("woff1 decode");
+    assert_eq!(fmt1, FontFormat::Woff1);
+    let face1 = Face::parse(&decoded1, 0).expect("decoded woff1 SFNT valid");
+    assert_eq!(face1.number_of_glyphs(), 1);
+
+    let woff2 = pack_woff2(&tables);
+    let spec2 = decode_font_spec(&woff2, None, None, None).expect("woff2 decode");
+    assert_eq!(spec2.family, "SunriseTest");
+    assert_eq!(spec2.weight, 700);
+    let face2 = Face::parse(&spec2.ttf_bytes, 0).expect("decoded woff2 SFNT valid");
+    assert_eq!(face2.number_of_glyphs(), 1);
+
+    let data_uri = format!("data:font/woff2;base64,{}", encode_base64(&woff2));
+    let css = format!(
+        "@font-face {{ font-family: \"EmbeddedSunrise\"; font-weight: 600; src: url(\"{data_uri}\") format(\"woff2\"); }}"
+    );
+    let sheet = compile_stylesheet(&css);
+    assert_eq!(sheet.fonts.len(), 1, "diagnostics: {:?}", sheet.diagnostics);
+    assert_eq!(sheet.fonts[0].family, "EmbeddedSunrise");
+    assert_eq!(sheet.fonts[0].weight, 600);
+    assert!(Face::parse(&sheet.fonts[0].ttf_bytes, 0).is_ok());
+
+    let mut bomb = woff2.clone();
+    bomb[16..20].copy_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+    assert!(matches!(decode_font_to_sfnt(&bomb), Err(CssError::FontDecode(_))));
+    assert!(matches!(decode_font_to_sfnt(b"bad"), Err(CssError::FontDecode(_))));
+}
+
+#[test]
+fn hot_reload_watcher_debounces_and_swaps_atomically() {
+    let dir = TempDir::new().expect("temp dir");
+    let css_path = dir.path().join("quick.sunrise.css");
+    fs::write(&css_path, "#target { padding: 4px; }\n").expect("seed css");
+
+    let reload_count = Arc::new(AtomicUsize::new(0));
+    let count_cb = Arc::clone(&reload_count);
+    let watcher = StylesheetWatcher::start(
+        vec![WatchSource {
+            id: "quick".to_owned(),
+            path: css_path.clone(),
+            layer: LayerOrder::User,
+            is_legacy_theme: false,
+            alias_map: None,
+        }],
+        Duration::from_millis(60),
+        Some(Arc::new(move |_evt| {
+            count_cb.fetch_add(1, Ordering::Relaxed);
+        })),
+    )
+    .expect("start watcher");
+
+    assert_eq!(watcher.generation(), 1);
+    assert_eq!(
+        watcher.snapshot().rules[0].taffy.padding,
+        Some([Some(LengthValue::Px(4.0)); 4])
+    );
+
+    for px in [6, 8, 10, 12, 16] {
+        let mut file = fs::File::create(&css_path).expect("write burst");
+        writeln!(file, "#target {{ padding: {px}px; }}").expect("writeln");
+        file.flush().expect("flush");
+        drop(file);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while watcher.generation() < 2 && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(watcher.generation() >= 2, "watcher did not pick up modification");
+    assert_eq!(
+        watcher.snapshot().rules[0].taffy.padding,
+        Some([Some(LengthValue::Px(16.0)); 4])
+    );
+    assert!(
+        reload_count.load(Ordering::Relaxed) <= 2,
+        "debounce failed, reloads={}",
+        reload_count.load(Ordering::Relaxed)
+    );
+
+    let evt = watcher.reload_now().expect("manual reload");
+    assert!(evt.error.is_none());
+    assert!(evt.compile_us < 10_000, "compile_us too slow: {}", evt.compile_us);
+    assert_eq!(watcher.index().rule_count(), 1);
+}

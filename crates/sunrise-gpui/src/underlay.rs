@@ -1,0 +1,516 @@
+use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, ImageFormat};
+use std::io::Cursor;
+use std::path::Path;
+use sunrise_abi::WallpaperSpec;
+use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain1, IDXGIFactory2};
+
+use crate::d3d11_renderer::{UNDERLAY_PS_HLSL, UNDERLAY_VS_HLSL, compile_hlsl};
+use crate::dcomp::create_premultiplied_swapchain_desc;
+use crate::error::GpuiError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WallpaperFitMode {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedWallpaperFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_premultiplied: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct UnderlayConstants {
+    uv_scale: [f32; 2],
+    uv_offset: [f32; 2],
+    texel_size: [f32; 2],
+    opacity: f32,
+    blur_px: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnderlayWallpaper {
+    pub source_label: String,
+    pub frames: Vec<DecodedWallpaperFrame>,
+    pub current_frame: usize,
+    pub elapsed_ms: u32,
+    pub opacity: f32,
+    pub blur_px: f32,
+    pub fit_mode: WallpaperFitMode,
+    pub dirty: bool,
+}
+
+impl UnderlayWallpaper {
+    pub fn empty() -> Self {
+        Self {
+            source_label: String::new(),
+            frames: Vec::new(),
+            current_frame: 0,
+            elapsed_ms: 0,
+            opacity: 1.0,
+            blur_px: 0.0,
+            fit_mode: WallpaperFitMode::Cover,
+            dirty: false,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.frames.is_empty() && self.opacity > 0.001
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
+    pub fn load_from_path(path: &Path, spec: &WallpaperSpec) -> Result<Self, GpuiError> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| GpuiError::WallpaperDecode(format!("{}: {e}", path.display())))?;
+        Self::load_from_bytes(&bytes, spec)
+    }
+
+    pub fn load_from_bytes(bytes: &[u8], spec: &WallpaperSpec) -> Result<Self, GpuiError> {
+        let format = image::guess_format(bytes)
+            .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+
+        let frames = if format == ImageFormat::Gif {
+            decode_gif_frames(bytes)?
+        } else {
+            let dyn_img = image::load_from_memory_with_format(bytes, format)
+                .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+            let rgba = dyn_img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            vec![DecodedWallpaperFrame {
+                width,
+                height,
+                rgba_premultiplied: premultiply_rgba(rgba.as_raw()),
+                delay_ms: 0,
+            }]
+        };
+
+        if frames.is_empty() {
+            return Err(GpuiError::WallpaperDecode(
+                "decoded image contained zero frames".to_owned(),
+            ));
+        }
+
+        Ok(Self {
+            source_label: spec.url_or_path.clone(),
+            frames,
+            current_frame: 0,
+            elapsed_ms: 0,
+            opacity: spec.opacity.clamp(0.0, 1.0),
+            blur_px: spec.blur_px.max(0.0),
+            fit_mode: WallpaperFitMode::Cover,
+            dirty: true,
+        })
+    }
+
+    pub fn set_solid_test_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: [u8; 4],
+        opacity: f32,
+        blur_px: f32,
+    ) {
+        let count = (width as usize).saturating_mul(height as usize);
+        let mut raw = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            raw.extend_from_slice(&rgba);
+        }
+        self.frames = vec![DecodedWallpaperFrame {
+            width,
+            height,
+            rgba_premultiplied: premultiply_rgba(&raw),
+            delay_ms: 0,
+        }];
+        self.current_frame = 0;
+        self.elapsed_ms = 0;
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self.blur_px = blur_px.max(0.0);
+        self.dirty = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.current_frame = 0;
+        self.elapsed_ms = 0;
+        self.dirty = true;
+    }
+
+    pub fn current(&self) -> Option<&DecodedWallpaperFrame> {
+        self.frames.get(self.current_frame)
+    }
+
+    pub fn tick(&mut self, delta_ms: u32) -> bool {
+        if self.frames.len() <= 1 {
+            return false;
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(delta_ms);
+        let mut advanced = false;
+        loop {
+            let delay = self.frames[self.current_frame].delay_ms.max(16);
+            if self.elapsed_ms < delay {
+                break;
+            }
+            self.elapsed_ms -= delay;
+            self.current_frame = (self.current_frame + 1) % self.frames.len();
+            self.dirty = true;
+            advanced = true;
+        }
+        advanced
+    }
+
+    pub fn compute_uv_transform(&self, viewport_w: f32, viewport_h: f32) -> ([f32; 2], [f32; 2]) {
+        let Some(frame) = self.current() else {
+            return ([1.0, 1.0], [0.0, 0.0]);
+        };
+        if viewport_w <= 0.0 || viewport_h <= 0.0 || frame.width == 0 || frame.height == 0 {
+            return ([1.0, 1.0], [0.0, 0.0]);
+        }
+        let img_aspect = frame.width as f32 / frame.height as f32;
+        let view_aspect = viewport_w / viewport_h;
+        match self.fit_mode {
+            WallpaperFitMode::Stretch => ([1.0, 1.0], [0.0, 0.0]),
+            WallpaperFitMode::Cover => {
+                if view_aspect > img_aspect {
+                    let scale_y = img_aspect / view_aspect;
+                    ([1.0, scale_y], [0.0, (1.0 - scale_y) * 0.5])
+                } else {
+                    let scale_x = view_aspect / img_aspect;
+                    ([scale_x, 1.0], [(1.0 - scale_x) * 0.5, 0.0])
+                }
+            }
+            WallpaperFitMode::Contain => {
+                if view_aspect > img_aspect {
+                    let scale_x = view_aspect / img_aspect;
+                    ([scale_x, 1.0], [(1.0 - scale_x) * 0.5, 0.0])
+                } else {
+                    let scale_y = img_aspect / view_aspect;
+                    ([1.0, scale_y], [0.0, (1.0 - scale_y) * 0.5])
+                }
+            }
+        }
+    }
+}
+
+fn decode_gif_frames(bytes: &[u8]) -> Result<Vec<DecodedWallpaperFrame>, GpuiError> {
+    let decoder = GifDecoder::new(Cursor::new(bytes))
+        .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+    let frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| GpuiError::WallpaperDecode(e.to_string()))?;
+    let mut decoded = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = if den == 0 {
+            100
+        } else {
+            (num / den).max(16)
+        };
+        let buffer = frame.into_buffer();
+        let (width, height) = buffer.dimensions();
+        decoded.push(DecodedWallpaperFrame {
+            width,
+            height,
+            rgba_premultiplied: premultiply_rgba(buffer.as_raw()),
+            delay_ms,
+        });
+    }
+    Ok(decoded)
+}
+
+pub fn premultiply_rgba(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len()];
+    for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let a = src[3] as u32;
+        dst[0] = ((src[0] as u32 * a + 127) / 255) as u8;
+        dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+        dst[2] = ((src[2] as u32 * a + 127) / 255) as u8;
+        dst[3] = src[3];
+    }
+    out
+}
+
+pub struct D3D11UnderlayRenderer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swapchain: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuffer: ID3D11Buffer,
+    blend_state: ID3D11BlendState,
+    sampler: ID3D11SamplerState,
+    texture: Option<ID3D11Texture2D>,
+    srv: Option<ID3D11ShaderResourceView>,
+    uploaded_frame_idx: usize,
+    uploaded_dims: (u32, u32),
+    width: u32,
+    height: u32,
+}
+
+impl D3D11UnderlayRenderer {
+    pub fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        factory: &IDXGIFactory2,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuiError> {
+        let desc = create_premultiplied_swapchain_desc(width, height);
+        let swapchain =
+            unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
+
+        let vs_bytes = compile_hlsl(UNDERLAY_VS_HLSL, "vs_main", "vs_5_0")?;
+        let ps_bytes = compile_hlsl(UNDERLAY_PS_HLSL, "ps_main", "ps_5_0")?;
+
+        let mut vs = None;
+        unsafe { device.CreateVertexShader(&vs_bytes, None, Some(&mut vs))? };
+        let vs = vs.ok_or_else(|| GpuiError::D3D11("underlay vs creation failed".to_owned()))?;
+
+        let mut ps = None;
+        unsafe { device.CreatePixelShader(&ps_bytes, None, Some(&mut ps))? };
+        let ps = ps.ok_or_else(|| GpuiError::D3D11("underlay ps creation failed".to_owned()))?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<UnderlayConstants>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut cbuffer = None;
+        unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))? };
+        let cbuffer =
+            cbuffer.ok_or_else(|| GpuiError::D3D11("underlay cbuffer failed".to_owned()))?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_ZERO,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_ZERO,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_state = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend_state))? };
+        let blend_state = blend_state
+            .ok_or_else(|| GpuiError::D3D11("underlay blend state failed".to_owned()))?;
+
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler))? };
+        let sampler =
+            sampler.ok_or_else(|| GpuiError::D3D11("underlay sampler failed".to_owned()))?;
+
+        let mut renderer = Self {
+            device,
+            context,
+            swapchain,
+            rtv: None,
+            vs,
+            ps,
+            cbuffer,
+            blend_state,
+            sampler,
+            texture: None,
+            srv: None,
+            uploaded_frame_idx: usize::MAX,
+            uploaded_dims: (0, 0),
+            width: width.max(1),
+            height: height.max(1),
+        };
+        renderer.rebuild_rtv()?;
+        Ok(renderer)
+    }
+
+    pub fn swapchain(&self) -> &IDXGISwapChain1 {
+        &self.swapchain
+    }
+
+    fn rebuild_rtv(&mut self) -> Result<(), GpuiError> {
+        self.rtv = None;
+        let backbuffer: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
+        let mut rtv = None;
+        unsafe { self.device.CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))? };
+        self.rtv = rtv;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuiError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h {
+            return Ok(());
+        }
+        self.rtv = None;
+        unsafe {
+            self.swapchain.ResizeBuffers(
+                2,
+                w,
+                h,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            )?;
+        }
+        self.width = w;
+        self.height = h;
+        self.rebuild_rtv()
+    }
+
+    fn upload_frame(&mut self, frame: &DecodedWallpaperFrame, frame_idx: usize) -> Result<(), GpuiError> {
+        let needs_recreate = self.texture.is_none() || self.uploaded_dims != (frame.width, frame.height);
+        if needs_recreate {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: frame.width.max(1),
+                Height: frame.height.max(1),
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: frame.rgba_premultiplied.as_ptr() as *const _,
+                SysMemPitch: frame.width * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe { self.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))? };
+            let tex = tex.ok_or_else(|| GpuiError::D3D11("underlay texture failed".to_owned()))?;
+            let mut srv = None;
+            unsafe { self.device.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
+            self.texture = Some(tex);
+            self.srv = srv;
+            self.uploaded_dims = (frame.width, frame.height);
+            self.uploaded_frame_idx = frame_idx;
+        } else if self.uploaded_frame_idx != frame_idx {
+            if let Some(tex) = &self.texture {
+                unsafe {
+                    self.context.UpdateSubresource(
+                        tex,
+                        0,
+                        None,
+                        frame.rgba_premultiplied.as_ptr() as *const _,
+                        frame.width * 4,
+                        0,
+                    );
+                }
+            }
+            self.uploaded_frame_idx = frame_idx;
+        }
+        Ok(())
+    }
+
+    pub fn render(&mut self, wallpaper: &mut UnderlayWallpaper) -> Result<(), GpuiError> {
+        let Some(rtv) = self.rtv.clone() else {
+            return Ok(());
+        };
+        let clear = [0.0f32, 0.0, 0.0, 0.0];
+        unsafe {
+            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context.ClearRenderTargetView(&rtv, &clear);
+        }
+
+        if let Some(frame) = wallpaper.current().cloned() {
+            if wallpaper.opacity > 0.001 {
+                self.upload_frame(&frame, wallpaper.current_frame)?;
+                let (uv_scale, uv_offset) =
+                    wallpaper.compute_uv_transform(self.width as f32, self.height as f32);
+                let constants = UnderlayConstants {
+                    uv_scale,
+                    uv_offset,
+                    texel_size: [
+                        1.0 / (frame.width.max(1) as f32),
+                        1.0 / (frame.height.max(1) as f32),
+                    ],
+                    opacity: wallpaper.opacity,
+                    blur_px: wallpaper.blur_px,
+                };
+                unsafe {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.context.Map(
+                        &self.cbuffer,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )?;
+                    std::ptr::copy_nonoverlapping(
+                        &constants as *const UnderlayConstants as *const u8,
+                        mapped.pData as *mut u8,
+                        std::mem::size_of::<UnderlayConstants>(),
+                    );
+                    self.context.Unmap(&self.cbuffer, 0);
+
+                    let vp = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: self.width as f32,
+                        Height: self.height as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    self.context.RSSetViewports(Some(&[vp]));
+                    self.context
+                        .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    self.context.IASetInputLayout(None);
+                    self.context.VSSetShader(&self.vs, None);
+                    self.context.PSSetShader(&self.ps, None);
+                    self.context
+                        .VSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
+                    self.context
+                        .PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
+                    self.context
+                        .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                    self.context
+                        .PSSetShaderResources(0, Some(&[self.srv.clone()]));
+                    self.context.OMSetBlendState(&self.blend_state, None, u32::MAX);
+                    self.context.Draw(3, 0);
+                }
+            }
+        }
+
+        wallpaper.dirty = false;
+        let hr = unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) };
+        hr.ok().map_err(GpuiError::from)
+    }
+}

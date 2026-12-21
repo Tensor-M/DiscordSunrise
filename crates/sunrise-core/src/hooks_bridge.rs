@@ -1,0 +1,1243 @@
+use memmap2::{MmapMut, MmapOptions};
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::mem::offset_of;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use sunrise_abi::{
+    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
+    RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
+    RVA_COMPOSER_APPS,
+    RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
+    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
+    RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
+    RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NATIVE_BADGE_A,
+    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
+    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
+    RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
+    RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
+    RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
+    RVA_US_SIDEBAR_ROW_WRAP, SunriseCaps,
+};
+use sunrise_gpui::assets::{
+    composite_asset_load_hook_target, install_composite_asset_load_orig_ptr,
+};
+use sunrise_gpui::chatbar::{
+    composer_apps_hook_target, composer_gift_hook_target, install_composer_apps_orig_ptr,
+    install_composer_gift_orig_ptr,
+};
+use sunrise_gpui::dcomp::{
+    dcomp_iat_hook_targets, install_dcomp_orig_ptrs, register_commit_callback,
+    set_root_fallback_count,
+};
+use sunrise_gpui::dom_mutations::{
+    div_layout_core_hook_target, div_request_layout_hook_target, install_div_layout_core_orig_ptr,
+    install_div_request_layout_orig_ptr,
+};
+use sunrise_gpui::fonts::{dwrite_hook_target, install_dwrite_orig_ptr};
+use sunrise_gpui::live_overlay::live_overlay_rendered_frames;
+use sunrise_gpui::native_settings::{
+    NativeSettingsBindings, activate_sunrise_settings_page, install_gpui_app_refresh_windows_fn,
+    install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
+    install_us_content_hdr_orig_ptr, install_us_nav_item_on_click_orig_ptr,
+    install_us_sidebar_row_wrap_orig_ptr, us_content_hdr_hook_target, us_item_click_hook_target,
+    us_nav_item_on_click_hook_target, us_pane_dispatch_hook_target,
+    us_render_nav_item_hook_target, us_sidebar_row_wrap_hook_target,
+};
+use sunrise_gpui::prepaint::{
+    div_prepaint_hook_target, install_div_prepaint_orig_ptr, install_stateful_div_paint_orig_ptr,
+    stateful_div_paint_hook_target,
+};
+use sunrise_gpui::scope_tree::{install_seam3_orig_ptrs, is_seam3_active, seam3_hook_targets};
+use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
+use sunrise_gpui::settings_nav::{
+    install_settings_sidebar_orig_ptrs, register_settings_click_callback,
+    settings_sidebar_hook_target, settings_sidebar_splice_count,
+};
+use sunrise_gpui::slots::BoundsTreeSnapshot;
+use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
+use sunrise_gpui::wndproc::{
+    install_peek_message_orig_ptr, peek_message_w_hook_target, register_overlay_render_callback,
+    subclass_phoenix_window,
+};
+use sunrise_hooks::{
+    ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
+    GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
+    ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
+    TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
+    make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
+    set_gateway_interceptor, set_http_poll_observer,
+};
+
+use crate::error::CoreError;
+use crate::session::SunriseCoreSession;
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+const BG_FOCUS_GUARD_WINDOW_MS: u64 = 8_000;
+const SWP_NOACTIVATE_FLAG: u32 = 0x0010;
+
+static BG_FOCUS_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static ORIG_SHOW_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SET_FOREGROUND_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SET_ACTIVE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SET_WINDOW_POS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+type FnShowWindow = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+type FnSetForegroundWindow = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnSetActiveWindow = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type FnSetWindowPos =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, i32, i32, u32) -> i32;
+
+fn is_bg_focus_guard_active() -> bool {
+    let until = BG_FOCUS_GUARD_UNTIL_MS.load(Ordering::Relaxed);
+    until != 0 && now_unix_ms() < until
+}
+
+unsafe extern "system" fn sunrise_bg_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
+    let eff_cmd = if is_bg_focus_guard_active() {
+        match cmd {
+            1 | 9 | 10 => 4,
+            3 | 5 => 8,
+            other => other,
+        }
+    } else {
+        cmd
+    };
+    let orig = ORIG_SHOW_WINDOW.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnShowWindow = unsafe { std::mem::transmute(orig) };
+        return unsafe { f(hwnd, eff_cmd) };
+    }
+    0
+}
+
+unsafe extern "system" fn sunrise_bg_set_foreground_window(hwnd: *mut c_void) -> i32 {
+    if is_bg_focus_guard_active() {
+        return 1;
+    }
+    let orig = ORIG_SET_FOREGROUND_WINDOW.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnSetForegroundWindow = unsafe { std::mem::transmute(orig) };
+        return unsafe { f(hwnd) };
+    }
+    1
+}
+
+unsafe extern "system" fn sunrise_bg_set_active_window(hwnd: *mut c_void) -> *mut c_void {
+    if is_bg_focus_guard_active() {
+        return hwnd;
+    }
+    let orig = ORIG_SET_ACTIVE_WINDOW.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnSetActiveWindow = unsafe { std::mem::transmute(orig) };
+        return unsafe { f(hwnd) };
+    }
+    hwnd
+}
+
+unsafe extern "system" fn sunrise_bg_set_window_pos(
+    hwnd: *mut c_void,
+    insert_after: *mut c_void,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32 {
+    let eff_flags = if is_bg_focus_guard_active() {
+        flags | SWP_NOACTIVATE_FLAG
+    } else {
+        flags
+    };
+    let orig = ORIG_SET_WINDOW_POS.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnSetWindowPos = unsafe { std::mem::transmute(orig) };
+        return unsafe { f(hwnd, insert_after, x, y, cx, cy, eff_flags) };
+    }
+    1
+}
+
+pub struct BootStateHandle {
+    mmap: MmapMut,
+}
+
+unsafe impl Send for BootStateHandle {}
+unsafe impl Sync for BootStateHandle {}
+
+impl BootStateHandle {
+    pub fn open_from_env() -> Option<Self> {
+        let path = std::env::var_os("SUNRISE_BOOT_STATE_PATH").map(PathBuf::from)?;
+        Self::open(&path).ok()
+    }
+
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        if (len as usize) < BOOT_STATE_SIZE {
+            file.set_len(BOOT_STATE_SIZE as u64)?;
+        }
+        let mmap = unsafe { MmapOptions::new().len(BOOT_STATE_SIZE).map_mut(&file)? };
+        Ok(Self { mmap })
+    }
+
+    pub fn raw_ptr(&mut self) -> *mut u8 {
+        self.mmap.as_mut_ptr()
+    }
+
+    pub fn read(&self) -> Option<BootState> {
+        BootState::from_bytes(&self.mmap)
+    }
+
+    pub fn stage(&self) -> BootStage {
+        if let Some(st) = self.read() {
+            return st.boot_stage();
+        }
+        std::env::var("SUNRISE_BOOT_STAGE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(BootStage::from_u32)
+            .unwrap_or(BootStage::NormalBoot)
+    }
+
+    pub fn quarantined_hooks(&self) -> Vec<String> {
+        self.read()
+            .map(|st| st.quarantined_list())
+            .unwrap_or_default()
+    }
+
+    pub fn set_phase(&self, phase: BootPhase) {
+        let base = self.mmap.as_ptr() as *mut u8;
+        unsafe {
+            BootState::set_phase_atomic(base, phase);
+            BootState::set_heartbeat_atomic(base, now_unix_ms());
+        }
+    }
+
+    pub fn set_active_hook(&self, hook_id: u32, name: &str) {
+        let base = self.mmap.as_ptr() as *mut u8;
+        unsafe {
+            let active_ptr = &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32);
+            active_ptr.store(hook_id, Ordering::Release);
+            let dst = base.add(offset_of!(BootState, active_hook_name));
+            let bytes = name.as_bytes();
+            let copy_len = bytes.len().min(HOOK_NAME_CAP - 1);
+            for i in 0..HOOK_NAME_CAP {
+                let b = if i < copy_len { bytes[i] } else { 0 };
+                std::ptr::write_volatile(dst.add(i), b);
+            }
+        }
+    }
+
+    pub fn clear_active_hook(&self) {
+        self.set_active_hook(0, "");
+    }
+
+    pub fn mark_first_frame(&self) {
+        let base = self.mmap.as_ptr() as *mut u8;
+        unsafe {
+            let ff_ptr = &*(base.add(offset_of!(BootState, first_frame_seen)) as *const AtomicU32);
+            ff_ptr.store(1, Ordering::SeqCst);
+            BootState::set_phase_atomic(base, BootPhase::FirstFrame);
+            BootState::set_heartbeat_atomic(base, now_unix_ms());
+        }
+    }
+
+    pub fn heartbeat(&self) {
+        let base = self.mmap.as_ptr() as *mut u8;
+        unsafe {
+            BootState::set_heartbeat_atomic(base, now_unix_ms());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTelemetryChokes {
+    pub sampled_blake3: String,
+    pub chokes: TelemetryChokePoints,
+}
+
+pub fn load_cached_telemetry_chokes(path: &Path, blake3: &str) -> Option<TelemetryChokePoints> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cached: CachedTelemetryChokes = serde_json::from_str(&raw).ok()?;
+    if cached.sampled_blake3 == blake3 {
+        Some(cached.chokes)
+    } else {
+        None
+    }
+}
+
+pub fn save_cached_telemetry_chokes(path: &Path, blake3: &str, chokes: &TelemetryChokePoints) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = CachedTelemetryChokes {
+        sampled_blake3: blake3.to_owned(),
+        chokes: chokes.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+struct SessionGatewayInterceptor {
+    session: Arc<SunriseCoreSession>,
+}
+
+impl GatewayInterceptor for SessionGatewayInterceptor {
+    fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
+        self.session.process_gateway_event(event).0
+    }
+}
+
+pub struct ActiveHooksBundle {
+    pub http_polls: Option<HttpPollHooks>,
+    pub http_typing_poll: Option<HttpTypingPollHook>,
+    pub gateway_single: Option<GatewaySingleHook>,
+    pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
+    pub leyline_menu_detour: Option<InlineDetour>,
+    pub asset_source_detour: Option<InlineDetour>,
+    pub settings_sidebar_detour: Option<InlineDetour>,
+    pub native_settings_detours: Vec<InlineDetour>,
+    pub div_request_layout_detour: Option<InlineDetour>,
+    pub div_layout_core_detour: Option<InlineDetour>,
+    pub div_prepaint_detour: Option<InlineDetour>,
+    pub stateful_div_paint_detour: Option<InlineDetour>,
+    pub composer_gift_detour: Option<InlineDetour>,
+    pub composer_apps_detour: Option<InlineDetour>,
+    pub seam3_detours: Vec<InlineDetour>,
+    pub seam1_detours: Vec<InlineDetour>,
+    pub cert_pin: Option<CertVerifyPinHook>,
+    pub peek_message_iat: IatHookTable,
+    pub background_focus_iat: IatHookTable,
+    pub dwrite_iat: IatHookTable,
+    pub dcomp_iat: IatHookTable,
+    pub action_registrar: Option<Arc<ActionListRegistrar>>,
+    pub process_launch: Option<ProcessLaunchHook>,
+    pub telemetry_guard: Option<TelemetryGuard>,
+    pub sandbox_shield: Option<SandboxShield>,
+    pub veh: Option<VehGuard>,
+}
+
+impl Default for ActiveHooksBundle {
+    fn default() -> Self {
+        Self {
+            http_polls: None,
+            http_typing_poll: None,
+            gateway_single: None,
+            gateway_fallback: None,
+            leyline_menu_detour: None,
+            asset_source_detour: None,
+            settings_sidebar_detour: None,
+            native_settings_detours: Vec::new(),
+            div_request_layout_detour: None,
+            div_layout_core_detour: None,
+            div_prepaint_detour: None,
+            stateful_div_paint_detour: None,
+            composer_gift_detour: None,
+            composer_apps_detour: None,
+            seam3_detours: Vec::new(),
+            seam1_detours: Vec::new(),
+            cert_pin: None,
+            peek_message_iat: IatHookTable::new(),
+            background_focus_iat: IatHookTable::new(),
+            dwrite_iat: IatHookTable::new(),
+            dcomp_iat: IatHookTable::new(),
+            action_registrar: None,
+            process_launch: None,
+            telemetry_guard: None,
+            sandbox_shield: None,
+            veh: None,
+        }
+    }
+}
+
+impl ActiveHooksBundle {
+    pub fn install_tracking_allocator(
+        module_base: usize,
+        locators: &LocatorTable,
+        quarantined: &[String],
+    ) -> bool {
+        if is_hook_quarantined(quarantined, "tracking_alloc") {
+            return false;
+        }
+        let (Some(alloc), Some(dealloc), Some(live)) = (
+            locators.rva(RVA_TRACKING_ALLOC),
+            locators.rva(RVA_TRACKING_DEALLOC),
+            locators.global(GLOBAL_TRACKING_LIVE_BYTES),
+        ) else {
+            return false;
+        };
+        if let Ok(bridge) =
+            unsafe { TrackingAllocatorBridge::from_resolved(module_base, alloc, dealloc, live) }
+        {
+            register_global_allocator(bridge);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn install_tier0_hooks(
+        &mut self,
+        module_base: usize,
+        boot_state: Option<&Arc<BootStateHandle>>,
+        quarantined: &[String],
+        session: &Arc<SunriseCoreSession>,
+    ) {
+        if !is_hook_quarantined(quarantined, "dcomp_iat") {
+            set_active(boot_state, 1, "dcomp_iat");
+            let targets = dcomp_iat_hook_targets();
+            let mut orig_dev = std::ptr::null_mut::<c_void>();
+            let mut orig_dev2 = std::ptr::null_mut::<c_void>();
+            let mut orig_dev3 = std::ptr::null_mut::<c_void>();
+
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice") } {
+                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device as usize) } {
+                    orig_dev = hook.original() as *mut c_void;
+                    unsafe { self.dcomp_iat.push_hook(hook) };
+                }
+            }
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice2") } {
+                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device2 as usize) } {
+                    orig_dev2 = hook.original() as *mut c_void;
+                    unsafe { self.dcomp_iat.push_hook(hook) };
+                }
+            }
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice3") } {
+                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device3 as usize) } {
+                    orig_dev3 = hook.original() as *mut c_void;
+                    unsafe { self.dcomp_iat.push_hook(hook) };
+                }
+            }
+            install_dcomp_orig_ptrs(orig_dev, orig_dev2, orig_dev3);
+        }
+
+        if !is_hook_quarantined(quarantined, "dwrite_iat") {
+            set_active(boot_state, 2, "dwrite_iat");
+            let target = dwrite_hook_target();
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["dwrite.dll"], "DWriteCreateFactory") } {
+                if let Ok(hook) = unsafe { IatHook::install_slot(slot, target as usize) } {
+                    install_dwrite_orig_ptr(hook.original() as *mut c_void);
+                    unsafe { self.dwrite_iat.push_hook(hook) };
+                }
+            }
+        }
+
+        if let Some(thumbprint) = session.ca_thumbprint_sha256() {
+            if !is_hook_quarantined(quarantined, "cert_verify_pin") {
+                set_active(boot_state, 3, "cert_verify_pin");
+                if let Ok(pin) = unsafe { CertVerifyPinHook::install(module_base, thumbprint) } {
+                    self.cert_pin = Some(pin);
+                }
+            }
+        }
+
+        if !is_hook_quarantined(quarantined, "peek_message_iat") {
+            set_active(boot_state, 4, "peek_message_iat");
+            let target = peek_message_w_hook_target();
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "PeekMessageW") } {
+                if let Ok(hook) = unsafe { IatHook::install_slot(slot, target as usize) } {
+                    install_peek_message_orig_ptr(hook.original() as *mut c_void);
+                    unsafe { self.peek_message_iat.push_hook(hook) };
+                }
+            }
+        }
+
+        if std::env::var("SUNRISE_BACKGROUND").ok().as_deref() == Some("1")
+            && !is_hook_quarantined(quarantined, "background_focus_iat")
+        {
+            BG_FOCUS_GUARD_UNTIL_MS.store(
+                now_unix_ms().saturating_add(BG_FOCUS_GUARD_WINDOW_MS),
+                Ordering::Release,
+            );
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "ShowWindow") } {
+                if let Ok(hook) =
+                    unsafe { IatHook::install_slot(slot, sunrise_bg_show_window as *const () as usize) }
+                {
+                    ORIG_SHOW_WINDOW.store(hook.original() as *mut c_void, Ordering::Release);
+                    unsafe { self.background_focus_iat.push_hook(hook) };
+                }
+            }
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetForegroundWindow") } {
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot(slot, sunrise_bg_set_foreground_window as *const () as usize)
+                } {
+                    ORIG_SET_FOREGROUND_WINDOW
+                        .store(hook.original() as *mut c_void, Ordering::Release);
+                    unsafe { self.background_focus_iat.push_hook(hook) };
+                }
+            }
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetActiveWindow") } {
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot(slot, sunrise_bg_set_active_window as *const () as usize)
+                } {
+                    ORIG_SET_ACTIVE_WINDOW.store(hook.original() as *mut c_void, Ordering::Release);
+                    unsafe { self.background_focus_iat.push_hook(hook) };
+                }
+            }
+            for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetWindowPos") } {
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot(slot, sunrise_bg_set_window_pos as *const () as usize)
+                } {
+                    ORIG_SET_WINDOW_POS.store(hook.original() as *mut c_void, Ordering::Release);
+                    unsafe { self.background_focus_iat.push_hook(hook) };
+                }
+            }
+        }
+
+        let session_for_overlay = session.clone();
+        let last_overlay_state = Arc::new(AtomicU32::new(0));
+        let last_diag_refresh_ms = Arc::new(AtomicU64::new(0));
+        register_overlay_render_callback(move |hwnd| {
+            let bridge = session_for_overlay.bridge().clone();
+            let gpui = bridge.gpui();
+            let drawer_open_now = gpui.drawer.lock().open;
+            if drawer_open_now {
+                let now = now_unix_ms();
+                let prev = last_diag_refresh_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 250
+                    && last_diag_refresh_ms
+                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let live_bytes = sunrise_hooks::global_allocator()
+                        .map(|a| a.read_live_bytes() as i64)
+                        .unwrap_or(0);
+                    session_for_overlay.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
+                }
+            }
+            let bounds = BoundsTreeSnapshot::new();
+            let tpl_bridge = bridge.clone();
+            let res = gpui.render_live_overlay_on_ui_thread(
+                hwnd,
+                &bounds,
+                &move |slot_id, sf| tpl_bridge.build_template_context(slot_id, sf),
+                &mut |cmd| {
+                    session_for_overlay.apply_drawer_command(&cmd);
+                },
+            );
+            let ui_events = gpui.drain_ui_events();
+            for (handler_id, ev) in ui_events {
+                for plugin_id in session_for_overlay.runtime().js_host().loaded_plugin_ids() {
+                    let _ = session_for_overlay
+                        .runtime()
+                        .dispatch_ui_event(&plugin_id, handler_id, ev.clone());
+                }
+            }
+            match res {
+                Ok(keep_active) => {
+                    let drawer_open = gpui.drawer.lock().open;
+                    let picker_active = gpui.picker.lock().active;
+                    let state_bits = (keep_active as u32)
+                        | ((drawer_open as u32) << 1)
+                        | ((picker_active as u32) << 2);
+                    let prev_bits = last_overlay_state.swap(state_bits, Ordering::AcqRel);
+                    if state_bits != prev_bits {
+                        let dcomp_attached = gpui.dcomp.lock().state.attached;
+                        tracing::info!(
+                            hwnd = hwnd.0 as usize,
+                            active = keep_active,
+                            drawer_open,
+                            picker_active,
+                            dcomp_attached,
+                            rendered_frames = live_overlay_rendered_frames(),
+                            sidebar_splices = settings_sidebar_splice_count(),
+                            seam3_active = is_seam3_active(),
+                            "live overlay state changed"
+                        );
+                    }
+                    keep_active
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "live overlay render failed");
+                    false
+                }
+            }
+        });
+
+        let boot_for_commit = boot_state.cloned();
+        let session_for_commit = session.clone();
+        let subclass_installed = Arc::new(AtomicBool::new(false));
+        let first_frame_marked = Arc::new(AtomicBool::new(false));
+        let commit_ticks = Arc::new(AtomicU64::new(0));
+        let last_heartbeat_ms = Arc::new(AtomicU64::new(0));
+        let subclass_flag = subclass_installed.clone();
+        let ff_flag = first_frame_marked.clone();
+        register_commit_callback(move || {
+            session_for_commit.bridge().gpui().on_dcomp_commit_frame_end();
+            if !subclass_flag.load(Ordering::Relaxed) {
+                let hwnd_opt = session_for_commit.bridge().gpui().dcomp.lock().hwnd();
+                if let Some(hwnd) = hwnd_opt {
+                    if !subclass_flag.swap(true, Ordering::AcqRel) {
+                        let subclass_ok = subclass_phoenix_window(hwnd).is_ok();
+                        tracing::info!(
+                            hwnd = hwnd.0 as usize,
+                            subclass_ok,
+                            "wndproc subclass attached on DComp commit"
+                        );
+                    }
+                }
+            }
+            if let Some(ref bs) = boot_for_commit {
+                if !ff_flag.load(Ordering::Relaxed) && !ff_flag.swap(true, Ordering::AcqRel) {
+                    bs.mark_first_frame();
+                    bs.set_phase(BootPhase::Healthy);
+                    last_heartbeat_ms.store(now_unix_ms(), Ordering::Relaxed);
+                    let (hwnd_val, dcomp_attached, dcomp_targets) = {
+                        let dc = session_for_commit.bridge().gpui().dcomp.lock();
+                        (
+                            dc.hwnd().map(|h| h.0 as usize).unwrap_or(0),
+                            dc.state.attached,
+                            dc.target_count(),
+                        )
+                    };
+                    tracing::info!(
+                        hwnd = hwnd_val,
+                        subclass_ok = subclass_flag.load(Ordering::Relaxed),
+                        dcomp_attached,
+                        dcomp_targets,
+                        dcomp_fallbacks = set_root_fallback_count(),
+                        seam3_active = is_seam3_active(),
+                        "first DComp frame committed; BootPhase::Healthy"
+                    );
+                } else if commit_ticks.fetch_add(1, Ordering::Relaxed) & 0x3F == 0 {
+                    let now = now_unix_ms();
+                    let prev = last_heartbeat_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 500
+                        && last_heartbeat_ms
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        bs.heartbeat();
+                    }
+                }
+            }
+        });
+
+        clear_active(boot_state);
+    }
+
+    pub fn install_tier1_and_tier2_hooks(
+        &mut self,
+        module_base: usize,
+        locators: &LocatorTable,
+        boot_state: Option<&Arc<BootStateHandle>>,
+        quarantined: &[String],
+        session: &Arc<SunriseCoreSession>,
+    ) {
+        let caps = locators.caps();
+
+        if caps.contains(SunriseCaps::THEME_TOKENS) && !is_hook_quarantined(quarantined, "seam1_mana") {
+            let targets = seam1_hook_targets();
+            let mut orig_cx = std::ptr::null_mut::<c_void>();
+            let mut orig_80 = std::ptr::null_mut::<c_void>();
+            let mut orig_64 = std::ptr::null_mut::<c_void>();
+
+            if let Some(rva) = locators.rva(RVA_MANA_CX_THEME) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.mana_cx_theme as usize,
+                    10,
+                    "mana_cx_theme",
+                    boot_state,
+                    |tramp| {
+                        orig_cx = tramp as *mut c_void;
+                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
+                    },
+                ) {
+                    self.seam1_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_MANA_PALETTE_POOL_80) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.mana_palette_pool_80 as usize,
+                    11,
+                    "mana_palette_pool_80",
+                    boot_state,
+                    |tramp| {
+                        orig_80 = tramp as *mut c_void;
+                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
+                    },
+                ) {
+                    self.seam1_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_MANA_PALETTE_POOL_64) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.mana_palette_pool_64 as usize,
+                    12,
+                    "mana_palette_pool_64",
+                    boot_state,
+                    |tramp| {
+                        orig_64 = tramp as *mut c_void;
+                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
+                    },
+                ) {
+                    self.seam1_detours.push(d);
+                }
+            }
+        }
+
+        if caps.contains(SunriseCaps::TAFFY_LAYOUT | SunriseCaps::ELEMENT_ID_STACK)
+            && !is_hook_quarantined(quarantined, "seam3_taffy")
+        {
+            let targets = seam3_hook_targets();
+            let mut orig_push = std::ptr::null_mut::<c_void>();
+            let mut orig_drop = std::ptr::null_mut::<c_void>();
+            let mut orig_style = std::ptr::null_mut::<c_void>();
+            let mut orig_compute = std::ptr::null_mut::<c_void>();
+
+            if let Some(rva) = locators.rva(RVA_ELEM_ID_PUSH) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.elem_id_push as usize,
+                    20,
+                    "elem_id_push",
+                    boot_state,
+                    |tramp| {
+                        orig_push = tramp as *mut c_void;
+                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
+                    },
+                ) {
+                    self.seam3_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_ELEM_ID_GUARD_DROP) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.elem_id_guard_drop as usize,
+                    21,
+                    "elem_id_guard_drop",
+                    boot_state,
+                    |tramp| {
+                        orig_drop = tramp as *mut c_void;
+                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
+                    },
+                ) {
+                    self.seam3_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_TAFFY_NODE_STYLE) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.taffy_node_style as usize,
+                    22,
+                    "taffy_node_style",
+                    boot_state,
+                    |tramp| {
+                        orig_style = tramp as *mut c_void;
+                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
+                    },
+                ) {
+                    self.seam3_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_TAFFY_COMPUTE_CHILD_LAYOUT) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    targets.taffy_compute_child_layout as usize,
+                    23,
+                    "taffy_compute_child_layout",
+                    boot_state,
+                    |tramp| {
+                        orig_compute = tramp as *mut c_void;
+                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
+                    },
+                ) {
+                    self.seam3_detours.push(d);
+                }
+            }
+        }
+
+        if caps.contains(SunriseCaps::LEYLINE_MENUS)
+            && !is_hook_quarantined(quarantined, "leyline_menu_copy")
+        {
+            if let Some(rva) = locators.rva(RVA_LEYLINE_MENU_COPY) {
+                self.leyline_menu_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    leyline_menu_hook_target() as usize,
+                    30,
+                    "leyline_menu_copy",
+                    boot_state,
+                    |tramp| install_leyline_menu_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if !is_hook_quarantined(quarantined, "composite_asset_load") {
+            if let Some(rva) = locators.rva(RVA_ASSET_SOURCE_LOAD) {
+                self.asset_source_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    composite_asset_load_hook_target() as usize,
+                    32,
+                    "composite_asset_load",
+                    boot_state,
+                    |tramp| install_composite_asset_load_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if let Some(rva) = locators.rva(RVA_GPUI_APP_REFRESH_WINDOWS) {
+            if rva != 0 && module_base != 0 {
+                let raw_va = module_base.wrapping_add(rva as usize);
+                let safe_va = make_cfg_call_thunk(raw_va).unwrap_or(raw_va);
+                install_gpui_app_refresh_windows_fn(safe_va as *mut c_void);
+            }
+        }
+
+        if caps.contains(SunriseCaps::SETTINGS_PAGE)
+            && !is_hook_quarantined(quarantined, "native_settings_page")
+        {
+            let bindings = resolve_native_settings_bindings(module_base, locators);
+            install_native_settings_bindings(bindings);
+
+            let mut orig_nav = std::ptr::null_mut::<c_void>();
+            let mut orig_click = std::ptr::null_mut::<c_void>();
+            let mut orig_pane = std::ptr::null_mut::<c_void>();
+
+            if let Some(rva) = locators.rva(RVA_US_RENDER_NAV_ITEM) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_render_nav_item_hook_target() as usize,
+                    33,
+                    "us_render_nav_item",
+                    boot_state,
+                    |tramp| {
+                        orig_nav = tramp as *mut c_void;
+                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
+                    },
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_US_ITEM_CLICK) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_item_click_hook_target() as usize,
+                    34,
+                    "us_item_click",
+                    boot_state,
+                    |tramp| {
+                        orig_click = tramp as *mut c_void;
+                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
+                    },
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_US_PANE_DISPATCH) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_pane_dispatch_hook_target() as usize,
+                    35,
+                    "us_pane_dispatch",
+                    boot_state,
+                    |tramp| {
+                        orig_pane = tramp as *mut c_void;
+                        install_native_settings_detour_orig_ptrs(orig_nav, orig_click, orig_pane);
+                    },
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_US_CONTENT_HDR) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_content_hdr_hook_target() as usize,
+                    36,
+                    "us_content_hdr",
+                    boot_state,
+                    |tramp| install_us_content_hdr_orig_ptr(tramp as *mut c_void),
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_US_SIDEBAR_ROW_WRAP) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_sidebar_row_wrap_hook_target() as usize,
+                    42,
+                    "us_sidebar_row_wrap",
+                    boot_state,
+                    |tramp| install_us_sidebar_row_wrap_orig_ptr(tramp as *mut c_void),
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+            if let Some(rva) = locators.rva(RVA_US_NAV_ITEM_ON_CLICK) {
+                if let Some(d) = install_tracked_detour(
+                    module_base,
+                    rva,
+                    us_nav_item_on_click_hook_target() as usize,
+                    43,
+                    "us_nav_item_on_click",
+                    boot_state,
+                    |tramp| install_us_nav_item_on_click_orig_ptr(tramp as *mut c_void),
+                ) {
+                    self.native_settings_detours.push(d);
+                }
+            }
+        }
+
+        if caps.contains(SunriseCaps::SETTINGS_PAGE)
+            && !is_hook_quarantined(quarantined, "settings_sidebar_sunrise")
+            && !is_hook_quarantined(quarantined, "settings_sidebar_build")
+        {
+            if let (Some(commit_rva), Some(grow_rva)) = (
+                locators.rva(RVA_SETTINGS_SIDEBAR_COMMIT),
+                locators.rva(RVA_SETTINGS_SIDEBAR_GROW),
+            ) {
+                let session_for_settings = session.clone();
+                register_settings_click_callback(move || {
+                    let live_bytes = sunrise_hooks::global_allocator()
+                        .map(|a| a.read_live_bytes() as i64)
+                        .unwrap_or(0);
+                    session_for_settings.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
+                    let native_activated = activate_sunrise_settings_page();
+                    tracing::info!(
+                        sidebar_splices = settings_sidebar_splice_count(),
+                        native_activated,
+                        "native Sunrise settings sidebar entry clicked"
+                    );
+                    if !native_activated {
+                        session_for_settings.bridge().gpui().open_drawer_live();
+                    }
+                });
+                let raw_grow_va = module_base.wrapping_add(grow_rva as usize);
+                let grow_va = make_cfg_call_thunk(raw_grow_va).unwrap_or(raw_grow_va) as *mut c_void;
+                self.settings_sidebar_detour = install_tracked_detour(
+                    module_base,
+                    commit_rva,
+                    settings_sidebar_hook_target() as usize,
+                    31,
+                    "settings_sidebar_sunrise",
+                    boot_state,
+                    |tramp| install_settings_sidebar_orig_ptrs(tramp as *mut c_void, grow_va),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "div_request_layout_mutations")
+        {
+            if let Some(rva) = locators.rva(RVA_ANY_DIV_REQUEST_LAYOUT) {
+                self.div_request_layout_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    div_request_layout_hook_target() as usize,
+                    37,
+                    "div_request_layout_mutations",
+                    boot_state,
+                    |tramp| install_div_request_layout_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "div_layout_core")
+        {
+            if let Some(rva) = locators.rva(RVA_DIV_LAYOUT_CORE) {
+                self.div_layout_core_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    div_layout_core_hook_target() as usize,
+                    46,
+                    "div_layout_core",
+                    boot_state,
+                    |tramp| install_div_layout_core_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "div_prepaint_hitboxes")
+        {
+            if let Some(rva) = locators.rva(RVA_ANY_DIV_PREPAINT) {
+                self.div_prepaint_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    div_prepaint_hook_target() as usize,
+                    39,
+                    "div_prepaint_hitboxes",
+                    boot_state,
+                    |tramp| install_div_prepaint_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "stateful_div_paint_hitboxes")
+        {
+            if let Some(rva) = locators.rva(RVA_ANY_STATEFUL_DIV_PAINT) {
+                self.stateful_div_paint_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    stateful_div_paint_hook_target() as usize,
+                    45,
+                    "stateful_div_paint_hitboxes",
+                    boot_state,
+                    |tramp| install_stateful_div_paint_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "composer_gift_chatbar")
+        {
+            if let Some(rva) = locators.rva(RVA_COMPOSER_GIFT_MOUNT_RENDER) {
+                self.composer_gift_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    composer_gift_hook_target() as usize,
+                    44,
+                    "composer_gift_chatbar",
+                    boot_state,
+                    |tramp| install_composer_gift_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+            && !is_hook_quarantined(quarantined, "composer_apps_chatbar")
+        {
+            if let Some(rva) = locators.rva(RVA_COMPOSER_APPS) {
+                self.composer_apps_detour = install_tracked_detour(
+                    module_base,
+                    rva,
+                    composer_apps_hook_target() as usize,
+                    38,
+                    "composer_apps_chatbar",
+                    boot_state,
+                    |tramp| install_composer_apps_orig_ptr(tramp as *mut c_void),
+                );
+            }
+        }
+
+        if caps.contains(SunriseCaps::GATEWAY_DISPATCH)
+            && !is_hook_quarantined(quarantined, "gateway_dispatch")
+        {
+            set_gateway_interceptor(Some(Arc::new(SessionGatewayInterceptor {
+                session: session.clone(),
+            })));
+            let mut single_ok = false;
+            if !is_hook_quarantined(quarantined, "gateway_dispatch_single") {
+                if let (Some(dispatch_rva), Some(lookup_rva)) = (
+                    locators.rva(RVA_GATEWAY_DISPATCH_SINGLE),
+                    locators.rva(RVA_GATEWAY_LOOKUP),
+                ) {
+                    set_active(boot_state, 40, "gateway_dispatch_single");
+                    if let Ok(hook) =
+                        unsafe { GatewaySingleHook::install(module_base, dispatch_rva, lookup_rva) }
+                    {
+                        let _ = register_patched_prologue(
+                            hook.target_va(),
+                            hook.stolen_len(),
+                            40,
+                            "gateway_dispatch_single",
+                        );
+                        self.gateway_single = Some(hook);
+                        single_ok = true;
+                    }
+                }
+            }
+            if !single_ok && !is_hook_quarantined(quarantined, "gateway_registry_builder") {
+                if let Some(builder_rva) = locators.rva(RVA_GATEWAY_REGISTRY_BUILDER) {
+                    set_active(boot_state, 41, "gateway_registry_builder");
+                    if let Ok(fallback) =
+                        unsafe { GatewayFallbackRegistryHook::install(module_base, builder_rva) }
+                    {
+                        self.gateway_fallback = Some(fallback);
+                    }
+                }
+            }
+        }
+
+        if caps.contains(SunriseCaps::HTTP_TRANSPORT)
+            && !is_hook_quarantined(quarantined, "http_poll_hooks")
+        {
+            set_active(boot_state, 50, "http_poll_hooks");
+            set_http_poll_observer(None);
+            if let Ok(hooks) = unsafe {
+                HttpPollHooks::install(
+                    module_base,
+                    locators.rva(RVA_HTTP_CLIENT_POLL),
+                    locators.rva(RVA_HTTP_RESPONSE_POLL),
+                )
+            } {
+                self.http_polls = Some(hooks);
+            }
+        }
+
+        if caps.contains(SunriseCaps::HTTP_TRANSPORT)
+            && !is_hook_quarantined(quarantined, "http_typing_poll")
+        {
+            if let Some(typing_rva) = locators.rva(RVA_HTTP_TYPING_POLL) {
+                set_active(boot_state, 51, "http_typing_poll");
+                let dealloc_rva = locators.rva(RVA_TRACKING_DEALLOC);
+                if let Ok(hook) =
+                    unsafe { HttpTypingPollHook::install(module_base, typing_rva, dealloc_rva) }
+                {
+                    let _ = register_patched_prologue(
+                        module_base.wrapping_add(typing_rva as usize),
+                        16,
+                        51,
+                        "http_typing_poll",
+                    );
+                    self.http_typing_poll = Some(hook);
+                }
+            }
+        }
+
+        if caps.contains(SunriseCaps::CUSTOM_ACTIONS)
+            && !is_hook_quarantined(quarantined, "action_list_head")
+        {
+            if let Some(head_rva) = locators.global(GLOBAL_ACTION_LIST_HEAD) {
+                set_active(boot_state, 60, "action_list_head");
+                if let Ok(reg) =
+                    unsafe { ActionListRegistrar::from_resolved(module_base, head_rva) }
+                {
+                    let arc_reg = Arc::new(reg);
+                    session.bridge().attach_action_registrar(arc_reg.clone());
+                    self.action_registrar = Some(arc_reg);
+                }
+            }
+        }
+
+        clear_active(boot_state);
+    }
+
+    pub fn upgrade_telemetry_choke_points(
+        &mut self,
+        module_base: usize,
+        chokes: &TelemetryChokePoints,
+        boot_state: Option<&Arc<BootStateHandle>>,
+        quarantined: &[String],
+    ) {
+        let has_detourable = chokes.sentry_hook_minidump.is_some_and(|r| r != 0)
+            || chokes.live_minidump_writer.is_some_and(|r| r != 0);
+        if !is_telemetry_guard_enabled()
+            || !has_detourable
+            || is_hook_quarantined(quarantined, "telemetry_choke_points")
+        {
+            return;
+        }
+        set_active(boot_state, 70, "telemetry_choke_points");
+        self.telemetry_guard = None;
+        if let Ok(guard) =
+            unsafe { TelemetryGuard::install_with_typed_choke_points(module_base, chokes) }
+        {
+            self.telemetry_guard = Some(guard);
+        } else if let Ok(fallback) = unsafe { TelemetryGuard::install(module_base) } {
+            self.telemetry_guard = Some(fallback);
+        }
+        clear_active(boot_state);
+    }
+}
+
+fn install_tracked_detour(
+    module_base: usize,
+    rva: u64,
+    detour_va: usize,
+    hook_id: u32,
+    hook_name: &str,
+    boot_state: Option<&Arc<BootStateHandle>>,
+    on_trampoline: impl FnOnce(usize),
+) -> Option<InlineDetour> {
+    if rva == 0 {
+        return None;
+    }
+    set_active(boot_state, hook_id, hook_name);
+    let target_va = module_base.wrapping_add(rva as usize);
+    let detour = unsafe { InlineDetour::new(target_va, detour_va).ok()? };
+    on_trampoline(detour.trampoline_va());
+    let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
+    if detour.install().is_ok() {
+        Some(detour)
+    } else {
+        None
+    }
+}
+
+pub fn is_hook_quarantined(quarantined: &[String], name: &str) -> bool {
+    quarantined.iter().any(|q| q.eq_ignore_ascii_case(name))
+}
+
+fn set_active(boot_state: Option<&Arc<BootStateHandle>>, hook_id: u32, name: &str) {
+    if let Some(bs) = boot_state {
+        bs.set_active_hook(hook_id, name);
+    }
+}
+
+fn clear_active(boot_state: Option<&Arc<BootStateHandle>>) {
+    if let Some(bs) = boot_state {
+        bs.clear_active_hook();
+    }
+}
+
+fn resolve_fn<F: Copy>(module_base: usize, locators: &LocatorTable, key: &str) -> Option<F> {
+    let rva = locators.rva(key)?;
+    if rva == 0 || module_base == 0 {
+        return None;
+    }
+    let raw_va = module_base.wrapping_add(rva as usize);
+    let safe_va = make_cfg_call_thunk(raw_va).ok()?;
+    let ptr = safe_va as *const ();
+    Some(unsafe { std::mem::transmute_copy::<*const (), F>(&ptr) })
+}
+
+fn resolve_native_settings_bindings(
+    module_base: usize,
+    locators: &LocatorTable,
+) -> NativeSettingsBindings {
+    NativeSettingsBindings {
+        us_content: resolve_fn(module_base, locators, RVA_US_CONTENT),
+        us_frame: resolve_fn(module_base, locators, RVA_US_FRAME),
+        settings_page_title: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_TITLE),
+        settings_page_desc: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_DESC),
+        settings_row_build: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_BUILD),
+        settings_row_wrap: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
+        settings_page_section: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_SECTION),
+        settings_section_append: resolve_fn(module_base, locators, RVA_SETTINGS_SECTION_APPEND),
+        native_badge_a: resolve_fn(module_base, locators, RVA_NATIVE_BADGE_A),
+        native_badge_b: resolve_fn(module_base, locators, RVA_NATIVE_BADGE_B),
+        settings_secondary_btn_a: resolve_fn(module_base, locators, RVA_SETTINGS_BTN_A),
+        settings_secondary_btn_b: resolve_fn(module_base, locators, RVA_SETTINGS_BTN_B),
+        node_v_flex: resolve_fn(module_base, locators, RVA_NODE_V_FLEX),
+        node_h_flex: resolve_fn(module_base, locators, RVA_NODE_H_FLEX),
+        node_set_id: resolve_fn(module_base, locators, RVA_NODE_SET_ID),
+        node_push_any: resolve_fn(module_base, locators, RVA_NODE_PUSH_ANY),
+        tracking_alloc: resolve_fn(module_base, locators, RVA_TRACKING_ALLOC),
+    }
+}

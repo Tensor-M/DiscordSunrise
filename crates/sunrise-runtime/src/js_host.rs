@@ -1,0 +1,3010 @@
+use parking_lot::{Mutex, RwLock};
+use rquickjs::loader::{Loader, Resolver};
+use rquickjs::module::{Declared, Module};
+use rquickjs::{
+    CaughtError, Context, Ctx, Error as QjsError, Exception, Function, Object, Runtime, Value,
+};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use sunrise_abi::ui::{
+    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationAction, GuiMutationRule, GuiSelector,
+    ModalSpec, PluginSettingsSectionSpec,
+};
+use sunrise_abi::{
+    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
+    GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
+    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, RestRequest, RestResponse,
+    ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
+};
+
+use crate::commands::CommandRegistry;
+use crate::error::RuntimeError;
+use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
+use crate::permissions::PermissionBroker;
+use crate::slot_evaluator::SlotEvaluator;
+use crate::ts_strip::{is_typescript_filename, strip_typescript};
+
+pub const DEFAULT_THIRD_PARTY_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
+pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
+
+pub trait ExternalFetchHandler: Send + Sync {
+    fn fetch(&self, plugin_id: &str, url: &str, options_json: Option<&str>) -> Result<String, RuntimeError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct JsHostConfig {
+    pub third_party_memory_limit_bytes: usize,
+    pub watchdog_timeout_ms: u64,
+    pub max_stack_size_bytes: usize,
+}
+
+impl Default for JsHostConfig {
+    fn default() -> Self {
+        Self {
+            third_party_memory_limit_bytes: DEFAULT_THIRD_PARTY_MEMORY_LIMIT,
+            watchdog_timeout_ms: DEFAULT_WATCHDOG_TIMEOUT_MS,
+            max_stack_size_bytes: DEFAULT_MAX_STACK_SIZE,
+        }
+    }
+}
+
+fn monotonic_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ns() -> u64 {
+    monotonic_epoch().elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+#[derive(Clone, Default)]
+struct WatchdogState {
+    deadline_ns: Arc<AtomicU64>,
+    tripped: Arc<AtomicBool>,
+}
+
+impl WatchdogState {
+    fn arm(&self, timeout_ms: u64) {
+        self.tripped.store(false, Ordering::Release);
+        let timeout_ns = Duration::from_millis(timeout_ms)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        let deadline = now_ns().saturating_add(timeout_ns.max(1));
+        self.deadline_ns.store(deadline, Ordering::Release);
+    }
+
+    fn disarm(&self) {
+        self.deadline_ns.store(0, Ordering::Release);
+    }
+
+    fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::Acquire)
+    }
+
+    fn should_interrupt(&self) -> bool {
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        if deadline == 0 {
+            return false;
+        }
+        if now_ns() >= deadline {
+            self.tripped.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+struct VirtualModuleStore {
+    modules: Arc<RwLock<FxHashMap<String, String>>>,
+}
+
+impl Default for VirtualModuleStore {
+    fn default() -> Self {
+        Self {
+            modules: Arc::new(RwLock::new(FxHashMap::default())),
+        }
+    }
+}
+
+impl Resolver for VirtualModuleStore {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+        if self.modules.read().contains_key(name) {
+            return Ok(name.to_owned());
+        }
+        if let Some(stripped) = name.strip_prefix("./") {
+            if let Some((dir, _)) = base.rsplit_once('/') {
+                let candidate = format!("{dir}/{stripped}");
+                if self.modules.read().contains_key(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Ok(name.to_owned())
+    }
+}
+
+impl Loader for VirtualModuleStore {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
+        let source = self
+            .modules
+            .read()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Exception::throw_message(ctx, &format!("module not found: {name}")))?;
+        Module::declare(ctx.clone(), name, source)
+    }
+}
+
+struct PendingHostMutations {
+    slot_batches: Vec<SlotCommitBatch>,
+    templates: Vec<TemplateDef>,
+    unmounted_slots: Vec<String>,
+    stylesheets: Vec<(String, String, LayerOrder)>,
+    removed_stylesheets: Vec<String>,
+    toggled_stylesheets: Vec<(String, bool)>,
+    commands: Vec<CommandDef>,
+    keybinds: Vec<KeybindDef>,
+    clear_commands: bool,
+    clear_keybinds: bool,
+    gui_rules: Vec<GuiMutationRule>,
+    removed_gui_rules: Vec<String>,
+    svg_assets: Vec<(String, Vec<u8>)>,
+    chatbar_buttons: Vec<ChatbarButtonSpec>,
+    removed_chatbar_buttons: Vec<String>,
+    context_menu_items: Vec<ContextMenuItemSpec>,
+    settings_sections: Vec<PluginSettingsSectionSpec>,
+    opened_modals: Vec<ModalSpec>,
+    closed_modals: Vec<Option<String>>,
+    endpoint_rules: Vec<EndpointRuleSpec>,
+    removed_endpoint_rules: Vec<String>,
+    clear_endpoint_rules: bool,
+    clear_gui: bool,
+}
+
+impl Default for PendingHostMutations {
+    fn default() -> Self {
+        Self {
+            slot_batches: Vec::new(),
+            templates: Vec::new(),
+            unmounted_slots: Vec::new(),
+            stylesheets: Vec::new(),
+            removed_stylesheets: Vec::new(),
+            toggled_stylesheets: Vec::new(),
+            commands: Vec::new(),
+            keybinds: Vec::new(),
+            clear_commands: false,
+            clear_keybinds: false,
+            gui_rules: Vec::new(),
+            removed_gui_rules: Vec::new(),
+            svg_assets: Vec::new(),
+            chatbar_buttons: Vec::new(),
+            removed_chatbar_buttons: Vec::new(),
+            context_menu_items: Vec::new(),
+            settings_sections: Vec::new(),
+            opened_modals: Vec::new(),
+            closed_modals: Vec::new(),
+            endpoint_rules: Vec::new(),
+            removed_endpoint_rules: Vec::new(),
+            clear_endpoint_rules: false,
+            clear_gui: false,
+        }
+    }
+}
+
+struct PluginHostState {
+    plugin_id: String,
+    broker: PermissionBroker,
+    bridge: Arc<dyn HostBridge>,
+    slots: Arc<SlotEvaluator>,
+    commands: Arc<CommandRegistry>,
+    rpc: Arc<IpcRpcClient>,
+    external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    staging: AtomicBool,
+    pending: Mutex<PendingHostMutations>,
+    gateway_listeners: Mutex<Vec<(u32, String)>>,
+    rest_req_listeners: Mutex<Vec<u32>>,
+    rest_resp_listeners: Mutex<Vec<u32>>,
+    registered_styles: Mutex<Vec<String>>,
+    next_listener_id: AtomicU32,
+}
+
+impl PluginHostState {
+    fn new(
+        plugin_id: String,
+        broker: PermissionBroker,
+        bridge: Arc<dyn HostBridge>,
+        slots: Arc<SlotEvaluator>,
+        commands: Arc<CommandRegistry>,
+        rpc: Arc<IpcRpcClient>,
+        external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+        staging: bool,
+    ) -> Self {
+        Self {
+            plugin_id,
+            broker,
+            bridge,
+            slots,
+            commands,
+            rpc,
+            external_fetch,
+            staging: AtomicBool::new(staging),
+            pending: Mutex::new(PendingHostMutations::default()),
+            gateway_listeners: Mutex::new(Vec::new()),
+            rest_req_listeners: Mutex::new(Vec::new()),
+            rest_resp_listeners: Mutex::new(Vec::new()),
+            registered_styles: Mutex::new(Vec::new()),
+            next_listener_id: AtomicU32::new(1),
+        }
+    }
+
+    fn is_staging(&self) -> bool {
+        self.staging.load(Ordering::Acquire)
+    }
+
+    fn promote(&self) {
+        self.staging.store(false, Ordering::Release);
+    }
+
+    fn alloc_listener_id(&self) -> u32 {
+        self.next_listener_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn record_gateway_listener(&self, event_name: String) -> u32 {
+        let id = self.alloc_listener_id();
+        self.gateway_listeners.lock().push((id, event_name));
+        id
+    }
+
+    fn remove_gateway_listener(&self, id: u32) -> bool {
+        let mut list = self.gateway_listeners.lock();
+        let before = list.len();
+        list.retain(|(existing, _)| *existing != id);
+        list.len() != before
+    }
+
+    fn list_gateway_listeners(&self, event_name: &str) -> Vec<u32> {
+        self.gateway_listeners
+            .lock()
+            .iter()
+            .filter(|(_, name)| name == "*" || name.eq_ignore_ascii_case(event_name))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn commit_pending(&self, command_invoker: &Arc<Mutex<Option<JsPluginRef>>>) -> Result<(), RuntimeError> {
+        let mutations = std::mem::take(&mut *self.pending.lock());
+        if mutations.clear_commands {
+            self.commands.unregister_plugin(&self.plugin_id);
+            let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
+        }
+        if mutations.clear_keybinds {
+            let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
+        }
+        for slot_id in mutations.unmounted_slots {
+            self.slots.unmount_plugin_slot(&self.plugin_id, &slot_id);
+        }
+        for batch in mutations.slot_batches {
+            let _ = self.slots.commit_ops(batch.clone())?;
+            self.bridge.commit_slot_batch(batch)?;
+        }
+        for template in mutations.templates {
+            self.slots.mount_template(template.clone())?;
+            self.bridge.mount_template(template)?;
+        }
+        for style_id in mutations.removed_stylesheets {
+            let _ = self.bridge.remove_stylesheet(&style_id);
+            self.registered_styles.lock().retain(|s| s != &style_id);
+        }
+        for (style_id, source, layer) in mutations.stylesheets {
+            let sheet = build_basic_stylesheet(&style_id, &source, layer);
+            self.bridge.upsert_stylesheet(sheet)?;
+            let mut styles = self.registered_styles.lock();
+            if !styles.contains(&style_id) {
+                styles.push(style_id);
+            }
+        }
+        for (style_id, enabled) in mutations.toggled_stylesheets {
+            let _ = self.bridge.set_stylesheet_enabled(&style_id, enabled);
+        }
+        for cmd in mutations.commands {
+            let invoker = command_invoker.clone();
+            let plugin_id = self.plugin_id.clone();
+            let handler = Arc::new(move |inv: &CommandInvocation| -> Result<CommandResult, RuntimeError> {
+                let guard = invoker.lock();
+                let Some(plugin_ref) = guard.as_ref() else {
+                    return Err(RuntimeError::Plugin {
+                        plugin_id: plugin_id.clone(),
+                        message: "plugin unloaded".to_owned(),
+                    });
+                };
+                plugin_ref.call_command(inv)
+            });
+            self.commands.register(cmd.clone(), handler)?;
+            self.bridge.register_command(cmd)?;
+        }
+        for kb in mutations.keybinds {
+            self.bridge.register_keybind(kb)?;
+        }
+        if mutations.clear_gui {
+            let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
+        }
+        for rule_id in mutations.removed_gui_rules {
+            let _ = self.bridge.remove_gui_mutation(&self.plugin_id, &rule_id);
+        }
+        for rule in mutations.gui_rules {
+            self.bridge.upsert_gui_mutation(rule)?;
+        }
+        for (asset_path, bytes) in mutations.svg_assets {
+            self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
+        }
+        for button_id in mutations.removed_chatbar_buttons {
+            let _ = self.bridge.remove_chatbar_button(&self.plugin_id, &button_id);
+        }
+        for button in mutations.chatbar_buttons {
+            self.bridge.upsert_chatbar_button(button)?;
+        }
+        for item in mutations.context_menu_items {
+            self.bridge.add_context_menu_item(item)?;
+        }
+        for section in mutations.settings_sections {
+            self.bridge.register_settings_section(section)?;
+        }
+        for modal_id in mutations.closed_modals {
+            let _ = self.bridge.close_modal(&self.plugin_id, modal_id.as_deref());
+        }
+        for modal in mutations.opened_modals {
+            self.bridge.open_modal(modal)?;
+        }
+        if mutations.clear_endpoint_rules {
+            let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+        }
+        for rule_id in mutations.removed_endpoint_rules {
+            let _ = self.bridge.remove_endpoint_rule(&self.plugin_id, &rule_id);
+        }
+        for rule in mutations.endpoint_rules {
+            self.bridge.upsert_endpoint_rule(rule)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_bridge_registrations(&self) {
+        self.slots.unmount_plugin(&self.plugin_id);
+        let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
+        let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+        self.commands.unregister_plugin(&self.plugin_id);
+        let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
+        let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
+        let styles = std::mem::take(&mut *self.registered_styles.lock());
+        for style_id in styles {
+            let _ = self.bridge.remove_stylesheet(&style_id);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct JsPluginRef {
+    context: Arc<Context>,
+    watchdog: WatchdogState,
+    timeout_ms: u64,
+}
+
+impl JsPluginRef {
+    fn call_command(&self, inv: &CommandInvocation) -> Result<CommandResult, RuntimeError> {
+        let inv_json = serde_json::to_string(inv)?;
+        let out = self.call_dispatcher("command", &inv_json, None)?;
+        match out {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(CommandResult {
+                ok: false,
+                reply_text: Some("command handler returned empty result".to_owned()),
+                send_content: None,
+            }),
+        }
+    }
+
+    fn call_dispatcher(
+        &self,
+        event_tag: &str,
+        arg1: &str,
+        arg2: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        self.watchdog.arm(self.timeout_ms);
+        let result = self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
+            let globals = ctx.globals();
+            let dispatch: Function = globals
+                .get("__sunrise_dispatch")
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+            let val: Value = match arg2 {
+                Some(a2) => dispatch
+                    .call((event_tag, arg1, a2))
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+                None => dispatch
+                    .call((event_tag, arg1))
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+            };
+            if val.is_undefined() || val.is_null() {
+                Ok(None)
+            } else if let Some(s) = val.as_string() {
+                let text = s
+                    .to_string()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+                Ok(Some(text))
+            } else if let Some(b) = val.as_bool() {
+                Ok(Some(if b { "true" } else { "false" }.to_owned()))
+            } else {
+                let json = ctx
+                    .json_stringify(val)
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+                match json {
+                    Some(s) => Ok(Some(
+                        s.to_string()
+                            .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+                    )),
+                    None => Ok(None),
+                }
+            }
+        });
+        self.watchdog.disarm();
+        result
+    }
+}
+
+struct LoadedJsPlugin {
+    manifest: PluginManifest,
+    broker: PermissionBroker,
+    context: Arc<Context>,
+    runtime: Option<Runtime>,
+    watchdog: WatchdogState,
+    host_state: Arc<PluginHostState>,
+    memory_limit: usize,
+    timeout_ms: u64,
+    plugin_ref_slot: Arc<Mutex<Option<JsPluginRef>>>,
+    last_error: Option<String>,
+    reload_count: u64,
+}
+
+impl LoadedJsPlugin {
+    fn invoke_stop(&self) {
+        self.watchdog.arm(self.timeout_ms);
+        let _ = self.context.with(|ctx| {
+            let globals = ctx.globals();
+            if let Ok(stop_fn) = globals.get::<_, Function>("__sunrise_stop_plugin") {
+                let _ = stop_fn.call::<_, ()>(());
+            }
+        });
+        self.watchdog.disarm();
+    }
+
+    fn as_ref_handle(&self) -> JsPluginRef {
+        JsPluginRef {
+            context: Arc::clone(&self.context),
+            watchdog: self.watchdog.clone(),
+            timeout_ms: self.timeout_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginRuntimeStatus {
+    pub id: String,
+    pub builtin: bool,
+    pub memory_used_bytes: usize,
+    pub memory_limit_bytes: usize,
+    pub reload_count: u64,
+    pub last_error: Option<String>,
+}
+
+pub struct JsHost {
+    config: JsHostConfig,
+    bridge: Arc<dyn HostBridge>,
+    slots: Arc<SlotEvaluator>,
+    commands: Arc<CommandRegistry>,
+    rpc: Arc<IpcRpcClient>,
+    external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    virtual_modules: VirtualModuleStore,
+    plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
+}
+
+fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
+    match val.0 {
+        None => Ok(None),
+        Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+        Some(v) => match v.as_string() {
+            Some(s) => Ok(Some(s.to_string()?)),
+            None => Ok(Some(format!("{v:?}"))),
+        },
+    }
+}
+
+fn opt_null_u64(val: rquickjs::function::Opt<Value<'_>>) -> Option<u64> {
+    let v = val.0?;
+    if v.is_null() || v.is_undefined() {
+        return None;
+    }
+    v.as_number().filter(|n| *n >= 0.0).map(|n| n as u64)
+}
+
+fn opt_null_u32(val: rquickjs::function::Opt<Value<'_>>) -> Option<u32> {
+    opt_null_u64(val).map(|n| n as u32)
+}
+
+fn opt_null_u8(val: rquickjs::function::Opt<Value<'_>>) -> Option<u8> {
+    opt_null_u64(val).map(|n| n as u8)
+}
+
+impl Drop for JsHost {
+    fn drop(&mut self) {
+        let loaded: Vec<LoadedJsPlugin> = self.plugins.lock().drain().map(|(_, p)| p).collect();
+        for plugin in loaded {
+            *plugin.plugin_ref_slot.lock() = None;
+            drop(plugin);
+        }
+    }
+}
+
+impl JsHost {
+    pub fn new(
+        config: JsHostConfig,
+        bridge: Arc<dyn HostBridge>,
+        slots: Arc<SlotEvaluator>,
+        commands: Arc<CommandRegistry>,
+        rpc: Arc<IpcRpcClient>,
+        external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    ) -> Result<Self, RuntimeError> {
+        let virtual_modules = VirtualModuleStore::default();
+        Ok(Self {
+            config,
+            bridge,
+            slots,
+            commands,
+            rpc,
+            external_fetch,
+            virtual_modules,
+            plugins: Mutex::new(FxHashMap::default()),
+        })
+    }
+
+    pub fn register_virtual_module(&self, specifier: impl Into<String>, source: impl Into<String>) {
+        self.virtual_modules
+            .modules
+            .write()
+            .insert(specifier.into(), source.into());
+    }
+
+    pub fn load_plugin(
+        &self,
+        manifest: PluginManifest,
+        broker: PermissionBroker,
+        source: &str,
+        filename: &str,
+    ) -> Result<(), RuntimeError> {
+        let loaded = self.build_staging_plugin(&manifest, &broker, source, filename)?;
+        let mut plugins = self.plugins.lock();
+        if let Some(old) = plugins.remove(&manifest.id) {
+            old.invoke_stop();
+            old.host_state.cleanup_bridge_registrations();
+            *old.plugin_ref_slot.lock() = None;
+        }
+        let handle = loaded.as_ref_handle();
+        *loaded.plugin_ref_slot.lock() = Some(handle);
+        loaded.host_state.promote();
+        loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
+        plugins.insert(manifest.id.clone(), loaded);
+        Ok(())
+    }
+
+    pub fn reload_plugin(
+        &self,
+        plugin_id: &str,
+        new_source: &str,
+        filename: &str,
+    ) -> Result<Duration, RuntimeError> {
+        let started = Instant::now();
+        let (manifest, broker) = {
+            let plugins = self.plugins.lock();
+            let existing = plugins
+                .get(plugin_id)
+                .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+            (existing.manifest.clone(), existing.broker.clone())
+        };
+
+        let mut staging = match self.build_staging_plugin(&manifest, &broker, new_source, filename) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(existing) = self.plugins.lock().get_mut(plugin_id) {
+                    existing.last_error = Some(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+
+        let mut plugins = self.plugins.lock();
+        let prev_reloads = if let Some(old) = plugins.remove(plugin_id) {
+            old.invoke_stop();
+            old.host_state.cleanup_bridge_registrations();
+            *old.plugin_ref_slot.lock() = None;
+            old.reload_count
+        } else {
+            0
+        };
+        staging.reload_count = prev_reloads + 1;
+        staging.last_error = None;
+        let handle = staging.as_ref_handle();
+        *staging.plugin_ref_slot.lock() = Some(handle);
+        staging.host_state.promote();
+        if let Err(err) = staging.host_state.commit_pending(&staging.plugin_ref_slot) {
+            staging.last_error = Some(err.to_string());
+            return Err(err);
+        }
+        plugins.insert(plugin_id.to_owned(), staging);
+        Ok(started.elapsed())
+    }
+
+    pub fn unload_plugin(&self, plugin_id: &str) -> Result<(), RuntimeError> {
+        let old = self
+            .plugins
+            .lock()
+            .remove(plugin_id)
+            .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        old.invoke_stop();
+        old.host_state.cleanup_bridge_registrations();
+        *old.plugin_ref_slot.lock() = None;
+        Ok(())
+    }
+
+    pub fn eval_plugin_script(&self, plugin_id: &str, script: &str) -> Result<String, RuntimeError> {
+        let plugins = self.plugins.lock();
+        let plugin = plugins
+            .get(plugin_id)
+            .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        plugin.watchdog.arm(plugin.timeout_ms);
+        let result = plugin.context.with(|ctx| {
+            let val: Value = ctx
+                .eval(script)
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms))?;
+            if val.is_undefined() || val.is_null() {
+                return Ok(String::new());
+            }
+            if let Some(s) = val.as_string() {
+                return s
+                    .to_string()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms));
+            }
+            match ctx.json_stringify(val) {
+                Ok(Some(s)) => s
+                    .to_string()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms)),
+                Ok(None) => Ok(String::new()),
+                Err(e) => Err(map_qjs_error(
+                    ctx.clone(),
+                    e,
+                    &plugin.watchdog,
+                    plugin.memory_limit,
+                    plugin.timeout_ms,
+                )),
+            }
+        });
+        plugin.watchdog.disarm();
+        result
+    }
+
+    pub fn dispatch_gateway_event(
+        &self,
+        event: &GatewayEvent,
+    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, PermissionBroker)> = {
+            let plugins = self.plugins.lock();
+            plugins
+                .iter()
+                .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
+                .filter_map(|(id, p)| {
+                    let listeners = p.host_state.list_gateway_listeners(&event.name);
+                    let subscribed = p.manifest.subscribed_events.is_empty()
+                        || p.manifest
+                            .subscribed_events
+                            .iter()
+                            .any(|e| e == "*" || e.eq_ignore_ascii_case(&event.name));
+                    if listeners.is_empty() && !subscribed {
+                        return None;
+                    }
+                    Some((id.clone(), p.as_ref_handle(), listeners, p.broker.clone()))
+                })
+                .collect()
+        };
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut current = event.clone();
+        let mut mutated = false;
+        for (plugin_id, handle, listeners, broker) in targets {
+            let event_json = serde_json::to_string(&current)?;
+            if !listeners.is_empty() {
+                for id in listeners {
+                    let id_str = id.to_string();
+                    let outcome_opt = match handle.call_dispatcher("gateway_listener", &id_str, Some(&event_json)) {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.bridge.log_plugin(&plugin_id, "error", &msg);
+                            if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                                p.last_error = Some(msg);
+                            }
+                            continue;
+                        }
+                    };
+                    if let Some(raw) = outcome_opt {
+                        match parse_gateway_outcome(&raw) {
+                            GatewayInterceptOutcome::Pass => {}
+                            GatewayInterceptOutcome::Drop => {
+                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                    return Ok(GatewayInterceptOutcome::Drop);
+                                }
+                            }
+                            GatewayInterceptOutcome::MutateJson(next_json) => {
+                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                    current.payload_json = next_json;
+                                    mutated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let outcome_opt = match handle.call_dispatcher("gateway_hook", &event_json, None) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(raw) = outcome_opt {
+                    match parse_gateway_outcome(&raw) {
+                        GatewayInterceptOutcome::Pass => {}
+                        GatewayInterceptOutcome::Drop => {
+                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                return Ok(GatewayInterceptOutcome::Drop);
+                            }
+                        }
+                        GatewayInterceptOutcome::MutateJson(next_json) => {
+                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                current.payload_json = next_json;
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if mutated {
+            Ok(GatewayInterceptOutcome::MutateJson(current.payload_json))
+        } else {
+            Ok(GatewayInterceptOutcome::Pass)
+        }
+    }
+
+    pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
+            let plugins = self.plugins.lock();
+            plugins
+                .iter()
+                .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
+                .map(|(id, p)| (id.clone(), p.as_ref_handle(), p.host_state.rest_req_listeners.lock().clone()))
+                .collect()
+        };
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut current = req.clone().scrubbed();
+        for (plugin_id, handle, listeners) in targets {
+            let req_json = serde_json::to_string(&current)?;
+            for id in listeners {
+                let id_str = id.to_string();
+                let res = match handle.call_dispatcher("rest_request", &id_str, Some(&req_json)) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(raw) = res {
+                    let trimmed = raw.trim();
+                    if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
+                        return Ok(None);
+                    }
+                    if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
+                        current = next.scrubbed();
+                    }
+                }
+            }
+            let req_json = serde_json::to_string(&current)?;
+            let hook_res = match handle.call_dispatcher("rest_request_hook", &req_json, None) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.bridge.log_plugin(&plugin_id, "error", &msg);
+                    if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                        p.last_error = Some(msg);
+                    }
+                    continue;
+                }
+            };
+            if let Some(raw) = hook_res {
+                let trimmed = raw.trim();
+                if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
+                    return Ok(None);
+                }
+                if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
+                    current = next.scrubbed();
+                }
+            }
+        }
+        Ok(Some(current))
+    }
+
+    pub fn dispatch_rest_response(
+        &self,
+        req: &RestRequest,
+        resp: &RestResponse,
+    ) -> Result<RestResponse, RuntimeError> {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
+            let plugins = self.plugins.lock();
+            plugins
+                .iter()
+                .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
+                .map(|(id, p)| (id.clone(), p.as_ref_handle(), p.host_state.rest_resp_listeners.lock().clone()))
+                .collect()
+        };
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let req_json = serde_json::to_string(&req.clone().scrubbed())?;
+        let mut current = resp.clone().scrubbed();
+        for (plugin_id, handle, listeners) in targets {
+            let resp_json = serde_json::to_string(&current)?;
+            for id in listeners {
+                let payload = serde_json::json!({
+                    "id": id,
+                    "req": req_json,
+                    "resp": resp_json,
+                })
+                .to_string();
+                let res = match handle.call_dispatcher("rest_response", &payload, None) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(raw) = res {
+                    if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
+                        current = next.scrubbed();
+                    }
+                }
+            }
+            let resp_json = serde_json::to_string(&current)?;
+            let hook_res = match handle.call_dispatcher("rest_response_hook", &req_json, Some(&resp_json)) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.bridge.log_plugin(&plugin_id, "error", &msg);
+                    if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                        p.last_error = Some(msg);
+                    }
+                    continue;
+                }
+            };
+            if let Some(raw) = hook_res {
+                if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
+                    current = next.scrubbed();
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    pub fn dispatch_ui_event(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        event: &UiEvent,
+    ) -> Result<(), RuntimeError> {
+        let handle = {
+            let plugins = self.plugins.lock();
+            let plugin = plugins
+                .get(plugin_id)
+                .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+            plugin.as_ref_handle()
+        };
+        let h = handler_id.to_string();
+        let ev_json = serde_json::to_string(event)?;
+        let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
+        Ok(())
+    }
+
+    pub fn notify_setting_change(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), RuntimeError> {
+        let handle = {
+            let plugins = self.plugins.lock();
+            let plugin = plugins
+                .get(plugin_id)
+                .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+            plugin.as_ref_handle()
+        };
+        let _ = handle.call_dispatcher("setting_change", key, Some(value_json))?;
+        Ok(())
+    }
+
+    pub fn plugin_statuses(&self) -> Vec<PluginRuntimeStatus> {
+        self.plugins
+            .lock()
+            .values()
+            .map(|p| {
+                let memory_used_bytes = p
+                    .runtime
+                    .as_ref()
+                    .map_or(0, |rt| rt.memory_usage().memory_used_size.max(0) as usize);
+                PluginRuntimeStatus {
+                    id: p.manifest.id.clone(),
+                    builtin: p.manifest.builtin,
+                    memory_used_bytes,
+                    memory_limit_bytes: p.memory_limit,
+                    reload_count: p.reload_count,
+                    last_error: p.last_error.clone(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn loaded_plugin_ids(&self) -> Vec<String> {
+        self.plugins.lock().keys().cloned().collect()
+    }
+
+    fn build_staging_plugin(
+        &self,
+        manifest: &PluginManifest,
+        broker: &PermissionBroker,
+        source: &str,
+        filename: &str,
+    ) -> Result<LoadedJsPlugin, RuntimeError> {
+        let js_source = if is_typescript_filename(filename) {
+            strip_typescript(source, filename)?
+        } else {
+            source.to_owned()
+        };
+
+        let (runtime_opt, context, watchdog, memory_limit) = {
+            let rt = Runtime::new().map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+            let mem_limit = if manifest.builtin {
+                0
+            } else {
+                self.config.third_party_memory_limit_bytes
+            };
+            if mem_limit > 0 {
+                rt.set_memory_limit(mem_limit);
+            }
+            rt.set_max_stack_size(self.config.max_stack_size_bytes);
+            rt.set_loader(self.virtual_modules.clone(), self.virtual_modules.clone());
+            let wd = WatchdogState::default();
+            let wd_clone = wd.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || wd_clone.should_interrupt())));
+            let ctx = Context::full(&rt).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+            (Some(rt), ctx, wd, mem_limit)
+        };
+
+        let host_state = Arc::new(PluginHostState::new(
+            manifest.id.clone(),
+            broker.clone(),
+            self.bridge.clone(),
+            self.slots.clone(),
+            self.commands.clone(),
+            self.rpc.clone(),
+            self.external_fetch.clone(),
+            true,
+        ));
+        let timeout_ms = self.config.watchdog_timeout_ms;
+
+        watchdog.arm(timeout_ms);
+        let init_result = context.with(|ctx| -> Result<(), RuntimeError> {
+            install_host_globals(&ctx, host_state.clone())?;
+            install_bootstrap_js(&ctx, &watchdog, memory_limit, timeout_ms)?;
+
+            let is_esm = looks_like_esm(&js_source);
+            if is_esm {
+                let declared = Module::declare(ctx.clone(), filename, js_source.clone())
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                let (module, promise) = declared
+                    .eval()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                promise
+                    .finish::<()>()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                let ns = module
+                    .namespace()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                let globals = ctx.globals();
+                if let Ok(default_val) = ns.get::<_, Value>("default") {
+                    if !default_val.is_undefined() && !default_val.is_null() {
+                        globals
+                            .set("__sunrise_plugin", default_val)
+                            .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                    }
+                }
+            } else {
+                let val: Value = ctx
+                    .eval(js_source.clone())
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                let globals = ctx.globals();
+                let already: Value = globals
+                    .get("__sunrise_plugin")
+                    .unwrap_or_else(|_| Value::new_undefined(ctx.clone()));
+                if (already.is_undefined() || already.is_null()) && val.is_object() {
+                    globals
+                        .set("__sunrise_plugin", val)
+                        .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+                }
+            }
+
+            let globals = ctx.globals();
+            let start_fn: Function = globals
+                .get("__sunrise_start_plugin")
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+            start_fn
+                .call::<_, ()>(())
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+            Ok(())
+        });
+        watchdog.disarm();
+        init_result?;
+
+        Ok(LoadedJsPlugin {
+            manifest: manifest.clone(),
+            broker: broker.clone(),
+            runtime: runtime_opt,
+            context: Arc::new(context),
+            watchdog,
+            host_state,
+            memory_limit,
+            timeout_ms,
+            plugin_ref_slot: Arc::new(Mutex::new(None)),
+            last_error: None,
+            reload_count: 0,
+        })
+    }
+}
+
+fn looks_like_esm(source: &str) -> bool {
+    for line in source.lines() {
+        let t = line.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("import ")
+            || t.starts_with("import{")
+            || t.starts_with("export default ")
+            || t.starts_with("export const ")
+            || t.starts_with("export function ")
+            || t.starts_with("export {")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn map_qjs_error<'js>(
+    ctx: Ctx<'js>,
+    err: QjsError,
+    watchdog: &WatchdogState,
+    memory_limit: usize,
+    timeout_ms: u64,
+) -> RuntimeError {
+    if watchdog.is_tripped() {
+        return RuntimeError::Timeout { timeout_ms };
+    }
+    let caught = CaughtError::from_error(&ctx, err);
+    let msg = match caught {
+        CaughtError::Exception(ex) => ex.to_string(),
+        CaughtError::Value(val) => format!("{val:?}"),
+        CaughtError::Error(e) => e.to_string(),
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("interrupted") {
+        return RuntimeError::Timeout { timeout_ms };
+    }
+    if lower.contains("out of memory") && memory_limit > 0 {
+        return RuntimeError::MemoryLimitExceeded {
+            limit_bytes: memory_limit,
+        };
+    }
+    RuntimeError::QuickJs(msg)
+}
+
+fn throw_js<'js>(ctx: &Ctx<'js>, err: RuntimeError) -> QjsError {
+    Exception::throw_message(ctx, &err.to_string())
+}
+
+fn parse_snowflake(raw: &str) -> Result<Snowflake, RuntimeError> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| RuntimeError::InvalidArgument(format!("invalid snowflake id: '{raw}'")))
+}
+
+fn parse_gateway_outcome(raw: &str) -> GatewayInterceptOutcome {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" || trimmed == "\"Pass\"" || trimmed == "Pass" {
+        return GatewayInterceptOutcome::Pass;
+    }
+    if trimmed == "\"Drop\"" || trimmed == "Drop" || trimmed == "false" {
+        return GatewayInterceptOutcome::Drop;
+    }
+    if let Ok(outcome) = serde_json::from_str::<GatewayInterceptOutcome>(trimmed) {
+        return outcome;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(ty) = val.get("type").and_then(serde_json::Value::as_str) {
+            if ty.eq_ignore_ascii_case("drop") {
+                return GatewayInterceptOutcome::Drop;
+            }
+            if ty.eq_ignore_ascii_case("mutate") {
+                if let Some(json) = val.get("json").and_then(serde_json::Value::as_str) {
+                    return GatewayInterceptOutcome::MutateJson(json.to_owned());
+                }
+            }
+        }
+    }
+    GatewayInterceptOutcome::Pass
+}
+
+fn parse_notice_level(raw: &str) -> NoticeLevel {
+    match raw.to_ascii_lowercase().as_str() {
+        "success" => NoticeLevel::Success,
+        "warning" | "warn" => NoticeLevel::Warning,
+        "error" => NoticeLevel::Error,
+        _ => NoticeLevel::Info,
+    }
+}
+
+fn parse_layer_order(raw: Option<u8>) -> LayerOrder {
+    match raw.unwrap_or(1) {
+        0 => LayerOrder::Theme,
+        2 => LayerOrder::User,
+        _ => LayerOrder::Plugin,
+    }
+}
+
+fn build_basic_stylesheet(id: &str, source: &str, layer: LayerOrder) -> sunrise_abi::CompiledStylesheet {
+    let mut sheet = sunrise_css::compile_stylesheet_with_options(
+        source,
+        &sunrise_css::CompileOptions {
+            id,
+            default_layer: layer,
+            load_fonts: false,
+            ..sunrise_css::CompileOptions::default()
+        },
+    );
+    for line in source.lines() {
+        let trimmed = line.trim().trim_end_matches(';');
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once(':') {
+                sheet
+                    .tokens
+                    .entry(format!("--{}", k.trim()))
+                    .or_insert_with(|| v.trim().to_owned());
+            }
+        }
+    }
+    sheet
+}
+
+fn install_bootstrap_js<'js>(
+    ctx: &Ctx<'js>,
+    watchdog: &WatchdogState,
+    memory_limit: usize,
+    timeout_ms: u64,
+) -> Result<(), RuntimeError> {
+    let script = r#"
+globalThis.__sunrise_gw_listeners = Object.create(null);
+globalThis.__sunrise_rest_req_listeners = Object.create(null);
+globalThis.__sunrise_rest_resp_listeners = Object.create(null);
+globalThis.__sunrise_ui_handlers = Object.create(null);
+globalThis.__sunrise_cmd_handlers = Object.create(null);
+globalThis.__sunrise_cleanup = null;
+globalThis.__sunrise_plugin = null;
+
+globalThis.__sunrise_register = function(def) {
+    globalThis.__sunrise_plugin = def;
+};
+
+globalThis.__sunrise_start_plugin = function() {
+    var p = globalThis.__sunrise_plugin;
+    if (!p || typeof p !== "object") return;
+    var isSdkPlugin = Array.isArray(p.authors) && Array.isArray(p.subscribedEvents) && Array.isArray(p.permissions);
+    if (!isSdkPlugin && p.managedStyle && typeof p.managedStyle === "string" && __sunrise_host.capabilities().indexOf("styles:write") !== -1) {
+        __sunrise_host.styles.add((p.id || p.name || __sunrise_host.pluginId) + ":managed", p.managedStyle, 1);
+    }
+    var ctx = {
+        pluginId: __sunrise_host.pluginId,
+        host: __sunrise_host,
+        gateway: __sunrise_host.gateway,
+        rest: __sunrise_host.rest,
+        net: __sunrise_host.net,
+        store: __sunrise_host.store,
+        meta: __sunrise_host.meta,
+        slots: __sunrise_host.slots,
+        gui: __sunrise_host.gui,
+        styles: __sunrise_host.styles,
+        storage: __sunrise_host.storage,
+        secrets: __sunrise_host.secrets,
+        commands: __sunrise_host.commands,
+        keybinds: __sunrise_host.keybinds,
+        rpc: __sunrise_host.rpc,
+        notices: __sunrise_host.notices,
+        fetch: __sunrise_host.fetch,
+        log: __sunrise_host.log
+    };
+    if (typeof p.start === "function") {
+        var c = isSdkPlugin ? p.start() : p.start(ctx);
+        if (typeof c === "function") globalThis.__sunrise_cleanup = c;
+    } else if (typeof p.onStart === "function") {
+        var c2 = isSdkPlugin ? p.onStart() : p.onStart(ctx);
+        if (typeof c2 === "function") globalThis.__sunrise_cleanup = c2;
+    }
+};
+
+globalThis.__sunrise_stop_plugin = function() {
+    if (typeof globalThis.__sunrise_cleanup === "function") {
+        try { globalThis.__sunrise_cleanup(); } catch (_) {}
+        globalThis.__sunrise_cleanup = null;
+    }
+    var p = globalThis.__sunrise_plugin;
+    if (p) {
+        if (typeof p.stop === "function") { try { p.stop(); } catch (_) {} }
+        if (typeof p.onStop === "function") { try { p.onStop(); } catch (_) {} }
+    }
+};
+
+globalThis.__sunrise_dispatch = function(tag, a, b) {
+    if (tag === "gateway_listener") {
+        var fn = globalThis.__sunrise_gw_listeners[a];
+        if (!fn) return null;
+        var out = fn(b);
+        return out === undefined ? null : (typeof out === "string" ? out : JSON.stringify(out));
+    }
+    if (tag === "gateway_hook") {
+        var p = globalThis.__sunrise_plugin;
+        if (!p || typeof p.onGatewayEvent !== "function") return null;
+        var out2 = p.onGatewayEvent(JSON.parse(a));
+        return out2 === undefined ? null : (typeof out2 === "string" ? out2 : JSON.stringify(out2));
+    }
+    if (tag === "rest_request") {
+        var fnr = globalThis.__sunrise_rest_req_listeners[a];
+        if (!fnr) return null;
+        var ro = fnr(b);
+        if (ro === false) return "false";
+        return ro === undefined ? null : (typeof ro === "string" ? ro : JSON.stringify(ro));
+    }
+    if (tag === "rest_request_hook") {
+        var pr = globalThis.__sunrise_plugin;
+        if (!pr || typeof pr.onRestRequest !== "function") return null;
+        var ro2 = pr.onRestRequest(JSON.parse(a));
+        if (ro2 === false) return "false";
+        return ro2 === undefined ? null : (typeof ro2 === "string" ? ro2 : JSON.stringify(ro2));
+    }
+    if (tag === "rest_response") {
+        var env = JSON.parse(a);
+        var fnp = globalThis.__sunrise_rest_resp_listeners[String(env.id)];
+        if (!fnp) return null;
+        var rp = fnp(env.req, env.resp);
+        return rp === undefined ? null : (typeof rp === "string" ? rp : JSON.stringify(rp));
+    }
+    if (tag === "rest_response_hook") {
+        var pp = globalThis.__sunrise_plugin;
+        if (!pp || typeof pp.onRestResponse !== "function") return null;
+        var rp2 = pp.onRestResponse(JSON.parse(a), JSON.parse(b));
+        return rp2 === undefined ? null : (typeof rp2 === "string" ? rp2 : JSON.stringify(rp2));
+    }
+    if (tag === "ui_event") {
+        var uh = globalThis.__sunrise_ui_handlers[a];
+        if (typeof uh === "function") { uh(b); return null; }
+        var pu = globalThis.__sunrise_plugin;
+        if (pu && typeof pu.onUiEvent === "function") { pu.onUiEvent(Number(a), JSON.parse(b)); }
+        return null;
+    }
+    if (tag === "command") {
+        var inv = JSON.parse(a);
+        var ch = globalThis.__sunrise_cmd_handlers[inv.command_name];
+        if (typeof ch === "function") {
+            var cr = ch(a);
+            return typeof cr === "string" ? cr : JSON.stringify(cr);
+        }
+        var pc = globalThis.__sunrise_plugin;
+        if (pc && typeof pc.onCommand === "function") {
+            var cr2 = pc.onCommand(inv);
+            return typeof cr2 === "string" ? cr2 : JSON.stringify(cr2);
+        }
+        return JSON.stringify({ ok: false, reply_text: "no handler", send_content: null });
+    }
+    if (tag === "setting_change") {
+        var ps = globalThis.__sunrise_plugin;
+        var parsedVal = b;
+        try { parsedVal = JSON.parse(b); } catch (_) {}
+        if (ps && typeof ps.onSettingChange === "function") { ps.onSettingChange(a, parsedVal); }
+        return null;
+    }
+    return null;
+};
+"#;
+    ctx.eval::<(), _>(script)
+        .map_err(|e| map_qjs_error(ctx.clone(), e, watchdog, memory_limit, timeout_ms))
+}
+
+fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<(), RuntimeError> {
+    let host = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    host.set("pluginId", state.plugin_id.clone())
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    {
+        let st = state.clone();
+        let f = Function::new(ctx.clone(), move || st.broker.capabilities())
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        host.set("capabilities", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+
+    {
+        let st = state.clone();
+        let f = Function::new(ctx.clone(), move |level: String, message: String| {
+            st.bridge.log_plugin(&st.plugin_id, &level, &message);
+        })
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        host.set("log", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, url: String, options: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<String> {
+                let opts = opt_null_string(options)?;
+                st.broker
+                    .check_network_url(&url)
+                    .map_err(|e| throw_js(&ctx, e))?;
+                match &st.external_fetch {
+                    Some(handler) => handler
+                        .fetch(&st.plugin_id, &url, opts.as_deref())
+                        .map_err(|e| throw_js(&ctx, e)),
+                    None => Err(throw_js(
+                        &ctx,
+                        RuntimeError::Plugin {
+                            plugin_id: st.plugin_id.clone(),
+                            message: "external fetch transport unavailable".to_owned(),
+                        },
+                    )),
+                }
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        host.set("fetch", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+
+    let gateway = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, event_name: String, cb: Function<'js>| -> rquickjs::Result<u32> {
+                st.broker
+                    .require(PluginPermission::GATEWAY_LISTEN, "gateway.on")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let id = st.record_gateway_listener(event_name);
+                let map: Object = ctx.globals().get("__sunrise_gw_listeners")?;
+                map.set(id.to_string(), cb)?;
+                Ok(id)
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        gateway
+            .set("on", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> rquickjs::Result<bool> {
+            let removed = st.remove_gateway_listener(id);
+            if let Ok(map) = ctx.globals().get::<_, Object>("__sunrise_gw_listeners") {
+                let _ = map.remove(id.to_string());
+            }
+            Ok(removed)
+        })
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        gateway
+            .set("off", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, event_name: String, payload_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::GATEWAY_REPLAY, "gateway.replay")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .enqueue_synthetic_dispatch(sunrise_abi::SyntheticReplayRequest {
+                        event_name,
+                        payload_json,
+                        source_plugin: st.plugin_id.clone(),
+                    })
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        gateway
+            .set("replay", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    host.set("gateway", gateway)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let rest = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, cb: Function<'js>| -> rquickjs::Result<u32> {
+                st.broker
+                    .require(PluginPermission::REST_INTERCEPT, "rest.onRequest")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let id = st.alloc_listener_id();
+                st.rest_req_listeners.lock().push(id);
+                let map: Object = ctx.globals().get("__sunrise_rest_req_listeners")?;
+                map.set(id.to_string(), cb)?;
+                Ok(id)
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        rest.set("onRequest", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, cb: Function<'js>| -> rquickjs::Result<u32> {
+                st.broker
+                    .require(PluginPermission::REST_INTERCEPT, "rest.onResponse")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let id = st.alloc_listener_id();
+                st.rest_resp_listeners.lock().push(id);
+                let map: Object = ctx.globals().get("__sunrise_rest_resp_listeners")?;
+                map.set(id.to_string(), cb)?;
+                Ok(id)
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        rest.set("onResponse", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  method_str: String,
+                  path: String,
+                  headers_json: rquickjs::function::Opt<Value<'js>>,
+                  body: rquickjs::function::Opt<Value<'js>>|
+                  -> rquickjs::Result<String> {
+                let method = HttpMethod::parse(&method_str).ok_or_else(|| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid http method: {method_str}")),
+                    )
+                })?;
+                let headers: BTreeMap<String, String> = match opt_null_string(headers_json)? {
+                    Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+                        .map_err(|e| throw_js(&ctx, e.into()))?,
+                    _ => BTreeMap::new(),
+                };
+                let req = RestRequest {
+                    method,
+                    path,
+                    headers,
+                    body: opt_null_string(body)?,
+                };
+                let checked = st
+                    .broker
+                    .check_rest_request(&req)
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let resp = st
+                    .bridge
+                    .dispatch_rest(&st.plugin_id, checked)
+                    .map_err(|e| throw_js(&ctx, e.into()))?
+                    .scrubbed();
+                serde_json::to_string(&resp).map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        rest.set("send", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    host.set("rest", rest)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let net = build_net_object(ctx, state.clone())?;
+    host.set("net", net)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let store = build_store_object(ctx, state.clone())?;
+    host.set("store", store)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let meta = build_meta_object(ctx, state.clone())?;
+    host.set("meta", meta)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let slots = build_slots_object(ctx, state.clone())?;
+    host.set("slots", slots)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let gui = build_gui_object(ctx, state.clone())?;
+    if let Ok(open_fn) = gui.get::<_, Function>("openModal") {
+        host.set("guiOpenModal", open_fn)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    if let Ok(close_fn) = gui.get::<_, Function>("closeModal") {
+        host.set("guiCloseModal", close_fn)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    host.set("gui", gui)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let styles = build_styles_object(ctx, state.clone())?;
+    host.set("styles", styles)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let storage = build_storage_object(ctx, state.clone())?;
+    host.set("storage", storage)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let secrets = build_secrets_object(ctx, state.clone())?;
+    host.set("secrets", secrets)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let commands = build_commands_object(ctx, state.clone())?;
+    host.set("commands", commands)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let keybinds = build_keybinds_object(ctx, state.clone())?;
+    host.set("keybinds", keybinds)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let rpc = build_rpc_object(ctx, state.clone())?;
+    host.set("rpc", rpc)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let notices = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    {
+        let st = state;
+        let f = Function::new(
+            ctx.clone(),
+            move |level: String, message: String, duration_ms: rquickjs::function::Opt<Value<'js>>| {
+                st.bridge.show_notice(NoticeRequest {
+                    plugin_id: st.plugin_id.clone(),
+                    level: parse_notice_level(&level),
+                    message,
+                    duration_ms: opt_null_u32(duration_ms).unwrap_or(4000),
+                });
+            },
+        )
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        notices
+            .set("show", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    host.set("notices", notices)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    ctx.globals()
+        .set("__sunrise_host", host)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    Ok(())
+}
+
+fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let store = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    store
+        .set(
+            "currentUserId",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.currentUserId")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                Ok(st.bridge.current_user_id().map(|id| id.to_string()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getUser",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getUser")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_user(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getGuild",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getGuild")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_guild(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getChannel",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getChannel")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_channel(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getMember",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, guild_id: String, user_id: String| -> rquickjs::Result<Option<String>> {
+                    st.broker
+                        .require(PluginPermission::STORE_READ, "store.getMember")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let g = parse_snowflake(&guild_id).map_err(|e| throw_js(&ctx, e))?;
+                    let u = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                    st.bridge
+                        .get_member(g, u)
+                        .map(|v| serde_json::to_string(&v))
+                        .transpose()
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getMessage",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getMessage")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_message(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getVoiceState",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getVoiceState")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_voice_state(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getPresence",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getPresence")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_presence(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getRelationships",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getRelationships")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                serde_json::to_string(&st.bridge.get_relationships())
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "isMessageDeleted",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<bool> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.isMessageDeleted")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                Ok(st.bridge.is_message_deleted(sf))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getMessageEdits",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getMessageEdits")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                serde_json::to_string(&st.bridge.get_message_edits(sf))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getReadState",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, channel_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getReadState")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_read_state(sf)
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getTyping",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, channel_id: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getTyping")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
+                serde_json::to_string(&st.bridge.get_typing(sf))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    store
+        .set(
+            "stats",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.stats")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                serde_json::to_string(&st.bridge.stats()).map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(store)
+}
+
+fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let meta = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    meta.set(
+        "get",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<Option<String>> {
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                Ok(st.bridge.get_meta(eff_scope, sf, &key))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    meta.set(
+        "set",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: String, id: String, key: String, value_json: String| -> rquickjs::Result<()> {
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                st.bridge
+                    .set_meta(eff_scope, sf, &key, &value_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.slots.meta_store().set_meta_json(eff_scope, sf, &key, &value_json);
+                Ok(())
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    meta.set(
+        "remove",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<()> {
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                st.bridge
+                    .remove_meta(eff_scope, sf, &key)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                st.slots.meta_store().remove_meta(eff_scope, sf, &key);
+                Ok(())
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    meta.set(
+        "snapshot",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: String, id: String| -> rquickjs::Result<String> {
+                let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                serde_json::to_string(&st.bridge.snapshot_meta(eff_scope, sf))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state;
+    meta.set(
+        "clear",
+        Function::new(ctx.clone(), move |scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+            let eff_scope = opt_null_string(scope)?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| st.plugin_id.clone());
+            st.slots.meta_store().clear_scope(&eff_scope);
+            Ok(())
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    Ok(meta)
+}
+
+fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let slots = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    slots
+        .set(
+            "mount",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      slot_id: String,
+                      target_id: String,
+                      nodes_json: String,
+                      intrinsic_json: rquickjs::function::Opt<Value<'js>>,
+                      policy_str: rquickjs::function::Opt<Value<'js>>|
+                      -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::UI_SLOTS, "slots.mount")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let sf = parse_snowflake(&target_id).map_err(|e| throw_js(&ctx, e))?;
+                    let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                        .map_err(|e| throw_js(&ctx, e.into()))?;
+                    let root = nodes.first().map(|n| n.id);
+                    let intrinsic_size: IntrinsicSize = match opt_null_string(intrinsic_json)? {
+                        Some(raw) if !raw.trim().is_empty() && raw.trim() != "null" => {
+                            serde_json::from_str(&raw).map_err(|e| throw_js(&ctx, e.into()))?
+                        }
+                        _ => IntrinsicSize::default(),
+                    };
+                    let scroll_policy = match opt_null_string(policy_str)?.as_deref() {
+                        Some("AnchorBelow") | Some("anchor-below") => ScrollPolicy::AnchorBelow,
+                        _ => ScrollPolicy::Reserve,
+                    };
+                    let batch = SlotCommitBatch {
+                        plugin_id: st.plugin_id.clone(),
+                        slot_id,
+                        target_id: sf,
+                        ops: vec![UiOp::ReplaceTree { root, nodes }],
+                        intrinsic_size,
+                        scroll_policy,
+                    };
+                    if st.is_staging() {
+                        st.pending.lock().slot_batches.push(batch);
+                        Ok(())
+                    } else {
+                        st.slots
+                            .commit_ops(batch.clone())
+                            .map_err(|e| throw_js(&ctx, e))?;
+                        st.bridge
+                            .commit_slot_batch(batch)
+                            .map_err(|e| throw_js(&ctx, e.into()))
+                    }
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    slots
+        .set(
+            "mountTemplate",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, template_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "slots.mountTemplate")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let mut template: TemplateDef = serde_json::from_str(&template_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                if template.plugin_id.is_empty() {
+                    template.plugin_id = st.plugin_id.clone();
+                }
+                if st.is_staging() {
+                    st.pending.lock().templates.push(template);
+                    Ok(())
+                } else {
+                    st.slots
+                        .mount_template(template.clone())
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    st.bridge
+                        .mount_template(template)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    slots
+        .set(
+            "commit",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, batch_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "slots.commit")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let mut batch: SlotCommitBatch = serde_json::from_str(&batch_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                if batch.plugin_id.is_empty() {
+                    batch.plugin_id = st.plugin_id.clone();
+                }
+                if st.is_staging() {
+                    st.pending.lock().slot_batches.push(batch);
+                    Ok(())
+                } else {
+                    st.slots
+                        .commit_ops(batch.clone())
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    st.bridge
+                        .commit_slot_batch(batch)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    slots
+        .set(
+            "unmount",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, slot_id: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "slots.unmount")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    st.pending.lock().unmounted_slots.push(slot_id);
+                } else {
+                    st.slots.unmount_plugin_slot(&st.plugin_id, &slot_id);
+                }
+                Ok(())
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    slots
+        .set(
+            "status",
+            Function::new(ctx.clone(), move |slot_id: String| -> &'static str {
+                match st.bridge.slot_status(&slot_id) {
+                    sunrise_abi::SlotStatus::ActiveNative => "ActiveNative",
+                    sunrise_abi::SlotStatus::DegradedOverlay => "DegradedOverlay",
+                    sunrise_abi::SlotStatus::Unavailable => "Unavailable",
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    slots
+        .set(
+            "onEvent",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, handler_id: u32, cb: Function<'js>| -> rquickjs::Result<()> {
+                    let map: Object = ctx.globals().get("__sunrise_ui_handlers")?;
+                    map.set(handler_id.to_string(), cb)?;
+                    Ok(())
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(slots)
+}
+
+fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let styles = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    styles
+        .set(
+            "add",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, style_id: String, css: String, layer: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::STYLESHEETS, "styles.add")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let layer_order = parse_layer_order(opt_null_u8(layer));
+                    if st.is_staging() {
+                        st.pending.lock().stylesheets.push((style_id, css, layer_order));
+                        Ok(())
+                    } else {
+                        let sheet = build_basic_stylesheet(&style_id, &css, layer_order);
+                        st.bridge
+                            .upsert_stylesheet(sheet)
+                            .map_err(|e| throw_js(&ctx, e.into()))?;
+                        let mut reg = st.registered_styles.lock();
+                        if !reg.contains(&style_id) {
+                            reg.push(style_id);
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    styles
+        .set(
+            "remove",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, style_id: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::STYLESHEETS, "styles.remove")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    st.pending.lock().removed_stylesheets.push(style_id);
+                    Ok(())
+                } else {
+                    st.bridge
+                        .remove_stylesheet(&style_id)
+                        .map_err(|e| throw_js(&ctx, e.into()))?;
+                    st.registered_styles.lock().retain(|s| s != &style_id);
+                    Ok(())
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    styles
+        .set(
+            "setEnabled",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, style_id: String, enabled: bool| -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::STYLESHEETS, "styles.setEnabled")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    if st.is_staging() {
+                        st.pending.lock().toggled_stylesheets.push((style_id, enabled));
+                        Ok(())
+                    } else {
+                        st.bridge
+                            .set_stylesheet_enabled(&style_id, enabled)
+                            .map_err(|e| throw_js(&ctx, e.into()))
+                    }
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(styles)
+}
+
+fn build_storage_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let storage = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    storage
+        .set(
+            "get",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORAGE_KV, "storage.get")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .kv_get(&st.plugin_id, &key)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    storage
+        .set(
+            "set",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, value_json: String, ttl_secs: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::STORAGE_KV, "storage.set")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    st.bridge
+                        .kv_set(&st.plugin_id, &key, &value_json, opt_null_u64(ttl_secs))
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    storage
+        .set(
+            "delete",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::STORAGE_KV, "storage.delete")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .kv_delete(&st.plugin_id, &key)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    storage
+        .set(
+            "listKeys",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, prefix: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<String> {
+                    st.broker
+                        .require(PluginPermission::STORAGE_KV, "storage.listKeys")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let pfx = opt_null_string(prefix)?;
+                    let keys = st
+                        .bridge
+                        .kv_list_keys(&st.plugin_id, pfx.as_deref().unwrap_or(""))
+                        .map_err(|e| throw_js(&ctx, e.into()))?;
+                    serde_json::to_string(&keys).map_err(|e| throw_js(&ctx, e.into()))
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    storage
+        .set(
+            "bytesUsed",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<u64> {
+                st.broker
+                    .require(PluginPermission::STORAGE_KV, "storage.bytesUsed")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .kv_bytes_used(&st.plugin_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(storage)
+}
+
+fn build_secrets_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let secrets = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    secrets
+        .set(
+            "get",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORAGE_SECRETS, "secrets.get")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .secret_get(&st.plugin_id, &key)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    secrets
+        .set(
+            "set",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String, value: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::STORAGE_SECRETS, "secrets.set")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .secret_set(&st.plugin_id, &key, &value)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    secrets
+        .set(
+            "delete",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::STORAGE_SECRETS, "secrets.delete")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .secret_delete(&st.plugin_id, &key)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(secrets)
+}
+
+fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let commands = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    commands
+        .set(
+            "register",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, cmd_json: String, cb: Function<'js>| -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::COMMANDS, "commands.register")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let mut cmd: CommandDef = serde_json::from_str(&cmd_json)
+                        .map_err(|e| throw_js(&ctx, e.into()))?;
+                    if cmd.plugin_id.is_empty() {
+                        cmd.plugin_id = st.plugin_id.clone();
+                    }
+                    let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+                    let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
+                    map.set(key, cb)?;
+                    if st.is_staging() {
+                        st.pending.lock().commands.push(cmd);
+                        Ok(())
+                    } else {
+                        st.bridge
+                            .register_command(cmd)
+                            .map_err(|e| throw_js(&ctx, e.into()))
+                    }
+                },
+            )
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    commands
+        .set(
+            "unregisterAll",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::COMMANDS, "commands.unregisterAll")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    st.pending.lock().clear_commands = true;
+                } else {
+                    st.commands.unregister_plugin(&st.plugin_id);
+                    let _ = st.bridge.unregister_plugin_commands(&st.plugin_id);
+                }
+                Ok(())
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(commands)
+}
+
+fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let keybinds = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    keybinds
+        .set(
+            "register",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, kb_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::KEYBINDS, "keybinds.register")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let mut kb: KeybindDef = serde_json::from_str(&kb_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                if kb.plugin_id.is_empty() {
+                    kb.plugin_id = st.plugin_id.clone();
+                }
+                if st.is_staging() {
+                    st.pending.lock().keybinds.push(kb);
+                    Ok(())
+                } else {
+                    st.bridge
+                        .register_keybind(kb)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    keybinds
+        .set(
+            "unregisterAll",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::KEYBINDS, "keybinds.unregisterAll")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    st.pending.lock().clear_keybinds = true;
+                } else {
+                    let _ = st.bridge.unregister_plugin_keybinds(&st.plugin_id);
+                }
+                Ok(())
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(keybinds)
+}
+
+fn build_rpc_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let rpc = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    rpc.set(
+        "setActivity",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, activity_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::LOCAL_IPC, "rpc.setActivity")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let activity: ActivityPayload = serde_json::from_str(&activity_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            st.rpc
+                .set_activity(&st.plugin_id, activity)
+                .map_err(|e| throw_js(&ctx, e))
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state;
+    rpc.set(
+        "clearActivity",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::LOCAL_IPC, "rpc.clearActivity")
+                .map_err(|e| throw_js(&ctx, e))?;
+            st.rpc
+                .clear_activity(&st.plugin_id)
+                .map_err(|e| throw_js(&ctx, e))
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    Ok(rpc)
+}
+
+fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let gui = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let register_tree_action = |ctx: &Ctx<'js>,
+                                st: Arc<PluginHostState>,
+                                method_name: &'static str,
+                                mode: u8|
+     -> Result<Function<'js>, RuntimeError> {
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rule_id: String, selector_raw: String, nodes_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, method_name)
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+                    )
+                })?;
+                let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                let root = nodes.last().map(|n| n.id);
+                let action = match mode {
+                    0 => GuiMutationAction::Prepend { root, nodes },
+                    1 => GuiMutationAction::Append { root, nodes },
+                    _ => GuiMutationAction::ReplaceChildren { root, nodes },
+                };
+                let rule = GuiMutationRule {
+                    rule_id,
+                    plugin_id: st.plugin_id.clone(),
+                    selector,
+                    action,
+                };
+                if st.is_staging() {
+                    st.pending.lock().gui_rules.push(rule);
+                    Ok(())
+                } else {
+                    st.bridge
+                        .upsert_gui_mutation(rule)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            },
+        )
+        .map_err(make_err)
+    };
+
+    gui.set("prepend", register_tree_action(ctx, state.clone(), "gui.prepend", 0)?)
+        .map_err(make_err)?;
+    gui.set("append", register_tree_action(ctx, state.clone(), "gui.append", 1)?)
+        .map_err(make_err)?;
+    gui.set(
+        "replaceChildren",
+        register_tree_action(ctx, state.clone(), "gui.replaceChildren", 2)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "removeChildren",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String, selector_raw: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.removeChildren")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
+                throw_js(
+                    &ctx,
+                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+                )
+            })?;
+            let rule = GuiMutationRule {
+                rule_id,
+                plugin_id: st.plugin_id.clone(),
+                selector,
+                action: GuiMutationAction::RemoveChildren,
+            };
+            if st.is_staging() {
+                st.pending.lock().gui_rules.push(rule);
+                Ok(())
+            } else {
+                st.bridge
+                    .upsert_gui_mutation(rule)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "hide",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String, selector_raw: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.hide")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
+                throw_js(
+                    &ctx,
+                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+                )
+            })?;
+            let rule = GuiMutationRule {
+                rule_id,
+                plugin_id: st.plugin_id.clone(),
+                selector,
+                action: GuiMutationAction::Hide,
+            };
+            if st.is_staging() {
+                st.pending.lock().gui_rules.push(rule);
+                Ok(())
+            } else {
+                st.bridge
+                    .upsert_gui_mutation(rule)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "patchStyle",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rule_id: String, selector_raw: String, style_json: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.patchStyle")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+                    )
+                })?;
+                let style: StyleProps = serde_json::from_str(&style_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                let rule = GuiMutationRule {
+                    rule_id,
+                    plugin_id: st.plugin_id.clone(),
+                    selector,
+                    action: GuiMutationAction::PatchStyle { style },
+                };
+                if st.is_staging() {
+                    st.pending.lock().gui_rules.push(rule);
+                    Ok(())
+                } else {
+                    st.bridge
+                        .upsert_gui_mutation(rule)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "removeRule",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.removeRule")
+                .map_err(|e| throw_js(&ctx, e))?;
+            if st.is_staging() {
+                st.pending.lock().removed_gui_rules.push(rule_id);
+                Ok(())
+            } else {
+                st.bridge
+                    .remove_gui_mutation(&st.plugin_id, &rule_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "registerSvgAsset",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, asset_path: String, svg_source: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.registerSvgAsset")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let bytes = svg_source.into_bytes();
+            if st.is_staging() {
+                st.pending.lock().svg_assets.push((asset_path, bytes));
+                Ok(())
+            } else {
+                st.bridge
+                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "addChatbarButton",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, button_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.addChatbarButton")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let mut spec: ChatbarButtonSpec = serde_json::from_str(&button_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if spec.plugin_id.is_empty() {
+                spec.plugin_id = st.plugin_id.clone();
+            }
+            if st.is_staging() {
+                st.pending.lock().chatbar_buttons.push(spec);
+                Ok(())
+            } else {
+                st.bridge
+                    .upsert_chatbar_button(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "removeChatbarButton",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, button_id: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.removeChatbarButton")
+                .map_err(|e| throw_js(&ctx, e))?;
+            if st.is_staging() {
+                st.pending.lock().removed_chatbar_buttons.push(button_id);
+                Ok(())
+            } else {
+                st.bridge
+                    .remove_chatbar_button(&st.plugin_id, &button_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "addContextMenuItem",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, item_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.addContextMenuItem")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let mut spec: ContextMenuItemSpec = serde_json::from_str(&item_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if spec.plugin_id.is_empty() {
+                spec.plugin_id = st.plugin_id.clone();
+            }
+            if st.is_staging() {
+                st.pending.lock().context_menu_items.push(spec);
+                Ok(())
+            } else {
+                st.bridge
+                    .add_context_menu_item(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "registerSettingsSection",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, section_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.registerSettingsSection")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let mut spec: PluginSettingsSectionSpec = serde_json::from_str(&section_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if spec.plugin_id.is_empty() {
+                spec.plugin_id = st.plugin_id.clone();
+            }
+            if st.is_staging() {
+                st.pending.lock().settings_sections.push(spec);
+                Ok(())
+            } else {
+                st.bridge
+                    .register_settings_section(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "registerSvgIcon",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, svg_source: String| -> rquickjs::Result<String> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.registerSvgIcon")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let clean = name.trim().trim_start_matches('/');
+            let asset_path = if clean.contains('/') && clean.ends_with(".svg") {
+                clean.to_owned()
+            } else {
+                let stem = clean.strip_suffix(".svg").unwrap_or(clean);
+                format!("sunrise/icons/{}/{stem}.svg", st.plugin_id)
+            };
+            let bytes = svg_source.into_bytes();
+            if st.is_staging() {
+                st.pending.lock().svg_assets.push((asset_path.clone(), bytes));
+            } else {
+                st.bridge
+                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+            }
+            Ok(asset_path)
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "openModal",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, modal_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.openModal")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let mut spec: ModalSpec = serde_json::from_str(&modal_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if spec.plugin_id.is_empty() {
+                spec.plugin_id = st.plugin_id.clone();
+            }
+            if st.is_staging() {
+                st.pending.lock().opened_modals.push(spec);
+                Ok(())
+            } else {
+                st.bridge
+                    .open_modal(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "closeModal",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, modal_id: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.closeModal")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let target_id = opt_null_string(modal_id)?.filter(|s| !s.is_empty());
+                if st.is_staging() {
+                    st.pending.lock().closed_modals.push(target_id);
+                    Ok(())
+                } else {
+                    st.bridge
+                        .close_modal(&st.plugin_id, target_id.as_deref())
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state;
+    gui.set(
+        "clearAll",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.clearAll")
+                .map_err(|e| throw_js(&ctx, e))?;
+            if st.is_staging() {
+                st.pending.lock().clear_gui = true;
+                Ok(())
+            } else {
+                let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_modals(&st.plugin_id);
+                Ok(())
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    Ok(gui)
+}
+
+fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let net = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    net.set(
+        "setEndpointRule",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::REST_INTERCEPT, "net.setEndpointRule")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if spec.plugin_id.is_empty() {
+                spec.plugin_id = st.plugin_id.clone();
+            }
+            if st.is_staging() {
+                st.pending.lock().endpoint_rules.push(spec);
+                Ok(())
+            } else {
+                st.bridge
+                    .upsert_endpoint_rule(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    net.set(
+        "removeEndpointRule",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::REST_INTERCEPT, "net.removeEndpointRule")
+                .map_err(|e| throw_js(&ctx, e))?;
+            if st.is_staging() {
+                st.pending.lock().removed_endpoint_rules.push(rule_id);
+                Ok(())
+            } else {
+                st.bridge
+                    .remove_endpoint_rule(&st.plugin_id, &rule_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state;
+    net.set(
+        "clearEndpointRules",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::REST_INTERCEPT, "net.clearEndpointRules")
+                .map_err(|e| throw_js(&ctx, e))?;
+            if st.is_staging() {
+                st.pending.lock().clear_endpoint_rules = true;
+                Ok(())
+            } else {
+                st.bridge
+                    .clear_plugin_endpoint_rules(&st.plugin_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    Ok(net)
+}

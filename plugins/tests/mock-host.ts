@@ -1,0 +1,525 @@
+import {
+  setSunriseHost,
+  type ChannelRecord,
+  type CommandDef,
+  type CommandInvocation,
+  type CommandResult,
+  type GatewayEvent,
+  type GuildRecord,
+  type KeybindDef,
+  type MemberRecord,
+  type MessageEdit,
+  type MessageRecord,
+  type NoticeLevel,
+  type PresenceRecord,
+  type RawSunriseHost,
+  type ReadStateRecord,
+  type RelationshipRecord,
+  type RestRequest,
+  type RestResponse,
+  type ScrollPolicy,
+  type SlotStatus,
+  type TemplateDef,
+  type TypingRecord,
+  type UiEvent,
+  type UiNode,
+  type UserRecord,
+  type VoiceStateRecord,
+} from "@sunrise/sdk";
+
+export interface MountedSlot {
+  slotId: string;
+  targetId: string;
+  nodes: UiNode[];
+  intrinsic: Record<string, unknown> | null;
+  policy: ScrollPolicy;
+}
+
+export interface RecordedStyle {
+  id: string;
+  source: string;
+  layer: number;
+  enabled: boolean;
+}
+
+export interface RecordedNotice {
+  level: NoticeLevel;
+  message: string;
+  durationMs: number;
+}
+
+export interface MockHostState {
+  currentUserId: string | null;
+  users: Map<string, UserRecord>;
+  guilds: Map<string, GuildRecord>;
+  channels: Map<string, ChannelRecord>;
+  members: Map<string, MemberRecord>;
+  messages: Map<string, MessageRecord>;
+  messageEdits: Map<string, MessageEdit[]>;
+  deletedMessages: Set<string>;
+  voiceStates: Map<string, VoiceStateRecord>;
+  presences: Map<string, PresenceRecord>;
+  relationships: RelationshipRecord[];
+  readStates: Map<string, ReadStateRecord>;
+  typing: Map<string, TypingRecord[]>;
+
+  meta: Map<string, Map<string, Map<string, string>>>;
+  storage: Map<string, string>;
+  secrets: Map<string, string>;
+  styles: Map<string, RecordedStyle>;
+  mountedSlots: Map<string, MountedSlot>;
+  templates: TemplateDef[];
+  guiRules: Map<string, { ruleId: string; selector: string; mode: string; payload: any }>;
+  svgAssets: Map<string, string>;
+  chatbarButtons: Map<string, any>;
+  contextMenuItems: any[];
+  settingsSections: any[];
+  modals: Map<string, any>;
+  endpointRules: Map<string, any>;
+  silentTypingEnabled: boolean;
+  uiHandlers: Map<number, (eventJson: string) => void>;
+  gatewayHandlers: { id: number; event: string; fn: (eventJson: string) => string | null | undefined }[];
+  restReqHandlers: { id: number; fn: (reqJson: string) => string | boolean | null | undefined }[];
+  restRespHandlers: { id: number; fn: (reqJson: string, respJson: string) => string | null | undefined }[];
+  commands: Map<string, { def: CommandDef; fn: (invJson: string) => string }>;
+  keybinds: KeybindDef[];
+  replays: { eventName: string; payload: any }[];
+  sentRest: RestRequest[];
+  fetchCalls: { url: string; options: any }[];
+  rpcActivity: Record<string, any> | null;
+  rpcClearCount: number;
+  notices: RecordedNotice[];
+  logs: { level: string; message: string }[];
+
+  restResponder?: (req: RestRequest) => RestResponse;
+  fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
+}
+
+export function createMockHost(pluginId = "test-plugin") {
+  let nextSubId = 1;
+  const state: MockHostState = {
+    currentUserId: "100000000000000001",
+    users: new Map(),
+    guilds: new Map(),
+    channels: new Map(),
+    members: new Map(),
+    messages: new Map(),
+    messageEdits: new Map(),
+    deletedMessages: new Set(),
+    voiceStates: new Map(),
+    presences: new Map(),
+    relationships: [],
+    readStates: new Map(),
+    typing: new Map(),
+    meta: new Map(),
+    storage: new Map(),
+    secrets: new Map(),
+    styles: new Map(),
+    mountedSlots: new Map(),
+    templates: [],
+    guiRules: new Map(),
+    svgAssets: new Map(),
+    chatbarButtons: new Map(),
+    contextMenuItems: [],
+    settingsSections: [],
+    modals: new Map(),
+    endpointRules: new Map(),
+    silentTypingEnabled: false,
+    uiHandlers: new Map(),
+    gatewayHandlers: [],
+    restReqHandlers: [],
+    restRespHandlers: [],
+    commands: new Map(),
+    keybinds: [],
+    replays: [],
+    sentRest: [],
+    fetchCalls: [],
+    rpcActivity: null,
+    rpcClearCount: 0,
+    notices: [],
+    logs: [],
+  };
+
+  const raw: RawSunriseHost = {
+    pluginId,
+    capabilities: () => [
+      "STORE_READ",
+      "GATEWAY_LISTEN",
+      "GATEWAY_MUTATE",
+      "GATEWAY_REPLAY",
+      "REST_SEND",
+      "REST_INTERCEPT",
+      "UI_SLOTS",
+      "STYLESHEETS",
+      "STORAGE_KV",
+      "STORAGE_SECRETS",
+      "COMMANDS",
+      "KEYBINDS",
+      "EXTERNAL_FETCH",
+      "LOCAL_IPC",
+    ],
+    log(level, message) {
+      state.logs.push({ level, message });
+    },
+    gateway: {
+      on(eventName, handler) {
+        const id = nextSubId++;
+        state.gatewayHandlers.push({ id, event: eventName, fn: handler });
+        return id;
+      },
+      off(id) {
+        state.gatewayHandlers = state.gatewayHandlers.filter((h) => h.id !== id);
+      },
+      replay(eventName, payloadJson) {
+        state.replays.push({ eventName, payload: JSON.parse(payloadJson) });
+      },
+    },
+    rest: {
+      onRequest(handler) {
+        const id = nextSubId++;
+        state.restReqHandlers.push({ id, fn: handler });
+        return id;
+      },
+      onResponse(handler) {
+        const id = nextSubId++;
+        state.restRespHandlers.push({ id, fn: handler });
+        return id;
+      },
+      send(method, path, headersJson, body) {
+        const req: RestRequest = {
+          method: method.toUpperCase() as RestRequest["method"],
+          path,
+          headers: headersJson ? (JSON.parse(headersJson) as Record<string, string>) : {},
+          body: body ?? null,
+        };
+        state.sentRest.push(req);
+        const resp = state.restResponder
+          ? state.restResponder(req)
+          : { status: 200, headers: {}, body: "{}" };
+        return JSON.stringify(resp);
+      },
+    },
+    fetch(url, optionsJson) {
+      const options = optionsJson ? JSON.parse(optionsJson) : undefined;
+      state.fetchCalls.push({ url, options });
+      const resp = state.fetchResponder
+        ? state.fetchResponder(url, options)
+        : { status: 200, headers: {}, body: "{}" };
+      return JSON.stringify(resp);
+    },
+    store: {
+      currentUserId: () => state.currentUserId,
+      getUser: (id) => {
+        const r = state.users.get(id);
+        return r ? JSON.stringify(r) : null;
+      },
+      getGuild: (id) => {
+        const r = state.guilds.get(id);
+        return r ? JSON.stringify(r) : null;
+      },
+      getChannel: (id) => {
+        const r = state.channels.get(id);
+        return r ? JSON.stringify(r) : null;
+      },
+      getMember: (guildId, userId) => {
+        const r = state.members.get(`${guildId}:${userId}`);
+        return r ? JSON.stringify(r) : null;
+      },
+      getMessage: (id) => {
+        const r = state.messages.get(id);
+        return r ? JSON.stringify(r) : null;
+      },
+      getVoiceState: (userId) => {
+        const r = state.voiceStates.get(userId);
+        return r ? JSON.stringify(r) : null;
+      },
+      getPresence: (userId) => {
+        const r = state.presences.get(userId);
+        return r ? JSON.stringify(r) : null;
+      },
+      getRelationships: () => JSON.stringify(state.relationships),
+      isMessageDeleted: (id) => state.deletedMessages.has(id),
+      getMessageEdits: (id) => JSON.stringify(state.messageEdits.get(id) ?? []),
+      getReadState: (channelId) => {
+        const r = state.readStates.get(channelId);
+        return r ? JSON.stringify(r) : null;
+      },
+      getTyping: (channelId) => JSON.stringify(state.typing.get(channelId) ?? []),
+      stats: () =>
+        JSON.stringify({
+          users: state.users.size,
+          guilds: state.guilds.size,
+          channels: state.channels.size,
+          members: state.members.size,
+          messages: state.messages.size,
+          voice_states: state.voiceStates.size,
+          presences: state.presences.size,
+          relationships: state.relationships.length,
+          deleted_messages: state.deletedMessages.size,
+          edited_messages: state.messageEdits.size,
+        }),
+    },
+    meta: {
+      get(scope, id, key) {
+        return state.meta.get(scope)?.get(id)?.get(key) ?? null;
+      },
+      set(scope, id, key, valueJson) {
+        let sc = state.meta.get(scope);
+        if (!sc) {
+          sc = new Map();
+          state.meta.set(scope, sc);
+        }
+        let rec = sc.get(id);
+        if (!rec) {
+          rec = new Map();
+          sc.set(id, rec);
+        }
+        rec.set(key, valueJson);
+      },
+      remove(scope, id, key) {
+        state.meta.get(scope)?.get(id)?.delete(key);
+      },
+      snapshot(scope, id) {
+        const rec = state.meta.get(scope)?.get(id);
+        if (!rec) return "{}";
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of rec.entries()) {
+          out[k] = JSON.parse(v);
+        }
+        return JSON.stringify(out);
+      },
+      clear(scope) {
+        if (scope) {
+          state.meta.delete(scope);
+        } else {
+          state.meta.clear();
+        }
+      },
+    },
+    slots: {
+      mount(slotId, targetIdStr, nodesJson, intrinsicJson, policy) {
+        state.mountedSlots.set(slotId, {
+          slotId,
+          targetId: targetIdStr,
+          nodes: JSON.parse(nodesJson) as UiNode[],
+          intrinsic: intrinsicJson ? (JSON.parse(intrinsicJson) as Record<string, unknown>) : null,
+          policy: policy ?? "Reserve",
+        });
+      },
+      mountTemplate(templateDefJson) {
+        state.templates.push(JSON.parse(templateDefJson) as TemplateDef);
+      },
+      commit() {},
+      unmount(slotId) {
+        state.mountedSlots.delete(slotId);
+      },
+      status(): SlotStatus {
+        return "ActiveNative";
+      },
+      onEvent(handlerId, handler) {
+        state.uiHandlers.set(handlerId, handler);
+      },
+    },
+    gui: {
+      prepend(ruleId, selector, nodesJson) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "prepend", payload: JSON.parse(nodesJson) });
+      },
+      append(ruleId, selector, nodesJson) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "append", payload: JSON.parse(nodesJson) });
+      },
+      replaceChildren(ruleId, selector, nodesJson) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "replaceChildren", payload: JSON.parse(nodesJson) });
+      },
+      removeChildren(ruleId, selector) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "removeChildren", payload: null });
+      },
+      hide(ruleId, selector) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "hide", payload: null });
+      },
+      patchStyle(ruleId, selector, styleJson) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "patchStyle", payload: JSON.parse(styleJson) });
+      },
+      removeRule(ruleId) {
+        state.guiRules.delete(ruleId);
+      },
+      registerSvgAsset(assetPath, svgSource) {
+        state.svgAssets.set(assetPath, svgSource);
+      },
+      addChatbarButton(buttonJson) {
+        const parsed = JSON.parse(buttonJson);
+        state.chatbarButtons.set(parsed.button_id, parsed);
+      },
+      removeChatbarButton(buttonId) {
+        state.chatbarButtons.delete(buttonId);
+      },
+      addContextMenuItem(itemJson) {
+        state.contextMenuItems.push(JSON.parse(itemJson));
+      },
+      registerSettingsSection(sectionJson) {
+        state.settingsSections.push(JSON.parse(sectionJson));
+      },
+      openModal(modalJson) {
+        const parsed = JSON.parse(modalJson);
+        state.modals.set(parsed.modal_id, parsed);
+      },
+      closeModal(modalId) {
+        if (modalId) {
+          state.modals.delete(modalId);
+        } else {
+          state.modals.clear();
+        }
+      },
+      setSilentTyping(enabled) {
+        state.silentTypingEnabled = Boolean(enabled);
+      },
+      clearAll() {
+        state.guiRules.clear();
+        state.chatbarButtons.clear();
+        state.contextMenuItems = [];
+        state.settingsSections = [];
+      },
+    },
+    net: {
+      setEndpointRule(ruleJson) {
+        const parsed = JSON.parse(ruleJson);
+        state.endpointRules.set(parsed.rule_id, parsed);
+      },
+      removeEndpointRule(ruleId) {
+        state.endpointRules.delete(ruleId);
+      },
+    },
+    styles: {
+      add(styleId, cssSource, layer = 1) {
+        state.styles.set(styleId, { id: styleId, source: cssSource, layer, enabled: true });
+      },
+      remove(styleId) {
+        state.styles.delete(styleId);
+      },
+      setEnabled(styleId, enabled) {
+        const existing = state.styles.get(styleId);
+        if (existing) existing.enabled = enabled;
+      },
+    },
+    storage: {
+      get: (key) => state.storage.get(key) ?? null,
+      set: (key, valueJson) => {
+        state.storage.set(key, valueJson);
+      },
+      delete: (key) => {
+        state.storage.delete(key);
+      },
+      listKeys: (prefix = "") => JSON.stringify(Array.from(state.storage.keys()).filter((k) => k.startsWith(prefix))),
+      bytesUsed: () => Array.from(state.storage.values()).reduce((sum, v) => sum + v.length, 0),
+    },
+    secrets: {
+      get: (key) => state.secrets.get(key) ?? null,
+      set: (key, value) => {
+        state.secrets.set(key, value);
+      },
+      delete: (key) => {
+        state.secrets.delete(key);
+      },
+    },
+    commands: {
+      register(commandDefJson, handler) {
+        const def = JSON.parse(commandDefJson) as CommandDef;
+        state.commands.set(def.name, { def, fn: handler });
+      },
+      unregisterAll() {
+        state.commands.clear();
+      },
+    },
+    keybinds: {
+      register(keybindDefJson) {
+        state.keybinds.push(JSON.parse(keybindDefJson) as KeybindDef);
+      },
+      unregisterAll() {
+        state.keybinds = [];
+      },
+    },
+    rpc: {
+      setActivity(activityJson) {
+        state.rpcActivity = JSON.parse(activityJson) as Record<string, any>;
+      },
+      clearActivity() {
+        state.rpcActivity = null;
+        state.rpcClearCount += 1;
+      },
+    },
+    notices: {
+      show(level, message, durationMs = 4000) {
+        state.notices.push({ level, message, durationMs });
+      },
+    },
+  };
+
+  setSunriseHost(raw);
+
+  return {
+    state,
+    raw,
+    emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
+      const event: GatewayEvent = {
+        name,
+        domain_id: 1,
+        payload_json: JSON.stringify(payload),
+        seq: 1,
+        synthetic,
+      };
+      let current = event.payload_json;
+      let outcome = "Pass";
+      for (const h of state.gatewayHandlers) {
+        if (h.event !== name) continue;
+        const res = h.fn(JSON.stringify({ ...event, payload_json: current }));
+        if (!res) continue;
+        const parsed = JSON.parse(res);
+        if (parsed === "Drop") return "Drop";
+        if (parsed && typeof parsed === "object" && "MutateJson" in parsed) {
+          current = parsed.MutateJson;
+          outcome = res;
+        }
+      }
+      return outcome;
+    },
+    emitRestRequest(req: RestRequest): RestRequest | false {
+      let current = req;
+      for (const h of state.restReqHandlers) {
+        const res = h.fn(JSON.stringify(current));
+        if (res === false || res === "cancel") return false;
+        if (typeof res === "string") {
+          current = JSON.parse(res) as RestRequest;
+        }
+      }
+      return current;
+    },
+    emitRestResponse(req: RestRequest, resp: RestResponse): RestResponse {
+      let current = resp;
+      for (const h of state.restRespHandlers) {
+        const res = h.fn(JSON.stringify(req), JSON.stringify(current));
+        if (typeof res === "string") {
+          current = JSON.parse(res) as RestResponse;
+        }
+      }
+      return current;
+    },
+    runCommand(name: string, args: Record<string, any> = {}, channelId: string | null = "200", guildId: string | null = "300"): CommandResult {
+      const entry = state.commands.get(name);
+      if (!entry) throw new Error(`command not found: ${name}`);
+      const inv: CommandInvocation = {
+        command_name: name,
+        channel_id: channelId,
+        guild_id: guildId,
+        args_json: JSON.stringify(args),
+      };
+      return JSON.parse(entry.fn(JSON.stringify(inv))) as CommandResult;
+    },
+    fireUiEvent(handlerId: number, event: UiEvent = "Click") {
+      const handler = state.uiHandlers.get(handlerId);
+      if (!handler) throw new Error(`handler not found: ${handlerId}`);
+      handler(JSON.stringify(event));
+    },
+    cleanup() {
+      setSunriseHost(null);
+    },
+  };
+}

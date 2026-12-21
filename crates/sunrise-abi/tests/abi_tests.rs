@@ -1,0 +1,321 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use sunrise_abi::*;
+
+#[test]
+fn sunrise_caps_roundtrip_and_tiers() {
+    let all = SunriseCaps::tier0() | SunriseCaps::tier1() | SunriseCaps::tier2();
+    let json = serde_json::to_string(&all).unwrap();
+    let parsed: SunriseCaps = serde_json::from_str(&json).unwrap();
+    assert_eq!(all, parsed);
+    assert!(all.contains(SunriseCaps::OVERLAY_DCOMP));
+    assert!(all.contains(SunriseCaps::GATEWAY_DISPATCH));
+    assert!(all.contains(SunriseCaps::WEB_STUDIO));
+    assert_eq!(all.names().len(), 21);
+    for name in all.names() {
+        assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
+    }
+    assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
+}
+
+#[test]
+fn locator_table_and_style_map_validation() {
+    let mut style_map = StyleOffsetMap {
+        struct_size: 640,
+        interactivity_style_ptr_offset: 0x448,
+        fields: BTreeMap::new(),
+    };
+    style_map.fields.insert("display".to_owned(), 631);
+    style_map.fields.insert("overflow".to_owned(), 624);
+    style_map.fields.insert("visibility".to_owned(), 626);
+    style_map.fields.insert("position".to_owned(), 629);
+    style_map.fields.insert("size".to_owned(), 488);
+    style_map.fields.insert("margin".to_owned(), 536);
+
+    assert!(style_map.validate_bounds());
+    assert!(style_map.validate_non_overlapping(&[
+        ("size", 16),
+        ("margin", 32),
+        ("overflow", 2),
+        ("visibility", 1),
+        ("position", 1),
+        ("display", 1),
+    ]));
+    assert!(!style_map.validate_non_overlapping(&[
+        ("overflow", 4),
+        ("visibility", 1),
+    ]));
+
+    let mut table = LocatorTable {
+        fingerprint: Some(BuildFingerprint {
+            file_version: "2.0.101989".to_owned(),
+            file_size: 569_340_856,
+            image_size: 0x2200_0000,
+            sampled_blake3: "deadbeef".to_owned(),
+            schema_version: LOCATOR_SCHEMA_VERSION,
+        }),
+        resolved_caps: 0,
+        quarantined_hooks: Vec::new(),
+        rvas: BTreeMap::new(),
+        globals: BTreeMap::new(),
+        struct_offsets: BTreeMap::new(),
+        style_map,
+    };
+    table.enable_cap(SunriseCaps::GATEWAY_DISPATCH);
+    table.quarantine("taffy_node_style");
+    assert!(table.has_cap(SunriseCaps::GATEWAY_DISPATCH));
+    assert!(table.is_quarantined("taffy_node_style"));
+    assert_eq!(table.missing_rvas().len(), CANONICAL_RVA_KEYS.len());
+
+    let encoded = serde_json::to_string(&table).unwrap();
+    let decoded: LocatorTable = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(table, decoded);
+}
+
+#[test]
+fn ui_nodes_templates_and_snowflake_parsing() {
+    assert_eq!(
+        parse_snowflake_element_id("message-time-123456789012345678"),
+        Some((SLOT_MESSAGE_TIME, 123456789012345678))
+    );
+    assert_eq!(
+        parse_snowflake_element_id("username-badges-42"),
+        Some((SLOT_USERNAME_BADGES, 42))
+    );
+    assert_eq!(
+        parse_snowflake_element_id("message-content-999"),
+        Some((SLOT_MESSAGE_ACCESSORY, 999))
+    );
+    assert_eq!(
+        parse_snowflake_element_id("member-row-77"),
+        Some((SLOT_MEMBER_LIST_DECORATOR, 77))
+    );
+    assert_eq!(parse_snowflake_element_id("message-time-not-a-number"), None);
+
+    let expr = TemplateExpr::Concat(vec![
+        TemplateExpr::Const(ExprValue::Str("+".to_owned())),
+        TemplateExpr::FormatDecimal {
+            value: Box::new(TemplateExpr::Div(
+                Box::new(TemplateExpr::Meta("latency_ms".to_owned())),
+                Box::new(TemplateExpr::Const(ExprValue::Float(1000.0))),
+            )),
+            precision: 2,
+            suffix: "s".to_owned(),
+        },
+    ]);
+    let tpl = TemplateDef {
+        plugin_id: "message-latency".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        when_expr: Some(TemplateExpr::Gt(
+            Box::new(TemplateExpr::Meta("latency_ms".to_owned())),
+            Box::new(TemplateExpr::Const(ExprValue::Int(0))),
+        )),
+        badge_text: Some(expr),
+        fg_expr: None,
+        bg_expr: None,
+        classes: vec!["latency-pill".to_owned()],
+        style: StyleProps {
+            font_size: Some(11.0),
+            monospace: Some(true),
+            ..Default::default()
+        },
+        on_click: Some(1),
+    };
+    let json = serde_json::to_string(&tpl).unwrap();
+    let round: TemplateDef = serde_json::from_str(&json).unwrap();
+    assert_eq!(tpl, round);
+
+    let op = UiOp::ReplaceTree {
+        root: Some(1),
+        nodes: vec![UiNode {
+            id: 1,
+            widget_type: WidgetType::Badge("ok".to_owned()),
+            style: StyleProps {
+                padding: Some(Edges::symmetric(2.0, 6.0)),
+                bg: Some(ColorValue::Rgba(30, 40, 50, 255)),
+                direction: Some(FlexDir::Row),
+                ..Default::default()
+            },
+            classes: vec!["badge".to_owned()],
+            on_click: None,
+            on_change: None,
+            children: Vec::new(),
+        }],
+    };
+    let op_json = serde_json::to_string(&op).unwrap();
+    let op_round: UiOp = serde_json::from_str(&op_json).unwrap();
+    assert_eq!(op, op_round);
+}
+
+#[test]
+fn css_stylesheet_serde_with_arc_font_bytes() {
+    let mut sheet = CompiledStylesheet {
+        id: "test-theme".to_owned(),
+        layer_order: LayerOrder::Theme,
+        ..Default::default()
+    };
+    let sym = sheet.interner.intern("message-time-");
+    assert_eq!(sheet.interner.resolve(sym), Some("message-time-"));
+    sheet.fonts.push(FontFaceSpec {
+        family: "TestMono".to_owned(),
+        ttf_bytes: Arc::from([1u8, 2, 3, 4]),
+        weight: 400,
+        italic: false,
+    });
+    sheet.rules.push(CompiledRule {
+        id: 1,
+        layer: LayerOrder::Theme,
+        order_index: 0,
+        selector: CompiledSelector {
+            head: SelectorCompound {
+                predicates: vec![SelectorPredicate::IdPrefix(sym)],
+            },
+            chain: Vec::new(),
+            specificity: 100,
+        },
+        taffy: TaffyPatch {
+            display: Some(DisplayValue::Flex),
+            width: Some(LengthValue::Calc { percent: 100.0, px: -48.0 }),
+            ..Default::default()
+        },
+        visual: VisualStylePatch {
+            opacity: Some(0.9),
+            ..Default::default()
+        },
+        effect: EffectPatch::default(),
+    });
+    let json = serde_json::to_string(&sheet).unwrap();
+    let round: CompiledStylesheet = serde_json::from_str(&json).unwrap();
+    assert_eq!(sheet, round);
+}
+
+#[test]
+fn rest_header_scrubbing_and_sandbox_helpers() {
+    let mut headers = BTreeMap::new();
+    headers.insert("Authorization".to_owned(), "secret-token".to_owned());
+    headers.insert("Cookie".to_owned(), "sid=abc".to_owned());
+    headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/1/messages".to_owned(),
+        headers,
+        body: Some("{}".to_owned()),
+    }
+    .scrubbed();
+    assert!(!req.headers.contains_key("Authorization"));
+    assert!(!req.headers.contains_key("Cookie"));
+    assert_eq!(req.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+
+    let args = build_sandbox_args(1280, 720);
+    assert!(args.contains(&"--secrets".to_owned()));
+    assert!(args.contains(&"file".to_owned()));
+    assert!(args.contains(&"--multi-instance".to_owned()));
+    assert!(args.contains(&"--no-tray".to_owned()));
+    assert!(args.contains(&"--no-store".to_owned()));
+    assert!(args.contains(&"--in-window-popups".to_owned()));
+
+    let paths = SandboxPaths::from_root(r"C:\Temp\sb", "phoenix-2.0.101989");
+    let env = paths.build_env();
+    assert_eq!(env.get(SANDBOX_ENV_VAR).map(String::as_str), Some("1"));
+    assert!(env.contains_key("LIBDISCORD_DATA_DIR"));
+    assert!(env.contains_key("LIBDISCORD_ROAMING_DIR"));
+    assert!(env.contains_key("DISCORD_USER_DATA_DIR"));
+    assert!(env.contains_key("DISCORD_DESKTOP_LOG_DIR"));
+
+    assert!(is_path_inside(
+        Path::new(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989"),
+        Path::new(r"c:/users/user/appdata/local/discord/"),
+    ));
+    assert!(!is_path_inside(
+        Path::new(r"C:\Users\User\AppData\Local\DiscordSunrise\.sandbox"),
+        Path::new(r"C:\Users\User\AppData\Local\Discord"),
+    ));
+    assert!(is_blocked_registry_subkey(r"Software\Microsoft\Windows\Windows Error Reporting\RuntimeExceptionHelperModules"));
+    assert!(is_blocked_registry_subkey(r"SOFTWARE\Classes\Discord"));
+    assert!(!is_blocked_registry_subkey(r"Software\DiscordSunrise"));
+}
+
+#[test]
+fn boot_state_pod_layout_and_atomic_fault_recording() {
+    let mut state = BootState::new(4242, 1_000_000);
+    state.set_active_hook(3, "gateway_dispatch_single");
+    let mut buf = state.to_bytes();
+    assert_eq!(buf.len(), BOOT_STATE_SIZE);
+
+    unsafe {
+        BootState::record_fault_atomic(buf.as_mut_ptr(), 0xC000_0005, 0x1400_1234, 0x1234);
+        BootState::set_heartbeat_atomic(buf.as_mut_ptr(), 1_001_500);
+    }
+
+    let mut parsed = BootState::from_bytes(&buf).unwrap();
+    assert_eq!(parsed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(parsed.fault_hook_id, 3);
+    assert_eq!(parsed.fault_code, 0xC000_0005);
+    assert_eq!(parsed.fault_rva, 0x1234);
+    assert_eq!(parsed.fault_hook_str(), "gateway_dispatch_single");
+    assert_eq!(parsed.last_heartbeat_ms, 1_001_500);
+
+    assert!(parsed.quarantine_active_hook());
+    assert!(parsed.is_hook_quarantined("gateway_dispatch_single"));
+    assert_eq!(parsed.quarantined_mask, 1u64 << 2);
+    assert_eq!(parsed.quarantined_list(), vec!["gateway_dispatch_single".to_owned()]);
+
+    assert_eq!(BootStage::NormalBoot.next_on_failure(1), BootStage::PartialSafeMode);
+    assert_eq!(BootStage::NormalBoot.next_on_failure(2), BootStage::MinimalMode);
+    assert_eq!(BootStage::NormalBoot.next_on_failure(4), BootStage::VanillaFallback);
+}
+
+#[test]
+fn endpoint_rules_and_chatbar_anchor_serde() {
+    let chatbar_json = r#"{
+        "button_id": "custom-toggle",
+        "plugin_id": "demo-plugin",
+        "anchor": "left-of-gift",
+        "tooltip": "Toggle Demo",
+        "svg_asset_path": "sunrise/icons/demo/off.svg",
+        "active_svg_asset_path": "sunrise/icons/demo/on.svg",
+        "active": true,
+        "handler_id": 7
+    }"#;
+    let parsed: ChatbarButtonSpec = serde_json::from_str(chatbar_json).unwrap();
+    assert_eq!(parsed.anchor, ChatbarAnchor::LeftOfGift);
+    assert_eq!(parsed.icon_id, 0);
+    assert_eq!(
+        parsed.active_svg_asset_path.as_deref(),
+        Some("sunrise/icons/demo/on.svg")
+    );
+
+    let legacy_json = r#"{
+        "button_id": "right-btn",
+        "anchor": "right-of-emoji",
+        "active_icon": "sunrise/icons/demo/alt.svg"
+    }"#;
+    let parsed_right: ChatbarButtonSpec = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed_right.anchor, ChatbarAnchor::RightOfEmoji);
+    assert_eq!(
+        parsed_right.active_svg_asset_path.as_deref(),
+        Some("sunrise/icons/demo/alt.svg")
+    );
+
+    let rule_json = r#"{
+        "id": "rule-1",
+        "plugin_id": "net-mod",
+        "method": "POST",
+        "path_pattern": "/channels/*/typing",
+        "action": "drop"
+    }"#;
+    let rule: EndpointRuleSpec = serde_json::from_str(rule_json).unwrap();
+    assert_eq!(rule.rule_id, "rule-1");
+    assert_eq!(rule.action, EndpointRuleAction::Drop);
+    assert!(rule.matches("post", "/channels/123456789/typing"));
+    assert!(rule.matches("POST", "/api/v9/channels/123456789/typing?foo=1"));
+    assert!(!rule.matches("GET", "/channels/123456789/typing"));
+    assert!(!rule.matches("POST", "/channels/123/456/typing"));
+    assert!(matches_endpoint_path_pattern(
+        "/channels/**/messages",
+        "/api/v10/channels/12/34/messages"
+    ));
+    assert!(matches_endpoint_path_pattern("/**", "/users/@me"));
+}

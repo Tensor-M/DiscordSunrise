@@ -1,0 +1,258 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::store::Snowflake;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchPhase {
+    BeforeOrig,
+    InOrig,
+    AfterOrig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatewayInterceptOutcome {
+    Pass,
+    MutateJson(String),
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayEvent {
+    pub name: String,
+    pub domain_id: u8,
+    pub payload_json: String,
+    pub seq: Option<u64>,
+    pub synthetic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntheticReplayRequest {
+    pub event_name: String,
+    pub payload_json: String,
+    pub source_plugin: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "GET" => Some(Self::Get),
+            "POST" => Some(Self::Post),
+            "PUT" => Some(Self::Put),
+            "PATCH" => Some(Self::Patch),
+            "DELETE" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+pub fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "cookie" | "set-cookie" | "proxy-authorization"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestRequest {
+    pub method: HttpMethod,
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<String>,
+}
+
+impl RestRequest {
+    pub fn scrub_sensitive_headers(&mut self) {
+        self.headers.retain(|k, _| !is_sensitive_header(k));
+    }
+
+    pub fn scrubbed(mut self) -> Self {
+        self.scrub_sensitive_headers();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+impl RestResponse {
+    pub fn scrub_sensitive_headers(&mut self) {
+        self.headers.retain(|k, _| !is_sensitive_header(k));
+    }
+
+    pub fn scrubbed(mut self) -> Self {
+        self.scrub_sensitive_headers();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandOptionType {
+    String,
+    Integer,
+    Boolean,
+    User,
+    Channel,
+    Role,
+    Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOption {
+    pub name: String,
+    pub description: String,
+    pub option_type: CommandOptionType,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandDef {
+    pub plugin_id: String,
+    pub name: String,
+    pub description: String,
+    pub options: Vec<CommandOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInvocation {
+    pub command_name: String,
+    pub channel_id: Option<Snowflake>,
+    pub guild_id: Option<Snowflake>,
+    pub args_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub ok: bool,
+    pub reply_text: Option<String>,
+    pub send_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndpointRuleAction {
+    #[serde(rename = "drop", alias = "Drop")]
+    Drop,
+    #[serde(rename = "pass", alias = "Pass")]
+    Pass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRuleSpec {
+    #[serde(alias = "id")]
+    pub rule_id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    pub method: String,
+    pub path_pattern: String,
+    pub action: EndpointRuleAction,
+}
+
+impl EndpointRuleSpec {
+    pub fn matches_method(&self, method: &str) -> bool {
+        let trimmed = self.method.trim();
+        trimmed == "*" || trimmed.eq_ignore_ascii_case(method.trim())
+    }
+
+    pub fn matches(&self, method: &str, path: &str) -> bool {
+        self.matches_method(method) && matches_endpoint_path_pattern(&self.path_pattern, path)
+    }
+
+    pub fn specificity(&self) -> (usize, usize) {
+        let norm = normalize_endpoint_path(&self.path_pattern);
+        let mut literals = 0usize;
+        let mut single_or_literal = 0usize;
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            if seg == "**" {
+                continue;
+            }
+            single_or_literal += 1;
+            if seg != "*" {
+                literals += 1;
+            }
+        }
+        (literals, single_or_literal)
+    }
+}
+
+pub fn normalize_endpoint_path(raw: &str) -> &str {
+    let without_query = raw.split('?').next().unwrap_or(raw).trim();
+    let trimmed = without_query.trim_start_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("api/") {
+        if let Some((ver, tail)) = rest.split_once('/') {
+            if ver.starts_with('v')
+                && ver.len() >= 2
+                && ver[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return tail.trim_matches('/');
+            }
+        }
+    }
+    trimmed.trim_matches('/')
+}
+
+pub fn matches_endpoint_path_pattern(pattern: &str, path: &str) -> bool {
+    let pat_norm = normalize_endpoint_path(pattern);
+    let path_norm = normalize_endpoint_path(path);
+    let pat_segs: Vec<&str> = pat_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+    match_segments(&pat_segs, &path_segs)
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < path.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat.len() && (pat[pi] == "*" || pat[pi] == path[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindDef {
+    pub action_id: String,
+    pub plugin_id: String,
+    pub label: String,
+    pub shortcut: String,
+}

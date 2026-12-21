@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "sunrise-wasm-code-highlight"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"

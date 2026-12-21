@@ -1,0 +1,23 @@
+[package]
+name = "sunrise-css"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sunrise-abi.workspace = true
+brotli.workspace = true
+crossbeam-channel.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ttf-parser.workspace = true
+wuff.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

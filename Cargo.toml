@@ -1,0 +1,129 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sunrise-abi",
+    "crates/sunrise-hooks",
+    "crates/sunrise-gpui",
+    "crates/sunrise-css",
+    "crates/sunrise-data",
+    "crates/sunrise-runtime",
+    "crates/sunrise-launcher",
+    "crates/sunrise-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sunrise-abi = { path = "crates/sunrise-abi" }
+sunrise-hooks = { path = "crates/sunrise-hooks" }
+sunrise-gpui = { path = "crates/sunrise-gpui" }
+sunrise-css = { path = "crates/sunrise-css" }
+sunrise-data = { path = "crates/sunrise-data" }
+sunrise-runtime = { path = "crates/sunrise-runtime" }
+
+bitflags = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+rayon = "1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+dashmap = "6"
+slotmap = "1"
+smallvec = { version = "1", features = ["serde"] }
+rustc-hash = "2"
+bytemuck = { version = "1", features = ["derive"] }
+
+memmap2 = "0.9"
+memchr = "2"
+iced-x86 = { version = "1.21", features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "intel", "fast_fmt", "op_code_info"] }
+blake3 = "1"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "alloc", "fast"] }
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+directories = "6"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.58"
+webview2-com = "0.33"
+
+egui = { version = "0.30", default-features = false, features = ["default_fonts"] }
+epaint = "0.30"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
+
+wuff = "0.2"
+brotli = "9"
+ttf-parser = "0.25"
+notify = "8"
+
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+futures-util = "0.3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "stream"] }
+webpki-roots = "0.26"
+flate2 = "1"
+zstd = "0.14"
+redb = "2.6"
+
+rquickjs = { version = "0.9", default-features = false, features = ["classes", "properties", "loader", "array-buffer", "parallel"] }
+wasmtime = { version = "42", default-features = false, features = ["cranelift", "component-model", "runtime", "std"] }
+oxc_allocator = "0.163"
+oxc_codegen = "0.163"
+oxc_parser = "0.163"
+oxc_semantic = "0.163"
+oxc_span = "0.163"
+oxc_transformer = "0.163"

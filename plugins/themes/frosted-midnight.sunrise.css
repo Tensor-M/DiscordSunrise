@@ -1,0 +1,141 @@
+@layer theme, plugin, user;
+
+@wallpaper {
+  url: "assets/frosted-nebula.png";
+  opacity: 0.42;
+  blur: 14px;
+  animated: false;
+}
+
+@keyframes pulseGlow {
+  0% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.72;
+  }
+}
+
+@layer theme {
+  :root {
+    --bg-primary: rgba(12, 16, 28, 0.58);
+    --bg-secondary: rgba(10, 14, 24, 0.64);
+    --bg-secondary-alt: rgba(9, 12, 22, 0.68);
+    --bg-tertiary: rgba(7, 10, 18, 0.72);
+    --bg-floating: rgba(18, 23, 40, 0.82);
+    --bg-accent: rgba(88, 120, 220, 0.24);
+    --bg-modifier-hover: rgba(136, 172, 255, 0.14);
+    --bg-modifier-active: rgba(136, 172, 255, 0.24);
+    --bg-modifier-selected: rgba(110, 150, 255, 0.28);
+    --bg-modifier-accent: rgba(160, 190, 255, 0.18);
+    --bg-input: rgba(14, 18, 32, 0.72);
+    --bg-channel-textarea: rgba(20, 26, 44, 0.74);
+    --bg-modal: rgba(14, 19, 34, 0.86);
+    --bg-backdrop: rgba(4, 6, 12, 0.58);
+
+    --text-primary: #eef2ff;
+    --text-muted: #98a8cc;
+    --text-link: #7cc4ff;
+    --text-header-primary: #f8faff;
+    --text-header-secondary: #b4c2e0;
+    --text-channels-default: #a2b2d4;
+    --text-positive: #5ce6a0;
+    --text-warning: #ffd166;
+    --text-danger: #ff6b81;
+
+    --brand-primary: #7aa2f7;
+    --brand-hover: #8fb4ff;
+    --brand-active: #5f89e6;
+    --interactive-normal: #bac8e8;
+    --interactive-hover: #f0f4ff;
+    --interactive-active: #ffffff;
+    --interactive-muted: #5b6a8c;
+
+    --status-positive: #41d18a;
+    --status-warning: #ffd166;
+    --status-danger: #f7768e;
+    --scrollbar-thumb: rgba(140, 168, 232, 0.35);
+    --scrollbar-track: transparent;
+    --font-primary: "Inter", "Segoe UI", sans-serif;
+    --font-display: "Inter", "Segoe UI", sans-serif;
+    --font-code: "JetBrains Mono", monospace;
+    --backdrop-blur: 18px;
+  }
+
+  view(server-list) {
+    background: var(--bg-tertiary);
+    backdrop-filter: blur(16px);
+    padding: 8px 4px;
+    gap: 6px;
+  }
+
+  view(channel-list) {
+    background: var(--bg-secondary);
+    backdrop-filter: blur(18px);
+    border-radius: 12px;
+    margin: 6px;
+  }
+
+  view(chat) {
+    background: var(--bg-primary);
+    backdrop-filter: blur(12px);
+    border-radius: 12px;
+    margin: 6px 6px 6px 0px;
+  }
+
+  view(member-list) {
+    background: var(--bg-secondary-alt);
+    backdrop-filter: blur(18px);
+    border-radius: 12px;
+    margin: 6px;
+  }
+
+  leyline(modal) {
+    background: color-mix(in srgb, var(--bg-modal) 88%, #000000 12%);
+    backdrop-filter: blur(22px);
+    border: 1px solid color-mix(in srgb, var(--brand-primary) 40%, transparent);
+    border-radius: 14px;
+    transition: opacity 150ms ease-out;
+  }
+
+  leyline(menu) {
+    background: var(--bg-floating);
+    backdrop-filter: blur(18px);
+    border: 1px solid var(--bg-modifier-accent);
+    border-radius: 10px;
+  }
+
+  [id^="message-row-"] {
+    padding: 5px 14px;
+    border-radius: 8px;
+    margin: 1px 6px;
+    transition: background 140ms ease-out;
+  }
+
+  [id^="message-row-"]:hover {
+    background: var(--bg-modifier-hover);
+  }
+
+  [id^="message-header-"] > [id^="message-time-"] {
+    color: var(--text-muted);
+    font-size: 11px;
+  }
+
+  [data-mentioned="true"] {
+    background: color-mix(in srgb, var(--status-warning) 16%, transparent);
+    border-left: 2px solid var(--status-warning);
+  }
+
+  #app-shell:has(view(voice-connected)) #user-area {
+    animation-name: pulseGlow;
+    animation-duration: 2400ms;
+    border-top: 2px solid var(--status-positive);
+  }
+
+  [role="button"]:not(:disabled):hover {
+    background: var(--bg-modifier-hover);
+  }
+}

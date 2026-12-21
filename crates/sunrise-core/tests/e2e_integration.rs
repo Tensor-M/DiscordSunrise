@@ -1,0 +1,1734 @@
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use sunrise_abi::{
+    GatewayEvent, GatewayInterceptOutcome, HttpMethod, LayerOrder, RestDispatcher, RestRequest,
+    RestResponse, ShadowStoreReader, SlotCommitSink, StorageProvider, StylesheetRegistry, UiEvent,
+    WidgetType,
+};
+use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
+use sunrise_css::WatchSource;
+use sunrise_data::{
+    DataError, GatewayCompression, GatewayStreamRelay, RestHookOutcome, RestTransport,
+    UpstreamOverride, ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor,
+    ZstdStreamDecompressor,
+};
+use sunrise_gpui::dcomp::ClipRectF;
+use sunrise_gpui::drawer::DrawerCommand;
+use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
+use sunrise_gpui::slots::BoundsTreeSnapshot;
+use sunrise_hooks::{
+    ProcessLaunchDecision, classify_process_launch, is_blocked_telemetry_request,
+    is_crash_reporter_spawn, should_allow_pinned_loopback_cert,
+};
+use sunrise_runtime::SlotEvalResult;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::WebSocketStream;
+
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+static FULL_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root")
+}
+
+fn snowflake_for_unix_ms(unix_ms: u64, seq: u64) -> u64 {
+    ((unix_ms - DISCORD_EPOCH_MS) << 22) | (seq & 0x3F_FFFF)
+}
+
+#[derive(Default)]
+struct RecordingRestTransport {
+    requests: Mutex<Vec<RestRequest>>,
+}
+
+impl RestTransport for RecordingRestTransport {
+    fn send(
+        &self,
+        request: &RestRequest,
+        _host_headers: &BTreeMap<String, String>,
+    ) -> Result<RestResponse, DataError> {
+        self.requests.lock().push(request.clone());
+        Ok(RestResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"ok":true}"#.to_owned(),
+        })
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file_type");
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
+
+fn build_default_session(
+    data_dir: &Path,
+    transport: Option<Arc<dyn RestTransport>>,
+    enable_proxy: bool,
+    upstream_override: Option<UpstreamOverride>,
+) -> Arc<SunriseCoreSession> {
+    let root = repo_root();
+    let mp_dst = data_dir.join("marketplace");
+    copy_dir_all(&root.join("marketplace"), &mp_dst);
+    let mut cfg = SunriseSessionConfig::headless(data_dir);
+    cfg.plugins_dist_dir = Some(root.join("plugins/dist"));
+    cfg.themes_dir = Some(root.join("plugins/themes"));
+    cfg.marketplace_dir = Some(mp_dst);
+    cfg.rest_transport = transport;
+    cfg.enable_loopback_proxy = enable_proxy;
+    cfg.upstream_override = upstream_override;
+    SunriseCoreSession::new(cfg).expect("create core session")
+}
+
+fn build_full_session(
+    data_dir: &Path,
+    transport: Option<Arc<dyn RestTransport>>,
+    enable_proxy: bool,
+    upstream_override: Option<UpstreamOverride>,
+) -> Arc<SunriseCoreSession> {
+    let root = repo_root();
+    let session = build_default_session(data_dir, transport, enable_proxy, upstream_override);
+    let catalog_ids: Vec<String> = session
+        .marketplace()
+        .cached_index()
+        .expect("marketplace catalog loaded")
+        .plugins
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(catalog_ids.len(), 20, "20 marketplace catalog plugins expected");
+    for id in catalog_ids {
+        session
+            .install_marketplace_plugin(&id)
+            .unwrap_or_else(|e| panic!("install marketplace plugin {id}: {e}"));
+    }
+
+    let wasm_path = root.join(
+        "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
+    );
+    assert!(
+        wasm_path.is_file(),
+        "missing built wasm plugin at {}",
+        wasm_path.display()
+    );
+    let wasm_id = session
+        .load_wasm_plugin("code-highlight", &["ui:slots"], &wasm_path)
+        .expect("load code-highlight wasm plugin");
+    assert_eq!(wasm_id, "code-highlight");
+    session
+}
+
+#[test]
+fn e2e_loads_all_22_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = Arc::new(RecordingRestTransport::default());
+    let session = build_full_session(tmp.path(), Some(transport.clone()), false, None);
+
+    assert_eq!(
+        session.runtime().js_host().loaded_plugin_ids().len(),
+        21,
+        "1 preinstalled + 20 marketplace JS plugins must load"
+    );
+    assert_eq!(
+        session.loaded_manifests().len(),
+        22,
+        "21 JS + 1 WASM plugin manifests expected"
+    );
+    assert_eq!(
+        session.loaded_themes().len(),
+        5,
+        "all 5 themes (3 sunrise + 2 legacy) must load"
+    );
+
+    let ready_evt = GatewayEvent {
+        name: "READY".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "user": { "id": "1001", "username": "sunrise_user", "discriminator": "0", "bot": false },
+            "guilds": [{ "id": "2001", "unavailable": true }],
+            "relationships": []
+        })
+        .to_string(),
+        seq: Some(1),
+        synthetic: false,
+    };
+    let (ready_out, _) = session.process_gateway_event(&ready_evt);
+    assert!(matches!(ready_out, GatewayInterceptOutcome::Pass));
+    assert_eq!(session.bridge().current_user_id(), Some(1001));
+
+    let guild_evt = GatewayEvent {
+        name: "GUILD_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": "2001",
+            "name": "Sunrise Test Guild",
+            "owner_id": "1001",
+            "member_count": 42,
+            "roles": [
+                { "id": "2001", "name": "@everyone", "color": 0, "position": 0, "permissions": "1024", "hoist": false },
+                { "id": "3001", "name": "Maintainer", "color": 0x5865F2, "position": 5, "permissions": "8", "hoist": true }
+            ],
+            "channels": [
+                { "id": "4001", "type": 0, "name": "general", "guild_id": "2001" },
+                { "id": "4002", "type": 2, "name": "voice-lounge", "guild_id": "2001" }
+            ],
+            "members": [
+                {
+                    "user": { "id": "1001", "username": "sunrise_user", "discriminator": "0", "bot": false },
+                    "roles": ["3001"],
+                    "nick": "Tensor"
+                },
+                {
+                    "user": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+                    "roles": ["3001"]
+                }
+            ]
+        })
+        .to_string(),
+        seq: Some(2),
+        synthetic: false,
+    };
+    session.process_gateway_event(&guild_evt);
+    assert_eq!(
+        session
+            .bridge()
+            .get_guild(2001)
+            .expect("guild stored")
+            .name,
+        "Sunrise Test Guild"
+    );
+
+    let channel_evt = GatewayEvent {
+        name: "CHANNEL_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": "4003",
+            "guild_id": "2001",
+            "type": 0,
+            "name": "announcements"
+        })
+        .to_string(),
+        seq: Some(3),
+        synthetic: false,
+    };
+    session.process_gateway_event(&channel_evt);
+    assert_eq!(
+        session
+            .bridge()
+            .get_channel(4003)
+            .and_then(|c| c.name)
+            .as_deref(),
+        Some("announcements")
+    );
+
+    let base_ms = 1_730_000_000_000u64;
+    let slow_nonce = snowflake_for_unix_ms(base_ms, 1);
+    let slow_msg_id = snowflake_for_unix_ms(base_ms + 3400, 2);
+    let fast_nonce = snowflake_for_unix_ms(base_ms + 10_000, 3);
+    let fast_msg_id = snowflake_for_unix_ms(base_ms + 10_450, 4);
+
+    let slow_msg_evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": slow_msg_id.to_string(),
+            "nonce": slow_nonce.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001",
+            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+            "content": "Check this link: https://example.com/item?utm_source=ads&fbclid=xyz&keep=42",
+            "timestamp": "2026-12-20T12:00:00.000Z"
+        })
+        .to_string(),
+        seq: Some(4),
+        synthetic: false,
+    };
+    let (slow_outcome, slow_effective) = session.process_gateway_event(&slow_msg_evt);
+    let mutated_json = match slow_outcome {
+        GatewayInterceptOutcome::MutateJson(j) => j,
+        other => panic!("expected ClearURLs MutateJson on MESSAGE_CREATE, got {other:?}"),
+    };
+    assert!(
+        !mutated_json.contains("utm_source") && !mutated_json.contains("fbclid"),
+        "tracking query parameters should be stripped: {mutated_json}"
+    );
+    assert!(
+        mutated_json.contains("keep=42"),
+        "non-tracking param must survive: {mutated_json}"
+    );
+    assert!(
+        !mutated_json.contains("3.4s"),
+        "MessageLatency must never mutate message.content"
+    );
+    let stored_slow = session
+        .bridge()
+        .get_message(slow_msg_id)
+        .expect("slow message in shadow store");
+    assert_eq!(
+        stored_slow.content,
+        "Check this link: https://example.com/item?keep=42"
+    );
+    assert!(slow_effective.is_some());
+
+    let fast_msg_evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": fast_msg_id.to_string(),
+            "nonce": fast_nonce.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001",
+            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+            "content": "Fast message without trackers",
+            "timestamp": "2026-12-20T12:00:10.000Z"
+        })
+        .to_string(),
+        seq: Some(5),
+        synthetic: false,
+    };
+    let (fast_outcome, _) = session.process_gateway_event(&fast_msg_evt);
+    assert!(matches!(fast_outcome, GatewayInterceptOutcome::Pass));
+
+    let slow_templates = session.evaluate_slot("message.time", slow_msg_id);
+    let latency_rendered = slow_templates
+        .iter()
+        .find_map(|res| match res {
+            SlotEvalResult::Template(t) if t.plugin_id == "message-latency" => Some(t),
+            _ => None,
+        })
+        .expect("MessageLatency Path A2 template must render for 3.4s delta");
+    assert_eq!(latency_rendered.text, "3.4s");
+
+    let fast_templates = session.evaluate_slot("message.time", fast_msg_id);
+    assert!(
+        !fast_templates.iter().any(|res| matches!(
+            res,
+            SlotEvalResult::Template(t) if t.plugin_id == "message-latency"
+        )),
+        "MessageLatency must suppress badge below 2.0s threshold"
+    );
+
+    let update_evt = GatewayEvent {
+        name: "MESSAGE_UPDATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": fast_msg_id.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001",
+            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+            "content": "Edited message content",
+            "edited_timestamp": "2026-12-20T12:00:12.000Z"
+        })
+        .to_string(),
+        seq: Some(6),
+        synthetic: false,
+    };
+    session.process_gateway_event(&update_evt);
+
+    let persisted_edit_raw = session
+        .bridge()
+        .kv_get("message-logger", &format!("ml:msg:{fast_msg_id}"))
+        .expect("kv_get")
+        .expect("MessageLogger must persist edited message to redb");
+    let persisted_edit: Value = serde_json::from_str(&persisted_edit_raw).expect("parse kv json");
+    assert_eq!(persisted_edit["edits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        persisted_edit["edits"][0]["previousContent"],
+        "Fast message without trackers"
+    );
+    assert_eq!(
+        persisted_edit["edits"][0]["newContent"],
+        "Edited message content"
+    );
+
+    assert!(
+        session
+            .bridge()
+            .list_stylesheet_ids()
+            .iter()
+            .any(|id| id == "message-logger.style"),
+        "MessageLogger must register managed SunriseSS stylesheet"
+    );
+
+    let acc_before = session
+        .runtime()
+        .slots()
+        .get_arena("message.accessory", fast_msg_id, "message-logger")
+        .expect("MessageLogger accessory arena mounted");
+    let toggle_handler = acc_before
+        .nodes
+        .values()
+        .find_map(|n| match &n.widget_type {
+            WidgetType::Button { label, .. } if label.contains("Show 1 edit") => n.on_click,
+            _ => None,
+        })
+        .expect("collapsible diff toggle button present");
+    session
+        .runtime()
+        .dispatch_ui_event("message-logger", toggle_handler, UiEvent::Click)
+        .expect("expand collapsible diff");
+    let acc_expanded = session
+        .runtime()
+        .slots()
+        .get_arena("message.accessory", fast_msg_id, "message-logger")
+        .expect("expanded accessory arena");
+    assert!(
+        acc_expanded.nodes.values().any(|n| match &n.widget_type {
+            WidgetType::Text(t) => t.contains("- Fast message without trackers"),
+            _ => false,
+        }),
+        "expanded diff card must show previous content"
+    );
+    assert!(
+        acc_expanded.nodes.values().any(|n| match &n.widget_type {
+            WidgetType::Text(t) => t.contains("+ Edited message content"),
+            _ => false,
+        }),
+        "expanded diff card must show new content"
+    );
+
+    let delete_evt = GatewayEvent {
+        name: "MESSAGE_DELETE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": fast_msg_id.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001"
+        })
+        .to_string(),
+        seq: Some(7),
+        synthetic: false,
+    };
+    let (delete_outcome, _) = session.process_gateway_event(&delete_evt);
+    assert!(
+        matches!(delete_outcome, GatewayInterceptOutcome::Drop),
+        "MessageLogger must drop MESSAGE_DELETE to retain message"
+    );
+    assert!(session.bridge().is_message_deleted(fast_msg_id));
+
+    let persisted_del_raw = session
+        .bridge()
+        .kv_get("message-logger", &format!("ml:msg:{fast_msg_id}"))
+        .expect("kv_get")
+        .expect("deleted entry in redb");
+    let persisted_del: Value = serde_json::from_str(&persisted_del_raw).expect("parse");
+    assert_eq!(persisted_del["deleted"], true);
+
+    let synthetic_replays = session
+        .bridge()
+        .gateway_pipeline()
+        .drain_synthetic_events()
+        .expect("drain synthetic replays");
+    assert!(
+        synthetic_replays
+            .iter()
+            .any(|ev| ev.name == "MESSAGE_UPDATE" && ev.payload_json.contains("sunrise_deleted")),
+        "MessageLogger must queue synthetic MESSAGE_UPDATE replay"
+    );
+
+    for extra_evt in [
+        GatewayEvent {
+            name: "TYPING_START".to_owned(),
+            domain_id: 0,
+            payload_json: json!({
+                "channel_id": "4001",
+                "guild_id": "2001",
+                "user_id": "1002",
+                "timestamp": 1730000020
+            })
+            .to_string(),
+            seq: Some(8),
+            synthetic: false,
+        },
+        GatewayEvent {
+            name: "VOICE_STATE_UPDATE".to_owned(),
+            domain_id: 0,
+            payload_json: json!({
+                "guild_id": "2001",
+                "channel_id": "4002",
+                "user_id": "1001",
+                "session_id": "sess-1",
+                "deaf": false,
+                "mute": false,
+                "self_deaf": false,
+                "self_mute": false,
+                "self_stream": false,
+                "self_video": false
+            })
+            .to_string(),
+            seq: Some(9),
+            synthetic: false,
+        },
+        GatewayEvent {
+            name: "PRESENCE_UPDATE".to_owned(),
+            domain_id: 0,
+            payload_json: json!({
+                "user": { "id": "1002" },
+                "guild_id": "2001",
+                "status": "online",
+                "client_status": { "desktop": "online", "mobile": "idle" },
+                "activities": [{
+                    "name": "Spotify",
+                    "type": 2,
+                    "details": "Sunrise Track",
+                    "state": "Test Artist"
+                }]
+            })
+            .to_string(),
+            seq: Some(10),
+            synthetic: false,
+        },
+        GatewayEvent {
+            name: "RELATIONSHIP_ADD".to_owned(),
+            domain_id: 0,
+            payload_json: json!({
+                "id": "1002",
+                "type": 1,
+                "user": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false }
+            })
+            .to_string(),
+            seq: Some(11),
+            synthetic: false,
+        },
+    ] {
+        session.process_gateway_event(&extra_evt);
+    }
+
+    assert!(!session.bridge().get_typing(4001).is_empty());
+    assert_eq!(
+        session
+            .bridge()
+            .get_voice_state(1001)
+            .and_then(|v| v.channel_id),
+        Some(4002)
+    );
+    assert_eq!(
+        session
+            .bridge()
+            .get_presence(1002)
+            .and_then(|p| p.desktop_status)
+            .as_deref(),
+        Some("online")
+    );
+    assert_eq!(session.bridge().get_relationships().len(), 1);
+
+    let typing_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v9/channels/4001/typing".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(
+        matches!(
+            session.process_rest_request("client", Some("discord.com"), &typing_req),
+            RestHookOutcome::Cancel(_)
+        ),
+        "SilentTyping must drop outbound typing REST request"
+    );
+
+    let outbound_msg = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v9/channels/4001/messages".to_owned(),
+        headers: BTreeMap::new(),
+        body: Some(
+            json!({
+                "content": "Meet {{ts:unix:1700000000:R}} :shrug: ```:shrug:``` https://example.com/x?utm_medium=email&ok=1"
+            })
+            .to_string(),
+        ),
+    };
+    let mutated_req = match session.process_rest_request("client", Some("discord.com"), &outbound_msg)
+    {
+        RestHookOutcome::MutateRequest(req) => req,
+        other => panic!("expected MutateRequest from SendTimestamps + TextReplace + ClearURLs, got {other:?}"),
+    };
+    let body_json: Value =
+        serde_json::from_str(mutated_req.body.as_deref().unwrap()).expect("parse body");
+    let content = body_json["content"].as_str().unwrap();
+    assert!(
+        content.contains("<t:1700000000:R>"),
+        "SendTimestamps failed: {content}"
+    );
+    assert!(
+        content.contains("¯\\_(ツ)_/¯"),
+        "TextReplace failed outside code block: {content}"
+    );
+    assert!(
+        content.contains("```:shrug:```"),
+        "TextReplace must preserve fenced code blocks: {content}"
+    );
+    assert!(
+        !content.contains("utm_medium") && content.contains("ok=1"),
+        "ClearURLs failed on outbound message: {content}"
+    );
+
+    let cmd_res = session
+        .execute_command("/timestamp unix:1700000000 R", Some(4001), Some(2001))
+        .expect("execute /timestamp")
+        .expect("matched /timestamp");
+    assert!(cmd_res.ok);
+    assert_eq!(cmd_res.send_content.as_deref(), Some("<t:1700000000:R>"));
+
+    let rest_ok = session
+        .bridge()
+        .dispatch_rest(
+            "read-all-notifications",
+            RestRequest {
+                method: HttpMethod::Get,
+                path: "/api/v9/channels/4001/messages".to_owned(),
+                headers: BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    "leaked-token-must-be-scrubbed".to_owned(),
+                )]),
+                body: None,
+            },
+        )
+        .expect("allowed REST request must pass");
+    assert_eq!(rest_ok.status, 200);
+    let recorded_reqs = transport.requests.lock();
+    assert_eq!(recorded_reqs.len(), 1);
+    assert!(!recorded_reqs[0].headers.contains_key("Authorization"));
+
+    for (lang, snippet, expected_token) in [
+        ("rust", "pub fn sunrise() -> u32 { 42 }", "pub"),
+        ("javascript", "const total = 123; return total;", "const"),
+        ("json", r#"{"theme":"frosted","enabled":true}"#, "frosted"),
+    ] {
+        let highlighted = session
+            .runtime()
+            .wasm_host()
+            .transform_code_block("code-highlight", lang, snippet)
+            .expect("wasm highlight call")
+            .expect("highlighted json");
+        let parsed: Value = serde_json::from_str(&highlighted).expect("valid transform payload json");
+        let ui_op: sunrise_abi::UiOp =
+            serde_json::from_value(parsed["ui_op"].clone()).expect("valid UiOp ReplaceTree");
+        let sunrise_abi::UiOp::ReplaceTree { root, nodes } = ui_op else {
+            panic!("expected ReplaceTree for {lang}");
+        };
+        assert!(root.is_some());
+        assert!(nodes.len() >= 3, "expected colored token spans for {lang}");
+        let spans = parsed["spans"].as_array().expect("spans array");
+        assert!(!spans.is_empty(), "expected colored spans for {lang}");
+        assert!(
+            highlighted.contains(expected_token),
+            "token {expected_token} missing in {lang} highlight output"
+        );
+    }
+
+    session.bridge().gpui().drawer.lock().set_open(true);
+    let frame_out = session.tick_ui_frame(1280.0, 720.0, 1.0, 1000, 16, &BoundsTreeSnapshot::new());
+    assert!(frame_out.overlay_active);
+    let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
+    assert!(diag.telemetry_shield_enabled);
+    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 22);
+    assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
+}
+
+#[test]
+fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = Arc::new(RecordingRestTransport::default());
+    let mut cfg = SunriseSessionConfig::headless(tmp.path());
+    cfg.rest_transport = Some(transport.clone());
+    let session = SunriseCoreSession::new(cfg).expect("session without plugins");
+
+    assert!(session.runtime().js_host().loaded_plugin_ids().is_empty());
+    assert!(session.bridge().telemetry_blocker().is_enabled());
+
+    assert!(
+        session
+            .bridge()
+            .telemetry_blocker()
+            .check_connect_host("o64374.ingest.us.sentry.io")
+            .is_some()
+    );
+    assert!(
+        session
+            .bridge()
+            .telemetry_blocker()
+            .check_connect_host("o64374.ingest.sentry.io")
+            .is_some()
+    );
+
+    let blocked_paths = [
+        (HttpMethod::Post, Some("discord.com"), "/api/v9/science", 204u16),
+        (HttpMethod::Post, Some("discord.com"), "/metrics/v2", 204u16),
+        (HttpMethod::Post, Some("discord.com"), "/api/v9/metrics/v2", 204u16),
+        (HttpMethod::Post, Some("discord.com"), "/sentry/events", 200u16),
+        (
+            HttpMethod::Post,
+            Some("o64374.ingest.us.sentry.io"),
+            "/api/4505053715759104/minidump/",
+            200u16,
+        ),
+        (
+            HttpMethod::Post,
+            Some("o64374.ingest.us.sentry.io"),
+            "/api/4512273212899328/envelope/",
+            200u16,
+        ),
+        (
+            HttpMethod::Post,
+            Some("discord.com"),
+            "/api/v9/guilds/2001/analytics",
+            204u16,
+        ),
+    ];
+    for (method, host, path, expected_status) in blocked_paths {
+        let req = RestRequest {
+            method,
+            path: path.to_owned(),
+            headers: BTreeMap::new(),
+            body: Some("{}".to_owned()),
+        };
+        match session.process_rest_request("phoenix", host, &req) {
+            RestHookOutcome::Cancel(resp) => {
+                assert_eq!(resp.status, expected_status, "wrong status for {path}");
+                assert_eq!(
+                    resp.headers.get("x-sunrise-blocked").map(String::as_str),
+                    Some("telemetry")
+                );
+            }
+            other => panic!("expected telemetry block for {path}, got {other:?}"),
+        }
+    }
+
+    for (method, path) in [
+        (HttpMethod::Get, "/api/v9/guilds/2001/analytics"),
+        (HttpMethod::Post, "/api/v9/client-integrity"),
+        (HttpMethod::Get, "/api/v9/channels/4001/messages"),
+    ] {
+        let req = RestRequest {
+            method,
+            path: path.to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        assert!(
+            matches!(
+                session.process_rest_request("phoenix", Some("discord.com"), &req),
+                RestHookOutcome::Pass
+            ),
+            "path must remain allowed: {method:?} {path}"
+        );
+    }
+
+    assert!(is_blocked_telemetry_request(
+        "POST",
+        "https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/",
+        &[]
+    ));
+    assert!(!is_blocked_telemetry_request(
+        "GET",
+        "https://discord.com/api/v9/guilds/2001/analytics",
+        &[]
+    ));
+    assert!(!is_blocked_telemetry_request(
+        "POST",
+        "https://discord.com/api/v9/client-integrity",
+        &[]
+    ));
+
+    assert!(is_crash_reporter_spawn(
+        r"C:\Sandbox\phoenix-2.0.101989\Discord Helper (Crash Handler).exe",
+        ""
+    ));
+    assert!(matches!(
+        classify_process_launch(
+            Some(r"C:\Sandbox\phoenix-2.0.101989\Discord Helper (Crash Handler).exe"),
+            Some("--crash-handler"),
+            None,
+            true,
+        ),
+        ProcessLaunchDecision::BlockCrashReporter { .. }
+    ));
+    assert!(matches!(
+        classify_process_launch(
+            Some(r"C:\Sandbox\phoenix-2.0.101989\discord_media.exe"),
+            Some("--audio"),
+            None,
+            true,
+        ),
+        ProcessLaunchDecision::PassThrough
+    ));
+
+    let stats = session.bridge().telemetry_blocker().stats();
+    assert!(stats.total >= 9);
+    assert!(transport.requests.lock().is_empty());
+
+    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: false });
+    assert!(session.bridge().telemetry_blocker().is_enabled());
+    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: true });
+    assert!(session.bridge().telemetry_blocker().is_enabled());
+}
+
+#[test]
+fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = repo_root();
+    let themes_dir = root.join("plugins/themes");
+
+    let cfg = SunriseSessionConfig::headless(tmp.path());
+    let session = SunriseCoreSession::new(cfg).expect("session");
+
+    let compact = session
+        .load_theme_file(&themes_dir.join("compact-grid.sunrise.css"), true)
+        .expect("compact-grid");
+    assert!(!compact.is_legacy);
+    assert!(compact.rule_count >= 10);
+
+    let tokens_after_compact = session.bridge().gpui().seams.theme_tokens.read().clone();
+    assert_eq!(tokens_after_compact.background_primary, [0x1a, 0x1d, 0x24, 255]);
+
+    {
+        let mut tree = session.bridge().gpui().scope_tree.write();
+        tree.on_scope_push("message-row-999".to_owned());
+        tree.on_taffy_node_sync(
+            1,
+            &[],
+            TaffyGeometrySnapshot {
+                bounds: ClipRectF::new(0.0, 0.0, 640.0, 32.0),
+                ..TaffyGeometrySnapshot::default()
+            },
+        );
+        tree.on_scope_drop();
+    }
+    let eval_report = session.bridge().gpui().run_pre_compute_selector_pass();
+    assert!(eval_report.evaluated_nodes >= 1);
+    assert!(
+        session
+            .bridge()
+            .gpui()
+            .scope_tree
+            .read()
+            .last_resolved_patch(1)
+            .is_some(),
+        "compact-grid selector must match message-row-999"
+    );
+
+    session
+        .bridge()
+        .set_stylesheet_enabled(&compact.id, false)
+        .expect("disable compact");
+
+    let frosted = session
+        .load_theme_file(&themes_dir.join("frosted-midnight.sunrise.css"), true)
+        .expect("frosted-midnight");
+    assert!(!frosted.is_legacy);
+    assert!(frosted.has_wallpaper);
+    assert!(
+        session
+            .bridge()
+            .gpui()
+            .scope_tree
+            .read()
+            .merged_stylesheet()
+            .wallpaper
+            .is_some()
+    );
+    session
+        .bridge()
+        .set_stylesheet_enabled(&frosted.id, false)
+        .expect("disable frosted");
+
+    let right_rail = session
+        .load_theme_file(&themes_dir.join("right-rail-minimal.sunrise.css"), true)
+        .expect("right-rail-minimal");
+    assert!(!right_rail.is_legacy);
+    assert!(right_rail.rule_count >= 8);
+    session
+        .bridge()
+        .set_stylesheet_enabled(&right_rail.id, false)
+        .expect("disable right-rail");
+
+    let legacy_midnight = session
+        .load_theme_file(&themes_dir.join("legacy-midnight.theme.css"), true)
+        .expect("legacy-midnight");
+    assert!(legacy_midnight.is_legacy);
+    assert_eq!(legacy_midnight.name, "Midnight Legacy Fixture");
+    assert!(!legacy_midnight.diagnostics.is_empty());
+    let tokens_after_legacy = session.bridge().gpui().seams.theme_tokens.read().clone();
+    assert_eq!(tokens_after_legacy.background_primary, [0x11, 0x13, 0x1a, 255]);
+    session
+        .bridge()
+        .set_stylesheet_enabled(&legacy_midnight.id, false)
+        .expect("disable legacy-midnight");
+
+    let legacy_wallpaper = session
+        .load_theme_file(&themes_dir.join("legacy-wallpaper.theme.css"), true)
+        .expect("legacy-wallpaper");
+    assert!(legacy_wallpaper.is_legacy);
+    assert_eq!(legacy_wallpaper.name, "Wallpaper Legacy Fixture");
+    assert!(legacy_wallpaper.has_wallpaper);
+
+    let live_css = tmp.path().join("quick.sunrise.css");
+    std::fs::write(&live_css, "@layer user { :root { --bg-primary: #223344; } }")
+        .expect("write live css");
+    session
+        .start_stylesheet_watcher(
+            vec![WatchSource {
+                id: "quick.user".to_owned(),
+                path: live_css.clone(),
+                layer: LayerOrder::User,
+                is_legacy_theme: false,
+                alias_map: None,
+            }],
+            Duration::from_millis(15),
+        )
+        .expect("start watcher");
+    assert_eq!(
+        session
+            .bridge()
+            .gpui()
+            .seams
+            .theme_tokens
+            .read()
+            .background_primary,
+        [0x22, 0x33, 0x44, 255]
+    );
+
+    std::fs::write(&live_css, "@layer user { :root { --bg-primary: #445566; } }")
+        .expect("update live css");
+    let compile_us = session
+        .reload_watched_stylesheets_now()
+        .expect("reload now")
+        .expect("compile_us");
+    assert!(compile_us < 100_000);
+    assert_eq!(
+        session
+            .bridge()
+            .gpui()
+            .seams
+            .theme_tokens
+            .read()
+            .background_primary,
+        [0x44, 0x55, 0x66, 255]
+    );
+}
+
+#[test]
+fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let upstream_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("upstream tokio rt");
+
+    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream_paths_srv = upstream_paths.clone();
+
+    let (upstream_addr, upstream_handle) = upstream_rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let paths = upstream_paths_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
+                        let paths = paths.clone();
+                        async move {
+                            let is_ws = req
+                                .headers()
+                                .get(http::header::UPGRADE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|v| v.eq_ignore_ascii_case("websocket"))
+                                .unwrap_or(false);
+                            if is_ws {
+                                let uri = req.uri().to_string();
+                                let key = req
+                                    .headers()
+                                    .get("sec-websocket-key")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let accept = derive_accept_key(key.as_bytes());
+                                let use_zstd = uri.contains("zstd-stream");
+                                tokio::spawn(async move {
+                                    if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
+                                        let mut ws = WebSocketStream::from_raw_socket(
+                                            TokioIo::new(upgraded),
+                                            Role::Server,
+                                            None,
+                                        )
+                                        .await;
+                                        let payload = json!({
+                                            "op": 0,
+                                            "t": "MESSAGE_CREATE",
+                                            "s": 1,
+                                            "d": {
+                                                "id": "1300000000000010000",
+                                                "channel_id": "9001",
+                                                "author": { "id": "88", "username": "relay_bot", "discriminator": "0", "bot": false },
+                                                "content": "https://example.org/watch?utm_source=ws&v=7"
+                                            }
+                                        })
+                                        .to_string();
+                                        let wire = if use_zstd {
+                                            let mut enc = ZstdStreamCompressor::new(3).unwrap();
+                                            enc.compress_frame(payload.as_bytes()).unwrap()
+                                        } else {
+                                            let mut enc = ZlibStreamCompressor::default();
+                                            enc.compress_frame(payload.as_bytes()).unwrap()
+                                        };
+                                        let _ = ws.send(WsMessage::Binary(Bytes::from(wire))).await;
+                                        let _ = ws.send(WsMessage::Close(None)).await;
+                                    }
+                                });
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                                        .header(http::header::UPGRADE, "websocket")
+                                        .header(http::header::CONNECTION, "Upgrade")
+                                        .header("sec-websocket-accept", accept)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            paths
+                                .lock()
+                                .push(format!("{} {}", req.method(), req.uri()));
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(br#"{"upstream":true}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    });
+
+    let session = build_full_session(
+        tmp.path(),
+        None,
+        true,
+        Some(UpstreamOverride {
+            target_addr: upstream_addr,
+            use_tls: false,
+            sni_host: None,
+        }),
+    );
+
+    let proxy_addr = session.loopback_proxy_addr().expect("proxy started");
+    let ca = session.ephemeral_ca().expect("ephemeral ca");
+    let thumbprint = session.ca_thumbprint_sha256().expect("ca thumbprint");
+
+    assert!(should_allow_pinned_loopback_cert(
+        &[ca.ca_cert_der()],
+        Some("discord.com"),
+        &thumbprint,
+    ));
+    assert!(!should_allow_pinned_loopback_cert(
+        &[ca.ca_cert_der()],
+        Some("o64374.ingest.us.sentry.io"),
+        &thumbprint,
+    ));
+    assert!(!should_allow_pinned_loopback_cert(
+        &[ca.ca_cert_der()],
+        Some("discord.com"),
+        &[0u8; 32],
+    ));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+        .unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    upstream_rt.block_on(async {
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("CONNECT")
+            .uri("o64374.ingest.us.sentry.io:443")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+        let tls = TlsConnector::from(client_tls.clone())
+            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let sci_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v9/science")
+                    .header("host", "discord.com")
+                    .body(Full::new(Bytes::from_static(br#"{"events":[]}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sci_resp.status(), StatusCode::NO_CONTENT);
+
+        let typing_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v9/channels/9001/typing")
+                    .header("host", "discord.com")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(typing_resp.status(), StatusCode::NO_CONTENT);
+
+        let allowed_resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v9/channels/9001/messages")
+                    .header("host", "discord.com")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_resp.status(), StatusCode::OK);
+        let body = allowed_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), br#"{"upstream":true}"#);
+
+        for (query, comp) in [
+            ("?v=10&encoding=json&compress=zlib-stream", GatewayCompression::ZlibStream),
+            ("?v=10&encoding=json&compress=zstd-stream", GatewayCompression::ZstdStream),
+        ] {
+            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            tcp.write_all(
+                b"CONNECT gateway.discord.gg:443 HTTP/1.1\r\nHost: gateway.discord.gg:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp_buf = [0u8; 64];
+            let n = tcp.read(&mut resp_buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("200"));
+
+            let tls = TlsConnector::from(client_tls.clone())
+                .connect(ServerName::try_from("gateway.discord.gg").unwrap(), tcp)
+                .await
+                .unwrap();
+            let ws_uri = format!("wss://gateway.discord.gg/{query}");
+            let (mut ws, _) = tokio_tungstenite::client_async(ws_uri, tls).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let bin = match msg {
+                WsMessage::Binary(b) => b,
+                other => panic!("expected binary compressed frame for {comp:?}, got {other:?}"),
+            };
+            let plain = match comp {
+                GatewayCompression::ZlibStream => {
+                    let mut dec = ZlibStreamDecompressor::new();
+                    dec.push_chunk(&bin).unwrap().unwrap()
+                }
+                GatewayCompression::ZstdStream => {
+                    let mut dec = ZstdStreamDecompressor::new().unwrap();
+                    dec.decompress_chunk(&bin).unwrap()
+                }
+                GatewayCompression::None => bin.to_vec(),
+            };
+            let parsed: Value = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(parsed["s"], 1);
+            let content = parsed["d"]["content"].as_str().unwrap();
+            assert!(!content.contains("utm_source"), "ClearURLs must strip ws link: {content}");
+            assert!(content.contains("v=7"));
+        }
+    });
+
+    let seen = upstream_paths.lock().clone();
+    assert_eq!(seen, vec!["GET /api/v9/channels/9001/messages"]);
+
+    let mut relay = GatewayStreamRelay::new(GatewayCompression::ZlibStream).unwrap();
+    let mut enc = ZlibStreamCompressor::default();
+    let frame = enc
+        .compress_frame(
+            br#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"1300000000000020000","channel_id":"9001","author":{"id":"88","username":"u","discriminator":"0","bot":false},"content":"hello"}}"#,
+        )
+        .unwrap();
+    let res = relay
+        .process_inbound_chunk(&frame, session.bridge().gateway_pipeline())
+        .unwrap();
+    assert!(res.wire_bytes.is_some());
+    assert_eq!(relay.seq_tracker().last_upstream_seq(), Some(42));
+
+    session.shutdown();
+    upstream_handle.abort();
+}
+
+#[test]
+fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let boot_path = tmp.path().join("boot-state.mmap");
+    let initial = sunrise_abi::BootState::new(4242, 1_700_000_000_000);
+    std::fs::write(&boot_path, initial.to_bytes()).expect("write initial boot state");
+
+    let handle = sunrise_core::BootStateHandle::open(&boot_path).expect("open boot state");
+    assert_eq!(handle.stage(), sunrise_abi::BootStage::NormalBoot);
+    handle.set_phase(sunrise_abi::BootPhase::EntryHook);
+    handle.set_active_hook(12, "mana_palette_pool_64");
+    let snap = handle.read().expect("read boot state");
+    assert_eq!(snap.boot_phase(), sunrise_abi::BootPhase::EntryHook);
+    assert_eq!(snap.active_hook_id, 12);
+    assert_eq!(snap.active_hook_str(), "mana_palette_pool_64");
+
+    handle.clear_active_hook();
+    handle.mark_first_frame();
+    handle.set_phase(sunrise_abi::BootPhase::Healthy);
+    let snap2 = handle.read().expect("read updated boot state");
+    assert_eq!(snap2.first_frame_seen, 1);
+    assert_eq!(snap2.boot_phase(), sunrise_abi::BootPhase::Healthy);
+
+    let choke_path = tmp.path().join("telemetry_chokes.cache.json");
+    let chokes = sunrise_hooks::TelemetryChokePoints {
+        sentry_hook_minidump: Some(0x11ce_9390),
+        live_minidump_writer: Some(0x11ce_ab0e),
+        metrics_v2_submit: Some(0x0c58_5ff0),
+    };
+    sunrise_core::save_cached_telemetry_chokes(&choke_path, "blake3-abc", &chokes);
+    assert_eq!(
+        sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-abc"),
+        Some(chokes)
+    );
+    assert_eq!(
+        sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-other"),
+        None
+    );
+
+    assert!(sunrise_core::is_hook_quarantined(
+        &["seam1_mana".to_owned()],
+        "SEAM1_MANA"
+    ));
+    assert!(!sunrise_core::is_hook_quarantined(
+        &["seam1_mana".to_owned()],
+        "dcomp_iat"
+    ));
+
+    let cfg = SunriseSessionConfig::headless(tmp.path());
+    let session = SunriseCoreSession::new(cfg).expect("headless session");
+    session
+        .bridge()
+        .config_set("demo-plugin", r#"{"threshold":3}"#)
+        .expect("config_set");
+    assert_eq!(
+        session.bridge().config_get("demo-plugin").expect("config_get").as_deref(),
+        Some(r#"{"threshold":3}"#)
+    );
+    session
+        .bridge()
+        .secret_set("translate", "api-key", "secret-val-123")
+        .expect("secret_set");
+    assert_eq!(
+        session
+            .bridge()
+            .secret_get("translate", "api-key")
+            .expect("secret_get")
+            .as_deref(),
+        Some("secret-val-123")
+    );
+    session
+        .bridge()
+        .secret_delete("translate", "api-key")
+        .expect("secret_delete");
+    assert_eq!(
+        session
+            .bridge()
+            .secret_get("translate", "api-key")
+            .expect("secret_get"),
+        None
+    );
+}
+
+#[test]
+fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_default_session(tmp.path(), None, false, None);
+
+    assert_eq!(
+        session.runtime().js_host().loaded_plugin_ids(),
+        vec!["silent-typing".to_owned()],
+        "default pre-installed set must contain ONLY silent-typing"
+    );
+
+    let sunrise_svg = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg")
+        .expect("embedded sunrise icon svg");
+    assert!(std::str::from_utf8(sunrise_svg).unwrap().contains("<svg"));
+    assert_eq!(
+        sunrise_gpui::assets::lookup_custom_asset("icons/PaymentTypeEpsUberweisung.svg"),
+        Some(sunrise_svg)
+    );
+    assert!(
+        sunrise_gpui::assets::lookup_custom_asset("sunrise/icons/silent-typing/keyboard.svg")
+            .is_some(),
+        "silent-typing plugin must dynamically register its own keyboard.svg"
+    );
+    assert!(
+        sunrise_gpui::assets::lookup_custom_asset(
+            "sunrise/icons/silent-typing/keyboard-slash.svg"
+        )
+        .is_some(),
+        "silent-typing plugin must dynamically register its own keyboard-slash.svg"
+    );
+    session
+        .bridge()
+        .register_svg_asset(
+            "silent-typing",
+            "sunrise/test/badge.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>"#.to_vec(),
+        )
+        .expect("register custom svg asset");
+    assert!(sunrise_gpui::assets::lookup_custom_asset("sunrise/test/badge.svg").is_some());
+
+    assert!(
+        sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
+        "SilentTyping plugin must install generic POST /channels/*/typing drop rule on load"
+    );
+    let buttons = session.bridge().gpui().chatbar.list_buttons();
+    let st_btn = buttons
+        .iter()
+        .find(|b| b.id == "silent-typing-toggle")
+        .expect("SilentTyping chatbar button registered");
+    assert_eq!(st_btn.plugin_id, "silent-typing");
+    assert_eq!(st_btn.anchor, sunrise_abi::ChatbarAnchor::LeftOfGift);
+    assert!(st_btn.active);
+    assert_eq!(
+        st_btn.active_svg_asset_path.as_deref(),
+        Some("sunrise/icons/silent-typing/keyboard-slash.svg")
+    );
+
+    session.handle_chatbar_button_click(&st_btn.id, st_btn.handler_id);
+    assert!(
+        !sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
+        "clicking SilentTyping chatbar toggle must switch endpoint rule to pass"
+    );
+    let st_off = session
+        .bridge()
+        .gpui()
+        .chatbar
+        .list_buttons()
+        .into_iter()
+        .find(|b| b.id == "silent-typing-toggle")
+        .expect("button still registered after toggle off");
+    assert!(!st_off.active);
+
+    session.handle_chatbar_button_click(&st_off.id, st_off.handler_id);
+    assert!(sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
+
+    for id in ["message-latency", "message-logger", "platform-indicators"] {
+        session
+            .install_marketplace_plugin(id)
+            .unwrap_or_else(|e| panic!("install {id}: {e}"));
+    }
+
+    let base_ms = 1_730_000_000_000u64;
+    let slow_nonce = snowflake_for_unix_ms(base_ms, 10);
+    let slow_msg_id = snowflake_for_unix_ms(base_ms + 3400, 11);
+    session.process_gateway_event(&GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": slow_msg_id.to_string(),
+            "nonce": slow_nonce.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001",
+            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+            "content": "Latency + logger live mutation test",
+            "timestamp": "2026-12-20T12:00:00.000Z"
+        })
+        .to_string(),
+        seq: Some(1),
+        synthetic: false,
+    });
+    session.process_gateway_event(&GatewayEvent {
+        name: "PRESENCE_UPDATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "user": { "id": "1002" },
+            "guild_id": "2001",
+            "status": "online",
+            "client_status": { "desktop": "online", "mobile": "dnd" }
+        })
+        .to_string(),
+        seq: Some(2),
+        synthetic: false,
+    });
+    session.process_gateway_event(&GatewayEvent {
+        name: "MESSAGE_DELETE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": slow_msg_id.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001"
+        })
+        .to_string(),
+        seq: Some(3),
+        synthetic: false,
+    });
+
+    let gpui = session.bridge().gpui();
+    let time_id = format!("message-time-{slow_msg_id}");
+    let content_id = format!("message-content-{slow_msg_id}");
+    assert!(
+        !gpui.mutations.match_element_id(&time_id).is_empty(),
+        "MessageLatency must register live GUI mutation on {time_id}"
+    );
+    assert!(
+        !gpui.mutations.match_element_id(&content_id).is_empty(),
+        "MessageLogger must register live GUI mutation on {content_id}"
+    );
+    assert!(
+        !gpui.mutations.match_element_id("member-row-1002").is_empty(),
+        "PlatformIndicators must register live GUI mutation on member-row-1002"
+    );
+
+    let host = gpui.splicer.host();
+    let mut div_buf = [0u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE];
+    host.gpui_div_new(&mut div_buf);
+    let applied = gpui.mutations.apply_rules_to_div(
+        &mut div_buf,
+        &time_id,
+        gpui.splicer.as_ref(),
+        &gpui.seams.style_patcher.read(),
+        &gpui.seams.theme_tokens.read(),
+    );
+    assert!(applied >= 1, "GUI mutation must splice child into target Div");
+    assert_eq!(sunrise_gpui::dom_mutations::read_div_children(host.as_ref(), &div_buf).len(), 1);
+    let any_div = host.gpui_div_into_any(&mut div_buf);
+    host.release_any_element(any_div);
+
+    for id in ["message-latency", "message-logger", "platform-indicators"] {
+        assert!(session.uninstall_marketplace_plugin(id).expect("uninstall"));
+    }
+    assert_eq!(session.runtime().js_host().loaded_plugin_ids().len(), 1);
+
+    session.handle_native_settings_action(
+        &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
+            plugin_id: "silent-typing".to_owned(),
+            next_enabled: false,
+        },
+    );
+    assert!(!sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
+    assert!(
+        gpui.chatbar
+            .list_buttons()
+            .iter()
+            .all(|b| b.plugin_id != "silent-typing"),
+        "disabling SilentTyping via native settings must remove its chatbar button"
+    );
+    assert!(
+        sunrise_gpui::assets::lookup_custom_asset("sunrise/icons/silent-typing/keyboard.svg")
+            .is_none(),
+        "disabling SilentTyping must unregister its plugin SVG assets"
+    );
+
+    session.handle_native_settings_action(
+        &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
+            plugin_id: "silent-typing".to_owned(),
+            next_enabled: true,
+        },
+    );
+    assert!(sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
+    assert!(
+        gpui.chatbar
+            .list_buttons()
+            .iter()
+            .any(|b| b.id == "silent-typing-toggle"),
+        "re-enabling SilentTyping via native settings must restore its chatbar button"
+    );
+
+    let pipe_name = format!(r"\\.\pipe\sunrise-qa-test-{}", std::process::id());
+    let mut qa_server = sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None);
+    std::thread::sleep(Duration::from_millis(80));
+    let roundtrip = |req: &str| -> Value {
+        use std::io::{BufRead, BufReader, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+            .expect("open qa test pipe");
+        writeln!(file, "{req}").expect("write qa req");
+        file.flush().expect("flush qa req");
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read qa resp");
+        serde_json::from_str(&line).expect("parse qa resp json")
+    };
+
+    let pong = roundtrip(r#"{"cmd":"ping"}"#);
+    assert_eq!(pong["ok"], true);
+    assert_eq!(pong["data"]["pong"], true);
+
+    let st = roundtrip(r#"{"cmd":"status"}"#);
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["data"]["silent_typing"], true);
+    assert_eq!(st["data"]["plugins_loaded"], 1);
+    assert_eq!(st["data"]["marketplace_count"], 20);
+
+    let mp_list = roundtrip(r#"{"cmd":"marketplace-list"}"#);
+    assert_eq!(mp_list["ok"], true);
+    assert_eq!(mp_list["data"]["count"], 20);
+
+    let tab_mp = roundtrip(r#"{"cmd":"settings-tab","tab":"marketplace"}"#);
+    assert_eq!(tab_mp["ok"], true);
+    assert_eq!(tab_mp["data"]["active_settings_tab"], "marketplace");
+
+    let mp_open = roundtrip(r#"{"cmd":"marketplace-open","id":"clear-urls"}"#);
+    assert_eq!(mp_open["ok"], true);
+    assert_eq!(mp_open["data"]["opened"], true);
+
+    let mp_inst = roundtrip(r#"{"cmd":"marketplace-install","id":"clear-urls"}"#);
+    assert_eq!(mp_inst["ok"], true);
+    assert_eq!(mp_inst["data"]["plugins_loaded"], 2);
+
+    let mp_rep = roundtrip(
+        r#"{"cmd":"marketplace-report","id":"clear-urls","reason":"broken_crashes","details":"qa report"}"#,
+    );
+    assert_eq!(mp_rep["ok"], true);
+    assert_eq!(mp_rep["data"]["pending_reports"], 1);
+
+    let mp_edit_ok = roundtrip(
+        r##"{"cmd":"marketplace-edit","id":"quick-css","description":"Updated local CSS editor","discord_server":"https://discord.gg/sunrise-plugins","readme_markdown":"# QuickCSS\n\n- Updated"}"##,
+    );
+    assert_eq!(mp_edit_ok["ok"], true);
+
+    let mp_edit_bad = roundtrip(
+        r##"{"cmd":"marketplace-edit","id":"quick-css","description":"Bad link","discord_server":"https://evil.example.com/nope","readme_markdown":"# Bad"}"##,
+    );
+    assert_eq!(mp_edit_bad["ok"], false);
+
+    let mp_uninst = roundtrip(r#"{"cmd":"marketplace-uninstall","id":"clear-urls"}"#);
+    assert_eq!(mp_uninst["ok"], true);
+    assert_eq!(mp_uninst["data"]["plugins_loaded"], 1);
+
+    let toggled_off = roundtrip(r#"{"cmd":"toggle-silent-typing"}"#);
+    assert_eq!(toggled_off["ok"], true);
+    assert_eq!(toggled_off["data"]["silent_typing"], false);
+
+    let toggled_on = roundtrip(r#"{"cmd":"toggle-silent-typing"}"#);
+    assert_eq!(toggled_on["ok"], true);
+    assert_eq!(toggled_on["data"]["silent_typing"], true);
+
+    let drawer_on = roundtrip(r#"{"cmd":"toggle-drawer","open":true}"#);
+    assert_eq!(drawer_on["ok"], true);
+    assert_eq!(drawer_on["data"]["drawer_open"], true);
+
+    let closed = roundtrip(r#"{"cmd":"close-overlay"}"#);
+    assert_eq!(closed["ok"], true);
+    assert_eq!(closed["data"]["drawer_open"], false);
+    assert_eq!(closed["data"]["picker_active"], false);
+
+    {
+        let drawer = gpui.drawer.lock();
+        let st_entry = drawer
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "silent-typing")
+            .expect("silent-typing in drawer");
+        let enabled_def = st_entry
+            .settings_defs
+            .iter()
+            .find(|d| d.key == "enabled")
+            .expect("enabled setting def");
+        assert_eq!(enabled_def.option_type, sunrise_abi::SettingOptionType::Boolean);
+        let anchor_def = st_entry
+            .settings_defs
+            .iter()
+            .find(|d| d.key == "buttonAnchor")
+            .expect("buttonAnchor setting def");
+        assert_eq!(anchor_def.option_type, sunrise_abi::SettingOptionType::Select);
+        assert_eq!(anchor_def.choices.len(), 2);
+        assert_eq!(anchor_def.choices[0].value, "left-of-gift");
+        assert_eq!(anchor_def.choices[1].value, "right-of-emoji");
+    }
+
+    let moved = roundtrip(
+        r#"{"cmd":"native-action","action":"update-plugin-setting","id":"silent-typing","key":"buttonAnchor","value_json":"\"right-of-emoji\""}"#,
+    );
+    assert_eq!(moved["ok"], true);
+    let moved_btn = gpui
+        .chatbar
+        .list_buttons()
+        .into_iter()
+        .find(|b| b.id == "silent-typing-toggle")
+        .expect("silent-typing button after anchor change");
+    assert_eq!(moved_btn.anchor, sunrise_abi::ChatbarAnchor::RightOfEmoji);
+
+    session.handle_native_settings_action(
+        &sunrise_gpui::native_settings::NativeSettingsAction::TogglePluginSetting {
+            plugin_id: "silent-typing".to_owned(),
+            key: "enabled".to_owned(),
+            next_value: false,
+        },
+    );
+    assert!(
+        !sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
+        "toggling enabled=false in plugin settings modal must disable typing drop rule"
+    );
+
+    let reset = roundtrip(
+        r#"{"cmd":"native-action","action":"reset-plugin-settings","id":"silent-typing"}"#,
+    );
+    assert_eq!(reset["ok"], true);
+    let reset_btn = gpui
+        .chatbar
+        .list_buttons()
+        .into_iter()
+        .find(|b| b.id == "silent-typing-toggle")
+        .expect("silent-typing button after reset");
+    assert_eq!(reset_btn.anchor, sunrise_abi::ChatbarAnchor::LeftOfGift);
+    assert!(
+        sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
+        "resetting plugin settings must restore enabled=true typing drop rule"
+    );
+
+    let hovered = roundtrip(r#"{"cmd":"post-hover","id":"silent-typing-toggle"}"#);
+    assert_eq!(hovered["ok"], true);
+    assert_eq!(hovered["data"]["direct_hover"], true);
+    assert_eq!(hovered["data"]["hovered_chatbar_button_id"], "silent-typing-toggle");
+    assert_eq!(hovered["data"]["chatbar_anim_active"], true);
+
+    let left = roundtrip(r#"{"cmd":"post-leave"}"#);
+    assert_eq!(left["ok"], true);
+    assert_eq!(left["data"]["chatbar_cleared"], true);
+    assert!(left["data"]["hovered_chatbar_button_id"].is_null());
+
+    let pmodal = roundtrip(r#"{"cmd":"open-plugin-modal","id":"silent-typing"}"#);
+    assert_eq!(pmodal["ok"], true);
+    assert_eq!(pmodal["data"]["opened"], true);
+    assert_eq!(pmodal["data"]["active_plugin_settings_modal_id"], "silent-typing");
+
+    let cmodal = roundtrip(r#"{"cmd":"close-modal"}"#);
+    assert_eq!(cmodal["ok"], true);
+    assert_eq!(cmodal["data"]["closed"], true);
+    assert!(cmodal["data"]["active_modal_id"].is_null());
+
+    let modal_manifest = sunrise_abi::PluginManifest {
+        id: "modal-smoke".to_owned(),
+        name: "Modal Smoke".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Tests custom plugin modal lifecycle".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "modal-smoke.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::UI_SLOTS,
+        subscribed_events: Vec::new(),
+    };
+    let modal_js = r#"
+        export default {
+            id: "modal-smoke",
+            start(ctx) {
+                ctx.slots.onEvent(77, function() {});
+                ctx.gui.openModal(JSON.stringify({
+                    modal_id: "smoke-custom-modal",
+                    plugin_id: "modal-smoke",
+                    title: "Custom Modal",
+                    subtitle: "Wave 5.2 SDK",
+                    size: "md",
+                    body_root: 1,
+                    body_nodes: [{
+                        id: 1,
+                        widget_type: { Text: "Rendered from QuickJS" },
+                        style: {},
+                        children: [],
+                        on_click: null,
+                        on_change: null,
+                        classes: []
+                    }],
+                    footer_root: null,
+                    footer_nodes: [],
+                    on_close: 77
+                }));
+            }
+        };
+    "#;
+    let modal_broker = sunrise_runtime::PermissionBroker::from_manifest(&modal_manifest);
+    session
+        .runtime()
+        .load_js_plugin_with_broker(modal_manifest, modal_broker, modal_js, "modal-smoke.js")
+        .expect("load modal-smoke js plugin");
+    let st_modal = roundtrip(r#"{"cmd":"status"}"#);
+    assert_eq!(st_modal["ok"], true);
+    assert_eq!(st_modal["data"]["active_modal_id"], "smoke-custom-modal");
+    assert_eq!(st_modal["data"]["active_custom_modal_id"], "smoke-custom-modal");
+    assert!(st_modal["data"]["last_spliced_chatbar_angle_deg"].is_i64());
+    assert!(st_modal["data"]["settings_grid_columns"].as_u64().unwrap_or(0) >= 1);
+
+    session
+        .runtime()
+        .unload_plugin("modal-smoke")
+        .expect("unload modal-smoke");
+    assert!(sunrise_gpui::native_settings::active_custom_modal_id().is_none());
+
+    qa_server.stop();
+}

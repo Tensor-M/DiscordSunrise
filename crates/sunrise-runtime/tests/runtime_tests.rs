@@ -1,0 +1,1529 @@
+use parking_lot::Mutex;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Instant;
+use sunrise_abi::ui::{
+    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
+};
+use sunrise_abi::{
+    ActivityRecord, BridgeError, ChannelRecord, CommandDef, CommandOption, CommandOptionType,
+    CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue, GatewayEvent,
+    GatewayInterceptOutcome, GuildRecord, HttpMethod, HydrationLevel, IntrinsicSize, KeybindDef,
+    MemberRecord, MessageEdit, MessageRecord, NoticeRequest, PluginManifest, PluginPermission,
+    PluginSettingDef, PresenceRecord, ReadStateRecord, RelationshipRecord, RestRequest,
+    RestResponse, ScrollPolicy, SettingOptionType, SettingSelectChoice, ShadowStoreReader,
+    SlotCommitBatch, SlotStatus, Snowflake, StyleProps, TemplateDef, TemplateExpr, TypingRecord,
+    UiEvent, UiNode, UiOp, UserRecord, VoiceStateRecord, WidgetType,
+};
+use sunrise_runtime::{
+    ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
+    ExternalFetchHandler, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
+    PermissionBroker, PluginSettingSchema, RuntimeConfig, RuntimeError,
+    SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
+    compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
+    generate_settings_form_from_defs,
+};
+#[cfg(feature = "ts-strip")]
+use sunrise_runtime::{is_ts_strip_enabled, strip_typescript};
+
+struct CountingAlloc;
+
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+struct TestBridge {
+    users: Mutex<BTreeMap<Snowflake, UserRecord>>,
+    messages: Mutex<BTreeMap<Snowflake, MessageRecord>>,
+    deleted: Mutex<BTreeMap<Snowflake, bool>>,
+    meta: Mutex<BTreeMap<(String, Snowflake, String), String>>,
+    kv: Mutex<BTreeMap<(String, String), String>>,
+    secrets: Mutex<BTreeMap<(String, String), String>>,
+    styles: Mutex<BTreeMap<String, CompiledStylesheet>>,
+    templates: Mutex<Vec<TemplateDef>>,
+    batches: Mutex<Vec<SlotCommitBatch>>,
+    commands: Mutex<Vec<CommandDef>>,
+    keybinds: Mutex<Vec<KeybindDef>>,
+    notices: Mutex<Vec<NoticeRequest>>,
+    logs: Mutex<Vec<(String, String, String)>>,
+    replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
+    slot_status_map: Mutex<BTreeMap<String, SlotStatus>>,
+    last_rest: Mutex<Option<RestRequest>>,
+    gui_rules: Mutex<Vec<GuiMutationRule>>,
+    svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
+    context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
+    settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
+    endpoint_rules: Mutex<Vec<EndpointRuleSpec>>,
+}
+
+impl Default for TestBridge {
+    fn default() -> Self {
+        Self {
+            users: Mutex::new(BTreeMap::new()),
+            messages: Mutex::new(BTreeMap::new()),
+            deleted: Mutex::new(BTreeMap::new()),
+            meta: Mutex::new(BTreeMap::new()),
+            kv: Mutex::new(BTreeMap::new()),
+            secrets: Mutex::new(BTreeMap::new()),
+            styles: Mutex::new(BTreeMap::new()),
+            templates: Mutex::new(Vec::new()),
+            batches: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
+            keybinds: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+            replays: Mutex::new(Vec::new()),
+            slot_status_map: Mutex::new(BTreeMap::new()),
+            last_rest: Mutex::new(None),
+            gui_rules: Mutex::new(Vec::new()),
+            svg_assets: Mutex::new(BTreeMap::new()),
+            chatbar_buttons: Mutex::new(Vec::new()),
+            context_menu_items: Mutex::new(Vec::new()),
+            settings_sections: Mutex::new(Vec::new()),
+            endpoint_rules: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ShadowStoreReader for TestBridge {
+    fn get_user(&self, user_id: Snowflake) -> Option<UserRecord> {
+        self.users.lock().get(&user_id).cloned()
+    }
+    fn get_guild(&self, _guild_id: Snowflake) -> Option<GuildRecord> {
+        Some(GuildRecord {
+            id: 1,
+            name: "Sunrise".to_owned(),
+            icon: None,
+            owner_id: 42,
+            member_count: 100,
+            features: Vec::new(),
+            roles: BTreeMap::new(),
+            hydration: HydrationLevel::Full,
+        })
+    }
+    fn get_channel(&self, channel_id: Snowflake) -> Option<ChannelRecord> {
+        Some(ChannelRecord {
+            id: channel_id,
+            guild_id: Some(1),
+            channel_type: 0,
+            name: Some("general".to_owned()),
+            topic: None,
+            position: Some(0),
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+        })
+    }
+    fn get_member(&self, _guild_id: Snowflake, _user_id: Snowflake) -> Option<MemberRecord> {
+        None
+    }
+    fn get_message(&self, message_id: Snowflake) -> Option<MessageRecord> {
+        self.messages.lock().get(&message_id).cloned()
+    }
+    fn get_voice_state(&self, _user_id: Snowflake) -> Option<VoiceStateRecord> {
+        None
+    }
+    fn get_presence(&self, _user_id: Snowflake) -> Option<PresenceRecord> {
+        Some(PresenceRecord {
+            user_id: 42,
+            guild_id: Some(1),
+            status: "online".to_owned(),
+            desktop_status: Some("online".to_owned()),
+            mobile_status: None,
+            web_status: None,
+            activities: vec![ActivityRecord {
+                name: "Rust".to_owned(),
+                activity_type: 0,
+                details: None,
+                state: None,
+                start_ms: None,
+                end_ms: None,
+            }],
+        })
+    }
+    fn get_relationships(&self) -> Vec<RelationshipRecord> {
+        Vec::new()
+    }
+    fn is_message_deleted(&self, message_id: Snowflake) -> bool {
+        self.deleted.lock().get(&message_id).copied().unwrap_or(false)
+    }
+    fn get_message_edits(&self, _message_id: Snowflake) -> Vec<MessageEdit> {
+        Vec::new()
+    }
+    fn current_user_id(&self) -> Option<Snowflake> {
+        Some(42)
+    }
+    fn get_read_state(&self, _channel_id: Snowflake) -> Option<ReadStateRecord> {
+        None
+    }
+    fn get_typing(&self, _channel_id: Snowflake) -> Vec<TypingRecord> {
+        Vec::new()
+    }
+}
+
+impl sunrise_abi::MetaStore for TestBridge {
+    fn get_meta(&self, scope: &str, id: Snowflake, key: &str) -> Option<String> {
+        self.meta
+            .lock()
+            .get(&(scope.to_owned(), id, key.to_owned()))
+            .cloned()
+    }
+    fn set_meta(&self, scope: &str, id: Snowflake, key: &str, value_json: &str) -> Result<(), BridgeError> {
+        self.meta
+            .lock()
+            .insert((scope.to_owned(), id, key.to_owned()), value_json.to_owned());
+        Ok(())
+    }
+    fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) -> Result<(), BridgeError> {
+        self.meta
+            .lock()
+            .remove(&(scope.to_owned(), id, key.to_owned()));
+        Ok(())
+    }
+    fn snapshot_meta(&self, scope: &str, id: Snowflake) -> BTreeMap<String, String> {
+        self.meta
+            .lock()
+            .iter()
+            .filter(|((s, i, _), _)| s == scope && *i == id)
+            .map(|((_, _, k), v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+impl sunrise_abi::SlotCommitSink for TestBridge {
+    fn commit_slot_batch(&self, batch: SlotCommitBatch) -> Result<(), BridgeError> {
+        self.batches.lock().push(batch);
+        Ok(())
+    }
+    fn mount_template(&self, template: TemplateDef) -> Result<(), BridgeError> {
+        self.templates.lock().push(template);
+        Ok(())
+    }
+    fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.templates.lock().retain(|t| t.plugin_id != plugin_id);
+        self.batches.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn slot_status(&self, slot_id: &str) -> SlotStatus {
+        self.slot_status_map
+            .lock()
+            .get(slot_id)
+            .copied()
+            .unwrap_or(SlotStatus::ActiveNative)
+    }
+    fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
+        let mut g = self.gui_rules.lock();
+        g.retain(|r| !(r.plugin_id == rule.plugin_id && r.rule_id == rule.rule_id));
+        g.push(rule);
+        Ok(())
+    }
+    fn remove_gui_mutation(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
+        self.gui_rules
+            .lock()
+            .retain(|r| !(r.plugin_id == plugin_id && r.rule_id == rule_id));
+        Ok(())
+    }
+    fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.gui_rules.lock().retain(|r| r.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn register_svg_asset(
+        &self,
+        plugin_id: &str,
+        asset_path: &str,
+        svg_bytes: Vec<u8>,
+    ) -> Result<(), BridgeError> {
+        self.svg_assets
+            .lock()
+            .insert((plugin_id.to_owned(), asset_path.to_owned()), svg_bytes);
+        Ok(())
+    }
+    fn unregister_plugin_svg_assets(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.svg_assets.lock().retain(|(p, _), _| p != plugin_id);
+        Ok(())
+    }
+    fn upsert_chatbar_button(&self, button: ChatbarButtonSpec) -> Result<(), BridgeError> {
+        let mut g = self.chatbar_buttons.lock();
+        g.retain(|b| !(b.plugin_id == button.plugin_id && b.button_id == button.button_id));
+        g.push(button);
+        Ok(())
+    }
+    fn remove_chatbar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        self.chatbar_buttons
+            .lock()
+            .retain(|b| !(b.plugin_id == plugin_id && b.button_id == button_id));
+        Ok(())
+    }
+    fn clear_plugin_chatbar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.chatbar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn add_context_menu_item(&self, item: ContextMenuItemSpec) -> Result<(), BridgeError> {
+        self.context_menu_items.lock().push(item);
+        Ok(())
+    }
+    fn clear_plugin_context_menu_items(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.context_menu_items.lock().retain(|i| i.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn register_settings_section(
+        &self,
+        section: PluginSettingsSectionSpec,
+    ) -> Result<(), BridgeError> {
+        self.settings_sections.lock().push(section);
+        Ok(())
+    }
+    fn clear_plugin_settings_sections(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.settings_sections.lock().retain(|s| s.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn upsert_endpoint_rule(&self, rule: EndpointRuleSpec) -> Result<(), BridgeError> {
+        let mut g = self.endpoint_rules.lock();
+        g.retain(|r| !(r.plugin_id == rule.plugin_id && r.rule_id == rule.rule_id));
+        g.push(rule);
+        Ok(())
+    }
+    fn remove_endpoint_rule(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
+        self.endpoint_rules
+            .lock()
+            .retain(|r| !(r.plugin_id == plugin_id && r.rule_id == rule_id));
+        Ok(())
+    }
+    fn clear_plugin_endpoint_rules(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.endpoint_rules
+            .lock()
+            .retain(|r| r.plugin_id != plugin_id);
+        Ok(())
+    }
+}
+
+impl sunrise_abi::StylesheetRegistry for TestBridge {
+    fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
+        self.styles.lock().insert(sheet.id.clone(), sheet);
+        Ok(())
+    }
+    fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
+        self.styles.lock().remove(stylesheet_id);
+        Ok(())
+    }
+    fn set_stylesheet_enabled(&self, _stylesheet_id: &str, _enabled: bool) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn list_stylesheet_ids(&self) -> Vec<String> {
+        self.styles.lock().keys().cloned().collect()
+    }
+}
+
+impl sunrise_abi::StorageProvider for TestBridge {
+    fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<String>, BridgeError> {
+        Ok(self.kv.lock().get(&(namespace.to_owned(), key.to_owned())).cloned())
+    }
+    fn kv_set(&self, namespace: &str, key: &str, value_json: &str, _ttl_secs: Option<u64>) -> Result<(), BridgeError> {
+        self.kv
+            .lock()
+            .insert((namespace.to_owned(), key.to_owned()), value_json.to_owned());
+        Ok(())
+    }
+    fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), BridgeError> {
+        self.kv.lock().remove(&(namespace.to_owned(), key.to_owned()));
+        Ok(())
+    }
+    fn kv_list_keys(&self, namespace: &str, prefix: &str) -> Result<Vec<String>, BridgeError> {
+        Ok(self
+            .kv
+            .lock()
+            .keys()
+            .filter(|(ns, k)| ns == namespace && k.starts_with(prefix))
+            .map(|(_, k)| k.clone())
+            .collect())
+    }
+    fn kv_bytes_used(&self, namespace: &str) -> Result<u64, BridgeError> {
+        Ok(self
+            .kv
+            .lock()
+            .iter()
+            .filter(|((ns, _), _)| ns == namespace)
+            .map(|((_, k), v)| (k.len() + v.len()) as u64)
+            .sum())
+    }
+    fn config_get(&self, _plugin_id: &str) -> Result<Option<String>, BridgeError> {
+        Ok(None)
+    }
+    fn config_set(&self, _plugin_id: &str, _config_json: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn secret_get(&self, namespace: &str, key: &str) -> Result<Option<String>, BridgeError> {
+        Ok(self
+            .secrets
+            .lock()
+            .get(&(namespace.to_owned(), key.to_owned()))
+            .cloned())
+    }
+    fn secret_set(&self, namespace: &str, key: &str, value: &str) -> Result<(), BridgeError> {
+        self.secrets
+            .lock()
+            .insert((namespace.to_owned(), key.to_owned()), value.to_owned());
+        Ok(())
+    }
+    fn secret_delete(&self, namespace: &str, key: &str) -> Result<(), BridgeError> {
+        self.secrets
+            .lock()
+            .remove(&(namespace.to_owned(), key.to_owned()));
+        Ok(())
+    }
+}
+
+impl sunrise_abi::RestDispatcher for TestBridge {
+    fn dispatch_rest(&self, _plugin_id: &str, request: RestRequest) -> Result<RestResponse, BridgeError> {
+        *self.last_rest.lock() = Some(request.clone());
+        Ok(RestResponse {
+            status: 200,
+            headers: BTreeMap::from([
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("set-cookie".to_owned(), "secret=1".to_owned()),
+            ]),
+            body: format!("{{\"path\":\"{}\"}}", request.path),
+        })
+    }
+}
+
+impl sunrise_abi::ActionKeybindRegistry for TestBridge {
+    fn register_keybind(&self, keybind: KeybindDef) -> Result<(), BridgeError> {
+        self.keybinds.lock().push(keybind);
+        Ok(())
+    }
+    fn unregister_plugin_keybinds(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.keybinds.lock().retain(|k| k.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn register_command(&self, command: CommandDef) -> Result<(), BridgeError> {
+        self.commands.lock().push(command);
+        Ok(())
+    }
+    fn unregister_plugin_commands(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.commands.lock().retain(|c| c.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn list_commands(&self) -> Vec<CommandDef> {
+        self.commands.lock().clone()
+    }
+}
+
+impl sunrise_abi::SyntheticGatewayInjector for TestBridge {
+    fn enqueue_synthetic_dispatch(&self, request: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> {
+        self.replays.lock().push(request);
+        Ok(())
+    }
+}
+
+impl sunrise_abi::PluginNotifier for TestBridge {
+    fn log_plugin(&self, plugin_id: &str, level: &str, message: &str) {
+        self.logs
+            .lock()
+            .push((plugin_id.to_owned(), level.to_owned(), message.to_owned()));
+    }
+    fn show_notice(&self, notice: NoticeRequest) {
+        self.notices.lock().push(notice);
+    }
+}
+
+struct StubFetcher;
+
+impl ExternalFetchHandler for StubFetcher {
+    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>) -> Result<String, RuntimeError> {
+        Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}"))
+    }
+}
+
+fn manifest(id: &str, builtin: bool, permissions: PluginPermission) -> PluginManifest {
+    PluginManifest {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "test plugin".to_owned(),
+        authors: vec!["dev".to_owned()],
+        entry: "index.js".to_owned(),
+        builtin,
+        is_wasm: false,
+        permissions,
+        subscribed_events: vec!["*".to_owned()],
+    }
+}
+
+fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_runtime::IpcFrame>>>) {
+    let bridge = Arc::new(TestBridge::default());
+    bridge.users.lock().insert(
+        42,
+        UserRecord {
+            id: 42,
+            username: "tensor".to_owned(),
+            discriminator: "0001".to_owned(),
+            global_name: Some("Tensor".to_owned()),
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    let (rpc, frames) = IpcRpcClient::mock();
+    let rpc = Arc::new(rpc);
+    rpc.connect("1234567890").expect("mock rpc connect");
+    let runtime = SunriseRuntime::new(
+        RuntimeConfig::default(),
+        bridge.clone(),
+        rpc,
+        Some(Arc::new(StubFetcher)),
+    )
+    .expect("runtime init");
+    (runtime, bridge, frames)
+}
+
+#[test]
+fn quickjs_full_host_surface_and_esm_virtual_module() {
+    let (runtime, bridge, frames) = make_runtime();
+    assert!(!runtime.wasm_host().is_initialized());
+
+    runtime.js_host().register_virtual_module(
+        "@sunrise/sdk",
+        "export function definePlugin(def) { return def; }",
+    );
+
+    let src = r#"
+import { definePlugin } from "@sunrise/sdk";
+export default definePlugin({
+    id: "latency-js",
+    name: "LatencyJS",
+    start(ctx) {
+        const caps = ctx.host.capabilities();
+        ctx.log("info", "caps:" + caps.length);
+        const u = JSON.parse(ctx.store.getUser("42"));
+        ctx.meta.set("", "9001", "latencyMs", "2450");
+        ctx.meta.set("", "9001", "user", JSON.stringify(u.username));
+        ctx.storage.set("seen", "true");
+        ctx.secrets.set("apiKey", "tok-123");
+        ctx.styles.add("lat-css", "--text-normal: #ffffff;", 1);
+        ctx.keybinds.register(JSON.stringify({
+            action_id: "lat.toggle",
+            plugin_id: "",
+            label: "Toggle Latency",
+            shortcut: "Ctrl+Shift+L"
+        }));
+        ctx.rpc.setActivity(JSON.stringify({
+            details: "Testing",
+            state: "Sunrise"
+        }));
+        ctx.notices.show("success", "loaded", 2000);
+        ctx.slots.mountTemplate(JSON.stringify({
+            plugin_id: "",
+            slot_id: "message.time",
+            when_expr: { Gte: [{ Meta: "latencyMs" }, { Const: { Int: 1000 } }] },
+            badge_text: { FormatDecimal: { value: { Div: [{ Meta: "latencyMs" }, { Const: { Float: 1000.0 } }] }, precision: 1, suffix: "s" } },
+            fg_expr: null,
+            bg_expr: null,
+            classes: ["latency"],
+            style: {},
+            on_click: null
+        }));
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "",
+            name: "ping",
+            description: "check latency",
+            options: [{ name: "label", description: "tag", option_type: "String", required: false }]
+        }), function(invJson) {
+            const inv = JSON.parse(invJson);
+            const args = JSON.parse(inv.args_json);
+            return JSON.stringify({ ok: true, reply_text: "pong:" + (args.label || "default"), send_content: null });
+        });
+        ctx.gateway.on("MESSAGE_CREATE", function(evtJson) {
+            const evt = JSON.parse(evtJson);
+            if (evt.payload_json.indexOf("DROPME") !== -1) {
+                return JSON.stringify("Drop");
+            }
+            if (evt.payload_json.indexOf("OLD") !== -1) {
+                return JSON.stringify({ MutateJson: evt.payload_json.replace("OLD", "NEW") });
+            }
+            return JSON.stringify("Pass");
+        });
+        ctx.rest.onRequest(function(reqJson) {
+            const req = JSON.parse(reqJson);
+            if (req.path.indexOf("/typing") !== -1) return false;
+            return null;
+        });
+        const restResp = JSON.parse(ctx.rest.send("GET", "/users/@me", "{}", null));
+        ctx.storage.set("lastRest", JSON.stringify(restResp));
+        ctx.gateway.replay("MESSAGE_UPDATE", "{\"id\":\"9001\"}");
+    }
+});
+"#;
+
+    let broker = PermissionBroker::from_scopes(
+        "latency-js",
+        &[
+            "store:read",
+            "gateway:mutate",
+            "gateway:replay",
+            "rest:send",
+            "rest:intercept",
+            "ui:slots",
+            "styles:write",
+            "storage:kv",
+            "storage:secrets",
+            "commands",
+            "keybinds",
+            "local:ipc",
+        ],
+    )
+    .expect("broker");
+
+    runtime
+        .load_js_plugin_with_broker(
+            manifest("latency-js", true, broker.permissions()),
+            broker,
+            src,
+            "latency.js",
+        )
+        .expect("load esm plugin");
+
+    assert!(!runtime.wasm_host().is_initialized());
+    assert_eq!(bridge.kv.lock().get(&("latency-js".to_owned(), "seen".to_owned())).map(String::as_str), Some("true"));
+    assert_eq!(bridge.secrets.lock().get(&("latency-js".to_owned(), "apiKey".to_owned())).map(String::as_str), Some("tok-123"));
+    assert!(bridge.styles.lock().contains_key("lat-css"));
+    assert_eq!(bridge.keybinds.lock().len(), 1);
+    assert_eq!(bridge.notices.lock().len(), 1);
+    assert_eq!(bridge.replays.lock().len(), 1);
+    assert!(frames.lock().len() >= 2);
+    assert_eq!(frames.lock()[0].opcode, IPC_OP_HANDSHAKE);
+    assert_eq!(frames.lock()[1].opcode, IPC_OP_FRAME);
+
+    let last_rest_json = bridge.kv.lock().get(&("latency-js".to_owned(), "lastRest".to_owned())).cloned().expect("rest saved");
+    assert!(!last_rest_json.contains("set-cookie"));
+
+    let evaluated = runtime.slots().evaluate_slot("message.time", 9001, Some(bridge.as_ref()));
+    assert_eq!(evaluated.len(), 1);
+    match &evaluated[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "2.5s"),
+        _ => panic!("expected template result"),
+    }
+
+    let drop_out = runtime
+        .dispatch_gateway_event(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: "{\"content\":\"DROPME\"}".to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        })
+        .expect("gw drop");
+    assert_eq!(drop_out, GatewayInterceptOutcome::Drop);
+
+    let mut_out = runtime
+        .dispatch_gateway_event(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: "{\"content\":\"OLD\"}".to_owned(),
+            seq: Some(2),
+            synthetic: false,
+        })
+        .expect("gw mutate");
+    assert_eq!(mut_out, GatewayInterceptOutcome::MutateJson("{\"content\":\"NEW\"}".to_owned()));
+
+    let typing_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/123/typing".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(runtime.dispatch_rest_request(&typing_req).expect("rest intercept").is_none());
+
+    let cmd_out = runtime
+        .execute_command("/ping fast", Some(10), Some(1))
+        .expect("cmd exec")
+        .expect("cmd matched");
+    assert!(cmd_out.ok);
+    assert_eq!(cmd_out.reply_text.as_deref(), Some("pong:fast"));
+}
+
+#[test]
+fn quickjs_watchdog_interrupts_infinite_loop() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
+    let started = Instant::now();
+    let err = runtime
+        .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
+        .expect_err("infinite loop must time out");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
+    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+}
+
+#[test]
+fn quickjs_third_party_enforces_16mb_memory_limit() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = r#"
+globalThis.__sunrise_register({
+    start() {
+        const chunks = [];
+        for (let i = 0; i < 64; i++) {
+            chunks.push(new ArrayBuffer(1024 * 1024));
+        }
+    }
+});
+"#;
+    let err = runtime
+        .load_js_plugin(manifest("mem-hog", false, PluginPermission::empty()), src, "hog.js")
+        .expect_err("memory hog must fail");
+    assert!(
+        matches!(err, RuntimeError::MemoryLimitExceeded { limit_bytes } if limit_bytes == 16 * 1024 * 1024),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn quickjs_atomic_hot_reload_and_rollback() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let v1 = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.styles.add("hr-style", "--accent: #111111;", 1);
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "",
+            name: "hr",
+            description: "hot reload test",
+            options: []
+        }), function() {
+            return JSON.stringify({ ok: true, reply_text: "v1", send_content: null });
+        });
+    }
+});
+"#;
+    let perms = PluginPermission::STYLESHEETS | PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime
+        .load_js_plugin(manifest("hr-plugin", true, perms), v1, "index.js")
+        .expect("load v1");
+
+    let syntax_err = runtime.reload_js_plugin("hr-plugin", "function broken( {{{", "index.js");
+    assert!(syntax_err.is_err());
+    assert_eq!(
+        runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
+        Some("v1")
+    );
+    assert!(bridge.styles.lock().contains_key("hr-style"));
+
+    let runtime_throw_v2 = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.styles.add("leaked-v2-style", "--accent: #ff0000;", 1);
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "",
+            name: "hr",
+            description: "broken v2",
+            options: []
+        }), function() {
+            return JSON.stringify({ ok: true, reply_text: "v2-broken", send_content: null });
+        });
+        throw new Error("boom during start");
+    }
+});
+"#;
+    assert!(runtime.reload_js_plugin("hr-plugin", runtime_throw_v2, "index.js").is_err());
+    assert!(!bridge.styles.lock().contains_key("leaked-v2-style"));
+    assert_eq!(
+        runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
+        Some("v1")
+    );
+
+    let v2_ok = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.styles.add("hr-style-v2", "--accent: #222222;", 1);
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "",
+            name: "hr",
+            description: "hot reload v2",
+            options: []
+        }), function() {
+            return JSON.stringify({ ok: true, reply_text: "v2", send_content: null });
+        });
+    }
+});
+"#;
+    let reload_dur = runtime.reload_js_plugin("hr-plugin", v2_ok, "index.js").expect("reload v2");
+    assert!(reload_dur.as_millis() < 250, "reload unexpectedly slow: {reload_dur:?}");
+    assert!(!bridge.styles.lock().contains_key("hr-style"));
+    assert!(bridge.styles.lock().contains_key("hr-style-v2"));
+    assert_eq!(
+        runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
+        Some("v2")
+    );
+    let statuses = runtime.js_statuses();
+    let st = statuses.iter().find(|s| s.id == "hr-plugin").expect("status");
+    assert_eq!(st.reload_count, 1);
+    assert!(st.last_error.is_none());
+}
+
+#[cfg(feature = "ts-strip")]
+#[test]
+fn ts_strip_executes_typescript_and_tsx_in_quickjs() {
+    assert!(is_ts_strip_enabled());
+    let (runtime, bridge, _frames) = make_runtime();
+    let ts_src = r#"
+interface LatencyConfig {
+    thresholdMs: number;
+}
+function formatMs(ms: number, cfg: LatencyConfig): string {
+    return ms >= cfg.thresholdMs ? (ms / 1000).toFixed(1) + "s" : "fast";
+}
+const cfg: LatencyConfig = { thresholdMs: 1000 } as const;
+globalThis.__sunrise_register({
+    start(ctx: { storage: { set: (k: string, v: string) => void } }): void {
+        const result: string = formatMs(2300, cfg);
+        ctx.storage.set("tsResult", JSON.stringify(result));
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(manifest("ts-plugin", true, PluginPermission::STORAGE_KV), ts_src, "plugin.ts")
+        .expect("load ts plugin");
+    assert_eq!(
+        bridge.kv.lock().get(&("ts-plugin".to_owned(), "tsResult".to_owned())).map(String::as_str),
+        Some("\"2.3s\"")
+    );
+
+    let stripped_tsx = strip_typescript("const view: unknown = <Badge text=\"ok\" />;", "comp.tsx")
+        .expect("strip tsx");
+    assert!(stripped_tsx.contains("h(Badge"));
+    assert!(!stripped_tsx.contains(": unknown"));
+}
+
+#[test]
+fn template_expr_benchmark_and_zero_alloc_on_false() {
+    let meta = Arc::new(sunrise_runtime::FastMetaStore::new());
+    let def = TemplateDef {
+        plugin_id: "message-latency".to_owned(),
+        slot_id: "message.time".to_owned(),
+        when_expr: Some(TemplateExpr::Gte(
+            Box::new(TemplateExpr::Meta("latencyMs".to_owned())),
+            Box::new(TemplateExpr::Mul(
+                Box::new(TemplateExpr::Setting("thresholdSec".to_owned())),
+                Box::new(TemplateExpr::Const(ExprValue::Float(1000.0))),
+            )),
+        )),
+        badge_text: Some(TemplateExpr::FormatDecimal {
+            value: Box::new(TemplateExpr::Div(
+                Box::new(TemplateExpr::Meta("latencyMs".to_owned())),
+                Box::new(TemplateExpr::Const(ExprValue::Float(1000.0))),
+            )),
+            precision: 1,
+            suffix: "s".to_owned(),
+        }),
+        fg_expr: Some(TemplateExpr::Setting("badgeColor".to_owned())),
+        bg_expr: None,
+        classes: vec!["latency".to_owned()],
+        style: StyleProps::default(),
+        on_click: None,
+    };
+
+    meta.set_setting_value("message-latency", "thresholdSec", ExprValue::Float(2.0));
+    meta.set_setting_value(
+        "message-latency",
+        "badgeColor",
+        ExprValue::Str("#aabbcc".to_owned()),
+    );
+    meta.set_meta_value("message-latency", 1001, "latencyMs", ExprValue::Int(450));
+    meta.set_meta_value("message-latency", 1002, "latencyMs", ExprValue::Int(3400));
+
+    let compiled = meta.compile_template(&def);
+    let mut scratch = TemplateScratch::default();
+
+    let before_false = THREAD_ALLOC_COUNT.with(Cell::get);
+    let matched_false = meta.eval_template_into_with_locks(&compiled, 1001, None, &mut scratch);
+    let after_false = THREAD_ALLOC_COUNT.with(Cell::get);
+    assert!(!matched_false);
+    assert_eq!(before_false, after_false, "expected zero heap alloc when when_expr is false");
+
+    let matched_true = meta.eval_template_into_with_locks(&compiled, 1002, None, &mut scratch);
+    assert!(matched_true);
+    assert_eq!(scratch.text, "3.4s");
+    assert_eq!(scratch.fg, "#aabbcc");
+
+    let iters = 100_000u64;
+    let start = Instant::now();
+    let mut hits = 0u64;
+    for i in 0..iters {
+        let target = if i & 1 == 0 { 1001 } else { 1002 };
+        if meta.eval_template_into_with_locks(&compiled, target, None, &mut scratch) {
+            hits += 1;
+        }
+    }
+    let elapsed_ns = start.elapsed().as_nanos() as f64;
+    let ns_per_row = elapsed_ns / iters as f64;
+    println!("template_expr_ns_per_row={ns_per_row:.2}");
+    assert_eq!(hits, iters / 2);
+    let ceiling_ns = if cfg!(debug_assertions) { 5000.0 } else { 200.0 };
+    assert!(
+        ns_per_row < ceiling_ns,
+        "template eval too slow: {ns_per_row:.2} ns/row (ceiling {ceiling_ns:.0})"
+    );
+}
+
+#[test]
+fn slot_evaluator_ops_lru_256_eviction_and_handler_dispatch() {
+    let meta = Arc::new(sunrise_runtime::FastMetaStore::new());
+    let slots = SlotEvaluator::new(meta);
+
+    let root = UiNode {
+        id: 1,
+        widget_type: WidgetType::Row,
+        style: StyleProps::default(),
+        classes: vec!["root".to_owned()],
+        on_click: None,
+        on_change: None,
+        children: vec![2],
+    };
+    let btn = UiNode {
+        id: 2,
+        widget_type: WidgetType::Button {
+            label: "Open".to_owned(),
+            variant: "primary".to_owned(),
+            disabled: false,
+        },
+        style: StyleProps::default(),
+        classes: vec!["btn".to_owned()],
+        on_click: Some(1001),
+        on_change: None,
+        children: Vec::new(),
+    };
+
+    slots
+        .commit_ops(SlotCommitBatch {
+            plugin_id: "p1".to_owned(),
+            slot_id: "message.accessory".to_owned(),
+            target_id: 1,
+            ops: vec![
+                UiOp::ReplaceTree {
+                    root: Some(1),
+                    nodes: vec![root],
+                },
+                UiOp::UpsertNode(btn),
+                UiOp::PatchStyle {
+                    id: 2,
+                    style: StyleProps {
+                        gap: Some(6.0),
+                        width: Some(80.0),
+                        ..StyleProps::default()
+                    },
+                },
+                UiOp::SetChildren {
+                    id: 1,
+                    children: vec![2],
+                },
+            ],
+            intrinsic_size: IntrinsicSize {
+                width: Some(120.0),
+                height: Some(24.0),
+                min_height: Some(20.0),
+            },
+            scroll_policy: ScrollPolicy::AnchorBelow,
+        })
+        .expect("commit ops row 1");
+
+    let gutters = slots.gutter_reservations("message.accessory", 1);
+    assert_eq!(gutters.len(), 1);
+    assert_eq!(gutters[0].intrinsic_size.height, Some(24.0));
+    assert_eq!(gutters[0].scroll_policy, ScrollPolicy::AnchorBelow);
+
+    let arena1 = slots.get_arena("message.accessory", 1, "p1").expect("row 1 present");
+    assert_eq!(arena1.nodes.get(&2).unwrap().style.width, Some(80.0));
+
+    for target_id in 2..=300u64 {
+        if target_id == 250 {
+            let _ = slots.get_arena("message.accessory", 1, "p1");
+        }
+        let handler_id = 1000 + target_id as u32;
+        slots
+            .commit_ops(SlotCommitBatch {
+                plugin_id: "p1".to_owned(),
+                slot_id: "message.accessory".to_owned(),
+                target_id,
+                ops: vec![UiOp::ReplaceTree {
+                    root: Some(1),
+                    nodes: vec![UiNode {
+                        id: 1,
+                        widget_type: WidgetType::Badge(format!("row-{target_id}")),
+                        style: StyleProps::default(),
+                        classes: Vec::new(),
+                        on_click: Some(handler_id),
+                        on_change: None,
+                        children: Vec::new(),
+                    }],
+                }],
+                intrinsic_size: IntrinsicSize::default(),
+                scroll_policy: ScrollPolicy::Reserve,
+            })
+            .expect("commit row");
+    }
+
+    assert_eq!(slots.cached_row_count(), 256);
+    assert_eq!(slots.eviction_count(), 44);
+    assert!(slots.get_arena("message.accessory", 1, "p1").is_some());
+    assert!(slots.get_arena("message.accessory", 2, "p1").is_none());
+
+    assert!(!slots.dispatch_ui_event("p1", 1002, UiEvent::Click).expect("evicted handler"));
+    assert_eq!(slots.dropped_stale_events(), 1);
+    assert!(slots.dispatch_ui_event("p1", 1300, UiEvent::Click).expect("live handler"));
+    let received = slots.try_recv_ui_event().expect("queued event");
+    assert_eq!(received.target_id, 300);
+    assert_eq!(received.handler_id, 1300);
+
+    slots
+        .commit_ops(SlotCommitBatch {
+            plugin_id: "p1".to_owned(),
+            slot_id: "message.accessory".to_owned(),
+            target_id: 300,
+            ops: vec![UiOp::RemoveNode(1)],
+            intrinsic_size: IntrinsicSize::default(),
+            scroll_policy: ScrollPolicy::Reserve,
+        })
+        .expect("remove node");
+    assert!(slots.get_arena("message.accessory", 300, "p1").unwrap().root.is_none());
+}
+
+#[test]
+fn wasmtime_lazy_init_resource_limiter_epoch_trap_and_cache_key() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = RuntimeConfig {
+        js: JsHostConfig::default(),
+        wasm: WasmHostConfig {
+            cache_dir: Some(tmp.path().to_path_buf()),
+            epoch_tick_ms: 10,
+            epoch_deadline_ticks: 5,
+            store_memory_limit_bytes: 32 * 1024 * 1024,
+            ..WasmHostConfig::default()
+        },
+    };
+    let bridge = Arc::new(TestBridge::default());
+    let (rpc, _frames) = IpcRpcClient::mock();
+    let runtime = SunriseRuntime::new(cfg, bridge, Arc::new(rpc), None).expect("rt");
+
+    assert!(!runtime.wasm_host().is_initialized());
+    let k1 = compute_aot_cache_key(b"abc");
+    let k2 = compute_aot_cache_key(b"abc");
+    let k3 = compute_aot_cache_key(b"abd");
+    assert_eq!(k1, k2);
+    assert_ne!(k1, k3);
+    assert_eq!(k1.len(), 64);
+
+    let add_one_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x0b, 0x01, 0x07, b'a', b'd', b'd', b'_', b'o', b'n', b'e', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x0b,
+    ];
+    let result = runtime
+        .wasm_host()
+        .execute_core_wasm_i32_check(add_one_wasm, "add_one", 41)
+        .expect("run add_one wasm");
+    assert!(runtime.wasm_host().is_initialized());
+    assert_eq!(result, 42);
+
+    let mem_grow_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x07, 0x08, 0x01, 0x04, b'b', b'o', b'o', b'm', 0x00, 0x00,
+        0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0xd8, 0x04, 0x40, 0x00, 0x1a, 0x0b,
+    ];
+    let mem_err = runtime
+        .wasm_host()
+        .execute_core_wasm_sandbox_check(mem_grow_wasm, "boom")
+        .expect_err("grow over 32mb must trap");
+    assert!(matches!(mem_err, RuntimeError::Wasm(_)), "got {mem_err:?}");
+
+    let infinite_loop_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x08, 0x01, 0x04, b's', b'p', b'i', b'n', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+    ];
+    let started = Instant::now();
+    let loop_err = runtime
+        .wasm_host()
+        .execute_core_wasm_sandbox_check(infinite_loop_wasm, "spin")
+        .expect_err("epoch interruption must trap loop");
+    assert!(matches!(loop_err, RuntimeError::Wasm(_)), "got {loop_err:?}");
+    assert!(started.elapsed().as_millis() < 2000);
+}
+
+#[test]
+fn permission_broker_blocks_undeclared_scopes_and_runtime_calls() {
+    let broker = PermissionBroker::from_scopes(
+        "restricted",
+        &["rest:read", "network:translate.kagi.com"],
+    )
+    .expect("broker");
+
+    assert!(broker.check_scope("rest:read").is_ok());
+    assert!(broker.check_scope("rest:write").is_err());
+    assert!(broker.check_scope("network:translate.kagi.com").is_ok());
+    assert!(broker.check_scope("network:evil.example").is_err());
+    assert!(broker.check_network_url("https://translate.kagi.com/v1/t").is_ok());
+    assert!(broker.check_network_url("https://evil.example/exfil").is_err());
+    assert!(broker.check_network_url("https://user:pass@translate.kagi.com/").is_err());
+
+    let get_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/users/@me".to_owned(),
+        headers: BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ]),
+        body: None,
+    };
+    let checked = broker.check_rest_request(&get_req).expect("get allowed");
+    assert!(!checked.headers.contains_key("Authorization"));
+
+    let post_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/1/messages".to_owned(),
+        headers: BTreeMap::new(),
+        body: Some("{}".to_owned()),
+    };
+    assert!(broker.check_rest_request(&post_req).is_err());
+
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.secrets.get("any");
+    }
+});
+"#;
+    let err = runtime
+        .load_js_plugin_with_broker(
+            manifest("restricted", true, broker.permissions()),
+            broker,
+            src,
+            "restricted.js",
+        )
+        .expect_err("secrets call must be denied");
+    assert!(err.to_string().contains("permission denied"), "got {err}");
+}
+
+#[test]
+fn settings_form_generator_commands_and_mock_ipc_rpc() {
+    let defs = vec![
+        PluginSettingDef {
+            key: "enabled".to_owned(),
+            label: "Enabled".to_owned(),
+            description: "Toggle feature".to_owned(),
+            option_type: SettingOptionType::Boolean,
+            default_json: "true".to_owned(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        },
+        PluginSettingDef {
+            key: "threshold".to_owned(),
+            label: "Threshold".to_owned(),
+            description: "Seconds".to_owned(),
+            option_type: SettingOptionType::Slider,
+            default_json: "2.5".to_owned(),
+            choices: Vec::new(),
+            min: Some(0.5),
+            max: Some(10.0),
+            step: Some(0.5),
+            restart_needed: false,
+        },
+        PluginSettingDef {
+            key: "mode".to_owned(),
+            label: "Mode".to_owned(),
+            description: "Style".to_owned(),
+            option_type: SettingOptionType::Select,
+            default_json: "\"compact\"".to_owned(),
+            choices: vec![
+                SettingSelectChoice { label: "Compact".to_owned(), value: "compact".to_owned() },
+                SettingSelectChoice { label: "Full".to_owned(), value: "full".to_owned() },
+            ],
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        },
+        PluginSettingDef {
+            key: "accent".to_owned(),
+            label: "Accent".to_owned(),
+            description: "Hex color".to_owned(),
+            option_type: SettingOptionType::Color,
+            default_json: "\"#5865f2\"".to_owned(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        },
+    ];
+    let form_from_defs = generate_settings_form_from_defs("demo", &defs, &BTreeMap::new(), 100);
+    assert_eq!(form_from_defs.bindings.len(), 4);
+    let (k, v) = form_from_defs.apply_event(100, &UiEvent::Toggle(false)).unwrap();
+    assert_eq!((k.as_str(), v.as_str()), ("enabled", "false"));
+    let (k2, v2) = form_from_defs.apply_event(101, &UiEvent::Slider(4.0)).unwrap();
+    assert_eq!((k2.as_str(), v2.as_str()), ("threshold", "4.0"));
+
+    let mut schemas: Vec<PluginSettingSchema> = defs.iter().map(PluginSettingSchema::from).collect();
+    schemas.push(PluginSettingSchema {
+        key: "prefix".to_owned(),
+        label: "Prefix".to_owned(),
+        description: "".to_owned(),
+        option_type: ExtendedOptionType::String,
+        default_json: "\"!\"".to_owned(),
+        choices: Vec::new(),
+        min: None,
+        max: None,
+        step: None,
+        restart_needed: false,
+    });
+    schemas.push(PluginSettingSchema {
+        key: "ratio".to_owned(),
+        label: "Ratio".to_owned(),
+        description: "".to_owned(),
+        option_type: ExtendedOptionType::Number,
+        default_json: "1.5".to_owned(),
+        choices: Vec::new(),
+        min: None,
+        max: None,
+        step: None,
+        restart_needed: false,
+    });
+    schemas.push(PluginSettingSchema {
+        key: "toggleKey".to_owned(),
+        label: "Toggle Key".to_owned(),
+        description: "".to_owned(),
+        option_type: ExtendedOptionType::Keybind,
+        default_json: "\"Ctrl+Shift+M\"".to_owned(),
+        choices: Vec::new(),
+        min: None,
+        max: None,
+        step: None,
+        restart_needed: false,
+    });
+    let full_form = generate_settings_form("demo", &schemas, &BTreeMap::new(), 200);
+    assert_eq!(full_form.bindings.len(), 7);
+    assert!(full_form.nodes.iter().any(|n| matches!(&n.widget_type, WidgetType::Button { label, .. } if label == "Ctrl+Shift+M")));
+    assert_eq!(
+        full_form.apply_event(205, &UiEvent::Input("2.25".to_owned())).unwrap(),
+        ("ratio".to_owned(), "2.25".to_owned())
+    );
+    assert_eq!(
+        full_form.apply_event(206, &UiEvent::Click).unwrap(),
+        ("toggleKey".to_owned(), "\"capture\"".to_owned())
+    );
+
+    let cmds = CommandRegistry::new();
+    cmds.register(
+        CommandDef {
+            plugin_id: "demo".to_owned(),
+            name: "greet".to_owned(),
+            description: "say hi".to_owned(),
+            options: vec![
+                CommandOption {
+                    name: "target".to_owned(),
+                    description: "user".to_owned(),
+                    option_type: CommandOptionType::User,
+                    required: true,
+                },
+                CommandOption {
+                    name: "note".to_owned(),
+                    description: "msg".to_owned(),
+                    option_type: CommandOptionType::String,
+                    required: false,
+                },
+                CommandOption {
+                    name: "loud".to_owned(),
+                    description: "caps".to_owned(),
+                    option_type: CommandOptionType::Boolean,
+                    required: false,
+                },
+            ],
+        },
+        Arc::new(|inv| {
+            let v: serde_json::Value = serde_json::from_str(&inv.args_json)?;
+            Ok(sunrise_abi::CommandResult {
+                ok: true,
+                reply_text: Some(format!(
+                    "{}|{}|{}",
+                    v["target"].as_str().unwrap_or(""),
+                    v["note"].as_str().unwrap_or(""),
+                    v["loud"].as_bool().unwrap_or(false)
+                )),
+                send_content: None,
+            })
+        }),
+    )
+    .expect("register greet");
+    assert_eq!(cmds.suggest("/gr").len(), 1);
+    let res = cmds
+        .parse_and_dispatch("/greet <@999> \"hello world\" loud:true", Some(10), Some(20))
+        .expect("dispatch greet")
+        .expect("matched greet");
+    assert_eq!(res.reply_text.as_deref(), Some("999|hello world|true"));
+    assert!(cmds.parse_and_dispatch("/greet", None, None).is_err());
+
+    let (rpc, frames) = IpcRpcClient::mock();
+    assert!(rpc.is_mock());
+    rpc.connect("987654321").expect("connect");
+    rpc.set_activity(
+        "custom-rpc",
+        ActivityPayload {
+            activity_type: Some(0),
+            details: Some("Coding".to_owned()),
+            state: Some("DiscordSunrise".to_owned()),
+            timestamps: Some(ActivityTimestamps { start: Some(100), end: None }),
+            assets: Some(ActivityAssets {
+                large_image: Some("logo".to_owned()),
+                ..ActivityAssets::default()
+            }),
+            ..ActivityPayload::default()
+        },
+    )
+    .expect("set activity");
+    assert!(rpc.last_activity().is_some());
+    rpc.clear_activity("custom-rpc").expect("clear activity");
+    assert!(rpc.last_activity().is_none());
+    let recorded = frames.lock();
+    assert_eq!(recorded.len(), 3);
+    let raw = encode_ipc_frame(recorded[1].opcode, &recorded[1].payload_json).expect("encode");
+    let decoded = decode_ipc_frame(&mut Cursor::new(raw)).expect("decode");
+    assert_eq!(decoded, recorded[1]);
+}
+
+#[test]
+fn wasm_loads_real_code_highlight_and_aot_caches() {
+    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm");
+    if !wasm_path.is_file() {
+        return;
+    }
+    let bytes = std::fs::read(&wasm_path).expect("read wasm");
+    assert_eq!(
+        sunrise_runtime::detect_wasm_format(&bytes).expect("detect"),
+        sunrise_runtime::WasmArtifactFormat::Core
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = RuntimeConfig {
+        js: JsHostConfig::default(),
+        wasm: WasmHostConfig {
+            cache_dir: Some(tmp.path().to_path_buf()),
+            ..WasmHostConfig::default()
+        },
+    };
+    let bridge = Arc::new(TestBridge::default());
+    let (rpc, _frames) = IpcRpcClient::mock();
+    let runtime = SunriseRuntime::new(cfg, bridge, Arc::new(rpc), None).expect("rt");
+    assert!(!runtime.wasm_host().is_initialized());
+
+    let broker = PermissionBroker::from_scopes("code-highlight", &["ui:slots"]).expect("broker");
+    let info = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes("code-highlight", broker.clone(), &bytes)
+        .expect("load core wasm");
+    assert!(runtime.wasm_host().is_initialized());
+    assert_eq!(info.id, "code-highlight");
+    assert_eq!(runtime.wasm_host().cache_misses(), 1);
+    assert_eq!(runtime.wasm_host().cache_hits(), 0);
+
+    runtime
+        .wasm_host()
+        .on_setting_change("code-highlight", "palette", "\"gruvbox\"")
+        .expect("setting change");
+
+    let out = runtime
+        .wasm_host()
+        .transform_code_block("code-highlight", "rust", "fn main() { let x = 42; }")
+        .expect("transform")
+        .expect("non-empty json");
+    assert!(out.contains("ReplaceTree"));
+    assert!(out.contains("fn"));
+    assert!(out.contains("42"));
+
+    runtime.unload_plugin("code-highlight").expect("unload");
+    let _ = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes("code-highlight", broker, &bytes)
+        .expect("reload from aot cache");
+    assert_eq!(runtime.wasm_host().cache_hits(), 1);
+}
+
+#[test]
+fn quickjs_loads_real_dist_plugin_bundles() {
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
+    let market_pkgs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace/packages");
+    if !dist.join("silent-typing.js").is_file() {
+        return;
+    }
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::STORE_READ
+        | PluginPermission::GATEWAY_LISTEN
+        | PluginPermission::GATEWAY_MUTATE
+        | PluginPermission::REST_INTERCEPT
+        | PluginPermission::UI_SLOTS
+        | PluginPermission::STYLESHEETS
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::COMMANDS;
+
+    let st_src = std::fs::read_to_string(dist.join("silent-typing.js")).expect("read silent-typing");
+    runtime
+        .load_js_plugin(manifest("silent-typing", true, perms), &st_src, "silent-typing.js")
+        .expect("load silent-typing");
+    assert_eq!(bridge.svg_assets.lock().len(), 2);
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock()[0].action, EndpointRuleAction::Drop);
+
+    for id in ["clear-urls", "message-latency"] {
+        let pkg_file = market_pkgs.join(id).join(format!("{id}.js"));
+        let src = std::fs::read_to_string(&pkg_file)
+            .unwrap_or_else(|e| panic!("read marketplace bundle {}: {e}", pkg_file.display()));
+        runtime
+            .load_js_plugin(manifest(id, true, perms), &src, &format!("{id}.js"))
+            .unwrap_or_else(|e| panic!("failed to load {id}.js: {e}"));
+    }
+
+    let typing_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/123456/typing".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(
+        runtime
+            .dispatch_rest_request(&typing_req)
+            .expect("silent typing dispatch")
+            .is_none()
+    );
+
+    let msg_evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: serde_json::json!({
+            "id": "1300000000000005000",
+            "nonce": "1300000000000000000",
+            "channel_id": "10",
+            "author": { "id": "42", "bot": false },
+            "content": "https://example.com/page?utm_source=tracker&keep=1"
+        })
+        .to_string(),
+        seq: Some(1),
+        synthetic: false,
+    };
+    let outcome = runtime.dispatch_gateway_event(&msg_evt).expect("clear urls dispatch");
+    match outcome {
+        GatewayInterceptOutcome::MutateJson(json) => {
+            assert!(!json.contains("utm_source"), "tracker remained: {json}");
+            assert!(json.contains("keep=1"), "kept param missing: {json}");
+        }
+        other => panic!("expected MutateJson from clear-urls, got {other:?}"),
+    }
+
+    runtime.unload_plugin("silent-typing").expect("unload silent-typing");
+    assert!(bridge.svg_assets.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+}
+
+#[test]
+fn quickjs_gui_mutations_chatbar_svg_and_unload_teardown() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.gui.append("r-msg", "#message-time-999", JSON.stringify([{
+            id: 1,
+            widget_type: { Badge: "+2.4s" },
+            style: {},
+            classes: ["lat"],
+            on_click: null,
+            on_change: null,
+            children: []
+        }]));
+        ctx.gui.hide("r-hide", "[id^=\"upsell-\"]");
+        ctx.gui.registerSvgAsset("icons/my-plug.svg", "<svg viewBox=\"0 0 24 24\"></svg>");
+        ctx.gui.addChatbarButton(JSON.stringify({
+            button_id: "st-btn",
+            plugin_id: "",
+            anchor: "left-of-gift",
+            tooltip: "Toggle",
+            icon_id: 0,
+            svg_asset_path: "icons/my-plug.svg",
+            active_svg_asset_path: "icons/my-plug.svg",
+            active: true,
+            handler_id: 77
+        }));
+        ctx.gui.addContextMenuItem(JSON.stringify({
+            item_id: "cm-1",
+            plugin_id: "",
+            label: "Inspect",
+            danger: false,
+            handler_id: 78
+        }));
+        ctx.gui.registerSettingsSection(JSON.stringify({
+            section_id: "sec-1",
+            plugin_id: "",
+            title: "Custom",
+            description: "Extra settings",
+            root: null,
+            nodes: []
+        }));
+        ctx.net.setEndpointRule(JSON.stringify({
+            rule_id: "drop-typing",
+            method: "POST",
+            path_pattern: "/channels/*/typing",
+            action: "drop"
+        }));
+    }
+});
+"##;
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::REST_INTERCEPT;
+    runtime
+        .load_js_plugin(manifest("gui-plug", true, perms), script, "index.js")
+        .expect("load gui plugin");
+
+    assert_eq!(bridge.gui_rules.lock().len(), 2);
+    assert_eq!(bridge.svg_assets.lock().len(), 1);
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.context_menu_items.lock().len(), 1);
+    assert_eq!(bridge.settings_sections.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+
+    runtime.unload_plugin("gui-plug").expect("unload gui plugin");
+    assert!(bridge.gui_rules.lock().is_empty());
+    assert!(bridge.svg_assets.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.settings_sections.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+}
+

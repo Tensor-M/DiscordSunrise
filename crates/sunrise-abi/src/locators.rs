@@ -1,0 +1,350 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::caps::SunriseCaps;
+
+pub const LOCATOR_SCHEMA_VERSION: u32 = 8;
+
+pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
+pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
+pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
+
+pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
+pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
+pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
+pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
+
+pub const RVA_HTTP_CLIENT_POLL: &str = "http_client_poll";
+pub const RVA_HTTP_RESPONSE_POLL: &str = "http_response_poll";
+
+pub const RVA_TAFFY_NODE_STYLE: &str = "taffy_node_style";
+pub const RVA_TAFFY_COMPUTE_CHILD_LAYOUT: &str = "taffy_compute_child_layout";
+pub const RVA_TAFFY_MARK_DIRTY: &str = "taffy_mark_dirty";
+pub const RVA_TAFFY_CACHE_STORE: &str = "taffy_cache_store";
+
+pub const RVA_ELEM_ID_PUSH: &str = "elem_id_push";
+pub const RVA_ELEM_ID_AS_SLICE: &str = "elem_id_as_slice";
+pub const RVA_ELEM_ID_GUARD_DROP: &str = "elem_id_guard_drop";
+pub const OFF_WINDOW_ELEM_ID_STACK: &str = "window_elem_id_stack";
+pub const OFF_WINDOW_ELEM_HASH_STACK: &str = "window_elem_hash_stack";
+pub const OFF_WINDOW_LAYOUT_FRAME_STACK: &str = "window_layout_frame_stack";
+
+pub const RVA_GPUI_DIV_NEW: &str = "gpui_div_new";
+pub const RVA_GPUI_DIV_INTO_ANY: &str = "gpui_div_into_any";
+pub const RVA_GPUI_DIV_REQUEST_LAYOUT: &str = "gpui_div_request_layout";
+pub const RVA_GPUI_STYLE_DEFAULT: &str = "gpui_style_default";
+pub const RVA_GPUI_STYLE_DEBUG_FMT: &str = "gpui_style_debug_fmt";
+pub const RVA_GPUI_APP_REFRESH_WINDOWS: &str = "gpui_app_refresh_windows";
+pub const RVA_GPUI_SVG_NEW: &str = "gpui_svg_new";
+pub const RVA_GPUI_SVG_INTO_ANY: &str = "gpui_svg_into_any";
+pub const OFF_DIV_SIZE: &str = "div_size";
+pub const OFF_INTERACTIVITY_SIZE: &str = "interactivity_size";
+pub const OFF_DIV_CHILDREN: &str = "div_children";
+
+pub const RVA_MANA_CX_THEME: &str = "mana_cx_theme";
+pub const RVA_MANA_PALETTE_POOL_80: &str = "mana_palette_pool_80";
+pub const RVA_MANA_PALETTE_POOL_64: &str = "mana_palette_pool_64";
+pub const RVA_MANA_THEME_UPDATE: &str = "mana_theme_update";
+
+pub const RVA_DISCORD_CACHED_VIEWS_A: &str = "discord_cached_views_a";
+pub const RVA_DISCORD_CACHED_VIEWS_B: &str = "discord_cached_views_b";
+pub const RVA_DISCORD_DAMAGE_DIFF: &str = "discord_damage_diff";
+pub const RVA_DISCORD_BOUNDS_TREE: &str = "discord_bounds_tree";
+pub const RVA_A11Y_TREE_SNAPSHOT: &str = "a11y_tree_snapshot";
+
+pub const RVA_LEYLINE_MENU_COPY: &str = "leyline_menu_copy";
+pub const RVA_LEYLINE_TEXT_INPUT_COPY: &str = "leyline_text_input_copy";
+pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
+pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
+pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
+pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
+
+pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
+pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
+pub const RVA_DWRITE_INIT: &str = "dwrite_init";
+
+pub const RVA_ASSET_SOURCE_LOAD: &str = "asset_source_load";
+pub const RVA_US_RENDER_NAV_ITEM: &str = "us_render_nav_item";
+pub const RVA_US_SIDEBAR_ROW_WRAP: &str = "us_sidebar_row_wrap";
+pub const RVA_US_NAV_ITEM_ON_CLICK: &str = "us_nav_item_on_click";
+pub const RVA_US_ITEM_CLICK: &str = "us_item_click";
+pub const RVA_US_PANE_DISPATCH: &str = "us_pane_dispatch";
+pub const RVA_US_CONTENT: &str = "us_content";
+pub const RVA_US_CONTENT_HDR: &str = "us_content_hdr";
+pub const RVA_US_FRAME: &str = "us_frame";
+pub const RVA_SETTINGS_ROW_BUILD: &str = "settings_row_build";
+pub const RVA_SETTINGS_ROW_WRAP: &str = "settings_row_wrap";
+pub const RVA_SETTINGS_PAGE_TITLE: &str = "settings_page_title";
+pub const RVA_SETTINGS_PAGE_DESC: &str = "settings_page_desc";
+pub const RVA_SETTINGS_PAGE_SECTION: &str = "settings_page_section";
+pub const RVA_SETTINGS_SECTION_APPEND: &str = "settings_section_append";
+pub const RVA_SETTINGS_BTN_A: &str = "settings_btn_a";
+pub const RVA_SETTINGS_BTN_B: &str = "settings_btn_b";
+pub const RVA_NATIVE_BADGE_A: &str = "native_badge_a";
+pub const RVA_NATIVE_BADGE_B: &str = "native_badge_b";
+pub const RVA_NODE_V_FLEX: &str = "node_v_flex";
+pub const RVA_NODE_H_FLEX: &str = "node_h_flex";
+pub const RVA_NODE_SET_ID: &str = "node_set_id";
+pub const RVA_NODE_PUSH_ANY: &str = "node_push_any";
+pub const RVA_ANY_DIV_REQUEST_LAYOUT: &str = "any_div_request_layout";
+pub const RVA_ANY_DIV_PREPAINT: &str = "any_div_prepaint";
+pub const RVA_ANY_STATEFUL_DIV_PAINT: &str = "any_stateful_div_paint";
+pub const RVA_DIV_LAYOUT_CORE: &str = "div_layout_core";
+pub const RVA_SHARED_STRING_INTO_ANY: &str = "shared_string_into_any";
+pub const RVA_DIV_SET_ID_STR: &str = "div_set_id_str";
+pub const RVA_DIV_SET_TEXT: &str = "div_set_text";
+pub const RVA_MANA_SWITCH: &str = "mana_switch";
+pub const RVA_MANA_TEXT: &str = "mana_text";
+pub const RVA_MANA_ICON_INTO_ANY: &str = "mana_icon_into_any";
+pub const RVA_COMPOSER_APPS: &str = "composer_apps";
+pub const RVA_COMPOSER_STICKER: &str = "composer_sticker";
+pub const RVA_COMPOSER_GIFT_MOUNT_RENDER: &str = "composer_gift_mount_render";
+pub const RVA_HTTP_TYPING_POLL: &str = "http_typing_poll";
+
+pub const CANONICAL_RVA_KEYS: &[&str] = &[
+    RVA_TRACKING_ALLOC,
+    RVA_TRACKING_DEALLOC,
+    RVA_GATEWAY_DISPATCH_SINGLE,
+    RVA_GATEWAY_LOOKUP,
+    RVA_GATEWAY_REGISTRY_BUILDER,
+    RVA_HTTP_CLIENT_POLL,
+    RVA_HTTP_RESPONSE_POLL,
+    RVA_TAFFY_NODE_STYLE,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
+    RVA_TAFFY_MARK_DIRTY,
+    RVA_TAFFY_CACHE_STORE,
+    RVA_ELEM_ID_PUSH,
+    RVA_ELEM_ID_AS_SLICE,
+    RVA_ELEM_ID_GUARD_DROP,
+    RVA_GPUI_DIV_NEW,
+    RVA_GPUI_DIV_INTO_ANY,
+    RVA_GPUI_DIV_REQUEST_LAYOUT,
+    RVA_GPUI_STYLE_DEFAULT,
+    RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_APP_REFRESH_WINDOWS,
+    RVA_GPUI_SVG_NEW,
+    RVA_GPUI_SVG_INTO_ANY,
+    RVA_MANA_CX_THEME,
+    RVA_MANA_PALETTE_POOL_80,
+    RVA_MANA_PALETTE_POOL_64,
+    RVA_MANA_THEME_UPDATE,
+    RVA_DISCORD_CACHED_VIEWS_A,
+    RVA_DISCORD_CACHED_VIEWS_B,
+    RVA_DISCORD_DAMAGE_DIFF,
+    RVA_DISCORD_BOUNDS_TREE,
+    RVA_A11Y_TREE_SNAPSHOT,
+    RVA_LEYLINE_MENU_COPY,
+    RVA_LEYLINE_TEXT_INPUT_COPY,
+    RVA_SETTINGS_SIDEBAR,
+    RVA_SETTINGS_SIDEBAR_COMMIT,
+    RVA_SETTINGS_SIDEBAR_GROW,
+    RVA_DCOMP_SDR_SWAPCHAIN,
+    RVA_DCOMP_HDR_SWAPCHAIN,
+    RVA_DWRITE_INIT,
+    RVA_ASSET_SOURCE_LOAD,
+    RVA_US_RENDER_NAV_ITEM,
+    RVA_US_SIDEBAR_ROW_WRAP,
+    RVA_US_NAV_ITEM_ON_CLICK,
+    RVA_US_ITEM_CLICK,
+    RVA_US_PANE_DISPATCH,
+    RVA_US_CONTENT,
+    RVA_US_CONTENT_HDR,
+    RVA_US_FRAME,
+    RVA_SETTINGS_ROW_BUILD,
+    RVA_SETTINGS_ROW_WRAP,
+    RVA_SETTINGS_PAGE_TITLE,
+    RVA_SETTINGS_PAGE_DESC,
+    RVA_SETTINGS_PAGE_SECTION,
+    RVA_SETTINGS_SECTION_APPEND,
+    RVA_SETTINGS_BTN_A,
+    RVA_SETTINGS_BTN_B,
+    RVA_NATIVE_BADGE_A,
+    RVA_NATIVE_BADGE_B,
+    RVA_NODE_V_FLEX,
+    RVA_NODE_H_FLEX,
+    RVA_NODE_SET_ID,
+    RVA_NODE_PUSH_ANY,
+    RVA_ANY_DIV_REQUEST_LAYOUT,
+    RVA_ANY_DIV_PREPAINT,
+    RVA_ANY_STATEFUL_DIV_PAINT,
+    RVA_DIV_LAYOUT_CORE,
+    RVA_SHARED_STRING_INTO_ANY,
+    RVA_DIV_SET_ID_STR,
+    RVA_DIV_SET_TEXT,
+    RVA_MANA_SWITCH,
+    RVA_MANA_TEXT,
+    RVA_MANA_ICON_INTO_ANY,
+    RVA_COMPOSER_APPS,
+    RVA_COMPOSER_STICKER,
+    RVA_COMPOSER_GIFT_MOUNT_RENDER,
+    RVA_HTTP_TYPING_POLL,
+];
+
+pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
+    GLOBAL_TRACKING_LIVE_BYTES,
+    GLOBAL_GATEWAY_HASHMAP,
+    GLOBAL_ACTION_LIST_HEAD,
+];
+
+pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
+    OFF_WINDOW_ELEM_ID_STACK,
+    OFF_WINDOW_ELEM_HASH_STACK,
+    OFF_WINDOW_LAYOUT_FRAME_STACK,
+    OFF_DIV_SIZE,
+    OFF_INTERACTIVITY_SIZE,
+    OFF_DIV_CHILDREN,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildFingerprint {
+    pub file_version: String,
+    pub file_size: u64,
+    pub image_size: u32,
+    pub sampled_blake3: String,
+    pub schema_version: u32,
+}
+
+impl BuildFingerprint {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.file_version == other.file_version
+            && self.file_size == other.file_size
+            && self.image_size == other.image_size
+            && self.sampled_blake3 == other.sampled_blake3
+            && self.schema_version == other.schema_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StyleOffsetMap {
+    pub struct_size: usize,
+    pub interactivity_style_ptr_offset: usize,
+    pub fields: BTreeMap<String, usize>,
+}
+
+impl StyleOffsetMap {
+    pub fn field(&self, name: &str) -> Option<usize> {
+        self.fields.get(name).copied()
+    }
+
+    pub fn validate_bounds(&self) -> bool {
+        if self.struct_size == 0 {
+            return false;
+        }
+        self.fields.values().all(|&offset| offset < self.struct_size)
+    }
+
+    pub fn validate_non_overlapping(&self, field_sizes: &[(&str, usize)]) -> bool {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &(name, size) in field_sizes {
+            if let Some(&start) = self.fields.get(name) {
+                let Some(end) = start.checked_add(size) else {
+                    return false;
+                };
+                if end > self.struct_size || size == 0 {
+                    return false;
+                }
+                ranges.push((start, end));
+            }
+        }
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for window in ranges.windows(2) {
+            if window[0].1 > window[1].0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LocatorTable {
+    pub fingerprint: Option<BuildFingerprint>,
+    pub resolved_caps: u64,
+    pub quarantined_hooks: Vec<String>,
+    pub rvas: BTreeMap<String, u64>,
+    pub globals: BTreeMap<String, u64>,
+    pub struct_offsets: BTreeMap<String, usize>,
+    pub style_map: StyleOffsetMap,
+}
+
+impl LocatorTable {
+    pub fn caps(&self) -> SunriseCaps {
+        SunriseCaps::from_bits_truncate(self.resolved_caps)
+    }
+
+    pub fn set_caps(&mut self, caps: SunriseCaps) {
+        self.resolved_caps = caps.bits();
+    }
+
+    pub fn enable_cap(&mut self, cap: SunriseCaps) {
+        self.resolved_caps |= cap.bits();
+    }
+
+    pub fn disable_cap(&mut self, cap: SunriseCaps) {
+        self.resolved_caps &= !cap.bits();
+    }
+
+    pub fn has_cap(&self, cap: SunriseCaps) -> bool {
+        self.caps().contains(cap)
+    }
+
+    pub fn rva(&self, key: &str) -> Option<u64> {
+        self.rvas.get(key).copied()
+    }
+
+    pub fn global(&self, key: &str) -> Option<u64> {
+        self.globals.get(key).copied()
+    }
+
+    pub fn offset(&self, key: &str) -> Option<usize> {
+        self.struct_offsets.get(key).copied()
+    }
+
+    pub fn is_quarantined(&self, hook_id: &str) -> bool {
+        self.quarantined_hooks.iter().any(|h| h == hook_id)
+    }
+
+    pub fn quarantine(&mut self, hook_id: impl Into<String>) {
+        let id = hook_id.into();
+        if !self.is_quarantined(&id) {
+            self.quarantined_hooks.push(id);
+        }
+    }
+
+    pub fn unquarantine(&mut self, hook_id: &str) {
+        self.quarantined_hooks.retain(|h| h != hook_id);
+    }
+
+    pub fn missing_rvas(&self) -> Vec<&'static str> {
+        CANONICAL_RVA_KEYS
+            .iter()
+            .copied()
+            .filter(|k| !self.rvas.contains_key(*k))
+            .collect()
+    }
+
+    pub fn missing_globals(&self) -> Vec<&'static str> {
+        CANONICAL_GLOBAL_KEYS
+            .iter()
+            .copied()
+            .filter(|k| !self.globals.contains_key(*k))
+            .collect()
+    }
+
+    pub fn missing_offsets(&self) -> Vec<&'static str> {
+        CANONICAL_OFFSET_KEYS
+            .iter()
+            .copied()
+            .filter(|k| !self.struct_offsets.contains_key(*k))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedFallbackManifest {
+    pub image_sha256: String,
+    pub schema_version: u32,
+    pub issued_at_unix: u64,
+    pub locators: LocatorTable,
+    pub signature_hex: String,
+}

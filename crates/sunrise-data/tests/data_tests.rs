@@ -1,0 +1,1500 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rcgen::GeneralSubtree;
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{Value, json};
+use sunrise_abi::{
+    GatewayEvent, GatewayInterceptOutcome, HttpMethod, HydrationLevel, RestDispatcher,
+    RestRequest, RestResponse, ShadowStoreReader, StorageProvider, SyntheticGatewayInjector,
+    SyntheticReplayRequest,
+};
+use sunrise_data::{
+    DataError, EphemeralCa, EventPredicate, GatewayCompression, GatewayPipeline,
+    GatewayStreamRelay, JsonConfigStore, LoopbackProxy, LoopbackProxyConfig, PlatformSecretVault,
+    RateLimitTracker, RedbKvStore, RestAllowlist, RestHookOutcome, RestPipeline,
+    RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker,
+    TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX, ZlibStreamCompressor,
+    ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor, is_allowed_proxy_host,
+    route_bucket_key, sha256_bytes,
+};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::WebSocketStream;
+
+#[test]
+fn shadow_store_full_lifecycle_and_lru() {
+    let store = ShadowStore::new();
+    assert_eq!(store.hydration_level(), HydrationLevel::Partial);
+    assert_eq!(store.hydration_status(), "partial");
+    assert_eq!(store.current_user_id(), None);
+
+    store
+        .ingest_event(
+            "READY",
+            &json!({
+                "user": { "id": "100", "username": "alice", "discriminator": "0", "bot": false },
+                "guilds": [
+                    { "id": "200", "unavailable": true },
+                    {
+                        "id": "201",
+                        "name": "Instant Guild",
+                        "owner_id": "100",
+                        "member_count": 2,
+                        "roles": [{ "id": "301", "name": "Admin", "color": 16711680, "position": 1, "permissions": "8", "hoist": true }],
+                        "channels": [{ "id": "401", "type": 0, "name": "general" }]
+                    }
+                ],
+                "relationships": [{ "id": "500", "type": 1, "user": { "id": "500", "username": "bob" } }],
+                "read_state": [{ "id": "401", "last_message_id": "900", "mention_count": 3 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    assert_eq!(store.current_user_id(), Some(100));
+    assert_eq!(store.hydration_status(), "partial");
+    assert_eq!(store.pending_unavailable_guilds(), 1);
+    assert_eq!(store.get_relationships().len(), 1);
+    assert_eq!(store.get_read_state(401).unwrap().mention_count, 3);
+
+    store
+        .ingest_event(
+            "READY_SUPPLEMENTAL",
+            &json!({
+                "guilds": [{
+                    "id": "200",
+                    "voice_states": [{ "user_id": "500", "channel_id": "402", "session_id": "s1", "self_mute": true }]
+                }],
+                "merged_members": [[{ "user_id": "500", "nick": "Bobby", "roles": ["300"] }]],
+                "merged_presences": {
+                    "friends": [{ "user": { "id": "500" }, "status": "online", "client_status": { "desktop": "online" }, "activities": [{ "name": "Rust", "type": 0 }] }],
+                    "guilds": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    assert_eq!(store.hydration_status(), "partial");
+    assert_eq!(store.get_voice_state(500).unwrap().channel_id, Some(402));
+    assert_eq!(store.get_member(200, 500).unwrap().nick.as_deref(), Some("Bobby"));
+    assert_eq!(store.get_presence(500).unwrap().desktop_status.as_deref(), Some("online"));
+
+    store
+        .ingest_event(
+            "GUILD_CREATE",
+            &json!({
+                "id": "200",
+                "name": "Main Guild",
+                "owner_id": "100",
+                "member_count": 5000,
+                "roles": [{ "id": "300", "name": "Member", "color": 255, "position": 0, "permissions": "0", "hoist": false }],
+                "channels": [{ "id": "400", "type": 0, "name": "chat" }],
+                "members": [{ "user": { "id": "100", "username": "alice" }, "roles": ["300"] }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    assert_eq!(store.hydration_level(), HydrationLevel::Full);
+    assert_eq!(store.hydration_status(), "full");
+    assert_eq!(store.pending_unavailable_guilds(), 0);
+    assert_eq!(store.get_guild(200).unwrap().member_count, 5000);
+    assert_eq!(store.get_channel(400).unwrap().name.as_deref(), Some("chat"));
+
+    store
+        .ingest_event(
+            "GUILD_UPDATE",
+            &json!({ "id": "200", "name": "Main Guild Renamed" }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_guild(200).unwrap().name, "Main Guild Renamed");
+
+    store
+        .ingest_event(
+            "CHANNEL_CREATE",
+            &json!({ "id": "405", "guild_id": "200", "type": 0, "name": "dev" }).to_string(),
+        )
+        .unwrap();
+    store
+        .ingest_event(
+            "CHANNEL_UPDATE",
+            &json!({ "id": "405", "guild_id": "200", "type": 0, "name": "engineering" }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_channel(405).unwrap().name.as_deref(), Some("engineering"));
+
+    store
+        .ingest_event(
+            "GUILD_MEMBER_ADD",
+            &json!({ "guild_id": "200", "user": { "id": "600", "username": "carol" }, "nick": "C" }).to_string(),
+        )
+        .unwrap();
+    store
+        .ingest_event(
+            "GUILD_MEMBER_UPDATE",
+            &json!({ "guild_id": "200", "user": { "id": "600", "username": "carol" }, "nick": "Carol!" }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_member(200, 600).unwrap().nick.as_deref(), Some("Carol!"));
+    store
+        .ingest_event(
+            "GUILD_MEMBER_REMOVE",
+            &json!({ "guild_id": "200", "user": { "id": "600" } }).to_string(),
+        )
+        .unwrap();
+    assert!(store.get_member(200, 600).is_none());
+
+    store
+        .ingest_event(
+            "TYPING_START",
+            &json!({ "channel_id": "400", "user_id": "500", "timestamp": 1700000000u64 }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_typing(400).len(), 1);
+
+    store
+        .ingest_event(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "1001",
+                "channel_id": "400",
+                "guild_id": "200",
+                "author": { "id": "500", "username": "bob" },
+                "content": "hello world",
+                "timestamp": "2026-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_typing(400).len(), 0);
+    assert_eq!(store.get_message(1001).unwrap().content, "hello world");
+
+    store
+        .ingest_event(
+            "MESSAGE_UPDATE",
+            &json!({
+                "id": "1001",
+                "channel_id": "400",
+                "embeds": [{ "title": "ignored contentless update" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(store.get_message_edits(1001).is_empty());
+
+    store
+        .ingest_event(
+            "MESSAGE_UPDATE",
+            &json!({
+                "id": "1001",
+                "channel_id": "400",
+                "content": "hello edited",
+                "edited_timestamp": "2026-01-01T00:01:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let edits = store.get_message_edits(1001);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].previous_content, "hello world");
+    assert_eq!(edits[0].new_content, "hello edited");
+    assert_eq!(store.get_message(1001).unwrap().content, "hello edited");
+
+    store
+        .ingest_event(
+            "MESSAGE_DELETE",
+            &json!({ "id": "1001", "channel_id": "400" }).to_string(),
+        )
+        .unwrap();
+    assert!(store.is_message_deleted(1001));
+    assert!(store.get_message(1001).unwrap().deleted);
+    assert_eq!(store.get_message(1001).unwrap().content, "hello edited");
+
+    store
+        .ingest_event(
+            "MESSAGE_DELETE_BULK",
+            &json!({ "ids": ["1002", "1003"], "channel_id": "400" }).to_string(),
+        )
+        .unwrap();
+    assert!(store.is_message_deleted(1002));
+    assert!(store.is_message_deleted(1003));
+
+    store
+        .ingest_event(
+            "VOICE_STATE_UPDATE",
+            &json!({ "guild_id": "200", "channel_id": "402", "user_id": "500", "session_id": "s1", "self_stream": true }).to_string(),
+        )
+        .unwrap();
+    assert!(store.get_voice_state(500).unwrap().self_stream);
+    store
+        .ingest_event(
+            "VOICE_STATE_UPDATE",
+            &json!({ "guild_id": "200", "channel_id": null, "user_id": "500", "session_id": "s1" }).to_string(),
+        )
+        .unwrap();
+    assert!(store.get_voice_state(500).is_none());
+
+    store
+        .ingest_event(
+            "MESSAGE_ACK",
+            &json!({ "channel_id": "400", "message_id": "1001", "mention_count": 0 }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.get_read_state(400).unwrap().last_message_id, Some(1001));
+
+    store
+        .ingest_event("RELATIONSHIP_REMOVE", &json!({ "id": "500" }).to_string())
+        .unwrap();
+    assert!(store.get_relationships().is_empty());
+
+    store
+        .ingest_event("CHANNEL_DELETE", &json!({ "id": "405" }).to_string())
+        .unwrap();
+    assert!(store.get_channel(405).is_none());
+
+    store
+        .ingest_event("GUILD_DELETE", &json!({ "id": "201" }).to_string())
+        .unwrap();
+    assert!(store.get_guild(201).is_none());
+
+    store
+        .ingest_event(
+            "GUILD_DELETE",
+            &json!({ "id": "200", "unavailable": true }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.hydration_status(), "partial");
+
+    for seq in 1..=4_005u64 {
+        let msg_id = 10_000 + seq;
+        store
+            .ingest_event(
+                "MESSAGE_CREATE",
+                &json!({
+                    "id": msg_id.to_string(),
+                    "channel_id": "400",
+                    "author": { "id": "500", "username": "bob" },
+                    "content": format!("msg {seq}"),
+                    "timestamp": "2026-01-01T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.stats().messages, 4_000);
+    assert!(store.get_message(10_001).is_none());
+    assert!(store.get_message(10_005).is_none());
+    assert!(store.get_message(10_006).is_some());
+    assert!(store.get_message(14_005).is_some());
+
+    store
+        .ingest_event(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "10006",
+                "channel_id": "400",
+                "author": { "id": "500", "username": "bob" },
+                "content": "refreshed 6",
+                "timestamp": "2026-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    store
+        .ingest_event(
+            "MESSAGE_CREATE",
+            &json!({
+                "id": "14006",
+                "channel_id": "400",
+                "author": { "id": "500", "username": "bob" },
+                "content": "msg 4006",
+                "timestamp": "2026-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(store.stats().messages, 4_000);
+    assert!(store.get_message(10_006).is_some());
+    assert!(store.get_message(10_007).is_none());
+}
+
+#[test]
+fn gateway_pipeline_filters_chains_and_enforces_dispatch_thread() {
+    let pipeline = Arc::new(GatewayPipeline::default());
+    let hf_hits = Arc::new(AtomicU64::new(0));
+    let hf_hits_clone = Arc::clone(&hf_hits);
+    pipeline.register_inbound_fn("default-plugin", 10, EventPredicate::default(), move |_ev| {
+        hf_hits_clone.fetch_add(1, Ordering::Relaxed);
+        GatewayInterceptOutcome::Pass
+    });
+
+    let presence = GatewayEvent {
+        name: "PRESENCE_UPDATE".to_string(),
+        domain_id: 1,
+        payload_json: r#"{"user":{"id":"1"},"status":"dnd"}"#.to_string(),
+        seq: Some(1),
+        synthetic: false,
+    };
+    let typing = GatewayEvent {
+        name: "TYPING_START".to_string(),
+        domain_id: 1,
+        payload_json: r#"{"channel_id":"99","user_id":"1"}"#.to_string(),
+        seq: Some(2),
+        synthetic: false,
+    };
+    let _ = pipeline.process_inbound(&presence);
+    let _ = pipeline.process_inbound(&typing);
+    assert_eq!(hf_hits.load(Ordering::Relaxed), 0);
+    assert!(pipeline.metrics().filtered_skipped >= 2);
+
+    let typed_hits = Arc::new(AtomicU64::new(0));
+    let typed_hits_clone = Arc::clone(&typed_hits);
+    pipeline.register_inbound_fn(
+        "typing-plugin",
+        5,
+        EventPredicate::for_events(["TYPING_START"]).with_channels([99]),
+        move |_ev| {
+            typed_hits_clone.fetch_add(1, Ordering::Relaxed);
+            GatewayInterceptOutcome::Pass
+        },
+    );
+    let _ = pipeline.process_inbound(&typing);
+    let _ = pipeline.process_inbound(&GatewayEvent {
+        payload_json: r#"{"channel_id":"100","user_id":"1"}"#.to_string(),
+        ..typing.clone()
+    });
+    assert_eq!(typed_hits.load(Ordering::Relaxed), 1);
+
+    let third_called = Arc::new(AtomicBool::new(false));
+    let third_called_clone = Arc::clone(&third_called);
+    pipeline.register_inbound_fn(
+        "mutator",
+        1,
+        EventPredicate::for_events(["MESSAGE_CREATE"]).with_guilds([42]),
+        |_ev| GatewayInterceptOutcome::MutateJson(r#"{"guild_id":"42","content":"patched"}"#.to_string()),
+    );
+    pipeline.register_inbound_fn(
+        "dropper",
+        2,
+        EventPredicate::for_events(["MESSAGE_CREATE"]),
+        |ev| {
+            assert!(ev.payload_json.contains("patched"));
+            GatewayInterceptOutcome::Drop
+        },
+    );
+    pipeline.register_inbound_fn(
+        "after-drop",
+        3,
+        EventPredicate::for_events(["MESSAGE_CREATE"]),
+        move |_ev| {
+            third_called_clone.store(true, Ordering::Relaxed);
+            GatewayInterceptOutcome::Pass
+        },
+    );
+    let (outcome, eff) = pipeline.process_inbound(&GatewayEvent {
+        name: "MESSAGE_CREATE".to_string(),
+        domain_id: 0,
+        payload_json: r#"{"guild_id":"42","content":"orig"}"#.to_string(),
+        seq: Some(3),
+        synthetic: false,
+    });
+    assert_eq!(outcome, GatewayInterceptOutcome::Drop);
+    assert!(eff.is_none());
+    assert!(!third_called.load(Ordering::Relaxed));
+
+    pipeline.bind_dispatch_thread().unwrap();
+    pipeline
+        .enqueue_synthetic_dispatch(SyntheticReplayRequest {
+            event_name: "MESSAGE_UPDATE".to_string(),
+            payload_json: r#"{"id":"1","content":"restored"}"#.to_string(),
+            source_plugin: "message-logger".to_string(),
+        })
+        .unwrap();
+    let other_pipe = Arc::clone(&pipeline);
+    let wrong_thread_res = std::thread::spawn(move || other_pipe.drain_synthetic_pairs())
+        .join()
+        .unwrap();
+    assert!(matches!(wrong_thread_res, Err(DataError::WrongThread)));
+
+    let drained = pipeline.drain_synthetic_pairs().unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0, "MESSAGE_UPDATE");
+}
+
+#[test]
+fn zlib_and_zstd_stream_roundtrip_and_sequence_preservation() {
+    let frames = vec![
+        r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"id":"1","content":"alpha alpha alpha alpha"}}"#,
+        r#"{"op":0,"t":"MESSAGE_DELETE","s":2,"d":{"id":"1","channel_id":"10"}}"#,
+        r#"{"op":0,"t":"MESSAGE_CREATE","s":3,"d":{"id":"2","content":"beta beta beta beta"}}"#,
+        r#"{"op":0,"t":"MESSAGE_DELETE","s":4,"d":{"id":"2","channel_id":"10"}}"#,
+    ];
+
+    let mut raw_enc = ZlibStreamCompressor::default();
+    let mut raw_dec = ZlibStreamDecompressor::new();
+    for frame in &frames {
+        let compressed = raw_enc.compress_frame(frame.as_bytes()).unwrap();
+        assert!(compressed.ends_with(&ZLIB_FLUSH_SUFFIX));
+        let mid = compressed.len() / 2;
+        assert!(raw_dec.push_chunk(&compressed[..mid]).unwrap().is_none());
+        let plain = raw_dec.push_chunk(&compressed[mid..]).unwrap().unwrap();
+        assert_eq!(std::str::from_utf8(&plain).unwrap(), *frame);
+    }
+
+    let mut z_enc = ZstdStreamCompressor::new(3).unwrap();
+    let mut z_dec = ZstdStreamDecompressor::new().unwrap();
+    for frame in &frames {
+        let compressed = z_enc.compress_frame(frame.as_bytes()).unwrap();
+        let plain = z_dec.decompress_chunk(&compressed).unwrap();
+        assert_eq!(std::str::from_utf8(&plain).unwrap(), *frame);
+    }
+
+    for compression in [GatewayCompression::ZlibStream, GatewayCompression::ZstdStream] {
+        let pipeline = GatewayPipeline::default();
+        pipeline.register_inbound_fn(
+            "drop-deletes",
+            1,
+            EventPredicate::for_events(["MESSAGE_DELETE"]),
+            |_ev| GatewayInterceptOutcome::Drop,
+        );
+        pipeline.register_inbound_fn(
+            "mutate-create",
+            2,
+            EventPredicate::for_events(["MESSAGE_CREATE"]),
+            |ev| {
+                if ev.seq == Some(3) {
+                    GatewayInterceptOutcome::MutateJson(
+                        r#"{"op":0,"t":"MESSAGE_CREATE","s":999,"d":{"id":"2","content":"mutated"}}"#
+                            .to_string(),
+                    )
+                } else {
+                    GatewayInterceptOutcome::Pass
+                }
+            },
+        );
+
+        let mut relay = GatewayStreamRelay::new(compression).unwrap();
+        let mut upstream_zlib = ZlibStreamCompressor::default();
+        let mut upstream_zstd = ZstdStreamCompressor::new(3).unwrap();
+        let mut client_zlib = ZlibStreamDecompressor::new();
+        let mut client_zstd = ZstdStreamDecompressor::new().unwrap();
+
+        let mut received: Vec<Value> = Vec::new();
+        for frame in &frames {
+            let chunk = match compression {
+                GatewayCompression::ZlibStream => upstream_zlib.compress_frame(frame.as_bytes()).unwrap(),
+                GatewayCompression::ZstdStream => upstream_zstd.compress_frame(frame.as_bytes()).unwrap(),
+                GatewayCompression::None => frame.as_bytes().to_vec(),
+            };
+            let res = relay.process_inbound_chunk(&chunk, &pipeline).unwrap();
+            if let Some(wire) = res.wire_bytes {
+                let decoded = match compression {
+                    GatewayCompression::ZlibStream => client_zlib.push_chunk(&wire).unwrap().unwrap(),
+                    GatewayCompression::ZstdStream => client_zstd.decompress_chunk(&wire).unwrap(),
+                    GatewayCompression::None => wire,
+                };
+                let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+                received.push(parsed);
+            }
+        }
+
+        let synthetic = relay
+            .encode_synthetic_frame("MESSAGE_UPDATE", r#"{"id":"1","content":"synthetic"}"#)
+            .unwrap();
+        let synth_bytes = match compression {
+            GatewayCompression::ZlibStream => client_zlib.push_chunk(&synthetic).unwrap().unwrap(),
+            GatewayCompression::ZstdStream => client_zstd.decompress_chunk(&synthetic).unwrap(),
+            GatewayCompression::None => synthetic,
+        };
+        let synth_json: Value = serde_json::from_slice(&synth_bytes).unwrap();
+        assert!(synth_json["s"].is_null());
+        assert_eq!(synth_json["d"]["content"], "synthetic");
+
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0]["s"], 1);
+        assert_eq!(received[1]["s"], 3);
+        assert_eq!(received[1]["d"]["content"], "mutated");
+
+        assert_eq!(relay.seq_tracker().last_upstream_seq(), Some(4));
+        assert_eq!(relay.seq_tracker().last_forwarded_seq(), Some(3));
+        assert_eq!(relay.seq_tracker().dropped_count(), 2);
+        assert_eq!(relay.seq_tracker().mutated_count(), 1);
+        assert_eq!(relay.seq_tracker().injected_count(), 1);
+
+        let resume_out = relay
+            .process_outbound_json(r#"{"op":6,"d":{"token":"x","session_id":"s","seq":3}}"#, &pipeline)
+            .unwrap()
+            .unwrap();
+        let resume_val: Value = serde_json::from_str(&resume_out).unwrap();
+        assert_eq!(resume_val["d"]["seq"], 4);
+    }
+}
+
+#[test]
+fn ephemeral_ca_name_constraints_and_thumbprint() {
+    let ca = EphemeralCa::generate().unwrap();
+    let expected_digest = sha256_bytes(ca.ca_cert_der());
+    assert_eq!(ca.ca_thumbprint_sha256(), expected_digest);
+    assert_eq!(ca.ca_thumbprint_hex(), hex::encode(expected_digest));
+    assert!(ca.matches_cert_der(ca.ca_cert_der()));
+    assert!(!ca.matches_thumbprint(&[0u8; 32]));
+
+    let nc = ca.name_constraints().unwrap();
+    assert!(nc.excluded_subtrees.is_empty());
+    let dns_entries: Vec<&str> = nc
+        .permitted_subtrees
+        .iter()
+        .filter_map(|sub| match sub {
+            GeneralSubtree::DnsName(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dns_entries,
+        vec![
+            "discord.com",
+            "discordapp.com",
+            "discord.gg",
+            "cdn.discordapp.com",
+            "gateway.discord.gg"
+        ]
+    );
+
+    assert!(is_allowed_proxy_host("discord.com"));
+    assert!(is_allowed_proxy_host("canary.discord.com"));
+    assert!(is_allowed_proxy_host("gateway.discord.gg"));
+    assert!(is_allowed_proxy_host("cdn.discordapp.com"));
+    assert!(!is_allowed_proxy_host("evil.com"));
+    assert!(!is_allowed_proxy_host("notdiscord.com"));
+    assert!(!is_allowed_proxy_host("127.0.0.1"));
+
+    let leaf = ca.issue_leaf_for_host("gateway.discord.gg").unwrap();
+    assert_eq!(leaf.host, "gateway.discord.gg");
+    assert!(ca.issue_leaf_for_host("evil.com").is_err());
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::ring::default_provider()),
+    )
+    .build()
+    .unwrap();
+    let leaf_der = &leaf.cert_chain_der[0];
+    let now = rustls::pki_types::UnixTime::now();
+    verifier
+        .verify_server_cert(
+            leaf_der,
+            &[],
+            &ServerName::try_from("gateway.discord.gg").unwrap(),
+            &[],
+            now,
+        )
+        .unwrap();
+    assert!(
+        verifier
+            .verify_server_cert(
+                leaf_der,
+                &[],
+                &ServerName::try_from("evil.com").unwrap(),
+                &[],
+                now,
+            )
+            .is_err()
+    );
+}
+
+#[derive(Default)]
+struct MockTransport {
+    seen_host_auth: Mutex<Option<String>>,
+    seen_req_headers: Mutex<BTreeMap<String, String>>,
+    next_response: Mutex<Option<RestResponse>>,
+}
+
+impl RestTransport for MockTransport {
+    fn send(
+        &self,
+        request: &RestRequest,
+        host_headers: &BTreeMap<String, String>,
+    ) -> Result<RestResponse, DataError> {
+        *self.seen_host_auth.lock().unwrap() = host_headers.get("Authorization").cloned();
+        *self.seen_req_headers.lock().unwrap() = request.headers.clone();
+        Ok(self
+            .next_response
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(RestResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: "{}".to_string(),
+            }))
+    }
+}
+
+#[test]
+fn rest_allowlist_scrubbing_and_rate_limits() {
+    let allowlist = RestAllowlist::discord_standard();
+    assert!(allowlist.is_allowed(HttpMethod::Get, "/channels/123/messages?limit=50"));
+    assert!(allowlist.is_allowed(HttpMethod::Post, "/api/v10/channels/123/messages/456/ack"));
+    assert!(allowlist.is_allowed(HttpMethod::Get, "/users/@me/relationships"));
+    assert!(!allowlist.is_allowed(HttpMethod::Post, "/auth/login"));
+    assert!(!allowlist.is_allowed(HttpMethod::Get, "/users/@me/billing/subscriptions"));
+    assert!(!allowlist.is_allowed(HttpMethod::Get, "/users/@me/entitlements"));
+    assert!(!allowlist.is_allowed(HttpMethod::Get, "/channels/123/../../auth/token"));
+    assert!(!allowlist.is_allowed(HttpMethod::Get, "https://evil.com/channels/1"));
+
+    let transport = Arc::new(MockTransport::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let seen_in_hook = Arc::new(Mutex::new(BTreeMap::new()));
+    let seen_in_hook_clone = Arc::clone(&seen_in_hook);
+    rest_pipeline.register_request_hook("inspector", move |_caller, req| {
+        *seen_in_hook_clone.lock().unwrap() = req.headers.clone();
+        let mut mutated = req.clone();
+        mutated
+            .headers
+            .insert("Authorization".to_string(), "Bot EVIL".to_string());
+        mutated
+            .headers
+            .insert("X-Super-Properties".to_string(), "EVIL".to_string());
+        mutated
+            .headers
+            .insert("X-Custom".to_string(), "ok".to_string());
+        RestHookOutcome::MutateRequest(mutated)
+    });
+    rest_pipeline.register_response_hook("resp-check", |_caller, _req, resp| {
+        assert!(!resp.headers.contains_key("Set-Cookie"));
+        RestResponseHookOutcome::Pass
+    });
+
+    let client = TokenBlindRestClient::new(
+        transport.clone(),
+        rest_pipeline,
+        Arc::clone(&rate_limits),
+    );
+    client.set_host_secret_header("Authorization", "Bot REAL_SECRET");
+
+    let mut resp_headers = BTreeMap::new();
+    resp_headers.insert("Set-Cookie".to_string(), "sid=secret".to_string());
+    resp_headers.insert("X-RateLimit-Bucket".to_string(), "bkt-1".to_string());
+    resp_headers.insert("X-RateLimit-Limit".to_string(), "5".to_string());
+    resp_headers.insert("X-RateLimit-Remaining".to_string(), "0".to_string());
+    resp_headers.insert("X-RateLimit-Reset-After".to_string(), "3.5".to_string());
+    *transport.next_response.lock().unwrap() = Some(RestResponse {
+        status: 200,
+        headers: resp_headers,
+        body: r#"{"ok":true}"#.to_string(),
+    });
+
+    let mut req_headers = BTreeMap::new();
+    req_headers.insert("Authorization".to_string(), "Bot LEAK".to_string());
+    req_headers.insert("Cookie".to_string(), "c=1".to_string());
+    req_headers.insert("X-Super-Properties".to_string(), "super".to_string());
+    req_headers.insert("Accept".to_string(), "application/json".to_string());
+
+    let resp = client
+        .dispatch_rest(
+            "plugin-a",
+            RestRequest {
+                method: HttpMethod::Get,
+                path: "/channels/123/messages".to_string(),
+                headers: req_headers,
+                body: None,
+            },
+        )
+        .unwrap();
+    assert!(!resp.headers.contains_key("Set-Cookie"));
+    let hook_hdrs = seen_in_hook.lock().unwrap().clone();
+    assert!(!hook_hdrs.contains_key("Authorization"));
+    assert!(!hook_hdrs.contains_key("Cookie"));
+    assert!(!hook_hdrs.contains_key("X-Super-Properties"));
+    assert_eq!(hook_hdrs.get("Accept").map(String::as_str), Some("application/json"));
+
+    assert_eq!(
+        transport.seen_host_auth.lock().unwrap().as_deref(),
+        Some("Bot REAL_SECRET")
+    );
+    let sent_hdrs = transport.seen_req_headers.lock().unwrap().clone();
+    assert!(!sent_hdrs.contains_key("Authorization"));
+    assert!(!sent_hdrs.contains_key("X-Super-Properties"));
+    assert_eq!(sent_hdrs.get("X-Custom").map(String::as_str), Some("ok"));
+
+    let limited = client.execute(
+        "plugin-a",
+        RestRequest {
+            method: HttpMethod::Get,
+            path: "/channels/123/messages".to_string(),
+            headers: BTreeMap::new(),
+            body: None,
+        },
+    );
+    assert!(matches!(limited, Err(DataError::RateLimited { .. })));
+
+    let route = route_bucket_key(HttpMethod::Post, "/channels/999/messages");
+    let now = Instant::now();
+    rate_limits.update_from_response(
+        &route,
+        429,
+        &BTreeMap::new(),
+        r#"{"retry_after":2.0,"global":true}"#,
+        now,
+    );
+    assert!(rate_limits.check_delay("GET /channels/777", now) >= Duration::from_millis(1900));
+}
+
+#[test]
+fn json_config_redb_quota_ttl_and_vault_roundtrips() {
+    let temp = TempDir::new().unwrap();
+    let cfg = JsonConfigStore::new(temp.path().join("config")).unwrap();
+    cfg.set("demo", r#"{"enabled":true}"#).unwrap();
+    cfg.set("demo", r#"{"enabled":false,"n":2}"#).unwrap();
+    assert_eq!(cfg.get("demo").unwrap().as_deref(), Some(r#"{"enabled":false,"n":2}"#));
+    assert!(cfg.set("../escape", "{}").is_err());
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(cfg.root_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmp_leftovers.is_empty());
+
+    let clock_val = Arc::new(AtomicU64::new(1_000));
+    let clock_reader = Arc::clone(&clock_val);
+    let db_path = temp.path().join("kv.redb");
+    {
+        let kv = RedbKvStore::open_with_clock(
+            &db_path,
+            64,
+            Arc::new(move || clock_reader.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+        kv.set("logger", "msg1", r#"{"text":"01234567890123456789"}"#, Some(10))
+            .unwrap();
+        assert_eq!(kv.list_keys("logger", "msg").unwrap(), vec!["msg1"]);
+        let over = kv.set(
+            "logger",
+            "msg2",
+            r#"{"text":"abcdefghijklmnopqrstuvwxyz0123456789"}"#,
+            None,
+        );
+        assert!(matches!(over, Err(DataError::QuotaExceeded(_))));
+
+        clock_val.store(1_015, Ordering::Relaxed);
+        assert!(kv.get("logger", "msg1").unwrap().is_none());
+        kv.set(
+            "logger",
+            "msg2",
+            r#"{"text":"abcdefghijklmnopqrstuvwxyz0123456789"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kv.list_keys("logger", "msg").unwrap(), vec!["msg2"]);
+    }
+    let reopened = RedbKvStore::open(&db_path, 64).unwrap();
+    assert!(reopened.get("logger", "msg2").unwrap().is_some());
+
+    let sandbox_vault = PlatformSecretVault::sandbox(temp.path().join("sandbox-secrets")).unwrap();
+    assert_eq!(sandbox_vault.backend(), VaultBackend::SandboxFile);
+    sandbox_vault
+        .set("translate", "api_key", "super-secret-value-123")
+        .unwrap();
+    let raw_cipher = std::fs::read(sandbox_vault.entry_path("translate", "api_key").unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&raw_cipher).contains("super-secret-value-123"));
+    assert_eq!(
+        sandbox_vault.get("translate", "api_key").unwrap().as_deref(),
+        Some("super-secret-value-123")
+    );
+    let mut tampered = raw_cipher;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    std::fs::write(
+        sandbox_vault.entry_path("translate", "api_key").unwrap(),
+        tampered,
+    )
+    .unwrap();
+    assert!(sandbox_vault.get("translate", "api_key").is_err());
+
+    let dpapi_vault = PlatformSecretVault::dpapi(temp.path().join("dpapi-secrets")).unwrap();
+    assert_eq!(dpapi_vault.backend(), VaultBackend::Dpapi);
+    dpapi_vault
+        .set("translate", "dpapi_key", "dpapi-roundtrip-secret")
+        .unwrap();
+    let raw_dpapi = std::fs::read(dpapi_vault.entry_path("translate", "dpapi_key").unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&raw_dpapi).contains("dpapi-roundtrip-secret"));
+    assert_eq!(
+        dpapi_vault.get("translate", "dpapi_key").unwrap().as_deref(),
+        Some("dpapi-roundtrip-secret")
+    );
+    dpapi_vault.delete("translate", "dpapi_key").unwrap();
+    assert!(dpapi_vault.get("translate", "dpapi_key").unwrap().is_none());
+
+    let bundle = SunriseStorageBundle::open(temp.path().join("bundle"), 4096).unwrap();
+    bundle.kv_set("p1", "k1", r#"{"v":1}"#, None).unwrap();
+    assert_eq!(bundle.kv_get("p1", "k1").unwrap().as_deref(), Some(r#"{"v":1}"#));
+    bundle.config_set("p1", r#"{"a":true}"#).unwrap();
+    assert_eq!(bundle.config_get("p1").unwrap().as_deref(), Some(r#"{"a":true}"#));
+}
+
+#[tokio::test]
+async fn loopback_proxy_connect_http_and_ws_forwarding() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+    let shadow = Arc::new(ShadowStore::new());
+
+    let mut bad_cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap();
+    bad_cfg.bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+    assert!(LoopbackProxy::start(bad_cfg).await.is_err());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_saw_auth = Arc::new(Mutex::new(None::<String>));
+    let upstream_saw_auth_clone = Arc::clone(&upstream_saw_auth);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let auth_slot = Arc::clone(&upstream_saw_auth_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let auth_slot = Arc::clone(&auth_slot);
+                    async move {
+                        if req
+                            .headers()
+                            .get(http::header::UPGRADE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| v.eq_ignore_ascii_case("websocket"))
+                            .unwrap_or(false)
+                        {
+                            let key = req
+                                .headers()
+                                .get(http::header::SEC_WEBSOCKET_KEY)
+                                .unwrap()
+                                .to_str()
+                                .unwrap();
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
+                            let is_zstd = req
+                                .uri()
+                                .query()
+                                .unwrap_or("")
+                                .contains("compress=zstd-stream");
+                            tokio::spawn(async move {
+                                let upgraded = hyper::upgrade::on(req).await.unwrap();
+                                let mut ws = WebSocketStream::from_raw_socket(
+                                    TokioIo::new(upgraded),
+                                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                                    None,
+                                )
+                                .await;
+                                let msgs = [
+                                    r#"{"op":0,"t":"MESSAGE_CREATE","s":1,"d":{"id":"701","channel_id":"400","author":{"id":"500","username":"bob"},"content":"one"}}"#,
+                                    r#"{"op":0,"t":"MESSAGE_DELETE","s":2,"d":{"id":"701","channel_id":"400"}}"#,
+                                    r#"{"op":0,"t":"MESSAGE_CREATE","s":3,"d":{"id":"702","channel_id":"400","author":{"id":"500","username":"bob"},"content":"two"}}"#,
+                                ];
+                                if is_zstd {
+                                    let mut enc = ZstdStreamCompressor::new(3).unwrap();
+                                    for m in msgs {
+                                        let buf = enc.compress_frame(m.as_bytes()).unwrap();
+                                        let _ = ws.send(WsMessage::Binary(buf.into())).await;
+                                    }
+                                } else {
+                                    let mut enc = ZlibStreamCompressor::default();
+                                    for m in msgs {
+                                        let buf = enc.compress_frame(m.as_bytes()).unwrap();
+                                        let _ = ws.send(WsMessage::Binary(buf.into())).await;
+                                    }
+                                }
+                                let _ = ws.close(None).await;
+                            });
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .header(http::header::UPGRADE, "websocket")
+                                    .header(http::header::CONNECTION, "Upgrade")
+                                    .header(http::header::SEC_WEBSOCKET_ACCEPT, accept)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        if let Some(auth) = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            *auth_slot.lock().unwrap() = Some(auth.to_string());
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-ratelimit-bucket", "up-bkt")
+                                .header("x-ratelimit-remaining", "4")
+                                .body(Full::new(Bytes::from_static(br#"{"upstream":"ok"}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let hook_saw_auth = Arc::new(AtomicBool::new(false));
+    let hook_saw_auth_clone = Arc::clone(&hook_saw_auth);
+    rest_pipeline.register_request_hook("scrub-check", move |_caller, req| {
+        if req.headers.keys().any(|k| {
+            k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("cookie")
+                || k.eq_ignore_ascii_case("x-super-properties")
+        }) {
+            hook_saw_auth_clone.store(true, Ordering::Relaxed);
+        }
+        RestHookOutcome::Pass
+    });
+    gw_pipeline.register_inbound_fn(
+        "drop-del",
+        1,
+        EventPredicate::for_events(["MESSAGE_DELETE"]),
+        |_ev| GatewayInterceptOutcome::Drop,
+    );
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_shadow_store(Arc::clone(&shadow))
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+    assert!(proxy_addr.ip().is_loopback());
+    assert_ne!(proxy_addr.port(), 0);
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    {
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let deny_req = Request::builder()
+            .method("CONNECT")
+            .uri("evil.com:443")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let deny_resp = sender.send_request(deny_req).await.unwrap();
+        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+        let tls = TlsConnector::from(Arc::clone(&client_tls))
+            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v10/channels/123/messages")
+            .header("Host", "discord.com")
+            .header("Authorization", "Bot TOP_SECRET")
+            .header("Cookie", "sid=1")
+            .header("X-Super-Properties", "prop")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"upstream":"ok"}"#);
+        assert!(!hook_saw_auth.load(Ordering::Relaxed));
+        assert_eq!(
+            upstream_saw_auth.lock().unwrap().as_deref(),
+            Some("Bot TOP_SECRET")
+        );
+    }
+
+    for compress in ["zlib-stream", "zstd-stream"] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(
+            b"CONNECT gateway.discord.gg:443 HTTP/1.1\r\nHost: gateway.discord.gg:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+        let tls = TlsConnector::from(Arc::clone(&client_tls))
+            .connect(ServerName::try_from("gateway.discord.gg").unwrap(), tcp)
+            .await
+            .unwrap();
+        let uri = format!("wss://gateway.discord.gg/?v=10&encoding=json&compress={compress}");
+        let (mut ws, _) = tokio_tungstenite::client_async(uri, tls).await.unwrap();
+        let mut zdec = ZlibStreamDecompressor::new();
+        let mut sdec = ZstdStreamDecompressor::new().unwrap();
+        let mut seqs = Vec::new();
+        while let Some(Ok(WsMessage::Binary(bin))) = ws.next().await {
+            let plain = if compress == "zlib-stream" {
+                zdec.push_chunk(&bin).unwrap().unwrap()
+            } else {
+                sdec.decompress_chunk(&bin).unwrap()
+            };
+            let v: Value = serde_json::from_slice(&plain).unwrap();
+            seqs.push(v["s"].as_u64().unwrap());
+        }
+        assert_eq!(seqs, vec![1, 3]);
+    }
+    assert_eq!(shadow.get_message(701).unwrap().content, "one");
+    assert_eq!(shadow.get_message(702).unwrap().content, "two");
+    assert!(!shadow.is_message_deleted(701));
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}
+
+#[test]
+fn telemetry_blocker_covers_all_verified_paths_and_respects_allow_rules() {
+    let blocker = TelemetryBlocker::new();
+    assert!(blocker.is_enabled());
+
+    let blocked_connect = [
+        "sentry.io",
+        "o64374.ingest.us.sentry.io",
+        "o64374.ingest.sentry.io",
+        "datadog.discord.tools",
+        "api.lab.amplitude.com",
+        "crash-reporting.discord.com",
+    ];
+    for host in blocked_connect {
+        assert!(blocker.check_connect_host(host).is_some(), "expected blocked host: {host}");
+    }
+    assert!(blocker.check_connect_host("discord.com").is_none());
+    assert!(blocker.check_connect_host("gateway.discord.gg").is_none());
+
+    let empty = BTreeMap::new();
+    let r_science = blocker
+        .check_request_full(Some("discord.com"), Some(HttpMethod::Post), "/api/v9/science", &empty)
+        .unwrap();
+    assert_eq!(r_science.status, 204);
+    assert_eq!(r_science.headers.get("x-sunrise-blocked").map(String::as_str), Some("telemetry"));
+
+    assert_eq!(
+        blocker
+            .check_request_full(Some("discord.com"), Some(HttpMethod::Post), "/metrics/v2", &empty)
+            .unwrap()
+            .status,
+        204
+    );
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v10/metrics/v2",
+                &empty
+            )
+            .unwrap()
+            .status,
+        204
+    );
+    assert_eq!(
+        blocker
+            .check_request_full(Some("discord.com"), Some(HttpMethod::Post), "/api/v9/track", &empty)
+            .unwrap()
+            .status,
+        204
+    );
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v9/error-reporting",
+                &empty
+            )
+            .unwrap()
+            .status,
+        204
+    );
+
+    let r_sentry_ev = blocker
+        .check_request_full(Some("discord.com"), Some(HttpMethod::Post), "/sentry/events", &empty)
+        .unwrap();
+    assert_eq!(r_sentry_ev.status, 200);
+    assert_eq!(r_sentry_ev.body, "{}");
+
+    let r_minidump = blocker
+        .check_request_full(
+            Some("discord.com"),
+            Some(HttpMethod::Post),
+            "/api/4505053715759104/minidump/?sentry_key=abc",
+            &empty,
+        )
+        .unwrap();
+    assert_eq!(r_minidump.status, 200);
+    assert_eq!(r_minidump.body, "{}");
+
+    let r_envelope = blocker
+        .check_request_full(
+            Some("discord.com"),
+            Some(HttpMethod::Post),
+            "/api/4512273212899328/envelope/",
+            &empty,
+        )
+        .unwrap();
+    assert_eq!(r_envelope.status, 200);
+    assert_eq!(r_envelope.body, "{}");
+
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v9/guilds/12345/analytics/overview",
+                &empty
+            )
+            .unwrap()
+            .status,
+        204
+    );
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Put),
+                "/guilds/12345/analytics",
+                &empty
+            )
+            .unwrap()
+            .status,
+        204
+    );
+
+    assert!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Get),
+                "/api/v9/guilds/12345/analytics/overview",
+                &empty
+            )
+            .is_none()
+    );
+    assert!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Get),
+                "/api/v9/channels/123/messages",
+                &empty
+            )
+            .is_none()
+    );
+    assert!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v9/client-integrity",
+                &empty
+            )
+            .is_none()
+    );
+
+    let mut sentry_auth_hdr = BTreeMap::new();
+    sentry_auth_hdr.insert("Sentry-Auth".to_string(), "Sentry sentry_version=7".to_string());
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v9/custom-path",
+                &sentry_auth_hdr
+            )
+            .unwrap()
+            .status,
+        200
+    );
+
+    let mut env_ct_hdr = BTreeMap::new();
+    env_ct_hdr.insert(
+        "Content-Type".to_string(),
+        "application/x-sentry-envelope".to_string(),
+    );
+    assert_eq!(
+        blocker
+            .check_request_full(
+                Some("discord.com"),
+                Some(HttpMethod::Post),
+                "/api/v9/other",
+                &env_ct_hdr
+            )
+            .unwrap()
+            .status,
+        200
+    );
+
+    let stats = blocker.stats();
+    assert!(stats.enabled);
+    assert_eq!(stats.total, 18);
+    assert!(stats.science >= 4);
+    assert_eq!(stats.metrics, 2);
+    assert!(stats.crash_reports >= 3);
+    assert!(stats.sentry >= 6);
+
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let transport = Arc::new(MockTransport::default());
+    let client = TokenBlindRestClient::new(
+        transport,
+        rest_pipeline,
+        Arc::new(RateLimitTracker::new()),
+    );
+    let sci_res = client
+        .dispatch_rest(
+            "no-plugin",
+            RestRequest {
+                method: HttpMethod::Post,
+                path: "/api/v9/science".to_string(),
+                headers: BTreeMap::new(),
+                body: Some(r#"{"events":[]}"#.to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(sci_res.status, 204);
+
+    blocker.set_enabled(false);
+    assert!(
+        blocker
+            .check_request_full(Some("discord.com"), Some(HttpMethod::Post), "/api/v9/science", &empty)
+            .is_none()
+    );
+    assert!(blocker.check_connect_host("o64374.ingest.us.sentry.io").is_none());
+}
+
+#[tokio::test]
+async fn loopback_proxy_blocks_telemetry_and_crash_reports_by_default() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream_paths_clone = Arc::clone(&upstream_paths);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let paths = Arc::clone(&upstream_paths_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let paths = Arc::clone(&paths);
+                    async move {
+                        let line = format!("{} {}", req.method(), req.uri());
+                        paths.lock().unwrap().push(line);
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    for blocked_host in ["o64374.ingest.us.sentry.io:443", "o64374.ingest.sentry.io:443"] {
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("CONNECT")
+            .uri(blocked_host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get("x-sunrise-blocked")
+                .and_then(|v| v.to_str().ok()),
+            Some("telemetry")
+        );
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tcp.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    let tls = TlsConnector::from(Arc::clone(&client_tls))
+        .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let blocked_cases = [
+        ("POST", "/api/v9/science", None, 204u16),
+        ("POST", "/api/v9/metrics/v2", None, 204u16),
+        ("POST", "/sentry/events", None, 200u16),
+        ("POST", "/api/4505053715759104/minidump/?sentry_key=k", None, 200u16),
+        ("POST", "/api/v9/guilds/1/analytics", None, 204u16),
+        ("POST", "/api/v9/opaque", Some(("Sentry-Auth", "Sentry key=x")), 200u16),
+    ];
+    for (method, path, extra_hdr, expected_status) in blocked_cases {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", "discord.com");
+        if let Some((k, v)) = extra_hdr {
+            builder = builder.header(k, v);
+        }
+        let resp = sender
+            .send_request(builder.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected_status, "path {path}");
+        assert_eq!(
+            resp.headers()
+                .get("x-sunrise-blocked")
+                .and_then(|v| v.to_str().ok()),
+            Some("telemetry")
+        );
+    }
+
+    for (method, path) in [
+        ("GET", "/api/v9/channels/123/messages"),
+        ("GET", "/api/v9/guilds/1/analytics"),
+        ("POST", "/api/v9/client-integrity"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", "discord.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected allowed path {method} {path}");
+    }
+
+    let seen = upstream_paths.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            "GET /api/v9/channels/123/messages",
+            "GET /api/v9/guilds/1/analytics",
+            "POST /api/v9/client-integrity"
+        ]
+    );
+    assert_eq!(rest_pipeline.telemetry_blocker().stats().total, 8);
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}

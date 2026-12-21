@@ -1,0 +1,338 @@
+package sunrise:plugin@0.1.0;
+
+interface types {
+    type snowflake = u64;
+    type node-id = u32;
+    type handler-id = u32;
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    enum flex-dir {
+        row,
+        column,
+    }
+
+    record edges {
+        top: f32,
+        right: f32,
+        bottom: f32,
+        left: f32,
+    }
+
+    variant color-value {
+        rgba(tuple<u8, u8, u8, u8>),
+        token(string),
+    }
+
+    record style-props {
+        direction: option<flex-dir>,
+        gap: option<f32>,
+        padding: option<edges>,
+        margin: option<edges>,
+        width: option<f32>,
+        height: option<f32>,
+        radius: option<f32>,
+        bg: option<color-value>,
+        fg: option<color-value>,
+        border-width: option<f32>,
+        border-color: option<color-value>,
+        opacity: option<f32>,
+        font-size: option<f32>,
+        font-weight: option<u16>,
+        monospace: option<bool>,
+    }
+
+    record image-spec {
+        url: string,
+        width: option<f32>,
+        height: option<f32>,
+    }
+
+    record button-spec {
+        label: string,
+        style-variant: string,
+        disabled: bool,
+    }
+
+    record input-spec {
+        value: string,
+        placeholder: string,
+        password: bool,
+    }
+
+    record select-option {
+        value: string,
+        label: string,
+    }
+
+    record select-spec {
+        selected: string,
+        options: list<select-option>,
+    }
+
+    record slider-spec {
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+    }
+
+    record code-block-spec {
+        language: string,
+        code: string,
+    }
+
+    variant widget-type {
+        container,
+        row,
+        column,
+        scroll-view,
+        spacer,
+        divider,
+        text(string),
+        icon(string),
+        image(image-spec),
+        button(button-spec),
+        toggle(bool),
+        input(input-spec),
+        select(select-spec),
+        slider(slider-spec),
+        badge(string),
+        tooltip(string),
+        code-block(code-block-spec),
+    }
+
+    record ui-node {
+        id: node-id,
+        widget: widget-type,
+        style: style-props,
+        classes: list<string>,
+        on-click: option<handler-id>,
+        on-change: option<handler-id>,
+        children: list<node-id>,
+    }
+
+    record replace-tree-op {
+        root: option<node-id>,
+        nodes: list<ui-node>,
+    }
+
+    record patch-style-op {
+        id: node-id,
+        style: style-props,
+    }
+
+    record set-children-op {
+        id: node-id,
+        children: list<node-id>,
+    }
+
+    variant ui-op {
+        replace-tree(replace-tree-op),
+        upsert-node(ui-node),
+        remove-node(node-id),
+        patch-style(patch-style-op),
+        set-children(set-children-op),
+    }
+
+    variant ui-event {
+        click,
+        toggle(bool),
+        input(string),
+        select(string),
+        slider(f32),
+    }
+
+    enum scroll-policy {
+        reserve,
+        anchor-below,
+    }
+
+    record intrinsic-size {
+        width: option<f32>,
+        height: option<f32>,
+        min-height: option<f32>,
+    }
+
+    record template-def {
+        plugin-id: string,
+        slot-id: string,
+        when-expr-json: option<string>,
+        badge-text-json: option<string>,
+        fg-expr-json: option<string>,
+        bg-expr-json: option<string>,
+        classes: list<string>,
+        style: style-props,
+        on-click: option<handler-id>,
+    }
+
+    record gateway-event {
+        name: string,
+        domain-id: u8,
+        payload-json: string,
+        seq: option<u64>,
+        synthetic: bool,
+    }
+
+    variant gateway-outcome {
+        pass,
+        mutate-json(string),
+        drop-event,
+    }
+
+    record header-pair {
+        name: string,
+        value: string,
+    }
+
+    record rest-request {
+        method: string,
+        path: string,
+        headers: list<header-pair>,
+        body: option<string>,
+    }
+
+    record rest-response {
+        status: u16,
+        headers: list<header-pair>,
+        body: string,
+    }
+
+    record user-snapshot {
+        id: snowflake,
+        username: string,
+        global-name: option<string>,
+        avatar: option<string>,
+        bot: bool,
+    }
+
+    record guild-snapshot {
+        id: snowflake,
+        name: string,
+        owner-id: snowflake,
+        member-count: u32,
+        hydration: string,
+    }
+
+    record channel-snapshot {
+        id: snowflake,
+        guild-id: option<snowflake>,
+        channel-type: u8,
+        name: option<string>,
+    }
+
+    record message-snapshot {
+        id: snowflake,
+        channel-id: snowflake,
+        guild-id: option<snowflake>,
+        author-id: snowflake,
+        content: string,
+        timestamp: string,
+        edited-timestamp: option<string>,
+        deleted: bool,
+    }
+
+    record command-option {
+        name: string,
+        description: string,
+        option-type: string,
+        required: bool,
+    }
+
+    record command-def {
+        name: string,
+        description: string,
+        options: list<command-option>,
+    }
+
+    record command-invocation {
+        command-name: string,
+        channel-id: option<snowflake>,
+        guild-id: option<snowflake>,
+        args-json: string,
+    }
+
+    record command-result {
+        ok: bool,
+        reply-text: option<string>,
+        send-content: option<string>,
+    }
+
+    record plugin-info {
+        id: string,
+        name: string,
+        version: string,
+        description: string,
+    }
+}
+
+interface host {
+    use types.{
+        snowflake, log-level, ui-op, scroll-policy, intrinsic-size,
+        template-def, rest-request, rest-response, user-snapshot,
+        guild-snapshot, channel-snapshot, message-snapshot, command-def,
+    };
+
+    log: func(level: log-level, message: string);
+    current-user-id: func() -> option<snowflake>;
+    get-user: func(id: snowflake) -> option<user-snapshot>;
+    get-guild: func(id: snowflake) -> option<guild-snapshot>;
+    get-channel: func(id: snowflake) -> option<channel-snapshot>;
+    get-message: func(id: snowflake) -> option<message-snapshot>;
+    get-member-json: func(guild-id: snowflake, user-id: snowflake) -> option<string>;
+    get-voice-state-json: func(user-id: snowflake) -> option<string>;
+    get-presence-json: func(user-id: snowflake) -> option<string>;
+    get-relationships-json: func() -> string;
+    is-message-deleted: func(id: snowflake) -> bool;
+    get-message-edits-json: func(id: snowflake) -> string;
+
+    set-meta: func(scope: string, key: string, value-json: string) -> result<_, string>;
+    get-meta: func(scope: string, key: string) -> option<string>;
+
+    commit-ui-ops: func(slot-id: string, target-id: snowflake, ops: list<ui-op>, size: intrinsic-size, policy: scroll-policy) -> result<_, string>;
+    mount-template: func(template: template-def) -> result<_, string>;
+    unmount-slot: func(slot-id: string) -> result<_, string>;
+
+    upsert-stylesheet: func(style-id: string, source: string, layer: u8) -> result<_, string>;
+    remove-stylesheet: func(style-id: string) -> result<_, string>;
+
+    kv-get: func(key: string) -> option<string>;
+    kv-set: func(key: string, value-json: string) -> result<_, string>;
+    kv-delete: func(key: string) -> result<_, string>;
+
+    send-rest: func(req: rest-request) -> result<rest-response, string>;
+    enqueue-synthetic-gateway: func(event-name: string, payload-json: string) -> result<_, string>;
+    register-command: func(cmd: command-def) -> result<_, string>;
+}
+
+interface lifecycle {
+    use types.{plugin-info};
+
+    describe: func() -> plugin-info;
+    on-start: func() -> result<_, string>;
+    on-stop: func();
+    on-setting-change: func(key: string, value-json: string) -> result<_, string>;
+}
+
+interface events {
+    use types.{gateway-event, gateway-outcome, rest-request, rest-response, ui-event, handler-id, command-invocation, command-result};
+
+    on-gateway-event: func(event: gateway-event) -> gateway-outcome;
+    on-rest-request: func(req: rest-request) -> option<rest-request>;
+    on-rest-response: func(req: rest-request, resp: rest-response) -> option<rest-response>;
+    on-ui-event: func(handler: handler-id, event: ui-event) -> result<_, string>;
+    on-command: func(invocation: command-invocation) -> command-result;
+    transform-code-block: func(language: string, code: string) -> option<string>;
+}
+
+world sunrise-plugin {
+    import host;
+    export lifecycle;
+    export events;
+}

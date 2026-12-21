@@ -1,0 +1,40 @@
+[package]
+name = "sunrise-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sunrise-abi.workspace = true
+sunrise-css.workspace = true
+sunrise-data.workspace = true
+sunrise-gpui.workspace = true
+sunrise-hooks.workspace = true
+sunrise-runtime.workspace = true
+dashmap.workspace = true
+directories.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true

@@ -1,0 +1,39 @@
+/**
+ * @name Midnight Legacy Fixture
+ * @author Sunrise Test Suite
+ * @description BetterDiscord legacy theme fixture verifying Tier-A variable mapping and selector diagnostics.
+ * @version 1.2.0
+ * @source https://example.invalid/midnight-legacy
+ */
+
+:root {
+  --background-primary: #11131a;
+  --background-secondary: #0d0f15;
+  --background-secondary-alt: #0b0d12;
+  --background-tertiary: #080a0e;
+  --background-floating: #171a24;
+  --background-accent: #272c3c;
+  --channeltextarea-background: #151822;
+  --text-normal: #e1e6f2;
+  --text-muted: #848da6;
+  --text-link: #70b0ff;
+  --header-primary: #f4f6fc;
+  --header-secondary: #a2acc4;
+  --channels-default: #8f99b2;
+  --interactive-normal: #a9b3cc;
+  --interactive-hover: #e6ecfa;
+  --interactive-active: #ffffff;
+  --interactive-muted: #4b5266;
+  --brand-experiment: #5865f2;
+  --font-primary: "Inter", sans-serif;
+  --font-display: "Inter", sans-serif;
+  --font-code: "JetBrains Mono", monospace;
+}
+
+.chatContent_f75fb0 > div {
+  background: #11131a;
+}
+
+.theme-dark .container__2637a {
+  border-radius: 8px;
+}

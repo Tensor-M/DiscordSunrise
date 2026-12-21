@@ -1,0 +1,82 @@
+pub mod actions;
+pub mod allocator;
+pub mod detour;
+pub mod error;
+pub mod gateway;
+pub mod iat;
+pub mod manifest;
+pub mod net;
+pub mod pe;
+pub mod sandbox_shield;
+pub mod solver;
+pub mod style_recovery;
+pub mod telemetry_guard;
+pub mod veh;
+
+pub use actions::{
+    ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
+    ProcessLaunchHook, classify_process_launch, classify_process_launch_with_env,
+    has_crash_reporter_env, parse_windows_env_block, prepend_action_node, walk_action_list,
+};
+pub use allocator::{
+    TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,
+    global_allocator, register_global_allocator,
+};
+pub use detour::{
+    ABS_JMP_LEN, CfgCallThunkTable, EntryCallbackFn, EntryPointDetour, ExecutableSlab,
+    InlineDetour, RelocatedPrologue, build_entrypoint_trampoline_thunk, encode_abs_jmp_x64,
+    make_cfg_call_thunk, prewarm_cfg_call_thunks, register_cfg_valid_target, relocate_prologue,
+    restore_entrypoint_prologue, write_protected_code,
+};
+pub use error::HooksError;
+pub use gateway::{
+    GW_THUNK_CAPACITY, GW_THUNKS, GatewayFallbackRegistryHook, GatewayInterceptor,
+    GatewaySingleHook, GwDispatchSingleFn, GwHandler, GwLookup, GwLookupFn, GwPayloadEnvelope,
+    GwRegistryBuilderFn, HashbrownRawTable40, SKIPPED_DISPATCH_SRET, SyntheticReplayQueue,
+    dispatch_single_with_fns, dispatch_thunk_slot, patch_gateway_hashbrown_table,
+    register_gw_thunk_slot, reset_gw_thunk_slots, set_gateway_interceptor,
+    validate_hashbrown_header,
+};
+pub use iat::{
+    IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
+};
+pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
+pub use net::{
+    CertVerifyPinHook, EndpointRuleRegistry, HttpPollHooks, HttpPollObserver, HttpTypingPollFn,
+    HttpTypingPollHook, clear_all_endpoint_rules, clear_plugin_endpoint_rules,
+    is_allowed_discord_host, is_typing_drop_fast_path_active, list_endpoint_rules,
+    remove_endpoint_rule, reset_suppressed_endpoint_count, set_http_poll_observer,
+    set_pinned_loopback_ca_thumbprint, should_allow_pinned_loopback_cert, should_drop_endpoint,
+    suppressed_endpoint_count, try_suppress_typing_future, upsert_endpoint_rule,
+};
+pub use pe::{
+    DataDirectory, GuardCfInfo, ImportEntry, PeImage, PeSection, RuntimeFunction, RustLocation,
+};
+pub use sandbox_shield::{
+    SANDBOX_PROFILE_GUID, SandboxShield, clear_sandbox_guard_events, fill_wide_profile_buffer,
+    format_guid_folder_name, is_readonly_system_known_folder, resolve_sandbox_known_folder,
+    sandbox_guard_events, sandbox_profile_dir, should_block_hkcu_registry,
+};
+pub use solver::{
+    ResolveReport, StageTimingsMs, TelemetryChokePoints, resolve_binary,
+    resolve_binary_with_report, resolve_telemetry_choke_points,
+};
+pub use style_recovery::{DivLayoutInfo, recover_div_layout, recover_style_offset_map};
+pub use telemetry_guard::{
+    ENV_DISABLE_CRASH_REPORTS, ENV_DISABLE_TELEMETRY, TelemetryBlockRecord, TelemetryGuard,
+    blocked_telemetry_count, blocked_telemetry_records, clear_telemetry_block_records,
+    is_blocked_telemetry_request, is_blocked_telemetry_url, is_crash_reporter_spawn,
+    is_telemetry_guard_enabled, record_telemetry_block, set_telemetry_guard_enabled,
+    should_enable_telemetry_guard_from_env, suppress_live_minidump_stub,
+    suppress_sentry_hook_minidump_stub,
+};
+pub use veh::{
+    STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION, STATUS_PRIV_INSTRUCTION,
+    STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW, VehGuard, attribute_fault_raw,
+    configure_veh_context, is_fatal_exception_code, register_patched_prologue,
+    reset_prologue_registry,
+};
+
+pub fn crate_name() -> &'static str {
+    "sunrise-hooks"
+}

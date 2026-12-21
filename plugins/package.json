@@ -1,0 +1,17 @@
+{
+  "name": "discord-sunrise-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./sdk": "./sdk/index.ts",
+    "./sdk/jsx-runtime": "./sdk/jsx-runtime.ts",
+    "./vencord-compat": "./vencord-compat/index.ts",
+    "./builtin": "./builtin/index.ts"
+  },
+  "scripts": {
+    "build": "bun run build.ts",
+    "test": "bun test",
+    "check": "bun run build.ts && bun test"
+  }
+}
