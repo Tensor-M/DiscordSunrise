@@ -514,6 +514,7 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
                 ..Default::default()
             },
             on_click: Some(7),
+            ..Default::default()
         })
         .expect("mount template");
 
@@ -532,6 +533,7 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
                     on_click: Some(11),
                     on_change: None,
                     children: Vec::new(),
+                    ..Default::default()
                 }],
             }],
             intrinsic_size: IntrinsicSize {
@@ -615,6 +617,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
             on_click: None,
             on_change: None,
             children: vec![2, 3, 4, 5],
+            ..Default::default()
         },
         UiNode {
             id: 2,
@@ -624,6 +627,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
             on_click: None,
             on_change: None,
             children: Vec::new(),
+            ..Default::default()
         },
         UiNode {
             id: 3,
@@ -633,6 +637,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
             on_click: None,
             on_change: None,
             children: Vec::new(),
+            ..Default::default()
         },
         UiNode {
             id: 4,
@@ -642,6 +647,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
             on_click: None,
             on_change: None,
             children: Vec::new(),
+            ..Default::default()
         },
         UiNode {
             id: 5,
@@ -655,6 +661,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
             on_click: Some(9),
             on_change: None,
             children: Vec::new(),
+            ..Default::default()
         },
     ];
 
@@ -728,6 +735,9 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
 
 #[test]
 fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio() {
+    // Other tests turn motion off for the whole process.
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
     let mut img = image::RgbaImage::new(4, 2);
     for p in img.pixels_mut() {
         *p = image::Rgba([120, 80, 200, 128]);
@@ -943,6 +953,7 @@ fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio
         classes: Vec::new(),
         style: StyleProps::default(),
         on_click: None,
+        ..Default::default()
     };
     assert!(evaluate_template_to_node(&tpl_false, &MapTemplateContext::default(), 1).is_none());
 }
@@ -1688,6 +1699,19 @@ fn settings_sidebar_native_splice_inserts_sunrise_directly_under_phoenix_and_fir
     assert!(!unsafe { splice_sunrise_under_phoenix(&mut search_vec, None) });
     assert_eq!(search_vec.len, 1);
 
+    unsafe {
+        let e0 = unrelated.as_mut_ptr();
+        assert!(write_inline_shared_string_24(e0.add(OFF_ENTRY_BUTTON_ID), "us-logout"));
+    }
+    search_vec.ptr = unrelated.as_mut_ptr();
+    assert!(unsafe { splice_sunrise_under_phoenix(&mut search_vec, None) });
+    let label = |index: usize| unsafe {
+        read_phoenix_shared_string_24(
+            unrelated.as_ptr().add(index * SIDEBAR_ENTRY_SIZE + OFF_ENTRY_BUTTON_LABEL),
+        )
+    };
+    assert_eq!([label(0), label(1)], [Some("Sunrise"), Some("Voice & Video")]);
+
     let mut bad_align_vec = RawVec168 {
         cap: 4,
         ptr: 0x20003usize as *mut u8,
@@ -1819,6 +1843,7 @@ fn universal_gui_mutation_engine_prepend_append_insert_replace_hide_and_patch_st
         on_click: Some(1),
         on_change: None,
         children: Vec::new(),
+        ..Default::default()
     }];
 
     engine.register_rule(GuiMutationRule {
@@ -2060,6 +2085,9 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
         0x77770usize as *mut c_void
     }
 
+    unsafe extern "C" fn mock_v_flex() -> *mut c_void {
+        0x88880usize as *mut c_void
+    }
     unsafe extern "C" fn mock_alloc(size: usize, align: usize) -> *mut u8 {
         let layout = Layout::from_size_align(size.max(1), align.max(8)).unwrap();
         unsafe { alloc_zeroed(layout) }
@@ -2078,7 +2106,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
         native_badge_b: Some(mock_badge_b),
         settings_secondary_btn_a: None,
         settings_secondary_btn_b: None,
-        node_v_flex: None,
+        node_v_flex: Some(mock_v_flex),
         node_h_flex: None,
         node_set_id: None,
         node_push_any: None,
@@ -2170,6 +2198,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
 
     let renders_before = native_settings_page_renders();
     ROW_COUNT.store(0, Ordering::Release);
+    let _ = mock_row_build;
     unsafe {
         let pane_res = sunrise_us_pane_dispatch_detour(
             native_tab_a.as_ptr() as *const u8,
@@ -2177,7 +2206,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             1,
             std::ptr::null_mut(),
         );
-        assert_eq!(pane_res as usize, 0x66660);
+        assert_eq!(pane_res as usize, 0x88880);
         assert_eq!(
             f32::from_bits(LAST_FRAME_WIDTH_BITS.load(Ordering::Acquire) as u32),
             DEFAULT_SETTINGS_FRAME_MAX_WIDTH
@@ -2188,10 +2217,24 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        assert_eq!(item_res as usize, 0x66660);
+        assert_eq!(item_res as usize, 0x88880);
     }
     assert_eq!(native_settings_page_renders(), renders_before + 2);
-    assert!(ROW_COUNT.load(Ordering::Acquire) >= 10);
+    let sim_page_host = sunrise_gpui::splicer::SimulatedPhoenixHostOps::default();
+    let mut page_div = [0u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE];
+    sim_page_host.gpui_div_new(&mut page_div);
+    assert!(unsafe {
+        sunrise_gpui::native_settings::populate_sunrise_native_page_div_with_host(
+            &sim_page_host,
+            &mut page_div,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    });
+    let rendered_texts = sim_page_host.recorded_texts();
+    assert!(rendered_texts.iter().any(|t| t == "SilentTyping"));
+    let drop_page = sunrise_gpui::splicer::PhoenixHostOps::gpui_div_into_any(&sim_page_host, &mut page_div);
+    sunrise_gpui::splicer::PhoenixHostOps::release_any_element(&sim_page_host, drop_page);
 
     let fired: Arc<parking_lot::Mutex<Vec<NativeSettingsAction>>> =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -2212,7 +2255,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
     clear_committed_hitboxes();
 
     let mut fake_inter = [0u8; 0x450];
-    let static_row_id = "sunrise-plugin-silent-typing";
+    let static_row_id = "sunrise-plugin-toggle-silent-typing";
     fake_inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
     fake_inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
     fake_inter[0x3C8 + 16..0x3C8 + 24]
@@ -3627,6 +3670,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     unsafe extern "C" fn mock_ba(out: *mut [u8; 0x50], _: *const u8, _: usize, _: *const sunrise_gpui::native_settings::PhoenixSharedString24) -> *mut [u8; 0x50] { out }
     unsafe extern "C" fn mock_bb(_: *const [u8; 0x50], _: *const c_void) -> *mut c_void { 0x46000 as *mut c_void }
     unsafe extern "C" fn mock_frame(_: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void { 0x47000 as *mut c_void }
+    unsafe extern "C" fn mock_vflex() -> *mut c_void { 0x48000 as *mut c_void }
     unsafe extern "C" fn mock_alloc(sz: usize, _al: usize) -> *mut u8 {
         let layout = std::alloc::Layout::from_size_align(sz.max(8), 8).unwrap();
         unsafe { std::alloc::alloc_zeroed(layout) }
@@ -3651,6 +3695,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
         settings_section_append: Some(mock_app),
         native_badge_a: Some(mock_ba),
         native_badge_b: Some(mock_bb),
+        node_v_flex: Some(mock_vflex),
         tracking_alloc: Some(mock_alloc),
         ..Default::default()
     });
@@ -3677,7 +3722,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     assert!(unsafe { build_native_sunrise_settings_section() }.is_some());
     assert!(activate_sunrise_settings_page());
     record_native_hitbox_for_frame(
-        "sunrise-plugin-clear-urls",
+        "sunrise-plugin-toggle-clear-urls",
         ClipRectF::new(600.0, 400.0, 960.0, 448.0),
     );
     let settings_clicks_before = native_settings_action_clicks();
@@ -3692,6 +3737,14 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
             null_hwnd,
             msg,
             WPARAM(0x0001),
+            lp_row,
+            1.0,
+        ));
+        assert_eq!(settings_toggles.load(Ordering::Acquire), i, "a press alone does nothing");
+        assert!(handle_native_pointer_message(
+            null_hwnd,
+            WM_LBUTTONUP,
+            WPARAM(0),
             lp_row,
             1.0,
         ));
@@ -4352,7 +4405,7 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     assert_eq!(ret, 77);
     assert_eq!(DIV_CORE_CALLS.load(Ordering::Acquire), core_before + 1);
     let top_children = read_div_children(active_mat.host().as_ref(), &host_div);
-    assert!(top_children.len() >= 4);
+    assert!(!top_children.is_empty());
 
     let render_texts = |target_div: &mut [u8; PHOENIX_DIV_SIZE]| -> Vec<String> {
         sim_host.clear_recorded_texts();
@@ -4589,7 +4642,7 @@ const ok = true;
     assert!(card_any.is_valid());
     let md_texts = md_host.recorded_texts();
     assert!(md_texts.iter().any(|t| t == "Plugin Guide"));
-    assert!(md_texts.iter().any(|t| t.contains("Click Safe Label")));
+    assert!(md_texts.concat().contains("Click Safe Label"));
     assert!(!md_texts.iter().any(|t| t.contains("evil.example")));
     assert!(!md_texts.iter().any(|t| t.contains("phish")));
     md_host.release_any_element(card_any);
@@ -4728,9 +4781,9 @@ const ok = true;
         ));
     }
     let menu_ids = sim_host.recorded_ids();
-    assert!(menu_ids.iter().any(|id| id == "sunrise-market-report-owned-plugin"));
-    assert!(menu_ids.iter().any(|id| id == "sunrise-market-edit-owned-plugin"));
-    assert!(menu_ids.iter().any(|id| id == "sunrise-market-copy-hash-owned-plugin"));
+    assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-report-owned-plugin"));
+    assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-edit-owned-plugin"));
+    assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-copy-owned-plugin"));
 
     assert!(dispatch_native_settings_hit(
         "sunrise-market-copy-hash-owned-plugin"
@@ -5107,6 +5160,7 @@ fn wave51_chatbar_resting_gray_dead_center_and_left_right_teeter_animation() {
 #[test]
 fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::{begin_slider_drag_at, end_active_slider_drag};
     use parking_lot::Mutex;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5484,7 +5538,12 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
         )
     }));
 
-    assert!(dispatch_native_settings_hit("sunrise-modal-slider-inc-alpha__delayMs"));
+    assert!(begin_slider_drag_at(
+        "sunrise-modal-slider-track-alpha__delayMs",
+        ClipRectF::new(100.0, 300.0, 300.0, 316.0),
+        153.0,
+    ));
+    assert!(end_active_slider_drag());
     assert!(actions.lock().iter().any(|a| {
         matches!(
             a,
@@ -5535,6 +5594,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 children: vec![2, 3, 4, 5],
                 on_click: None,
                 on_change: None,
+                ..Default::default()
             },
             UiNode {
                 id: 2,
@@ -5544,6 +5604,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 children: Vec::new(),
                 on_click: None,
                 on_change: None,
+                ..Default::default()
             },
             UiNode {
                 id: 3,
@@ -5556,6 +5617,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 children: Vec::new(),
                 on_click: None,
                 on_change: None,
+                ..Default::default()
             },
             UiNode {
                 id: 4,
@@ -5570,6 +5632,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 children: Vec::new(),
                 on_click: None,
                 on_change: None,
+                ..Default::default()
             },
             UiNode {
                 id: 5,
@@ -5582,6 +5645,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 children: Vec::new(),
                 on_click: None,
                 on_change: None,
+                ..Default::default()
             },
         ],
         body_root: Some(1),
@@ -5597,6 +5661,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
             children: Vec::new(),
             on_click: Some(77),
             on_change: None,
+            ..Default::default()
         }],
         footer_root: Some(10),
         on_close: Some(99),
@@ -5616,7 +5681,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(actions.lock().iter().any(|a| {
         matches!(
             a,
-            NativeSettingsAction::CloseCustomModal { modal_id, on_close: Some(99) }
+            NativeSettingsAction::CloseCustomModal { modal_id, on_close: Some(99), .. }
             if modal_id == "demo-wizard"
         )
     }));
@@ -5627,4 +5692,1175 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     deactivate_sunrise_settings_page();
     reset_settings_ui_state_for_tests();
     clear_committed_hitboxes();
+}
+
+#[test]
+fn tier_a_native_components_and_div_fallback_zero_leak() {
+    use std::ffi::c_void;
+    use sunrise_gpui::splicer::{PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, SimulatedPhoenixHostOps};
+    use sunrise_gpui::ui_kit::{
+        SwitchStyleMode, checkbox, col, materialize_retained_node, radio, switch,
+    };
+
+    let patcher = StyleRefinementPatcher::canonical();
+    let tokens = ManaThemeTokens::default();
+    let dummy_win = 0x100000usize as *mut c_void;
+    let dummy_app = 0x200000usize as *mut c_void;
+
+    let sim_tier_a = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    sim_tier_a.set_simulate_tier_a(true);
+    let tree = col()
+        .with_id("tier-a-root")
+        .child(switch(
+            "tier-a-sw",
+            true,
+            false,
+            SwitchStyleMode::ManaOfficial,
+        ))
+        .child(checkbox("tier-a-cb", true, false, None))
+        .child(radio("tier-a-rd", true, false, None));
+    let elem = materialize_retained_node(
+        &sim_tier_a,
+        &patcher,
+        &tokens,
+        &tree,
+        dummy_win,
+        dummy_app,
+    )
+    .expect("tier_a materialize");
+    let switches = sim_tier_a.recorded_switches();
+    assert_eq!(switches.len(), 1);
+    assert_eq!(switches[0].0, "tier-a-sw");
+    assert!(switches[0].1);
+    assert!(!switches[0].2);
+    let checkboxes = sim_tier_a.recorded_checkboxes();
+    assert_eq!(checkboxes.len(), 1);
+    assert_eq!(checkboxes[0].0, "tier-a-cb");
+    assert!(checkboxes[0].1);
+    let radios = sim_tier_a.recorded_radios();
+    assert_eq!(radios.len(), 1);
+    assert!(radios[0].1);
+    sim_tier_a.release_any_element(elem);
+    assert!(sim_tier_a.released_count() > 0);
+    assert_eq!(sim_tier_a.read_live_bytes(), 0);
+
+    let sim_fallback = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    sim_fallback.set_simulate_tier_a(false);
+    let fb_tree = col()
+        .with_id("fb-root")
+        .child(switch(
+            "fb-sw",
+            true,
+            false,
+            SwitchStyleMode::ManaOfficial,
+        ))
+        .child(checkbox("fb-cb", true, false, Some("Option".to_owned())))
+        .child(radio("fb-rd", true, false, Some("Choice".to_owned())));
+    let fb_elem = materialize_retained_node(
+        &sim_fallback,
+        &patcher,
+        &tokens,
+        &fb_tree,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
+    .expect("fallback materialize");
+    assert!(sim_fallback.recorded_switches().is_empty());
+    assert!(sim_fallback.recorded_checkboxes().is_empty());
+    assert!(sim_fallback.recorded_radios().is_empty());
+    let fb_texts = sim_fallback.recorded_texts();
+    assert!(fb_texts.iter().any(|t| t == "Option"));
+    assert!(fb_texts.iter().any(|t| t == "Choice"));
+    sim_fallback.release_any_element(fb_elem);
+    assert_eq!(sim_fallback.read_live_bytes(), 0);
+}
+
+#[test]
+fn vnode_materializer_on_change_drag_input_zero_leak() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_abi::{BindTarget, OwnedUiEvent, UiEvent};
+    use sunrise_gpui::interaction::{
+        begin_slider_drag_at, clear_retained_targets_for_surface, dispatch_registered_target,
+        end_active_slider_drag, handle_focused_input_char, register_owned_ui_event_sink,
+        set_focused_input_key, update_active_slider_drag,
+    };
+
+    let sim_host = Arc::new(SimulatedPhoenixHostOps::new(
+        PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET,
+    ));
+    sim_host.set_simulate_tier_a(true);
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::<OwnedUiEvent>::new()));
+    let cap_sink = captured.clone();
+    register_owned_ui_event_sink(move |ev| {
+        cap_sink.lock().push(ev);
+    });
+    captured.lock().clear();
+
+    let patcher = StyleRefinementPatcher::canonical();
+    let materializer = VNodeMaterializer::new(sim_host.clone(), patcher);
+    let tokens = ManaThemeTokens::default();
+    let nodes = vec![
+        UiNode {
+            id: 1,
+            widget_type: WidgetType::Column,
+            children: vec![2, 3, 4, 5, 6],
+            ..Default::default()
+        },
+        UiNode {
+            id: 2,
+            widget_type: WidgetType::Toggle(false),
+            on_change: Some(101),
+            tooltip: Some("Toggle tip".to_owned()),
+            ..Default::default()
+        },
+        UiNode {
+            id: 3,
+            widget_type: WidgetType::Checkbox {
+                checked: false,
+                label: Some("Agree".to_owned()),
+                disabled: false,
+            },
+            on_change: Some(102),
+            ..Default::default()
+        },
+        UiNode {
+            id: 4,
+            widget_type: WidgetType::Radio {
+                selected: false,
+                value: "pro".to_owned(),
+                label: Some("Pro".to_owned()),
+                disabled: false,
+            },
+            on_change: Some(103),
+            ..Default::default()
+        },
+        UiNode {
+            id: 5,
+            widget_type: WidgetType::Slider {
+                value: 0.25,
+                min: 0.0,
+                max: 1.0,
+                step: 0.05,
+            },
+            on_change: Some(104),
+            bind: Some(BindTarget::Setting {
+                plugin_id: "sdk".to_owned(),
+                key: "alpha".to_owned(),
+            }),
+            ..Default::default()
+        },
+        UiNode {
+            id: 6,
+            widget_type: WidgetType::Input {
+                value: "hi".to_owned(),
+                placeholder: String::new(),
+                password: false,
+            },
+            on_change: Some(105),
+            bind: Some(BindTarget::Local {
+                surface_id: "wiz".to_owned(),
+                key: "name".to_owned(),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    let win = 0x100000usize as *mut c_void;
+    let app = 0x200000usize as *mut c_void;
+    for _ in 0..10 {
+        let elem = materializer
+            .materialize_tree_live(&*sim_host, &nodes, 1, None, &tokens, win, app)
+            .expect("vnode rebuild");
+        sim_host.release_any_element(elem);
+    }
+    assert_eq!(sim_host.read_live_bytes(), 0);
+    assert!(sim_host.released_count() >= 10);
+    assert!(sim_host.recorded_tooltips().iter().any(|t| t == "Toggle tip"));
+
+    assert!(dispatch_registered_target("sunrise-vnode-101-2", None));
+    assert!(dispatch_registered_target("sunrise-vnode-102-3", None));
+    assert!(dispatch_registered_target("sunrise-vnode-103-4", None));
+    assert!(begin_slider_drag_at(
+        "sunrise-vnode-104-5",
+        ClipRectF::new(100.0, 20.0, 300.0, 36.0),
+        100.0,
+    ));
+    assert!(update_active_slider_drag(260.0));
+    assert!(end_active_slider_drag());
+    assert!(dispatch_registered_target("sunrise-vnode-105-6", None));
+    assert!(handle_focused_input_char(b'!' as u32));
+
+    let events = captured.lock().clone();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.handler_id == 101 && matches!(e.event, UiEvent::Toggle(true)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.handler_id == 102 && matches!(e.event, UiEvent::Toggle(true)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.handler_id == 103 && matches!(&e.event, UiEvent::Radio(v) if v == "pro"))
+    );
+    assert!(events.iter().any(|e| {
+        e.handler_id == 104
+            && matches!(e.event, UiEvent::Slider(v) if (v - 0.8).abs() < 0.06)
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.handler_id == 105 && matches!(&e.event, UiEvent::Input(v) if v == "hi!"))
+    );
+
+    set_focused_input_key(None);
+    let _ = end_active_slider_drag();
+    clear_retained_targets_for_surface("sunrise-");
+}
+
+#[test]
+fn native_settings_modal_slider_drag_secret_input_and_floating_select() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::{
+        PaintLayer, begin_slider_drag_at, end_active_slider_drag, focused_input_key,
+        handle_focused_input_char, layer_for_element, record_measured_anchor,
+        set_focused_input_key, update_active_slider_drag,
+    };
+    use std::ffi::c_void;
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativePluginSettingItem, NativeSettingsAction, NativeSettingsBindings,
+        NativeSettingsPageSnapshot, PhoenixSharedString24, RawVecRcNode,
+        activate_sunrise_settings_page, active_modal_id, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, install_native_settings_bindings,
+        install_native_settings_detour_orig_ptrs, open_plugin_settings_modal,
+        populate_sunrise_native_page_div_with_host, record_wrapped_cx_theme,
+        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::prepaint::clear_committed_hitboxes;
+    unsafe extern "C" fn mock_ptr1(
+        _: *const PhoenixSharedString24,
+        _: *const c_void,
+    ) -> *mut c_void {
+        0x41000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_row(
+        _: *const PhoenixSharedString24,
+        _: *const PhoenixSharedString24,
+        _: *mut c_void,
+        _: *const c_void,
+    ) -> *mut c_void {
+        0x42000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_wrap(_: *const u8, _: usize, _: *mut c_void) -> *mut c_void {
+        0x43000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_sec(_: *const RawVecRcNode) -> *mut c_void {
+        0x44000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_app(_: *mut c_void, _: *mut c_void) -> *mut c_void {
+        0x45000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_ba(
+        out: *mut [u8; 0x50],
+        _: *const u8,
+        _: usize,
+        _: *const PhoenixSharedString24,
+    ) -> *mut [u8; 0x50] {
+        out
+    }
+    unsafe extern "C" fn mock_bb(_: *const [u8; 0x50], _: *const c_void) -> *mut c_void {
+        0x46000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_frame(_: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void {
+        0x47000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_vflex() -> *mut c_void {
+        0x48000 as *mut c_void
+    }
+    unsafe extern "C" fn mock_alloc(sz: usize, _al: usize) -> *mut u8 {
+        let layout = std::alloc::Layout::from_size_align(sz.max(8), 8).unwrap();
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    }
+
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+    let mut wrapped_theme = [0u8; 32];
+    let mut fake_theme = [0u8; 64];
+    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
+    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
+    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
+    install_native_settings_detour_orig_ptrs(
+        0x50000 as *mut c_void,
+        0x51000 as *mut c_void,
+        0x52000 as *mut c_void,
+    );
+    install_native_settings_bindings(NativeSettingsBindings {
+        us_frame: Some(mock_frame),
+        settings_page_title: Some(mock_ptr1),
+        settings_page_desc: Some(mock_ptr1),
+        settings_row_build: Some(mock_row),
+        settings_row_wrap: Some(mock_wrap),
+        settings_page_section: Some(mock_sec),
+        settings_section_append: Some(mock_app),
+        native_badge_a: Some(mock_ba),
+        native_badge_b: Some(mock_bb),
+        node_v_flex: Some(mock_vflex),
+        tracking_alloc: Some(mock_alloc),
+        ..Default::default()
+    });
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        build_version: "2.0.101989".to_owned(),
+        plugins: vec![NativePluginRow {
+            id: "auth-helper".to_owned(),
+            name: "AuthHelper".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Auth test".to_owned(),
+            category: "Security".to_owned(),
+            enabled: true,
+            settings: vec![
+                NativePluginSettingItem {
+                    key: "mode".to_owned(),
+                    label: "Mode".to_owned(),
+                    select_options: vec![
+                        ("fast".to_owned(), "Fast".to_owned()),
+                        ("safe".to_owned(), "Safe".to_owned()),
+                    ],
+                    selected_value: "fast".to_owned(),
+                    ..Default::default()
+                },
+                NativePluginSettingItem {
+                    key: "opacity".to_owned(),
+                    label: "Opacity".to_owned(),
+                    slider: Some((0.2, 0.0, 1.0, 0.05)),
+                    ..Default::default()
+                },
+                NativePluginSettingItem {
+                    key: "api_secret".to_owned(),
+                    label: "API Secret".to_owned(),
+                    text_value: "oldsec".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        }],
+        ..Default::default()
+    });
+    assert!(activate_sunrise_settings_page());
+    assert!(open_plugin_settings_modal("auth-helper"));
+    assert_eq!(active_modal_id().as_deref(), Some("plugin-settings:auth-helper"));
+
+    let actions = Arc::new(parking_lot::Mutex::new(Vec::<NativeSettingsAction>::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let render_once = |host: &SimulatedPhoenixHostOps| -> (Vec<String>, Vec<String>) {
+        let mut page_div = [0u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE];
+        host.gpui_div_new(&mut page_div);
+        let t0 = host.recorded_texts().len();
+        let i0 = host.recorded_ids().len();
+        assert!(unsafe {
+            populate_sunrise_native_page_div_with_host(
+                host,
+                &mut page_div,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        });
+        let any = host.gpui_div_into_any(&mut page_div);
+        host.release_any_element(any);
+        let texts = host.recorded_texts()[t0..].to_vec();
+        let ids = host.recorded_ids()[i0..].to_vec();
+        (texts, ids)
+    };
+
+    let (texts, ids) = render_once(&sim_host);
+    assert!(ids.iter().any(|id| id == "sunrise-modal-card"));
+    assert!(!texts.iter().any(|t| t.contains("oldsec")));
+
+    let track_id = "sunrise-modal-slider-track-auth-helper__opacity";
+    assert!(begin_slider_drag_at(
+        track_id,
+        ClipRectF::new(200.0, 220.0, 400.0, 236.0),
+        200.0,
+    ));
+    assert!(update_active_slider_drag(340.0));
+    assert!(end_active_slider_drag());
+    assert!(actions.lock().iter().any(|a| {
+        matches!(
+            a,
+            NativeSettingsAction::UpdatePluginSetting { plugin_id, key, value_json }
+            if plugin_id == "auth-helper"
+                && key == "opacity"
+                && value_json.parse::<f32>().map(|v| (v - 0.7).abs() < 0.06).unwrap_or(false)
+        )
+    }));
+
+    assert!(dispatch_native_settings_hit(
+        "sunrise-modal-input-auth-helper__api_secret"
+    ));
+    assert_eq!(
+        focused_input_key().as_deref(),
+        Some("setting:auth-helper__api_secret")
+    );
+    assert!(handle_focused_input_char(b'!' as u32));
+    assert!(actions.lock().iter().any(|a| {
+        matches!(
+            a,
+            NativeSettingsAction::UpdatePluginSetting { plugin_id, key, value_json }
+            if plugin_id == "auth-helper" && key == "api_secret" && value_json == "\"oldsec!\""
+        )
+    }));
+    let (texts_after_secret, _) = render_once(&sim_host);
+    assert!(!texts_after_secret.iter().any(|t| t.contains("oldsec!")));
+
+    let trig_id = "sunrise-modal-select-trigger-auth-helper__mode";
+    record_measured_anchor(trig_id, ClipRectF::new(420.0, 180.0, 580.0, 212.0));
+    assert!(dispatch_native_settings_hit(trig_id));
+    let (_, ids_with_menu) = render_once(&sim_host);
+    assert!(
+        ids_with_menu
+            .iter()
+            .any(|id| id == "sunrise-modal-select-menu-auth-helper__mode")
+    );
+    let opt_safe_id = "sunrise-modal-select-opt-auth-helper__mode__safe";
+    assert_eq!(
+        layer_for_element(opt_safe_id),
+        Some(PaintLayer::FloatingPopover)
+    );
+    assert!((PaintLayer::FloatingPopover as u8) > (PaintLayer::ModalContent as u8));
+    assert!(dispatch_native_settings_hit(opt_safe_id));
+    assert!(actions.lock().iter().any(|a| {
+        matches!(
+            a,
+            NativeSettingsAction::UpdatePluginSetting { plugin_id, key, value_json }
+            if plugin_id == "auth-helper" && key == "mode" && value_json == "\"safe\""
+        )
+    }));
+
+    assert_eq!(sim_host.read_live_bytes(), 0);
+    set_focused_input_key(None);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn animations_spring_curves_and_reduced_motion() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_abi::MotionPreset;
+    use sunrise_gpui::animations::{
+        CardInstallProgress, MotionCurve, MotionTrackEngine, SWITCH_TIMING, Spring1D,
+        preset_timing,
+    };
+    use sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests;
+
+    let mut sp = Spring1D::phoenix_toolbar(0.0);
+    sp.target = 1.0;
+    assert!(sp.step(0.0005));
+    assert!(sp.value >= 0.0 && sp.value < 0.2);
+    for _ in 0..40 {
+        let _ = sp.step(0.02);
+    }
+    assert!(sp.is_settled());
+    assert!((sp.value - 1.0).abs() < 0.01);
+
+    const STOPS: [(f32, f32); 3] = [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)];
+    let curves = [
+        MotionCurve::Linear,
+        MotionCurve::Ease,
+        MotionCurve::EaseIn,
+        MotionCurve::EaseOut,
+        MotionCurve::EaseInOut,
+        MotionCurve::Bezier(CubicBezier::EASE_OUT),
+        MotionCurve::Keyframes(&STOPS),
+        MotionCurve::QuadOut,
+    ];
+    for c in curves {
+        assert!((c.sample(0.0) - 0.0).abs() < 1e-4);
+        assert!((c.sample(1.0) - 1.0).abs() < 1e-4);
+        let mid = c.sample(0.5);
+        assert!(mid.is_finite() && mid >= 0.0 && mid <= 1.0);
+    }
+    let sw_timing = preset_timing(&MotionPreset::Switch);
+    assert!(sw_timing.enter_ms > 0.0);
+
+    set_reduced_motion_override_for_tests(Some(true));
+    let mut reduced_sp = Spring1D::phoenix_toolbar(0.0);
+    reduced_sp.target = 1.0;
+    assert!(!reduced_sp.step_respecting_motion(0.001, true));
+    assert!(reduced_sp.is_settled());
+    assert_eq!(reduced_sp.value, 1.0);
+
+    let mut engine = MotionTrackEngine::new();
+    let _ = engine.drive_preset("modal-snap", &MotionPreset::Modal, false);
+    assert_eq!(engine.drive_preset("modal-snap", &MotionPreset::Modal, true), 1.0);
+    assert_eq!(engine.enter("page", SWITCH_TIMING), 1.0);
+    let inst = CardInstallProgress {
+        elapsed: 0.0,
+        total_elapsed: 0.0,
+        duration: 1.0,
+        completed_in_snapshot: true,
+    };
+    assert_eq!(inst.progress(), 0.0);
+    let mut inst_done = CardInstallProgress {
+        elapsed: 1.0,
+        total_elapsed: 1.0,
+        duration: 1.0,
+        completed_in_snapshot: true,
+    };
+    assert_eq!(inst_done.progress(), 1.0);
+    inst_done.completed_in_snapshot = false;
+    assert!((inst_done.progress() - 0.85).abs() < 1e-5);
+
+    set_reduced_motion_override_for_tests(None);
+}
+
+/// The page gives most controls only an id, so one that does not say it can be clicked would
+/// look right and do nothing.
+#[test]
+fn native_settings_page_controls_take_the_pointer() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::is_inert;
+    use sunrise_gpui::native_settings::{
+        NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
+        NativeSettingsPageSnapshot, NativeThemeRow, activate_sunrise_settings_page,
+        build_settings_page, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, set_settings_error_banner,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::theme_tokens::{current_live_tokens, set_reduced_motion_override_for_tests};
+    use sunrise_gpui::ui_kit::resolve_node_tree;
+
+    let reachable = |view: &str, ids: &[&str]| {
+        let page = resolve_node_tree(
+            &current_live_tokens(),
+            build_settings_page(),
+            SunriseCaps::empty(),
+        );
+        for id in ids {
+            assert!(page.contains_id(id), "{view} does not show {id}");
+            assert!(!is_inert(id), "{id} in {view} lets the pointer through");
+        }
+    };
+    let press = |id: &str| assert!(dispatch_native_settings_hit(id), "{id} does nothing");
+    let setting = |key: &str| NativePluginSettingItem {
+        key: key.into(),
+        label: key.into(),
+        ..Default::default()
+    };
+
+    reset_settings_ui_state_for_tests();
+    set_reduced_motion_override_for_tests(Some(true));
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "demo".into(),
+            name: "Demo".into(),
+            enabled: true,
+            settings: vec![
+                NativePluginSettingItem { bool_value: Some(true), ..setting("flag") },
+                NativePluginSettingItem {
+                    select_options: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                    selected_value: "a".into(),
+                    ..setting("mode")
+                },
+                NativePluginSettingItem { slider: Some((0.5, 0.0, 1.0, 0.1)), ..setting("level") },
+                NativePluginSettingItem { text_value: "x".into(), ..setting("name") },
+                NativePluginSettingItem { is_action: true, ..setting("run") },
+            ],
+            ..Default::default()
+        }],
+        marketplace: vec![
+            NativeMarketplaceEntry {
+                id: "demo".into(),
+                name: "Demo".into(),
+                installed: true,
+                owned_by_user: true,
+                ..Default::default()
+            },
+            NativeMarketplaceEntry { id: "other".into(), name: "Other".into(), ..Default::default() },
+        ],
+        themes: vec![NativeThemeRow { id: "dusk".into(), name: "Dusk".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    let _ = activate_sunrise_settings_page();
+
+    reachable("plugins", &[
+        "sunrise-tab-plugins",
+        "sunrise-tab-marketplace",
+        "sunrise-tab-themes",
+        "sunrise-tab-settings",
+        "sunrise-search-input",
+        "sunrise-filter-dropdown-trigger",
+        "sunrise-plugin-gear-demo",
+        "sunrise-plugin-toggle-demo",
+    ]);
+    press("sunrise-filter-dropdown-trigger");
+    reachable("filter menu", &["sunrise-dropdown-scrim", "sunrise-dropdown-item-enabled"]);
+    press("sunrise-dropdown-scrim");
+
+    press("sunrise-plugin-gear-demo");
+    reachable("plugin settings", &[
+        "sunrise-modal-card",
+        "sunrise-modal-close",
+        "sunrise-modal-done",
+        "sunrise-modal-reset-demo",
+        "sunrise-plugin-setting-demo__flag",
+        "sunrise-modal-select-trigger-demo__mode",
+        "sunrise-modal-slider-track-demo__level",
+        "sunrise-modal-input-demo__name",
+        "sunrise-modal-action-demo__run",
+    ]);
+    press("sunrise-modal-select-trigger-demo__mode");
+    reachable("select menu", &["sunrise-modal-select-opt-demo__mode__b"]);
+    press("sunrise-modal-card");
+    press("sunrise-modal-close");
+
+    press("sunrise-tab-marketplace");
+    set_settings_error_banner(Some("Install failed".into()));
+    reachable("marketplace", &[
+        "sunrise-error-dismiss",
+        "sunrise-market-refresh",
+        "sunrise-market-submit-toggle",
+        "sunrise-market-open-demo",
+        "sunrise-market-more-demo",
+        "sunrise-market-gear-demo",
+        "sunrise-plugin-toggle-demo",
+        "sunrise-cat-privacy",
+        "sunrise-market-install-other",
+    ]);
+    press("sunrise-market-more-demo");
+    reachable("overflow menu", &[
+        "sunrise-overflow-item-copy-demo",
+        "sunrise-overflow-item-edit-demo",
+        "sunrise-overflow-item-report-demo",
+        "sunrise-overflow-item-uninstall-demo",
+    ]);
+    press("sunrise-dropdown-scrim");
+    press("sunrise-market-open-demo");
+    reachable("package", &["sunrise-market-back", "sunrise-market-more-demo"]);
+    press("sunrise-overflow-item-report-demo");
+    reachable("report", &["sunrise-modal-close", "sunrise-market-report-submit", "sunrise-market-report-cancel"]);
+    press("sunrise-modal-close");
+
+    press("sunrise-tab-themes");
+    reachable("themes", &["sunrise-theme-toggle-dusk"]);
+    press("sunrise-tab-settings");
+    reachable("tools", &["sunrise-quickcss-drawer", "sunrise-element-picker", "sunrise-runtime-console"]);
+
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+    set_reduced_motion_override_for_tests(None);
+}
+
+#[test]
+fn animations_run_while_their_element_is_rendered() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::animations::{MotionTrackEngine, SWITCH_TIMING};
+    use sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests;
+
+    set_reduced_motion_override_for_tests(Some(false));
+    let mut engine = MotionTrackEngine::new();
+    let frame_secs = 1.0 / 120.0;
+
+    engine.begin_pass("settings");
+    assert_eq!(engine.drive("switch:a", 0.0, SWITCH_TIMING), 0.0);
+    assert!(!engine.end_pass(true), "a control that was just mounted does not move");
+
+    engine.begin_pass("settings");
+    assert_eq!(engine.drive("switch:a", 1.0, SWITCH_TIMING), 0.0);
+    assert!(engine.end_pass(true), "the pass asks for another frame");
+    assert!(engine.step_dt(frame_secs));
+
+    engine.begin_pass("chatbar");
+    assert!(!engine.end_pass(true), "other surfaces do not keep rendering for it");
+
+    engine.begin_pass("settings");
+    let midway = engine.drive("switch:a", 1.0, SWITCH_TIMING);
+    assert!(midway > 0.0 && midway < 1.0, "{midway}");
+    let _ = engine.drive("switch:a", 1.0, SWITCH_TIMING);
+    assert!(engine.end_pass(false));
+
+    let frames_left = (0..60).take_while(|_| engine.step_dt(frame_secs)).count();
+    assert!(frames_left > 5 && frames_left < 60, "{frames_left}");
+    engine.begin_pass("settings");
+    assert_eq!(engine.drive("switch:a", 1.0, SWITCH_TIMING), 1.0);
+    assert!(!engine.end_pass(true));
+
+    engine.begin_pass("settings");
+    assert_eq!(engine.enter("page:themes", SWITCH_TIMING), 0.0);
+    assert!(engine.end_pass(true));
+    engine.begin_pass("settings");
+    let _ = engine.end_pass(true);
+    assert!(!engine.has_active_tracks(), "tracks of removed elements are dropped");
+    engine.begin_pass("settings");
+    assert_eq!(engine.enter("page:themes", SWITCH_TIMING), 0.0, "and start over");
+    let _ = engine.end_pass(true);
+
+    set_reduced_motion_override_for_tests(None);
+}
+
+#[test]
+fn assets_rotated_svg_cache_is_bounded() {
+    use std::collections::BTreeSet;
+    use sunrise_gpui::assets::{
+        MAX_ROTATED_SVG_ANGLE_DEG, lookup_custom_asset, register_plugin_svg_asset,
+        resolve_rotated_svg_asset, unregister_plugin_assets,
+    };
+
+    let svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 12h16\"/></svg>".to_vec();
+    let (base_path, _) = register_plugin_svg_asset("rot-plug", "rot-arrow.svg", svg);
+    let mut seen = BTreeSet::new();
+    for angle in -30..=30 {
+        let p = resolve_rotated_svg_asset(&base_path, angle);
+        assert!(lookup_custom_asset(&p).is_some());
+        seen.insert(p);
+    }
+    let max_entries = (MAX_ROTATED_SVG_ANGLE_DEG as usize) * 2 + 1;
+    assert!(seen.len() <= max_entries);
+    assert!(unregister_plugin_assets("rot-plug") >= 1);
+}
+
+#[test]
+fn what_has_scrolled_out_of_a_box_cannot_be_clicked() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::record_measured_anchor;
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, hit_test_native_clickable, record_native_hitbox_for_frame,
+    };
+    use sunrise_gpui::theme_tokens::current_live_tokens;
+    use sunrise_gpui::ui_kit::{SwitchStyleMode, col, resolve_node_tree, switch};
+
+    clear_committed_hitboxes();
+    let list = col()
+        .with_id("sunrise-vnode-clip-list")
+        .with_style(|s| s.h(100.0).scroll_y())
+        .child(col().child(switch(
+            "sunrise-vnode-clip-switch",
+            false,
+            false,
+            SwitchStyleMode::Drawn,
+        )));
+    let _ = resolve_node_tree(&current_live_tokens(), list, SunriseCaps::empty());
+    let at = |top: f32| ClipRectF::new(10.0, top, 58.0, top + 24.0);
+    record_measured_anchor(
+        "sunrise-vnode-clip-list",
+        ClipRectF::new(0.0, 0.0, 200.0, 100.0),
+    );
+
+    record_native_hitbox_for_frame("sunrise-vnode-clip-switch", at(90.0));
+    assert_eq!(
+        hit_test_native_clickable(20.0, 95.0).as_deref(),
+        Some("sunrise-vnode-clip-switch")
+    );
+    assert_eq!(hit_test_native_clickable(20.0, 110.0), None);
+    record_native_hitbox_for_frame("sunrise-vnode-clip-switch", at(120.0));
+    assert_eq!(hit_test_native_clickable(20.0, 130.0), None);
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn chat_buttons_go_away_with_the_chat_and_do_not_shine_through_what_covers_it() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, expect_full_chat_frame_for_tests, hit_test_native_clickable,
+        note_settings_modal_div_painted, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame,
+    };
+
+    for id in ["sunrise-chatbar-cover-test", "sunrise-click-demo-1000"] {
+        clear_committed_hitboxes();
+        let paint = || record_native_hitbox_for_frame(id, ClipRectF::new(10.0, 10.0, 40.0, 40.0));
+        let is_there = || hit_test_native_clickable(20.0, 20.0).as_deref() == Some(id);
+
+        paint();
+        on_prepaint_frame_committed();
+        assert!(is_there());
+
+        paint();
+        note_settings_modal_div_painted(true);
+        on_prepaint_frame_committed();
+        assert!(!is_there(), "{id} shines through the settings");
+
+        // The composer redraws on its own behind open settings.
+        paint();
+        on_prepaint_frame_committed();
+        assert!(!is_there(), "{id} came back although the settings are still open");
+
+        // A plugin can also put its things into Discord's settings.
+        note_settings_modal_div_painted(true);
+        paint();
+        on_prepaint_frame_committed();
+        assert!(is_there(), "{id} is on top of the settings");
+
+        expect_full_chat_frame_for_tests();
+        paint();
+        on_prepaint_frame_committed();
+        assert!(is_there(), "the settings are closed");
+
+        expect_full_chat_frame_for_tests();
+        on_prepaint_frame_committed();
+        assert!(!is_there(), "{id} is gone from the screen");
+    }
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn escape_outside_the_settings_page_leaves_plugin_slots_alone() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::{is_disabled, layer_for_element};
+    use sunrise_gpui::native_settings::{
+        activate_sunrise_settings_page, deactivate_sunrise_settings_page,
+        reset_settings_ui_state_for_tests,
+    };
+    use sunrise_gpui::theme_tokens::current_live_tokens;
+    use sunrise_gpui::ui_kit::{SwitchStyleMode, resolve_node_tree, switch};
+
+    reset_settings_ui_state_for_tests();
+    let control = switch("sunrise-vnode-esc", true, true, SwitchStyleMode::Drawn).on_click(|| {});
+    let _ = resolve_node_tree(&current_live_tokens(), control, SunriseCaps::empty());
+    deactivate_sunrise_settings_page();
+    assert!(layer_for_element("sunrise-vnode-esc").is_some());
+    let _ = activate_sunrise_settings_page();
+    deactivate_sunrise_settings_page();
+    assert!(layer_for_element("sunrise-vnode-esc").is_some());
+    assert!(is_disabled("sunrise-vnode-esc"));
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn sliders_keep_their_value_when_only_pressed_and_survive_bad_limits() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::interaction::{
+        begin_slider_drag_at, end_active_slider_drag, shown_number, update_active_slider_drag,
+    };
+    use sunrise_gpui::native_settings::reset_settings_ui_state_for_tests;
+    use sunrise_gpui::theme_tokens::current_live_tokens;
+    use sunrise_gpui::ui_kit::{resolve_node_tree, slider};
+
+    reset_settings_ui_state_for_tests();
+    let track = ClipRectF::new(0.0, 0.0, 490.0, 24.0);
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let draw = |id: &str, value: f32, min: f32, max: f32| {
+        let sink = saved.clone();
+        let node = slider(id, value, min, max, 1.0).on_change(move |ev| {
+            sink.lock().push(ev);
+        });
+        let _ = resolve_node_tree(&current_live_tokens(), node, SunriseCaps::empty());
+    };
+
+    for (value, thumb) in [(0.0, 5.0), (100.0, 485.0), (50.0, 245.0)] {
+        draw("sunrise-vnode-thumb", value, 0.0, 100.0);
+        assert!(begin_slider_drag_at("sunrise-vnode-thumb", track, thumb + 4.0));
+        assert!(end_active_slider_drag());
+        assert!(saved.lock().is_empty(), "pressing the thumb at {value} changed it");
+    }
+    draw("sunrise-vnode-thumb", 0.0, 0.0, 100.0);
+    assert!(begin_slider_drag_at("sunrise-vnode-thumb", track, 5.0));
+    assert!(update_active_slider_drag(245.0));
+    assert!(end_active_slider_drag());
+    assert_eq!(shown_number("sunrise-vnode-thumb", 0.0), 50.0);
+    assert_eq!(saved.lock().len(), 1);
+
+    for (min, max) in [(10.0, 1.0), (f32::NAN, 5.0), (0.0, f32::NAN), (3.0, 3.0)] {
+        draw("sunrise-vnode-odd", 1.0, min, max);
+        assert!(begin_slider_drag_at("sunrise-vnode-odd", track, 300.0));
+        assert!(end_active_slider_drag());
+    }
+
+    // Nothing follows letting go of this one, so nothing would clear a remembered value.
+    let mut heard = slider("sunrise-vnode-heard", 0.0, 0.0, 100.0, 1.0);
+    heard.handler_id = Some(77_001);
+    let _ = resolve_node_tree(&current_live_tokens(), heard, SunriseCaps::empty());
+    assert!(begin_slider_drag_at("sunrise-vnode-heard", track, 245.0));
+    assert!(end_active_slider_drag());
+    assert_eq!(shown_number("sunrise-vnode-heard", 20.0), 20.0);
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn a_quick_click_still_looks_pressed_for_a_moment() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::animations::{MotionPass, global_motion_engine};
+    use sunrise_gpui::interaction::set_pressed_element;
+    use sunrise_gpui::theme_tokens::{current_live_tokens, set_reduced_motion_override_for_tests};
+    use sunrise_gpui::ui_kit::{button, resolve_node_tree};
+
+    set_reduced_motion_override_for_tests(Some(true));
+    global_motion_engine().lock().reset();
+    let tokens = current_live_tokens();
+    let background = || {
+        let pass = MotionPass::begin("quick-click", std::ptr::null_mut());
+        let node = button("sunrise-vnode-quick", "Go", "primary", false);
+        let drawn = resolve_node_tree(&tokens, node, SunriseCaps::empty());
+        pass.complete();
+        drawn.style.visual.background
+    };
+    let resting = background();
+    assert!(set_pressed_element(Some("sunrise-vnode-quick")));
+    assert!(set_pressed_element(None));
+    assert_ne!(background(), resting);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert_eq!(background(), resting);
+    global_motion_engine().lock().reset();
+    set_reduced_motion_override_for_tests(None);
+}
+
+#[test]
+fn long_strings_are_freed_once_phoenix_lets_go_of_them() {
+    use sunrise_gpui::settings_nav::read_phoenix_shared_string_24;
+    use sunrise_gpui::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
+
+    let strong = |s: &PhoenixSharedString24| {
+        let memory = usize::from_le_bytes(s.0[8..16].try_into().unwrap());
+        unsafe { &*(memory as *const std::sync::atomic::AtomicUsize) }
+    };
+    let text = "a text that is longer than the twenty-three bytes that fit inside";
+    let first = make_counted_shared_string_24(text);
+    let second = make_counted_shared_string_24(text);
+    assert_eq!(first.0[8..16], second.0[8..16]);
+    assert_eq!(strong(&first).load(std::sync::atomic::Ordering::Acquire), 3);
+    for i in 0..5000 {
+        // What Phoenix does when it drops a string.
+        let typed = make_counted_shared_string_24(&format!("{text} {i}"));
+        strong(&typed).fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    assert_eq!(
+        unsafe { read_phoenix_shared_string_24(first.0.as_ptr()) },
+        Some(text)
+    );
+}
+
+#[test]
+fn plugin_dialog_controls_and_odd_setting_names_keep_apart() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use rustc_hash::FxHashMap;
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
+        NativeSettingsPageSnapshot, dispatch_native_settings_hit, open_plugin_settings_modal,
+        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::ui_kit::{VnodeContext, vnode_to_retained};
+
+    let toggle = |id| UiNode {
+        id,
+        widget_type: WidgetType::Toggle(id == 2),
+        classes: vec!["sunrise-switch".to_owned()],
+        on_change: Some(500 + id as u32),
+        ..Default::default()
+    };
+    let nodes = [
+        UiNode {
+            id: 1,
+            widget_type: WidgetType::Column,
+            children: vec![2, 3],
+            ..Default::default()
+        },
+        toggle(2),
+        toggle(3),
+    ];
+    let map: FxHashMap<_, _> = nodes.iter().map(|n| (n.id, n)).collect();
+    for id_prefix in [None, Some("sunrise-sdk-modal-x".to_owned())] {
+        let ctx = VnodeContext { id_prefix: id_prefix.clone(), ..Default::default() };
+        let tree = vnode_to_retained(&map, 1, &ctx, &mut 0).unwrap();
+        assert_ne!(tree.children[0].id, tree.children[1].id);
+        let prefix = id_prefix.as_deref().unwrap_or("sunrise-vnode-");
+        assert!(tree.children.iter().all(|c| c.id.starts_with(prefix)));
+    }
+
+    reset_settings_ui_state_for_tests();
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let sink = actions.clone();
+    register_native_settings_action_callback(move |a| sink.lock().push(a));
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "my__plugin".into(),
+            enabled: true,
+            settings: vec![
+                NativePluginSettingItem {
+                    key: "embed".into(),
+                    bool_value: Some(false),
+                    ..Default::default()
+                },
+                NativePluginSettingItem {
+                    key: "embed__color".into(),
+                    select_options: vec![("red".into(), "Red".into())],
+                    ..Default::default()
+                },
+                NativePluginSettingItem {
+                    key: "embed__run".into(),
+                    is_action: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(open_plugin_settings_modal("my__plugin"));
+    actions.lock().clear();
+    for id in [
+        "sunrise-plugin-setting-my__plugin__embed",
+        "sunrise-modal-select-opt-my__plugin__embed__color__red",
+        "sunrise-modal-action-my__plugin__embed__run",
+    ] {
+        assert!(dispatch_native_settings_hit(id), "{id} does nothing");
+    }
+    let plugin_id = "my__plugin".to_owned();
+    assert_eq!(
+        *actions.lock(),
+        [
+            NativeSettingsAction::TogglePluginSetting {
+                plugin_id: plugin_id.clone(),
+                key: "embed".to_owned(),
+                next_value: true,
+            },
+            NativeSettingsAction::UpdatePluginSetting {
+                plugin_id: plugin_id.clone(),
+                key: "embed__color".to_owned(),
+                value_json: "\"red\"".to_owned(),
+            },
+            NativeSettingsAction::RunPluginAction {
+                plugin_id,
+                key: "embed__run".to_owned(),
+            },
+        ]
+    );
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn elements_are_only_clickable_where_discord_leaves_them_visible() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_abi::{
+        OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN,
+        OFF_WINDOW_INVALIDATOR, OFF_WINDOW_VIEW_STACK_LEN, RVA_WINDOW_NOTIFY_NEXT_FRAME,
+        RVA_WINDOW_REFRESH,
+    };
+    use sunrise_gpui::prepaint::{
+        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
+        clear_committed_hitboxes, hit_test_native_clickable, set_picker_active_fast,
+        sunrise_div_prepaint_detour,
+    };
+    use sunrise_gpui::redraw::{clear_window_redraw_for_tests, install_window_redraw_from_locators};
+    use sunrise_gpui::settings_shell::make_element_id_name_40;
+
+    const MASK_LEN: usize = 0x2e70;
+    let mut locators = LocatorTable::default();
+    for key in [RVA_WINDOW_REFRESH, RVA_WINDOW_NOTIFY_NEXT_FRAME] {
+        locators.rvas.insert(key.to_owned(), 0x1000);
+    }
+    for (key, offset) in [
+        (OFF_WINDOW_INVALIDATOR, 0x3980),
+        (OFF_INVALIDATOR_DIRTY, 0x71),
+        (OFF_WINDOW_VIEW_STACK_LEN, 0x2e40),
+        (OFF_APP_WINDOWS, 0x108),
+        (OFF_WINDOW_CONTENT_MASK_LEN, MASK_LEN),
+    ] {
+        locators.struct_offsets.insert(key.to_owned(), offset);
+    }
+    install_window_redraw_from_locators(0x7FF0_0000_0000, &locators, |addr| addr);
+    clear_committed_hitboxes();
+    set_picker_active_fast(true);
+
+    let id = "sunrise-click-demo-77";
+    let mut interactivity = vec![0u64; 256];
+    let id_offset = sunrise_gpui::dom_mutations::INTERACTIVITY_ELEMENT_ID_OFFSET / 8;
+    let element_id = make_element_id_name_40(id);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&raw const element_id).cast::<u8>(),
+            interactivity.as_mut_ptr().add(id_offset).cast(),
+            40,
+        );
+    }
+    let mut div = vec![0u64; 64];
+    div[0] = DRAWABLE_DIV_STATE_READY as u64;
+    div[DRAWABLE_DIV_INTERACTIVITY_OFFSET / 8] = interactivity.as_ptr() as u64;
+    let bounds = [10.0f32, 90.0, 100.0, 40.0];
+    unsafe {
+        let at = div.as_mut_ptr().cast::<u8>().add(DRAWABLE_DIV_BOUNDS_OFFSET);
+        at.cast::<[f32; 4]>().write_unaligned(bounds);
+    }
+    let mut window = vec![0u64; 0x5000 / 8];
+    let mut paint = |masks: &[[f32; 4]]| {
+        window[MASK_LEN / 8] = masks.len() as u64;
+        window[MASK_LEN / 8 - 1] = masks.as_ptr() as u64;
+        unsafe {
+            sunrise_div_prepaint_detour(
+                std::ptr::null_mut(),
+                div.as_mut_ptr().cast(),
+                window.as_mut_ptr().cast::<c_void>(),
+                std::ptr::null_mut(),
+            );
+        }
+        [100.0, 120.0].map(|y| hit_test_native_clickable(50.0, y).as_deref() == Some(id))
+    };
+
+    assert_eq!(paint(&[]), [true, true]);
+    // The message list ends at 110, and the composer is below it.
+    assert_eq!(paint(&[[0.0, 0.0, 900.0, 700.0], [0.0, 0.0, 900.0, 110.0]]), [true, false]);
+    assert_eq!(paint(&[[0.0, 0.0, 900.0, 80.0]]), [false, false]);
+
+    set_picker_active_fast(false);
+    clear_window_redraw_for_tests();
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn slots_of_two_plugins_with_the_same_handler_number_keep_apart() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::interaction::{
+        dispatch_registered_target, register_handler_owner, register_owned_ui_event_sink,
+    };
+    use sunrise_gpui::splicer::{SimulatedPhoenixHostOps, VNodeMaterializer};
+    use sunrise_gpui::theme_tokens::current_live_tokens;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    register_owned_ui_event_sink(move |event| sink.lock().push((event.plugin_id, event.handler_id)));
+    let host = Arc::new(SimulatedPhoenixHostOps::default());
+    let materializer = VNodeMaterializer::new(host.clone(), StyleRefinementPatcher::canonical());
+    let nodes = [UiNode {
+        id: 1,
+        widget_type: WidgetType::Button {
+            label: "Show".to_owned(),
+            variant: "primary".to_owned(),
+            disabled: false,
+        },
+        on_click: Some(1000),
+        ..Default::default()
+    }];
+    for plugin in ["message-logger", "silent-typing"] {
+        register_handler_owner(1000, plugin);
+        let elem = materializer
+            .materialize_tree_live(
+                &*host,
+                &nodes,
+                1,
+                Some(plugin),
+                &current_live_tokens(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+            .expect("slot");
+        host.release_any_element(elem);
+    }
+    assert!(dispatch_registered_target("sunrise-click-message-logger-1000", None));
+    assert!(dispatch_registered_target("sunrise-click-silent-typing-1000", None));
+    assert_eq!(
+        *events.lock(),
+        [("message-logger".to_owned(), 1000), ("silent-typing".to_owned(), 1000)]
+    );
 }

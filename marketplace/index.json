@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "registry_name": "Sunrise Official Catalog",
-  "generated_at": "2026-12-21T04:01:01.805Z",
+  "generated_at": "2026-12-21T22:16:49.874Z",
   "plugins": [
     {
       "id": "call-timer",
@@ -26,7 +26,7 @@
       "subscribed_events": [
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "a91049f555bbb32fad71bc376393f79b76836989497de2ff6762ef5dcc1a98ec",
+      "sha256": "59aa85f944464452313029e6f918b906df481a8baa6a2d7c9b4b44bd2ad0b658",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -62,7 +62,7 @@
         "MESSAGE_CREATE",
         "MESSAGE_UPDATE"
       ],
-      "sha256": "0c5f21f08b454105365fa33b03fd2562fce017cc51f58138fdda379fc334ba29",
+      "sha256": "25ef37a6874f546b66270d868e4e069896bcc3381dd7121070b6398388da21d5",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -84,7 +84,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "6cc121377acd1d892f9ad06674643f3ad84c617acbfa780dac7e1e0610a315c8",
+      "sha256": "73da78f2d91a0b3dbf2ad14286f79920f51009fb941cc0943c675d794b8111ec",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -120,7 +120,7 @@
         "PRESENCE_UPDATE",
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "519f4071730f457c90be96f2c21702927fe2619a20f7eb3d32f502c2adc87c41",
+      "sha256": "2da553672357fef77a4d2ab9ae062916c8eab766e84b38f930bb272aaa4f3714",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -150,7 +150,7 @@
       "subscribed_events": [
         "MESSAGE_CREATE"
       ],
-      "sha256": "917249fe6216824066b192a205a71bef38b75dc52b103442e9575352aa6e7710",
+      "sha256": "4503638c4465388d77f796d777faf87ac6c5c105d363409c47e411cae0cb7bdc",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -189,7 +189,7 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "ecbde9dd1fcc949a9a6dca9700956e87a230e3f28c51c0578f054de0774478fc",
+      "sha256": "47308405c3c6127a6ea7d9d67508104ee00b8225559d3b618db13a389ee2b8d6",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -212,7 +212,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "202cddda74fc9cc729eab7c005d1528d9f36154daabc8bf9dc5d862dc6e64d97",
+      "sha256": "33b399fee09b894cc9eaa8ee9272454ec239e4366496a635a07bce2f96796167",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -242,7 +242,7 @@
       "subscribed_events": [
         "PRESENCE_UPDATE"
       ],
-      "sha256": "684bebbaa50a1e718c64ec9bda56c504333f706ccd2031fee7ea7a5a14716d25",
+      "sha256": "44e65c181fbda723df9d88fff6f651a31c3f42b8ab51da4e86e44057dd81f467",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -273,7 +273,7 @@
       "subscribed_events": [
         "MESSAGE_CREATE"
       ],
-      "sha256": "dc8e30c50fe364ae580e02e07c65ccbf6bf74f7b733bf681b4e80d3eb9f725c6",
+      "sha256": "90bf82e0177ed24b0dd8b6b15ce1a9ed46bc5883710710cdf3c96eea472463bb",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -303,7 +303,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "fdace6af2ee9cb77f28d572ce3c30361030cd6669a9b17365a2bf810a636bdf6",
+      "sha256": "64850610355dc6f0ee4bc3b2868eeed5ebf0f3ad5bfe050075e32d14f3da3794",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -338,7 +338,7 @@
         "MESSAGE_ACK",
         "CHANNEL_CREATE"
       ],
-      "sha256": "32d1af286564214ff8bbccb8ad1fe8995473b8eb6606b14ccd303eb1c3f8913a",
+      "sha256": "46a71c5a56846c25945a84ee8b1c2c250b84e893ef5d94b17e8556f9a514a5f0",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -374,7 +374,7 @@
         "RELATIONSHIP_REMOVE",
         "CHANNEL_DELETE"
       ],
-      "sha256": "9291bebc0b018dc07ed901665317ad26fec3e8871c16d1c68ef65f620e96c202",
+      "sha256": "befb6fd525f02328f60bc16a19745638b333f06ec86a637ec6b1aefde31b58bf",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -407,7 +407,7 @@
         "GUILD_MEMBER_UPDATE",
         "GUILD_ROLE_UPDATE"
       ],
-      "sha256": "f6a8843e179376a774663c973d1c2105508492d4ece64459141a8e9dad45403e",
+      "sha256": "7f206728ec445da3dec797d8c209bb1f3fdb61c6b63ee2f1316cf440030c2da0",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -434,7 +434,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "9e680884df02032d24bf2ea2c09882535e89464d0fb16e56e463d07f1e818fea",
+      "sha256": "46066014d5871c1f06721050823cbfc1d2e586ee960e82fd64bf6cd0bf29fffb",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -457,7 +457,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "03b2ce82157ad92a67382ac6d7dc8fb6e864335e9056d1c95635e7cebadc60a3",
+      "sha256": "dd6c3ba56ee669480e065a50f44f51a67079eaf3bc8c4ef6340637a3c807135b",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -489,7 +489,7 @@
       "subscribed_events": [
         "PRESENCE_UPDATE"
       ],
-      "sha256": "8fbcc3c1aabfb01766bce783ac0c86314907b057f77a7ed5596f0e14d978002c",
+      "sha256": "7eee595bcbfbca96d5d4dd1d97cb6eafefd4ec4b226244da7fcbbe7956962954",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -517,7 +517,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "26d79b2004be09e1404c14d88ddf8f6734ed9bd0008ae68ae9ddea1280abb49a",
+      "sha256": "45064ab0d47f0febef182a22ff2e7bab87764e1b855e88494b1ede6128cefb58",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,
@@ -548,7 +548,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "d0dedb4ee0c835f9f05db057d694c60bc6f426cc5c69fdb8e5c86f84dcb0952e",
+      "sha256": "676a93f745decb7432dc125f63c252f6faae447cae7f3614dcfc8dd012861365",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -574,7 +574,7 @@
         "TYPING_START",
         "MESSAGE_CREATE"
       ],
-      "sha256": "7c99a2055c7a1f431267814e1b60c4d5463ad6fbe3ed1bec33070975b293ad85",
+      "sha256": "88c8ed6b92bc42af9ea8c3ad4fab579b8dcddab8c4ad9b234f27c51c21c1f1ec",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": "https://discord.gg/sunrise-plugins",
@@ -603,7 +603,7 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "14e78bc1a9e661745e9a9e85045a8e4a88d7ab45db8e4fb80fc26bb37563c99e",
+      "sha256": "82a832bf8fb3ab43abcf88b4ff7d057bc81ba3b58b8c65624245496966d05d5d",
       "signature_ed25519": null,
       "owner_pubkey": null,
       "discord_server": null,

@@ -68,12 +68,14 @@ export interface MockHostState {
   secrets: Map<string, string>;
   styles: Map<string, RecordedStyle>;
   mountedSlots: Map<string, MountedSlot>;
+  mountedTargets: Map<string, MountedSlot>;
   templates: TemplateDef[];
   guiRules: Map<string, { ruleId: string; selector: string; mode: string; payload: any }>;
   svgAssets: Map<string, string>;
   chatbarButtons: Map<string, any>;
   contextMenuItems: any[];
   settingsSections: any[];
+  settingsSchemas: any[];
   modals: Map<string, any>;
   endpointRules: Map<string, any>;
   silentTypingEnabled: boolean;
@@ -116,12 +118,14 @@ export function createMockHost(pluginId = "test-plugin") {
     secrets: new Map(),
     styles: new Map(),
     mountedSlots: new Map(),
+    mountedTargets: new Map(),
     templates: [],
     guiRules: new Map(),
     svgAssets: new Map(),
     chatbarButtons: new Map(),
     contextMenuItems: [],
     settingsSections: [],
+    settingsSchemas: [],
     modals: new Map(),
     endpointRules: new Map(),
     silentTypingEnabled: false,
@@ -298,19 +302,42 @@ export function createMockHost(pluginId = "test-plugin") {
     },
     slots: {
       mount(slotId, targetIdStr, nodesJson, intrinsicJson, policy) {
-        state.mountedSlots.set(slotId, {
+        const entry: MountedSlot = {
           slotId,
           targetId: targetIdStr,
           nodes: JSON.parse(nodesJson) as UiNode[],
           intrinsic: intrinsicJson ? (JSON.parse(intrinsicJson) as Record<string, unknown>) : null,
           policy: policy ?? "Reserve",
-        });
+        };
+        state.mountedTargets.set(`${slotId}:${targetIdStr}`, entry);
+        state.mountedSlots.set(slotId, entry);
       },
       mountTemplate(templateDefJson) {
         state.templates.push(JSON.parse(templateDefJson) as TemplateDef);
       },
       commit() {},
-      unmount(slotId) {
+      unmount(slotId, targetIdStr) {
+        if (targetIdStr !== undefined) {
+          state.mountedTargets.delete(`${slotId}:${targetIdStr}`);
+          let remaining: MountedSlot | undefined;
+          for (const entry of state.mountedTargets.values()) {
+            if (entry.slotId === slotId) {
+              remaining = entry;
+              break;
+            }
+          }
+          if (remaining) {
+            state.mountedSlots.set(slotId, remaining);
+          } else {
+            state.mountedSlots.delete(slotId);
+          }
+          return;
+        }
+        for (const [k, entry] of state.mountedTargets.entries()) {
+          if (entry.slotId === slotId) {
+            state.mountedTargets.delete(k);
+          }
+        }
         state.mountedSlots.delete(slotId);
       },
       status(): SlotStatus {
@@ -358,6 +385,9 @@ export function createMockHost(pluginId = "test-plugin") {
       registerSettingsSection(sectionJson) {
         state.settingsSections.push(JSON.parse(sectionJson));
       },
+      registerSettingsSchema(defsJson) {
+        state.settingsSchemas = JSON.parse(defsJson);
+      },
       openModal(modalJson) {
         const parsed = JSON.parse(modalJson);
         state.modals.set(parsed.modal_id, parsed);
@@ -386,6 +416,11 @@ export function createMockHost(pluginId = "test-plugin") {
       },
       removeEndpointRule(ruleId) {
         state.endpointRules.delete(ruleId);
+      },
+    },
+    settings: {
+      registerSchema(defsJson) {
+        state.settingsSchemas = JSON.parse(defsJson);
       },
     },
     styles: {

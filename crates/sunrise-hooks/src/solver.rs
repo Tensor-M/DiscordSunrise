@@ -10,33 +10,38 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sunrise_abi::{
     BuildFingerprint, GLOBAL_ACTION_LIST_HEAD, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
-    LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_INTERACTIVITY_SIZE,
-    OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_LAYOUT_FRAME_STACK,
-    RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT, RVA_ANY_DIV_REQUEST_LAYOUT,
-    RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS,
-    RVA_COMPOSER_GIFT_MOUNT_RENDER,
+    LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
+    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_SIZE,
+    OFF_INTERACTIVITY_STYLE_PTR, OFF_INTERACTIVITY_TOOLTIP, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
+    OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
+    OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
+    OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
+    RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
     RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
-    RVA_DWRITE_INIT,
-    RVA_ELEM_ID_AS_SLICE, RVA_ELEM_ID_GUARD_DROP, RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE,
-    RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS,
-    RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT,
-    RVA_GPUI_STYLE_DEBUG_FMT, RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW,
-    RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
-    RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_MANA_SWITCH, RVA_MANA_TEXT,
-    RVA_MANA_THEME_UPDATE,
-    RVA_NATIVE_BADGE_A, RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID,
-    RVA_NODE_V_FLEX, RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC,
-    RVA_SETTINGS_PAGE_SECTION, RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD,
-    RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR,
-    RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
-    RVA_TAFFY_CACHE_STORE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
-    RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
-    RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
-    RVA_US_SIDEBAR_ROW_WRAP, SunriseCaps,
+    RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE, RVA_ELEM_ID_GUARD_DROP,
+    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
+    RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
+    RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
+    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
+    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
+    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
+    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
+    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
+    RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
+    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY, RVA_TAFFY_CACHE_STORE,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE,
+    RVA_TEXT_STYLE_DEBUG_FMT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT,
+    RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
+    RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
+    RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
 };
 
 use crate::error::HooksError;
@@ -44,7 +49,7 @@ use crate::manifest::verify_fallback_manifest;
 use crate::pe::{PeImage, RuntimeFunction};
 use crate::style_recovery::{
     extract_alloc_size_in_fn, inspect_div_drop_callee, recover_div_layout,
-    recover_style_offset_map,
+    recover_style_offset_map, recover_text_style_offset_map,
 };
 
 const RS_ANCHOR_SUFFIXES: &[&str] = &[
@@ -135,6 +140,16 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"gift-button.wrap",
     b"SEND_MESSAGE",
     b"gpui::elements::div::Stateful<gpui::elements::div::Div>",
+    b"TextStyleRefinement",
+    b"activity-timebar-progress-background",
+    b"background-app-launcher-card-default",
+    b"mana_gpui::components::switch::SwitchIndicator",
+    b"mana_gpui::components::checkbox_indicator::CheckboxIndicator",
+    b"mana_gpui::components::radio_indicator::RadioIndicator",
+    b"leyline::progress::ProgressBar",
+    b"leyline::spinner_native::Spinner",
+    b"leyline::tooltip_view::Tooltip",
+    b"mana_gpui::components::icon::IconArt",
 ];
 
 const TAG_STR_BASE: u16 = 0;
@@ -181,6 +196,16 @@ const STR_GIFT_BUTTON_MOUNT: u16 = TAG_STR_BASE + 37;
 const STR_GIFT_BUTTON_WRAP: u16 = TAG_STR_BASE + 38;
 const STR_SEND_MESSAGE: u16 = TAG_STR_BASE + 39;
 const STR_STATEFUL_DIV: u16 = TAG_STR_BASE + 40;
+const STR_TEXT_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 41;
+const STR_PALETTE_TIMEBAR_BG: u16 = TAG_STR_BASE + 42;
+const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 43;
+const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 44;
+const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 45;
+const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 46;
+const STR_VE_PROGRESS_BAR: u16 = TAG_STR_BASE + 47;
+const STR_VE_SPINNER: u16 = TAG_STR_BASE + 48;
+const STR_VE_TOOLTIP: u16 = TAG_STR_BASE + 49;
+const STR_VE_MANA_ICON: u16 = TAG_STR_BASE + 50;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -545,6 +570,15 @@ pub fn resolve_binary_with_report(
 
     let lazylock_force_fn = lazylock_vtable_rva.and_then(|vt| find_single_rdata_lea_func(&pe, vt));
 
+    let text_style_debug_fmt = solve_text_style_debug_fmt(&pe, &xrefs_by_tag);
+    if let Some(rva) = text_style_debug_fmt {
+        table
+            .rvas
+            .insert(RVA_TEXT_STYLE_DEBUG_FMT.to_owned(), rva as u64);
+    }
+
+    let mana_palette_candidates = find_mana_palette_get_token_candidates(&pe, &xrefs_by_tag);
+
     let cat_illocon_candidates = funcs_for_tag(&pe, &xrefs_by_tag, STR_CAT_ILLOCON);
     let us_content = solve_us_content(&pe, &xrefs_by_tag);
     if let Some(rva) = us_content {
@@ -572,6 +606,7 @@ pub fn resolve_binary_with_report(
     if let Some(force_rva) = lazylock_force_fn {
         caller_query_targets.push(force_rva);
     }
+    caller_query_targets.extend_from_slice(&mana_palette_candidates);
     caller_query_targets.sort_unstable();
     caller_query_targets.dedup();
 
@@ -769,6 +804,15 @@ pub fn resolve_binary_with_report(
         }
     }
 
+    if let Some((pal_rva, sz)) =
+        resolve_mana_palette_token_and_size(&pe, &mana_palette_candidates, &batch_callers)
+    {
+        table
+            .rvas
+            .insert(RVA_MANA_PALETTE_GET_TOKEN.to_owned(), pal_rva as u64);
+        table.struct_offsets.insert(OFF_MANA_PALETTE_SIZE.to_owned(), sz);
+    }
+
     if let Some(div_new) = gpui_div_new {
         let (mana_text, div_set_id_str, div_set_text) =
             solve_mana_text_and_div_setters(&pe, &xrefs_by_tag, div_new);
@@ -777,9 +821,22 @@ pub fn resolve_binary_with_report(
         }
         if let Some(rva) = div_set_id_str {
             table.rvas.insert(RVA_DIV_SET_ID_STR.to_owned(), rva as u64);
+            if let Some(elem_id_off) = extract_interactivity_elem_id_offset(&pe, rva) {
+                table
+                    .struct_offsets
+                    .insert(OFF_INTERACTIVITY_ELEMENT_ID.to_owned(), elem_id_off);
+            }
         }
         if let Some(rva) = div_set_text {
             table.rvas.insert(RVA_DIV_SET_TEXT.to_owned(), rva as u64);
+        }
+        if let (Some(text_rva), Some(set_txt_rva)) = (mana_text, div_set_text) {
+            if let Some((tip_rva, tip_off)) = solve_div_set_tooltip(&pe, text_rva, set_txt_rva) {
+                table.rvas.insert(RVA_DIV_SET_TOOLTIP.to_owned(), tip_rva as u64);
+                table
+                    .struct_offsets
+                    .insert(OFF_INTERACTIVITY_TOOLTIP.to_owned(), tip_off);
+            }
         }
         let (svg_new, svg_into_any) =
             solve_gpui_svg_helpers(&pe, &xrefs_by_tag, div_new, div_set_id_str);
@@ -792,6 +849,31 @@ pub fn resolve_binary_with_report(
                 .insert(RVA_GPUI_SVG_INTO_ANY.to_owned(), rva as u64);
         }
     }
+
+    if let Some(redraw) = solve_window_redraw(&pe) {
+        table
+            .rvas
+            .insert(RVA_WINDOW_REFRESH.to_owned(), redraw.refresh as u64);
+        table
+            .rvas
+            .insert(RVA_WINDOW_NOTIFY_NEXT_FRAME.to_owned(), redraw.notify_next_frame as u64);
+        for (key, off) in [
+            (OFF_WINDOW_INVALIDATOR, redraw.invalidator_off),
+            (OFF_INVALIDATOR_DIRTY, redraw.dirty_off),
+            (OFF_WINDOW_VIEW_STACK_LEN, redraw.view_stack_len_off),
+            (OFF_APP_WINDOWS, redraw.app_windows_off),
+        ] {
+            table.struct_offsets.insert(key.to_owned(), off);
+        }
+    }
+
+    if let Some(len_off) = solve_window_content_mask(pe.text_bytes()) {
+        table
+            .struct_offsets
+            .insert(OFF_WINDOW_CONTENT_MASK_LEN.to_owned(), len_off);
+    }
+
+    solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
     if let Some(theme_upd) = mana_theme_update {
         if let Some(rva) = solve_gpui_app_refresh_windows(&pe, theme_upd) {
@@ -888,14 +970,37 @@ pub fn resolve_binary_with_report(
             table
                 .struct_offsets
                 .insert(OFF_DIV_CHILDREN.to_owned(), div_layout.div_children_offset);
+            table
+                .struct_offsets
+                .insert(OFF_DRAWABLE_DIV_INNER.to_owned(), div_layout.drawable_div_inner_offset);
+            table.struct_offsets.insert(
+                OFF_DRAWABLE_DIV_INTERACTIVITY.to_owned(),
+                div_layout.drawable_div_inner_offset + 8,
+            );
+            table.struct_offsets.insert(
+                OFF_INTERACTIVITY_STYLE_PTR.to_owned(),
+                div_layout.interactivity_style_ptr_offset,
+            );
+            let style_sz = style_struct_size.unwrap_or(640);
+            table
+                .struct_offsets
+                .insert(OFF_STYLE_SIZE.to_owned(), style_sz);
+            if let Some(drop_rva) = div_layout.any_element_drop_rva {
+                table
+                    .rvas
+                    .insert(RVA_ANY_ELEMENT_DROP.to_owned(), drop_rva as u64);
+            }
 
             if let Some(fmt_rva) = gpui_style_debug_fmt {
-                if let Ok(style_map) = recover_style_offset_map(
+                if let Ok(mut style_map) = recover_style_offset_map(
                     &pe,
                     fmt_rva,
-                    style_struct_size.unwrap_or(640),
+                    style_sz,
                     div_layout.interactivity_style_ptr_offset,
                 ) {
+                    if let Some(txt_fmt_rva) = text_style_debug_fmt {
+                        let _ = recover_text_style_offset_map(&pe, txt_fmt_rva, &mut style_map);
+                    }
                     table.style_map = style_map;
                 }
             }
@@ -1032,9 +1137,14 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::GPUI_STYLE_PATCH;
     }
     if caps.contains(SunriseCaps::TRACKING_ALLOC)
+        && caps.contains(SunriseCaps::GPUI_STYLE_PATCH)
         && table.rva(RVA_GPUI_DIV_NEW).is_some()
         && table.rva(RVA_GPUI_DIV_INTO_ANY).is_some()
         && table.rva(RVA_GPUI_STYLE_DEFAULT).is_some()
+        && table.rva(RVA_DIV_SET_ID_STR).is_some()
+        && table.rva(RVA_DIV_SET_TEXT).is_some()
+        && table.offset(OFF_DIV_SIZE).is_some_and(|s| (64..=512).contains(&s))
+        && table.offset(OFF_INTERACTIVITY_SIZE).is_some_and(|s| s > table.style_map.interactivity_style_ptr_offset)
         && table.offset(OFF_DIV_CHILDREN).is_some()
     {
         caps |= SunriseCaps::NATIVE_DIV_SPLICE;
@@ -1045,13 +1155,77 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if table.rva(RVA_LEYLINE_TEXT_INPUT_COPY).is_some() {
         caps |= SunriseCaps::LEYLINE_MODALS;
     }
-    if table.rva(RVA_SETTINGS_SIDEBAR).is_some() {
+    if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE)
+        && table.rva(RVA_SETTINGS_SIDEBAR).is_some()
+        && table.rva(RVA_US_RENDER_NAV_ITEM).is_some()
+        && table.rva(RVA_US_SIDEBAR_ROW_WRAP).is_some()
+        && table.rva(RVA_US_ITEM_CLICK).is_some()
+        && (table.rva(RVA_US_CONTENT).is_some() || table.rva(RVA_US_PANE_DISPATCH).is_some())
+    {
         caps |= SunriseCaps::SETTINGS_PAGE;
     }
     if caps.contains(SunriseCaps::ELEMENT_ID_STACK) && caps.contains(SunriseCaps::TAFFY_LAYOUT) {
         caps |= SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
     }
     caps |= SunriseCaps::WEB_STUDIO;
+
+    if table.rva(RVA_TEXT_STYLE_DEBUG_FMT).is_some()
+        && table.style_map.validate_text_bounds()
+        && !table.style_map.text_fields.is_empty()
+    {
+        caps |= SunriseCaps::GPUI_TEXT_STYLE;
+    }
+    if table.rva(RVA_MANA_PALETTE_GET_TOKEN).is_some()
+        && table.offset(OFF_MANA_PALETTE_SIZE).is_some_and(|s| (2048..=8192).contains(&s))
+    {
+        caps |= SunriseCaps::MANA_PALETTE_TOKENS;
+    }
+    if table.rva(RVA_ANY_ELEMENT_DROP).is_some() {
+        caps |= SunriseCaps::ANY_ELEMENT_DROP;
+    }
+    if table.rva(RVA_WINDOW_REFRESH).is_some()
+        && table.rva(RVA_WINDOW_NOTIFY_NEXT_FRAME).is_some()
+        && table.offset(OFF_WINDOW_INVALIDATOR).is_some()
+        && table.offset(OFF_INVALIDATOR_DIRTY).is_some()
+        && table.offset(OFF_WINDOW_VIEW_STACK_LEN).is_some()
+        && table.offset(OFF_APP_WINDOWS).is_some()
+    {
+        caps |= SunriseCaps::INVALIDATOR_PACING;
+    }
+    if table.rva(RVA_MANA_SWITCH).is_some()
+        && table.offset(OFF_MANA_SWITCH_DESC_SIZE) == Some(48)
+    {
+        caps |= SunriseCaps::MANA_SWITCH;
+    }
+    if table.rva(RVA_MANA_CHECKBOX).is_some()
+        && table.offset(OFF_MANA_CHECKBOX_DESC_SIZE) == Some(48)
+    {
+        caps |= SunriseCaps::MANA_CHECKBOX;
+    }
+    if table.rva(RVA_MANA_RADIO).is_some()
+        && table.offset(OFF_MANA_RADIO_DESC_SIZE) == Some(88)
+    {
+        caps |= SunriseCaps::MANA_RADIO;
+    }
+    if table.rva(RVA_LEY_PROGRESS_BAR).is_some()
+        && table.offset(OFF_LEY_PROGRESS_BAR_DESC_SIZE) == Some(192)
+    {
+        caps |= SunriseCaps::LEY_PROGRESS_BAR;
+    }
+    if table.rva(RVA_LEY_SPINNER).is_some()
+        && table.offset(OFF_LEY_SPINNER_DESC_SIZE) == Some(144)
+    {
+        caps |= SunriseCaps::LEY_SPINNER;
+    }
+    if (table.rva(RVA_DIV_SET_TOOLTIP).is_some()
+        && table.offset(OFF_INTERACTIVITY_TOOLTIP).is_some())
+        || table.rva(RVA_LEY_TOOLTIP).is_some()
+    {
+        caps |= SunriseCaps::LEY_TOOLTIP;
+    }
+    if table.rva(RVA_MANA_ICON).is_some() || table.rva(RVA_MANA_ICON_INTO_ANY).is_some() {
+        caps |= SunriseCaps::MANA_ICON;
+    }
     caps
 }
 
@@ -1874,7 +2048,7 @@ fn find_gpui_div_into_any_candidates(
         }
         if let (Some(inter_sz), Some(dealloc)) = (expected_interactivity, tracking_dealloc) {
             for callee in direct_callees(pe, f) {
-                if let Some((_, _, dealloc_sz)) = inspect_div_drop_callee(pe, callee, dealloc) {
+                if let Some((_, _, dealloc_sz, _)) = inspect_div_drop_callee(pe, callee, dealloc) {
                     if dealloc_sz == inter_sz {
                         matched.push(rva);
                         break;
@@ -3666,4 +3840,850 @@ fn solve_gpui_svg_helpers(
         }
     }
     (None, None)
+}
+
+fn solve_text_style_debug_fmt(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
+    for rva in funcs_for_tag(pe, xrefs, STR_TEXT_STYLE_REFINEMENT) {
+        let Some(f) = pe.find_function(rva) else {
+            continue;
+        };
+        if (500..=2500).contains(&f.len()) && fn_rdata_starts_with(pe, f, b"TextStyleRefinement") {
+            return Some(rva);
+        }
+    }
+    None
+}
+
+fn find_mana_palette_get_token_candidates(
+    pe: &PeImage,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+) -> Vec<u32> {
+    let a = funcs_for_tag(pe, xrefs, STR_PALETTE_TIMEBAR_BG);
+    let b = funcs_for_tag(pe, xrefs, STR_PALETTE_LAUNCHER_CARD);
+    intersect_funcs(&a, &b)
+        .into_iter()
+        .filter(|&rva| {
+            pe.find_function(rva)
+                .map(|f| f.len() >= 10_000 && direct_callees(pe, f).len() <= 3)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn resolve_mana_palette_token_and_size(
+    pe: &PeImage,
+    candidates: &[u32],
+    batch_callers: &FxHashMap<u32, Vec<u32>>,
+) -> Option<(u32, usize)> {
+    for &cand_rva in candidates {
+        let Some(callers) = batch_callers.get(&cand_rva) else {
+            continue;
+        };
+        for &caller in callers {
+            let Some(f) = pe.find_function(caller) else {
+                continue;
+            };
+            if !(100..=260).contains(&f.len()) || direct_callees(pe, f).len() > 5 {
+                continue;
+            }
+            let Some(code) = pe.function_bytes(f) else {
+                continue;
+            };
+            let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+            let mut r8_imm = None;
+            while dec.can_decode() {
+                let instr = dec.decode();
+                if instr.mnemonic() == Mnemonic::Mov
+                    && instr.op0_kind() == OpKind::Register
+                    && matches!(instr.op0_register(), Register::R8D | Register::R8)
+                    && matches!(
+                        instr.op1_kind(),
+                        OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate8to64
+                    )
+                {
+                    let v = instr.immediate(1) as usize;
+                    if (2048..=8192).contains(&v) {
+                        r8_imm = Some(v);
+                    }
+                } else if instr.mnemonic() == Mnemonic::Call {
+                    if let Some(sz) = r8_imm {
+                        if instr.near_branch64() as u32 != cand_rva {
+                            return Some((cand_rva, sz));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_interactivity_elem_id_offset(pe: &PeImage, div_set_id_str_rva: u32) -> Option<usize> {
+    let f = pe.find_function(div_set_id_str_rva)?;
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Cmp
+            && instr.op0_kind() == OpKind::Memory
+            && instr.op1_kind() == OpKind::Immediate8
+            && instr.immediate(1) == 0xFF
+        {
+            let disp = instr.memory_displacement64() as usize;
+            if (0x300..=0x480).contains(&disp) {
+                return Some(disp);
+            }
+        }
+    }
+    None
+}
+
+fn extract_nonstack_lea_disp(pe: &PeImage, fn_rva: u32, min_d: usize, max_d: usize) -> Option<usize> {
+    let f = pe.find_function(fn_rva)?;
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Lea
+            && instr.op1_kind() == OpKind::Memory
+            && !matches!(instr.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        {
+            let disp = instr.memory_displacement64() as usize;
+            if (min_d..=max_d).contains(&disp) {
+                return Some(disp);
+            }
+        }
+    }
+    None
+}
+
+fn solve_div_set_tooltip(
+    pe: &PeImage,
+    mana_text_rva: u32,
+    div_set_text_rva: u32,
+) -> Option<(u32, usize)> {
+    let f = pe.find_function(mana_text_rva)?;
+    let text_disp = extract_nonstack_lea_disp(pe, div_set_text_rva, 0x80, 0x300);
+    for callee in direct_callees(pe, f) {
+        if callee == div_set_text_rva {
+            continue;
+        }
+        let Some(cf) = pe.find_function(callee) else {
+            continue;
+        };
+        if !(130..=190).contains(&cf.len()) || !is_div_set_text_like(pe, cf) {
+            continue;
+        }
+        if let Some(disp) = extract_nonstack_lea_disp(pe, callee, 0x80, 0x200) {
+            if Some(disp) != text_disp {
+                return Some((callee, disp));
+            }
+        }
+    }
+    None
+}
+
+fn is_div_set_text_like(pe: &PeImage, f: RuntimeFunction) -> bool {
+    let Some(code) = pe.function_bytes(f) else {
+        return false;
+    };
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut saw_div_88 = false;
+    let mut saw_ff = false;
+    let mut saw_19 = false;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Register
+            && matches!(instr.op0_register(), Register::R8D | Register::R8)
+            && matches!(
+                instr.op1_kind(),
+                OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate8to64
+            )
+            && (64..=512).contains(&instr.immediate(1))
+        {
+            saw_div_88 = true;
+        }
+        if instr.mnemonic() == Mnemonic::Cmp && instr.op1_kind() == OpKind::Immediate8 {
+            match instr.immediate(1) {
+                0xFF => saw_ff = true,
+                0x19 => saw_19 = true,
+                _ => {}
+            }
+        }
+    }
+    saw_div_88 && saw_ff && saw_19
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowRedrawFns {
+    refresh: u32,
+    notify_next_frame: u32,
+    invalidator_off: usize,
+    dirty_off: usize,
+    view_stack_len_off: usize,
+    app_windows_off: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowRefreshMatch {
+    rva: u32,
+    set_dirty: u32,
+    invalidator_off: usize,
+    refreshing_off: usize,
+    dirty_off: usize,
+}
+
+fn is_window_field_offset(disp: usize) -> bool {
+    (0x2000..=0x5800).contains(&disp)
+}
+
+fn leaving_jump_target(instr: &iced_x86::Instruction, f: RuntimeFunction) -> Option<u32> {
+    if instr.mnemonic() != Mnemonic::Jmp || instr.op0_kind() != OpKind::NearBranch64 {
+        return None;
+    }
+    let target = instr.near_branch64() as u32;
+    (target < f.begin_rva || target >= f.end_rva).then_some(target)
+}
+
+fn invalidator_dirty_byte_offset(pe: &PeImage, rva: u32) -> Option<usize> {
+    let f = pe.find_function(rva)?;
+    if f.begin_rva != rva || !(200..=480).contains(&f.len()) {
+        return None;
+    }
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut set = Vec::new();
+    let mut cleared = Vec::new();
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() != Mnemonic::Mov
+            || instr.op0_kind() != OpKind::Memory
+            || instr.op1_kind() != OpKind::Immediate8
+            || matches!(instr.memory_base(), Register::RSP | Register::RBP)
+        {
+            continue;
+        }
+        let disp = instr.memory_displacement64() as usize;
+        match instr.immediate(1) {
+            1 if disp < 0x100 => set.push(disp),
+            0 if disp < 0x100 => cleared.push(disp),
+            _ => {}
+        }
+    }
+    set.into_iter().find(|d| cleared.contains(d))
+}
+
+fn match_window_refresh(pe: &PeImage, f: RuntimeFunction) -> Option<WindowRefreshMatch> {
+    if !(56..=120).contains(&f.len()) {
+        return None;
+    }
+    let code = pe.function_bytes(f)?;
+    memmem::find(code, &0x7FFF_FFFF_FFFF_FFFFu64.to_le_bytes())?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut invalidator_off = None;
+    let mut refreshing_off = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if let Some(target) = leaving_jump_target(&instr, f) {
+            return Some(WindowRefreshMatch {
+                rva: f.begin_rva,
+                set_dirty: target,
+                invalidator_off: invalidator_off?,
+                refreshing_off: refreshing_off?,
+                dirty_off: invalidator_dirty_byte_offset(pe, target)?,
+            });
+        }
+        let disp = instr.memory_displacement64() as usize;
+        let touches_window = (0..instr.op_count())
+            .any(|i| instr.op_kind(i) == OpKind::Memory)
+            && !instr.is_ip_rel_memory_operand()
+            && is_window_field_offset(disp);
+        if !touches_window {
+            continue;
+        }
+        let is_mov = instr.mnemonic() == Mnemonic::Mov;
+        if is_mov
+            && invalidator_off.is_none()
+            && instr.op0_kind() == OpKind::Register
+            && instr.memory_base() == Register::RCX
+        {
+            invalidator_off = Some(disp);
+        } else if is_mov
+            && refreshing_off.is_none()
+            && instr.op1_kind() == OpKind::Immediate8
+            && instr.immediate(1) == 1
+        {
+            refreshing_off = Some(disp);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn queues_next_frame_callback(pe: &PeImage, rva: u32, invalidator_off: usize) -> bool {
+    let Some(f) = pe.find_function(rva) else {
+        return false;
+    };
+    if f.begin_rva != rva || !(200..=800).contains(&f.len()) {
+        return false;
+    }
+    let Some(code) = pe.function_bytes(f) else {
+        return false;
+    };
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut wakes_platform = false;
+    let mut takes_invalidator = false;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        let has_mem = (0..instr.op_count()).any(|i| instr.op_kind(i) == OpKind::Memory);
+        if has_mem && instr.memory_displacement64() == 0x210 {
+            wakes_platform = true;
+        }
+        if (instr.mnemonic() == Mnemonic::Lea
+            && instr.memory_displacement64() as usize == invalidator_off)
+            || (instr.mnemonic() == Mnemonic::Add
+                && matches!(
+                    instr.op1_kind(),
+                    OpKind::Immediate32 | OpKind::Immediate32to64
+                )
+                && instr.immediate(1) as usize == invalidator_off)
+        {
+            takes_invalidator = true;
+        }
+    }
+    wakes_platform && takes_invalidator
+}
+
+fn match_window_request_frame(
+    pe: &PeImage,
+    f: RuntimeFunction,
+    invalidator_off: usize,
+) -> Option<(u32, usize)> {
+    if !(40..=80).contains(&f.len()) {
+        return None;
+    }
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut len_off = None;
+    let mut loads_base = false;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Register
+            && instr.op1_kind() == OpKind::Memory
+            && instr.memory_base() == Register::RCX
+        {
+            let disp = instr.memory_displacement64() as usize;
+            match len_off {
+                None if is_window_field_offset(disp) => len_off = Some(disp),
+                Some(len) if len.checked_sub(8) == Some(disp) => loads_base = true,
+                _ => {}
+            }
+        } else if let Some(target) = leaving_jump_target(&instr, f) {
+            let len = len_off.filter(|_| loads_base)?;
+            return queues_next_frame_callback(pe, target, invalidator_off)
+                .then_some((target, len));
+        }
+    }
+    None
+}
+
+fn match_app_window_list(
+    pe: &PeImage,
+    f: RuntimeFunction,
+    refresh: &WindowRefreshMatch,
+) -> Option<usize> {
+    let code = pe.function_bytes(f)?;
+    let mut flag_store = (refresh.refreshing_off as u32).to_le_bytes().to_vec();
+    flag_store.push(1);
+    memmem::find(code, &flag_store)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut recent: Vec<iced_x86::Instruction> = Vec::new();
+    let mut flagged = false;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Memory
+            && instr.op1_kind() == OpKind::Immediate8
+            && instr.immediate(1) == 1
+            && instr.memory_displacement64() as usize == refresh.refreshing_off
+        {
+            flagged = true;
+        } else if instr.mnemonic() == Mnemonic::Call
+            && instr.op0_kind() == OpKind::NearBranch64
+            && flagged
+        {
+            flagged = false;
+            if instr.near_branch64() as u32 == refresh.set_dirty {
+                if let Some(off) = window_list_walk_offset(&recent) {
+                    return Some(off);
+                }
+            }
+        }
+        recent.push(instr);
+        if recent.len() > 48 {
+            recent.remove(0);
+        }
+    }
+    None
+}
+
+fn window_list_walk_offset(recent: &[iced_x86::Instruction]) -> Option<usize> {
+    let shift = recent.iter().rposition(|i| {
+        i.mnemonic() == Mnemonic::Shl
+            && i.op1_kind() == OpKind::Immediate8
+            && i.immediate(1) == 4
+    })?;
+    let loads: Vec<(Register, usize)> = recent[shift.saturating_sub(12)..recent.len()]
+        .iter()
+        .filter(|i| {
+            i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Memory
+                && !matches!(i.memory_base(), Register::RSP | Register::RBP | Register::RIP)
+        })
+        .map(|i| (i.memory_base(), i.memory_displacement64() as usize))
+        .filter(|&(_, disp)| (0x40..0x1000).contains(&disp))
+        .collect();
+    loads
+        .windows(2)
+        .find(|w| w[0].0 == w[1].0 && w[1].1 == w[0].1 + 8)
+        .map(|w| w[0].1)
+}
+
+fn solve_window_redraw(pe: &PeImage) -> Option<WindowRedrawFns> {
+    let functions: Vec<RuntimeFunction> = (0..pe.pdata_count())
+        .into_par_iter()
+        .filter_map(|i| pe.pdata_entry(i))
+        .filter(|f| f.end_rva > f.begin_rva && f.len() >= 40)
+        .collect();
+
+    let refreshes: Vec<WindowRefreshMatch> = functions
+        .par_iter()
+        .filter_map(|&f| match_window_refresh(pe, f))
+        .collect();
+    let [refresh] = refreshes.as_slice() else {
+        return None;
+    };
+
+    let mut requests: Vec<(u32, usize)> = functions
+        .par_iter()
+        .filter_map(|&f| match_window_request_frame(pe, f, refresh.invalidator_off))
+        .collect();
+    requests.sort_unstable();
+    requests.dedup();
+    let &[(notify_next_frame, view_stack_len_off)] = requests.as_slice() else {
+        return None;
+    };
+
+    let mut window_lists: Vec<usize> = functions
+        .par_iter()
+        .filter(|f| f.len() >= 200)
+        .filter_map(|&f| match_app_window_list(pe, f, refresh))
+        .collect();
+    window_lists.sort_unstable();
+    window_lists.dedup();
+    let &[app_windows_off] = window_lists.as_slice() else {
+        return None;
+    };
+
+    Some(WindowRedrawFns {
+        refresh: refresh.rva,
+        notify_next_frame,
+        invalidator_off: refresh.invalidator_off,
+        dirty_off: refresh.dirty_off,
+        view_stack_len_off,
+        app_windows_off,
+    })
+}
+
+/// Where a window keeps the length of its stack of clip rectangles. Everything that paints asks
+/// for the last of them, or takes the whole viewport if there is none:
+///
+/// ```text
+/// mov  len, [window+LEN]
+/// test len, len
+/// jz   viewport
+/// mov  ptr, [window+LEN-8]
+/// shl  len, 4
+/// ...
+/// viewport:
+/// lea  a, [window+VIEWPORT]
+/// lea  b, [window+VIEWPORT+4]
+/// ```
+fn solve_window_content_mask(text: &[u8]) -> Option<usize> {
+    const SEARCH_AFTER: usize = 64;
+    let mut found = None;
+    for shift in memchr::memchr_iter(0xC1, text) {
+        // `shl r64, 4`
+        let is_shift = shift >= 24
+            && matches!(text[shift - 1], 0x48 | 0x49)
+            && text.get(shift + 1).is_some_and(|m| (0xE0..=0xE7).contains(m))
+            && text.get(shift + 2) == Some(&4);
+        if !is_shift {
+            continue;
+        }
+        let Some(ptr_off) = window_field(&text[shift - 8..shift - 1], 0x8B) else {
+            continue;
+        };
+        // `jz` is two bytes long, or six if the other branch is far away.
+        let jump = if text[shift - 10] == 0x74 {
+            shift - 10
+        } else if text[shift - 14..shift - 12] == [0x0F, 0x84] {
+            shift - 14
+        } else {
+            continue;
+        };
+        let is_test = matches!(text[jump - 3], 0x48..=0x4D) && text[jump - 2] == 0x85;
+        if !is_test {
+            continue;
+        }
+        let Some(len_off) = window_field(&text[jump - 10..jump - 3], 0x8B) else {
+            continue;
+        };
+        if ptr_off + 8 != len_off {
+            continue;
+        }
+        let after = &text[shift..text.len().min(shift + SEARCH_AFTER)];
+        let fields: Vec<usize> = after
+            .windows(7)
+            .filter_map(|code| window_field(code, 0x8D))
+            .collect();
+        if !fields.iter().any(|f| fields.contains(&(f + 4))) {
+            continue;
+        }
+        if *found.get_or_insert(len_off) != len_off {
+            return None;
+        }
+    }
+    found
+}
+
+/// The offset in a `mov` or `lea` that is just a register and an offset into a window.
+fn window_field(code: &[u8], opcode: u8) -> Option<usize> {
+    let &[rex, op, modrm, a, b, c, d] = code else {
+        return None;
+    };
+    let offset = u32::from_le_bytes([a, b, c, d]) as usize;
+    let has_only_offset = modrm >> 6 == 2 && modrm & 7 != 4;
+    (matches!(rex, 0x48..=0x4F) && op == opcode && has_only_offset && is_window_field_offset(offset))
+        .then_some(offset)
+}
+
+fn measure_rdx_struct_copy_size(pe: &PeImage, wrap_rva: u32) -> Option<usize> {
+    let f = pe.find_function(wrap_rva)?;
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut max_end = 0usize;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.op1_kind() == OpKind::Memory && instr.memory_base() == Register::RDX {
+            let disp = instr.memory_displacement64() as usize;
+            if disp < 0x100 {
+                let width = match instr.mnemonic() {
+                    Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu | Mnemonic::Movdqa => 16,
+                    _ => 8,
+                };
+                max_end = max_end.max(disp + width);
+            }
+        }
+    }
+    if max_end >= 16 { Some(max_end) } else { None }
+}
+
+fn resolve_slot_direct_target(pe: &PeImage, slot_va: u64) -> Option<u32> {
+    if slot_va <= pe.image_base {
+        return None;
+    }
+    let text_start = pe.text.virtual_address;
+    let text_end = text_start.saturating_add(pe.text.virtual_size);
+    let rva = (slot_va - pe.image_base) as u32;
+    if rva < text_start || rva >= text_end {
+        return None;
+    }
+    if let Some(tb) = pe.slice_rva(rva, 5) {
+        if tb[0] == 0xE9 {
+            let disp = i32::from_le_bytes([tb[1], tb[2], tb[3], tb[4]]);
+            let target = (rva + 5).wrapping_add(disp as u32);
+            if target >= text_start && target < text_end {
+                return Some(target);
+            }
+        }
+    }
+    Some(rva)
+}
+
+fn solve_view_element_direct(
+    pe: &PeImage,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+    str_tag: u16,
+    min_direct_len: u32,
+) -> Option<(u32, usize, usize)> {
+    let rdata_start = pe.rdata.virtual_address;
+    let rdata_end = rdata_start.saturating_add(pe.rdata.virtual_size);
+
+    for wrap_rva in funcs_for_tag(pe, xrefs, str_tag) {
+        let Some(wf) = pe.find_function(wrap_rva) else {
+            continue;
+        };
+        if !(110..=250).contains(&wf.len()) {
+            continue;
+        }
+        let wrap_callees = direct_callees(pe, wf);
+        if wrap_callees.len() > 3 {
+            continue;
+        }
+        let wrap_copy_bytes = measure_rdx_struct_copy_size(pe, wrap_rva).unwrap_or(0);
+
+        for mount_rva in wrap_callees {
+            let Some(mf) = pe.find_function(mount_rva) else {
+                continue;
+            };
+            if !(350..=600).contains(&mf.len()) {
+                continue;
+            }
+            let Some(mcode) = pe.function_bytes(mf) else {
+                continue;
+            };
+            let mut mdec = Decoder::with_ip(64, mcode, mf.begin_rva as u64, DecoderOptions::NONE);
+            let mut vt_outer: Option<(u32, usize)> = None;
+            while mdec.can_decode() {
+                let instr = mdec.decode();
+                if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+                    let vt = instr.ip_rel_memory_address() as u32;
+                    if vt >= rdata_start && vt < rdata_end {
+                        let sz = pe.read_u64_rva(vt + 0x08).unwrap_or(0);
+                        let align = pe.read_u64_rva(vt + 0x10).unwrap_or(0);
+                        if align == 8 && (0x200..=0x1000).contains(&sz) {
+                            vt_outer = Some((vt, sz as usize));
+                        }
+                    }
+                }
+            }
+            let Some((vt, vt_outer_size)) = vt_outer else {
+                continue;
+            };
+            let Some(slot4_va) = pe.read_u64_rva(vt + 0x20) else {
+                continue;
+            };
+            let Some(layout_rva) = resolve_slot_direct_target(pe, slot4_va) else {
+                continue;
+            };
+            let Some(lf) = pe.find_function(layout_rva) else {
+                continue;
+            };
+            if !(450..=800).contains(&lf.len()) {
+                continue;
+            }
+            for ve_render_rva in direct_callees(pe, lf) {
+                let Some(vf) = pe.find_function(ve_render_rva) else {
+                    continue;
+                };
+                if !(350..=550).contains(&vf.len()) {
+                    continue;
+                }
+                let Some(vcode) = pe.function_bytes(vf) else {
+                    continue;
+                };
+                let mut vdec =
+                    Decoder::with_ip(64, vcode, vf.begin_rva as u64, DecoderOptions::NONE);
+                while vdec.can_decode() {
+                    let instr = vdec.decode();
+                    if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+                        let cvt = instr.ip_rel_memory_address() as u32;
+                        if cvt < rdata_start || cvt >= rdata_end {
+                            continue;
+                        }
+                        let csz = pe.read_u64_rva(cvt + 0x08).unwrap_or(u64::MAX);
+                        let cal = pe.read_u64_rva(cvt + 0x10).unwrap_or(0);
+                        if csz != 8 || cal != 8 {
+                            continue;
+                        }
+                        let Some(thk_va) = pe.read_u64_rva(cvt + 0x20) else {
+                            continue;
+                        };
+                        let Some(thk_rva) = resolve_slot_direct_target(pe, thk_va) else {
+                            continue;
+                        };
+                        let Some(tf) = pe.find_function(thk_rva) else {
+                            continue;
+                        };
+                        if tf.len() >= min_direct_len {
+                            return Some((thk_rva, vt_outer_size, wrap_copy_bytes));
+                        }
+                        if !(70..=280).contains(&tf.len()) {
+                            continue;
+                        }
+                        let best = direct_callees(pe, tf)
+                            .into_iter()
+                            .filter_map(|c| {
+                                let cf = pe.find_function(c)?;
+                                if cf.len() >= min_direct_len {
+                                    Some((c, cf.len()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .max_by_key(|&(_, len)| len);
+                        if let Some((direct_rva, _)) = best {
+                            return Some((direct_rva, vt_outer_size, wrap_copy_bytes));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn solve_view_element_components(
+    pe: &PeImage,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+    table: &mut LocatorTable,
+) {
+    let mut base_switch: Option<(usize, usize)> = None;
+    if let Some((sw_rva, sw_vt_sz, sw_copy)) =
+        solve_view_element_direct(pe, xrefs, STR_VE_SWITCH_INDICATOR, 2000)
+    {
+        if !table.rvas.contains_key(RVA_MANA_SWITCH) {
+            table.rvas.insert(RVA_MANA_SWITCH.to_owned(), sw_rva as u64);
+        }
+        let sw_desc_sz = if sw_copy > 0 { sw_copy } else { 48 };
+        table
+            .struct_offsets
+            .insert(OFF_MANA_SWITCH_DESC_SIZE.to_owned(), sw_desc_sz);
+        base_switch = Some((sw_vt_sz, sw_desc_sz));
+    }
+
+    let derive_desc_sz = |vt_sz: usize, fallback_copy: usize| -> Option<usize> {
+        if let Some((base_vt, base_desc)) = base_switch {
+            let delta = vt_sz as isize - base_vt as isize;
+            let sz = base_desc as isize + delta;
+            if sz > 0 && sz <= 2048 {
+                return Some(sz as usize);
+            }
+        }
+        if fallback_copy > 0 {
+            Some(fallback_copy)
+        } else {
+            None
+        }
+    };
+
+    let specs: &[(u16, &str, Option<&str>, u32)] = &[
+        (
+            STR_VE_CHECKBOX_INDICATOR,
+            RVA_MANA_CHECKBOX,
+            Some(OFF_MANA_CHECKBOX_DESC_SIZE),
+            2000,
+        ),
+        (
+            STR_VE_RADIO_INDICATOR,
+            RVA_MANA_RADIO,
+            Some(OFF_MANA_RADIO_DESC_SIZE),
+            2000,
+        ),
+        (
+            STR_VE_PROGRESS_BAR,
+            RVA_LEY_PROGRESS_BAR,
+            Some(OFF_LEY_PROGRESS_BAR_DESC_SIZE),
+            2000,
+        ),
+        (
+            STR_VE_SPINNER,
+            RVA_LEY_SPINNER,
+            Some(OFF_LEY_SPINNER_DESC_SIZE),
+            2000,
+        ),
+        (STR_VE_TOOLTIP, RVA_LEY_TOOLTIP, None, 200),
+        (STR_VE_MANA_ICON, RVA_MANA_ICON, None, 2000),
+    ];
+
+    for &(tag, rva_key, off_key_opt, min_len) in specs {
+        if let Some((rva, vt_sz, copy_sz)) = solve_view_element_direct(pe, xrefs, tag, min_len) {
+            table.rvas.insert(rva_key.to_owned(), rva as u64);
+            if let Some(off_key) = off_key_opt {
+                if let Some(desc_sz) = derive_desc_sz(vt_sz, copy_sz) {
+                    table.struct_offsets.insert(off_key.to_owned(), desc_sz);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_mask_is_solved_only_if_all_places_agree() {
+        fn read_mask(len_off: u32, has_long_jump: bool) -> Vec<u8> {
+            let field = |code: [u8; 3], offset: u32| [&code[..], &offset.to_le_bytes()].concat();
+            let jump: &[u8] = if has_long_jump {
+                &[0x0F, 0x84, 0x40, 0, 0, 0]
+            } else {
+                &[0x74, 0x12]
+            };
+            [
+                &[0x90; 24][..],
+                &field([0x48, 0x8B, 0x87], len_off),
+                &[0x48, 0x85, 0xC0],
+                jump,
+                &field([0x48, 0x8B, 0x8F], len_off - 8),
+                &[0x48, 0xC1, 0xE0, 0x04, 0x90, 0x90],
+                &field([0x48, 0x8D, 0x87], 0x3C20),
+                &field([0x48, 0x8D, 0x8F], 0x3C24),
+            ]
+            .concat()
+        }
+
+        let mut text = [read_mask(0x2E70, false), read_mask(0x2E70, true)].concat();
+        assert_eq!(solve_window_content_mask(&text), Some(0x2E70));
+        text.extend(read_mask(0x2E88, false));
+        assert_eq!(solve_window_content_mask(&text), None);
+        assert_eq!(solve_window_content_mask(&[0xC1, 0xE0, 0x04]), None);
+    }
+
+    #[test]
+    fn resolved_caps_fail_closed_when_descriptor_or_div_size_drifts() {
+        let mut table = LocatorTable::default();
+        for &k in sunrise_abi::CANONICAL_RVA_KEYS {
+            table.rvas.insert(k.to_owned(), 0x1000);
+        }
+        for &k in sunrise_abi::CANONICAL_GLOBAL_KEYS {
+            table.globals.insert(k.to_owned(), 0x2000);
+        }
+        table.struct_offsets.insert(OFF_WINDOW_ELEM_ID_STACK.to_owned(), 0x3c60);
+        table.struct_offsets.insert(OFF_DIV_SIZE.to_owned(), 136);
+        table.struct_offsets.insert(OFF_INTERACTIVITY_SIZE.to_owned(), 1272);
+        table.struct_offsets.insert(OFF_DIV_CHILDREN.to_owned(), 64);
+        table.struct_offsets.insert(OFF_WINDOW_INVALIDATOR.to_owned(), 0x3980);
+        table.struct_offsets.insert(OFF_INVALIDATOR_DIRTY.to_owned(), 0x71);
+        table.struct_offsets.insert(OFF_WINDOW_VIEW_STACK_LEN.to_owned(), 0x2e40);
+        table.struct_offsets.insert(OFF_APP_WINDOWS.to_owned(), 0x108);
+        table.struct_offsets.insert(OFF_INTERACTIVITY_TOOLTIP.to_owned(), 0xe8);
+        table.struct_offsets.insert(OFF_MANA_PALETTE_SIZE.to_owned(), 3012);
+        table.struct_offsets.insert(OFF_MANA_SWITCH_DESC_SIZE.to_owned(), 48);
+        table.struct_offsets.insert(OFF_MANA_CHECKBOX_DESC_SIZE.to_owned(), 56);
+        table.struct_offsets.insert(OFF_MANA_RADIO_DESC_SIZE.to_owned(), 88);
+        table.struct_offsets.insert(OFF_LEY_PROGRESS_BAR_DESC_SIZE.to_owned(), 192);
+        table.struct_offsets.insert(OFF_LEY_SPINNER_DESC_SIZE.to_owned(), 144);
+        table.style_map.struct_size = 640;
+        table.style_map.interactivity_style_ptr_offset = 0x448;
+        table.style_map.fields.insert("display".to_owned(), 631);
+        table.style_map.text_struct_size = 208;
+        table.style_map.text_fields.insert("color".to_owned(), 0x88);
+
+        let caps = compute_resolved_caps(&table);
+        assert!(caps.contains(SunriseCaps::MANA_SWITCH));
+        assert!(!caps.contains(SunriseCaps::MANA_CHECKBOX));
+        assert!(caps.contains(SunriseCaps::SETTINGS_PAGE));
+
+        table.struct_offsets.insert(OFF_DIV_SIZE.to_owned(), 1024);
+        let degraded = compute_resolved_caps(&table);
+        assert!(!degraded.contains(SunriseCaps::NATIVE_DIV_SPLICE));
+        assert!(!degraded.contains(SunriseCaps::SETTINGS_PAGE));
+    }
 }

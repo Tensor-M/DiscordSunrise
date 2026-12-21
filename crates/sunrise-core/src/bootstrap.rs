@@ -8,12 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
-    RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_MANA_ICON_INTO_ANY, RVA_MANA_SWITCH,
-    RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
+    RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_GPUI_SVG_INTO_ANY,
+    RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX,
+    RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT,
+    RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
 };
 use sunrise_css::WatchSource;
-use sunrise_gpui::splicer::{LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps};
+use sunrise_gpui::splicer::{
+    LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps, TierAComponentFns,
+};
 use sunrise_hooks::{
     EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
@@ -290,12 +295,14 @@ fn run_entrypoint_bootstrap() {
 
     let host_ops = if stage != BootStage::MinimalMode {
         let native_fns = resolve_native_component_fns(host_base, &locators);
+        let tier_a_fns = resolve_tier_a_component_fns(host_base, &locators);
         LivePhoenixHostOps::resolve(host_base, &locators)
             .ok()
             .map(|ops| {
                 Arc::new(
                     ops.with_fn_wrapper(|va| make_cfg_call_thunk(va).unwrap_or(va))
-                        .with_native_components(native_fns),
+                        .with_native_components(native_fns)
+                        .with_tier_a_components(tier_a_fns),
                 ) as Arc<dyn PhoenixHostOps>
             })
     } else {
@@ -341,6 +348,14 @@ fn run_entrypoint_bootstrap() {
     };
 
     session.bridge().gpui().install_global_singletons();
+    if stage != BootStage::MinimalMode && host_base != 0 {
+        session
+            .bridge()
+            .gpui()
+            .install_host_motion_and_theme_hooks(host_base, |va| {
+                make_cfg_call_thunk(va).unwrap_or(va)
+            });
+    }
     session.install_global_ui_callbacks();
 
     if let Some(ref bs) = boot_state {
@@ -716,6 +731,54 @@ fn resolve_native_component_fns(
         mana_icon_into_any: resolve_host_fn(module_base, locators, RVA_MANA_ICON_INTO_ANY),
         gpui_svg_new: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_NEW),
         gpui_svg_into_any: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_INTO_ANY),
+    }
+}
+
+fn resolve_tier_a_component_fns(
+    module_base: usize,
+    locators: &LocatorTable,
+) -> TierAComponentFns {
+    let caps = locators.caps();
+    let component_caps = caps & SunriseCaps::tier_components();
+    TierAComponentFns {
+        div_set_tooltip: if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+            resolve_host_fn(module_base, locators, RVA_DIV_SET_TOOLTIP)
+        } else {
+            None
+        },
+        any_element_drop: if caps.contains(SunriseCaps::ANY_ELEMENT_DROP) {
+            resolve_host_fn(module_base, locators, RVA_ANY_ELEMENT_DROP)
+        } else {
+            None
+        },
+        mana_switch: if component_caps.contains(SunriseCaps::MANA_SWITCH) {
+            resolve_host_fn(module_base, locators, RVA_MANA_SWITCH)
+        } else {
+            None
+        },
+        mana_checkbox: if component_caps.contains(SunriseCaps::MANA_CHECKBOX) {
+            resolve_host_fn(module_base, locators, RVA_MANA_CHECKBOX)
+        } else {
+            None
+        },
+        mana_radio: if component_caps.contains(SunriseCaps::MANA_RADIO) {
+            resolve_host_fn(module_base, locators, RVA_MANA_RADIO)
+        } else {
+            None
+        },
+        caps,
+        style_size: locators.offset(OFF_STYLE_SIZE).unwrap_or(640),
+        switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
+        checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
+        radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
+        progress_bar_present: component_caps.contains(SunriseCaps::LEY_PROGRESS_BAR)
+            && locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
+        spinner_present: component_caps.contains(SunriseCaps::LEY_SPINNER)
+            && locators.rva(RVA_LEY_SPINNER).is_some(),
+        tooltip_present: component_caps.contains(SunriseCaps::LEY_TOOLTIP)
+            && locators.rva(RVA_LEY_TOOLTIP).is_some(),
+        mana_icon_present: component_caps.contains(SunriseCaps::MANA_ICON)
+            && locators.rva(RVA_MANA_ICON).is_some(),
     }
 }
 

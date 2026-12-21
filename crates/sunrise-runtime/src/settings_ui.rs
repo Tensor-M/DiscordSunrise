@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use sunrise_abi::{
-    ColorValue, Edges, FlexDir, HandlerId, NodeId, PluginSettingDef, SettingOptionType,
+    BindTarget, ColorValue, Edges, FlexDir, HandlerId, NodeId, PluginSettingDef, SettingOptionType,
     SettingSelectChoice, StyleProps, UiEvent, UiNode, WidgetType,
 };
 
@@ -17,6 +17,9 @@ pub enum ExtendedOptionType {
     Select,
     Color,
     Keybind,
+    Secret,
+    Button,
+    Custom,
     Component,
 }
 
@@ -31,6 +34,10 @@ impl From<SettingOptionType> for ExtendedOptionType {
             SettingOptionType::Select => Self::Select,
             SettingOptionType::Color => Self::Color,
             SettingOptionType::Component => Self::Component,
+            SettingOptionType::Secret => Self::Secret,
+            SettingOptionType::Keybind => Self::Keybind,
+            SettingOptionType::Button => Self::Button,
+            SettingOptionType::Custom => Self::Custom,
         }
     }
 }
@@ -93,24 +100,35 @@ impl GeneratedSettingsForm {
             })?;
         let json = match (binding.option_type, event) {
             (ExtendedOptionType::Boolean, UiEvent::Toggle(b)) => serde_json::to_string(b)?,
-            (ExtendedOptionType::String, UiEvent::Input(s)) => serde_json::to_string(s)?,
-            (ExtendedOptionType::Number, UiEvent::Input(s)) => {
+            (
+                ExtendedOptionType::String | ExtendedOptionType::Secret,
+                UiEvent::Input(s) | UiEvent::Submit(s),
+            ) => serde_json::to_string(s)?,
+            (ExtendedOptionType::Number, UiEvent::Input(s) | UiEvent::Submit(s)) => {
                 let n: f64 = s.trim().parse().map_err(|_| {
                     RuntimeError::InvalidArgument(format!("invalid number for '{}': {s}", binding.key))
                 })?;
                 serde_json::to_string(&n)?
             }
-            (ExtendedOptionType::Integer, UiEvent::Input(s)) => {
+            (ExtendedOptionType::Integer, UiEvent::Input(s) | UiEvent::Submit(s)) => {
                 let n: i64 = s.trim().parse().map_err(|_| {
                     RuntimeError::InvalidArgument(format!("invalid integer for '{}': {s}", binding.key))
                 })?;
                 serde_json::to_string(&n)?
             }
             (ExtendedOptionType::Slider, UiEvent::Slider(v)) => serde_json::to_string(v)?,
-            (ExtendedOptionType::Select, UiEvent::Select(v)) => serde_json::to_string(v)?,
-            (ExtendedOptionType::Color, UiEvent::Input(s)) => serde_json::to_string(s.trim())?,
-            (ExtendedOptionType::Keybind, UiEvent::Input(s)) => serde_json::to_string(s.trim())?,
+            (
+                ExtendedOptionType::Select,
+                UiEvent::Select(v) | UiEvent::Radio(v) | UiEvent::TabChange(v),
+            ) => serde_json::to_string(v)?,
+            (ExtendedOptionType::Color, UiEvent::Input(s) | UiEvent::Submit(s)) => {
+                serde_json::to_string(s.trim())?
+            }
+            (ExtendedOptionType::Keybind, UiEvent::Input(s) | UiEvent::Submit(s)) => {
+                serde_json::to_string(s.trim())?
+            }
             (ExtendedOptionType::Keybind, UiEvent::Click) => serde_json::to_string("capture")?,
+            (ExtendedOptionType::Button, UiEvent::Click) => serde_json::to_string(&true)?,
             _ => {
                 return Err(RuntimeError::InvalidArgument(format!(
                     "incompatible ui event for setting '{}' ({:?})",
@@ -172,9 +190,7 @@ pub fn generate_settings_form(
                 ..StyleProps::default()
             },
             classes: vec!["sunrise-setting-label".to_owned()],
-            on_click: None,
-            on_change: None,
-            children: Vec::new(),
+            ..UiNode::default()
         });
 
         if !schema.description.is_empty() {
@@ -189,9 +205,7 @@ pub fn generate_settings_form(
                     ..StyleProps::default()
                 },
                 classes: vec!["sunrise-setting-desc".to_owned()],
-                on_click: None,
-                on_change: None,
-                children: Vec::new(),
+                ..UiNode::default()
             });
         }
 
@@ -204,15 +218,18 @@ pub fn generate_settings_form(
                 ..StyleProps::default()
             },
             classes: vec!["sunrise-setting-meta".to_owned()],
-            on_click: None,
-            on_change: None,
             children: meta_children,
+            ..UiNode::default()
         });
 
         let mut row_children = vec![meta_col_id];
         let control_id = alloc_node();
         let handler_id = next_handler_id;
         next_handler_id += 1;
+        let setting_bind = Some(BindTarget::Setting {
+            plugin_id: plugin_id.to_owned(),
+            key: schema.key.clone(),
+        });
 
         match schema.option_type {
             ExtendedOptionType::Boolean => {
@@ -220,11 +237,10 @@ pub fn generate_settings_form(
                 nodes.push(UiNode {
                     id: control_id,
                     widget_type: WidgetType::Toggle(checked),
-                    style: StyleProps::default(),
                     classes: vec!["sunrise-setting-toggle".to_owned()],
-                    on_click: None,
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -234,23 +250,28 @@ pub fn generate_settings_form(
                 });
                 row_children.push(control_id);
             }
-            ExtendedOptionType::String => {
+            ExtendedOptionType::String | ExtendedOptionType::Secret => {
                 let value = parse_string_setting(raw_value);
+                let is_secret = schema.option_type == ExtendedOptionType::Secret;
                 nodes.push(UiNode {
                     id: control_id,
                     widget_type: WidgetType::Input {
                         value,
                         placeholder: schema.label.clone(),
-                        password: false,
+                        password: is_secret,
                     },
                     style: StyleProps {
                         width: Some(220.0),
                         ..StyleProps::default()
                     },
-                    classes: vec!["sunrise-setting-input".to_owned()],
-                    on_click: None,
+                    classes: vec![if is_secret {
+                        "sunrise-setting-secret".to_owned()
+                    } else {
+                        "sunrise-setting-input".to_owned()
+                    }],
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -275,9 +296,9 @@ pub fn generate_settings_form(
                         ..StyleProps::default()
                     },
                     classes: vec!["sunrise-setting-number".to_owned()],
-                    on_click: None,
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -307,9 +328,9 @@ pub fn generate_settings_form(
                         ..StyleProps::default()
                     },
                     classes: vec!["sunrise-setting-slider".to_owned()],
-                    on_click: None,
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -334,9 +355,9 @@ pub fn generate_settings_form(
                         ..StyleProps::default()
                     },
                     classes: vec!["sunrise-setting-select".to_owned()],
-                    on_click: None,
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -362,9 +383,7 @@ pub fn generate_settings_form(
                         ..StyleProps::default()
                     },
                     classes: vec!["sunrise-setting-color-swatch".to_owned()],
-                    on_click: None,
-                    on_change: None,
-                    children: Vec::new(),
+                    ..UiNode::default()
                 });
                 nodes.push(UiNode {
                     id: control_id,
@@ -379,9 +398,9 @@ pub fn generate_settings_form(
                         ..StyleProps::default()
                     },
                     classes: vec!["sunrise-setting-color".to_owned()],
-                    on_click: None,
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -413,7 +432,8 @@ pub fn generate_settings_form(
                     classes: vec!["sunrise-setting-keybind".to_owned()],
                     on_click: Some(handler_id),
                     on_change: Some(handler_id),
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -423,15 +443,39 @@ pub fn generate_settings_form(
                 });
                 row_children.push(control_id);
             }
-            ExtendedOptionType::Component => {
+            ExtendedOptionType::Button => {
+                nodes.push(UiNode {
+                    id: control_id,
+                    widget_type: WidgetType::Button {
+                        label: schema.label.clone(),
+                        variant: "secondary".to_owned(),
+                        disabled: false,
+                    },
+                    classes: vec!["sunrise-setting-button".to_owned()],
+                    on_click: Some(handler_id),
+                    bind: setting_bind,
+                    ..UiNode::default()
+                });
+                bindings.push(SettingHandlerBinding {
+                    handler_id,
+                    key: schema.key.clone(),
+                    option_type: schema.option_type,
+                    node_id: control_id,
+                });
+                row_children.push(control_id);
+            }
+            ExtendedOptionType::Component | ExtendedOptionType::Custom => {
                 nodes.push(UiNode {
                     id: control_id,
                     widget_type: WidgetType::Badge(format!("custom:{}", schema.key)),
-                    style: StyleProps::default(),
-                    classes: vec!["sunrise-setting-component".to_owned()],
+                    classes: vec![if schema.option_type == ExtendedOptionType::Custom {
+                        "sunrise-setting-custom".to_owned()
+                    } else {
+                        "sunrise-setting-component".to_owned()
+                    }],
                     on_click: Some(handler_id),
-                    on_change: None,
-                    children: Vec::new(),
+                    bind: setting_bind,
+                    ..UiNode::default()
                 });
                 bindings.push(SettingHandlerBinding {
                     handler_id,
@@ -455,9 +499,8 @@ pub fn generate_settings_form(
                 ..StyleProps::default()
             },
             classes: vec!["sunrise-setting-row".to_owned()],
-            on_click: None,
-            on_change: None,
             children: row_children,
+            ..UiNode::default()
         });
         row_ids.push(row_id);
     }
@@ -475,9 +518,8 @@ pub fn generate_settings_form(
             "sunrise-settings-form".to_owned(),
             format!("sunrise-plugin-{plugin_id}"),
         ],
-        on_click: None,
-        on_change: None,
         children: row_ids,
+        ..UiNode::default()
     });
 
     GeneratedSettingsForm {

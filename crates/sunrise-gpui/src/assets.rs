@@ -20,6 +20,7 @@ pub static SUNRISE_ICON_SVG_BYTES: &[u8] = include_bytes!("../../../assets/sunri
 
 const MIN_VALID_USER_PTR: usize = 0x10000;
 const MAX_ASSET_PATH_LEN: usize = 512;
+const MAX_ROTATED_SVG_BASES: usize = 64;
 
 pub type FnCompositeAssetLoad = unsafe extern "C" fn(
     out: *mut [u64; 3],
@@ -30,6 +31,7 @@ pub type FnCompositeAssetLoad = unsafe extern "C" fn(
 
 struct PinnedAssetRegistry {
     by_path: FxHashMap<String, &'static [u8]>,
+    rotated_bases: Vec<String>,
     plugin_paths: FxHashMap<String, Vec<String>>,
     icon_alias_path: Option<String>,
     arena: Vec<Box<[u8]>>,
@@ -45,9 +47,36 @@ impl PinnedAssetRegistry {
         );
         Self {
             by_path,
+            rotated_bases: Vec::new(),
             plugin_paths: FxHashMap::default(),
             icon_alias_path: Some(SUNRISE_ICON_ALIAS_DEFAULT_PATH.to_owned()),
             arena: Vec::new(),
+        }
+    }
+
+    fn insert_rotated_bounded(
+        &mut self,
+        canonical_base: &str,
+        angle_deg: i16,
+        rotated_path: String,
+        bytes: Vec<u8>,
+    ) {
+        if !self.rotated_bases.iter().any(|b| b == canonical_base) {
+            if self.rotated_bases.len() >= MAX_ROTATED_SVG_BASES {
+                if let Some(evict) = self.rotated_bases.first().cloned() {
+                    self.rotated_bases.remove(0);
+                    for deg in -MAX_ROTATED_SVG_ANGLE_DEG..=MAX_ROTATED_SVG_ANGLE_DEG {
+                        if deg != 0 {
+                            self.by_path.remove(&format!("{evict}#rot={deg}"));
+                        }
+                    }
+                }
+            }
+            self.rotated_bases.push(canonical_base.to_owned());
+        }
+        let owner = infer_plugin_id_from_asset_path(canonical_base);
+        if (-MAX_ROTATED_SVG_ANGLE_DEG..=MAX_ROTATED_SVG_ANGLE_DEG).contains(&angle_deg) && angle_deg != 0 {
+            self.insert_owned(owner.as_deref(), rotated_path, bytes);
         }
     }
 
@@ -257,24 +286,27 @@ pub fn wrap_svg_with_center_rotation(svg_bytes: &[u8], angle_deg: i16) -> Option
 }
 
 pub fn resolve_rotated_svg_asset(base_path: &str, angle_deg: i16) -> String {
+    let canonical_base = base_path.split('#').next().unwrap_or(base_path);
     let clamped = angle_deg.clamp(-MAX_ROTATED_SVG_ANGLE_DEG, MAX_ROTATED_SVG_ANGLE_DEG);
-    if clamped == 0 || base_path.is_empty() {
-        return base_path.to_owned();
+    if clamped == 0 || canonical_base.is_empty() {
+        return canonical_base.to_owned();
     }
-    let rotated_path = format!("{base_path}#rot={clamped}");
+    let rotated_path = format!("{canonical_base}#rot={clamped}");
     if registry().read().lookup(&rotated_path).is_some() {
         return rotated_path;
     }
-    let Some(base_bytes) = lookup_custom_asset(base_path) else {
-        return base_path.to_owned();
+    let Some(base_bytes) = lookup_custom_asset(canonical_base) else {
+        return canonical_base.to_owned();
     };
     let Some(rotated_bytes) = wrap_svg_with_center_rotation(base_bytes, clamped) else {
-        return base_path.to_owned();
+        return canonical_base.to_owned();
     };
-    let owner = infer_plugin_id_from_asset_path(base_path);
-    registry()
-        .write()
-        .insert_owned(owner.as_deref(), rotated_path.clone(), rotated_bytes);
+    registry().write().insert_rotated_bounded(
+        canonical_base,
+        clamped,
+        rotated_path.clone(),
+        rotated_bytes,
+    );
     rotated_path
 }
 

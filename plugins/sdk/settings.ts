@@ -1,3 +1,5 @@
+import type { PluginSettingDef, SettingOptionType } from "./types.ts";
+
 export const OptionType = {
   BOOLEAN: 0,
   STRING: 1,
@@ -143,4 +145,48 @@ export function definePluginSettings<Def extends SettingsDefMap>(def: Def): Plug
       };
     },
   };
+}
+
+function optionTypeName(type: OptionTypeValue): SettingOptionType {
+  switch (type) {
+    case OptionType.BOOLEAN:
+      return "Boolean";
+    case OptionType.STRING:
+      return "String";
+    case OptionType.NUMBER:
+      return "Number";
+    case OptionType.BIGINT:
+      return "Integer";
+    case OptionType.SELECT:
+      return "Select";
+    case OptionType.SLIDER:
+      return "Slider";
+    case OptionType.COMPONENT:
+      return "Component";
+    case OptionType.CUSTOM:
+      return "Custom";
+    case OptionType.COLOR:
+      return "Color";
+    case OptionType.KEYBIND:
+      return "Keybind";
+    case OptionType.SECRET:
+      return "Secret";
+    case OptionType.BUTTON:
+      return "Button";
+  }
+}
+
+export function toPluginSettingDefs(def: SettingsDefMap): PluginSettingDef[] {
+  return Object.entries(def).map(([key, opt]) => ({
+    key,
+    label: opt.title ?? key,
+    description: opt.description ?? "",
+    option_type: optionTypeName(opt.type),
+    default_json: JSON.stringify(defaultForOption(opt)),
+    choices: (opt.options ?? []).map((o) => ({ label: String(o.label), value: String(o.value) })),
+    min: opt.min !== undefined ? opt.min : null,
+    max: opt.max !== undefined ? opt.max : null,
+    step: opt.step !== undefined ? opt.step : null,
+    restart_needed: Boolean(opt.restartNeeded),
+  }));
 }

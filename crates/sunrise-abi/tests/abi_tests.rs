@@ -17,15 +17,28 @@ fn sunrise_caps_roundtrip_and_tiers() {
     for name in all.names() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
+    let components = SunriseCaps::tier_components();
+    assert_eq!(components.names().len(), 11);
+    let full = SunriseCaps::all_verified();
+    assert_eq!(full, all | components);
+    assert_eq!(full.names().len(), 32);
+    assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
+    assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
 }
 
 #[test]
 fn locator_table_and_style_map_validation() {
+    let mut text_fields = BTreeMap::new();
+    text_fields.insert("color".to_owned(), 136);
+    text_fields.insert("font_size".to_owned(), 56);
+    text_fields.insert("line_height".to_owned(), 88);
     let mut style_map = StyleOffsetMap {
         struct_size: 640,
         interactivity_style_ptr_offset: 0x448,
         fields: BTreeMap::new(),
+        text_struct_size: 208,
+        text_fields,
     };
     style_map.fields.insert("display".to_owned(), 631);
     style_map.fields.insert("overflow".to_owned(), 624);
@@ -35,6 +48,7 @@ fn locator_table_and_style_map_validation() {
     style_map.fields.insert("margin".to_owned(), 536);
 
     assert!(style_map.validate_bounds());
+    assert!(style_map.validate_text_bounds());
     assert!(style_map.validate_non_overlapping(&[
         ("size", 16),
         ("margin", 32),
@@ -43,10 +57,19 @@ fn locator_table_and_style_map_validation() {
         ("position", 1),
         ("display", 1),
     ]));
+    assert!(style_map.validate_text_non_overlapping(&[
+        ("font_size", 8),
+        ("line_height", 8),
+        ("color", 20),
+    ]));
     assert!(!style_map.validate_non_overlapping(&[
         ("overflow", 4),
         ("visibility", 1),
     ]));
+
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 11);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 88);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 23);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {
@@ -119,9 +142,11 @@ fn ui_nodes_templates_and_snowflake_parsing() {
         style: StyleProps {
             font_size: Some(11.0),
             monospace: Some(true),
+            motion: Some(MotionPreset::Snappy),
             ..Default::default()
         },
         on_click: Some(1),
+        ..Default::default()
     };
     let json = serde_json::to_string(&tpl).unwrap();
     let round: TemplateDef = serde_json::from_str(&json).unwrap();
@@ -142,11 +167,27 @@ fn ui_nodes_templates_and_snowflake_parsing() {
             on_click: None,
             on_change: None,
             children: Vec::new(),
+            bind: Some(BindTarget::Setting {
+                plugin_id: "demo".to_owned(),
+                key: "enabled".to_owned(),
+            }),
+            ..Default::default()
         }],
     };
     let op_json = serde_json::to_string(&op).unwrap();
     let op_round: UiOp = serde_json::from_str(&op_json).unwrap();
     assert_eq!(op, op_round);
+
+    let owned = OwnedUiEvent {
+        plugin_id: "demo".to_owned(),
+        handler_id: 7,
+        surface_id: Some("modal:1".to_owned()),
+        node_key: Some("toggle-key".to_owned()),
+        event: UiEvent::Toggle(true),
+    };
+    let owned_json = serde_json::to_string(&owned).unwrap();
+    let owned_round: OwnedUiEvent = serde_json::from_str(&owned_json).unwrap();
+    assert_eq!(owned, owned_round);
 }
 
 #[test]

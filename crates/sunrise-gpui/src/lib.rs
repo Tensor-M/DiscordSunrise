@@ -7,16 +7,21 @@ pub mod dom_mutations;
 pub mod drawer;
 pub mod error;
 pub mod fonts;
+pub mod interaction;
 pub mod live_overlay;
 pub mod markdown;
 pub mod native_settings;
 pub mod picker;
 pub mod prepaint;
+pub mod redraw;
 pub mod scope_tree;
 pub mod seams;
 pub mod settings_nav;
+pub mod settings_shell;
 pub mod slots;
 pub mod splicer;
+pub mod theme_tokens;
+pub mod ui_kit;
 pub mod underlay;
 pub mod webview_studio;
 pub mod wndproc;
@@ -26,9 +31,9 @@ use egui::{Context, FullOutput, RawInput, Rect, Vec2};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use sunrise_abi::{
-    BridgeError, CompiledStylesheet, HandlerId, LocatorTable, ModalSpec, SlotCommitBatch,
-    SlotCommitSink, SlotDiagnostics, SlotStatus, StylesheetRegistry, SunriseCaps, TemplateDef,
-    UiEvent,
+    BridgeError, CompiledStylesheet, HandlerId, LocatorTable, ModalSpec,
+    SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake, StylesheetRegistry,
+    SunriseCaps, TemplateDef, UiEvent,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -175,6 +180,20 @@ impl GpuiSubsystem {
 
     pub fn drain_ui_events(&self) -> Vec<(HandlerId, UiEvent)> {
         self.ui_event_rx.try_iter().collect()
+    }
+
+    pub fn install_host_motion_and_theme_hooks(
+        &self,
+        module_base: usize,
+        wrap: impl Fn(usize) -> usize + Copy,
+    ) {
+        let locators = self.locators.read().clone();
+        crate::theme_tokens::install_mana_palette_resolver_from_locators(
+            module_base,
+            &locators,
+            wrap,
+        );
+        crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {
@@ -409,6 +428,7 @@ impl GpuiSubsystem {
             }
         }
 
+        crate::theme_tokens::sync_live_tokens_if_changed();
         let tokens = self.seams.theme_tokens.read().clone();
         let mut drawer_commands = Vec::new();
         let raw_input = RawInput {
@@ -540,7 +560,17 @@ impl SlotCommitSink for GpuiSubsystem {
     }
 
     fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        crate::interaction::unregister_handler_owners_for_plugin(plugin_id);
         self.slots.unmount_plugin_slots(plugin_id)
+    }
+
+    fn unmount_slot_target(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Option<Snowflake>,
+    ) -> Result<(), BridgeError> {
+        self.slots.unmount_slot_target(plugin_id, slot_id, target_id)
     }
 
     fn slot_status(&self, slot_id: &str) -> SlotStatus {

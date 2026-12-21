@@ -3,6 +3,8 @@ import {
   DISCORD_EPOCH,
   Fragment,
   OptionType,
+  bindLocal,
+  bindSetting,
   definePlugin,
   definePluginSettings,
   expr,
@@ -13,6 +15,7 @@ import {
   snowflakeTimestampMs,
   ui,
 } from "@sunrise/sdk";
+import { jsx } from "@sunrise/sdk/jsx-runtime";
 import { createMockHost } from "./mock-host.ts";
 
 describe("@sunrise/sdk", () => {
@@ -82,6 +85,7 @@ describe("@sunrise/sdk", () => {
     });
     plugin.start();
     expect(host.state.styles.has("sample-plugin.managed")).toBe(true);
+    expect(host.state.settingsSchemas.length).toBe(2);
     expect(host.state.notices[0]?.message).toBe("hi");
     plugin.onSettingChange?.("label", "bye");
     expect(settings.store.label).toBe("bye");
@@ -278,10 +282,11 @@ describe("@sunrise/sdk", () => {
       expect(bodyIds.has(fNode.id)).toBe(false);
     }
 
-    const tabAdv = spec.body_nodes.find(
-      (n: any) => typeof n.widget_type === "object" && "Button" in n.widget_type && n.widget_type.Button.label === "Advanced",
+    const tabsNode = spec.body_nodes.find(
+      (n: any) => typeof n.widget_type === "object" && "Tabs" in n.widget_type,
     );
-    host.fireUiEvent(tabAdv.on_click, "Click");
+    expect(tabsNode.widget_type.Tabs.items.length).toBe(2);
+    host.fireUiEvent(tabsNode.on_change, { TabChange: "advanced" });
     expect(selectedTab).toBe("advanced");
 
     const toggleNode = spec.body_nodes.find((n: any) => typeof n.widget_type === "object" && "Toggle" in n.widget_type);
@@ -311,6 +316,87 @@ describe("@sunrise/sdk", () => {
 
     close();
     expect(host.state.modals.size).toBe(0);
+    host.cleanup();
+  });
+
+  test("builds native kit widgets, JSX runtime trees, bindings, and per-target slot unmount", () => {
+    const host = createMockHost("kit-tester");
+    let checked = false;
+    let radioChoice = "compact";
+
+    const jsxTree = jsx("card", {
+      title: "Kit Card",
+      collapsible: true,
+      open: true,
+      style: {
+        bg: "bg.secondary",
+        motion: "Modal",
+        hover: { opacity: 0.95 },
+        flexGrow: 1,
+      },
+      children: [
+        ui.checkbox({
+          checked: false,
+          label: "Check",
+          tooltip: "Enable option",
+          bind: bindSetting("kit-tester", "checkFlag"),
+          onChange: (ev) => {
+            if (typeof ev === "object" && "Toggle" in ev) checked = ev.Toggle;
+          },
+        }),
+        ui.radio({
+          selected: true,
+          value: "cozy",
+          label: "Cozy",
+          bind: bindLocal("panel", "density"),
+          onChange: (ev) => {
+            if (typeof ev === "object" && "Radio" in ev) radioChoice = ev.Radio;
+          },
+        }),
+        ui.progress({ value: 0.4, label: "Downloading" }),
+        ui.spinner(18),
+        ui.markdown("**Bold** _item_"),
+      ],
+    });
+
+    const flat = flattenTree(jsxTree);
+    const cardNode = flat.nodes.find((n) => typeof n.widget_type === "object" && "Card" in n.widget_type);
+    expect(cardNode?.widget_type).toEqual({
+      Card: { title: "Kit Card", subtitle: null, collapsible: true, open: true },
+    });
+    expect(cardNode?.style.motion).toBe("Modal");
+    expect(cardNode?.style.hover?.opacity).toBe(0.95);
+
+    const chkNode = flat.nodes.find((n) => typeof n.widget_type === "object" && "Checkbox" in n.widget_type);
+    expect(chkNode?.tooltip).toBe("Enable option");
+    expect(chkNode?.bind).toEqual({ Setting: { plugin_id: "kit-tester", key: "checkFlag" } });
+    flat.handlers.get(chkNode!.on_change!)?.({ Toggle: true });
+    expect(checked).toBe(true);
+
+    const radioNode = flat.nodes.find((n) => typeof n.widget_type === "object" && "Radio" in n.widget_type);
+    flat.handlers.get(radioNode!.on_change!)?.({ Radio: "cozy" });
+    expect(radioChoice).toBe("cozy");
+
+    const client = definePlugin({
+      name: "SlotDisposePlugin",
+      id: "slot-dispose",
+      description: "Verifies per-target slot unmount",
+      start(ctx) {
+        const u1 = ctx.slots.mount("message.time", "1001", ui.badge("A"));
+        const u2 = ctx.slots.mount("message.time", "1002", ui.badge("B"));
+        expect(host.state.mountedTargets.has("message.time:1001")).toBe(true);
+        expect(host.state.mountedTargets.has("message.time:1002")).toBe(true);
+        u1();
+        expect(host.state.mountedTargets.has("message.time:1001")).toBe(false);
+        expect(host.state.mountedTargets.has("message.time:1002")).toBe(true);
+        expect(host.state.mountedSlots.has("message.time")).toBe(true);
+        return () => u2();
+      },
+    });
+    client.start();
+    client.stop();
+    expect(host.state.mountedTargets.size).toBe(0);
+    expect(host.state.mountedSlots.has("message.time")).toBe(false);
     host.cleanup();
   });
 });

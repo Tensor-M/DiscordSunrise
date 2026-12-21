@@ -77,6 +77,10 @@ pub enum SettingOptionType {
     Slider,
     Color,
     Component,
+    Secret,
+    Keybind,
+    Button,
+    Custom,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +130,14 @@ pub trait SlotCommitSink: Send + Sync {
     fn commit_slot_batch(&self, batch: SlotCommitBatch) -> Result<(), BridgeError>;
     fn mount_template(&self, template: TemplateDef) -> Result<(), BridgeError>;
     fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError>;
+    fn unmount_slot_target(
+        &self,
+        _plugin_id: &str,
+        _slot_id: &str,
+        _target_id: Option<Snowflake>,
+    ) -> Result<(), BridgeError> {
+        Ok(())
+    }
     fn slot_status(&self, slot_id: &str) -> SlotStatus;
     fn slot_diagnostics(&self) -> Vec<SlotDiagnostics> {
         Vec::new()
@@ -172,6 +184,16 @@ pub trait SlotCommitSink: Send + Sync {
         Ok(())
     }
     fn clear_plugin_settings_sections(&self, _plugin_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn register_settings_schema(
+        &self,
+        _plugin_id: &str,
+        _defs: Vec<PluginSettingDef>,
+    ) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn clear_settings_schema(&self, _plugin_id: &str) -> Result<(), BridgeError> {
         Ok(())
     }
     fn open_modal(&self, _modal: ModalSpec) -> Result<(), BridgeError> {

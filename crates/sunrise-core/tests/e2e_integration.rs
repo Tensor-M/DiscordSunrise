@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
-    GatewayEvent, GatewayInterceptOutcome, HttpMethod, LayerOrder, RestDispatcher, RestRequest,
-    RestResponse, ShadowStoreReader, SlotCommitSink, StorageProvider, StylesheetRegistry, UiEvent,
-    WidgetType,
+    BindTarget, GatewayEvent, GatewayInterceptOutcome, HttpMethod, LayerOrder, OwnedUiEvent,
+    RestDispatcher, RestRequest, RestResponse, SettingOptionType, ShadowStoreReader,
+    SlotCommitSink, StorageProvider, StylesheetRegistry, UiEvent, WidgetType,
 };
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
@@ -1731,4 +1731,521 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
     assert!(sunrise_gpui::native_settings::active_custom_modal_id().is_none());
 
     qa_server.stop();
+}
+
+#[test]
+fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = repo_root();
+    let mp_dst = tmp.path().join("marketplace");
+    copy_dir_all(&root.join("marketplace"), &mp_dst);
+    let mut cfg = SunriseSessionConfig::headless(tmp.path());
+    cfg.marketplace_dir = Some(mp_dst);
+    let session = SunriseCoreSession::new(cfg).expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+
+    let perms = sunrise_abi::PluginPermission::UI_SLOTS | sunrise_abi::PluginPermission::STORAGE_KV;
+    let owner_a_manifest = sunrise_abi::PluginManifest {
+        id: "owner-a".to_owned(),
+        name: "Owner A".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Owner A".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "owner-a.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: perms,
+        subscribed_events: Vec::new(),
+    };
+    let owner_b_manifest = sunrise_abi::PluginManifest {
+        id: "owner-b".to_owned(),
+        name: "Owner B".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Owner B".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "owner-b.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: perms,
+        subscribed_events: Vec::new(),
+    };
+
+    let owner_a_js = r#"
+        globalThis.__sunrise_register({
+            settings: {
+                def: {
+                    apiSecret: { type: 10, title: "Secret", default: "" },
+                    hotkey: { type: 9, title: "Hotkey", default: "Ctrl+K" },
+                    runAction: { type: 11, title: "Run", default: false },
+                    customView: { type: 7, title: "Custom", default: null }
+                },
+                store: { apiSecret: "", hotkey: "Ctrl+K", runAction: false, customView: null }
+            },
+            start(ctx) {
+                ctx.slots.mount("message.time", "9001", JSON.stringify([{
+                    id: 1,
+                    widget_type: { Checkbox: { checked: false, label: "Flag", disabled: false } },
+                    style: { motion: "Checkbox" },
+                    classes: [],
+                    on_click: null,
+                    on_change: 4101,
+                    children: [],
+                    bind: { Setting: { plugin_id: "owner-a", key: "apiSecret" } }
+                }]));
+                ctx.slots.mount("message.time", "9002", JSON.stringify([{
+                    id: 1,
+                    widget_type: { Badge: "9002" },
+                    style: {},
+                    classes: [],
+                    on_click: null,
+                    on_change: null,
+                    children: []
+                }]));
+                ctx.slots.onEvent(4101, function(ev) {
+                    ctx.storage.set("a-ev", ev);
+                });
+                ctx.slots.onEvent(4102, function(ev) {
+                    ctx.storage.set("a-close", ev);
+                });
+                ctx.gui.openModal(JSON.stringify({
+                    modal_id: "a-modal",
+                    plugin_id: "owner-a",
+                    title: "Owner A Modal",
+                    body_root: null,
+                    body_nodes: [],
+                    footer_root: null,
+                    footer_nodes: [],
+                    on_close: 4102
+                }));
+            },
+            onSettingChange(key, value) {
+                __sunrise_host.storage.set("a-set-" + key, JSON.stringify(value));
+            }
+        });
+    "#;
+    let owner_b_js = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.onEvent(4101, function(ev) {
+                    ctx.storage.set("b-leaked", ev);
+                });
+                ctx.slots.onEvent(4102, function(ev) {
+                    ctx.storage.set("b-leaked-close", ev);
+                });
+            }
+        });
+    "#;
+
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            owner_a_manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("owner-a", &["ui:slots", "storage:kv"]).unwrap(),
+            owner_a_js,
+            "owner-a.js",
+        )
+        .expect("load owner-a");
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            owner_b_manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("owner-b", &["ui:slots", "storage:kv"]).unwrap(),
+            owner_b_js,
+            "owner-b.js",
+        )
+        .expect("load owner-b");
+
+    let (synced_defs, _) = session.sync_plugin_settings_from_js("owner-a");
+    assert_eq!(synced_defs.len(), 4);
+    assert!(synced_defs.iter().any(|d| d.key == "apiSecret" && d.option_type == SettingOptionType::Secret));
+    assert!(synced_defs.iter().any(|d| d.key == "hotkey" && d.option_type == SettingOptionType::Keybind));
+    assert!(synced_defs.iter().any(|d| d.key == "runAction" && d.option_type == SettingOptionType::Button));
+    assert!(synced_defs.iter().any(|d| d.key == "customView" && d.option_type == SettingOptionType::Custom));
+    assert!(session.bridge().plugin_settings_schemas("owner-a").is_some());
+
+    let desc_json = br#"{"id":"c","name":"C","version":"1","description":"u"}"#;
+    let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
+        out.push(id);
+        out.push(payload.len() as u8);
+        out.extend_from_slice(payload);
+    };
+    let mut core_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_sec(
+        &mut core_wasm,
+        1,
+        &[
+            4,
+            0x60, 0, 1, 0x7e,
+            0x60, 0, 1, 0x7f,
+            0x60, 1, 0x7f, 1, 0x7f,
+            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+        ],
+    );
+    push_sec(&mut core_wasm, 3, &[4, 0, 1, 2, 3]);
+    push_sec(&mut core_wasm, 5, &[1, 0, 1]);
+    let mut exports = vec![5];
+    for (name, export_tag, idx) in [
+        ("memory", 0x02u8, 0u8),
+        ("sunrise_describe", 0x00, 0),
+        ("sunrise_on_start", 0x00, 1),
+        ("sunrise_alloc", 0x00, 2),
+        ("sunrise_on_ui_event", 0x00, 3),
+    ] {
+        exports.push(name.len() as u8);
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(export_tag);
+        exports.push(idx);
+    }
+    push_sec(&mut core_wasm, 7, &exports);
+    let b0: &[u8] = &[0x42, desc_json.len() as u8, 0x0b];
+    let b1: &[u8] = &[0x41, 0x00, 0x0b];
+    let b2: &[u8] = &[0x41, 0x80, 0x02, 0x0b];
+    let b3: &[u8] = &[0x20, 0x00, 0x41, 0xcd, 0x00, 0x47, 0x0b];
+    let mut code = vec![4];
+    for body in [b0, b1, b2, b3] {
+        code.push((body.len() + 1) as u8);
+        code.push(0);
+        code.extend_from_slice(body);
+    }
+    push_sec(&mut core_wasm, 10, &code);
+    let mut data = vec![1, 0, 0x41, 0x00, 0x0b, desc_json.len() as u8];
+    data.extend_from_slice(desc_json);
+    push_sec(&mut core_wasm, 11, &data);
+
+    let wasm_path = tmp.path().join("core_ui.wasm");
+    std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
+    session
+        .load_wasm_plugin("core-ui", &["ui:slots"], &wasm_path)
+        .expect("load core wasm in session");
+
+    let ev = UiEvent::Submit("s3cr3t".to_owned());
+    sunrise_gpui::interaction::emit_owned_ui_event(None, 4101, None, None, ev.clone());
+    sunrise_gpui::interaction::apply_bind_target_event(
+        &BindTarget::Setting {
+            plugin_id: "owner-a".to_owned(),
+            key: "apiSecret".to_owned(),
+        },
+        &ev,
+    );
+    session
+        .runtime()
+        .dispatch_owned_ui_event(&OwnedUiEvent {
+            plugin_id: "core-ui".to_owned(),
+            handler_id: 77,
+            surface_id: None,
+            node_key: None,
+            event: UiEvent::Radio("cozy".to_owned()),
+        })
+        .expect("core-ui radio event via OwnedUiEvent");
+
+    let _ = session.tick_ui_frame(800.0, 600.0, 1.0, 100, 16, &BoundsTreeSnapshot::new());
+    assert!(session.wait_for_ui_jobs(std::time::Duration::from_secs(10)));
+
+    assert_eq!(
+        session.bridge().kv_get("owner-a", "a-ev").unwrap().as_deref(),
+        Some("{\"Submit\":\"s3cr3t\"}")
+    );
+    assert!(session.bridge().kv_get("owner-b", "b-leaked").unwrap().is_none());
+    assert_eq!(
+        session
+            .bridge()
+            .get_plugin_settings("owner-a")
+            .get("apiSecret"),
+        Some(&serde_json::json!("s3cr3t"))
+    );
+    assert_eq!(
+        session.bridge().kv_get("owner-a", "a-set-apiSecret").unwrap().as_deref(),
+        Some("\"s3cr3t\"")
+    );
+
+    session.handle_native_settings_action(
+        &sunrise_gpui::native_settings::NativeSettingsAction::CloseCustomModal {
+            plugin_id: "owner-a".to_owned(),
+            modal_id: "a-modal".to_owned(),
+            on_close: Some(4102),
+        },
+    );
+    assert_eq!(
+        session.bridge().kv_get("owner-a", "a-close").unwrap().as_deref(),
+        Some("\"Dismiss\"")
+    );
+    assert!(session.bridge().kv_get("owner-b", "b-leaked-close").unwrap().is_none());
+
+    let has_target = |target_id: u64| {
+        session
+            .bridge()
+            .gpui()
+            .slots
+            .mounted_trees_for_target("message.time", target_id)
+            .iter()
+            .any(|t| t.plugin_id == "owner-a" && t.target_id == target_id)
+    };
+    assert!(has_target(9001));
+    assert!(has_target(9002));
+    session
+        .bridge()
+        .unmount_slot_target("owner-a", "message.time", Some(9001))
+        .expect("unmount target 9001 only");
+    assert!(!has_target(9001));
+    assert!(has_target(9002));
+
+    session.runtime().unload_plugin("owner-a").expect("unload owner-a");
+    assert!(session.bridge().plugin_settings_schemas("owner-a").is_none());
+}
+
+#[test]
+fn e2e_closing_a_plugin_dialog_from_javascript_or_by_disabling_the_plugin_does_not_hang() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::{
+        active_custom_modal_id, close_active_modal, reset_settings_ui_state_for_tests,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    reset_settings_ui_state_for_tests();
+
+    let manifest = sunrise_abi::PluginManifest {
+        id: "dialogs".to_owned(),
+        name: "Dialogs".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Opens dialogs".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "dialogs.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::UI_SLOTS
+            | sunrise_abi::PluginPermission::STORAGE_KV,
+        subscribed_events: Vec::new(),
+    };
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const open = () => ctx.gui.openModal(JSON.stringify({
+                    modal_id: "ask", plugin_id: "dialogs", title: "Ask",
+                    body_root: null, body_nodes: [], footer_root: null, footer_nodes: [],
+                    on_close: 9201
+                }));
+                let closed = 0;
+                ctx.slots.onEvent(9201, () => ctx.storage.set("closed", String(++closed)));
+                ctx.slots.onEvent(9202, () => ctx.gui.closeModal("ask"));
+                ctx.slots.onEvent(9203, open);
+                open();
+            }
+        });
+    "#;
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("dialogs", &["ui:slots", "storage:kv"])
+                .unwrap(),
+            source,
+            "dialogs.js",
+        )
+        .expect("load dialogs");
+    let click = |handler_id| {
+        sunrise_gpui::interaction::emit_owned_ui_event(
+            Some("dialogs"),
+            handler_id,
+            None,
+            None,
+            UiEvent::Click,
+        );
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)), "handler {handler_id} hangs");
+    };
+    let times_closed = || session.bridge().kv_get("dialogs", "closed").unwrap();
+
+    assert_eq!(active_custom_modal_id().as_deref(), Some("ask"));
+    click(9202);
+    assert_eq!(active_custom_modal_id(), None);
+    assert_eq!(times_closed().as_deref(), Some("1"));
+
+    click(9203);
+    assert!(close_active_modal());
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    assert_eq!(times_closed().as_deref(), Some("2"));
+
+    click(9203);
+    assert_eq!(active_custom_modal_id().as_deref(), Some("ask"));
+    session.queue_drawer_command(sunrise_gpui::drawer::DrawerCommand::TogglePlugin {
+        plugin_id: "dialogs".to_owned(),
+        enabled: false,
+    });
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)), "disabling hangs");
+    assert_eq!(active_custom_modal_id(), None);
+    assert!(session.runtime().js_host().loaded_plugin_ids().is_empty());
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn e2e_plugin_buttons_run_once_per_click_and_events_come_after_their_setting() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_abi::BindTarget;
+    use sunrise_gpui::interaction::{apply_bind_target_event, emit_owned_ui_event};
+    use sunrise_gpui::native_settings::{NativeSettingsAction, reset_settings_ui_state_for_tests};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    reset_settings_ui_state_for_tests();
+
+    let manifest = sunrise_abi::PluginManifest {
+        id: "buttons".to_owned(),
+        name: "Buttons".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Has a button".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "buttons.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::UI_SLOTS
+            | sunrise_abi::PluginPermission::STORAGE_KV,
+        subscribed_events: Vec::new(),
+    };
+    let source = r#"
+        const store = { name: "start", run: null };
+        let runs = 0;
+        let seen = [];
+        let kv;
+        globalThis.__sunrise_register({
+            settings: {
+                def: {
+                    name: { type: 1, default: "start" },
+                    empty: { type: 1 },
+                    run: { type: 11 }
+                },
+                store
+            },
+            onSettingChange(key, value) {
+                store[key] = value;
+                if (key === "run") kv.set("runs", String(++runs));
+            },
+            start(ctx) {
+                kv = ctx.storage;
+                ctx.slots.onEvent(9301, () => {
+                    seen.push(store.name);
+                    kv.set("seen", seen.join(","));
+                });
+            }
+        });
+    "#;
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("buttons", &["ui:slots", "storage:kv"])
+                .unwrap(),
+            source,
+            "buttons.js",
+        )
+        .expect("load buttons");
+    let done = || assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    let read = |key: &str| session.bridge().kv_get("buttons", key).unwrap();
+
+    let bind = BindTarget::Setting {
+        plugin_id: "buttons".to_owned(),
+        key: "name".to_owned(),
+    };
+    for text in ["a", "b", "c"] {
+        let event = UiEvent::Select(text.to_owned());
+        apply_bind_target_event(&bind, &event);
+        emit_owned_ui_event(Some("buttons"), 9301, None, None, event);
+    }
+    done();
+    assert_eq!(read("seen").as_deref(), Some("a,b,c"));
+
+    for _ in 0..3 {
+        session.handle_native_settings_action(&NativeSettingsAction::RunPluginAction {
+            plugin_id: "buttons".to_owned(),
+            key: "run".to_owned(),
+        });
+    }
+    done();
+    assert_eq!(read("runs").as_deref(), Some("3"));
+    session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+        plugin_id: "buttons".to_owned(),
+        key: "name".to_owned(),
+        value_json: "\"d\"".to_owned(),
+    });
+    let saved = session
+        .bridge()
+        .storage()
+        .configs
+        .get("buttons")
+        .unwrap()
+        .expect("settings are saved");
+    assert!(saved.contains("\"name\":\"d\""), "{saved}");
+    assert!(!saved.contains("\"run\""), "{saved}");
+    assert!(!saved.contains("null"), "{saved}");
+}
+
+#[test]
+fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use sunrise_gpui::native_settings::NativeSettingsAction;
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let is_hiding = || sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing");
+    let click = |session: &SunriseCoreSession| {
+        let buttons = session.bridge().gpui().chatbar.list_buttons();
+        let button = buttons.iter().find(|b| b.id == "silent-typing-toggle").expect("button");
+        session.handle_chatbar_button_click(&button.id, button.handler_id);
+    };
+    {
+        let session = build_default_session(tmp.path(), None, false, None);
+        assert!(is_hiding());
+        session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+            plugin_id: "silent-typing".to_owned(),
+            key: "showNoticeOnBlock".to_owned(),
+            value_json: "true".to_owned(),
+        });
+        click(&session);
+        assert!(!is_hiding(), "the click was undone by the saved settings");
+        click(&session);
+        assert!(is_hiding());
+        click(&session);
+        assert!(!is_hiding());
+    }
+    sunrise_hooks::clear_all_endpoint_rules();
+
+    let wasm_dir = tmp.path().join("wasm");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    std::fs::copy(
+        repo_root().join(
+            "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
+        ),
+        wasm_dir.join("code-highlight.wasm"),
+    )
+    .expect("built wasm plugin");
+    let session = build_default_session(tmp.path(), None, false, None);
+    assert!(!is_hiding(), "the choice is gone after a restart");
+    let settings = session.bridge().get_plugin_settings("silent-typing");
+    assert_eq!(settings.get("enabled"), Some(&json!(false)));
+    assert_eq!(settings.get("showNoticeOnBlock"), Some(&json!(true)));
+
+    let is_running = || {
+        let ids = session.runtime().wasm_host().loaded_plugin_ids();
+        ids.contains(&"code-highlight".to_owned())
+    };
+    session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
+    assert!(is_running());
+    session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {
+        plugin_id: "code-highlight".to_owned(),
+        next_enabled: false,
+    });
+    assert!(!is_running());
+    session.load_wasm_plugins_from_dir(&wasm_dir).expect("load again");
+    assert!(!is_running(), "a disabled plugin came back");
+    let drawer = session.bridge().gpui().drawer.lock();
+    let entry = drawer.plugins.iter().find(|p| p.manifest.id == "code-highlight");
+    assert!(!entry.expect("still listed").enabled);
 }

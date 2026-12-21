@@ -34,6 +34,55 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type HttpMethod = "Get" | "Post" | "Put" | "Patch" | "Delete";
 export type StyleLayer = 0 | 1 | 2;
 
+export const COLOR_TOKENS = [
+  "text.primary",
+  "text.muted",
+  "text.link",
+  "text.positive",
+  "text.warning",
+  "text.danger",
+  "bg.primary",
+  "bg.secondary",
+  "bg.tertiary",
+  "bg.accent",
+  "bg.floating",
+  "bg.overlay",
+  "brand.primary",
+  "brand.hover",
+  "border.subtle",
+  "border.strong",
+  "status.online",
+  "status.idle",
+  "status.dnd",
+  "status.offline",
+] as const;
+
+export type ColorToken = (typeof COLOR_TOKENS)[number] | (string & {});
+
+export type MotionPreset =
+  | "Switch"
+  | "Checkbox"
+  | "Radio"
+  | "Snappy"
+  | "Popout"
+  | "Tab"
+  | "Modal"
+  | "Overlay"
+  | "Drawer"
+  | "Spinner"
+  | { CustomSpring: { stiffness: number; damping: number; mass: number } }
+  | { CustomBezier: { p1x: number; p1y: number; p2x: number; p2y: number; duration_ms: number } };
+
+export type BindTarget =
+  | { Setting: { plugin_id: string; key: string } }
+  | { Local: { surface_id: string; key: string } };
+
+export interface TabItemSpec {
+  id: string;
+  label: string;
+  badge?: string | null;
+}
+
 export interface IntrinsicSize {
   width?: number | null;
   height?: number | null;
@@ -42,7 +91,7 @@ export interface IntrinsicSize {
 
 export type ColorValue =
   | { Rgba: [number, number, number, number] }
-  | { Token: string };
+  | { Token: ColorToken };
 
 export interface Edges {
   top: number;
@@ -67,6 +116,20 @@ export interface StyleProps {
   font_size?: number;
   font_weight?: number;
   monospace?: boolean;
+  flex_grow?: number;
+  flex_shrink?: number;
+  flex_wrap?: boolean;
+  align_items?: string;
+  justify_content?: string;
+  min_width?: number;
+  min_height?: number;
+  max_width?: number;
+  max_height?: number;
+  overflow?: string;
+  cursor?: string;
+  hover?: StyleProps;
+  focus?: StyleProps;
+  motion?: MotionPreset;
 }
 
 export type WidgetType =
@@ -86,7 +149,14 @@ export type WidgetType =
   | { Slider: { value: number; min: number; max: number; step: number } }
   | { Badge: string }
   | { Tooltip: string }
-  | { CodeBlock: { language: string; code: string } };
+  | { CodeBlock: { language: string; code: string } }
+  | { Checkbox: { checked: boolean; label?: string | null; disabled?: boolean } }
+  | { Radio: { selected: boolean; value: string; label?: string | null; disabled?: boolean } }
+  | { Progress: { value?: number | null; indeterminate?: boolean; label?: string | null } }
+  | { Spinner: { size?: number | null } }
+  | { Tabs: { active: string; items: TabItemSpec[] } }
+  | { Card: { title?: string | null; subtitle?: string | null; collapsible?: boolean; open?: boolean } }
+  | { Markdown: string };
 
 export interface UiNode {
   id: NodeId;
@@ -96,6 +166,10 @@ export interface UiNode {
   on_click: HandlerId | null;
   on_change: HandlerId | null;
   children: NodeId[];
+  key?: string | null;
+  tooltip?: string | null;
+  bind?: BindTarget | null;
+  disabled?: boolean;
 }
 
 export type UiOp =
@@ -110,7 +184,11 @@ export type UiEvent =
   | { Toggle: boolean }
   | { Input: string }
   | { Select: string }
-  | { Slider: number };
+  | { Slider: number }
+  | { Submit: string }
+  | { TabChange: string }
+  | { Radio: string }
+  | "Dismiss";
 
 export type ExprValue =
   | "Null"
@@ -138,6 +216,15 @@ export type TemplateExpr =
   | { FormatDecimal: { value: TemplateExpr; precision: number; suffix: string } }
   | { Concat: TemplateExpr[] };
 
+export interface TemplateChildSpec {
+  widget_type: WidgetType;
+  text_expr?: TemplateExpr | null;
+  fg_expr?: TemplateExpr | null;
+  bg_expr?: TemplateExpr | null;
+  style?: StyleProps;
+  classes?: string[];
+}
+
 export interface TemplateDef {
   plugin_id: string;
   slot_id: SlotId;
@@ -148,6 +235,35 @@ export interface TemplateDef {
   classes: string[];
   style: StyleProps;
   on_click: HandlerId | null;
+  children?: TemplateChildSpec[];
+  intrinsic_size?: IntrinsicSize | null;
+}
+
+export type SettingOptionType =
+  | "Boolean"
+  | "String"
+  | "Number"
+  | "Integer"
+  | "Select"
+  | "Slider"
+  | "Color"
+  | "Component"
+  | "Secret"
+  | "Keybind"
+  | "Button"
+  | "Custom";
+
+export interface PluginSettingDef {
+  key: string;
+  label: string;
+  description: string;
+  option_type: SettingOptionType;
+  default_json: string;
+  choices: { label: string; value: string }[];
+  min: number | null;
+  max: number | null;
+  step: number | null;
+  restart_needed: boolean;
 }
 
 export interface SlotCommitBatch {
@@ -484,7 +600,7 @@ export interface RawSunriseHost {
     ): void;
     mountTemplate(templateDefJson: string): void;
     commit(batchJson: string): void;
-    unmount(slotId: string): void;
+    unmount(slotId: string, targetId?: string): void;
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
   };
@@ -501,10 +617,14 @@ export interface RawSunriseHost {
     removeChatbarButton(buttonId: string): void;
     addContextMenuItem(itemJson: string): void;
     registerSettingsSection(sectionJson: string): void;
+    registerSettingsSchema?(defsJson: string): void;
     openModal?(modalJson: string): void;
     closeModal?(modalId?: string): void;
     setSilentTyping(enabled: boolean): void;
     clearAll(): void;
+  };
+  settings?: {
+    registerSchema(defsJson: string): void;
   };
   net?: {
     setEndpointRule(ruleJson: string): void;

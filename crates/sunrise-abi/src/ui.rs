@@ -122,6 +122,36 @@ pub enum FlexDir {
     Column,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MotionPreset {
+    Switch,
+    Checkbox,
+    Radio,
+    Snappy,
+    Popout,
+    Tab,
+    Modal,
+    Overlay,
+    Drawer,
+    Spinner,
+    CustomSpring { stiffness: f32, damping: f32, mass: f32 },
+    CustomBezier { p1x: f32, p1y: f32, p2x: f32, p2y: f32, duration_ms: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindTarget {
+    Setting { plugin_id: String, key: String },
+    Local { surface_id: String, key: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabItemSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleProps {
     pub direction: Option<FlexDir>,
@@ -139,10 +169,39 @@ pub struct StyleProps {
     pub font_size: Option<f32>,
     pub font_weight: Option<u16>,
     pub monospace: Option<bool>,
+    #[serde(default)]
+    pub flex_grow: Option<f32>,
+    #[serde(default)]
+    pub flex_shrink: Option<f32>,
+    #[serde(default)]
+    pub flex_wrap: Option<bool>,
+    #[serde(default)]
+    pub align_items: Option<String>,
+    #[serde(default)]
+    pub justify_content: Option<String>,
+    #[serde(default)]
+    pub min_width: Option<f32>,
+    #[serde(default)]
+    pub min_height: Option<f32>,
+    #[serde(default)]
+    pub max_width: Option<f32>,
+    #[serde(default)]
+    pub max_height: Option<f32>,
+    #[serde(default)]
+    pub overflow: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub hover: Option<Box<StyleProps>>,
+    #[serde(default)]
+    pub focus: Option<Box<StyleProps>>,
+    #[serde(default)]
+    pub motion: Option<MotionPreset>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum WidgetType {
+    #[default]
     Box,
     Row,
     Column,
@@ -160,9 +219,51 @@ pub enum WidgetType {
     Badge(String),
     Tooltip(String),
     CodeBlock { language: String, code: String },
+    Checkbox {
+        checked: bool,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        disabled: bool,
+    },
+    Radio {
+        selected: bool,
+        value: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        disabled: bool,
+    },
+    Progress {
+        #[serde(default)]
+        value: Option<f32>,
+        #[serde(default)]
+        indeterminate: bool,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    Spinner {
+        #[serde(default)]
+        size: Option<f32>,
+    },
+    Tabs {
+        active: String,
+        items: Vec<TabItemSpec>,
+    },
+    Card {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        collapsible: bool,
+        #[serde(default)]
+        open: bool,
+    },
+    Markdown(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiNode {
     pub id: NodeId,
     pub widget_type: WidgetType,
@@ -171,6 +272,14 @@ pub struct UiNode {
     pub on_click: Option<HandlerId>,
     pub on_change: Option<HandlerId>,
     pub children: Vec<NodeId>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub bind: Option<BindTarget>,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -189,6 +298,21 @@ pub enum UiEvent {
     Input(String),
     Select(String),
     Slider(f32),
+    Submit(String),
+    TabChange(String),
+    Radio(String),
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnedUiEvent {
+    pub plugin_id: String,
+    pub handler_id: HandlerId,
+    #[serde(default)]
+    pub surface_id: Option<String>,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    pub event: UiEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,7 +367,22 @@ pub enum TemplateExpr {
     Concat(Vec<TemplateExpr>),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TemplateChildSpec {
+    pub widget_type: WidgetType,
+    #[serde(default)]
+    pub text_expr: Option<TemplateExpr>,
+    #[serde(default)]
+    pub fg_expr: Option<TemplateExpr>,
+    #[serde(default)]
+    pub bg_expr: Option<TemplateExpr>,
+    #[serde(default)]
+    pub style: StyleProps,
+    #[serde(default)]
+    pub classes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TemplateDef {
     pub plugin_id: String,
     pub slot_id: String,
@@ -254,6 +393,10 @@ pub struct TemplateDef {
     pub classes: Vec<String>,
     pub style: StyleProps,
     pub on_click: Option<HandlerId>,
+    #[serde(default)]
+    pub children: Vec<TemplateChildSpec>,
+    #[serde(default)]
+    pub intrinsic_size: Option<IntrinsicSize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -395,7 +538,7 @@ pub struct ContextMenuItemSpec {
     pub handler_id: HandlerId,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginSettingsSectionSpec {
     pub section_id: String,
     pub plugin_id: String,
@@ -416,7 +559,7 @@ pub enum ModalSize {
     Large,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModalSpec {
     #[serde(alias = "id")]
     pub modal_id: String,

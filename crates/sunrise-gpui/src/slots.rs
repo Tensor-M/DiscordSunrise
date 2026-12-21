@@ -10,7 +10,8 @@ use sunrise_abi::{
     SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME, SLOT_PROFILE_BADGE,
     SLOT_SERVER_LIST_ITEM, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON, SLOT_USER_AREA_PANEL,
     SLOT_USERNAME_BADGES, ScrollPolicy, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
-    SlotStatus, StyleProps, SunriseCaps, TemplateDef, TemplateExpr, UiNode, UiOp, WidgetType,
+    SlotStatus, Snowflake, StyleProps, SunriseCaps, TemplateChildSpec, TemplateDef, TemplateExpr,
+    UiNode, UiOp, WidgetType,
 };
 
 use crate::d3d11_renderer::ScissorUiBatch;
@@ -253,6 +254,10 @@ pub fn evaluate_template_to_node(
         }
     }
 
+    let mut children = Vec::new();
+    let child_nodes = evaluate_template_children(&tpl.children, ctx, node_id.saturating_mul(100).saturating_add(1), &mut children);
+    let _ = child_nodes;
+
     Some(UiNode {
         id: node_id,
         widget_type: WidgetType::Badge(text),
@@ -261,7 +266,86 @@ pub fn evaluate_template_to_node(
         on_click: tpl.on_click,
         on_change: None,
         children: Vec::new(),
+        ..Default::default()
     })
+}
+
+fn evaluate_template_children(
+    specs: &[TemplateChildSpec],
+    ctx: &dyn TemplateEvalContext,
+    base_id: NodeId,
+    out_nodes: &mut Vec<UiNode>,
+) -> Vec<NodeId> {
+    let mut ids = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let id = base_id.saturating_add(idx as u32);
+        let mut style = spec.style.clone();
+        let text_val = spec.text_expr.as_ref().map(|e| match evaluate_template_expr(e, ctx) {
+            ExprValue::Str(s) => s,
+            ExprValue::Int(i) => i.to_string(),
+            ExprValue::Float(f) => f.to_string(),
+            ExprValue::Bool(b) => b.to_string(),
+            ExprValue::Null => String::new(),
+        });
+        if let Some(fg_expr) = &spec.fg_expr {
+            if let ExprValue::Str(s) = evaluate_template_expr(fg_expr, ctx) {
+                if let Some(rgba) = crate::seams::parse_css_rgba_token(&s) {
+                    style.fg = Some(ColorValue::Rgba(rgba[0], rgba[1], rgba[2], rgba[3]));
+                }
+            }
+        }
+        if let Some(bg_expr) = &spec.bg_expr {
+            if let ExprValue::Str(s) = evaluate_template_expr(bg_expr, ctx) {
+                if let Some(rgba) = crate::seams::parse_css_rgba_token(&s) {
+                    style.bg = Some(ColorValue::Rgba(rgba[0], rgba[1], rgba[2], rgba[3]));
+                }
+            }
+        }
+        let mut widget_type = spec.widget_type.clone();
+        if let Some(t) = text_val {
+            match &mut widget_type {
+                WidgetType::Text(inner) | WidgetType::Badge(inner) | WidgetType::Markdown(inner) => {
+                    *inner = t;
+                }
+                WidgetType::Button { label, .. } => {
+                    *label = t;
+                }
+                _ => {}
+            }
+        }
+        out_nodes.push(UiNode {
+            id,
+            widget_type,
+            style,
+            classes: spec.classes.clone(),
+            ..Default::default()
+        });
+        ids.push(id);
+    }
+    ids
+}
+
+pub fn evaluate_template_tree(
+    tpl: &TemplateDef,
+    ctx: &dyn TemplateEvalContext,
+    root_id: NodeId,
+) -> Option<Vec<UiNode>> {
+    let mut root = evaluate_template_to_node(tpl, ctx, root_id)?;
+    let mut nodes = Vec::with_capacity(1 + tpl.children.len());
+    let mut child_nodes = Vec::with_capacity(tpl.children.len());
+    let child_ids = evaluate_template_children(
+        &tpl.children,
+        ctx,
+        root_id.saturating_mul(100).saturating_add(1),
+        &mut child_nodes,
+    );
+    if !child_ids.is_empty() {
+        root.widget_type = WidgetType::Row;
+        root.children = child_ids;
+    }
+    nodes.push(root);
+    nodes.extend(child_nodes);
+    Some(nodes)
 }
 
 pub fn measure_text_width_px(text: &str, font_size: f32, font_bytes: Option<&[u8]>) -> f32 {
@@ -331,12 +415,18 @@ impl MountedSlotTree {
             self.root
                 .and_then(|r| self.nodes.get(&r))
                 .map(|n| match &n.widget_type {
-                    WidgetType::Badge(t) | WidgetType::Text(t) => {
+                    WidgetType::Badge(t) | WidgetType::Text(t) | WidgetType::Markdown(t) => {
                         measure_text_width_px(t, n.style.font_size.unwrap_or(11.0), None) + 14.0
                     }
                     WidgetType::Button { label, .. } => {
                         measure_text_width_px(label, 12.0, None) + 20.0
                     }
+                    WidgetType::Checkbox { label, .. } | WidgetType::Radio { label, .. } => {
+                        let txt = label.as_deref().unwrap_or("");
+                        26.0 + measure_text_width_px(txt, n.style.font_size.unwrap_or(12.0), None)
+                    }
+                    WidgetType::Progress { .. } => n.style.width.unwrap_or(120.0),
+                    WidgetType::Spinner { size } => size.unwrap_or(20.0),
                     _ => n.style.width.unwrap_or(48.0),
                 })
                 .unwrap_or(0.0)
@@ -489,14 +579,21 @@ impl SlotRegistry {
             }
             for tpl in templates.iter().filter(|t| t.slot_id == slot_id) {
                 let ctx = template_ctx_provider(&slot_id, sf);
-                if let Some(node) = evaluate_template_to_node(tpl, &ctx, 1) {
-                    let width = match &node.widget_type {
-                        WidgetType::Badge(text) => {
-                            measure_text_width_px(text, node.style.font_size.unwrap_or(11.0), None)
-                                + 14.0
-                        }
-                        _ => 48.0,
-                    };
+                if let Some(nodes) = evaluate_template_tree(tpl, &ctx, 1) {
+                    let root_node = &nodes[0];
+                    let width = tpl
+                        .intrinsic_size
+                        .and_then(|s| s.width)
+                        .unwrap_or_else(|| match &root_node.widget_type {
+                            WidgetType::Badge(text) => {
+                                measure_text_width_px(
+                                    text,
+                                    root_node.style.font_size.unwrap_or(11.0),
+                                    None,
+                                ) + 14.0
+                            }
+                            _ => 48.0 + (tpl.children.len() as f32) * 28.0,
+                        });
                     let gutter = Edges {
                         top: 0.0,
                         right: width + 6.0,
@@ -515,7 +612,7 @@ impl SlotRegistry {
                         rect: clipped,
                         z_order: 100,
                         occluded: false,
-                        handler_id: node.on_click,
+                        handler_id: root_node.on_click,
                     });
                     batches.push(ScissorUiBatch {
                         slot_id: slot_id.clone(),
@@ -523,7 +620,7 @@ impl SlotRegistry {
                         anchor_bounds: widget_bounds,
                         content_mask,
                         root: 1,
-                        nodes: vec![node],
+                        nodes,
                     });
                 }
             }
@@ -656,6 +753,32 @@ impl SlotCommitSink for SlotRegistry {
         self.templates
             .write()
             .retain(|t| t.plugin_id != plugin_id);
+        Ok(())
+    }
+
+    fn unmount_slot_target(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Option<Snowflake>,
+    ) -> Result<(), BridgeError> {
+        let mut keys_to_remove = Vec::new();
+        for entry in self.index.iter() {
+            let (pid, sid, tid) = entry.key();
+            if pid == plugin_id && sid == slot_id && target_id.map(|want| want == *tid).unwrap_or(true) {
+                keys_to_remove.push((entry.key().clone(), *entry.value()));
+            }
+        }
+        let mut arena = self.arena.write();
+        for (k, slot_key) in keys_to_remove {
+            self.index.remove(&k);
+            arena.remove(slot_key);
+        }
+        if target_id.is_none() {
+            self.templates
+                .write()
+                .retain(|t| !(t.plugin_id == plugin_id && t.slot_id == slot_id));
+        }
         Ok(())
     }
 

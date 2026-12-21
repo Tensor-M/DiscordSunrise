@@ -1,5 +1,5 @@
 import { createSunriseClient, type SunriseClient } from "./host.ts";
-import type { PluginSettings, SettingsDefMap } from "./settings.ts";
+import { toPluginSettingDefs, type PluginSettings, type SettingsDefMap } from "./settings.ts";
 import type {
   CommandInvocation,
   CommandResult,
@@ -90,6 +90,9 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
       const client = ensureCtx(ctx);
       if (def.managedStyle) {
         managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
+      }
+      if (def.settings) {
+        client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
       }
       const res = def.start?.(client);
       if (typeof res === "function") {

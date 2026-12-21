@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 8;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 11;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -100,6 +100,36 @@ pub const RVA_COMPOSER_APPS: &str = "composer_apps";
 pub const RVA_COMPOSER_STICKER: &str = "composer_sticker";
 pub const RVA_COMPOSER_GIFT_MOUNT_RENDER: &str = "composer_gift_mount_render";
 pub const RVA_HTTP_TYPING_POLL: &str = "http_typing_poll";
+pub const RVA_TEXT_STYLE_DEBUG_FMT: &str = "text_style_debug_fmt";
+pub const RVA_MANA_PALETTE_GET_TOKEN: &str = "mana_palette_get_token";
+pub const RVA_ANY_ELEMENT_DROP: &str = "any_element_drop";
+pub const RVA_WINDOW_REFRESH: &str = "window_refresh";
+pub const RVA_WINDOW_NOTIFY_NEXT_FRAME: &str = "window_notify_next_frame";
+pub const RVA_DIV_SET_TOOLTIP: &str = "div_set_tooltip";
+pub const RVA_MANA_CHECKBOX: &str = "mana_checkbox";
+pub const RVA_MANA_RADIO: &str = "mana_radio";
+pub const RVA_LEY_PROGRESS_BAR: &str = "ley_progress_bar";
+pub const RVA_LEY_SPINNER: &str = "ley_spinner";
+pub const RVA_LEY_TOOLTIP: &str = "ley_tooltip";
+pub const RVA_MANA_ICON: &str = "mana_icon";
+
+pub const OFF_STYLE_SIZE: &str = "style_size";
+pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
+pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
+pub const OFF_INTERACTIVITY_TOOLTIP: &str = "interactivity_tooltip";
+pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
+pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
+pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
+pub const OFF_INVALIDATOR_DIRTY: &str = "invalidator_dirty";
+pub const OFF_APP_WINDOWS: &str = "app_windows";
+pub const OFF_WINDOW_VIEW_STACK_LEN: &str = "window_view_stack_len";
+pub const OFF_WINDOW_CONTENT_MASK_LEN: &str = "window_content_mask_len";
+pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
+pub const OFF_MANA_SWITCH_DESC_SIZE: &str = "mana_switch_desc_size";
+pub const OFF_MANA_CHECKBOX_DESC_SIZE: &str = "mana_checkbox_desc_size";
+pub const OFF_MANA_RADIO_DESC_SIZE: &str = "mana_radio_desc_size";
+pub const OFF_LEY_PROGRESS_BAR_DESC_SIZE: &str = "ley_progress_bar_desc_size";
+pub const OFF_LEY_SPINNER_DESC_SIZE: &str = "ley_spinner_desc_size";
 
 pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
@@ -178,6 +208,18 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_COMPOSER_STICKER,
     RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_HTTP_TYPING_POLL,
+    RVA_TEXT_STYLE_DEBUG_FMT,
+    RVA_MANA_PALETTE_GET_TOKEN,
+    RVA_ANY_ELEMENT_DROP,
+    RVA_WINDOW_REFRESH,
+    RVA_WINDOW_NOTIFY_NEXT_FRAME,
+    RVA_DIV_SET_TOOLTIP,
+    RVA_MANA_CHECKBOX,
+    RVA_MANA_RADIO,
+    RVA_LEY_PROGRESS_BAR,
+    RVA_LEY_SPINNER,
+    RVA_LEY_TOOLTIP,
+    RVA_MANA_ICON,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -193,6 +235,23 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE,
     OFF_DIV_CHILDREN,
+    OFF_STYLE_SIZE,
+    OFF_INTERACTIVITY_STYLE_PTR,
+    OFF_INTERACTIVITY_ELEMENT_ID,
+    OFF_INTERACTIVITY_TOOLTIP,
+    OFF_DRAWABLE_DIV_INNER,
+    OFF_DRAWABLE_DIV_INTERACTIVITY,
+    OFF_WINDOW_INVALIDATOR,
+    OFF_INVALIDATOR_DIRTY,
+    OFF_APP_WINDOWS,
+    OFF_WINDOW_VIEW_STACK_LEN,
+    OFF_WINDOW_CONTENT_MASK_LEN,
+    OFF_MANA_PALETTE_SIZE,
+    OFF_MANA_SWITCH_DESC_SIZE,
+    OFF_MANA_CHECKBOX_DESC_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE,
+    OFF_LEY_PROGRESS_BAR_DESC_SIZE,
+    OFF_LEY_SPINNER_DESC_SIZE,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,11 +278,45 @@ pub struct StyleOffsetMap {
     pub struct_size: usize,
     pub interactivity_style_ptr_offset: usize,
     pub fields: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub text_struct_size: usize,
+    #[serde(default)]
+    pub text_fields: BTreeMap<String, usize>,
+}
+
+fn check_ranges_non_overlapping(
+    map: &BTreeMap<String, usize>,
+    struct_size: usize,
+    field_sizes: &[(&str, usize)],
+) -> bool {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &(name, size) in field_sizes {
+        if let Some(&start) = map.get(name) {
+            let Some(end) = start.checked_add(size) else {
+                return false;
+            };
+            if end > struct_size || size == 0 {
+                return false;
+            }
+            ranges.push((start, end));
+        }
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    for window in ranges.windows(2) {
+        if window[0].1 > window[1].0 {
+            return false;
+        }
+    }
+    true
 }
 
 impl StyleOffsetMap {
     pub fn field(&self, name: &str) -> Option<usize> {
         self.fields.get(name).copied()
+    }
+
+    pub fn text_field(&self, name: &str) -> Option<usize> {
+        self.text_fields.get(name).copied()
     }
 
     pub fn validate_bounds(&self) -> bool {
@@ -233,26 +326,21 @@ impl StyleOffsetMap {
         self.fields.values().all(|&offset| offset < self.struct_size)
     }
 
+    pub fn validate_text_bounds(&self) -> bool {
+        if self.text_struct_size == 0 {
+            return false;
+        }
+        self.text_fields
+            .values()
+            .all(|&offset| offset < self.text_struct_size)
+    }
+
     pub fn validate_non_overlapping(&self, field_sizes: &[(&str, usize)]) -> bool {
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &(name, size) in field_sizes {
-            if let Some(&start) = self.fields.get(name) {
-                let Some(end) = start.checked_add(size) else {
-                    return false;
-                };
-                if end > self.struct_size || size == 0 {
-                    return false;
-                }
-                ranges.push((start, end));
-            }
-        }
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        for window in ranges.windows(2) {
-            if window[0].1 > window[1].0 {
-                return false;
-            }
-        }
-        true
+        check_ranges_non_overlapping(&self.fields, self.struct_size, field_sizes)
+    }
+
+    pub fn validate_text_non_overlapping(&self, field_sizes: &[(&str, usize)]) -> bool {
+        check_ranges_non_overlapping(&self.text_fields, self.text_struct_size, field_sizes)
     }
 }
 

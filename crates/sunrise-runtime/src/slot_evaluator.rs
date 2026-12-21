@@ -144,6 +144,54 @@ pub fn merge_style_props(dst: &mut StyleProps, patch: &StyleProps) {
     if patch.monospace.is_some() {
         dst.monospace = patch.monospace;
     }
+    if patch.flex_grow.is_some() {
+        dst.flex_grow = patch.flex_grow;
+    }
+    if patch.flex_shrink.is_some() {
+        dst.flex_shrink = patch.flex_shrink;
+    }
+    if patch.flex_wrap.is_some() {
+        dst.flex_wrap = patch.flex_wrap;
+    }
+    if patch.align_items.is_some() {
+        dst.align_items = patch.align_items.clone();
+    }
+    if patch.justify_content.is_some() {
+        dst.justify_content = patch.justify_content.clone();
+    }
+    if patch.min_width.is_some() {
+        dst.min_width = patch.min_width;
+    }
+    if patch.min_height.is_some() {
+        dst.min_height = patch.min_height;
+    }
+    if patch.max_width.is_some() {
+        dst.max_width = patch.max_width;
+    }
+    if patch.max_height.is_some() {
+        dst.max_height = patch.max_height;
+    }
+    if patch.overflow.is_some() {
+        dst.overflow = patch.overflow.clone();
+    }
+    if patch.cursor.is_some() {
+        dst.cursor = patch.cursor.clone();
+    }
+    if let Some(hover) = &patch.hover {
+        match &mut dst.hover {
+            Some(existing) => merge_style_props(existing, hover),
+            None => dst.hover = Some(hover.clone()),
+        }
+    }
+    if let Some(focus) = &patch.focus {
+        match &mut dst.focus {
+            Some(existing) => merge_style_props(existing, focus),
+            None => dst.focus = Some(focus.clone()),
+        }
+    }
+    if patch.motion.is_some() {
+        dst.motion = patch.motion.clone();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -619,6 +667,27 @@ impl SlotEvaluator {
         self.handlers
             .write()
             .retain(|_, r| !(r.plugin_id == plugin_id && r.slot_id == slot_id));
+    }
+
+    pub fn unmount_plugin_slot_target(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Option<Snowflake>,
+    ) {
+        let Some(tid) = target_id else {
+            self.unmount_plugin_slot(plugin_id, slot_id);
+            return;
+        };
+        let key = ArenaKey {
+            slot_id: slot_id.to_owned(),
+            target_id: tid,
+            plugin_id: plugin_id.to_owned(),
+        };
+        self.arenas.lock().remove(&key);
+        self.handlers.write().retain(|_, r| {
+            !(r.plugin_id == plugin_id && r.slot_id == slot_id && r.target_id == tid)
+        });
     }
 
     pub fn unmount_plugin(&self, plugin_id: &str) {

@@ -80,7 +80,8 @@ const packagesDir = join(marketplaceDir, "packages");
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
-await rm(marketplaceDir, { recursive: true, force: true });
+// Only what this script writes. Sunrise keeps the developer key and submissions next to it.
+await rm(packagesDir, { recursive: true, force: true });
 await mkdir(packagesDir, { recursive: true });
 
 const sdkBuild = await Bun.build({

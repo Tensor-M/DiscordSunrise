@@ -14,15 +14,16 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowThreadProcessId, HHOOK, IsIconic,
     KillTimer, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE, PostMessageW, SetTimer, SetWindowLongPtrW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE, WM_APP, WM_CANCELMODE,
-    WM_CHAR, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDPROC,
 };
@@ -35,6 +36,7 @@ pub const WM_SUNRISE_RESYNC_WPARAM: usize = 0x5352_0000;
 pub const SUNRISE_OVERLAY_TIMER_ID: usize = 0x5352_0001;
 pub const SUNRISE_CHATBAR_ANIM_TIMER_ID: usize = 0x5352_0002;
 pub const CHATBAR_ANIM_TIMER_INTERVAL_MS: u32 = 16;
+const MK_LBUTTON_FLAG: usize = 0x0001;
 
 pub type FnPeekMessageW =
     unsafe extern "system" fn(*mut MSG, HWND, u32, u32, PEEK_MESSAGE_REMOVE_TYPE) -> BOOL;
@@ -50,6 +52,7 @@ static CACHED_DPI_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 static LAST_REAL_MOUSE_LPARAM: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_LEAVE_TRACKED: AtomicBool = AtomicBool::new(false);
 static CONSUMED_NATIVE_LBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static NATIVE_PRESS_CAPTURED: AtomicBool = AtomicBool::new(false);
 static GETMSG_HOOK: AtomicIsize = AtomicIsize::new(0);
 static ORIG_PEEK_MESSAGE_W: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OVERLAY_TIMER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -57,8 +60,9 @@ static OVERLAY_TIMER_INTERVAL_MS: AtomicU32 = AtomicU32::new(0);
 static CHATBAR_ANIM_TIMER_RUNNING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_REDRAW_POSTED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_INPUT_ROUTER: OnceLock<Arc<Mutex<InputRouter>>> = OnceLock::new();
-static OVERLAY_RENDER_CALLBACK: OnceLock<Mutex<Option<Box<dyn Fn(HWND) -> bool + Send + Sync>>>> =
-    OnceLock::new();
+static BEFORE_EXIT_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static OVERLAY_RENDER_CALLBACK: Mutex<Option<Arc<dyn Fn(HWND) -> bool + Send + Sync>>> =
+    Mutex::new(None);
 static UI_THREAD_TASKS: OnceLock<Mutex<VecDeque<Box<dyn FnOnce(HWND) + Send + 'static>>>> =
     OnceLock::new();
 
@@ -493,8 +497,7 @@ pub fn global_input_router() -> Option<Arc<Mutex<InputRouter>>> {
 }
 
 pub fn register_overlay_render_callback(cb: impl Fn(HWND) -> bool + Send + Sync + 'static) {
-    let cell = OVERLAY_RENDER_CALLBACK.get_or_init(|| Mutex::new(None));
-    *cell.lock() = Some(Box::new(cb));
+    *OVERLAY_RENDER_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
 pub fn request_overlay_redraw(hwnd: HWND) {
@@ -621,7 +624,7 @@ pub fn request_chatbar_anim_timer_start() {
     if !is_on_ui_thread() {
         let _ = post_ui_thread_task(hwnd, |h| {
             if crate::chatbar::is_chatbar_animation_active()
-                || crate::native_settings::is_settings_animation_active()
+                || crate::animations::global_motion_engine().lock().has_active_tracks()
             {
                 start_chatbar_anim_timer_on_ui_thread(h);
             }
@@ -629,6 +632,11 @@ pub fn request_chatbar_anim_timer_start() {
     } else {
         start_chatbar_anim_timer_on_ui_thread(hwnd);
     }
+}
+
+/// `cb` runs on the UI thread while Discord's window is closing for good.
+pub fn register_before_exit_callback(cb: impl Fn() + Send + Sync + 'static) {
+    *BEFORE_EXIT_CB.lock() = Some(Arc::new(cb));
 }
 
 fn cached_or_query_dpi_scale(hwnd: HWND, refresh: bool) -> f32 {
@@ -646,57 +654,137 @@ fn cached_or_query_dpi_scale(hwnd: HWND, refresh: bool) -> f32 {
 
 pub fn handle_native_mouse_hover_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool {
     let scale = dpi_scale.max(0.5);
-    let fallback = if (scale - 1.0).abs() > 0.01 {
-        Some((x, y))
-    } else {
-        None
-    };
-    let (changed, now_hovered) =
-        crate::chatbar::sync_chatbar_hover_from_hit_test(x / scale, y / scale, fallback);
-    let mut any_changed = false;
-    if changed {
-        if now_hovered {
-            ensure_mouse_leave_tracking(hwnd);
-        }
-        start_chatbar_anim_timer_on_ui_thread(hwnd);
-        crate::native_settings::invalidate_phoenix_window();
-        any_changed = true;
+    let (lx, ly) = (x / scale, y / scale);
+
+    let (chatbar_changed, chatbar_hovered) =
+        crate::chatbar::sync_chatbar_hover_from_hit_test(lx, ly);
+    if chatbar_changed {
+        crate::chatbar::redraw_chatbar();
     }
-    if crate::native_settings::sync_settings_hover_from_hit_test(x / scale, y / scale, fallback) {
+    crate::prepaint::check_chat_hitboxes_at(lx, ly);
+    let hovered = crate::prepaint::hit_test_native_clickable(lx, ly);
+    let hover_changed = crate::interaction::set_hovered_element(hovered.as_deref());
+    if hover_changed {
+        crate::animations::request_animation_frame_pace();
+    }
+    if chatbar_hovered || hovered.is_some() {
         ensure_mouse_leave_tracking(hwnd);
-        crate::native_settings::invalidate_phoenix_window();
-        any_changed = true;
     }
-    any_changed
+    chatbar_changed || hover_changed
 }
 
-pub fn handle_native_mouse_leave(hwnd: HWND) -> bool {
+/// Elements can move away from under a pointer that rests, for example while scrolling.
+pub(crate) fn recheck_hover_after_frame() {
+    let lparam = LAST_REAL_MOUSE_LPARAM.load(Ordering::Acquire);
+    let Some(hwnd) = subclassed_hwnd().filter(|_| lparam != 0) else {
+        return;
+    };
+    let scale = cached_or_query_dpi_scale(hwnd, false);
+    let (x, y) = unpack_xy(LPARAM(lparam));
+    let now_over = crate::prepaint::hit_test_native_clickable(x / scale, y / scale);
+    if now_over != crate::interaction::hovered_element_id() {
+        let _ = post_ui_thread_task(hwnd, move |hwnd| {
+            if LAST_REAL_MOUSE_LPARAM.load(Ordering::Acquire) == lparam {
+                handle_native_mouse_hover_at(hwnd, x, y, scale);
+            }
+        });
+    }
+}
+
+pub fn handle_native_mouse_leave(_hwnd: HWND) -> bool {
     MOUSE_LEAVE_TRACKED.store(false, Ordering::Release);
     LAST_REAL_MOUSE_LPARAM.store(0, Ordering::Release);
-    let mut changed = crate::chatbar::set_chatbar_hovered_button(None);
-    if changed {
-        start_chatbar_anim_timer_on_ui_thread(hwnd);
+    crate::prepaint::note_pointer_left_window();
+    let chatbar_changed = crate::chatbar::set_chatbar_hovered_button(None);
+    if chatbar_changed {
+        crate::chatbar::redraw_chatbar();
     }
-    if crate::native_settings::clear_settings_hover() {
-        changed = true;
+    let hover_changed = crate::interaction::set_hovered_element(None);
+    if hover_changed {
+        crate::animations::request_animation_frame_pace();
     }
-    if changed {
-        crate::native_settings::invalidate_phoenix_window();
-    }
-    changed
+    chatbar_changed || hover_changed
 }
 
-pub fn dispatch_native_pointer_down_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool {
-    let scale = dpi_scale.max(0.5);
-    let _ = handle_native_mouse_hover_at(hwnd, x, y, scale);
-    let _ = crate::prepaint::handle_passive_native_click(x / scale, y / scale)
-        || ((scale - 1.0).abs() > 0.01 && crate::prepaint::handle_passive_native_click(x, y));
-    let hit = crate::prepaint::dispatch_native_hitbox_click(x / scale, y / scale)
-        || ((scale - 1.0).abs() > 0.01 && crate::prepaint::dispatch_native_hitbox_click(x, y));
-    if !hit {
-        crate::native_settings::clear_settings_focus_on_outside_click();
+/// Forgets a press or drag whose button-up we will not get.
+fn cancel_native_press(hwnd: HWND) {
+    CONSUMED_NATIVE_LBUTTON_DOWN.store(false, Ordering::Release);
+    release_native_capture(hwnd);
+    let dragged = crate::interaction::end_active_slider_drag();
+    if crate::interaction::set_pressed_element(None) && !dragged {
+        crate::animations::request_animation_frame_pace();
     }
-    hit
+}
+
+/// Keeps the button-up coming to us when the pointer is released outside the window. Phoenix
+/// did not see the button go down, so it does not capture the mouse itself.
+fn capture_native_press(hwnd: HWND) {
+    if !hwnd.0.is_null() && !NATIVE_PRESS_CAPTURED.swap(true, Ordering::AcqRel) {
+        unsafe { SetCapture(hwnd) };
+    }
+}
+
+fn release_native_capture(hwnd: HWND) {
+    if NATIVE_PRESS_CAPTURED.swap(false, Ordering::AcqRel) && unsafe { GetCapture() } == hwnd {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Buttons run when the pointer is released over them, like Phoenix's own. Sliders and text
+/// inputs react on the way down.
+fn press_native_element_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool {
+    let scale = dpi_scale.max(0.5);
+    let (lx, ly) = (x / scale, y / scale);
+    let _ = handle_native_mouse_hover_at(hwnd, x, y, scale);
+    let _ = crate::prepaint::handle_passive_native_click(lx, ly);
+
+    let hit = crate::prepaint::hit_test_native_clickable(lx, ly);
+    let keeps_focus = hit
+        .as_deref()
+        .is_some_and(crate::interaction::is_text_input_target);
+    if !keeps_focus {
+        crate::native_settings::clear_settings_focus_on_outside_click();
+        crate::interaction::set_focused_input_key(None);
+    }
+    if let Some(open_select) = crate::interaction::open_select_overlay_id() {
+        if !hit.as_deref().is_some_and(|id| id.starts_with(&open_select)) {
+            crate::interaction::set_open_select_overlay(None);
+            crate::animations::request_animation_frame_pace();
+        }
+    }
+    let Some(id) = hit else {
+        return false;
+    };
+    capture_native_press(hwnd);
+    if crate::interaction::is_disabled(&id) {
+        return true;
+    }
+    if crate::interaction::acts_on_press(&id) {
+        return crate::prepaint::dispatch_native_hitbox_id_at(&id, lx);
+    }
+    if crate::interaction::set_pressed_element(Some(&id)) {
+        crate::animations::request_animation_frame_pace();
+    }
+    true
+}
+
+fn release_native_element_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool {
+    let scale = dpi_scale.max(0.5);
+    let (lx, ly) = (x / scale, y / scale);
+    release_native_capture(hwnd);
+    let consumed_down = CONSUMED_NATIVE_LBUTTON_DOWN.swap(false, Ordering::AcqRel);
+    let dragged = crate::interaction::end_active_slider_drag();
+    let pressed = crate::interaction::pressed_element_id();
+    if let Some(id) = pressed {
+        crate::interaction::set_pressed_element(None);
+        crate::animations::request_animation_frame_pace();
+        if crate::prepaint::hit_test_native_clickable(lx, ly).as_deref() == Some(id.as_str()) {
+            let _ = crate::prepaint::dispatch_native_hitbox_id_at(&id, lx);
+        }
+    }
+    dragged || consumed_down
 }
 
 pub fn handle_native_pointer_message(
@@ -715,6 +803,16 @@ pub fn handle_native_pointer_message(
             LAST_REAL_MOUSE_LPARAM.store(lparam.0, Ordering::Release);
             crate::native_settings::clear_phoenix_resync_posted();
             let (x, y) = unpack_xy(lparam);
+            let button_held = wparam.0 & MK_LBUTTON_FLAG != 0;
+            if crate::interaction::is_slider_dragging() {
+                if button_held {
+                    crate::interaction::update_active_slider_drag(x / dpi_scale.max(0.5));
+                } else {
+                    cancel_native_press(hwnd);
+                }
+            } else if !button_held && crate::interaction::pressed_element_id().is_some() {
+                cancel_native_press(hwnd);
+            }
             let _ = handle_native_mouse_hover_at(hwnd, x, y, dpi_scale);
             false
         }
@@ -722,16 +820,25 @@ pub fn handle_native_pointer_message(
             let _ = handle_native_mouse_leave(hwnd);
             false
         }
+        WM_CAPTURECHANGED => {
+            if NATIVE_PRESS_CAPTURED.swap(false, Ordering::AcqRel) && lparam.0 != hwnd.0 as isize {
+                cancel_native_press(hwnd);
+            }
+            false
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             LAST_REAL_MOUSE_LPARAM.store(lparam.0, Ordering::Release);
             let (x, y) = unpack_xy(lparam);
-            let hit = dispatch_native_pointer_down_at(hwnd, x, y, dpi_scale);
+            let hit = press_native_element_at(hwnd, x, y, dpi_scale);
             if hit {
                 CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
             }
             hit
         }
-        WM_LBUTTONUP => CONSUMED_NATIVE_LBUTTON_DOWN.swap(false, Ordering::AcqRel),
+        WM_LBUTTONUP => {
+            let (x, y) = unpack_xy(lparam);
+            release_native_element_at(hwnd, x, y, dpi_scale)
+        }
         _ => false,
     }
 }
@@ -780,15 +887,8 @@ fn trigger_overlay_render_sync(hwnd: HWND) {
     if reentrant {
         return;
     }
-    let keep_active = if let Some(lock) = OVERLAY_RENDER_CALLBACK.get() {
-        if let Some(cb) = lock.lock().as_ref() {
-            cb(hwnd)
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let callback = OVERLAY_RENDER_CALLBACK.lock().clone();
+    let keep_active = callback.is_some_and(|render| render(hwnd));
     let next_ms = crate::live_overlay::desired_timer_interval_ms();
     if keep_active && next_ms > 0 {
         let prev_ms = OVERLAY_TIMER_INTERVAL_MS.swap(next_ms, Ordering::AcqRel);
@@ -892,11 +992,18 @@ pub fn intercept_queued_message_with_mods(
         let target_hwnd = subclassed_hwnd().unwrap_or(msg.hwnd);
         msg.message = WM_NULL;
         request_overlay_redraw(target_hwnd);
-    } else if crate::native_settings::is_settings_text_input_focused() {
+    } else if crate::native_settings::is_settings_text_input_focused()
+        || crate::interaction::is_text_input_focused()
+    {
         let handled = match msg.message {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = msg.wParam.0 as u32;
-                if !ctrl && !alt {
+                if crate::interaction::is_text_input_focused()
+                    && !alt
+                    && crate::interaction::handle_focused_input_key_down(vk, ctrl)
+                {
+                    true
+                } else if !ctrl && !alt {
                     if crate::native_settings::handle_settings_text_key_down(vk) {
                         true
                     } else {
@@ -907,7 +1014,10 @@ pub fn intercept_queued_message_with_mods(
                     false
                 }
             }
-            WM_CHAR => crate::native_settings::handle_settings_text_char(msg.wParam.0 as u32),
+            WM_CHAR => {
+                crate::interaction::handle_focused_input_char(msg.wParam.0 as u32)
+                    || crate::native_settings::handle_settings_text_char(msg.wParam.0 as u32)
+            }
             WM_KEYUP => true,
             _ => false,
         };
@@ -1081,6 +1191,13 @@ pub unsafe extern "system" fn sunrise_wndproc(
         None
     };
 
+    if msg == WM_DESTROY || (msg == WM_ENDSESSION && wparam.0 != 0) {
+        let callback = BEFORE_EXIT_CB.lock().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
     if msg == WM_SUNRISE_RENDER_OVERLAY {
         OVERLAY_REDRAW_POSTED.store(false, Ordering::Release);
         trigger_overlay_render_sync(hwnd);
@@ -1103,9 +1220,11 @@ pub unsafe extern "system" fn sunrise_wndproc(
             return LRESULT(0);
         }
         let chatbar_active = crate::chatbar::tick_chatbar_animations_now();
-        let settings_active = crate::native_settings::tick_settings_animations_now();
-        crate::native_settings::invalidate_phoenix_window();
-        if !chatbar_active && !settings_active {
+        let motion_active = crate::animations::global_motion_engine().lock().step_now();
+        if !crate::redraw::redraw_sunrise_views() {
+            crate::native_settings::invalidate_phoenix_window();
+        }
+        if !chatbar_active && !motion_active {
             stop_chatbar_anim_timer(hwnd);
         }
         return LRESULT(0);
@@ -1132,7 +1251,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
     }
 
     if msg == WM_KILLFOCUS || msg == WM_CANCELMODE {
-        CONSUMED_NATIVE_LBUTTON_DOWN.store(false, Ordering::Release);
+        cancel_native_press(hwnd);
         let _ = handle_native_mouse_leave(hwnd);
         if let Some(router_arc) = global_input_router() {
             let mut cancel_picker = false;
@@ -1295,6 +1414,27 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 return LRESULT(0);
             }
             WindowInputDecision::PassToPhoenix => {
+                if crate::interaction::is_text_input_focused() {
+                    match msg {
+                        WM_KEYDOWN | WM_SYSKEYDOWN => {
+                            let (ctrl, _, alt, _) = current_win32_modifiers();
+                            if !alt
+                                && crate::interaction::handle_focused_input_key_down(
+                                    wparam.0 as u32,
+                                    ctrl,
+                                )
+                            {
+                                return LRESULT(0);
+                            }
+                        }
+                        WM_CHAR => {
+                            if crate::interaction::handle_focused_input_char(wparam.0 as u32) {
+                                return LRESULT(0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if crate::native_settings::is_settings_text_input_focused() {
                     match msg {
                         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1326,7 +1466,12 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 }
                 if matches!(
                     msg,
-                    WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+                    WM_MOUSEMOVE
+                        | WM_MOUSELEAVE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONDBLCLK
+                        | WM_LBUTTONUP
+                        | WM_CAPTURECHANGED
                 ) {
                     let refresh_dpi = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
                     let scale = cached_or_query_dpi_scale(hwnd, refresh_dpi);

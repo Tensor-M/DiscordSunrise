@@ -51,8 +51,10 @@ use sunrise_gpui::native_settings::{
     us_nav_item_on_click_hook_target, us_pane_dispatch_hook_target,
     us_render_nav_item_hook_target, us_sidebar_row_wrap_hook_target,
 };
+use sunrise_gpui::GpuiSubsystem;
 use sunrise_gpui::prepaint::{
     div_prepaint_hook_target, install_div_prepaint_orig_ptr, install_stateful_div_paint_orig_ptr,
+    list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
     stateful_div_paint_hook_target,
 };
 use sunrise_gpui::scope_tree::{install_seam3_orig_ptrs, is_seam3_active, seam3_hook_targets};
@@ -78,12 +80,48 @@ use sunrise_hooks::{
 
 use crate::error::CoreError;
 use crate::session::SunriseCoreSession;
+use crate::ui_worker::UiJob;
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn build_live_bounds_snapshot(gpui: &GpuiSubsystem) -> BoundsTreeSnapshot {
+    let mut snapshot = BoundsTreeSnapshot::new();
+    let mut modal_rects = Vec::new();
+    for entry in list_committed_picker_elements()
+        .into_iter()
+        .chain(list_committed_hitboxes())
+        .chain(list_committed_close_hitboxes())
+    {
+        if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
+            continue;
+        }
+        let is_modal = entry.element_id.contains("modal")
+            || entry.element_id.contains("popover")
+            || entry.element_id.contains("dropdown")
+            || entry.element_id.starts_with("us-");
+        snapshot.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+        if is_modal {
+            modal_rects.push(entry.rect);
+        }
+    }
+    if let Some(drawer) = gpui.drawer.try_lock() {
+        if drawer.open {
+            if let Some(rect) = drawer.last_panel_rect {
+                if !rect.is_empty() {
+                    modal_rects.push(rect);
+                }
+            }
+        }
+    }
+    if !modal_rects.is_empty() {
+        snapshot.set_modal_rects(modal_rects);
+    }
+    snapshot
 }
 
 const BG_FOCUS_GUARD_WINDOW_MS: u64 = 8_000;
@@ -522,24 +560,17 @@ impl ActiveHooksBundle {
                     session_for_overlay.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
                 }
             }
-            let bounds = BoundsTreeSnapshot::new();
+            let bounds = build_live_bounds_snapshot(&gpui);
             let tpl_bridge = bridge.clone();
             let res = gpui.render_live_overlay_on_ui_thread(
                 hwnd,
                 &bounds,
                 &move |slot_id, sf| tpl_bridge.build_template_context(slot_id, sf),
                 &mut |cmd| {
-                    session_for_overlay.apply_drawer_command(&cmd);
+                    session_for_overlay.queue_drawer_command(cmd);
                 },
             );
-            let ui_events = gpui.drain_ui_events();
-            for (handler_id, ev) in ui_events {
-                for plugin_id in session_for_overlay.runtime().js_host().loaded_plugin_ids() {
-                    let _ = session_for_overlay
-                        .runtime()
-                        .dispatch_ui_event(&plugin_id, handler_id, ev.clone());
-                }
-            }
+            session_for_overlay.queue_ui_job(UiJob::OverlayEvents);
             match res {
                 Ok(keep_active) => {
                     let drawer_open = gpui.drawer.lock().open;
@@ -925,6 +956,7 @@ impl ActiveHooksBundle {
                         .map(|a| a.read_live_bytes() as i64)
                         .unwrap_or(0);
                     session_for_settings.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
+                    session_for_settings.queue_ui_job(UiJob::RefreshSnapshot);
                     let native_activated = activate_sunrise_settings_page();
                     tracing::info!(
                         sidebar_splices = settings_sidebar_splice_count(),

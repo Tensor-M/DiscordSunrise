@@ -9,14 +9,15 @@ use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    ActivityRecord, BridgeError, ChannelRecord, CommandDef, CommandOption, CommandOptionType,
-    CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue, GatewayEvent,
-    GatewayInterceptOutcome, GuildRecord, HttpMethod, HydrationLevel, IntrinsicSize, KeybindDef,
-    MemberRecord, MessageEdit, MessageRecord, NoticeRequest, PluginManifest, PluginPermission,
-    PluginSettingDef, PresenceRecord, ReadStateRecord, RelationshipRecord, RestRequest,
-    RestResponse, ScrollPolicy, SettingOptionType, SettingSelectChoice, ShadowStoreReader,
-    SlotCommitBatch, SlotStatus, Snowflake, StyleProps, TemplateDef, TemplateExpr, TypingRecord,
-    UiEvent, UiNode, UiOp, UserRecord, VoiceStateRecord, WidgetType,
+    ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
+    CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
+    GatewayEvent, GatewayInterceptOutcome, GuildRecord, HttpMethod, HydrationLevel, IntrinsicSize,
+    KeybindDef, MemberRecord, MessageEdit, MessageRecord, ModalSpec, MotionPreset, NoticeRequest,
+    OwnedUiEvent, PluginManifest, PluginPermission, PluginSettingDef, PresenceRecord,
+    ReadStateRecord, RelationshipRecord, RestRequest, RestResponse, ScrollPolicy,
+    SettingOptionType, SettingSelectChoice, ShadowStoreReader, SlotCommitBatch, SlotStatus,
+    Snowflake, StyleProps, TemplateDef, TemplateExpr, TypingRecord, UiEvent, UiNode, UiOp,
+    UserRecord, VoiceStateRecord, WidgetType,
 };
 use sunrise_runtime::{
     ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
@@ -66,11 +67,15 @@ struct TestBridge {
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
     slot_status_map: Mutex<BTreeMap<String, SlotStatus>>,
     last_rest: Mutex<Option<RestRequest>>,
+    rest_hook: Mutex<Option<Arc<dyn Fn(&RestRequest) + Send + Sync>>>,
     gui_rules: Mutex<Vec<GuiMutationRule>>,
     svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
     context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
+    settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
+    opened_modals: Mutex<Vec<ModalSpec>>,
+    unmounted_targets: Mutex<Vec<(String, String, Option<Snowflake>)>>,
     endpoint_rules: Mutex<Vec<EndpointRuleSpec>>,
 }
 
@@ -93,11 +98,15 @@ impl Default for TestBridge {
             replays: Mutex::new(Vec::new()),
             slot_status_map: Mutex::new(BTreeMap::new()),
             last_rest: Mutex::new(None),
+            rest_hook: Mutex::new(None),
             gui_rules: Mutex::new(Vec::new()),
             svg_assets: Mutex::new(BTreeMap::new()),
             chatbar_buttons: Mutex::new(Vec::new()),
             context_menu_items: Mutex::new(Vec::new()),
             settings_sections: Mutex::new(Vec::new()),
+            settings_schemas: Mutex::new(BTreeMap::new()),
+            opened_modals: Mutex::new(Vec::new()),
+            unmounted_targets: Mutex::new(Vec::new()),
             endpoint_rules: Mutex::new(Vec::new()),
         }
     }
@@ -222,6 +231,27 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
         self.batches.lock().retain(|b| b.plugin_id != plugin_id);
         Ok(())
     }
+    fn unmount_slot_target(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Option<Snowflake>,
+    ) -> Result<(), BridgeError> {
+        self.unmounted_targets
+            .lock()
+            .push((plugin_id.to_owned(), slot_id.to_owned(), target_id));
+        match target_id {
+            Some(tid) => self
+                .batches
+                .lock()
+                .retain(|b| !(b.plugin_id == plugin_id && b.slot_id == slot_id && b.target_id == tid)),
+            None => self
+                .batches
+                .lock()
+                .retain(|b| !(b.plugin_id == plugin_id && b.slot_id == slot_id)),
+        }
+        Ok(())
+    }
     fn slot_status(&self, slot_id: &str) -> SlotStatus {
         self.slot_status_map
             .lock()
@@ -293,6 +323,36 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
     }
     fn clear_plugin_settings_sections(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.settings_sections.lock().retain(|s| s.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn register_settings_schema(
+        &self,
+        plugin_id: &str,
+        defs: Vec<PluginSettingDef>,
+    ) -> Result<(), BridgeError> {
+        self.settings_schemas.lock().insert(plugin_id.to_owned(), defs);
+        Ok(())
+    }
+    fn clear_settings_schema(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.settings_schemas.lock().remove(plugin_id);
+        Ok(())
+    }
+    fn open_modal(&self, modal: ModalSpec) -> Result<(), BridgeError> {
+        let mut g = self.opened_modals.lock();
+        g.retain(|m| !(m.plugin_id == modal.plugin_id && m.modal_id == modal.modal_id));
+        g.push(modal);
+        Ok(())
+    }
+    fn close_modal(&self, plugin_id: &str, modal_id: Option<&str>) -> Result<(), BridgeError> {
+        let mut g = self.opened_modals.lock();
+        match modal_id {
+            Some(id) => g.retain(|m| !(m.plugin_id == plugin_id && m.modal_id == id)),
+            None => g.retain(|m| m.plugin_id != plugin_id),
+        }
+        Ok(())
+    }
+    fn clear_plugin_modals(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.opened_modals.lock().retain(|m| m.plugin_id != plugin_id);
         Ok(())
     }
     fn upsert_endpoint_rule(&self, rule: EndpointRuleSpec) -> Result<(), BridgeError> {
@@ -394,6 +454,10 @@ impl sunrise_abi::StorageProvider for TestBridge {
 impl sunrise_abi::RestDispatcher for TestBridge {
     fn dispatch_rest(&self, _plugin_id: &str, request: RestRequest) -> Result<RestResponse, BridgeError> {
         *self.last_rest.lock() = Some(request.clone());
+        let hook = self.rest_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(&request);
+        }
         Ok(RestResponse {
             status: 200,
             headers: BTreeMap::from([
@@ -806,10 +870,27 @@ globalThis.__sunrise_register({
         Some("\"2.3s\"")
     );
 
-    let stripped_tsx = strip_typescript("const view: unknown = <Badge text=\"ok\" />;", "comp.tsx")
+    let stripped_tsx = strip_typescript("const view: unknown = <badge text=\"ok\" />;", "comp.tsx")
         .expect("strip tsx");
-    assert!(stripped_tsx.contains("h(Badge"));
-    assert!(!stripped_tsx.contains(": unknown"));
+    assert!(stripped_tsx.contains("@sunrise/sdk/jsx-runtime"), "got: {stripped_tsx}");
+    assert!(stripped_tsx.contains("\"badge\""), "got: {stripped_tsx}");
+    assert!(!stripped_tsx.contains(": unknown"), "got: {stripped_tsx}");
+
+    let tsx_src = r#"
+export default {
+    start(ctx: { storage: { set: (k: string, v: string) => void } }) {
+        const view = <badge text="tsx-ok" />;
+        ctx.storage.set("tsxBadge", JSON.stringify(view.tag));
+    }
+};
+"#;
+    runtime
+        .load_js_plugin(manifest("tsx-plugin", true, PluginPermission::STORAGE_KV), tsx_src, "comp.tsx")
+        .expect("load tsx plugin");
+    assert_eq!(
+        bridge.kv.lock().get(&("tsx-plugin".to_owned(), "tsxBadge".to_owned())).map(String::as_str),
+        Some("{\"Badge\":\"tsx-ok\"}")
+    );
 }
 
 #[test]
@@ -838,6 +919,7 @@ fn template_expr_benchmark_and_zero_alloc_on_false() {
         classes: vec!["latency".to_owned()],
         style: StyleProps::default(),
         on_click: None,
+        ..TemplateDef::default()
     };
 
     meta.set_setting_value("message-latency", "thresholdSec", ExprValue::Float(2.0));
@@ -896,6 +978,7 @@ fn slot_evaluator_ops_lru_256_eviction_and_handler_dispatch() {
         on_click: None,
         on_change: None,
         children: vec![2],
+        ..UiNode::default()
     };
     let btn = UiNode {
         id: 2,
@@ -909,6 +992,7 @@ fn slot_evaluator_ops_lru_256_eviction_and_handler_dispatch() {
         on_click: Some(1001),
         on_change: None,
         children: Vec::new(),
+        ..UiNode::default()
     };
 
     slots
@@ -972,6 +1056,7 @@ fn slot_evaluator_ops_lru_256_eviction_and_handler_dispatch() {
                         on_click: Some(handler_id),
                         on_change: None,
                         children: Vec::new(),
+                        ..UiNode::default()
                     }],
                 }],
                 intrinsic_size: IntrinsicSize::default(),
@@ -1527,3 +1612,317 @@ globalThis.__sunrise_register({
     assert!(bridge.endpoint_rules.lock().is_empty());
 }
 
+#[test]
+fn per_target_slot_unmount_expanded_widgets_settings_schema_and_core_wasm_events() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const node101 = [{
+            id: 1,
+            widget_type: { Checkbox: { checked: true, label: "Enable", disabled: false } },
+            style: {
+                flex_grow: 1,
+                overflow: "hidden",
+                cursor: "pointer",
+                motion: "Checkbox",
+                hover: { opacity: 0.9 }
+            },
+            classes: ["chk"],
+            on_click: null,
+            on_change: 501,
+            children: [],
+            key: "k101",
+            tooltip: "Toggle check",
+            bind: { Setting: { plugin_id: "slot-target-plug", key: "apiKey" } },
+            disabled: false
+        }];
+        const node102 = [{
+            id: 1,
+            widget_type: { Tabs: { active: "a", items: [{ id: "a", label: "Alpha", badge: "1" }] } },
+            style: { motion: "Tab" },
+            classes: [],
+            on_click: null,
+            on_change: 502,
+            children: []
+        }];
+        ctx.slots.mount("message.time", "101", JSON.stringify(node101));
+        ctx.slots.mount("message.time", "102", JSON.stringify(node102));
+        ctx.slots.onEvent(501, (ev) => ctx.storage.set("ev501", ev));
+        ctx.slots.onEvent(502, (ev) => ctx.storage.set("ev502", ev));
+        ctx.settings.registerSchema(JSON.stringify([
+            {
+                key: "apiKey",
+                label: "API Key",
+                description: "Secret token",
+                option_type: "Secret",
+                default_json: "\"\"",
+                choices: [],
+                min: null,
+                max: null,
+                step: null,
+                restart_needed: false
+            },
+            {
+                key: "actionBtn",
+                label: "Trigger",
+                description: "",
+                option_type: "Button",
+                default_json: "false",
+                choices: [],
+                min: null,
+                max: null,
+                step: null,
+                restart_needed: false
+            }
+        ]));
+    },
+    onUiEvent(hid, ev) {
+        globalThis.__sunrise_host.storage.set("direct-" + hid, JSON.stringify(ev));
+    }
+});
+"##;
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::STORAGE_KV;
+    runtime
+        .load_js_plugin(manifest("slot-target-plug", true, perms), script, "index.js")
+        .expect("load slot-target-plug");
+
+    assert_eq!(bridge.settings_schemas.lock().get("slot-target-plug").map(Vec::len), Some(2));
+    assert!(runtime.slots().get_arena("message.time", 101, "slot-target-plug").is_some());
+    assert!(runtime.slots().get_arena("message.time", 102, "slot-target-plug").is_some());
+
+    runtime
+        .dispatch_owned_ui_event(&OwnedUiEvent {
+            plugin_id: "slot-target-plug".to_owned(),
+            handler_id: 501,
+            surface_id: None,
+            node_key: Some("k101".to_owned()),
+            event: UiEvent::Submit("hello".to_owned()),
+        })
+        .expect("dispatch submit");
+    runtime
+        .dispatch_owned_ui_event(&OwnedUiEvent {
+            plugin_id: "slot-target-plug".to_owned(),
+            handler_id: 502,
+            surface_id: None,
+            node_key: None,
+            event: UiEvent::TabChange("b".to_owned()),
+        })
+        .expect("dispatch tab change");
+    assert_eq!(
+        bridge.kv.lock().get(&("slot-target-plug".to_owned(), "ev501".to_owned())).map(String::as_str),
+        Some("{\"Submit\":\"hello\"}")
+    );
+    assert_eq!(
+        bridge.kv.lock().get(&("slot-target-plug".to_owned(), "ev502".to_owned())).map(String::as_str),
+        Some("{\"TabChange\":\"b\"}")
+    );
+
+    runtime
+        .js_host()
+        .eval_plugin_script("slot-target-plug", "__sunrise_host.slots.unmount('message.time', '101')")
+        .expect("unmount target 101");
+    assert!(runtime.slots().get_arena("message.time", 101, "slot-target-plug").is_none());
+    assert!(runtime.slots().get_arena("message.time", 102, "slot-target-plug").is_some());
+    assert!(bridge
+        .unmounted_targets
+        .lock()
+        .iter()
+        .any(|(p, s, t)| p == "slot-target-plug" && s == "message.time" && *t == Some(101)));
+
+    let schemas = vec![
+        PluginSettingSchema {
+            key: "tok".to_owned(),
+            label: "Token".to_owned(),
+            description: String::new(),
+            option_type: ExtendedOptionType::Secret,
+            default_json: "\"abc\"".to_owned(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        },
+        PluginSettingSchema {
+            key: "act".to_owned(),
+            label: "Run".to_owned(),
+            description: String::new(),
+            option_type: ExtendedOptionType::Button,
+            default_json: "false".to_owned(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            restart_needed: false,
+        },
+    ];
+    let ext_form = generate_settings_form("slot-target-plug", &schemas, &BTreeMap::new(), 10);
+    assert!(ext_form.nodes.iter().any(|n| {
+        matches!(n.widget_type, WidgetType::Input { password: true, .. })
+            && matches!(
+                &n.bind,
+                Some(BindTarget::Setting { plugin_id, key }) if plugin_id == "slot-target-plug" && key == "tok"
+            )
+    }));
+    assert_eq!(
+        ext_form.apply_event(10, &UiEvent::Submit("xyz".to_owned())).unwrap(),
+        ("tok".to_owned(), "\"xyz\"".to_owned())
+    );
+    assert_eq!(
+        ext_form.apply_event(11, &UiEvent::Click).unwrap(),
+        ("act".to_owned(), "true".to_owned())
+    );
+
+    let mut merge_dst = StyleProps::default();
+    sunrise_runtime::merge_style_props(
+        &mut merge_dst,
+        &StyleProps {
+            flex_grow: Some(1.0),
+            motion: Some(MotionPreset::Snappy),
+            hover: Some(Box::new(StyleProps {
+                opacity: Some(0.8),
+                ..StyleProps::default()
+            })),
+            ..StyleProps::default()
+        },
+    );
+    assert_eq!(merge_dst.flex_grow, Some(1.0));
+    assert_eq!(merge_dst.motion, Some(MotionPreset::Snappy));
+    assert_eq!(merge_dst.hover.as_ref().and_then(|h| h.opacity), Some(0.8));
+
+    runtime.unload_plugin("slot-target-plug").expect("unload slot-target-plug");
+    assert!(!bridge.settings_schemas.lock().contains_key("slot-target-plug"));
+
+    let desc_json = br#"{"id":"c","name":"C","version":"1","description":"u"}"#;
+    let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
+        out.push(id);
+        out.push(payload.len() as u8);
+        out.extend_from_slice(payload);
+    };
+    let mut core_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_sec(
+        &mut core_wasm,
+        1,
+        &[
+            4,
+            0x60, 0, 1, 0x7e,
+            0x60, 0, 1, 0x7f,
+            0x60, 1, 0x7f, 1, 0x7f,
+            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+        ],
+    );
+    push_sec(&mut core_wasm, 3, &[4, 0, 1, 2, 3]);
+    push_sec(&mut core_wasm, 5, &[1, 0, 1]);
+    let mut exports = vec![5];
+    for (name, export_tag, idx) in [
+        ("memory", 0x02u8, 0u8),
+        ("sunrise_describe", 0x00, 0),
+        ("sunrise_on_start", 0x00, 1),
+        ("sunrise_alloc", 0x00, 2),
+        ("sunrise_on_ui_event", 0x00, 3),
+    ] {
+        exports.push(name.len() as u8);
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(export_tag);
+        exports.push(idx);
+    }
+    push_sec(&mut core_wasm, 7, &exports);
+    let b0: &[u8] = &[0x42, desc_json.len() as u8, 0x0b];
+    let b1: &[u8] = &[0x41, 0x00, 0x0b];
+    let b2: &[u8] = &[0x41, 0x80, 0x02, 0x0b];
+    let b3: &[u8] = &[0x20, 0x00, 0x41, 0xcd, 0x00, 0x47, 0x0b];
+    let mut code = vec![4];
+    for body in [b0, b1, b2, b3] {
+        code.push((body.len() + 1) as u8);
+        code.push(0);
+        code.extend_from_slice(body);
+    }
+    push_sec(&mut core_wasm, 10, &code);
+    let mut data = vec![1, 0, 0x41, 0x00, 0x0b, desc_json.len() as u8];
+    data.extend_from_slice(desc_json);
+    push_sec(&mut core_wasm, 11, &data);
+
+    let wasm_broker = PermissionBroker::from_scopes("core-ui", &["ui:slots"]).expect("broker");
+    runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes("core-ui", wasm_broker, &core_wasm)
+        .expect("load core-ui wasm");
+    runtime
+        .dispatch_owned_ui_event(&OwnedUiEvent {
+            plugin_id: "core-ui".to_owned(),
+            handler_id: 77,
+            surface_id: None,
+            node_key: None,
+            event: UiEvent::Radio("cozy".to_owned()),
+        })
+        .expect("dispatch ui event to core wasm");
+    assert!(runtime
+        .dispatch_owned_ui_event(&OwnedUiEvent {
+            plugin_id: "core-ui".to_owned(),
+            handler_id: 78,
+            surface_id: None,
+            node_key: None,
+            event: UiEvent::Dismiss,
+        })
+        .is_err());
+    runtime.unload_plugin("core-ui").expect("unload core-ui");
+}
+
+#[test]
+fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let runtime = Arc::new(runtime);
+    let weak = Arc::downgrade(&runtime);
+    *bridge.rest_hook.lock() = Some(Arc::new(move |req| {
+        if let Some(runtime) = weak.upgrade() {
+            let _ = runtime.dispatch_rest_request(req);
+        }
+    }));
+    let source = |id: &str| {
+        format!(
+            r#"globalThis.__sunrise_register({{
+                start(ctx) {{
+                    let heard = 0;
+                    ctx.rest.onRequest(() => {{ ctx.storage.set("heard", String(++heard)); }});
+                    ctx.slots.onEvent(1, () => {{
+                        ctx.rest.send("GET", "/{id}", "{{}}", null);
+                        ctx.storage.set("sent", "yes");
+                    }});
+                    this.leave = () => ctx.rest.send("GET", "/bye", "{{}}", null);
+                }},
+                stop() {{ this.leave(); }}
+            }});"#
+        )
+    };
+    let perms = PluginPermission::REST_SEND
+        | PluginPermission::REST_INTERCEPT
+        | PluginPermission::UI_SLOTS
+        | PluginPermission::STORAGE_KV;
+    for id in ["first", "second"] {
+        runtime
+            .load_js_plugin(manifest(id, true, perms), &source(id), "index.js")
+            .expect("load");
+    }
+
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = runtime.clone();
+    std::thread::spawn(move || {
+        worker.dispatch_ui_event("first", 1, UiEvent::Click).expect("click");
+        worker
+            .js_host()
+            .eval_plugin_script("first", "__sunrise_dispatch('ui_event', '1', '\"Click\"')")
+            .expect("eval");
+        worker.unload_plugin("first").expect("unload");
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the plugin is stuck in its own request");
+
+    let read = |plugin: &str, key: &str| {
+        bridge.kv.lock().get(&(plugin.to_owned(), key.to_owned())).cloned()
+    };
+    assert_eq!(read("first", "sent").as_deref(), Some("yes"));
+    assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
+    assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}

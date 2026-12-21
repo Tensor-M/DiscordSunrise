@@ -46,6 +46,24 @@ const REQUIRED_STYLE_FIELD_SIZES: &[(&str, usize)] = &[
     ("mouse_cursor", 1),
 ];
 
+const REQUIRED_TEXT_FIELD_SIZES: &[(&str, usize)] = &[
+    ("line_clamp", 16),
+    ("text_overflow", 32),
+    ("font_weight", 8),
+    ("font_size", 8),
+    ("strikethrough", 24),
+    ("line_height", 8),
+    ("font_family", 24),
+    ("font_features", 8),
+    ("font_fallbacks", 8),
+    ("color", 20),
+    ("background_color", 20),
+    ("underline", 28),
+    ("font_style", 1),
+    ("white_space", 1),
+    ("text_align", 1),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DivLayoutInfo {
     pub div_size: usize,
@@ -53,6 +71,8 @@ pub struct DivLayoutInfo {
     pub div_children_offset: usize,
     pub div_children_tag_offset: usize,
     pub interactivity_style_ptr_offset: usize,
+    pub drawable_div_inner_offset: usize,
+    pub any_element_drop_rva: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,18 +125,18 @@ fn reg_slot(reg: Register) -> Option<usize> {
     }
 }
 
-pub fn recover_style_offset_map(
+fn extract_debug_struct_fields(
     pe: &PeImage,
-    style_debug_fmt_rva: u32,
+    debug_fmt_rva: u32,
     struct_size: usize,
-    interactivity_style_ptr_offset: usize,
-) -> Result<StyleOffsetMap, HooksError> {
+    label: &str,
+) -> Result<BTreeMap<String, usize>, HooksError> {
     let func = pe
-        .find_function(style_debug_fmt_rva)
-        .ok_or_else(|| HooksError::StyleRecovery("StyleRefinement::fmt not in .pdata".to_owned()))?;
+        .find_function(debug_fmt_rva)
+        .ok_or_else(|| HooksError::StyleRecovery(format!("{label} not in .pdata")))?;
     let code = pe
         .function_bytes(func)
-        .ok_or_else(|| HooksError::StyleRecovery("failed to read StyleRefinement::fmt".to_owned()))?;
+        .ok_or_else(|| HooksError::StyleRecovery(format!("failed to read {label}")))?;
 
     let mut decoder = Decoder::with_ip(64, code, func.begin_rva as u64, DecoderOptions::NONE);
     let mut instrs = Vec::with_capacity(code.len() / 3);
@@ -286,10 +306,22 @@ pub fn recover_style_offset_map(
         }
     }
 
+    Ok(fields)
+}
+
+pub fn recover_style_offset_map(
+    pe: &PeImage,
+    style_debug_fmt_rva: u32,
+    struct_size: usize,
+    interactivity_style_ptr_offset: usize,
+) -> Result<StyleOffsetMap, HooksError> {
+    let fields = extract_debug_struct_fields(pe, style_debug_fmt_rva, struct_size, "StyleRefinement::fmt")?;
     let map = StyleOffsetMap {
         struct_size,
         interactivity_style_ptr_offset,
         fields,
+        text_struct_size: 0,
+        text_fields: BTreeMap::new(),
     };
 
     if !map.validate_bounds() {
@@ -310,6 +342,56 @@ pub fn recover_style_offset_map(
         }
     }
     Ok(map)
+}
+
+pub fn recover_text_style_offset_map(
+    pe: &PeImage,
+    text_debug_fmt_rva: u32,
+    style_map: &mut StyleOffsetMap,
+) -> Result<(), HooksError> {
+    let text_base = style_map.field("text").unwrap_or(0);
+    let next_off = style_map
+        .fields
+        .values()
+        .copied()
+        .filter(|&off| off > text_base)
+        .min()
+        .unwrap_or(208);
+    let text_struct_size = next_off.saturating_sub(text_base);
+    if !(128..=512).contains(&text_struct_size) {
+        return Err(HooksError::StyleRecovery(
+            "unexpected TextStyleRefinement struct size".to_owned(),
+        ));
+    }
+    let text_fields =
+        extract_debug_struct_fields(pe, text_debug_fmt_rva, text_struct_size, "TextStyleRefinement::fmt")?;
+    style_map.text_struct_size = text_struct_size;
+    style_map.text_fields = text_fields;
+
+    if !style_map.validate_text_bounds() {
+        style_map.text_struct_size = 0;
+        style_map.text_fields.clear();
+        return Err(HooksError::StyleRecovery(
+            "recovered TextStyleRefinement failed bounds invariant".to_owned(),
+        ));
+    }
+    if !style_map.validate_text_non_overlapping(REQUIRED_TEXT_FIELD_SIZES) {
+        style_map.text_struct_size = 0;
+        style_map.text_fields.clear();
+        return Err(HooksError::StyleRecovery(
+            "recovered TextStyleRefinement failed non-overlapping field invariant".to_owned(),
+        ));
+    }
+    for required in ["color", "font_size", "line_height", "font_weight", "font_family"] {
+        if !style_map.text_fields.contains_key(required) {
+            style_map.text_struct_size = 0;
+            style_map.text_fields.clear();
+            return Err(HooksError::StyleRecovery(format!(
+                "missing required TextStyleRefinement field: {required}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn find_recent_self_add(
@@ -353,25 +435,39 @@ pub fn recover_div_layout(
     let mut div_size = 136usize;
     let mut div_children_offset = None;
     let mut div_children_tag_offset = None;
+    let mut any_element_drop_rva = None;
+    let mut drawable_div_size = None;
 
     if let Some(into_any_fn) = pe.find_function(div_into_any_rva) {
         if let Some(into_bytes) = pe.function_bytes(into_any_fn) {
             let mut dec = Decoder::with_ip(64, into_bytes, into_any_fn.begin_rva as u64, DecoderOptions::NONE);
             let mut callees = Vec::new();
+            let rdata_start = pe.rdata.virtual_address;
+            let rdata_end = rdata_start.saturating_add(pe.rdata.virtual_size);
             while dec.can_decode() {
                 let instr = dec.decode();
                 if instr.mnemonic() == Mnemonic::Call && instr.op0_kind() == OpKind::NearBranch64 {
                     callees.push(instr.near_branch64() as u32);
+                } else if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
+                    let vt = instr.ip_rel_memory_address() as u32;
+                    if vt >= rdata_start && vt < rdata_end {
+                        let sz = pe.read_u64_rva(vt + 0x08).unwrap_or(0);
+                        let align = pe.read_u64_rva(vt + 0x10).unwrap_or(0);
+                        if (192..=512).contains(&sz) && align == 8 {
+                            drawable_div_size = Some(sz as usize);
+                        }
+                    }
                 }
             }
             for callee in callees {
-                if let Some((data_off, tag_off, dealloc_sz)) =
+                if let Some((data_off, tag_off, dealloc_sz, elem_drop_rva)) =
                     inspect_div_drop_callee(pe, callee, tracking_dealloc_rva)
                 {
                     if dealloc_sz == interactivity_size {
                         div_children_offset = Some(data_off);
                         div_children_tag_offset = Some(tag_off);
                         div_size = tag_off + 8;
+                        any_element_drop_rva = elem_drop_rva;
                         break;
                     }
                 }
@@ -395,12 +491,19 @@ pub fn recover_div_layout(
         ));
     }
 
+    let drawable_div_inner_offset = drawable_div_size
+        .and_then(|total| total.checked_sub(div_size))
+        .filter(|&off| (64..=256).contains(&off))
+        .unwrap_or(div_size);
+
     Ok(DivLayoutInfo {
         div_size,
         interactivity_size,
         div_children_offset,
         div_children_tag_offset,
         interactivity_style_ptr_offset,
+        drawable_div_inner_offset,
+        any_element_drop_rva,
     })
 }
 
@@ -434,11 +537,76 @@ pub fn extract_alloc_size_in_fn(pe: &PeImage, fn_rva: u32, alloc_rva: u32) -> Op
     None
 }
 
+fn is_any_element_drop_fn(pe: &PeImage, fn_rva: u32, tracking_dealloc_rva: u32) -> bool {
+    let Some(func) = pe.find_function(fn_rva) else {
+        return false;
+    };
+    if !(120..=320).contains(&func.len()) {
+        return false;
+    }
+    let Some(code) = pe.function_bytes(func) else {
+        return false;
+    };
+    let dec = Decoder::with_ip(64, code, func.begin_rva as u64, DecoderOptions::NONE);
+    let mut saw_stride_32 = false;
+    let mut saw_arena_dealloc = false;
+    let mut saw_test_rdx = false;
+    let mut last_rdx_imm: Option<u64> = None;
+    for (idx, instr) in dec.into_iter().enumerate() {
+        if idx < 12
+            && instr.mnemonic() == Mnemonic::Test
+            && instr.op0_kind() == OpKind::Register
+            && instr.op1_kind() == OpKind::Register
+            && reg_slot(instr.op0_register()) == Some(2)
+            && reg_slot(instr.op1_register()) == Some(2)
+        {
+            saw_test_rdx = true;
+        }
+        match instr.mnemonic() {
+            Mnemonic::Add => {
+                if instr.op0_kind() == OpKind::Register
+                    && matches!(
+                        instr.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32
+                    )
+                    && instr.immediate(1) == 0x20
+                {
+                    saw_stride_32 = true;
+                }
+            }
+            Mnemonic::Mov => {
+                if instr.op0_kind() == OpKind::Register
+                    && reg_slot(instr.op0_register()) == Some(2)
+                    && matches!(
+                        instr.op1_kind(),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                    )
+                {
+                    last_rdx_imm = Some(instr.immediate(1));
+                }
+            }
+            Mnemonic::Call => {
+                if instr.op0_kind() == OpKind::NearBranch64
+                    && (instr.near_branch64() as u32) == tracking_dealloc_rva
+                    && last_rdx_imm == Some(0x70)
+                {
+                    saw_arena_dealloc = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_test_rdx && saw_stride_32 && saw_arena_dealloc
+}
+
 pub(crate) fn inspect_div_drop_callee(
     pe: &PeImage,
     fn_rva: u32,
     tracking_dealloc_rva: u32,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, usize, Option<u32>)> {
     let func = pe.find_function(fn_rva)?;
     if func.len() < 120 || func.len() > 2048 {
         return None;
@@ -448,6 +616,7 @@ pub(crate) fn inspect_div_drop_callee(
     let mut tag_off: Option<usize> = None;
     let mut data_off: Option<usize> = None;
     let mut dealloc_size: Option<usize> = None;
+    let mut elem_drop_rva: Option<u32> = None;
     let mut last_rdx_imm: Option<u64> = None;
     let mut last_tag_reg: Option<usize> = None;
 
@@ -499,20 +668,25 @@ pub(crate) fn inspect_div_drop_callee(
                 }
             }
             Mnemonic::Call => {
-                if instr.op0_kind() == OpKind::NearBranch64
-                    && (instr.near_branch64() as u32) == tracking_dealloc_rva
-                {
-                    if let Some(sz) = last_rdx_imm {
-                        if (1000..=2048).contains(&sz) {
-                            dealloc_size = Some(sz as usize);
+                if instr.op0_kind() == OpKind::NearBranch64 {
+                    let callee = instr.near_branch64() as u32;
+                    if callee == tracking_dealloc_rva {
+                        if let Some(sz) = last_rdx_imm {
+                            if (1000..=2048).contains(&sz) {
+                                dealloc_size = Some(sz as usize);
+                            }
                         }
+                    } else if elem_drop_rva.is_none()
+                        && is_any_element_drop_fn(pe, callee, tracking_dealloc_rva)
+                    {
+                        elem_drop_rva = Some(callee);
                     }
                 }
             }
             _ => {}
         }
     }
-    Some((data_off?, tag_off?, dealloc_size?))
+    Some((data_off?, tag_off?, dealloc_size?, elem_drop_rva))
 }
 
 pub fn extract_interactivity_style_offset(pe: &PeImage, fn_rva: u32) -> Option<usize> {

@@ -22,6 +22,7 @@ import type {
   ModalSize,
   ModalSpec,
   NoticeLevel,
+  PluginSettingDef,
   PluginSettingsSectionSpec,
   PresenceRecord,
   RawSunriseHost,
@@ -36,6 +37,7 @@ import type {
   SlotStatus,
   Snowflake,
   StyleLayer,
+  TemplateChildSpec,
   TemplateDef,
   TemplateExpr,
   TypingRecord,
@@ -136,6 +138,8 @@ export interface MountTemplateInput {
   classes?: string[];
   style?: VNodeStyle;
   onClick?: HandlerId | ((event: UiEvent) => void);
+  children?: TemplateChildSpec[];
+  intrinsicSize?: IntrinsicSize | null;
 }
 
 export interface SlotsClient {
@@ -146,7 +150,7 @@ export interface SlotsClient {
     opts?: { intrinsicSize?: IntrinsicSize; scrollPolicy?: ScrollPolicy },
   ): () => void;
   mountTemplate(slotId: SlotId, def: MountTemplateInput): () => void;
-  unmount(slotId: SlotId): void;
+  unmount(slotId: SlotId, targetId?: Snowflake | number): void;
   status(slotId: SlotId): SlotStatus;
   onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
 }
@@ -272,6 +276,7 @@ export interface GuiClient {
   unmountChatbarButton(buttonId: string): void;
   addContextMenuItem(opts: ContextMenuItemOptions): void;
   registerSettingsSection(opts: SettingsSectionOptions): void;
+  registerSettingsSchema?(defs: PluginSettingDef[]): void;
   openModal(opts: OpenModalOptions): () => void;
   closeModal(modalId?: string): void;
   setSilentTyping(enabled: boolean): void;
@@ -297,6 +302,7 @@ export interface SunriseClient {
   keybinds: KeybindsClient;
   rpc: RpcClient;
   notices: NoticesClient;
+  registerSettingsSchema?(defs: PluginSettingDef[]): void;
 }
 
 function normalizeOutcome(result: GatewayInterceptOutcome | Record<string, any> | void | null): string | null {
@@ -431,9 +437,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
           callback(event);
         });
       }
+      const sf = toSnowflake(targetId);
       const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
-      host.slots.mount(slotId, toSnowflake(targetId), JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
-      return () => host.slots.unmount(slotId);
+      host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
+      return () => host.slots.unmount(slotId, sf);
     },
     mountTemplate(slotId, def) {
       const host = resolveHost();
@@ -457,11 +464,14 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         classes: def.classes ?? [],
         style: normalizeStyle(def.style),
         on_click: onClickId,
+        children: def.children ?? [],
+        intrinsic_size: def.intrinsicSize ?? null,
       };
       host.slots.mountTemplate(JSON.stringify(template));
       return () => host.slots.unmount(slotId);
     },
-    unmount: (slotId) => resolveHost().slots.unmount(slotId),
+    unmount: (slotId, targetId) =>
+      resolveHost().slots.unmount(slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
     status: (slotId) => resolveHost().slots.status(slotId),
     onEvent(handlerId, handler) {
       resolveHost().slots.onEvent(handlerId, (eventJson) => {
@@ -716,6 +726,15 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       };
       host.gui?.registerSettingsSection(JSON.stringify(spec));
     },
+    registerSettingsSchema(defs) {
+      const host = resolveHost();
+      const json = JSON.stringify(defs);
+      if (host.settings?.registerSchema) {
+        host.settings.registerSchema(json);
+      } else {
+        host.gui?.registerSettingsSchema?.(json);
+      }
+    },
     openModal(opts) {
       const host = resolveHost();
       const bodyFlat = bindTreeHandlers(host, opts.body, 1);
@@ -853,5 +872,14 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     keybinds,
     rpc,
     notices,
+    registerSettingsSchema(defs) {
+      const host = resolveHost();
+      const json = JSON.stringify(defs);
+      if (host.settings?.registerSchema) {
+        host.settings.registerSchema(json);
+      } else {
+        host.gui?.registerSettingsSchema?.(json);
+      }
+    },
   };
 }

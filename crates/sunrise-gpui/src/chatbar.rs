@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicI16, AtomicPtr, AtomicU8, AtomicU16, A
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use sunrise_abi::{
-    ChatbarAnchor, ColorValue, Edges, FlexDir, HandlerId, StyleProps, UiNode, WidgetType,
+    AlignValue, ChatbarAnchor, DisplayValue, Edges, FlexDir, HandlerId, JustifyValue, LengthValue,
+    StyleProps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
 };
 
 use crate::animations::Spring1D;
@@ -14,13 +15,16 @@ use crate::assets::{
     resolve_rotated_svg_asset,
 };
 use crate::native_settings::invalidate_phoenix_window;
-use crate::seams::{global_seam_coordinator, srgba_to_hsla};
-use crate::splicer::{
-    CURSOR_STYLE_POINTING_HAND, PHOENIX_DIV_SIZE, PhoenixAnyElement, STYLE_ALIGN_ITEMS_OFFSET,
-    STYLE_DISPLAY_OFFSET, STYLE_FLEX_DIR_OFFSET, STYLE_HEIGHT_OFFSET,
-    STYLE_JUSTIFY_CONTENT_OFFSET, STYLE_MOUSE_CURSOR_OFFSET, STYLE_WIDTH_OFFSET,
-    global_materializer, push_child_into_phoenix_div, style_props_to_patches,
+use crate::redraw::{
+    RedrawSurface, is_window_redraw_installed, record_surface_view, redraw_surface,
+    request_next_frame,
 };
+use crate::seams::{StyleExtraPatch, global_seam_coordinator, srgba_to_hsla};
+use crate::splicer::{
+    CURSOR_STYLE_POINTING_HAND, PHOENIX_DIV_SIZE, PhoenixAnyElement, global_materializer,
+    patch_div_style_with, push_child_into_phoenix_div,
+};
+use crate::theme_tokens::{ColorToken, live_interactive_text_default_rgb_from_palette};
 
 pub const ICON_EYE: u16 = 287;
 pub const ICON_EYE_SLASH: u16 = 290;
@@ -216,7 +220,7 @@ impl ChatbarButtonAnimState {
         };
         let angle_deg = self.current_angle_deg();
         let angle_deg_quantized = quantize_svg_angle_deg(angle_deg);
-        let rest_rgb = crate::native_settings::live_interactive_text_default_rgb()
+        let rest_rgb = live_interactive_text_default_rgb_from_palette()
             .unwrap_or(COMPOSER_ICON_RESTING_RGB);
         let hi = self.hover_bg.max(self.click_flash).clamp(0.0, 1.0);
         let icon_rgba = [
@@ -326,46 +330,16 @@ pub fn set_chatbar_hovered_button(button_id: Option<&str>) -> bool {
     anim_store().lock().apply_hovered(button_id)
 }
 
-pub fn sync_chatbar_hover_from_hit_test(
-    logical_x: f32,
-    logical_y: f32,
-    fallback_xy: Option<(f32, f32)>,
-) -> (bool, bool) {
-    if !are_chatbar_buttons_active() {
-        let changed = set_chatbar_hovered_button(None);
-        return (changed, false);
+/// Returns whether the hovered button changed and whether one is hovered now.
+pub fn sync_chatbar_hover_from_hit_test(logical_x: f32, logical_y: f32) -> (bool, bool) {
+    if !are_chatbar_buttons_active()
+        || crate::native_settings::is_sunrise_settings_page_active()
+    {
+        return (set_chatbar_hovered_button(None), false);
     }
-    if !CHATBAR_ANY_HOVERED.load(Ordering::Relaxed) {
-        let hit = crate::prepaint::hit_test_chatbar_hover_changed(logical_x, logical_y, None)
-            .or_else(|| {
-                fallback_xy.and_then(|(fx, fy)| {
-                    crate::prepaint::hit_test_chatbar_hover_changed(fx, fy, None)
-                })
-            });
-        let Some(next) = hit else {
-            return (false, false);
-        };
-        let changed = anim_store().lock().apply_hovered(next.as_deref());
-        return (changed, next.is_some());
-    }
-    let mut guard = anim_store().lock();
-    let cur = guard.hovered_id.as_deref();
-    let matched = crate::prepaint::hit_test_chatbar_hover_changed(logical_x, logical_y, cur);
-    let next_change = match matched {
-        Some(None) => {
-            if let Some((fx, fy)) = fallback_xy {
-                crate::prepaint::hit_test_chatbar_hover_changed(fx, fy, cur)
-            } else {
-                Some(None)
-            }
-        }
-        other => other,
-    };
-    let Some(next) = next_change else {
-        return (false, guard.hovered_id.is_some());
-    };
-    let changed = guard.apply_hovered(next.as_deref());
-    (changed, guard.hovered_id.is_some())
+    let hit = crate::prepaint::hit_test_chatbar_button(logical_x, logical_y);
+    let changed = set_chatbar_hovered_button(hit.as_deref());
+    (changed, hit.is_some())
 }
 
 pub fn trigger_chatbar_click_animation(button_id: &str) {
@@ -484,14 +458,27 @@ pub unsafe extern "C" fn sunrise_chatbar_button_on_click(
     let clicked = global_chatbar_registry()
         .and_then(|reg| reg.button_at_slot(slot_idx));
     if let Some(btn) = clicked {
-        CHATBAR_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
-        trigger_chatbar_click_animation(&btn.id);
+        run_chatbar_button(&btn);
+    }
+}
+
+fn run_chatbar_button(btn: &ChatbarButtonSpec) {
+    CHATBAR_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    trigger_chatbar_click_animation(&btn.id);
+    let callback = CHATBAR_CLICK_CALLBACK.lock().clone();
+    if let Some(cb) = callback {
+        cb(&btn.id, btn.handler_id);
+    }
+    redraw_chatbar();
+}
+
+/// The composer steps the button animations while it renders and keeps itself rendering until
+/// they settle. Builds where that is not available run them from a timer instead.
+pub fn redraw_chatbar() {
+    if is_window_redraw_installed() {
+        redraw_surface(RedrawSurface::Chatbar);
+    } else {
         crate::wndproc::request_chatbar_anim_timer_start();
-        if let Some(cb_lock) = CHATBAR_CLICK_CALLBACK.get() {
-            if let Some(cb) = cb_lock.lock().as_ref() {
-                cb(&btn.id, btn.handler_id);
-            }
-        }
         invalidate_phoenix_window();
     }
 }
@@ -579,9 +566,8 @@ impl ChatbarButtonSpec {
 static GLOBAL_CHATBAR_REGISTRY: OnceLock<Arc<ChatbarButtonRegistry>> = OnceLock::new();
 static CHATBAR_BUTTONS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHATBAR_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
-static CHATBAR_CLICK_CALLBACK: OnceLock<
-    Mutex<Option<Box<dyn Fn(&str, Option<HandlerId>) + Send + Sync>>>,
-> = OnceLock::new();
+type ChatbarClickCallback = Arc<dyn Fn(&str, Option<HandlerId>) + Send + Sync>;
+static CHATBAR_CLICK_CALLBACK: Mutex<Option<ChatbarClickCallback>> = Mutex::new(None);
 
 pub struct ChatbarButtonRegistry {
     buttons: RwLock<Vec<ChatbarButtonSpec>>,
@@ -718,8 +704,7 @@ pub fn chatbar_click_count() -> u64 {
 pub fn register_chatbar_click_callback(
     cb: impl Fn(&str, Option<HandlerId>) + Send + Sync + 'static,
 ) {
-    let cell = CHATBAR_CLICK_CALLBACK.get_or_init(|| Mutex::new(None));
-    *cell.lock() = Some(Box::new(cb));
+    *CHATBAR_CLICK_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
 pub fn composer_gift_hook_target() -> *const c_void {
@@ -783,28 +768,20 @@ pub fn trigger_chatbar_button_click(button_id: &str) -> bool {
     let Some(btn) = found else {
         return false;
     };
-    CHATBAR_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    trigger_chatbar_click_animation(&btn.id);
-    crate::wndproc::request_chatbar_anim_timer_start();
-    if let Some(cb_lock) = CHATBAR_CLICK_CALLBACK.get() {
-        if let Some(cb) = cb_lock.lock().as_ref() {
-            cb(&btn.id, btn.handler_id);
-        }
-    }
-    invalidate_phoenix_window();
+    run_chatbar_button(&btn);
     true
 }
 
 fn build_chatbar_button_node(btn: &ChatbarButtonSpec, node_id: u32) -> UiNode {
     let bg = if btn.active {
-        ColorValue::Rgba(88, 101, 242, 72)
+        ColorToken::BadgeBg.to_color_value()
     } else {
-        ColorValue::Rgba(56, 58, 64, 180)
+        ColorToken::SurfaceHover.to_color_value()
     };
     let fg = if btn.active {
-        ColorValue::Rgba(242, 243, 245, 255)
+        ColorToken::TextPrimary.to_color_value()
     } else {
-        ColorValue::Rgba(181, 186, 193, 255)
+        ColorToken::TextSecondary.to_color_value()
     };
     UiNode {
         id: node_id,
@@ -825,9 +802,15 @@ fn build_chatbar_button_node(btn: &ChatbarButtonSpec, node_id: u32) -> UiNode {
             ..Default::default()
         },
         classes: vec![format!("sunrise-chatbar-{}", btn.id)],
+        tooltip: if btn.tooltip.is_empty() {
+            None
+        } else {
+            Some(btn.tooltip.clone())
+        },
         on_click: btn.handler_id,
         on_change: None,
         children: Vec::new(),
+        ..UiNode::default()
     }
 }
 
@@ -900,52 +883,55 @@ unsafe fn build_native_icon_chatbar_button(
     let mut btn_div = [0u8; PHOENIX_DIV_SIZE];
     host.gpui_div_new(&mut btn_div);
     host.gpui_div_set_id_str(&mut btn_div, &elem_id);
-
-    let inter_ptr = unsafe { *(btn_div.as_ptr().add(8) as *const *mut u8) };
-    if (inter_ptr as usize) >= 0x10000 {
-        let style_ptr =
-            unsafe { *(inter_ptr.add(host.interactivity_style_ptr_offset()) as *const *mut u8) };
-        if (style_ptr as usize) >= 0x10000 {
-            let pill_bg = if visual.pill_alpha_u8 > 0 {
-                Some(ColorValue::Rgba(
-                    COMPOSER_HOVER_PILL_RGB[0],
-                    COMPOSER_HOVER_PILL_RGB[1],
-                    COMPOSER_HOVER_PILL_RGB[2],
-                    visual.pill_alpha_u8,
-                ))
-            } else {
-                None
-            };
-            let pad = ((COMPOSER_BUTTON_SIZE_PX - visual.icon_size_px) * 0.5).max(0.0);
-            let btn_style = StyleProps {
-                radius: Some(COMPOSER_BUTTON_RADIUS_PX),
-                bg: pill_bg,
-                padding: Some(Edges::all(pad)),
-                margin: Some(Edges {
-                    top: 0.0,
-                    right: 4.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                }),
-                ..Default::default()
-            };
-            let (taffy, visual_patch) = style_props_to_patches(&btn_style, &WidgetType::Row);
-            let style_slice = unsafe {
-                std::slice::from_raw_parts_mut(style_ptr, crate::seams::STYLE_REFINEMENT_SIZE)
-            };
-            let _ = patcher.patch_buffer(style_slice, &taffy, &visual_patch, tokens, true);
-            let len_bits = (COMPOSER_BUTTON_SIZE_PX.to_bits() as u64) << 32;
-            unsafe {
-                *(style_ptr.add(STYLE_WIDTH_OFFSET) as *mut u64) = len_bits;
-                *(style_ptr.add(STYLE_HEIGHT_OFFSET) as *mut u64) = len_bits;
-                *style_ptr.add(STYLE_DISPLAY_OFFSET) = 1u8;
-                *style_ptr.add(STYLE_FLEX_DIR_OFFSET) = 0u8;
-                *style_ptr.add(STYLE_ALIGN_ITEMS_OFFSET) = 4u8;
-                *style_ptr.add(STYLE_JUSTIFY_CONTENT_OFFSET) = 4u8;
-                *style_ptr.add(STYLE_MOUSE_CURSOR_OFFSET) = CURSOR_STYLE_POINTING_HAND;
-            }
-        }
+    if !btn.tooltip.is_empty() {
+        host.gpui_div_set_tooltip(&mut btn_div, &btn.tooltip);
     }
+
+    let pill_bg = if visual.pill_alpha_u8 > 0 {
+        Some(sunrise_abi::ColorValue::Rgba(
+            COMPOSER_HOVER_PILL_RGB[0],
+            COMPOSER_HOVER_PILL_RGB[1],
+            COMPOSER_HOVER_PILL_RGB[2],
+            visual.pill_alpha_u8,
+        ))
+    } else {
+        None
+    };
+    let pad = ((COMPOSER_BUTTON_SIZE_PX - visual.icon_size_px) * 0.5).max(0.0);
+    let btn_taffy = TaffyPatch {
+        display: Some(DisplayValue::Flex),
+        flex_direction: Some(FlexDir::Row),
+        align_items: Some(AlignValue::Center),
+        justify_content: Some(JustifyValue::Center),
+        width: Some(LengthValue::Px(COMPOSER_BUTTON_SIZE_PX)),
+        height: Some(LengthValue::Px(COMPOSER_BUTTON_SIZE_PX)),
+        padding: Some([Some(LengthValue::Px(pad)); 4]),
+        margin: Some([
+            Some(LengthValue::Px(0.0)),
+            Some(LengthValue::Px(4.0)),
+            Some(LengthValue::Px(0.0)),
+            Some(LengthValue::Px(0.0)),
+        ]),
+        ..Default::default()
+    };
+    let btn_visual = VisualStylePatch {
+        corner_radii: Some(Edges::all(COMPOSER_BUTTON_RADIUS_PX)),
+        background: pill_bg,
+        ..Default::default()
+    };
+    let btn_extra = StyleExtraPatch {
+        mouse_cursor: Some(CURSOR_STYLE_POINTING_HAND),
+        ..Default::default()
+    };
+    patch_div_style_with(
+        host,
+        &mut btn_div,
+        patcher,
+        tokens,
+        &btn_taffy,
+        &btn_visual,
+        Some(&btn_extra),
+    );
 
     if push_child_into_phoenix_div(host, &mut btn_div, icon_elem).is_err() {
         host.release_any_element(icon_elem);
@@ -966,6 +952,7 @@ unsafe fn splice_chatbar_buttons_around_any(
     out: *mut PhoenixAnyElement,
     require_valid_orig: bool,
     anchor_filter: Option<ChatbarAnchor>,
+    window: *mut c_void,
     app: *mut c_void,
 ) {
     if !CHATBAR_BUTTONS_ACTIVE.load(Ordering::Relaxed) || out.is_null() {
@@ -990,39 +977,42 @@ unsafe fn splice_chatbar_buttons_around_any(
     if buttons.is_empty() {
         return;
     }
+    crate::theme_tokens::sync_live_tokens_if_changed();
     let (Some(patcher), Some(tokens)) =
         (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
     else {
         return;
     };
 
+    if is_window_redraw_installed() {
+        record_surface_view(RedrawSurface::Chatbar, window);
+        if tick_chatbar_animations_now() {
+            request_next_frame(window);
+        }
+    }
+
     let host = mat.host().as_ref();
     let mut wrapper_div = [0u8; PHOENIX_DIV_SIZE];
     host.gpui_div_new(&mut wrapper_div);
     host.gpui_div_set_id_str(&mut wrapper_div, "sunrise-chatbar-strip");
 
-    let row_style = StyleProps {
-        direction: Some(FlexDir::Row),
-        gap: Some(2.0),
+    let row_taffy = TaffyPatch {
+        display: Some(DisplayValue::Flex),
+        flex_direction: Some(FlexDir::Row),
+        align_items: Some(AlignValue::Center),
+        gap_x: Some(LengthValue::Px(2.0)),
+        gap_y: Some(LengthValue::Px(2.0)),
         ..Default::default()
     };
-    let (taffy, visual) = style_props_to_patches(&row_style, &WidgetType::Row);
-    let inter_ptr = unsafe { *(wrapper_div.as_ptr().add(8) as *const *mut u8) };
-    if (inter_ptr as usize) >= 0x10000 {
-        let style_ptr = unsafe {
-            *(inter_ptr.add(host.interactivity_style_ptr_offset()) as *const *mut u8)
-        };
-        if (style_ptr as usize) >= 0x10000 {
-            let style_slice =
-                unsafe { std::slice::from_raw_parts_mut(style_ptr, crate::seams::STYLE_REFINEMENT_SIZE) };
-            let _ = patcher.patch_buffer(style_slice, &taffy, &visual, &tokens, true);
-            unsafe {
-                *style_ptr.add(STYLE_DISPLAY_OFFSET) = 1u8;
-                *style_ptr.add(STYLE_FLEX_DIR_OFFSET) = 0u8;
-                *style_ptr.add(STYLE_ALIGN_ITEMS_OFFSET) = 4u8;
-            }
-        }
-    }
+    patch_div_style_with(
+        host,
+        &mut wrapper_div,
+        &patcher,
+        &tokens,
+        &row_taffy,
+        &VisualStylePatch::default(),
+        None,
+    );
 
     let mut pushed_any = 0usize;
     for (idx, btn) in buttons.iter().enumerate() {
@@ -1094,7 +1084,7 @@ pub unsafe extern "C" fn sunrise_composer_gift_detour(
     };
     let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
     let _ = crate::native_settings::flush_pending_gpui_app_refresh(app_ptr);
-    unsafe { splice_chatbar_buttons_around_any(ret, true, Some(ChatbarAnchor::LeftOfGift), app_ptr) };
+    unsafe { splice_chatbar_buttons_around_any(ret, true, Some(ChatbarAnchor::LeftOfGift), window, app_ptr) };
     ret
 }
 
@@ -1118,7 +1108,7 @@ pub unsafe extern "C" fn sunrise_composer_apps_detour(
     } else {
         None
     };
-    unsafe { splice_chatbar_buttons_around_any(ret, false, filter, app_ptr) };
+    unsafe { splice_chatbar_buttons_around_any(ret, false, filter, window as *mut c_void, app_ptr) };
     ret
 }
 
@@ -1138,7 +1128,7 @@ pub unsafe extern "C" fn sunrise_composer_sticker_detour(
     };
     if !is_composer_gift_hook_installed() {
         let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
-        unsafe { splice_chatbar_buttons_around_any(ret, false, None, app_ptr) };
+        unsafe { splice_chatbar_buttons_around_any(ret, false, None, window as *mut c_void, app_ptr) };
     }
     ret
 }

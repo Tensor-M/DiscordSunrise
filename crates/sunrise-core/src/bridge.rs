@@ -9,11 +9,12 @@ use sunrise_abi::{
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
     GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector, GuildRecord,
     KeybindDef, LocatorTable, MemberRecord, MessageEdit, MessageRecord, MetaStore, ModalSpec,
-    NoticeRequest, PluginNotifier, PluginSettingsSectionSpec, PresenceRecord, ReadStateRecord,
-    RelationshipRecord, RestDispatcher, RestRequest, RestResponse, ShadowStoreReader,
-    ShadowStoreStats, SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake,
-    StorageProvider, StylesheetRegistry, SyntheticGatewayInjector, SyntheticReplayRequest,
-    TemplateDef, TypingRecord, UserRecord, VoiceStateRecord,
+    NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
+    ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
+    SettingOptionType, ShadowStoreReader, ShadowStoreStats, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
+    SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
+    SyntheticReplayRequest, TemplateDef, TypingRecord, UiNode, UiOp, UserRecord,
+    VoiceStateRecord,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -26,6 +27,7 @@ use sunrise_gpui::dom_mutations::{
     ElementSelector as GpuiElementSelector, GuiMutationOp as GpuiGuiMutationOp,
     GuiMutationRule as GpuiGuiMutationRule,
 };
+use sunrise_gpui::interaction::register_handler_owner;
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::slots::MapTemplateContext;
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
@@ -113,6 +115,7 @@ pub struct SunriseHostBridge {
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<PluginLogEntry>>,
     plugin_settings_sections: RwLock<Vec<PluginSettingsSectionSpec>>,
+    plugin_settings_schemas: DashMap<String, Vec<PluginSettingDef>>,
     plugin_svg_assets: RwLock<BTreeMap<String, Vec<String>>>,
 }
 
@@ -165,6 +168,7 @@ impl SunriseHostBridge {
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             plugin_settings_sections: RwLock::new(Vec::new()),
+            plugin_settings_schemas: DashMap::new(),
             plugin_svg_assets: RwLock::new(BTreeMap::new()),
         })
     }
@@ -358,6 +362,23 @@ impl SunriseHostBridge {
         self.plugin_settings_sections.read().clone()
     }
 
+    pub fn plugin_settings_schemas(&self, plugin_id: &str) -> Option<Vec<PluginSettingDef>> {
+        self.plugin_settings_schemas
+            .get(plugin_id)
+            .map(|r| r.value().clone())
+    }
+
+    fn register_node_owners(plugin_id: &str, nodes: &[UiNode]) {
+        for node in nodes {
+            if let Some(hid) = node.on_click {
+                register_handler_owner(hid, plugin_id);
+            }
+            if let Some(hid) = node.on_change {
+                register_handler_owner(hid, plugin_id);
+            }
+        }
+    }
+
     pub fn plugin_svg_assets(&self) -> BTreeMap<String, Vec<String>> {
         self.plugin_svg_assets.read().clone()
     }
@@ -485,15 +506,38 @@ impl MetaStore for SunriseHostBridge {
 
 impl SlotCommitSink for SunriseHostBridge {
     fn commit_slot_batch(&self, batch: SlotCommitBatch) -> Result<(), BridgeError> {
+        for op in &batch.ops {
+            match op {
+                UiOp::ReplaceTree { nodes, .. } => {
+                    Self::register_node_owners(&batch.plugin_id, nodes);
+                }
+                UiOp::UpsertNode(node) => {
+                    Self::register_node_owners(&batch.plugin_id, std::slice::from_ref(node));
+                }
+                UiOp::RemoveNode(_) | UiOp::PatchStyle { .. } | UiOp::SetChildren { .. } => {}
+            }
+        }
         self.gpui.commit_slot_batch(batch)
     }
 
     fn mount_template(&self, template: TemplateDef) -> Result<(), BridgeError> {
+        if let Some(hid) = template.on_click {
+            register_handler_owner(hid, &template.plugin_id);
+        }
         self.gpui.mount_template(template)
     }
 
     fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.gpui.unmount_plugin_slots(plugin_id)
+    }
+
+    fn unmount_slot_target(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Option<Snowflake>,
+    ) -> Result<(), BridgeError> {
+        self.gpui.unmount_slot_target(plugin_id, slot_id, target_id)
     }
 
     fn slot_status(&self, slot_id: &str) -> SlotStatus {
@@ -512,6 +556,7 @@ impl SlotCommitSink for SunriseHostBridge {
         };
         let op = match rule.action {
             GuiMutationAction::Prepend { root, nodes } => {
+                Self::register_node_owners(&rule.plugin_id, &nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument("prepend rule requires at least one node".to_owned())
                 })?;
@@ -521,6 +566,7 @@ impl SlotCommitSink for SunriseHostBridge {
                 }
             }
             GuiMutationAction::Append { root, nodes } => {
+                Self::register_node_owners(&rule.plugin_id, &nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument("append rule requires at least one node".to_owned())
                 })?;
@@ -530,6 +576,7 @@ impl SlotCommitSink for SunriseHostBridge {
                 }
             }
             GuiMutationAction::ReplaceChildren { root, nodes } => {
+                Self::register_node_owners(&rule.plugin_id, &nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument(
                         "replaceChildren rule requires at least one node".to_owned(),
@@ -600,6 +647,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_chatbar_button(&self, spec: ChatbarButtonSpec) -> Result<(), BridgeError> {
+        register_handler_owner(spec.handler_id, &spec.plugin_id);
         let label = spec
             .tooltip
             .split(':')
@@ -647,6 +695,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn add_context_menu_item(&self, spec: ContextMenuItemSpec) -> Result<(), BridgeError> {
+        register_handler_owner(spec.handler_id, &spec.plugin_id);
         self.gpui
             .splicer
             .register_context_menu_item(GpuiContextMenuItem {
@@ -665,6 +714,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn register_settings_section(&self, spec: PluginSettingsSectionSpec) -> Result<(), BridgeError> {
+        Self::register_node_owners(&spec.plugin_id, &spec.nodes);
         let mut guard = self.plugin_settings_sections.write();
         guard.retain(|s| !(s.plugin_id == spec.plugin_id && s.section_id == spec.section_id));
         guard.push(spec);
@@ -675,6 +725,35 @@ impl SlotCommitSink for SunriseHostBridge {
         self.plugin_settings_sections
             .write()
             .retain(|s| s.plugin_id != plugin_id);
+        Ok(())
+    }
+
+    fn register_settings_schema(
+        &self,
+        plugin_id: &str,
+        defs: Vec<PluginSettingDef>,
+    ) -> Result<(), BridgeError> {
+        let mut defaults = BTreeMap::new();
+        // A button has no value, only something to do.
+        let with_value = defs
+            .iter()
+            .filter(|d| d.option_type != SettingOptionType::Button);
+        for def in with_value {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&def.default_json) {
+                defaults.insert(def.key.clone(), val);
+            }
+        }
+        let mut entry = self.plugin_settings.entry(plugin_id.to_owned()).or_default();
+        for (k, v) in defaults {
+            entry.entry(k).or_insert(v);
+        }
+        drop(entry);
+        self.plugin_settings_schemas.insert(plugin_id.to_owned(), defs);
+        Ok(())
+    }
+
+    fn clear_settings_schema(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.plugin_settings_schemas.remove(plugin_id);
         Ok(())
     }
 
@@ -694,6 +773,11 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn open_modal(&self, modal: ModalSpec) -> Result<(), BridgeError> {
+        Self::register_node_owners(&modal.plugin_id, &modal.body_nodes);
+        Self::register_node_owners(&modal.plugin_id, &modal.footer_nodes);
+        if let Some(hid) = modal.on_close {
+            register_handler_owner(hid, &modal.plugin_id);
+        }
         self.gpui.open_modal(modal)
     }
 

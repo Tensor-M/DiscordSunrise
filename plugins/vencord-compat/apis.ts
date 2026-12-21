@@ -2,19 +2,26 @@ import {
   createSunriseClient,
   ui,
   type ButtonProps,
+  type CheckboxProps,
   type CommandInvocation,
   type CommandOption,
   type CommandOptionType,
   type CommandResult,
   type IntrinsicSize,
+  type MarkdownProps,
   type NoticeLevel,
   type OpenModalOptions,
+  type ProgressProps,
+  type RadioProps,
   type ScrollPolicy,
   type SelectProps,
+  type SliderProps,
   type SlotId,
   type Snowflake,
+  type SpinnerProps,
   type StyleLayer,
   type SwitchProps,
+  type TabsProps,
   type TextInputProps,
   type VNode,
   type VNodeChild,
@@ -60,12 +67,13 @@ function slotRegistry(slotId: SlotId) {
       }
       return () => {
         entries.delete(id);
-        createSunriseClient().slots.unmount(slotId);
+        createSunriseClient().slots.unmount(slotId, opts?.targetId);
       };
     },
     remove(id: string) {
+      const prev = entries.get(id);
       entries.delete(id);
-      createSunriseClient().slots.unmount(slotId);
+      createSunriseClient().slots.unmount(slotId, prev?.targetId);
     },
     list() {
       return Array.from(entries.values());
@@ -166,9 +174,16 @@ export const Forms = {
     ui.card(props, ...children),
   FormDivider: () => ui.divider(),
   FormSwitch: (props: SwitchProps) => ui.switch(props),
+  FormCheckbox: (props: CheckboxProps) => ui.checkbox(props),
+  FormRadio: (props: RadioProps) => ui.radio(props),
   FormSelect: (props: SelectProps) => ui.select(props),
+  FormSlider: (props: SliderProps) => ui.slider(props),
   FormButton: (props: ButtonProps) => ui.button(props),
   FormTextInput: (props: TextInputProps) => ui.textInput(props),
+  FormTabs: (props: TabsProps) => ui.tabs(props),
+  FormProgress: (props: ProgressProps | number) => ui.progress(props),
+  FormSpinner: (props?: SpinnerProps | number) => ui.spinner(props),
+  FormMarkdown: (content: string, props?: MarkdownProps) => ui.markdown(content, props),
 };
 
 export const MessageDecorations = slotRegistry("message.time");

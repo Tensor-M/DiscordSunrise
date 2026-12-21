@@ -8,34 +8,40 @@ use sha2::{Digest, Sha256};
 use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
     CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
-    GLOBAL_GATEWAY_HASHMAP,
-    GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome, LocatorTable,
-    OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_INTERACTIVITY_SIZE, OFF_WINDOW_ELEM_HASH_STACK,
-    OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_LAYOUT_FRAME_STACK, RVA_A11Y_TREE_SNAPSHOT,
-    RVA_ANY_DIV_PREPAINT, RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT,
+    GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome,
+    LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
+    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_SIZE,
+    OFF_INTERACTIVITY_STYLE_PTR, OFF_INTERACTIVITY_TOOLTIP, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
+    OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
+    OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
+    OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
-    RVA_COMPOSER_STICKER,
-    RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN, RVA_DISCORD_BOUNDS_TREE,
-    RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B, RVA_DISCORD_DAMAGE_DIFF,
-    RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
-    RVA_ELEM_ID_GUARD_DROP, RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
+    RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
+    RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
+    RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
+    RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE, RVA_ELEM_ID_GUARD_DROP,
+    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
-    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
-    RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_MANA_SWITCH, RVA_MANA_TEXT,
-    RVA_MANA_THEME_UPDATE,
-    RVA_NATIVE_BADGE_A, RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID,
-    RVA_NODE_V_FLEX, RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC,
-    RVA_SETTINGS_PAGE_SECTION, RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD,
-    RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR,
-    RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
-    RVA_TAFFY_CACHE_STORE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
-    RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
-    RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
-    RVA_US_SIDEBAR_ROW_WRAP, SunriseCaps, SyntheticGatewayInjector,
-    SyntheticReplayRequest,
+    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
+    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
+    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
+    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
+    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
+    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
+    RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
+    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY, RVA_TAFFY_CACHE_STORE,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE,
+    RVA_TEXT_STYLE_DEBUG_FMT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT,
+    RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
+    RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
+    RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
+    SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -149,6 +155,18 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_COMPOSER_STICKER, 0x02f95750),
         (RVA_COMPOSER_GIFT_MOUNT_RENDER, 0x01889820),
         (RVA_HTTP_TYPING_POLL, 0x0c5a2390),
+        (RVA_TEXT_STYLE_DEBUG_FMT, 0x0cfe0970),
+        (RVA_MANA_PALETTE_GET_TOKEN, 0x0d3bdeff),
+        (RVA_ANY_ELEMENT_DROP, 0x0cebc140),
+        (RVA_WINDOW_REFRESH, 0x0b9755e0),
+        (RVA_WINDOW_NOTIFY_NEXT_FRAME, 0x0b83ba30),
+        (RVA_DIV_SET_TOOLTIP, 0x0b7ead10),
+        (RVA_MANA_CHECKBOX, 0x0b42fb30),
+        (RVA_MANA_RADIO, 0x0b427f90),
+        (RVA_LEY_PROGRESS_BAR, 0x0aa3f350),
+        (RVA_LEY_SPINNER, 0x0aa3ca20),
+        (RVA_LEY_TOOLTIP, 0x0aadc2b0),
+        (RVA_MANA_ICON, 0x0b2cbe00),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
@@ -188,6 +206,23 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_DIV_SIZE, 136),
         (OFF_INTERACTIVITY_SIZE, 1272),
         (OFF_DIV_CHILDREN, 64),
+        (OFF_STYLE_SIZE, 640),
+        (OFF_INTERACTIVITY_STYLE_PTR, 0x448),
+        (OFF_INTERACTIVITY_ELEMENT_ID, 0x3c8),
+        (OFF_INTERACTIVITY_TOOLTIP, 0xe8),
+        (OFF_DRAWABLE_DIV_INNER, 0x88),
+        (OFF_DRAWABLE_DIV_INTERACTIVITY, 0x90),
+        (OFF_WINDOW_INVALIDATOR, 0x3980),
+        (OFF_INVALIDATOR_DIRTY, 0x71),
+        (OFF_APP_WINDOWS, 0x108),
+        (OFF_WINDOW_VIEW_STACK_LEN, 0x2e40),
+        (OFF_WINDOW_CONTENT_MASK_LEN, 0x2e70),
+        (OFF_MANA_PALETTE_SIZE, 3012),
+        (OFF_MANA_SWITCH_DESC_SIZE, 48),
+        (OFF_MANA_CHECKBOX_DESC_SIZE, 48),
+        (OFF_MANA_RADIO_DESC_SIZE, 88),
+        (OFF_LEY_PROGRESS_BAR_DESC_SIZE, 192),
+        (OFF_LEY_SPINNER_DESC_SIZE, 144),
     ];
     assert_eq!(expected_offsets.len(), CANONICAL_OFFSET_KEYS.len());
     for &(key, want) in expected_offsets {
@@ -227,8 +262,21 @@ fn real_phoenix_binary_solver_full_verification() {
     assert_eq!(loc.style_map.field("position"), Some(629));
     assert_eq!(loc.style_map.field("display"), Some(631));
     assert_eq!(loc.style_map.field("flex_direction"), Some(632));
+    assert_eq!(loc.style_map.text_struct_size, 208);
+    assert!(loc.style_map.validate_text_bounds());
+    assert!(loc.style_map.text_fields.len() >= 14);
+    assert_eq!(loc.style_map.text_field("line_clamp"), Some(0));
+    assert_eq!(loc.style_map.text_field("text_overflow"), Some(0x10));
+    assert_eq!(loc.style_map.text_field("font_weight"), Some(0x30));
+    assert_eq!(loc.style_map.text_field("font_size"), Some(0x38));
+    assert_eq!(loc.style_map.text_field("strikethrough"), Some(0x40));
+    assert_eq!(loc.style_map.text_field("line_height"), Some(0x58));
+    assert_eq!(loc.style_map.text_field("font_family"), Some(0x60));
+    assert_eq!(loc.style_map.text_field("color"), Some(0x88));
+    assert_eq!(loc.style_map.text_field("background_color"), Some(0x9c));
+    assert_eq!(loc.style_map.text_field("underline"), Some(0xb0));
 
-    let expected_caps = SunriseCaps::tier0() | SunriseCaps::tier1() | SunriseCaps::tier2();
+    let expected_caps = SunriseCaps::all_verified();
     assert_eq!(loc.caps(), expected_caps);
 
     assert_eq!(cold.telemetry_choke_points.sentry_hook_minidump, Some(0x11ce9390));
@@ -247,10 +295,13 @@ fn real_phoenix_binary_solver_full_verification() {
     );
 
     eprintln!(
-        "Phoenix solver verified {}/{} RVAs, 3/3 globals, 6/6 offsets, {} StyleRefinement fields; cold={:.1} ms (fp={:.1}, reloc+str={:.1}, text={:.1}, graph={:.1}, style={:.1}), warm={:.2} ms",
+        "Phoenix solver verified {}/{} RVAs, 3/3 globals, {}/{} offsets, {} StyleRefinement fields, {} TextStyleRefinement fields; cold={:.1} ms (fp={:.1}, reloc+str={:.1}, text={:.1}, graph={:.1}, style={:.1}), warm={:.2} ms",
         expected_rvas.len(),
         CANONICAL_RVA_KEYS.len(),
+        expected_offsets.len(),
+        CANONICAL_OFFSET_KEYS.len(),
         loc.style_map.fields.len(),
+        loc.style_map.text_fields.len(),
         cold.timings.total_ms,
         cold.timings.fingerprint_ms,
         cold.timings.reloc_and_strings_ms,

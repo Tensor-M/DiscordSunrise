@@ -4,8 +4,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
-    A11yMeta, ColorValue, DisplayValue, FlexDir, LengthValue, LocatorTable, OverflowValue,
-    PositionValue, StyleOffsetMap, SunriseCaps, TaffyPatch, VisualStylePatch,
+    A11yMeta, AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
+    LocatorTable, OverflowValue, PositionValue, StyleOffsetMap, SunriseCaps, TaffyPatch,
+    VisualStylePatch,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -13,6 +14,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
 use crate::scope_tree::{PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree};
+pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
 pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
 pub type FnManaPalettePool = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
@@ -33,6 +35,7 @@ pub fn is_seam1_patch_active() -> bool {
 }
 
 pub const STYLE_REFINEMENT_SIZE: usize = 640;
+pub const MAX_STYLE_REFINEMENT_SIZE: usize = 2048;
 pub const INTERACTIVITY_STYLE_PTR_OFFSET: usize = 0x448;
 pub const MANA_PALETTE_STRUCT_SIZE: usize = 3012;
 pub const MANA_PALETTE_POOL_80_STRIDE: usize = 80;
@@ -57,171 +60,6 @@ pub type FnInvalidateViews = unsafe extern "C" fn(*mut u8);
 pub enum BoxModelOwner {
     Seam2StyleRefinement,
     Seam3TaffyEngine,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ManaThemeTokens {
-    pub background_primary: [u8; 4],
-    pub background_secondary: [u8; 4],
-    pub background_tertiary: [u8; 4],
-    pub text_normal: [u8; 4],
-    pub text_muted: [u8; 4],
-    pub brand_experiment: [u8; 4],
-    pub interactive_normal: [u8; 4],
-    pub interactive_hover: [u8; 4],
-    pub channeltextarea_background: [u8; 4],
-    pub status_positive: [u8; 4],
-    pub status_warning: [u8; 4],
-    pub status_danger: [u8; 4],
-    pub translucent_root_alpha: Option<f32>,
-    pub custom_overrides: BTreeMap<String, [u8; 4]>,
-}
-
-impl Default for ManaThemeTokens {
-    fn default() -> Self {
-        Self {
-            background_primary: [49, 51, 56, 255],
-            background_secondary: [43, 45, 49, 255],
-            background_tertiary: [30, 31, 34, 255],
-            text_normal: [242, 243, 245, 255],
-            text_muted: [148, 155, 164, 255],
-            brand_experiment: [88, 101, 242, 255],
-            interactive_normal: [181, 186, 193, 255],
-            interactive_hover: [219, 222, 225, 255],
-            channeltextarea_background: [56, 58, 64, 255],
-            status_positive: [35, 165, 90, 255],
-            status_warning: [240, 178, 50, 255],
-            status_danger: [218, 55, 60, 255],
-            translucent_root_alpha: None,
-            custom_overrides: BTreeMap::new(),
-        }
-    }
-}
-
-impl ManaThemeTokens {
-    pub fn apply_token_map(&mut self, tokens: &BTreeMap<String, String>) {
-        for (key, value) in tokens {
-            let Some(rgba) = parse_css_rgba_token(value) else {
-                continue;
-            };
-            let norm = key
-                .trim_start_matches("--")
-                .replace(['-', '.'], "_")
-                .to_ascii_lowercase();
-            match norm.as_str() {
-                "background_primary" | "bg_primary" => self.background_primary = rgba,
-                "background_secondary" | "bg_secondary" | "bg_secondary_alt" => {
-                    self.background_secondary = rgba
-                }
-                "background_tertiary" | "bg_tertiary" | "bg_floating" => {
-                    self.background_tertiary = rgba
-                }
-                "text_normal" | "text_primary" | "text_header_primary" => self.text_normal = rgba,
-                "text_muted" | "text_header_secondary" | "text_channels_default" => {
-                    self.text_muted = rgba
-                }
-                "brand_experiment" | "brand_500" | "brand_primary" | "accent" => {
-                    self.brand_experiment = rgba
-                }
-                "interactive_normal" => self.interactive_normal = rgba,
-                "interactive_hover" | "interactive_active" => self.interactive_hover = rgba,
-                "channeltextarea_background" | "bg_channel_textarea" | "bg_input" => {
-                    self.channeltextarea_background = rgba
-                }
-                "status_positive" | "text_positive" => self.status_positive = rgba,
-                "status_warning" | "text_warning" => self.status_warning = rgba,
-                "status_danger" | "text_danger" => self.status_danger = rgba,
-                _ => {
-                    self.custom_overrides.insert(norm, rgba);
-                }
-            }
-        }
-    }
-
-    pub fn resolve_color(&self, value: &ColorValue) -> Option<[u8; 4]> {
-        match value {
-            ColorValue::Rgba(r, g, b, a) => Some([*r, *g, *b, *a]),
-            ColorValue::Token(name) => {
-                let norm = name
-                    .trim_start_matches("--")
-                    .replace(['-', '.'], "_")
-                    .to_ascii_lowercase();
-                match norm.as_str() {
-                    "background_primary" | "bg_primary" => Some(self.background_primary),
-                    "background_secondary" | "bg_secondary" | "bg_secondary_alt" => {
-                        Some(self.background_secondary)
-                    }
-                    "background_tertiary" | "bg_tertiary" | "bg_floating" => {
-                        Some(self.background_tertiary)
-                    }
-                    "text_normal" | "text_primary" | "text_header_primary" => {
-                        Some(self.text_normal)
-                    }
-                    "text_muted" | "text_header_secondary" => Some(self.text_muted),
-                    "brand_experiment" | "brand_primary" | "brand" => Some(self.brand_experiment),
-                    "interactive_normal" => Some(self.interactive_normal),
-                    "interactive_hover" | "interactive_active" => Some(self.interactive_hover),
-                    "channeltextarea_background" | "bg_channel_textarea" | "bg_input" => {
-                        Some(self.channeltextarea_background)
-                    }
-                    "status_positive" | "text_positive" => Some(self.status_positive),
-                    "status_warning" | "text_warning" => Some(self.status_warning),
-                    "status_danger" | "text_danger" => Some(self.status_danger),
-                    _ => self.custom_overrides.get(&norm).copied(),
-                }
-            }
-        }
-    }
-}
-
-pub fn parse_css_rgba_token(raw: &str) -> Option<[u8; 4]> {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some([r, g, b, 255])
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some([r, g, b, 255])
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some([r, g, b, a])
-            }
-            _ => None,
-        };
-    }
-    let inner = trimmed
-        .strip_prefix("rgba(")
-        .or_else(|| trimmed.strip_prefix("rgb("))
-        .and_then(|s| s.strip_suffix(')'))?;
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.len() < 3 {
-        return None;
-    }
-    let r = parts[0].parse::<f32>().ok()?.clamp(0.0, 255.0) as u8;
-    let g = parts[1].parse::<f32>().ok()?.clamp(0.0, 255.0) as u8;
-    let b = parts[2].parse::<f32>().ok()?.clamp(0.0, 255.0) as u8;
-    let a = if parts.len() >= 4 {
-        let af = parts[3].parse::<f32>().ok()?;
-        if af <= 1.0 {
-            (af.clamp(0.0, 1.0) * 255.0).round() as u8
-        } else {
-            af.clamp(0.0, 255.0) as u8
-        }
-    } else {
-        255
-    };
-    Some([r, g, b, a])
 }
 
 #[repr(C)]
@@ -333,8 +171,11 @@ pub fn srgba_to_hsla(rgba: [u8; 4]) -> [f32; 4] {
 
 pub fn canonical_phoenix_style_map() -> StyleOffsetMap {
     let mut fields = BTreeMap::new();
-    fields.insert("text_color".to_owned(), 136);
+    fields.insert("text".to_owned(), 0);
+    fields.insert("box_shadow".to_owned(), 208);
     fields.insert("aspect_ratio".to_owned(), 232);
+    fields.insert("flex_grow".to_owned(), 240);
+    fields.insert("flex_shrink".to_owned(), 248);
     fields.insert("opacity".to_owned(), 256);
     fields.insert("scrollbar_width".to_owned(), 264);
     fields.insert("border_widths".to_owned(), 272);
@@ -347,21 +188,45 @@ pub fn canonical_phoenix_style_map() -> StyleOffsetMap {
     fields.insert("min_size".to_owned(), 504);
     fields.insert("max_size".to_owned(), 520);
     fields.insert("margin".to_owned(), 536);
+    fields.insert("flex_basis".to_owned(), 568);
     fields.insert("border_color".to_owned(), 592);
     fields.insert("overflow".to_owned(), 624);
     fields.insert("visibility".to_owned(), 626);
     fields.insert("allow_concurrent_scroll".to_owned(), 627);
     fields.insert("restrict_scroll_to_axis".to_owned(), 628);
     fields.insert("position".to_owned(), 629);
+    fields.insert("flex_wrap".to_owned(), 630);
     fields.insert("display".to_owned(), 631);
     fields.insert("flex_direction".to_owned(), 632);
     fields.insert("align_items".to_owned(), 633);
+    fields.insert("align_self".to_owned(), 634);
+    fields.insert("align_content".to_owned(), 635);
     fields.insert("justify_content".to_owned(), 636);
     fields.insert("mouse_cursor".to_owned(), 637);
+
+    let mut text_fields = BTreeMap::new();
+    text_fields.insert("line_clamp".to_owned(), 0);
+    text_fields.insert("text_overflow".to_owned(), 16);
+    text_fields.insert("font_weight".to_owned(), 48);
+    text_fields.insert("font_size".to_owned(), 56);
+    text_fields.insert("strikethrough".to_owned(), 64);
+    text_fields.insert("line_height".to_owned(), 88);
+    text_fields.insert("font_family".to_owned(), 96);
+    text_fields.insert("font_features".to_owned(), 120);
+    text_fields.insert("font_fallbacks".to_owned(), 128);
+    text_fields.insert("color".to_owned(), 136);
+    text_fields.insert("background_color".to_owned(), 156);
+    text_fields.insert("underline".to_owned(), 176);
+    text_fields.insert("font_style".to_owned(), 204);
+    text_fields.insert("white_space".to_owned(), 205);
+    text_fields.insert("text_align".to_owned(), 206);
+
     StyleOffsetMap {
         struct_size: STYLE_REFINEMENT_SIZE,
         interactivity_style_ptr_offset: INTERACTIVITY_STYLE_PTR_OFFSET,
         fields,
+        text_struct_size: 208,
+        text_fields,
     }
 }
 
@@ -380,6 +245,31 @@ pub fn encode_gpui_length(value: LengthValue) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StyleExtraPatch {
+    pub flex_basis: Option<LengthValue>,
+    pub flex_wrap: Option<bool>,
+    /// Puts the first child at the far end of a row or column.
+    pub flex_reverse: bool,
+    pub mouse_cursor: Option<u8>,
+    pub border_widths_opt: Option<[Option<f32>; 4]>,
+    pub max_width_relative_one: bool,
+    pub clear_max_width: bool,
+    pub text_bg_color: Option<ColorValue>,
+    pub underline: bool,
+    pub strikethrough: bool,
+    /// Keeps the text on one line, however little room it has.
+    pub nowrap: bool,
+    /// Keeps the text on one line and ends it with an ellipsis if it does not fit.
+    pub truncate: bool,
+    /// Wraps the text over at most this many lines, then ends it with an ellipsis.
+    pub max_lines: Option<u32>,
+}
+
+const WHITE_SPACE_NOWRAP: u8 = 1;
+const FLEX_ROW_REVERSE: u8 = 2;
+const FLEX_COLUMN_REVERSE: u8 = 3;
+
 #[derive(Debug, Clone)]
 pub struct StyleRefinementPatcher {
     map: StyleOffsetMap,
@@ -388,20 +278,23 @@ pub struct StyleRefinementPatcher {
 
 impl StyleRefinementPatcher {
     pub fn from_map(map: StyleOffsetMap) -> Result<Self, GpuiError> {
-        if map.struct_size != STYLE_REFINEMENT_SIZE {
+        if map.struct_size == 0 || map.struct_size > MAX_STYLE_REFINEMENT_SIZE {
             return Err(GpuiError::InvalidStyleMap(format!(
-                "expected struct_size {}, got {}",
-                STYLE_REFINEMENT_SIZE, map.struct_size
+                "unexpected StyleRefinement struct_size {}, expected 1..={}",
+                map.struct_size, MAX_STYLE_REFINEMENT_SIZE
             )));
         }
         if !map.validate_bounds() {
             return Err(GpuiError::InvalidStyleMap(
-                "field offset out of 640-byte StyleRefinement bounds".to_owned(),
+                "field offset out of StyleRefinement bounds".to_owned(),
             ));
         }
         let non_overlap = map.validate_non_overlapping(&[
             ("background", 72),
             ("aspect_ratio", 8),
+            ("flex_grow", 8),
+            ("flex_shrink", 8),
+            ("flex_basis", 8),
             ("opacity", 8),
             ("scrollbar_width", 8),
             ("border_widths", 32),
@@ -417,13 +310,21 @@ impl StyleRefinementPatcher {
             ("overflow", 2),
             ("visibility", 1),
             ("position", 1),
+            ("flex_wrap", 1),
             ("display", 1),
             ("flex_direction", 1),
+            ("align_items", 1),
+            ("justify_content", 1),
             ("mouse_cursor", 1),
         ]);
         if !non_overlap {
             return Err(GpuiError::InvalidStyleMap(
                 "overlapping StyleRefinement fields detected".to_owned(),
+            ));
+        }
+        if map.text_struct_size > 0 && !map.validate_text_bounds() {
+            return Err(GpuiError::InvalidStyleMap(
+                "text field offset out of TextStyleRefinement bounds".to_owned(),
             ));
         }
         Ok(Self { map, valid: true })
@@ -437,8 +338,34 @@ impl StyleRefinementPatcher {
         self.valid
     }
 
+    pub fn struct_size(&self) -> usize {
+        self.map.struct_size
+    }
+
     pub fn map(&self) -> &StyleOffsetMap {
         &self.map
+    }
+
+    pub fn text_field_abs(&self, name: &str) -> Option<usize> {
+        let base = self.map.field("text").unwrap_or(0);
+        if let Some(rel) = self.map.text_field(name) {
+            return Some(base + rel);
+        }
+        match name {
+            "font_weight" => self.map.field("font_weight").or(Some(base + 0x30)),
+            "font_size" => self.map.field("font_size").or(Some(base + 0x38)),
+            "strikethrough" => self.map.field("strikethrough").or(Some(base + 0x40)),
+            "line_height" => self.map.field("line_height").or(Some(base + 0x58)),
+            "font_family" => self.map.field("font_family").or(Some(base + 0x60)),
+            "color" => self
+                .map
+                .field("text_color")
+                .or_else(|| self.map.field("color"))
+                .or(Some(base + 0x88)),
+            "background_color" => self.map.field("background_color").or(Some(base + 0x9C)),
+            "underline" => self.map.field("underline").or(Some(base + 0xB0)),
+            _ => None,
+        }
     }
 
     pub fn resolve_box_model_owner(&self, caps: SunriseCaps) -> BoxModelOwner {
@@ -504,18 +431,51 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(text_col) = &visual.text_color {
-            let text_off = self
-                .map
-                .field("text_color")
-                .or_else(|| self.map.field("color"))
-                .or_else(|| self.map.field("text").map(|t| t + 136));
-            if let (Some(off), Some(rgba)) = (text_off, tokens.resolve_color(text_col)) {
+            if let (Some(off), Some(rgba)) = (self.text_field_abs("color"), tokens.resolve_color(text_col)) {
                 if off + 20 <= buf.len() {
                     let hsla = srgba_to_hsla(rgba);
                     write_u32_le(buf, off, 1);
                     for (i, c) in hsla.iter().enumerate() {
                         write_f32_le(buf, off + 4 + i * 4, *c);
                     }
+                    writes += 1;
+                }
+            }
+        }
+
+        if let Some(fs) = visual.font_size {
+            if let Some(off) = self.text_field_abs("font_size") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, (fs.to_bits() as u64) << 32);
+                    writes += 1;
+                }
+            }
+        }
+
+        if let Some(fw) = visual.font_weight {
+            if let Some(off) = self.text_field_abs("font_weight") {
+                if off + 8 <= buf.len() {
+                    write_u32_le(buf, off, 1);
+                    write_f32_le(buf, off + 4, fw as f32);
+                    writes += 1;
+                }
+            }
+        }
+
+        if let Some(lh) = visual.line_height {
+            if let Some(off) = self.text_field_abs("line_height") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, (lh.to_bits() as u64) << 32);
+                    writes += 1;
+                }
+            }
+        }
+
+        if let Some(ref fam) = visual.font_family {
+            if let Some(off) = self.text_field_abs("font_family") {
+                if off + 24 <= buf.len() {
+                    let ss = crate::settings_shell::make_shared_string_24_static(fam);
+                    buf[off..off + 24].copy_from_slice(&ss);
                     writes += 1;
                 }
             }
@@ -626,6 +586,50 @@ impl StyleRefinementPatcher {
                 }
             }
 
+            if taffy.gap_x.is_some() || taffy.gap_y.is_some() {
+                if let Some(off) = self.map.field("gap") {
+                    writes += write_optional_size(buf, off, taffy.gap_x, taffy.gap_y);
+                }
+            }
+
+            if let Some(grow) = taffy.flex_grow {
+                if let Some(off) = self.map.field("flex_grow") {
+                    if off + 8 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        write_f32_le(buf, off + 4, grow);
+                        writes += 1;
+                    }
+                }
+            }
+
+            if let Some(shrink) = taffy.flex_shrink {
+                if let Some(off) = self.map.field("flex_shrink") {
+                    if off + 8 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        write_f32_le(buf, off + 4, shrink);
+                        writes += 1;
+                    }
+                }
+            }
+
+            if let Some(ai) = taffy.align_items {
+                if let Some(off) = self.map.field("align_items") {
+                    if off < buf.len() {
+                        buf[off] = encode_align(ai);
+                        writes += 1;
+                    }
+                }
+            }
+
+            if let Some(jc) = taffy.justify_content {
+                if let Some(off) = self.map.field("justify_content") {
+                    if off < buf.len() {
+                        buf[off] = encode_justify(jc);
+                        writes += 1;
+                    }
+                }
+            }
+
             if let Some(aspect) = taffy.aspect_ratio {
                 if let Some(off) = self.map.field("aspect_ratio") {
                     if off + 8 <= buf.len() {
@@ -683,6 +687,157 @@ impl StyleRefinementPatcher {
         }
 
         Ok(writes)
+    }
+
+    pub fn patch_buffer_extended(
+        &self,
+        buf: &mut [u8],
+        taffy: &TaffyPatch,
+        visual: &VisualStylePatch,
+        extra: &StyleExtraPatch,
+        tokens: &ManaThemeTokens,
+        apply_box_model: bool,
+    ) -> Result<usize, GpuiError> {
+        let mut writes = self.patch_buffer(buf, taffy, visual, tokens, apply_box_model)?;
+        if let Some(basis) = extra.flex_basis {
+            if let Some(off) = self.map.field("flex_basis") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, encode_gpui_length(basis));
+                    writes += 1;
+                }
+            }
+        }
+        if extra.flex_reverse {
+            if let Some(off) = self.map.field("flex_direction") {
+                buf[off] = match taffy.flex_direction {
+                    Some(FlexDir::Column) => FLEX_COLUMN_REVERSE,
+                    _ => FLEX_ROW_REVERSE,
+                };
+                writes += 1;
+            }
+        }
+        if let Some(wrap) = extra.flex_wrap {
+            if let Some(off) = self.map.field("flex_wrap") {
+                if off < buf.len() {
+                    buf[off] = if wrap { 1 } else { 0 };
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(cursor) = extra.mouse_cursor {
+            if let Some(off) = self.map.field("mouse_cursor") {
+                if off < buf.len() {
+                    buf[off] = cursor;
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(edges) = extra.border_widths_opt {
+            if let Some(off) = self.map.field("border_widths") {
+                if off + 32 <= buf.len() {
+                    for (idx, edge) in edges.iter().enumerate() {
+                        if let Some(px) = edge {
+                            if *px > 0.0 {
+                                write_u64_le(buf, off + idx * 8, encode_gpui_length(LengthValue::Px(*px)));
+                                writes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if extra.clear_max_width {
+            if let Some(off) = self.map.field("max_size") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Auto));
+                    writes += 1;
+                }
+            }
+        } else if extra.max_width_relative_one {
+            if let Some(off) = self.map.field("max_size") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Percent(100.0)));
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(ref bg) = extra.text_bg_color {
+            if let (Some(off), Some(rgba)) = (self.text_field_abs("background_color"), tokens.resolve_color(bg)) {
+                if off + 20 <= buf.len() {
+                    let hsla = srgba_to_hsla(rgba);
+                    write_u32_le(buf, off, 1);
+                    for (i, c) in hsla.iter().enumerate() {
+                        write_f32_le(buf, off + 4 + i * 4, *c);
+                    }
+                    writes += 1;
+                }
+            }
+        }
+        if extra.strikethrough {
+            if let Some(off) = self.text_field_abs("strikethrough") {
+                if off + 4 <= buf.len() {
+                    write_u32_le(buf, off, 1);
+                    writes += 1;
+                }
+            }
+        }
+        if extra.truncate || extra.max_lines.is_some() {
+            if let Some(off) = self.text_field_abs("text_overflow") {
+                if off + 32 <= buf.len() {
+                    write_u64_le(buf, off, 0);
+                    let ellipsis = crate::settings_shell::make_shared_string_24_static("\u{2026}");
+                    buf[off + 8..off + 32].copy_from_slice(&ellipsis);
+                    writes += 1;
+                }
+            }
+        }
+        if extra.truncate || extra.nowrap {
+            if let Some(off) = self.text_field_abs("white_space") {
+                if off < buf.len() {
+                    buf[off] = WHITE_SPACE_NOWRAP;
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(lines) = extra.max_lines {
+            if let Some(off) = self.text_field_abs("line_clamp") {
+                if off + 16 <= buf.len() {
+                    write_u64_le(buf, off, 1);
+                    write_u64_le(buf, off + 8, lines as u64);
+                    writes += 1;
+                }
+            }
+        }
+        if extra.underline {
+            if let Some(off) = self.text_field_abs("underline") {
+                if off + 4 <= buf.len() {
+                    write_u32_le(buf, off, 1);
+                    writes += 1;
+                }
+            }
+        }
+        Ok(writes)
+    }
+}
+
+fn encode_align(v: AlignValue) -> u8 {
+    match v {
+        AlignValue::Start => 0,
+        AlignValue::End => 1,
+        AlignValue::Center => 4,
+        AlignValue::Baseline => 5,
+        AlignValue::Stretch => 6,
+    }
+}
+
+fn encode_justify(v: JustifyValue) -> u8 {
+    match v {
+        JustifyValue::Start => 0,
+        JustifyValue::End => 1,
+        JustifyValue::Center => 4,
+        JustifyValue::SpaceBetween => 6,
+        JustifyValue::SpaceAround => 7,
+        JustifyValue::SpaceEvenly => 5,
     }
 }
 
@@ -982,6 +1137,7 @@ impl InvalidationCoordinator {
 
 pub struct SeamCoordinator {
     pub theme_tokens: RwLock<ManaThemeTokens>,
+    user_theme: RwLock<(BTreeMap<String, String>, Option<f32>)>,
     pub palette_token_offsets: RwLock<BTreeMap<String, usize>>,
     pub palette_pool_state: RwLock<ManaPalettePoolState>,
     pub style_patcher: RwLock<StyleRefinementPatcher>,
@@ -991,7 +1147,9 @@ pub struct SeamCoordinator {
 
 impl SeamCoordinator {
     pub fn from_locators(locators: &LocatorTable) -> Self {
-        let patcher = if locators.style_map.struct_size == STYLE_REFINEMENT_SIZE {
+        let patcher = if locators.style_map.struct_size > 0
+            && locators.style_map.struct_size <= MAX_STYLE_REFINEMENT_SIZE
+        {
             StyleRefinementPatcher::from_map(locators.style_map.clone())
                 .unwrap_or_else(|_| StyleRefinementPatcher::canonical())
         } else {
@@ -999,6 +1157,7 @@ impl SeamCoordinator {
         };
         Self {
             theme_tokens: RwLock::new(ManaThemeTokens::default()),
+            user_theme: RwLock::new((BTreeMap::new(), None)),
             palette_token_offsets: RwLock::new(BTreeMap::new()),
             palette_pool_state: RwLock::new(ManaPalettePoolState::default()),
             style_patcher: RwLock::new(patcher),
@@ -1037,11 +1196,8 @@ impl SeamCoordinator {
         translucent_alpha: Option<f32>,
         hwnd: Option<HWND>,
     ) {
-        {
-            let mut guard = self.theme_tokens.write();
-            guard.apply_token_map(tokens);
-            guard.translucent_root_alpha = translucent_alpha;
-        }
+        *self.user_theme.write() = (tokens.clone(), translucent_alpha);
+        self.rebuild_theme_tokens();
         {
             let mut pool = self.palette_pool_state.write();
             pool.pool_80_flushes += 1;
@@ -1049,6 +1205,16 @@ impl SeamCoordinator {
         }
         self.invalidation
             .invalidate_all_three_layers(&[], &[], hwnd, None);
+    }
+
+    /// Discord's theme with the user's CSS on top. Built from scratch each time, so turning a
+    /// theme off brings Discord's colours back.
+    pub fn rebuild_theme_tokens(&self) {
+        let mut next = crate::theme_tokens::live_base_tokens();
+        let user = self.user_theme.read();
+        next.apply_token_map(&user.0);
+        next.translucent_root_alpha = user.1;
+        *self.theme_tokens.write() = next;
     }
 
     pub fn ingest_a11y_snapshot(

@@ -1,0 +1,336 @@
+//! Redraw requests against Phoenix's own GPUI windows.
+//!
+//! GPUI only draws a frame when something asked for one: a dirty window, a queued
+//! next-frame callback or a forced present. Waking the platform is not enough, and a dirty
+//! window does not re-render a cached view unless that view (or the whole window) was
+//! invalidated. Everything here goes through the two functions Phoenix itself uses:
+//!
+//! * `Window::refresh` marks the window dirty and re-renders every view. Used for page changes.
+//! * `on_next_frame(notify view)` re-renders one view on the next frame. Used for hover,
+//!   presses and to keep animations running, the way Mana does it.
+
+use parking_lot::Mutex;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use sunrise_abi::{
+    LocatorTable, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN,
+    OFF_WINDOW_INVALIDATOR, OFF_WINDOW_VIEW_STACK_LEN, RVA_WINDOW_NOTIFY_NEXT_FRAME,
+    RVA_WINDOW_REFRESH,
+};
+
+use crate::dcomp::ClipRectF;
+
+const MIN_VALID_USER_PTR: usize = 0x10000;
+const MAX_VALID_USER_PTR: usize = 0x7FFF_FFFE_FFFF;
+const RC_REFCELL_BORROW_OFFSET: usize = 0x10;
+const APP_CELL_BORROW_BACK_OFFSET: usize = 8;
+const WINDOW_LIST_STRIDE: usize = 16;
+const MAX_WINDOWS: usize = 256;
+const MAX_VIEW_STACK: usize = 4096;
+const MAX_CONTENT_MASKS: usize = 4096;
+const MAX_VIEWS_PER_SURFACE: usize = 32;
+
+pub type FnWindowRefresh = unsafe extern "C" fn(window: *mut c_void);
+pub type FnWindowNotifyNextFrame =
+    unsafe extern "C" fn(window: *mut c_void, view_index: u32, view_generation: u32);
+
+static WINDOW_REFRESH_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WINDOW_NOTIFY_NEXT_FRAME_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WINDOW_INVALIDATOR_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static INVALIDATOR_DIRTY_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_VIEW_STACK_LEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_CONTENT_MASK_LEN_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static APP_WINDOWS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
+/// A place in Phoenix that Sunrise renders into. Each keeps its own list of host views so a
+/// hover on the settings page does not re-render the chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedrawSurface {
+    SettingsPage,
+    Chatbar,
+    PluginSlots,
+}
+
+const SURFACE_COUNT: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostView {
+    window: usize,
+    index: u32,
+    generation: u32,
+}
+
+static SURFACE_VIEWS: Mutex<[Vec<HostView>; SURFACE_COUNT]> =
+    Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+pub fn install_window_redraw_from_locators(
+    module_base: usize,
+    locators: &LocatorTable,
+    wrap: impl Fn(usize) -> usize,
+) {
+    if module_base < MIN_VALID_USER_PTR {
+        return;
+    }
+    let function = |key: &str| {
+        locators
+            .rva(key)
+            .filter(|rva| *rva > 0)
+            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+    };
+    let offset = |key: &str, max: usize| locators.offset(key).filter(|o| *o >= 8 && *o < max);
+
+    let (Some(refresh), Some(notify), Some(invalidator), Some(dirty), Some(stack_len), Some(windows)) = (
+        function(RVA_WINDOW_REFRESH),
+        function(RVA_WINDOW_NOTIFY_NEXT_FRAME),
+        offset(OFF_WINDOW_INVALIDATOR, 0x20000),
+        offset(OFF_INVALIDATOR_DIRTY, 0x1000),
+        offset(OFF_WINDOW_VIEW_STACK_LEN, 0x20000),
+        offset(OFF_APP_WINDOWS, 0x4000),
+    ) else {
+        return;
+    };
+    WINDOW_INVALIDATOR_OFFSET.store(invalidator, Ordering::Release);
+    INVALIDATOR_DIRTY_OFFSET.store(dirty, Ordering::Release);
+    WINDOW_VIEW_STACK_LEN_OFFSET.store(stack_len, Ordering::Release);
+    APP_WINDOWS_OFFSET.store(windows, Ordering::Release);
+    WINDOW_CONTENT_MASK_LEN_OFFSET.store(
+        offset(OFF_WINDOW_CONTENT_MASK_LEN, 0x20000).unwrap_or(0),
+        Ordering::Release,
+    );
+    WINDOW_REFRESH_FN.store(refresh as *mut c_void, Ordering::Release);
+    WINDOW_NOTIFY_NEXT_FRAME_FN.store(notify as *mut c_void, Ordering::Release);
+}
+
+pub fn clear_window_redraw_for_tests() {
+    WINDOW_REFRESH_FN.store(std::ptr::null_mut(), Ordering::Release);
+    WINDOW_NOTIFY_NEXT_FRAME_FN.store(std::ptr::null_mut(), Ordering::Release);
+    WINDOW_CONTENT_MASK_LEN_OFFSET.store(0, Ordering::Release);
+    for views in SURFACE_VIEWS.lock().iter_mut() {
+        views.clear();
+    }
+}
+
+pub fn is_window_redraw_installed() -> bool {
+    !WINDOW_REFRESH_FN.load(Ordering::Acquire).is_null()
+        && !WINDOW_NOTIFY_NEXT_FRAME_FN.load(Ordering::Acquire).is_null()
+}
+
+fn is_plausible_ptr(addr: usize) -> bool {
+    (MIN_VALID_USER_PTR..=MAX_VALID_USER_PTR).contains(&addr) && addr % 8 == 0
+}
+
+unsafe fn read_at<T: Copy>(base: usize, offset: usize) -> T {
+    unsafe { std::ptr::read_unaligned((base + offset) as *const T) }
+}
+
+/// Windows that are open and not being updated right now. Empty while an App update is on the
+/// stack, because Phoenix takes a window out of the list while it works on it.
+fn live_windows() -> Vec<usize> {
+    let app = crate::seams::latest_gpui_app_ptr() as usize;
+    let list_offset = APP_WINDOWS_OFFSET.load(Ordering::Acquire);
+    if !is_plausible_ptr(app) || list_offset == 0 {
+        return Vec::new();
+    }
+    let borrow: isize = unsafe { read_at(app - APP_CELL_BORROW_BACK_OFFSET, 0) };
+    if borrow != 0 {
+        return Vec::new();
+    }
+    let entries: usize = unsafe { read_at(app, list_offset) };
+    let len: usize = unsafe { read_at(app, list_offset + 8) };
+    if !is_plausible_ptr(entries) || len == 0 || len > MAX_WINDOWS {
+        return Vec::new();
+    }
+    (0..len)
+        .filter_map(|i| {
+            let slot = entries + i * WINDOW_LIST_STRIDE;
+            let window: usize = unsafe { read_at(slot, 0) };
+            let version: u32 = unsafe { read_at(slot, 8) };
+            (version & 1 == 1 && is_plausible_ptr(window)).then_some(window)
+        })
+        .collect()
+}
+
+/// `Window::refresh` ignores the call while the window is laying out or painting, and panics if
+/// its state is borrowed.
+fn can_refresh(window: usize) -> bool {
+    let inner: usize =
+        unsafe { read_at(window, WINDOW_INVALIDATOR_OFFSET.load(Ordering::Acquire)) };
+    if !is_plausible_ptr(inner) {
+        return false;
+    }
+    let borrow: isize = unsafe { read_at(inner, RC_REFCELL_BORROW_OFFSET) };
+    let draw_phase: u8 =
+        unsafe { read_at(inner, INVALIDATOR_DIRTY_OFFSET.load(Ordering::Acquire) - 1) };
+    borrow == 0 && !matches!(draw_phase, 1 | 2)
+}
+
+/// Re-renders every view of every open window. Returns true only if a window was really marked
+/// dirty, so callers can fall back to a queued refresh.
+pub fn refresh_windows_now() -> bool {
+    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
+        return false;
+    }
+    let refresh: FnWindowRefresh =
+        unsafe { std::mem::transmute(WINDOW_REFRESH_FN.load(Ordering::Acquire)) };
+    let mut refreshed = false;
+    for window in live_windows() {
+        if can_refresh(window) {
+            unsafe { refresh(window as *mut c_void) };
+            refreshed = true;
+        }
+    }
+    refreshed
+}
+
+fn current_view(window: *mut c_void) -> Option<HostView> {
+    if !is_window_redraw_installed()
+        || !is_plausible_ptr(window as usize)
+        || !crate::wndproc::is_on_ui_thread()
+    {
+        return None;
+    }
+    let len_offset = WINDOW_VIEW_STACK_LEN_OFFSET.load(Ordering::Acquire);
+    let len: usize = unsafe { read_at(window as usize, len_offset) };
+    let stack: usize = unsafe { read_at(window as usize, len_offset - 8) };
+    if len == 0 || len > MAX_VIEW_STACK || !is_plausible_ptr(stack) {
+        return None;
+    }
+    let top = stack + (len - 1) * 8;
+    Some(HostView {
+        window: window as usize,
+        index: unsafe { read_at(top, 0) },
+        generation: unsafe { read_at(top, 4) },
+    })
+}
+
+/// Call while an element paints. The part of the window that its parents leave visible, or None
+/// if nothing cuts it.
+pub(crate) fn current_content_mask(window: *mut c_void) -> Option<ClipRectF> {
+    let len_offset = WINDOW_CONTENT_MASK_LEN_OFFSET.load(Ordering::Acquire);
+    if len_offset == 0 || !is_plausible_ptr(window as usize) {
+        return None;
+    }
+    let len: usize = unsafe { read_at(window as usize, len_offset) };
+    let masks: usize = unsafe { read_at(window as usize, len_offset - 8) };
+    let is_stack = (1..=MAX_CONTENT_MASKS).contains(&len)
+        && (MIN_VALID_USER_PTR..=MAX_VALID_USER_PTR).contains(&masks);
+    if !is_stack {
+        return None;
+    }
+    let [x, y, width, height]: [f32; 4] =
+        unsafe { read_at(masks, (len - 1) * std::mem::size_of::<[f32; 4]>()) };
+    let is_rect = [x, y, width, height].iter().all(|v| v.is_finite()) && width >= 0.0 && height >= 0.0;
+    is_rect.then(|| ClipRectF::new(x, y, x + width, y + height))
+}
+
+fn notify_on_next_frame(view: HostView) {
+    let notify: FnWindowNotifyNextFrame =
+        unsafe { std::mem::transmute(WINDOW_NOTIFY_NEXT_FRAME_FN.load(Ordering::Acquire)) };
+    unsafe { notify(view.window as *mut c_void, view.index, view.generation) };
+}
+
+/// Call while a view is rendering, with the window that view got. Re-renders the same view on
+/// the next frame. An animation calls this once per rendered frame until it settles.
+pub fn request_next_frame(window: *mut c_void) -> bool {
+    match current_view(window) {
+        Some(view) => {
+            notify_on_next_frame(view);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Call while a view is rendering. Remembers it as a host of `surface`, so input handlers can
+/// re-render just that view later.
+pub fn record_surface_view(surface: RedrawSurface, window: *mut c_void) {
+    let Some(view) = current_view(window) else {
+        return;
+    };
+    let mut surfaces = SURFACE_VIEWS.lock();
+    let views = &mut surfaces[surface as usize];
+    if views.last() == Some(&view) {
+        return;
+    }
+    views.retain(|v| *v != view);
+    if views.len() >= MAX_VIEWS_PER_SURFACE {
+        views.remove(0);
+    }
+    views.push(view);
+}
+
+pub fn forget_surface_views(surface: RedrawSurface) {
+    SURFACE_VIEWS.lock()[surface as usize].clear();
+}
+
+fn notify_surface_now(surface: RedrawSurface) -> bool {
+    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
+        return false;
+    }
+    let views = SURFACE_VIEWS.lock()[surface as usize].clone();
+    if views.is_empty() {
+        return false;
+    }
+    let open = live_windows();
+    if open.is_empty() {
+        return false;
+    }
+    let mut notified = false;
+    for view in views {
+        if open.contains(&view.window) {
+            notify_on_next_frame(view);
+            notified = true;
+        }
+    }
+    notified
+}
+
+/// Re-renders the views hosting `surface`, or everything if they are not known.
+pub fn redraw_surface(surface: RedrawSurface) {
+    if !notify_surface_now(surface) {
+        crate::settings_shell::invalidate_phoenix_window();
+    }
+}
+
+/// Re-renders every view Sunrise draws into.
+pub fn redraw_sunrise_views() -> bool {
+    let mut notified = false;
+    for surface in [
+        RedrawSurface::SettingsPage,
+        RedrawSurface::Chatbar,
+        RedrawSurface::PluginSlots,
+    ] {
+        notified |= notify_surface_now(surface);
+    }
+    notified || refresh_windows_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_requested_without_the_phoenix_functions() {
+        clear_window_redraw_for_tests();
+        let mut fake_window = [0u64; 4];
+        assert!(!is_window_redraw_installed());
+        assert!(!refresh_windows_now());
+        assert!(!request_next_frame(fake_window.as_mut_ptr() as *mut c_void));
+        record_surface_view(
+            RedrawSurface::SettingsPage,
+            fake_window.as_mut_ptr() as *mut c_void,
+        );
+        assert!(!notify_surface_now(RedrawSurface::SettingsPage));
+    }
+
+    #[test]
+    fn a_partial_locator_table_installs_nothing() {
+        clear_window_redraw_for_tests();
+        let mut table = LocatorTable::default();
+        table
+            .rvas
+            .insert(RVA_WINDOW_REFRESH.to_owned(), 0x1000);
+        install_window_redraw_from_locators(0x1_4000_0000, &table, |va| va);
+        assert!(!is_window_redraw_installed());
+    }
+}
