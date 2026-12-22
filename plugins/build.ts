@@ -1,6 +1,7 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { builtinPlugins } from "./builtin/index.ts";
+import { loadCommunityPlugins } from "./community.ts";
 import {
   CATALOG_METADATA,
   SILENT_TYPING_META,
@@ -20,8 +21,7 @@ interface MarketplaceEntry {
   permissions: string[];
   subscribed_events: string[];
   sha256: string;
-  signature_ed25519: string | null;
-  owner_pubkey: string | null;
+  source_path: string;
   discord_server: string | null;
   bundle_path_or_url: string;
   assets: { path: string; sha256: string; source: string }[];
@@ -30,42 +30,16 @@ interface MarketplaceEntry {
 
 const DEFAULT_INSTALLED_IDS = new Set(["silent-typing"]);
 const INTERNAL_CORE_IDS = new Set(["no-track"]);
+const MAX_PACKAGE_BYTES = 512 * 1024;
+// Sunrise downloads up to 8 MiB.
+const MAX_INDEX_BYTES = 6 * 1024 * 1024;
 
-function stripBundlerComments(source: string): string {
-  const lines = source.split("\n").filter((line) => !/^\s*\/\//.test(line));
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
-}
-
-function normalizeDefaultExport(source: string): string {
-  const exportBlockRe = /export\s*\{([\s\S]*?)\};?\s*$/;
-  const match = source.match(exportBlockRe);
-  if (!match) return source;
-  const items = match[1]
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  let defaultIdent: string | null = null;
-  const named: string[] = [];
-  for (const item of items) {
-    const asDefault = item.match(/^([A-Za-z0-9_$]+)\s+as\s+default$/);
-    if (asDefault) {
-      defaultIdent = asDefault[1];
-    } else {
-      named.push(item);
-    }
-  }
-  if (!defaultIdent) return source;
-  const head = source.slice(0, match.index).trimEnd();
-  const namedLine = named.length > 0 ? `\nexport { ${named.join(", ")} };` : "";
-  return `${head}${namedLine}\nexport default ${defaultIdent};\n`;
-}
-
-async function cleanBundle(filePath: string, rewriteDefault: boolean): Promise<Uint8Array> {
+/** Without the comments that say which file the code came from. */
+async function cleanBundle(filePath: string): Promise<Uint8Array> {
   const raw = await readFile(filePath, "utf8");
-  const stripped = stripBundlerComments(raw);
-  const finalCode = rewriteDefault ? normalizeDefaultExport(stripped) : stripped;
-  await writeFile(filePath, finalCode, "utf8");
-  return new TextEncoder().encode(finalCode);
+  const code = raw.replace(/^\/\/ \S+\.[jt]sx?\n/gm, "");
+  await writeFile(filePath, code, "utf8");
+  return new TextEncoder().encode(code);
 }
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -80,7 +54,6 @@ const packagesDir = join(marketplaceDir, "packages");
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
-// Only what this script writes. Sunrise keeps the developer key and submissions next to it.
 await rm(packagesDir, { recursive: true, force: true });
 await mkdir(packagesDir, { recursive: true });
 
@@ -96,7 +69,7 @@ if (!sdkBuild.success) {
   console.error("sdk build failed", sdkBuild.logs);
   process.exit(1);
 }
-await cleanBundle(join(distDir, "sdk.js"), false);
+await cleanBundle(join(distDir, "sdk.js"));
 
 const compatBuild = await Bun.build({
   entrypoints: [join(rootDir, "vencord-compat/index.ts")],
@@ -110,7 +83,7 @@ if (!compatBuild.success) {
   console.error("vencord-compat build failed", compatBuild.logs);
   process.exit(1);
 }
-await cleanBundle(join(distDir, "vencord-compat.js"), false);
+await cleanBundle(join(distDir, "vencord-compat.js"));
 
 const distManifest: {
   id: string;
@@ -128,12 +101,27 @@ const distManifest: {
 
 const catalogEntries: MarketplaceEntry[] = [];
 
-for (const plugin of builtinPlugins) {
+const sources = [
+  ...builtinPlugins.map((plugin) => ({
+    plugin,
+    entry: `builtin/${plugin.id}.ts`,
+    sourcePath: `plugins/builtin/${plugin.id}.ts`,
+    meta: CATALOG_METADATA[plugin.id],
+  })),
+  ...(await loadCommunityPlugins()).map(({ plugin, entry, meta }) => ({
+    plugin,
+    entry,
+    sourcePath: `plugins/community/${plugin.id}`,
+    meta,
+  })),
+];
+
+for (const { plugin, entry, sourcePath, meta } of sources) {
   if (INTERNAL_CORE_IDS.has(plugin.id)) {
     continue;
   }
 
-  const entryPath = join(rootDir, "builtin", `${plugin.id}.ts`);
+  const entryPath = join(rootDir, entry);
   if (DEFAULT_INSTALLED_IDS.has(plugin.id)) {
     const result = await Bun.build({
       entrypoints: [entryPath],
@@ -147,7 +135,7 @@ for (const plugin of builtinPlugins) {
       console.error(`plugin build failed: ${plugin.id}`, result.logs);
       process.exit(1);
     }
-    await cleanBundle(join(distDir, `${plugin.id}.js`), true);
+    await cleanBundle(join(distDir, `${plugin.id}.js`));
     distManifest.push({
       id: plugin.id,
       name: plugin.name,
@@ -164,7 +152,6 @@ for (const plugin of builtinPlugins) {
     continue;
   }
 
-  const meta = CATALOG_METADATA[plugin.id];
   if (!meta || !meta.category) {
     console.error(`missing marketplace metadata for plugin: ${plugin.id}`);
     process.exit(1);
@@ -183,7 +170,16 @@ for (const plugin of builtinPlugins) {
     console.error(`marketplace plugin build failed: ${plugin.id}`, result.logs);
     process.exit(1);
   }
-  const bundleBytes = await cleanBundle(join(pkgDir, `${plugin.id}.js`), true);
+  const builtPath = join(pkgDir, `${plugin.id}.js`);
+  const bundleBytes = await cleanBundle(builtPath);
+  if (bundleBytes.length > MAX_PACKAGE_BYTES) {
+    console.error(`${plugin.id} has ${bundleBytes.length} bytes, ${MAX_PACKAGE_BYTES} are allowed`);
+    process.exit(1);
+  }
+  const sha256 = sha256Hex(bundleBytes);
+  // Every version has its own name, so an older catalog still finds the package it describes.
+  const packagePath = `packages/${plugin.id}/${sha256.slice(0, 16)}.js`;
+  await rename(builtPath, join(marketplaceDir, packagePath));
   catalogEntries.push({
     id: plugin.id,
     name: plugin.name,
@@ -195,11 +191,10 @@ for (const plugin of builtinPlugins) {
     category: meta.category,
     permissions: plugin.permissions,
     subscribed_events: plugin.subscribedEvents,
-    sha256: sha256Hex(bundleBytes),
-    signature_ed25519: null,
-    owner_pubkey: null,
+    sha256,
+    source_path: sourcePath,
     discord_server: meta.discord_server,
-    bundle_path_or_url: `packages/${plugin.id}/${plugin.id}.js`,
+    bundle_path_or_url: packagePath,
     assets: [],
     min_sunrise_version: "0.1.0",
   });
@@ -208,20 +203,21 @@ for (const plugin of builtinPlugins) {
 catalogEntries.sort((a, b) => a.name.localeCompare(b.name));
 
 await writeFile(join(distDir, "manifest.json"), JSON.stringify(distManifest, null, 2), "utf8");
-await writeFile(
-  join(marketplaceDir, "index.json"),
-  JSON.stringify(
-    {
-      schema_version: 1,
-      registry_name: "Sunrise Official Catalog",
-      generated_at: new Date().toISOString(),
-      plugins: catalogEntries,
-    },
-    null,
-    2,
-  ),
-  "utf8",
+const index = JSON.stringify(
+  { schema_version: 1, registry_name: "Sunrise Official Catalog", plugins: catalogEntries },
+  // Sunrise cannot read a catalog with half of a surrogate pair in it.
+  (key, value) => {
+    if (typeof value === "string" && !value.isWellFormed()) {
+      throw new Error(`the catalog has a broken character in ${key}: ${JSON.stringify(value)}`);
+    }
+    return value;
+  },
+  2,
 );
+if (Buffer.byteLength(index) > MAX_INDEX_BYTES) {
+  throw new Error(`the catalog is larger than ${MAX_INDEX_BYTES} bytes`);
+}
+await writeFile(join(marketplaceDir, "index.json"), index, "utf8");
 console.log(
   `Built ${distManifest.length} default plugin(s) into plugins/dist/ and ${catalogEntries.length} catalog plugin(s) into marketplace/`,
 );

@@ -13,9 +13,9 @@ use sunrise_abi::{
 };
 
 use super::{
-    MONOSPACE_FONT, RetainedNode, SwitchStyleMode, UiContent, UiStyle, badge, button, card,
-    checkbox, code_block, col, divider, field_label, fill_col, icon_svg, inherited_text, menu_row,
-    progress_bar, radio, row, select_trigger, slider, spinner, switch, tabs, text_input,
+    MONOSPACE_FONT, RetainedNode, Select, SelectOption, SwitchStyleMode, UiContent, UiStyle, badge,
+    button, card, checkbox, code_block, col, divider, field_label, fill_col, icon_svg,
+    inherited_text, progress_bar, radio, row, slider, spinner, switch, tabs, text_input,
 };
 use crate::animations::MotionPass;
 use crate::error::GpuiError;
@@ -27,7 +27,7 @@ use crate::interaction::{
 use crate::redraw::{RedrawSurface, record_surface_view};
 use crate::seams::StyleRefinementPatcher;
 use crate::splicer::{PhoenixAnyElement, PhoenixHostOps, style_props_to_patches};
-use crate::theme_tokens::{ColorToken, ManaThemeTokens, mana};
+use crate::theme_tokens::{ManaThemeTokens, mana};
 
 const MAX_VNODE_DEPTH: usize = 64;
 /// Local state for whether a collapsible card is open, kept under the card's element id.
@@ -372,47 +372,40 @@ impl Builder<'_> {
         options: &[(String, String)],
         route: EventRoute,
     ) -> RetainedNode {
-        let label = options
-            .iter()
-            .find(|(value, _)| value == current)
-            .map_or(current, |(_, label)| label.as_str());
-        let is_open = open_select_overlay_id().as_deref() == Some(id);
+        let selected = options.iter().position(|(value, _)| value == current);
+        let select = Select {
+            id: id.to_owned(),
+            label: selected
+                .map_or(current, |index| &options[index].1)
+                .to_owned(),
+            options: options
+                .iter()
+                .map(|(value, label)| SelectOption {
+                    id: format!("{id}-opt-{value}"),
+                    label: label.clone(),
+                })
+                .collect(),
+            selected,
+            is_open: open_select_overlay_id().as_deref() == Some(id),
+        };
         let trigger_id = id.to_owned();
-        let trigger = select_trigger(id, label, is_open).on_click(move || {
+        let trigger = select.field().on_click(move || {
             let is_open = open_select_overlay_id().as_deref() == Some(trigger_id.as_str());
             set_open_select_overlay((!is_open).then_some(trigger_id.as_str()));
         });
-        let list = is_open.then(|| {
-            let rows = options
-                .iter()
-                .map(|(value, label)| {
-                    let (route, picked) = (route.clone(), value.clone());
-                    menu_row(
-                        format!("{id}-opt-{value}"),
-                        label,
-                        None,
-                        value == current,
-                        false,
-                    )
-                    .on_click(move || {
-                        set_open_select_overlay(None);
-                        route.send_value(
-                            ControlValue::Text(picked.clone()),
-                            UiEvent::Select(picked.clone()),
-                        );
-                    })
+        let list = select.is_open.then(|| {
+            let height = select.list_height();
+            let list = select.list(format!("{id}-list"), height, |index, option| {
+                let (route, picked) = (route.clone(), options[index].0.clone());
+                option.on_click(move || {
+                    set_open_select_overlay(None);
+                    route.send_value(
+                        ControlValue::Text(picked.clone()),
+                        UiEvent::Select(picked.clone()),
+                    );
                 })
-                .collect();
-            col()
-                .with_id(format!("{id}-list"))
-                .with_style(|s| {
-                    s.w_full()
-                        .p(7.0)
-                        .radius(8.0)
-                        .bg(ColorToken::SurfaceHigher.to_color_value())
-                        .border(1.0, ColorToken::BorderSubtle.to_color_value())
-                })
-                .children(rows)
+            });
+            list.with_style(|s| s.w_full())
         });
         col()
             .with_id(format!("{id}-select"))

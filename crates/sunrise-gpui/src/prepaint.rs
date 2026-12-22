@@ -1,7 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::HandlerId;
@@ -32,10 +32,14 @@ const STALE_SLOT_FRAME_WINDOW: u64 = 30;
 const SETTINGS_ABSENT_FRAMES: u32 = 3;
 /// A frame with at least this many elements re-rendered more than one small view.
 const MIN_FULL_FRAME_DIVS: u32 = 96;
-const CHAT_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const FULL_RENDER_TIMEOUT: Duration = Duration::from_secs(1);
 /// While the pointer rests on a Sunrise button in the chat and Discord redraws around it.
 const CHAT_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
-const SETTINGS_ABSENT_AFTER_PROBE: Duration = Duration::from_millis(200);
+/// While Discord redraws behind the open Sunrise page.
+const PAGE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// Right after a click, which may have closed the page.
+const PAGE_RECHECK_AFTER_CLICK: Duration = Duration::from_millis(80);
+const CLICK_CLOSES_WITHIN: Duration = Duration::from_millis(1500);
 
 pub type FnDrawableDivPrepaint = unsafe extern "C" fn(
     sret: *mut u8,
@@ -58,11 +62,17 @@ struct Hitbox {
     is_over_cover: bool,
 }
 
-/// Waiting for a frame in which Phoenix renders everything.
-struct ChatCheck {
-    sent: Instant,
-    /// The frame painted before we asked has not been committed yet.
-    is_old_frame_due: bool,
+/// What was painted since the last frame.
+struct Painted {
+    divs: u32,
+    /// Also counts elements without an id.
+    all_divs: u32,
+    has_modal: bool,
+    has_cover: bool,
+    has_settings: bool,
+    has_chatbar: bool,
+    has_slot: bool,
+    has_close: bool,
 }
 
 #[derive(Default)]
@@ -82,19 +92,87 @@ struct PrepaintFrameStore {
     saw_close_div: bool,
     settings_modal_ever_seen: bool,
     settings_modal_absent_frames: u32,
-    settings_probe_sent: Option<Instant>,
     /// Discord's settings or a dialog are open on top of the chat.
     is_chat_covered: bool,
     is_pointer_in_chat: bool,
-    chat_check: Option<ChatCheck>,
-    chat_checked_at: Option<Instant>,
+    /// Phoenix repeats the last paint of a view that did not change and says nothing when one
+    /// goes away. To find out what is still on screen, everything is rendered once. This is when
+    /// we asked for it.
+    full_render_sent: Option<Instant>,
+    full_render_done_at: Option<Instant>,
+    last_click: Option<Instant>,
 }
 
 impl PrepaintFrameStore {
-    fn is_chat_check_running(&self) -> bool {
-        self.chat_check
-            .as_ref()
-            .is_some_and(|check| check.sent.elapsed() < CHAT_CHECK_TIMEOUT)
+    fn is_full_render_running(&self) -> bool {
+        self.full_render_sent
+            .is_some_and(|sent| sent.elapsed() < FULL_RENDER_TIMEOUT)
+    }
+
+    /// How long to wait until everything may be rendered again.
+    fn full_render_due_in(&self, interval: Duration) -> Duration {
+        self.full_render_done_at
+            .map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()))
+    }
+
+    fn take_painted(&mut self) -> Painted {
+        let painted = Painted {
+            divs: PAINTED_DIVS.swap(0, Ordering::Relaxed),
+            all_divs: ALL_PAINTED_DIVS.swap(0, Ordering::Relaxed),
+            has_modal: SETTINGS_DIV_SEEN.swap(false, Ordering::Relaxed),
+            has_cover: COVER_SEEN.swap(false, Ordering::Relaxed),
+            has_settings: std::mem::take(&mut self.saw_settings_div),
+            has_chatbar: std::mem::take(&mut self.saw_chatbar_div),
+            has_slot: std::mem::take(&mut self.saw_slot_div),
+            has_close: std::mem::take(&mut self.saw_close_div),
+        };
+        self.is_chat_covered |= painted.has_cover;
+        self.settings_modal_ever_seen |= painted.has_modal;
+        painted
+    }
+
+    /// Forgets what was painted before but not this time.
+    fn age_hitboxes(&mut self, painted: &Painted) {
+        self.frame_gen += 1;
+        let now_gen = self.frame_gen;
+        if painted.has_settings {
+            self.settings_frame_gen += 1;
+            self.drop_stale(
+                HitboxGroup::Settings,
+                self.settings_frame_gen,
+                STALE_SETTINGS_FRAME_WINDOW,
+            );
+        }
+        if painted.has_chatbar {
+            self.chatbar_frame_gen += 1;
+            self.drop_stale(
+                HitboxGroup::Chatbar,
+                self.chatbar_frame_gen,
+                STALE_ENTRY_FRAME_WINDOW,
+            );
+        }
+        if painted.has_slot {
+            self.slot_frame_gen += 1;
+            self.drop_stale(
+                HitboxGroup::Slot,
+                self.slot_frame_gen,
+                STALE_SLOT_FRAME_WINDOW,
+            );
+        }
+        if painted.has_close {
+            self.close_frame_gen += 1;
+            let close_gen = self.close_frame_gen;
+            self.close_hitboxes
+                .retain(|_, &mut (_, g)| close_gen.saturating_sub(g) <= STALE_ENTRY_FRAME_WINDOW);
+        }
+        self.picker_elements
+            .retain(|_, &mut (_, g)| now_gen.saturating_sub(g) <= STALE_ENTRY_FRAME_WINDOW);
+    }
+
+    fn drop_stale(&mut self, group: HitboxGroup, now_gen: u64, window: u64) {
+        self.hitboxes.retain(|id, h| {
+            hitbox_group(id) != group || now_gen.saturating_sub(h.generation) <= window
+        });
     }
 
     /// Nothing in the chat can be clicked through what is on top of it.
@@ -131,11 +209,16 @@ static ORIG_STATEFUL_DIV_PAINT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::nul
 static PICKER_ACTIVE_FAST: AtomicBool = AtomicBool::new(false);
 static PREPAINT_RECORDED_HITS: AtomicU64 = AtomicU64::new(0);
 static PAINTED_DIVS: AtomicU32 = AtomicU32::new(0);
-/// Also counts elements without an id.
 static ALL_PAINTED_DIVS: AtomicU32 = AtomicU32::new(0);
 static SETTINGS_DIV_SEEN: AtomicBool = AtomicBool::new(false);
 static COVER_SEEN: AtomicBool = AtomicBool::new(false);
-static CHAT_CHECK_POSTED: AtomicBool = AtomicBool::new(false);
+/// Discord draws its popout windows as frames of their own.
+static FRAME_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// When the next render that we asked to have later is due.
+static FULL_RENDER_DUE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Set until the render we asked for starts to paint.
+static FULL_RENDER_AWAITED: AtomicBool = AtomicBool::new(false);
 static PREPAINT_STORE: OnceLock<RwLock<PrepaintFrameStore>> = OnceLock::new();
 static PLUGIN_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn(HandlerId) + Send + Sync>>> =
     Mutex::new(None);
@@ -290,7 +373,6 @@ pub fn reset_settings_modal_tracking() {
     let mut guard = store().write();
     guard.settings_modal_ever_seen = false;
     guard.settings_modal_absent_frames = 0;
-    guard.settings_probe_sent = None;
 }
 
 /// Runs for every element with an id, so it stays off the lock.
@@ -303,153 +385,86 @@ pub fn note_settings_modal_div_painted(is_settings_div: bool) {
 }
 
 pub fn on_prepaint_frame_committed() {
-    let mut should_deactivate_settings = false;
-    let mut should_probe_settings = false;
-    let mut should_check_chat = false;
-    let painted_sunrise;
+    let mut is_page_closed = false;
+    let mut render_all_in = None;
+    let painted;
     {
         let mut guard = store().write();
-        let painted_count = PAINTED_DIVS.swap(0, Ordering::Relaxed);
-        let all_painted = ALL_PAINTED_DIVS.swap(0, Ordering::Relaxed);
-        let saw_modal = SETTINGS_DIV_SEEN.swap(false, Ordering::Relaxed);
-        let saw_cover = COVER_SEEN.swap(false, Ordering::Relaxed);
-        if !guard.saw_any_div && all_painted == 0 && painted_count == 0 {
+        painted = guard.take_painted();
+        let has_any = std::mem::take(&mut guard.saw_any_div);
+        if !has_any && painted.all_divs == 0 && painted.divs == 0 {
             return;
         }
-        let saw_settings = guard.saw_settings_div;
-        let saw_chatbar = guard.saw_chatbar_div;
-        let saw_slot = guard.saw_slot_div;
-        let saw_close = guard.saw_close_div;
-        guard.saw_any_div = false;
-        guard.saw_settings_div = false;
-        guard.saw_chatbar_div = false;
-        guard.saw_slot_div = false;
-        guard.saw_close_div = false;
-        painted_sunrise = saw_settings || saw_chatbar || saw_slot;
-        if saw_cover {
-            guard.is_chat_covered = true;
+        let is_large = painted.all_divs >= MIN_FULL_FRAME_DIVS;
+        let is_page_active = is_sunrise_settings_page_active();
+        let is_settings_window =
+            FRAME_WINDOW.load(Ordering::Relaxed) == SETTINGS_WINDOW.load(Ordering::Relaxed);
+        let is_page_missing = is_page_active
+            && is_settings_window
+            && guard.settings_modal_ever_seen
+            && !painted.has_modal;
+        if painted.has_modal {
+            guard.settings_modal_absent_frames = 0;
         }
-        let is_large = all_painted >= MIN_FULL_FRAME_DIVS;
-        if !guard.is_chat_check_running() {
-            guard.chat_check = None;
+
+        if !guard.is_full_render_running() {
+            guard.full_render_sent = None;
         }
-        let has_everything = match &mut guard.chat_check {
-            Some(check) if check.is_old_frame_due => {
-                check.is_old_frame_due = false;
-                false
-            }
-            check => check.is_some() && is_large,
-        };
+        let has_everything =
+            guard.full_render_sent.is_some() && is_large && (is_settings_window || !is_page_active);
         if has_everything {
             // What was not in this frame is gone.
-            guard.chat_check = None;
-            guard.chat_checked_at = Some(Instant::now());
-            guard.is_chat_covered = saw_cover;
+            guard.full_render_sent = None;
+            guard.full_render_done_at = Some(Instant::now());
+            guard.is_chat_covered = painted.has_cover;
+            is_page_closed = is_page_missing;
             let (chatbar_gen, slot_gen) = (guard.chatbar_frame_gen, guard.slot_frame_gen);
             guard.hitboxes.retain(|id, h| match hitbox_group(id) {
                 HitboxGroup::Settings => true,
-                HitboxGroup::Chatbar => saw_chatbar && h.generation == chatbar_gen,
-                HitboxGroup::Slot => saw_slot && h.generation == slot_gen,
+                HitboxGroup::Chatbar => painted.has_chatbar && h.generation == chatbar_gen,
+                HitboxGroup::Slot => painted.has_slot && h.generation == slot_gen,
             });
-        } else if guard.is_pointer_in_chat
-            && (is_large || (saw_chatbar && guard.is_chat_covered && !saw_cover))
-            && guard.chat_check.is_none()
-            && guard
-                .chat_checked_at
-                .is_none_or(|at| at.elapsed() >= CHAT_RECHECK_INTERVAL)
-        {
-            should_check_chat = true;
-        }
-        guard.frame_gen = guard.frame_gen.saturating_add(1);
-        let now_gen = guard.frame_gen;
-        if saw_settings {
-            guard.settings_frame_gen = guard.settings_frame_gen.saturating_add(1);
-            let s_gen = guard.settings_frame_gen;
-            guard.hitboxes.retain(|id, h| {
-                hitbox_group(id) != HitboxGroup::Settings
-                    || s_gen.saturating_sub(h.generation) <= STALE_SETTINGS_FRAME_WINDOW
-            });
-        }
-        if saw_chatbar {
-            guard.chatbar_frame_gen = guard.chatbar_frame_gen.saturating_add(1);
-            let c_gen = guard.chatbar_frame_gen;
-            guard.hitboxes.retain(|id, h| {
-                hitbox_group(id) != HitboxGroup::Chatbar
-                    || c_gen.saturating_sub(h.generation) <= STALE_ENTRY_FRAME_WINDOW
-            });
-        }
-        if saw_slot {
-            guard.slot_frame_gen = guard.slot_frame_gen.saturating_add(1);
-            let slot_gen = guard.slot_frame_gen;
-            guard.hitboxes.retain(|id, h| {
-                hitbox_group(id) != HitboxGroup::Slot
-                    || slot_gen.saturating_sub(h.generation) <= STALE_SLOT_FRAME_WINDOW
-            });
-        }
-        if saw_close {
-            guard.close_frame_gen = guard.close_frame_gen.saturating_add(1);
-            let cl_gen = guard.close_frame_gen;
-            guard
-                .close_hitboxes
-                .retain(|_, &mut (_, g)| cl_gen.saturating_sub(g) <= STALE_ENTRY_FRAME_WINDOW);
-        }
-        guard
-            .picker_elements
-            .retain(|_, &mut (_, g)| now_gen.saturating_sub(g) <= STALE_ENTRY_FRAME_WINDOW);
-
-        if is_sunrise_settings_page_active() {
-            if saw_modal {
-                guard.settings_modal_ever_seen = true;
-                guard.settings_modal_absent_frames = 0;
-                guard.settings_probe_sent = None;
-            } else if guard.settings_modal_ever_seen && painted_count >= MIN_FULL_FRAME_DIVS {
-                guard.settings_modal_absent_frames =
-                    guard.settings_modal_absent_frames.saturating_add(1);
-                if guard.settings_modal_absent_frames >= SETTINGS_ABSENT_FRAMES {
-                    // Phoenix reuses the last paint of a view that did not change, so an open
-                    // settings page can be missing here while the chat behind it redraws. Ask
-                    // it to render once before believing it is gone.
-                    match guard.settings_probe_sent {
-                        None if crate::redraw::is_window_redraw_installed() => {
-                            guard.settings_probe_sent = Some(Instant::now());
-                            should_probe_settings = true;
-                        }
-                        Some(sent) if sent.elapsed() < SETTINGS_ABSENT_AFTER_PROBE => {}
-                        _ => {
-                            guard.settings_modal_ever_seen = false;
-                            guard.settings_modal_absent_frames = 0;
-                            guard.settings_probe_sent = None;
-                            should_deactivate_settings = true;
-                        }
-                    }
-                }
+        } else if guard.full_render_sent.is_none() {
+            if is_page_missing && crate::redraw::is_window_redraw_installed() {
+                let was_clicked = guard
+                    .last_click
+                    .is_some_and(|at| at.elapsed() < CLICK_CLOSES_WITHIN);
+                let interval = if was_clicked {
+                    PAGE_RECHECK_AFTER_CLICK
+                } else {
+                    PAGE_RECHECK_INTERVAL
+                };
+                // Without a retry the page would count as open until something else redraws.
+                render_all_in = Some(guard.full_render_due_in(interval));
+            } else if is_page_missing && painted.divs >= MIN_FULL_FRAME_DIVS {
+                guard.settings_modal_absent_frames += 1;
+                is_page_closed = guard.settings_modal_absent_frames >= SETTINGS_ABSENT_FRAMES;
+            } else if guard.is_pointer_in_chat
+                && (is_large
+                    || (painted.has_chatbar && guard.is_chat_covered && !painted.has_cover))
+            {
+                render_all_in =
+                    Some(guard.full_render_due_in(CHAT_RECHECK_INTERVAL)).filter(Duration::is_zero);
             }
         }
+        guard.age_hitboxes(&painted);
     }
-    if should_probe_settings {
-        if let Some(hwnd) = crate::wndproc::subclassed_hwnd() {
-            let _ = crate::wndproc::post_ui_thread_task(hwnd, |_| {
-                crate::redraw::redraw_surface(crate::redraw::RedrawSurface::SettingsPage);
-            });
-        }
-    }
-    if should_deactivate_settings {
+    if is_page_closed {
         crate::native_settings::deactivate_sunrise_settings_page();
     }
-    if should_check_chat {
-        post_chat_check();
+    if let Some(delay) = render_all_in {
+        post_full_render(delay);
     }
-    if painted_sunrise {
+    if painted.has_settings || painted.has_chatbar || painted.has_slot {
         crate::wndproc::recheck_hover_after_frame();
     }
 }
 
-/// Phoenix repeats the last paint of a view that did not change and says nothing when one goes
-/// away. So when the pointer comes to a Sunrise button in the chat, or a lot changes while it
-/// rests there, everything is rendered once to find out whether that button is still there and
-/// not covered.
+/// When the pointer comes to a Sunrise button in the chat, or a lot changes while it rests
+/// there, everything is rendered once to find out whether that button is still there and not
+/// covered.
 pub(crate) fn check_chat_hitboxes_at(logical_x: f32, logical_y: f32) {
-    if is_sunrise_settings_page_active() || !crate::redraw::is_window_redraw_installed() {
+    if !crate::redraw::is_window_redraw_installed() {
         return;
     }
     {
@@ -463,13 +478,17 @@ pub(crate) fn check_chat_hitboxes_at(logical_x: f32, logical_y: f32) {
         });
         let has_entered = is_in && !guard.is_pointer_in_chat;
         guard.is_pointer_in_chat = is_in;
-        if !has_entered || guard.is_chat_check_running() {
+        if !has_entered || guard.is_full_render_running() {
             return;
         }
     }
-    if !start_chat_check() {
-        post_chat_check();
+    if !start_full_render() {
+        post_full_render(Duration::ZERO);
     }
+}
+
+pub(crate) fn note_click() {
+    store().write().last_click = Some(Instant::now());
 }
 
 pub(crate) fn note_pointer_left_window() {
@@ -477,39 +496,65 @@ pub(crate) fn note_pointer_left_window() {
 }
 
 /// False while Phoenix is busy with its windows.
-fn start_chat_check() -> bool {
-    let is_old_frame_due = ALL_PAINTED_DIVS.load(Ordering::Relaxed) > 0;
+fn start_full_render() -> bool {
     if !crate::redraw::refresh_windows_now() {
         return false;
     }
-    store().write().chat_check = Some(ChatCheck {
-        sent: Instant::now(),
-        is_old_frame_due,
-    });
+    let mut guard = store().write();
+    // What was painted before we asked does not count, even if Phoenix has yet to show it.
+    let painted = guard.take_painted();
+    guard.age_hitboxes(&painted);
+    guard.full_render_sent = Some(Instant::now());
+    FULL_RENDER_AWAITED.store(true, Ordering::Relaxed);
     true
 }
 
-fn post_chat_check() {
-    let Some(hwnd) = crate::wndproc::subclassed_hwnd() else {
-        return;
-    };
-    if CHAT_CHECK_POSTED.swap(true, Ordering::AcqRel) {
+/// Usually a commit tells us that a frame is complete, but Phoenix only commits when one of its
+/// layers changes. That can be a second away.
+fn finish_awaited_render_after_paint() {
+    if !FULL_RENDER_AWAITED.load(Ordering::Relaxed)
+        || !FULL_RENDER_AWAITED.swap(false, Ordering::Relaxed)
+    {
         return;
     }
-    let is_posted = crate::wndproc::post_ui_thread_task(hwnd, |_| {
-        CHAT_CHECK_POSTED.store(false, Ordering::Release);
-        start_chat_check();
-    });
-    if !is_posted {
-        CHAT_CHECK_POSTED.store(false, Ordering::Release);
+    if let Some(hwnd) = crate::wndproc::subclassed_hwnd() {
+        let _ = crate::wndproc::post_ui_thread_task(hwnd, |_| on_prepaint_frame_committed());
     }
 }
 
-pub fn expect_full_chat_frame_for_tests() {
-    store().write().chat_check = Some(ChatCheck {
-        sent: Instant::now(),
-        is_old_frame_due: false,
+fn post_full_render(delay: Duration) {
+    let Some(hwnd) = crate::wndproc::subclassed_hwnd() else {
+        return;
+    };
+    let due = Instant::now() + delay;
+    {
+        let mut next = FULL_RENDER_DUE.lock();
+        if next.is_some_and(|next| next <= due) {
+            return;
+        }
+        *next = Some(due);
+    }
+    let is_posted = crate::wndproc::post_ui_thread_task_after(hwnd, delay, move |_| {
+        {
+            let mut next = FULL_RENDER_DUE.lock();
+            // An earlier one has taken its place.
+            if *next != Some(due) {
+                return;
+            }
+            *next = None;
+        }
+        let is_needed = is_sunrise_settings_page_active() || store().read().is_pointer_in_chat;
+        if is_needed && !start_full_render() {
+            post_full_render(PAGE_RECHECK_INTERVAL);
+        }
     });
+    if !is_posted {
+        *FULL_RENDER_DUE.lock() = None;
+    }
+}
+
+pub fn expect_full_frame_for_tests() {
+    store().write().full_render_sent = Some(Instant::now());
     ALL_PAINTED_DIVS.store(MIN_FULL_FRAME_DIVS, Ordering::Relaxed);
 }
 
@@ -541,15 +586,20 @@ pub fn clear_committed_hitboxes() {
     guard.saw_close_div = false;
     guard.settings_modal_ever_seen = false;
     guard.settings_modal_absent_frames = 0;
-    guard.settings_probe_sent = None;
     guard.is_chat_covered = false;
     guard.is_pointer_in_chat = false;
-    guard.chat_check = None;
-    guard.chat_checked_at = None;
+    guard.full_render_sent = None;
+    guard.full_render_done_at = None;
     PAINTED_DIVS.store(0, Ordering::Relaxed);
     ALL_PAINTED_DIVS.store(0, Ordering::Relaxed);
     SETTINGS_DIV_SEEN.store(false, Ordering::Relaxed);
     COVER_SEEN.store(false, Ordering::Relaxed);
+    FRAME_WINDOW.store(0, Ordering::Relaxed);
+    SETTINGS_WINDOW.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn has_hitbox(element_id: &str) -> bool {
+    store().read().hitboxes.contains_key(element_id)
 }
 
 pub fn committed_hitbox_count() -> usize {
@@ -640,8 +690,6 @@ fn settings_hitbox_priority(id: &str) -> u8 {
         || id == "sunrise-modal-frame"
         || id == "sunrise-modal-scrim"
         || id == "sunrise-dropdown-scrim"
-        || id.starts_with("sunrise-market-report-")
-        || id.starts_with("sunrise-market-edit-")
         || id.starts_with("sunrise-market-copy-hash-")
         || id.starts_with("sunrise-market-menu-")
     {
@@ -857,6 +905,8 @@ unsafe fn record_drawable_div_hitbox(
         return;
     }
     ALL_PAINTED_DIVS.fetch_add(1, Ordering::Relaxed);
+    FRAME_WINDOW.store(window as usize, Ordering::Relaxed);
+    finish_awaited_render_after_paint();
     let inter_ptr =
         unsafe { *(drawable_div.add(DRAWABLE_DIV_INTERACTIVITY_OFFSET) as *const *const u8) };
     if (inter_ptr as usize) < MIN_VALID_USER_PTR {
@@ -866,7 +916,11 @@ unsafe fn record_drawable_div_hitbox(
     let Some(id_str) = (unsafe { read_phoenix_element_id_borrowed(elem_id_ptr) }) else {
         return;
     };
-    note_settings_modal_div_painted(is_settings_modal_presence_id(id_str));
+    let is_settings_div = is_settings_modal_presence_id(id_str);
+    if is_settings_div {
+        SETTINGS_WINDOW.store(window as usize, Ordering::Relaxed);
+    }
+    note_settings_modal_div_painted(is_settings_div);
     if is_dialog_scrim_id(id_str) {
         COVER_SEEN.store(true, Ordering::Relaxed);
     }

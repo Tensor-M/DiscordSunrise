@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use sunrise_abi::{
-    EndpointRuleAction, EndpointRuleSpec, RestRequest, RestResponse, normalize_endpoint_path,
+    EndpointRuleAction, EndpointRuleSpec, HttpMethod, RestRequest, RestResponse,
+    normalize_endpoint_path,
 };
 use windows::Win32::Foundation::{BOOL, FALSE, TRUE};
 use windows::Win32::Security::Cryptography::{
@@ -232,6 +233,23 @@ pub fn suppressed_endpoint_count() -> u64 {
 
 pub fn reset_suppressed_endpoint_count() {
     SUPPRESSED_ENDPOINT_COUNT.store(0, Ordering::Release);
+}
+
+type DroppedRequestCallback = Arc<dyn Fn(HttpMethod, &str) + Send + Sync>;
+
+static ON_DROPPED_REQUEST: RwLock<Option<DroppedRequestCallback>> = RwLock::new(None);
+
+/// Runs for every request that an endpoint rule kept Discord from sending, on the thread that
+/// wanted to send it.
+pub fn set_dropped_request_callback(callback: impl Fn(HttpMethod, &str) + Send + Sync + 'static) {
+    *ON_DROPPED_REQUEST.write() = Some(Arc::new(callback));
+}
+
+pub fn report_dropped_request(method: HttpMethod, path: &str) {
+    let callback = ON_DROPPED_REQUEST.read().clone();
+    if let Some(callback) = callback {
+        callback(method, path);
+    }
 }
 
 pub trait HttpPollObserver: Send + Sync {
@@ -567,13 +585,13 @@ pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
     if unsafe { *state_ptr } != TYPING_FUTURE_STATE_UNPOLLED {
         return false;
     }
-    if !TYPING_UNCONDITIONAL_DROP_ACTIVE.load(Ordering::Acquire) {
-        let channel_id = unsafe { *(fut_ptr.add(TYPING_FUTURE_CHANNEL_ID_OFFSET) as *const u64) };
-        let mut path_buf = StackPathBuf::new();
-        let _ = write!(&mut path_buf, "/channels/{channel_id}/typing");
-        if !should_drop_endpoint("POST", path_buf.as_str()) {
-            return false;
-        }
+    let channel_id = unsafe { *(fut_ptr.add(TYPING_FUTURE_CHANNEL_ID_OFFSET) as *const u64) };
+    let mut path_buf = StackPathBuf::new();
+    let _ = write!(&mut path_buf, "/channels/{channel_id}/typing");
+    if !TYPING_UNCONDITIONAL_DROP_ACTIVE.load(Ordering::Acquire)
+        && !should_drop_endpoint("POST", path_buf.as_str())
+    {
+        return false;
     }
     let inner_ptr = unsafe { *(fut_ptr as *const *mut u8) };
     let inner_vtbl = unsafe { *(fut_ptr.add(8) as *const *const usize) };
@@ -604,6 +622,7 @@ pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
         *state_ptr = TYPING_FUTURE_STATE_COMPLETED;
     }
     SUPPRESSED_ENDPOINT_COUNT.fetch_add(1, Ordering::AcqRel);
+    report_dropped_request(HttpMethod::Post, path_buf.as_str());
     true
 }
 

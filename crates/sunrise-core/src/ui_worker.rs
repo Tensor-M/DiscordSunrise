@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use sunrise_abi::{HandlerId, OwnedUiEvent, UiEvent};
+use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, UiEvent};
+use sunrise_data::MarketplacePackage;
 use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
 use sunrise_gpui::native_settings::{NativeSettingsAction, invalidate_phoenix_window};
@@ -20,6 +21,12 @@ use crate::session::SunriseCoreSession;
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiJob {
     SettingsAction(NativeSettingsAction),
+    /// What came of fetching a plugin.
+    InstallPackage {
+        plugin_id: String,
+        request: u64,
+        package: Result<MarketplacePackage, String>,
+    },
     DrawerCommand(DrawerCommand),
     ChatbarClick {
         button_id: String,
@@ -31,6 +38,8 @@ pub enum UiJob {
     PluginEvent(OwnedUiEvent),
     /// Hands what was clicked in the overlay to the plugins it belongs to.
     OverlayEvents,
+    /// Tells the plugins about a request that an endpoint rule dropped.
+    DroppedRequest(RestRequest),
     RefreshSnapshot,
 }
 
@@ -70,8 +79,16 @@ impl UiJob {
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<UiJob>,
+    /// Plugins that are being fetched. A job follows for each.
+    fetches: usize,
     is_busy: bool,
     is_closed: bool,
+}
+
+impl Queue {
+    fn has_work(&self) -> bool {
+        self.is_busy || self.fetches > 0 || !self.jobs.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -110,14 +127,14 @@ impl UiWorker {
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut queue = self.shared.queue.lock();
-        while queue.is_busy || !queue.jobs.is_empty() {
+        while queue.has_work() {
             if self
                 .shared
                 .changed
                 .wait_until(&mut queue, deadline)
                 .timed_out()
             {
-                return !queue.is_busy && queue.jobs.is_empty();
+                return !queue.has_work();
             }
         }
         true
@@ -131,12 +148,28 @@ impl Drop for UiWorker {
     }
 }
 
-fn run(shared: &Shared, session: &Weak<SunriseCoreSession>) {
+fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
     while let Some(job) = next_job(shared) {
         let started = Instant::now();
         let Some(session) = session.upgrade() else {
             return;
         };
+        // GitHub can take a while to answer. Other clicks do not wait for that.
+        match &job {
+            UiJob::SettingsAction(
+                NativeSettingsAction::RefreshMarketplace | NativeSettingsAction::OpenMarketplace,
+            ) => {
+                std::thread::spawn(move || session.run_ui_job(&job));
+                finish_job(shared, started);
+                continue;
+            }
+            UiJob::SettingsAction(NativeSettingsAction::InstallMarketplacePlugin { plugin_id }) => {
+                fetch_plugin(shared.clone(), session, plugin_id.clone());
+                finish_job(shared, started);
+                continue;
+            }
+            _ => {}
+        }
         let outcome = catch_unwind(AssertUnwindSafe(|| session.run_ui_job(&job)));
         if outcome.is_err() {
             tracing::error!(?job, "a Sunrise UI job panicked");
@@ -144,6 +177,24 @@ fn run(shared: &Shared, session: &Weak<SunriseCoreSession>) {
         drop(session);
         finish_job(shared, started);
     }
+}
+
+fn fetch_plugin(shared: Arc<Shared>, session: Arc<SunriseCoreSession>, plugin_id: String) {
+    let request = session.begin_marketplace_install(&plugin_id);
+    shared.queue.lock().fetches += 1;
+    std::thread::spawn(move || {
+        let fetch = AssertUnwindSafe(|| session.fetch_marketplace_package(&plugin_id));
+        let package =
+            catch_unwind(fetch).unwrap_or_else(|_| Err("the download crashed".to_owned()));
+        let mut queue = shared.queue.lock();
+        queue.fetches -= 1;
+        queue.jobs.push_back(UiJob::InstallPackage {
+            plugin_id,
+            request,
+            package,
+        });
+        shared.changed.notify_all();
+    });
 }
 
 fn next_job(shared: &Shared) -> Option<UiJob> {

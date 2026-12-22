@@ -21,6 +21,7 @@ pub mod settings_shell;
 pub mod slots;
 pub mod splicer;
 pub mod theme_tokens;
+pub mod toast;
 pub mod ui_kit;
 pub mod underlay;
 pub mod webview_studio;
@@ -194,6 +195,7 @@ impl GpuiSubsystem {
             wrap,
         );
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
+        crate::toast::install_toasts_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

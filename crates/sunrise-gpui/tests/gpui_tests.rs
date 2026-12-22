@@ -2139,7 +2139,6 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             description: "Dark glass".to_owned(),
             enabled: false,
         }],
-        marketplace_registry_url: String::new(),
         marketplace_status: String::new(),
     });
 
@@ -4363,7 +4362,6 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
                 enabled: false,
             },
         ],
-        marketplace_registry_url: String::new(),
         marketplace_status: "verified".to_owned(),
     });
 
@@ -4536,7 +4534,7 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     assert!(settings_texts.iter().any(|t| t == "QuickCSS & Live Diagnostics"));
     assert!(settings_texts.iter().any(|t| t == "GPUI Element Picker"));
     assert!(settings_texts.iter().any(|t| t == "Phoenix Runtime & Console"));
-    assert!(settings_texts.iter().any(|t| t == "Marketplace Catalog & Verification"));
+    assert!(settings_texts.iter().any(|t| t == "Marketplace Catalog"));
     assert!(!settings_texts.iter().any(|t| t.to_ascii_lowercase().contains("telemetry")));
 
     let cleanup_host = active_mat.host().gpui_div_into_any(&mut host_div);
@@ -4648,6 +4646,7 @@ const ok = true;
     md_host.release_any_element(card_any);
 
     reset_settings_ui_state_for_tests();
+    block_browser();
     let sim_host = SimulatedPhoenixHostOps::default();
 
     unsafe extern "C" fn mock_mkt_vflex() -> *mut std::ffi::c_void {
@@ -4701,6 +4700,7 @@ const ok = true;
                 id: "owned-plugin".to_owned(),
                 name: "OwnedPlugin".to_owned(),
                 version: "1.4.0".to_owned(),
+                new_version: None,
                 description: "Author owned package".to_owned(),
                 readme_markdown: md.to_owned(),
                 category: "Privacy".to_owned(),
@@ -4712,14 +4712,14 @@ const ok = true;
                 permissions: vec!["ui.chatbar".to_owned(), "network.rule".to_owned()],
                 sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_owned(),
-                verified_signature: true,
+                source_path: "plugins/community/owned-plugin".to_owned(),
                 installed: false,
-                owned_by_user: true,
             },
             NativeMarketplaceEntry {
                 id: "community-minimal".to_owned(),
                 name: "CommunityMinimal".to_owned(),
                 version: "0.9.0".to_owned(),
+                new_version: None,
                 description: "No author or invite metadata".to_owned(),
                 readme_markdown: "# Minimal\nWorks out of the box.".to_owned(),
                 category: "Utility".to_owned(),
@@ -4727,9 +4727,8 @@ const ok = true;
                 discord_server: None,
                 permissions: vec!["store.read".to_owned()],
                 sha256: "deadbeef".to_owned(),
-                verified_signature: false,
+                source_path: "../elsewhere".to_owned(),
                 installed: true,
-                owned_by_user: false,
             },
         ],
         ..Default::default()
@@ -4743,7 +4742,8 @@ const ok = true;
 
     assert!(dispatch_native_settings_hit("sunrise-tab-marketplace"));
     assert_eq!(active_settings_tab(), SunriseSettingsTab::Marketplace);
-    assert!(dispatch_native_settings_hit("sunrise-market-submit-toggle"));
+    assert!(actions.lock().contains(&NativeSettingsAction::OpenMarketplace));
+    assert!(dispatch_native_settings_hit("sunrise-market-submit"));
 
     assert!(dispatch_native_settings_hit("sunrise-market-open-owned-plugin"));
     assert_eq!(selected_marketplace_detail_id().as_deref(), Some("owned-plugin"));
@@ -4782,7 +4782,7 @@ const ok = true;
     }
     let menu_ids = sim_host.recorded_ids();
     assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-report-owned-plugin"));
-    assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-edit-owned-plugin"));
+    assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-source-owned-plugin"));
     assert!(menu_ids.iter().any(|id| id == "sunrise-overflow-item-copy-owned-plugin"));
 
     assert!(dispatch_native_settings_hit(
@@ -4792,49 +4792,12 @@ const ok = true;
     assert!(copied.contains("owned-plugin@1.4.0"));
     assert!(copied.contains("sha256:"));
 
-    assert!(dispatch_native_settings_hit("sunrise-market-more-owned-plugin"));
-    assert!(dispatch_native_settings_hit("sunrise-market-report-owned-plugin"));
-    assert!(dispatch_native_settings_hit("sunrise-market-report-reason-broken_crashes"));
-    assert!(dispatch_native_settings_hit("sunrise-market-report-submit"));
-    assert!(actions.lock().iter().any(|a| {
-        matches!(
-            a,
-            NativeSettingsAction::SubmitMarketplaceReport { plugin_id, reason, .. }
-            if plugin_id == "owned-plugin" && reason == "broken_crashes"
-        )
-    }));
-
-    assert!(dispatch_native_settings_hit("sunrise-market-more-owned-plugin"));
-    assert!(dispatch_native_settings_hit("sunrise-market-edit-owned-plugin"));
-    assert!(dispatch_native_settings_hit("sunrise-market-edit-field-discord"));
-    for _ in 0..40 {
-        let _ = sunrise_gpui::native_settings::handle_settings_text_key_down(0x08);
+    for item in ["source", "report"] {
+        assert!(dispatch_native_settings_hit("sunrise-market-more-owned-plugin"));
+        assert!(dispatch_native_settings_hit(&format!(
+            "sunrise-overflow-item-{item}-owned-plugin"
+        )));
     }
-    for ch in "https://evil.example/bad".chars() {
-        assert!(handle_settings_text_char(ch as u32));
-    }
-    let edits_before_bad = actions.lock().len();
-    assert!(dispatch_native_settings_hit("sunrise-market-edit-save"));
-    assert_eq!(actions.lock().len(), edits_before_bad);
-
-    for _ in 0..40 {
-        let _ = sunrise_gpui::native_settings::handle_settings_text_key_down(0x08);
-    }
-    for ch in "https://discord.gg/validinvite".chars() {
-        assert!(handle_settings_text_char(ch as u32));
-    }
-    assert!(dispatch_native_settings_hit("sunrise-market-edit-save"));
-    assert!(actions.lock().iter().any(|a| {
-        matches!(
-            a,
-            NativeSettingsAction::UpdateOwnedMarketplaceListing {
-                plugin_id,
-                discord_server: Some(inv),
-                ..
-            }
-            if plugin_id == "owned-plugin" && inv == "https://discord.gg/validinvite"
-        )
-    }));
 
     assert!(dispatch_native_settings_hit("sunrise-market-install-owned-plugin"));
     assert!(actions.lock().iter().any(|a| {
@@ -4860,9 +4823,9 @@ const ok = true;
     let minimal_ids = sim_host.recorded_ids();
     let minimal_texts = sim_host.recorded_texts();
     assert!(!minimal_ids.iter().any(|id| id.contains("discord-community-minimal")));
-    assert!(!minimal_ids.iter().any(|id| id.contains("edit-community-minimal")));
+    assert!(!minimal_ids.iter().any(|id| id.contains("source-community-minimal")));
     assert!(!minimal_texts.iter().any(|t| t == "Discord Server"));
-    assert!(!minimal_texts.iter().any(|t| t == "Edit Listing"));
+    assert!(!minimal_texts.iter().any(|t| t == "View Source"));
 
     assert!(dispatch_native_settings_hit(
         "sunrise-market-uninstall-community-minimal"
@@ -5180,7 +5143,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
         marketplace_install_progress, open_select_id, populate_sunrise_native_page_div_with_host,
         record_live_settings_pane_width, record_wrapped_cx_theme,
         register_native_settings_action_callback, reset_settings_ui_state_for_tests,
-        responsive_grid_columns, set_settings_error_banner, sunrise_us_pane_dispatch_detour,
+        responsive_grid_columns, finish_marketplace_install, sunrise_us_pane_dispatch_detour,
         tick_settings_animations_dt, update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::{
@@ -5404,6 +5367,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
             id: "pkg-a".to_owned(),
             name: "PkgAlpha".to_owned(),
             version: "1.2.0".to_owned(),
+            new_version: None,
             description: "One-click verified plugin".to_owned(),
             readme_markdown: "# PkgAlpha\nReady.".to_owned(),
             category: "Privacy".to_owned(),
@@ -5411,9 +5375,8 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
             discord_server: None,
             permissions: vec!["ui.chatbar".to_owned()],
             sha256: "abcdef0123456789".to_owned(),
-            verified_signature: true,
+            source_path: String::new(),
             installed: pkg_installed,
-            owned_by_user: false,
         }],
         ..Default::default()
     };
@@ -5441,7 +5404,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(is_filter_dropdown_open());
     assert_eq!(open_select_id().as_deref(), Some("filter-mode"));
     let (_, dd_ids) = render_page(&mut page_div);
-    assert!(dd_ids.iter().any(|id| id == "sunrise-filter-dropdown-menu"));
+    assert!(dd_ids.iter().any(|id| id == "sunrise-select-list-sunrise-filter-dropdown-trigger"));
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-all"));
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-enabled"));
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-disabled"));
@@ -5483,6 +5446,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(!prog_ids.iter().any(|id| id == "sunrise-market-uninstall-pkg-a"));
 
     update_native_settings_snapshot(make_snapshot(true));
+    finish_marketplace_install("pkg-a", None);
     let mut steps = 0usize;
     while tick_settings_animations_dt(1.0 / 60.0) && steps < 120 {
         steps += 1;
@@ -5505,8 +5469,11 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     update_native_settings_snapshot(make_snapshot(false));
     assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
     assert!(marketplace_install_progress("pkg-a").is_some());
-    set_settings_error_banner(Some("SHA-256 verification failed".to_owned()));
+    assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-b"));
+    finish_marketplace_install("pkg-a", Some("SHA-256 verification failed".to_owned()));
     assert!(marketplace_install_progress("pkg-a").is_none());
+    assert!(marketplace_install_progress("pkg-b").is_some());
+    finish_marketplace_install("pkg-b", None);
     let (err_texts, err_ids) = render_page(&mut page_div);
     assert!(err_texts.iter().any(|t| t == "SHA-256 verification failed"));
     assert!(err_ids.iter().any(|id| id == "sunrise-error-dismiss"));
@@ -6127,7 +6094,7 @@ fn native_settings_modal_slider_drag_secret_input_and_floating_select() {
     assert!(
         ids_with_menu
             .iter()
-            .any(|id| id == "sunrise-modal-select-menu-auth-helper__mode")
+            .any(|id| id == "sunrise-select-list-sunrise-modal-select-trigger-auth-helper__mode")
     );
     let opt_safe_id = "sunrise-modal-select-opt-auth-helper__mode__safe";
     assert_eq!(
@@ -6281,7 +6248,7 @@ fn native_settings_page_controls_take_the_pointer() {
                 id: "demo".into(),
                 name: "Demo".into(),
                 installed: true,
-                owned_by_user: true,
+                source_path: "plugins/builtin/demo.ts".into(),
                 ..Default::default()
             },
             NativeMarketplaceEntry { id: "other".into(), name: "Other".into(), ..Default::default() },
@@ -6326,8 +6293,7 @@ fn native_settings_page_controls_take_the_pointer() {
     set_settings_error_banner(Some("Install failed".into()));
     reachable("marketplace", &[
         "sunrise-error-dismiss",
-        "sunrise-market-refresh",
-        "sunrise-market-submit-toggle",
+        "sunrise-market-submit",
         "sunrise-market-open-demo",
         "sunrise-market-more-demo",
         "sunrise-market-gear-demo",
@@ -6338,21 +6304,23 @@ fn native_settings_page_controls_take_the_pointer() {
     press("sunrise-market-more-demo");
     reachable("overflow menu", &[
         "sunrise-overflow-item-copy-demo",
-        "sunrise-overflow-item-edit-demo",
+        "sunrise-overflow-item-source-demo",
         "sunrise-overflow-item-report-demo",
         "sunrise-overflow-item-uninstall-demo",
     ]);
     press("sunrise-dropdown-scrim");
     press("sunrise-market-open-demo");
     reachable("package", &["sunrise-market-back", "sunrise-market-more-demo"]);
-    press("sunrise-overflow-item-report-demo");
-    reachable("report", &["sunrise-modal-close", "sunrise-market-report-submit", "sunrise-market-report-cancel"]);
-    press("sunrise-modal-close");
 
     press("sunrise-tab-themes");
     reachable("themes", &["sunrise-theme-toggle-dusk"]);
     press("sunrise-tab-settings");
-    reachable("tools", &["sunrise-quickcss-drawer", "sunrise-element-picker", "sunrise-runtime-console"]);
+    reachable("tools", &[
+        "sunrise-quickcss-drawer",
+        "sunrise-element-picker",
+        "sunrise-runtime-console",
+        "sunrise-market-refresh",
+    ]);
 
     deactivate_sunrise_settings_page();
     reset_settings_ui_state_for_tests();
@@ -6469,7 +6437,7 @@ fn what_has_scrolled_out_of_a_box_cannot_be_clicked() {
 fn chat_buttons_go_away_with_the_chat_and_do_not_shine_through_what_covers_it() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, expect_full_chat_frame_for_tests, hit_test_native_clickable,
+        clear_committed_hitboxes, expect_full_frame_for_tests, hit_test_native_clickable,
         note_settings_modal_div_painted, on_prepaint_frame_committed,
         record_native_hitbox_for_frame,
     };
@@ -6499,16 +6467,91 @@ fn chat_buttons_go_away_with_the_chat_and_do_not_shine_through_what_covers_it() 
         on_prepaint_frame_committed();
         assert!(is_there(), "{id} is on top of the settings");
 
-        expect_full_chat_frame_for_tests();
+        expect_full_frame_for_tests();
         paint();
         on_prepaint_frame_committed();
         assert!(is_there(), "the settings are closed");
 
-        expect_full_chat_frame_for_tests();
+        expect_full_frame_for_tests();
         on_prepaint_frame_committed();
         assert!(!is_there(), "{id} is gone from the screen");
     }
     clear_committed_hitboxes();
+}
+
+/// Links that a test presses must not open the browser of whoever runs it.
+fn block_browser() {
+    // SAFETY: the callers hold GLOBAL_DETOUR_TEST_LOCK, and nothing else here changes variables.
+    unsafe { std::env::set_var("SUNRISE_BACKGROUND", "1") };
+}
+
+/// Stands in for the parts of Discord that the settings page needs before it can open.
+fn open_settings_page_for_tests() {
+    use std::ffi::c_void;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsBindings, activate_sunrise_settings_page, install_native_settings_bindings,
+        install_native_settings_detour_orig_ptrs, record_wrapped_cx_theme,
+    };
+    unsafe extern "C" fn frame(section: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void {
+        section
+    }
+    unsafe extern "C" fn row_wrap(_: *const u8, _: usize, row: *mut c_void) -> *mut c_void {
+        row
+    }
+    unsafe extern "C" fn v_flex() -> *mut c_void {
+        0x48000 as *mut c_void
+    }
+
+    let theme: &'static [u64] = vec![0u64; 0x2000].leak();
+    let wrapped = [0u64, 0, 0, theme.as_ptr() as u64];
+    unsafe { record_wrapped_cx_theme(wrapped.as_ptr().cast()) };
+    install_native_settings_detour_orig_ptrs(
+        0x50000 as *mut c_void,
+        0x51000 as *mut c_void,
+        0x52000 as *mut c_void,
+    );
+    install_native_settings_bindings(NativeSettingsBindings {
+        us_frame: Some(frame),
+        settings_row_wrap: Some(row_wrap),
+        node_v_flex: Some(v_flex),
+        ..Default::default()
+    });
+    assert!(activate_sunrise_settings_page());
+}
+
+#[test]
+fn the_page_is_closed_once_discord_renders_everything_without_its_settings() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::{
+        is_sunrise_settings_page_active, reset_settings_ui_state_for_tests,
+    };
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, expect_full_frame_for_tests, note_settings_modal_div_painted,
+        on_prepaint_frame_committed,
+    };
+
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+    open_settings_page_for_tests();
+    note_settings_modal_div_painted(true);
+    on_prepaint_frame_committed();
+
+    // Something behind the settings redraws on its own.
+    note_settings_modal_div_painted(false);
+    on_prepaint_frame_committed();
+    assert!(is_sunrise_settings_page_active());
+
+    expect_full_frame_for_tests();
+    note_settings_modal_div_painted(true);
+    on_prepaint_frame_committed();
+    assert!(is_sunrise_settings_page_active());
+
+    expect_full_frame_for_tests();
+    note_settings_modal_div_painted(false);
+    on_prepaint_frame_committed();
+    assert!(!is_sunrise_settings_page_active());
+    clear_committed_hitboxes();
+    reset_settings_ui_state_for_tests();
 }
 
 #[test]
@@ -6516,7 +6559,7 @@ fn escape_outside_the_settings_page_leaves_plugin_slots_alone() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::interaction::{is_disabled, layer_for_element};
     use sunrise_gpui::native_settings::{
-        activate_sunrise_settings_page, deactivate_sunrise_settings_page,
+        deactivate_sunrise_settings_page,
         reset_settings_ui_state_for_tests,
     };
     use sunrise_gpui::theme_tokens::current_live_tokens;
@@ -6527,7 +6570,7 @@ fn escape_outside_the_settings_page_leaves_plugin_slots_alone() {
     let _ = resolve_node_tree(&current_live_tokens(), control, SunriseCaps::empty());
     deactivate_sunrise_settings_page();
     assert!(layer_for_element("sunrise-vnode-esc").is_some());
-    let _ = activate_sunrise_settings_page();
+    open_settings_page_for_tests();
     deactivate_sunrise_settings_page();
     assert!(layer_for_element("sunrise-vnode-esc").is_some());
     assert!(is_disabled("sunrise-vnode-esc"));
@@ -6863,4 +6906,294 @@ fn slots_of_two_plugins_with_the_same_handler_number_keep_apart() {
         *events.lock(),
         [("message-logger".to_owned(), 1000), ("silent-typing".to_owned(), 1000)]
     );
+}
+
+#[test]
+fn a_select_can_be_used_with_the_keyboard() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot,
+        build_settings_page, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        open_select_id, reset_settings_ui_state_for_tests,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::interaction::set_disabled;
+    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::theme_tokens::{current_live_tokens, set_reduced_motion_override_for_tests};
+    use sunrise_gpui::wndproc::{
+        InputRouter, global_input_router, handle_native_pointer_message,
+        intercept_queued_message_with_mods, register_global_input_router, sunrise_wndproc,
+    };
+    use sunrise_gpui::ui_kit::{RetainedNode, UiContent, resolve_node_tree};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    };
+
+    fn has_text(node: &RetainedNode, text: &str) -> bool {
+        matches!(&node.content, UiContent::Text(t) if t == text)
+            || node.children.iter().any(|child| has_text(child, text))
+    }
+
+    /// Options with the border that only the keyboard gives them.
+    fn find_highlighted(node: &RetainedNode, found: &mut Vec<String>) {
+        let has_border = node.style.visual.border_widths.is_some_and(|b| b.top > 0.0);
+        if has_border && node.id.contains("select-opt") {
+            found.push(node.id.clone());
+        }
+        for child in &node.children {
+            find_highlighted(child, found);
+        }
+    }
+
+    const FIELD: &str = "sunrise-modal-select-trigger-demo__format";
+    const DOWN: u32 = 0x28;
+    const END: u32 = 0x23;
+    const HOME: u32 = 0x24;
+    const ESCAPE: u32 = 0x1B;
+    const ENTER: u32 = 0x0D;
+
+    if global_input_router().is_none() {
+        register_global_input_router(Arc::new(parking_lot::Mutex::new(
+            InputRouter::new(),
+        )));
+    }
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+    set_reduced_motion_override_for_tests(Some(true));
+    let labels = ["Alpha", "Beta", "Bravo", "Delta", "Echo", "Foxtrot", "Golf"];
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "demo".into(),
+            name: "Demo".into(),
+            enabled: true,
+            settings: vec![NativePluginSettingItem {
+                key: "format".into(),
+                label: "Format".into(),
+                select_options: labels.iter().map(|l| (l.to_lowercase(), (*l).into())).collect(),
+                selected_value: "beta".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    open_settings_page_for_tests();
+    assert!(dispatch_native_settings_hit("sunrise-plugin-gear-demo"));
+    let render = || {
+        resolve_node_tree(&current_live_tokens(), build_settings_page(), SunriseCaps::empty())
+    };
+    let shows = |label: &str| {
+        render().contains_id(&format!(
+            "sunrise-modal-select-opt-demo__format__{}",
+            label.to_lowercase()
+        ))
+    };
+    let send = |message: u32, code: u32| {
+        let mut msg = MSG { message, wParam: WPARAM(code as usize), ..Default::default() };
+        let taken = intercept_queued_message_with_mods(&mut msg, false, false, false);
+        let _ = render();
+        taken
+    };
+    let click_only = |x: i32| {
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            let at = LPARAM((20 << 16 | x) as isize);
+            handle_native_pointer_message(HWND::default(), message, WPARAM(0), at, 1.0);
+        }
+    };
+    let click = |x: i32| {
+        click_only(x);
+        let _ = render();
+    };
+    let _ = render();
+    record_native_hitbox_for_frame(FIELD, ClipRectF::new(10.0, 10.0, 200.0, 50.0));
+    assert!(!send(WM_KEYDOWN, DOWN), "a select that was never clicked takes no keys");
+
+    click(20);
+    assert_eq!(open_select_id().as_deref(), Some("demo__format"));
+    assert!(shows("Alpha") && shows("Golf"));
+
+    // Five rows are in view.
+    assert!(send(WM_KEYDOWN, END));
+    assert!(shows("Golf") && shows("Bravo") && !shows("Beta"));
+    assert!(send(WM_KEYDOWN, HOME));
+    assert!(shows("Alpha") && !shows("Foxtrot"));
+
+    assert!(send(WM_KEYDOWN, ESCAPE));
+    assert_eq!(open_select_id(), None);
+
+    // It still has the keyboard. The first key opens it on the selected option.
+    assert!(send(WM_KEYDOWN, DOWN));
+    assert!(send(WM_KEYDOWN, DOWN));
+    assert!(send(WM_KEYDOWN, ENTER));
+    assert_eq!(open_select_id(), None);
+    let page = render();
+    assert!(has_text(&page, "Bravo") && !has_text(&page, "Beta"));
+
+    // Typing opens it on what starts with the letters.
+    assert!(send(WM_CHAR, u32::from(b'f')));
+    assert!(send(WM_CHAR, u32::from(b'o')));
+    assert!(send(WM_KEYDOWN, ENTER));
+    assert!(has_text(&render(), "Foxtrot"));
+
+    // Keys can come faster than the page is drawn.
+    let press = |code: u32| {
+        let mut msg = MSG {
+            message: WM_KEYDOWN,
+            wParam: WPARAM(code as usize),
+            ..Default::default()
+        };
+        assert!(intercept_queued_message_with_mods(&mut msg, false, false, false));
+    };
+    press(DOWN);
+    press(DOWN);
+    assert_eq!(open_select_id().as_deref(), Some("demo__format"));
+    press(ENTER);
+    press(ENTER);
+    assert_eq!(open_select_id().as_deref(), Some("demo__format"));
+    press(ESCAPE);
+    assert_eq!(open_select_id(), None);
+    let _ = render();
+
+    // The same after a click.
+    click_only(20);
+    press(DOWN);
+    assert_eq!(open_select_id().as_deref(), Some("demo__format"));
+    click_only(20);
+    assert_eq!(open_select_id(), None);
+    press(DOWN);
+    assert_eq!(open_select_id().as_deref(), Some("demo__format"));
+    press(ESCAPE);
+    let _ = render();
+
+    // A disabled one takes neither clicks nor keys.
+    set_disabled(FIELD, true);
+    assert!(!send(WM_KEYDOWN, DOWN));
+    click_only(400);
+    set_disabled(FIELD, true);
+    click_only(20);
+    set_disabled(FIELD, false);
+    assert!(!send(WM_KEYDOWN, DOWN), "it must not get the keyboard");
+    assert_eq!(open_select_id(), None);
+    click(20);
+    press(ESCAPE);
+
+    // The wheel scrolls by a row, however fine its steps are, and only on this page.
+    press(DOWN);
+    press(HOME);
+    let _ = render();
+    let wheel = |delta: i16| {
+        let turned = WPARAM((delta as u16 as usize) << 16);
+        let taken =
+            handle_native_pointer_message(HWND::default(), WM_MOUSEWHEEL, turned, LPARAM(0), 1.0);
+        let _ = render();
+        taken
+    };
+    assert!(wheel(-60) && shows("Alpha"));
+    assert!(wheel(-60) && !shows("Alpha") && shows("Foxtrot") && !shows("Golf"));
+    assert!(wheel(-1200) && shows("Golf") && shows("Bravo") && !shows("Beta"));
+
+    // The pointer takes the highlight away, but not if Windows only repeats where it is.
+    let highlighted = || {
+        let mut found = Vec::new();
+        find_highlighted(&render(), &mut found);
+        found
+    };
+    let move_mouse = |x: isize| unsafe {
+        sunrise_wndproc(HWND::default(), WM_MOUSEMOVE, WPARAM(0), LPARAM(300 << 16 | x))
+    };
+    move_mouse(700);
+    press(END);
+    assert_eq!(highlighted(), ["sunrise-modal-select-opt-demo__format__golf"]);
+    move_mouse(700);
+    assert_eq!(highlighted().len(), 1);
+    move_mouse(701);
+    assert_eq!(highlighted().len(), 0);
+    press(ESCAPE);
+    let _ = render();
+
+    click(400);
+    assert!(!send(WM_KEYDOWN, DOWN));
+
+    deactivate_sunrise_settings_page();
+    clear_committed_hitboxes();
+    reset_settings_ui_state_for_tests();
+    set_reduced_motion_override_for_tests(None);
+}
+
+#[test]
+fn the_list_of_a_select_stays_in_the_window() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_abi::LengthValue;
+    use sunrise_gpui::interaction::record_measured_anchor;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsPageSnapshot, build_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::ui_kit::RetainedNode;
+
+    const FIELD: &str = "sunrise-filter-dropdown-trigger";
+    fn find<'a>(node: &'a RetainedNode, id: &str) -> Option<&'a RetainedNode> {
+        if node.id == id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot::default());
+    // The page ends 50 px above the end of the window.
+    record_measured_anchor("user-settings-content", ClipRectF::new(300.0, 0.0, 1100.0, 800.0));
+    record_measured_anchor("sunrise-native-page-host", ClipRectF::new(340.0, 100.0, 1060.0, 750.0));
+    assert!(dispatch_native_settings_hit(FIELD));
+    let list_at = |field_top: f32| {
+        record_measured_anchor(FIELD, ClipRectF::new(340.0, field_top, 540.0, field_top + 40.0));
+        let page = build_settings_page();
+        let list = find(&page, &format!("sunrise-select-list-{FIELD}")).unwrap();
+        let px = |length: Option<LengthValue>| match length {
+            Some(LengthValue::Px(px)) => px,
+            other => panic!("not in pixels: {other:?}"),
+        };
+        let taffy = &list.style.taffy;
+        let top = px(taffy.inset.unwrap()[0]) + 100.0;
+        (top, top + px(taffy.height))
+    };
+
+    let (top, bottom) = list_at(200.0);
+    assert!(top > 240.0 && bottom < 800.0);
+    let height = bottom - top;
+    // There is just not enough room below it.
+    let (top, bottom) = list_at(800.0 - 40.0 - height);
+    assert!(top >= 0.0 && bottom < 800.0 - 40.0 - height, "{top} {bottom}");
+
+    reset_settings_ui_state_for_tests();
+    // As if nothing had been measured.
+    for id in ["user-settings-content", "sunrise-native-page-host"] {
+        record_measured_anchor(id, ClipRectF::new(0.0, 0.0, 720.0, 720.0));
+    }
+}
+
+#[test]
+fn github_links_only_contain_what_belongs_in_them() {
+    use sunrise_gpui::native_settings::{
+        NativeMarketplaceEntry, plugin_source_url, report_plugin_url,
+    };
+    let package = |id: &str, source_path: &str| NativeMarketplaceEntry {
+        id: id.into(),
+        version: "1.2.0&x=#".into(),
+        source_path: source_path.into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        report_plugin_url(&package("clear-urls", ""), "2.0.101989"),
+        "https://github.com/Tensor-M/DiscordSunrise/issues/new?template=plugin-report.yml\
+         &title=Report+clear-urls&plugin=clear-urls&version=1.2.0x&discord=2.0.101989"
+    );
+    assert_eq!(
+        plugin_source_url(&package("a", "plugins/community/a")).as_deref(),
+        Some("https://github.com/Tensor-M/DiscordSunrise/tree/main/plugins/community/a")
+    );
+    for path in ["", "crates", "plugins/../crates", "plugins/a?b", "https://example.com"] {
+        assert_eq!(plugin_source_url(&package("a", path)), None, "{path}");
+    }
 }

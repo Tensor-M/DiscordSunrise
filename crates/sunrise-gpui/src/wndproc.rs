@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use sunrise_abi::HandlerId;
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -35,6 +36,7 @@ pub const WM_SUNRISE_UI_TASK: u32 = WM_APP + 0x5353;
 pub const WM_SUNRISE_RESYNC_WPARAM: usize = 0x5352_0000;
 pub const SUNRISE_OVERLAY_TIMER_ID: usize = 0x5352_0001;
 pub const SUNRISE_CHATBAR_ANIM_TIMER_ID: usize = 0x5352_0002;
+const SUNRISE_TASK_TIMER_ID: usize = 0x5352_0003;
 pub const CHATBAR_ANIM_TIMER_INTERVAL_MS: u32 = 16;
 const MK_LBUTTON_FLAG: usize = 0x0001;
 
@@ -65,6 +67,12 @@ static OVERLAY_RENDER_CALLBACK: Mutex<Option<Arc<dyn Fn(HWND) -> bool + Send + S
     Mutex::new(None);
 static UI_THREAD_TASKS: OnceLock<Mutex<VecDeque<Box<dyn FnOnce(HWND) + Send + 'static>>>> =
     OnceLock::new();
+static DELAYED_TASKS: Mutex<Vec<DelayedTask>> = Mutex::new(Vec::new());
+
+struct DelayedTask {
+    due: Instant,
+    run: Box<dyn FnOnce(HWND) + Send>,
+}
 
 thread_local! {
     static IN_OVERLAY_RENDER: Cell<bool> = const { Cell::new(false) };
@@ -517,6 +525,46 @@ pub fn post_ui_thread_task(hwnd: HWND, task: impl FnOnce(HWND) + Send + 'static)
     unsafe { PostMessageW(hwnd, WM_SUNRISE_UI_TASK, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
+pub fn post_ui_thread_task_after(
+    hwnd: HWND,
+    delay: Duration,
+    task: impl FnOnce(HWND) + Send + 'static,
+) -> bool {
+    if delay.is_zero() {
+        return post_ui_thread_task(hwnd, task);
+    }
+    DELAYED_TASKS.lock().push(DelayedTask {
+        due: Instant::now() + delay,
+        run: Box::new(task),
+    });
+    post_ui_thread_task(hwnd, start_task_timer)
+}
+
+fn start_task_timer(hwnd: HWND) {
+    let next = DELAYED_TASKS.lock().iter().map(|task| task.due).min();
+    unsafe {
+        let _ = match next {
+            Some(due) => {
+                let wait = due.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
+                SetTimer(hwnd, SUNRISE_TASK_TIMER_ID, wait, None) != 0
+            }
+            None => KillTimer(hwnd, SUNRISE_TASK_TIMER_ID).is_ok(),
+        };
+    }
+}
+
+fn run_due_tasks(hwnd: HWND) {
+    let now = Instant::now();
+    let due: Vec<DelayedTask> = DELAYED_TASKS
+        .lock()
+        .extract_if(.., |task| task.due <= now)
+        .collect();
+    for task in due {
+        (task.run)(hwnd);
+    }
+    start_task_timer(hwnd);
+}
+
 pub fn post_background_client_click(hwnd: HWND, phys_x: i32, phys_y: i32) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -751,14 +799,15 @@ fn press_native_element_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool {
     if let Some(open_select) = crate::interaction::open_select_overlay_id() {
         if !hit.as_deref().is_some_and(|id| id.starts_with(&open_select)) {
             crate::interaction::set_open_select_overlay(None);
-            crate::animations::request_animation_frame_pace();
         }
     }
+    let is_disabled = hit.as_deref().is_some_and(crate::interaction::is_disabled);
+    crate::ui_kit::select::focus_pressed(hit.as_deref().filter(|_| !is_disabled));
     let Some(id) = hit else {
         return false;
     };
     capture_native_press(hwnd);
-    if crate::interaction::is_disabled(&id) {
+    if is_disabled {
         return true;
     }
     if crate::interaction::acts_on_press(&id) {
@@ -781,6 +830,7 @@ fn release_native_element_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool
         crate::interaction::set_pressed_element(None);
         crate::animations::request_animation_frame_pace();
         if crate::prepaint::hit_test_native_clickable(lx, ly).as_deref() == Some(id.as_str()) {
+            crate::ui_kit::select::note_click(&id);
             let _ = crate::prepaint::dispatch_native_hitbox_id_at(&id, lx);
         }
     }
@@ -816,6 +866,7 @@ pub fn handle_native_pointer_message(
             let _ = handle_native_mouse_hover_at(hwnd, x, y, dpi_scale);
             false
         }
+        WM_MOUSEWHEEL => crate::ui_kit::select::scroll_rows((wparam.0 >> 16) as u16 as i16),
         WM_MOUSELEAVE => {
             let _ = handle_native_mouse_leave(hwnd);
             false
@@ -829,6 +880,7 @@ pub fn handle_native_pointer_message(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             LAST_REAL_MOUSE_LPARAM.store(lparam.0, Ordering::Release);
             let (x, y) = unpack_xy(lparam);
+            crate::prepaint::note_click();
             let hit = press_native_element_at(hwnd, x, y, dpi_scale);
             if hit {
                 CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
@@ -914,6 +966,30 @@ pub fn install_peek_message_orig_ptr(orig: *mut c_void) {
     }
 }
 
+fn route_key_to_select(msg: &MSG) -> bool {
+    use crate::ui_kit::select;
+    if !select::takes_keyboard() {
+        return false;
+    }
+    let code = msg.wParam.0 as u32;
+    match msg.message {
+        WM_KEYDOWN if select::handle_key_down(code) => true,
+        WM_KEYDOWN => {
+            // Letters, digits, the number pad and punctuation arrive again as WM_CHAR.
+            let is_typing = matches!(code, 0x30..=0x5A | 0x60..=0x6F | 0xBA..=0xE2);
+            if is_typing {
+                let _ = unsafe { TranslateMessage(msg) };
+            }
+            is_typing
+        }
+        WM_CHAR => {
+            select::handle_char(code);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn intercept_queued_message(msg: &mut MSG) -> bool {
     if !matches!(
         msg.message,
@@ -992,6 +1068,8 @@ pub fn intercept_queued_message_with_mods(
         let target_hwnd = subclassed_hwnd().unwrap_or(msg.hwnd);
         msg.message = WM_NULL;
         request_overlay_redraw(target_hwnd);
+    } else if subclassed_hwnd().is_some_and(|main| main != msg.hwnd) {
+        // Another window of Discord has the keyboard, such as a call that was popped out.
     } else if crate::native_settings::is_settings_text_input_focused()
         || crate::interaction::is_text_input_focused()
     {
@@ -1025,6 +1103,9 @@ pub fn intercept_queued_message_with_mods(
             msg.message = WM_NULL;
             return true;
         }
+    } else if !ctrl && !alt && route_key_to_select(msg) {
+        msg.message = WM_NULL;
+        return true;
     } else if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
         && (msg.wParam.0 as u32) == VK_ESCAPE.0 as u32
     {
@@ -1128,6 +1209,7 @@ pub fn subclass_phoenix_window(hwnd: HWND) -> Result<(), GpuiError> {
             }
         }
     }
+    crate::toast::show_waiting_notices();
     Ok(())
 }
 
@@ -1149,6 +1231,8 @@ pub fn unsubclass_phoenix_window() {
             let _ = unsafe { KillTimer(hwnd, SUNRISE_OVERLAY_TIMER_ID) };
         }
         stop_chatbar_anim_timer(hwnd);
+        DELAYED_TASKS.lock().clear();
+        let _ = unsafe { KillTimer(hwnd, SUNRISE_TASK_TIMER_ID) };
         if orig != 0 {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
@@ -1214,6 +1298,11 @@ pub unsafe extern "system" fn sunrise_wndproc(
         return LRESULT(0);
     }
 
+    if msg == WM_TIMER && wparam.0 == SUNRISE_TASK_TIMER_ID {
+        run_due_tasks(hwnd);
+        return LRESULT(0);
+    }
+
     if msg == WM_TIMER && wparam.0 == SUNRISE_CHATBAR_ANIM_TIMER_ID {
         if !hwnd.0.is_null() && unsafe { IsIconic(hwnd) }.as_bool() {
             stop_chatbar_anim_timer(hwnd);
@@ -1236,7 +1325,10 @@ pub unsafe extern "system" fn sunrise_wndproc(
     }
 
     if msg == WM_MOUSEMOVE {
-        LAST_REAL_MOUSE_LPARAM.store(lparam.0, Ordering::Release);
+        // Windows also sends this when something under a resting mouse changes.
+        if LAST_REAL_MOUSE_LPARAM.swap(lparam.0, Ordering::AcqRel) != lparam.0 {
+            crate::ui_kit::select::forget_highlight();
+        }
         crate::native_settings::clear_phoenix_resync_posted();
     }
 
@@ -1468,6 +1560,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                     msg,
                     WM_MOUSEMOVE
                         | WM_MOUSELEAVE
+                        | WM_MOUSEWHEEL
                         | WM_LBUTTONDOWN
                         | WM_LBUTTONDBLCLK
                         | WM_LBUTTONUP

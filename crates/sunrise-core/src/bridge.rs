@@ -951,6 +951,7 @@ impl PluginNotifier for SunriseHostBridge {
             "{}",
             notice.message
         );
+        sunrise_gpui::toast::show_notice(&notice);
         let mut guard = self.notices.lock();
         if guard.len() >= MAX_RETAINED_NOTICES {
             guard.remove(0);

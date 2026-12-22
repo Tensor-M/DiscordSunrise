@@ -698,7 +698,14 @@ pub fn get_measured_anchor(element_id: &str) -> Option<ClipRectF> {
 }
 
 pub fn set_open_select_overlay(select_id: Option<&str>) {
-    store().write().open_select_id = select_id.map(str::to_owned);
+    {
+        let mut guard = store().write();
+        if guard.open_select_id.as_deref() == select_id {
+            return;
+        }
+        guard.open_select_id = select_id.map(str::to_owned);
+    }
+    crate::animations::request_animation_frame_pace();
 }
 
 pub fn open_select_overlay_id() -> Option<String> {

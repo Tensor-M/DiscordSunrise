@@ -1489,7 +1489,13 @@ fn quickjs_loads_real_dist_plugin_bundles() {
     assert_eq!(bridge.endpoint_rules.lock()[0].action, EndpointRuleAction::Drop);
 
     for id in ["clear-urls", "message-latency"] {
-        let pkg_file = market_pkgs.join(id).join(format!("{id}.js"));
+        // The only file in there, named after what is in it.
+        let pkg_file = std::fs::read_dir(market_pkgs.join(id))
+            .unwrap_or_else(|e| panic!("run `bun run --cwd plugins build` first: {e}"))
+            .next()
+            .expect("a package")
+            .expect("a package")
+            .path();
         let src = std::fs::read_to_string(&pkg_file)
             .unwrap_or_else(|e| panic!("read marketplace bundle {}: {e}", pkg_file.display()));
         runtime

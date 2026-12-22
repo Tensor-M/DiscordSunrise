@@ -21,16 +21,13 @@ pub use ca::{
 };
 pub use error::DataError;
 pub use marketplace::{
-    DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_REPORT_DETAILS_CHARS, DEFAULT_REQUEST_TIMEOUT_SECS,
-    DEFAULT_SUNRISE_VERSION, DeveloperIdentity, INSTALLED_SCHEMA_VERSION, InstalledPluginPackage,
-    InstalledPluginRecord, InstalledRegistry, MARKETPLACE_SCHEMA_VERSION, MARKETPLACE_SIG_DOMAIN,
-    MarketplaceAsset, MarketplaceAuthor, MarketplaceCategory, MarketplaceClient, MarketplaceConfig,
-    MarketplaceEntry, MarketplaceEntryPatch, MarketplaceIndex, MarketplaceSource,
-    PackagedSubmission, PluginReport, ReportReason, ReportSubmissionOutcome, SubmissionManifest,
-    canonical_entry_payload, compute_sha256_hex, filter_entries, parse_ed25519_pubkey_hex,
-    parse_sha256_hex, sanitize_discord_invite, sign_entry_ed25519,
-    validate_plugin_id, validate_relative_path, verify_entry_signature, verify_sha256_hex,
-    version_satisfies,
+    CATALOG_URL, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_SUNRISE_VERSION,
+    INSTALLED_SCHEMA_VERSION, InstalledPluginPackage, InstalledPluginRecord, InstalledRegistry,
+    MARKETPLACE_SCHEMA_VERSION, MarketplaceAsset, MarketplaceAuthor, MarketplaceCategory,
+    MarketplaceClient, MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage,
+    MarketplaceSource,
+    compute_sha256_hex, filter_entries, parse_sha256_hex, sanitize_discord_invite,
+    validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
 };
 pub use proto::{
     DEFAULT_SYNTHETIC_QUEUE_CAP, EventPredicate, GatewayDirection, GatewayHook, GatewayMeta,

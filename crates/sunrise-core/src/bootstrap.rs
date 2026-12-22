@@ -16,6 +16,7 @@ use sunrise_abi::{
     RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
 };
 use sunrise_css::WatchSource;
+use sunrise_data::CATALOG_URL;
 use sunrise_gpui::splicer::{
     LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps, TierAComponentFns,
 };
@@ -31,7 +32,7 @@ use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use crate::hooks_bridge::{
     ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
 };
-use crate::qa_pipe::QaPipeServer;
+use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer};
 use crate::session::{SunriseCoreSession, SunriseSessionConfig};
 
 const DLL_PROCESS_DETACH: u32 = 0;
@@ -313,13 +314,20 @@ fn run_entrypoint_bootstrap() {
         .map(|v| v == "1")
         .unwrap_or(false);
 
-    let marketplace_dir = discover_marketplace_dir(&data_dir);
+    // For trying out plugins that are not on GitHub yet.
+    let local_catalog = std::env::var_os("SUNRISE_MARKETPLACE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let marketplace_dir = local_catalog
+        .clone()
+        .or_else(|| discover_marketplace_dir(&data_dir));
     let session_cfg = SunriseSessionConfig {
         data_dir: data_dir.clone(),
         plugins_dist_dir: None,
         wasm_plugins_dir: None,
         themes_dir: None,
         marketplace_dir,
+        registry_url: local_catalog.is_none().then(|| CATALOG_URL.to_owned()),
         locators: locators.clone(),
         host_ops,
         rest_transport: None,
@@ -420,11 +428,17 @@ fn run_entrypoint_bootstrap() {
             boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
         });
 
-    let qa_pipe = if !isolated {
-        Some(QaPipeServer::start(session.clone(), boot_state.clone()))
+    // A sandboxed Discord runs next to the real one, so it gets a pipe of its own.
+    let pipe_name = if isolated {
+        format!("{QA_CONTROL_PIPE_NAME}-{}", std::process::id())
     } else {
-        None
+        QA_CONTROL_PIPE_NAME.to_owned()
     };
+    let qa_pipe = Some(QaPipeServer::start_named(
+        pipe_name,
+        session.clone(),
+        boot_state.clone(),
+    ));
 
     store_live_runtime(LiveCoreRuntime {
         boot_state,
@@ -515,8 +529,11 @@ fn boot_plugins_and_themes_background(
         tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
     }
 
-    let marketplace_entries = session.refresh_marketplace().unwrap_or(0);
     session.sync_native_settings_snapshot();
+    let marketplace_entries = session
+        .marketplace()
+        .cached_index()
+        .map_or(0, |index| index.plugins.len());
 
     tracing::info!(
         js_loaded,
@@ -537,6 +554,8 @@ fn boot_plugins_and_themes_background(
     if let Some(bs) = boot_state {
         bs.heartbeat();
     }
+    // Last, because GitHub can take a while to answer.
+    session.refresh_old_marketplace();
 }
 
 fn store_live_runtime(live: LiveCoreRuntime) {

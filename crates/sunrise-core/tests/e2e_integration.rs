@@ -123,9 +123,10 @@ fn build_full_session(
         .expect("marketplace catalog loaded")
         .plugins
         .into_iter()
+        .filter(|p| p.source_path.starts_with("plugins/builtin/"))
         .map(|p| p.id)
         .collect();
-    assert_eq!(catalog_ids.len(), 20, "20 marketplace catalog plugins expected");
+    assert_eq!(catalog_ids.len(), 20, "20 built-in catalog plugins expected");
     for id in catalog_ids {
         session
             .install_marketplace_plugin(&id)
@@ -658,6 +659,7 @@ fn e2e_loads_all_22_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
 
 #[test]
 fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
+    let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let transport = Arc::new(RecordingRestTransport::default());
     let mut cfg = SunriseSessionConfig::headless(tmp.path());
@@ -796,6 +798,7 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
 
 #[test]
 fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
+    let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = repo_root();
     let themes_dir = root.join("plugins/themes");
@@ -940,6 +943,7 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
 
 #[test]
 fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
+    let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let upstream_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1226,6 +1230,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
 
 #[test]
 fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
+    let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let boot_path = tmp.path().join("boot-state.mmap");
     let initial = sunrise_abi::BootState::new(4242, 1_700_000_000_000);
@@ -1532,11 +1537,13 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
     assert_eq!(st["ok"], true);
     assert_eq!(st["data"]["silent_typing"], true);
     assert_eq!(st["data"]["plugins_loaded"], 1);
-    assert_eq!(st["data"]["marketplace_count"], 20);
+    let catalog_len = session.marketplace().cached_index().unwrap().plugins.len();
+    assert!(catalog_len >= 20);
+    assert_eq!(st["data"]["marketplace_count"], catalog_len);
 
     let mp_list = roundtrip(r#"{"cmd":"marketplace-list"}"#);
     assert_eq!(mp_list["ok"], true);
-    assert_eq!(mp_list["data"]["count"], 20);
+    assert_eq!(mp_list["data"]["count"], catalog_len);
 
     let tab_mp = roundtrip(r#"{"cmd":"settings-tab","tab":"marketplace"}"#);
     assert_eq!(tab_mp["ok"], true);
@@ -1549,22 +1556,6 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
     let mp_inst = roundtrip(r#"{"cmd":"marketplace-install","id":"clear-urls"}"#);
     assert_eq!(mp_inst["ok"], true);
     assert_eq!(mp_inst["data"]["plugins_loaded"], 2);
-
-    let mp_rep = roundtrip(
-        r#"{"cmd":"marketplace-report","id":"clear-urls","reason":"broken_crashes","details":"qa report"}"#,
-    );
-    assert_eq!(mp_rep["ok"], true);
-    assert_eq!(mp_rep["data"]["pending_reports"], 1);
-
-    let mp_edit_ok = roundtrip(
-        r##"{"cmd":"marketplace-edit","id":"quick-css","description":"Updated local CSS editor","discord_server":"https://discord.gg/sunrise-plugins","readme_markdown":"# QuickCSS\n\n- Updated"}"##,
-    );
-    assert_eq!(mp_edit_ok["ok"], true);
-
-    let mp_edit_bad = roundtrip(
-        r##"{"cmd":"marketplace-edit","id":"quick-css","description":"Bad link","discord_server":"https://evil.example.com/nope","readme_markdown":"# Bad"}"##,
-    );
-    assert_eq!(mp_edit_bad["ok"], false);
 
     let mp_uninst = roundtrip(r#"{"cmd":"marketplace-uninstall","id":"clear-urls"}"#);
     assert_eq!(mp_uninst["ok"], true);
@@ -1996,6 +1987,34 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
 }
 
 #[test]
+fn e2e_silent_typing_says_when_it_hid_your_typing_if_asked_to() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::NativeSettingsAction;
+
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_default_session(tmp.path(), None, false, None);
+    session.install_global_ui_callbacks();
+    let type_something = || {
+        sunrise_hooks::report_dropped_request(HttpMethod::Post, "/channels/4001/typing");
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        session.bridge().notices()
+    };
+
+    assert!(type_something().is_empty());
+    session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+        plugin_id: "silent-typing".to_owned(),
+        key: "showNoticeOnBlock".to_owned(),
+        value_json: "true".to_owned(),
+    });
+    let notices = type_something();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].plugin_id, "silent-typing");
+    assert_eq!(notices[0].message, "SilentTyping hid that you are typing");
+}
+
+#[test]
 fn e2e_closing_a_plugin_dialog_from_javascript_or_by_disabling_the_plugin_does_not_hang() {
     let _guard = FULL_SESSION_LOCK.lock();
     use std::time::Duration;
@@ -2248,4 +2267,112 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
     let drawer = session.bridge().gpui().drawer.lock();
     let entry = drawer.plugins.iter().find(|p| p.manifest.id == "code-highlight");
     assert!(!entry.expect("still listed").enabled);
+}
+
+#[test]
+fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::{
+        SunriseSettingsTab, build_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, set_active_settings_tab,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_default_session(tmp.path(), None, false, None);
+    session.install_global_ui_callbacks();
+    let index_path = tmp.path().join("marketplace/index.json");
+    let edit_catalog = |edit: &dyn Fn(&mut Vec<Value>)| {
+        let mut index: Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        edit(index["plugins"].as_array_mut().unwrap());
+        std::fs::write(&index_path, index.to_string()).unwrap();
+        session.refresh_marketplace().unwrap();
+    };
+    let click = |id: &str| {
+        assert!(dispatch_native_settings_hit(id), "{id}");
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    };
+    let install = || {
+        click("sunrise-market-install-clear-urls");
+        // The progress bar would stay for a moment.
+        sunrise_gpui::animations::global_motion_engine().lock().cancel_install("clear-urls");
+    };
+    let toggle = || click("sunrise-plugin-toggle-clear-urls");
+    let is_running = || {
+        session
+            .runtime()
+            .js_host()
+            .loaded_plugin_ids()
+            .contains(&"clear-urls".to_owned())
+    };
+    let version = || {
+        let installed = session.marketplace().list_installed().unwrap();
+        installed.iter().find(|p| p.id == "clear-urls").map(|p| p.version.clone())
+    };
+    reset_settings_ui_state_for_tests();
+    set_active_settings_tab(SunriseSettingsTab::Marketplace);
+    let has_install_button =
+        || build_settings_page().contains_id("sunrise-market-install-clear-urls");
+    let has_card = || build_settings_page().contains_id("sunrise-market-open-clear-urls");
+
+    assert!(has_install_button());
+    install();
+    assert!(is_running());
+    assert!(!has_install_button());
+
+    let set_version = |new: &'static str| {
+        edit_catalog(&move |plugins| {
+            let plugin = plugins.iter_mut().find(|p| p["id"] == "clear-urls").unwrap();
+            plugin["version"] = new.into();
+        });
+    };
+    set_version("0.0.1");
+    assert!(!has_install_button(), "an older version is not an update");
+    set_version("99.0.0");
+    assert!(has_install_button());
+
+    toggle();
+    assert!(!is_running());
+    install();
+    assert_eq!(version().as_deref(), Some("99.0.0"));
+    assert!(!is_running(), "an update must not turn a plugin on");
+    assert!(!has_install_button());
+    toggle();
+    assert!(is_running());
+
+    // Without GitHub every change counts, for people who write a plugin.
+    let set_code = |code: &str| {
+        let name = "packages/clear-urls/test.js";
+        std::fs::write(tmp.path().join("marketplace").join(name), code).unwrap();
+        let sha256 = sunrise_data::compute_sha256_hex(code.as_bytes());
+        edit_catalog(&move |plugins| {
+            let plugin = plugins.iter_mut().find(|p| p["id"] == "clear-urls").unwrap();
+            plugin["bundle_path_or_url"] = name.into();
+            plugin["sha256"] = sha256.as_str().into();
+        });
+    };
+    set_code("export default { id: 'clear-urls', start() {} };");
+    assert!(has_install_button());
+    install();
+    assert!(is_running());
+    assert!(!has_install_button());
+
+    // This one cannot start. The page shows that, and lets go of it.
+    set_code("throw new Error('broken');");
+    install();
+    assert!(!is_running());
+    assert!(!has_install_button());
+    {
+        let drawer = session.bridge().gpui().drawer.lock();
+        assert!(!drawer.plugins.iter().any(|p| p.manifest.id == "clear-urls" && p.enabled));
+    }
+
+    edit_catalog(&|plugins| plugins.retain(|p| p["id"] != "clear-urls"));
+    assert!(has_card());
+    click("sunrise-overflow-item-uninstall-clear-urls");
+    assert_eq!(version(), None);
+    assert!(!is_running());
+    assert!(!has_card());
+    reset_settings_ui_state_for_tests();
 }

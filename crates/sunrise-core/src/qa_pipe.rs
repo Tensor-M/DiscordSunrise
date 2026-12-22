@@ -111,16 +111,6 @@ struct QaRequest {
     tab: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    details: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    discord_server: Option<String>,
-    #[serde(default)]
-    readme_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,13 +147,6 @@ pub struct QaPipeServer {
 }
 
 impl QaPipeServer {
-    pub fn start(
-        session: Arc<SunriseCoreSession>,
-        boot_state: Option<Arc<BootStateHandle>>,
-    ) -> Self {
-        Self::start_named(QA_CONTROL_PIPE_NAME.to_owned(), session, boot_state)
-    }
-
     pub fn start_named(
         pipe_name: String,
         session: Arc<SunriseCoreSession>,
@@ -351,8 +334,6 @@ pub fn dispatch_qa_command(
         }
         "marketplace-install" => handle_marketplace_install(session, &req),
         "marketplace-uninstall" => handle_marketplace_uninstall(session, &req),
-        "marketplace-report" => handle_marketplace_report(session, &req),
-        "marketplace-edit" => handle_marketplace_edit(session, &req),
         "resize-background" => handle_resize_background(session, &req),
         "open-plugin-modal" => handle_open_plugin_modal(session, &req),
         "close-modal" => {
@@ -944,7 +925,6 @@ fn handle_marketplace_list(session: &SunriseCoreSession) -> QaResponse {
             idx.plugins
                 .into_iter()
                 .map(|e| {
-                    let owned = session.marketplace().is_owned_by_local_user(&e);
                     let installed = installed_ids.iter().any(|i| i == &e.id)
                         || loaded_ids.iter().any(|i| i == &e.id);
                     json!({
@@ -953,7 +933,7 @@ fn handle_marketplace_list(session: &SunriseCoreSession) -> QaResponse {
                         "version": e.version,
                         "category": e.category.as_str(),
                         "installed": installed,
-                        "owned_by_user": owned,
+                        "source_path": e.source_path,
                         "discord_server": e.discord_server,
                         "authors": e.display_authors().into_iter().map(|a| a.name).collect::<Vec<_>>(),
                         "has_readme": !e.readme_markdown.trim().is_empty(),
@@ -1015,44 +995,6 @@ fn handle_marketplace_uninstall(session: &SunriseCoreSession, req: &QaRequest) -
             }))
         }
         Err(err) => QaResponse::err(format!("uninstall failed: {err}")),
-    }
-}
-
-fn handle_marketplace_report(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
-    let Some(id) = req.id.as_deref().filter(|s| !s.is_empty()) else {
-        return QaResponse::err("marketplace-report requires id");
-    };
-    let reason = req.reason.as_deref().unwrap_or("broken_crashes");
-    let details = req.details.as_deref().unwrap_or("Submitted via QA control");
-    match session.submit_marketplace_report(id, reason, details) {
-        Ok(outcome) => QaResponse::ok(json!({
-            "submitted": true,
-            "id": id,
-            "outcome": format!("{outcome:?}"),
-            "pending_reports": session.marketplace().load_pending_reports().map(|r| r.len()).unwrap_or(0)
-        })),
-        Err(err) => QaResponse::err(format!("report failed: {err}")),
-    }
-}
-
-fn handle_marketplace_edit(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
-    let Some(id) = req.id.as_deref().filter(|s| !s.is_empty()) else {
-        return QaResponse::err("marketplace-edit requires id");
-    };
-    let desc = req.description.clone().unwrap_or_default();
-    let invite = req.discord_server.clone();
-    let readme = req.readme_markdown.clone().unwrap_or_default();
-    match session.update_owned_marketplace_listing(id, desc, invite, readme) {
-        Ok(entry) => {
-            trigger_background_repaint(resolve_target_hwnd(session));
-            QaResponse::ok(json!({
-                "updated": true,
-                "id": entry.id,
-                "description": entry.description,
-                "discord_server": entry.discord_server
-            }))
-        }
-        Err(err) => QaResponse::err(format!("edit failed: {err}")),
     }
 }
 

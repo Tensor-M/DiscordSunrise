@@ -14,7 +14,7 @@
         "role": "Maintainer"
       }
     ],
-    "discord_server": "https://discord.gg/sunrise-plugins",
+    "discord_server": null,
     "permissions": [
       "REST_INTERCEPT",
       "COMMANDS",

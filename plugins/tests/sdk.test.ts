@@ -94,7 +94,7 @@ describe("@sunrise/sdk", () => {
     host.cleanup();
   });
 
-  test("exposes universal programmatic GUI mutations, chatbar buttons, SVG assets, and SilentTyping sync", () => {
+  test("exposes universal programmatic GUI mutations, chatbar buttons and SVG assets", () => {
     const host = createMockHost("gui-tester");
     let clicks = 0;
     const offAppend = ui.gui.append("#message-time-42", ui.badge("+1.2s"), "rule-1");
@@ -111,12 +111,10 @@ describe("@sunrise/sdk", () => {
         clicks += 1;
       },
     });
-    ui.gui.setSilentTyping(true);
 
     expect(host.state.guiRules.size).toBe(3);
     expect(host.state.svgAssets.has("icons/custom-test.svg")).toBe(true);
     expect(host.state.chatbarButtons.has("btn-test")).toBe(true);
-    expect(host.state.silentTypingEnabled).toBe(true);
 
     const btn = host.state.chatbarButtons.get("btn-test");
     host.fireUiEvent(btn.handler_id, "Click");

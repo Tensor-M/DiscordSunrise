@@ -1,0 +1,86 @@
+# Submit a plugin
+
+Plugins get into the Marketplace through pull requests. There is nothing to host and nothing to sign: once your pull request is merged, everyone sees your plugin in the Marketplace within a few minutes.
+
+## 1. Add your plugin
+
+Fork this repository and add one folder, `plugins/community/<your-plugin-id>/`, with three files.
+
+`index.ts` is the plugin. Its `id` must be the name of the folder.
+
+```ts
+import { definePlugin } from "@sunrise/sdk";
+
+export default definePlugin({
+  id: "hello-world",
+  name: "HelloWorld",
+  version: "1.0.0",
+  description: "Adds a button to the chat bar that says hello.",
+  permissions: ["UI_SLOTS"],
+  start(ctx) {
+    const icon = ctx.gui.registerSvgIcon(
+      "circle",
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /></svg>',
+    );
+    return ctx.gui.mountChatbarButton({
+      id: "hello-world",
+      icon,
+      tooltip: "Say hello",
+      onClick: () => ctx.notices.info("Hello!"),
+    });
+  },
+});
+```
+
+`plugin.json` says where it belongs and who made it. The category is `Privacy`, `Utility`, `Chat` or `Appearance`. `discord_server` is an optional `https://discord.gg/` link.
+
+```json
+{
+  "category": "Utility",
+  "authors": [{ "name": "your-name" }],
+  "discord_server": null
+}
+```
+
+`README.md` is what people read in the Marketplace before they install the plugin.
+
+The plugins in [`plugins/builtin`](plugins/builtin) are good examples to start from.
+
+## 2. Try it
+
+You need [Bun](https://bun.sh) 1.3.14.
+
+```powershell
+cd plugins
+bun install
+bun run check
+```
+
+This checks and builds your plugin, then starts and stops it once. It cannot find everything, so try the plugin in Discord too.
+
+Plugins do not run in a browser. `window`, `fetch`, `console`, `Intl` and timers do not exist, and nothing after an `await` or in a `.then()` runs. What there is instead is in [`plugins/sdk/host.ts`](plugins/sdk/host.ts). A few things in there have no effect in Discord yet: slash commands, keyboard shortcuts and items in context menus. `ctx.rest.send` sends requests without the user's login, so it only reaches what everyone can see.
+
+To see the plugin in Discord, [build Sunrise](README.md#build) once. Then close Discord and start it with the Marketplace you just built:
+
+```powershell
+$env:SUNRISE_MARKETPLACE_DIR = "$PWD\..\marketplace"
+..\target\release\sunrise-launcher.exe launch
+```
+
+Install the plugin in the Marketplace. After you change it, run `bun run check` again and restart Discord the same way. The plugin then has an **Update** button.
+
+## 3. Open a pull request
+
+A person reads the code before it is merged. These rules keep that possible:
+
+- Only change files in your plugin's folder.
+- No minified code and no npm packages.
+- Only ask for the permissions the plugin uses.
+- Do not send messages or do anything else on someone's account without them asking for it, and do not collect their data.
+- Community plugins cannot reach other servers yet, so `EXTERNAL_FETCH` is not available.
+
+To update your plugin, raise its `version` and open another pull request. People who have the plugin then get an **Update** button in the Marketplace.
+
+## Report a plugin
+
+Choose **Report Plugin** in the plugin's menu in the Marketplace, or [open an issue](https://github.com/Tensor-M/DiscordSunrise/issues/new?template=plugin-report.yml).

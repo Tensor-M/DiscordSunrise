@@ -150,6 +150,57 @@ fn live_windows() -> Vec<usize> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AppUpdateBindings {
+    pub pending_updates_off: usize,
+    pub finish_update: unsafe extern "C" fn(app: *mut c_void),
+    /// Also wakes the tasks that found the App borrowed.
+    pub drop_borrow: unsafe extern "C" fn(guard: *const AppRefMut),
+}
+
+/// Rust's `RefMut<App>`.
+#[repr(C)]
+pub(crate) struct AppRefMut {
+    app: *mut c_void,
+    borrow: *mut isize,
+}
+
+/// Runs `update` with Discord's main window and its App the way GPUI does it: the App is
+/// borrowed, and what the update caused is handled once it is over. False while Discord is busy
+/// with an update of its own.
+pub(crate) fn with_app_update(
+    bindings: AppUpdateBindings,
+    update: impl FnOnce(*mut c_void, *mut c_void),
+) -> bool {
+    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
+        return false;
+    }
+    // Empty as well while the App is borrowed.
+    let windows = live_windows();
+    let hosts_sunrise = SURFACE_VIEWS
+        .lock()
+        .iter()
+        .flatten()
+        .rev()
+        .map(|view| view.window)
+        .find(|window| windows.contains(window));
+    let Some(window) = hosts_sunrise.or_else(|| windows.first().copied()) else {
+        return false;
+    };
+    let app = crate::seams::latest_gpui_app_ptr();
+    let borrow = (app as usize - APP_CELL_BORROW_BACK_OFFSET) as *mut isize;
+    let pending_updates = (app as usize + bindings.pending_updates_off) as *mut usize;
+    unsafe {
+        *borrow = -1;
+        *pending_updates += 1;
+        update(window as *mut c_void, app);
+        // This may close the window.
+        (bindings.finish_update)(app);
+        (bindings.drop_borrow)(&AppRefMut { app, borrow });
+    }
+    true
+}
+
 /// `Window::refresh` ignores the call while the window is laying out or painting, and panics if
 /// its state is borrowed.
 fn can_refresh(window: usize) -> bool {
@@ -176,10 +227,25 @@ pub fn refresh_windows_now() -> bool {
     for window in live_windows() {
         if can_refresh(window) {
             unsafe { refresh(window as *mut c_void) };
+            schedule_frame(window);
             refreshed = true;
         }
     }
     refreshed
+}
+
+/// A dirty window is drawn with the next frame, but `Window::refresh` does not ask for one. If
+/// nothing in Phoenix moves, that is up to a second away.
+fn schedule_frame(window: usize) {
+    let view = SURFACE_VIEWS
+        .lock()
+        .iter()
+        .flatten()
+        .find(|view| view.window == window)
+        .copied();
+    if let Some(view) = view {
+        notify_on_next_frame(view);
+    }
 }
 
 fn current_view(window: *mut c_void) -> Option<HostView> {

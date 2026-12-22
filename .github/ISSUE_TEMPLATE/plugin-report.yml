@@ -1,0 +1,37 @@
+name: Report a plugin
+description: Something is wrong with a plugin from the Marketplace.
+title: "Report "
+body:
+  - type: input
+    id: plugin
+    attributes:
+      label: Plugin
+      placeholder: clear-urls
+    validations:
+      required: true
+  - type: dropdown
+    id: reason
+    attributes:
+      label: What is wrong?
+      options:
+        - It does not work or crashes
+        - It does something harmful or suspicious
+        - It copies or impersonates someone
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened?
+      description: This is public. Leave out tokens, messages and other private details.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plugin version
+  - type: input
+    id: discord
+    attributes:
+      label: Discord version

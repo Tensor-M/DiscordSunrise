@@ -78,7 +78,6 @@ export interface MockHostState {
   settingsSchemas: any[];
   modals: Map<string, any>;
   endpointRules: Map<string, any>;
-  silentTypingEnabled: boolean;
   uiHandlers: Map<number, (eventJson: string) => void>;
   gatewayHandlers: { id: number; event: string; fn: (eventJson: string) => string | null | undefined }[];
   restReqHandlers: { id: number; fn: (reqJson: string) => string | boolean | null | undefined }[];
@@ -97,7 +96,61 @@ export interface MockHostState {
   fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
 }
 
-export function createMockHost(pluginId = "test-plugin") {
+const ALL_PERMISSIONS = [
+  "STORE_READ",
+  "GATEWAY_LISTEN",
+  "GATEWAY_MUTATE",
+  "GATEWAY_REPLAY",
+  "REST_SEND",
+  "REST_INTERCEPT",
+  "UI_SLOTS",
+  "STYLESHEETS",
+  "STORAGE_KV",
+  "STORAGE_SECRETS",
+  "COMMANDS",
+  "KEYBINDS",
+  "EXTERNAL_FETCH",
+  "LOCAL_IPC",
+];
+
+/** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
+const NEEDED_PERMISSIONS: Record<string, string | null> = {
+  fetch: "EXTERNAL_FETCH",
+  "gateway.on": "GATEWAY_LISTEN",
+  "gateway.replay": "GATEWAY_REPLAY",
+  rest: "REST_INTERCEPT",
+  "rest.send": "REST_SEND",
+  store: "STORE_READ",
+  slots: "UI_SLOTS",
+  "slots.status": null,
+  "slots.onEvent": null,
+  gui: "UI_SLOTS",
+  net: "REST_INTERCEPT",
+  styles: "STYLESHEETS",
+  storage: "STORAGE_KV",
+  secrets: "STORAGE_SECRETS",
+  commands: "COMMANDS",
+  keybinds: "KEYBINDS",
+  rpc: "LOCAL_IPC",
+};
+
+function refuseWithoutPermission(host: Record<string, any>, permissions: string[], group = "") {
+  for (const [key, value] of Object.entries(host)) {
+    const name = group ? `${group}.${key}` : key;
+    if (typeof value === "object") {
+      refuseWithoutPermission(value, permissions, name);
+      continue;
+    }
+    const needed = name in NEEDED_PERMISSIONS ? NEEDED_PERMISSIONS[name] : NEEDED_PERMISSIONS[group];
+    if (typeof value === "function" && needed && !permissions.includes(needed)) {
+      host[key] = () => {
+        throw new Error(`${name} needs ${needed} in permissions`);
+      };
+    }
+  }
+}
+
+export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
   const state: MockHostState = {
     currentUserId: "100000000000000001",
@@ -128,7 +181,6 @@ export function createMockHost(pluginId = "test-plugin") {
     settingsSchemas: [],
     modals: new Map(),
     endpointRules: new Map(),
-    silentTypingEnabled: false,
     uiHandlers: new Map(),
     gatewayHandlers: [],
     restReqHandlers: [],
@@ -146,22 +198,7 @@ export function createMockHost(pluginId = "test-plugin") {
 
   const raw: RawSunriseHost = {
     pluginId,
-    capabilities: () => [
-      "STORE_READ",
-      "GATEWAY_LISTEN",
-      "GATEWAY_MUTATE",
-      "GATEWAY_REPLAY",
-      "REST_SEND",
-      "REST_INTERCEPT",
-      "UI_SLOTS",
-      "STYLESHEETS",
-      "STORAGE_KV",
-      "STORAGE_SECRETS",
-      "COMMANDS",
-      "KEYBINDS",
-      "EXTERNAL_FETCH",
-      "LOCAL_IPC",
-    ],
+    capabilities: () => permissions,
     log(level, message) {
       state.logs.push({ level, message });
     },
@@ -286,11 +323,7 @@ export function createMockHost(pluginId = "test-plugin") {
       snapshot(scope, id) {
         const rec = state.meta.get(scope)?.get(id);
         if (!rec) return "{}";
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of rec.entries()) {
-          out[k] = JSON.parse(v);
-        }
-        return JSON.stringify(out);
+        return JSON.stringify(Object.fromEntries(rec));
       },
       clear(scope) {
         if (scope) {
@@ -399,9 +432,6 @@ export function createMockHost(pluginId = "test-plugin") {
           state.modals.clear();
         }
       },
-      setSilentTyping(enabled) {
-        state.silentTypingEnabled = Boolean(enabled);
-      },
       clearAll() {
         state.guiRules.clear();
         state.chatbarButtons.clear();
@@ -488,6 +518,7 @@ export function createMockHost(pluginId = "test-plugin") {
     },
   };
 
+  refuseWithoutPermission(raw, permissions);
   setSunriseHost(raw);
 
   return {

@@ -651,8 +651,8 @@ impl MotionTrackEngine {
         }
     }
 
-    pub fn cancel_all_installs(&mut self) {
-        self.installs.clear();
+    pub fn cancel_install(&mut self, plugin_id: &str) {
+        self.installs.remove(plugin_id);
     }
 
     pub fn install_progress(&mut self, plugin_id: &str) -> Option<f32> {

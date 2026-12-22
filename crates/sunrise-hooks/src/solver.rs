@@ -16,8 +16,9 @@ use sunrise_abi::{
     OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
-    OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID, OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
+    RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -150,6 +151,7 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"leyline::spinner_native::Spinner",
     b"leyline::tooltip_view::Tooltip",
     b"mana_gpui::components::icon::IconArt",
+    b"TOAST_IMAGE_SAVED",
 ];
 
 const TAG_STR_BASE: u16 = 0;
@@ -206,6 +208,7 @@ const STR_VE_PROGRESS_BAR: u16 = TAG_STR_BASE + 47;
 const STR_VE_SPINNER: u16 = TAG_STR_BASE + 48;
 const STR_VE_TOOLTIP: u16 = TAG_STR_BASE + 49;
 const STR_VE_MANA_ICON: u16 = TAG_STR_BASE + 50;
+const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 51;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -871,6 +874,24 @@ pub fn resolve_binary_with_report(
         table
             .struct_offsets
             .insert(OFF_WINDOW_CONTENT_MASK_LEN.to_owned(), len_off);
+    }
+
+    if let Some(toast) = solve_toast(&pe, &xrefs_by_tag) {
+        for (key, rva) in [
+            (RVA_TOAST_NEW, toast.new),
+            (RVA_TOAST_SHOW_FOR, toast.show_for),
+            (RVA_APP_FINISH_UPDATE, toast.finish_update),
+            (RVA_APP_BORROW_DROP, toast.borrow_drop),
+        ] {
+            table.rvas.insert(key.to_owned(), rva as u64);
+        }
+        for (key, off) in [
+            (OFF_APP_PENDING_UPDATES, toast.pending_updates_off),
+            (OFF_TOAST_KIND, toast.kind_off),
+            (OFF_TOAST_ID, toast.id_off),
+        ] {
+            table.struct_offsets.insert(key.to_owned(), off);
+        }
     }
 
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -4359,6 +4380,195 @@ fn solve_window_content_mask(text: &[u8]) -> Option<usize> {
         }
     }
     found
+}
+
+const TOAST_SIZE: usize = 0x80;
+
+struct ToastLocators {
+    new: u32,
+    show_for: u32,
+    finish_update: u32,
+    borrow_drop: u32,
+    pending_updates_off: usize,
+    kind_off: usize,
+    id_off: usize,
+}
+
+/// Discord tells you that an image was saved with a toast, and ends that function with
+/// `Toast::new(message)`, setting its kind, and `show_toast(window, toast, app)`. The variant
+/// that also takes how long to show it is the other small function that calls the same one.
+fn solve_toast(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<ToastLocators> {
+    // movups xmm0, [rdx+70h]: the last 16 bytes of the 80h that both copy.
+    const COPIES_TOAST: &[u8] = &[0x0F, 0x10, 0x42, 0x70];
+    const STORES_THREE_SECONDS: &[u8] = &[0xA0, 0, 0, 0, 3, 0, 0, 0];
+    const STORES_SECONDS_ARG: &[u8] = &[0x4C, 0x89, 0x84, 0x24, 0xA0, 0, 0, 0];
+    const STORES_NANOS_ARG: &[u8] = &[0x44, 0x89, 0x8C, 0x24, 0xA8, 0, 0, 0];
+    let has = |code: &[u8], needle: &[u8]| memmem::find(code, needle).is_some();
+
+    let image_saved = funcs_for_tag(pe, xrefs, STR_TOAST_IMAGE_SAVED);
+    let &[image_saved] = image_saved.as_slice() else {
+        return None;
+    };
+    let (new, show, kind_off) = last_toast_calls(pe, pe.find_function(image_saved)?)?;
+
+    let show_fn = pe.find_function(show).filter(|f| f.begin_rva == show)?;
+    let show_code = pe.function_bytes(show_fn)?;
+    if !has(show_code, COPIES_TOAST) || !has(show_code, STORES_THREE_SECONDS) {
+        return None;
+    }
+    let core = direct_callees(pe, show_fn);
+    let &[core] = core.as_slice() else {
+        return None;
+    };
+    let show_for: Vec<u32> = find_direct_callers_batch(pe, &[core])
+        .remove(&core)?
+        .into_iter()
+        .filter(|&rva| {
+            let code = pe.find_function(rva).and_then(|f| pe.function_bytes(f));
+            code.is_some_and(|code| {
+                [COPIES_TOAST, STORES_SECONDS_ARG, STORES_NANOS_ARG]
+                    .iter()
+                    .all(|needle| has(code, needle))
+            })
+        })
+        .collect();
+    let &[show_for] = show_for.as_slice() else {
+        return None;
+    };
+    let (finish_update, pending_updates_off) = solve_app_finish_update(pe)?;
+    Some(ToastLocators {
+        new,
+        show_for,
+        finish_update,
+        borrow_drop: solve_app_borrow_drop(pe)?,
+        pending_updates_off,
+        kind_off,
+        id_off: toast_id_offset(pe.slice_rva(new, 48)?)?,
+    })
+}
+
+/// `Toast::new`, `show_toast`, and where the kind is written in between.
+fn last_toast_calls(pe: &PeImage, f: RuntimeFunction) -> Option<(u32, u32, usize)> {
+    let code = pe.function_bytes(f)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut calls = Vec::new();
+    let mut byte_written = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Call && instr.op0_kind() == OpKind::NearBranch64 {
+            calls.push((instr.near_branch64() as u32, byte_written.take()));
+        } else if instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Memory
+            && instr.op1_kind() == OpKind::Register
+            && instr.op1_register().is_gpr8()
+        {
+            byte_written = Some(instr.memory_displacement64() as usize);
+        }
+    }
+    let &[.., (new, _), (show, Some(kind_off))] = calls.as_slice() else {
+        return None;
+    };
+    (kind_off < TOAST_SIZE).then_some((new, show, kind_off))
+}
+
+/// `Toast::new` starts without an icon (FFFFh) and without an id (tag FFh).
+fn toast_id_offset(code: &[u8]) -> Option<usize> {
+    let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    let mut has_icon = false;
+    let mut id_off = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Ret {
+            return id_off.filter(|off| has_icon && off + 24 <= TOAST_SIZE);
+        }
+        if instr.mnemonic() != Mnemonic::Mov || instr.op0_kind() != OpKind::Memory {
+            continue;
+        }
+        match instr.op1_kind() {
+            OpKind::Immediate32 if instr.immediate(1) == 0xFFFF => has_icon = true,
+            OpKind::Immediate8 if instr.immediate(1) == 0xFF => {
+                id_off = Some(instr.memory_displacement64() as usize);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Ends an update of the app. The last one to end runs everything that was queued meanwhile:
+///
+/// ```text
+/// mov  rax, [app+PENDING]
+/// cmp  rax, 1
+/// jne  done
+/// call flush_effects
+/// mov  rax, [app+PENDING]
+/// done:
+/// dec  rax
+/// mov  [app+PENDING], rax
+/// ```
+fn solve_app_finish_update(pe: &PeImage) -> Option<(u32, usize)> {
+    const START: &[u8] = &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x81,
+    ];
+    const LEN: usize = 52;
+    let text = pe.text_bytes();
+    let mut found = None;
+    for at in memmem::find_iter(text, START) {
+        let Some(code) = text.get(at..at + LEN) else {
+            continue;
+        };
+        let pending: [u8; 4] = [code[11], code[12], code[13], code[14]];
+        let is_match = code[15..20] == [0x48, 0x83, 0xF8, 0x01, 0x75]
+            && code[21..25] == [0x48, 0x89, 0xF1, 0xE8]
+            && code[29..32] == [0x48, 0x8B, 0x86]
+            && code[32..36] == pending
+            && code[36..42] == [0x48, 0xFF, 0xC8, 0x48, 0x89, 0x86]
+            && code[42..46] == pending
+            && code[46..] == [0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3];
+        if is_match
+            && found
+                .replace((pe.text.virtual_address + at as u32, pending))
+                .is_some()
+        {
+            return None;
+        }
+    }
+    let (rva, pending) = found?;
+    let off = u32::from_le_bytes(pending) as usize;
+    (off % 8 == 0 && (0x40..0x4000).contains(&off)).then_some((rva, off))
+}
+
+/// Gives the borrowed App back. First it wakes the tasks that wanted the App meanwhile:
+///
+/// ```text
+/// call wake_waiting_tasks
+/// mov  rax, [guard]
+/// mov  rax, [rax+8]
+/// inc  qword ptr [rax]
+/// ```
+fn solve_app_borrow_drop(pe: &PeImage) -> Option<u32> {
+    const START: &[u8] = &[
+        0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x30, 0x48, 0xC7, 0x45, 0xF8, 0xFE,
+        0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x4D, 0xF0, 0xE8,
+    ];
+    const END: &[u8] = &[
+        0x90, 0x48, 0x8B, 0x45, 0xF0, 0x48, 0x8B, 0x40, 0x08, 0x48, 0xFF, 0x00, 0x48, 0x83, 0xC4,
+        0x30, 0x5D, 0xC3,
+    ];
+    let text = pe.text_bytes();
+    let copies: Vec<(u32, u32)> = memmem::find_iter(text, START)
+        .filter_map(|at| {
+            let (call, rest) = text.get(at + START.len()..)?.split_first_chunk::<4>()?;
+            let rva = pe.text.virtual_address + at as u32;
+            let after_call = rva + START.len() as u32 + 4;
+            rest.starts_with(END)
+                .then(|| (rva, after_call.wrapping_add_signed(i32::from_le_bytes(*call))))
+        })
+        .collect();
+    // The compiler left the same function in there more than once.
+    let &(rva, wake) = copies.first()?;
+    copies.iter().all(|&(_, other)| other == wake).then_some(rva)
 }
 
 /// The offset in a `mov` or `lea` that is just a register and an offset into a window.

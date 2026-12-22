@@ -279,7 +279,6 @@ export interface GuiClient {
   registerSettingsSchema?(defs: PluginSettingDef[]): void;
   openModal(opts: OpenModalOptions): () => void;
   closeModal(modalId?: string): void;
-  setSilentTyping(enabled: boolean): void;
   clearAll(): void;
 }
 
@@ -423,7 +422,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     set: (id, key, value, scope) =>
       resolveHost().meta.set(scopeOf(scope), toSnowflake(id), key, JSON.stringify(value)),
     remove: (id, key, scope) => resolveHost().meta.remove(scopeOf(scope), toSnowflake(id), key),
-    snapshot: (id, scope) => parseJsonOrNull<Record<string, unknown>>(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id))) ?? {},
+    snapshot: (id, scope) => {
+      const texts = parseJsonOrNull<Record<string, string>>(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id)));
+      return Object.fromEntries(Object.entries(texts ?? {}).map(([key, text]) => [key, parseJsonOrNull(text)]));
+    },
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope),
   };
 
@@ -758,9 +760,6 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     closeModal(modalId) {
       resolveHost().gui?.closeModal?.(modalId);
-    },
-    setSilentTyping(enabled) {
-      resolveHost().gui?.setSilentTyping(Boolean(enabled));
     },
     clearAll() {
       resolveHost().gui?.clearAll();

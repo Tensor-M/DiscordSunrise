@@ -671,7 +671,10 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     get: (id, key, scope) => parseJsonOrNull(resolveHost().meta.get(scopeOf(scope), toSnowflake(id), key)),
     set: (id, key, value, scope) => resolveHost().meta.set(scopeOf(scope), toSnowflake(id), key, JSON.stringify(value)),
     remove: (id, key, scope) => resolveHost().meta.remove(scopeOf(scope), toSnowflake(id), key),
-    snapshot: (id, scope) => parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id))) ?? {},
+    snapshot: (id, scope) => {
+      const texts = parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id)));
+      return Object.fromEntries(Object.entries(texts ?? {}).map(([key, text]) => [key, parseJsonOrNull(text)]));
+    },
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope)
   };
   const slots = {
@@ -999,9 +1002,6 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     closeModal(modalId) {
       resolveHost().gui?.closeModal?.(modalId);
-    },
-    setSilentTyping(enabled) {
-      resolveHost().gui?.setSilentTyping(Boolean(enabled));
     },
     clearAll() {
       resolveHost().gui?.clearAll();
@@ -1346,7 +1346,6 @@ var guiFacade = {
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
   closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
   clearAll: () => createSunriseClient().gui.clearAll()
 };
 var ui2 = Object.assign({}, ui, { gui: guiFacade });
@@ -1377,7 +1376,7 @@ var settings = definePluginSettings({
   showNoticeOnBlock: {
     type: OptionType.BOOLEAN,
     title: "Show notice on block",
-    description: "Display a subtle toast each time a typing request is suppressed.",
+    description: "Tells you with a toast each time Discord wanted to show that you are typing.",
     default: false
   }
 });
@@ -1419,7 +1418,7 @@ function syncEndpointAndButton(client) {
           const next = !settings.store.enabled;
           settings.set("enabled", next);
           syncEndpointAndButton(client);
-          client.notices.info(next ? "SilentTyping enabled (typing hidden)" : "SilentTyping disabled (typing visible)", 2000);
+          client.notices.info(next ? "Others can't see you typing" : "Others can see you typing", 2000);
         }
       });
       buttonMounted = true;
@@ -1464,7 +1463,7 @@ var silent_typing_default = definePlugin({
       if (isTypingRequest(req.method, req.path)) {
         blockedCount += 1;
         if (settings.store.showNoticeOnBlock) {
-          ctx.notices.info(`Blocked typing request (#${blockedCount})`, 1800);
+          ctx.notices.info("SilentTyping hid that you are typing", 2000);
         }
         return false;
       }
@@ -1520,5 +1519,9 @@ var silent_typing_default = definePlugin({
     }
   }
 });
-export { settings, isTypingRequest, getBlockedTypingCount };
-export default silent_typing_default;
+export {
+  settings,
+  isTypingRequest,
+  getBlockedTypingCount,
+  silent_typing_default as default
+};

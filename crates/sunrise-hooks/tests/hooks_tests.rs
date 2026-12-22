@@ -15,8 +15,9 @@ use sunrise_abi::{
     OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
-    OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID, OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
+    RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -167,6 +168,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_LEY_SPINNER, 0x0aa3ca20),
         (RVA_LEY_TOOLTIP, 0x0aadc2b0),
         (RVA_MANA_ICON, 0x0b2cbe00),
+        (RVA_TOAST_NEW, 0x0da7084d),
+        (RVA_TOAST_SHOW_FOR, 0x0b05f520),
+        (RVA_APP_FINISH_UPDATE, 0x0b9214a0),
+        (RVA_APP_BORROW_DROP, 0x001ef756),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
@@ -217,6 +222,9 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_APP_WINDOWS, 0x108),
         (OFF_WINDOW_VIEW_STACK_LEN, 0x2e40),
         (OFF_WINDOW_CONTENT_MASK_LEN, 0x2e70),
+        (OFF_APP_PENDING_UPDATES, 0x5f0),
+        (OFF_TOAST_KIND, 0x7b),
+        (OFF_TOAST_ID, 0x60),
         (OFF_MANA_PALETTE_SIZE, 3012),
         (OFF_MANA_SWITCH_DESC_SIZE, 48),
         (OFF_MANA_CHECKBOX_DESC_SIZE, 48),
@@ -1064,6 +1072,11 @@ fn http_typing_poll_endpoint_rule_detour_zero_leak() {
     DEALLOC_BYTES.store(0, Ordering::Release);
     reset_suppressed_endpoint_count();
     clear_all_endpoint_rules();
+    let dropped = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let dropped_sink = dropped.clone();
+    set_dropped_request_callback(move |method, path| {
+        dropped_sink.lock().push(format!("{} {path}", method.as_str()));
+    });
     assert!(!is_typing_drop_fast_path_active());
     assert!(!should_drop_endpoint("POST", "/channels/99/typing"));
 
@@ -1157,6 +1170,10 @@ fn http_typing_poll_endpoint_rule_detour_zero_leak() {
     assert_eq!(INNER_DROP_CALLS.load(Ordering::Acquire), 2);
     assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 2);
     assert_eq!(suppressed_endpoint_count(), 2);
+    assert_eq!(
+        *dropped.lock(),
+        ["POST /channels/99/typing", "POST /channels/777/typing"]
+    );
 
     assert_eq!(clear_plugin_endpoint_rules("test-plugin"), 2);
     assert!(!is_typing_drop_fast_path_active());

@@ -1,4 +1,4 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -261,6 +261,14 @@ pub fn wrap_svg_with_center_rotation(svg_bytes: &[u8], angle_deg: i16) -> Option
     if clamped == 0 {
         return Some(svg_bytes.to_vec());
     }
+    let safe_scale = 1.0 - 0.06 * (clamped.abs() as f32 / MAX_ROTATED_SVG_ANGLE_DEG as f32);
+    wrap_svg_around_center(
+        svg_bytes,
+        &format!("rotate({clamped}) scale({safe_scale:.4})"),
+    )
+}
+
+fn wrap_svg_around_center(svg_bytes: &[u8], transform: &str) -> Option<Vec<u8>> {
     let src = std::str::from_utf8(svg_bytes).ok()?;
     let svg_open_idx = src.find("<svg")?;
     let open_end_rel = src[svg_open_idx..].find('>')?;
@@ -271,11 +279,10 @@ pub fn wrap_svg_with_center_rotation(svg_bytes: &[u8], angle_deg: i16) -> Option
     }
     let open_tag = &src[svg_open_idx..=open_end];
     let (cx, cy) = parse_svg_viewbox_center(open_tag);
-    let safe_scale = 1.0 - 0.06 * (clamped.abs() as f32 / MAX_ROTATED_SVG_ANGLE_DEG as f32);
     let mut out = String::with_capacity(src.len() + 112);
     out.push_str(&src[..=open_end]);
     out.push_str(&format!(
-        "<g transform=\"translate({cx:.2} {cy:.2}) rotate({clamped}) scale({safe_scale:.4}) translate({nx:.2} {ny:.2})\">",
+        "<g transform=\"translate({cx:.2} {cy:.2}) {transform} translate({nx:.2} {ny:.2})\">",
         nx = -cx,
         ny = -cy,
     ));
@@ -310,6 +317,27 @@ pub fn resolve_rotated_svg_asset(base_path: &str, angle_deg: i16) -> String {
     rotated_path
 }
 
+const FLIP_STEPS: u8 = 16;
+static FLIPPED_ICONS: Mutex<Vec<(String, &'static [u8])>> = Mutex::new(Vec::new());
+
+/// The path of an icon while it turns over from top to bottom, with `flip` going from 0 to 1.
+pub fn flipped_icon_path(path: &str, flip: f32) -> String {
+    match (flip.clamp(0.0, 1.0) * f32::from(FLIP_STEPS)).round() as u8 {
+        0 => path.to_owned(),
+        step => format!("{path}#flip={step}"),
+    }
+}
+
+fn split_flipped_path(path: &str) -> Option<(&str, u8)> {
+    let (base, step) = path.split_once("#flip=")?;
+    Some((base, step.parse().ok().filter(|step| *step <= FLIP_STEPS)?))
+}
+
+fn flip_icon(svg_bytes: &[u8], step: u8) -> Option<Vec<u8>> {
+    let height = 1.0 - 2.0 * f32::from(step) / f32::from(FLIP_STEPS);
+    wrap_svg_around_center(svg_bytes, &format!("scale(1 {height:.4})"))
+}
+
 pub fn lookup_custom_asset(path: &str) -> Option<&'static [u8]> {
     if path == SUNRISE_ICON_ASSET_PATH {
         return Some(SUNRISE_ICON_SVG_BYTES);
@@ -331,12 +359,42 @@ pub unsafe fn verify_composite_asset_load_prologue(module_base: usize) -> bool {
     bytes == PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE
 }
 
+fn flipped_icon(path: &str) -> Option<&'static [u8]> {
+    let icons = FLIPPED_ICONS.lock();
+    let (_, bytes) = icons.iter().find(|(known, _)| known == path)?;
+    Some(bytes)
+}
+
+/// Turns the icon that Discord just loaded and keeps it for the next time. This never frees the
+/// icon itself, but there are only a few steps for each of the few icons that turn over.
+unsafe fn flip_loaded_icon(loaded: &mut [u64; 3], path: &str, step: u8) {
+    let [tag, ptr, len] = *loaded;
+    if tag == COW_OPTION_NONE_TAG {
+        return;
+    }
+    let original = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    if let Some(bytes) = flip_icon(original, step) {
+        let bytes: &'static [u8] = bytes.leak();
+        FLIPPED_ICONS.lock().push((path.to_owned(), bytes));
+        *loaded = borrowed_cow(bytes);
+    }
+}
+
+fn borrowed_cow(bytes: &'static [u8]) -> [u64; 3] {
+    [
+        COW_OPTION_BORROWED_TAG,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    ]
+}
+
 pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     out: *mut [u64; 3],
     self_ptr: *const u8,
     path_ptr: *const u8,
     path_len: usize,
 ) -> *mut [u64; 3] {
+    let mut flipped = None;
     if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
         && !out.is_null()
         && (path_ptr as usize) >= MIN_VALID_USER_PTR
@@ -345,19 +403,17 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     {
         let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
         if let Ok(path_str) = std::str::from_utf8(raw) {
+            flipped = split_flipped_path(path_str).map(|(base, step)| (path_str, base, step));
             let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
                 Some(SUNRISE_ICON_SVG_BYTES)
             } else if path_str.starts_with("sunrise/") || path_str.starts_with("icons/") {
-                registry().try_read().and_then(|g| g.lookup(path_str))
+                let custom = registry().try_read().and_then(|g| g.lookup(path_str));
+                custom.or_else(|| flipped.and_then(|(path, ..)| flipped_icon(path)))
             } else {
                 None
             };
             if let Some(bytes) = matched {
-                unsafe {
-                    (*out)[0] = COW_OPTION_BORROWED_TAG;
-                    (*out)[1] = bytes.as_ptr() as u64;
-                    (*out)[2] = bytes.len() as u64;
-                }
+                unsafe { *out = borrowed_cow(bytes) };
                 ASSET_INTERCEPT_HITS.fetch_add(1, Ordering::Relaxed);
                 return out;
             }
@@ -366,6 +422,13 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
     if !orig_raw.is_null() {
         let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
+        if let Some((path, base, step)) = flipped {
+            unsafe {
+                orig(out, self_ptr, base.as_ptr(), base.len());
+                flip_loaded_icon(&mut *out, path, step);
+            }
+            return out;
+        }
         return unsafe { orig(out, self_ptr, path_ptr, path_len) };
     }
     if !out.is_null() {

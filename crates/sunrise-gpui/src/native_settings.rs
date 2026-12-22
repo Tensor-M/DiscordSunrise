@@ -2,7 +2,6 @@
 //! `page` builds what it looks like, `settings_shell` puts it into Discord's settings.
 
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashSet;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
@@ -24,6 +23,8 @@ pub use page::build_settings_page;
 pub(crate) use page::{is_outside_pane, pane_anchor_id};
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+const REPOSITORY_URL: &str = "https://github.com/Tensor-M/DiscordSunrise";
+const MAX_SEARCH_BYTES: usize = 96;
 const TWO_COLUMNS_FROM_PX: f32 = 660.0;
 const THREE_COLUMNS_FROM_PX: f32 = 1220.0;
 const GRID_HYSTERESIS_PX: f32 = 24.0;
@@ -170,49 +171,6 @@ impl PluginCategoryFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MarketplaceReportReason {
-    #[default]
-    MalwareSuspicious,
-    BrokenCrashes,
-    CopyrightImpersonation,
-    SpamAbuse,
-}
-
-impl MarketplaceReportReason {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::MalwareSuspicious => "malware_suspicious",
-            Self::BrokenCrashes => "broken_crashes",
-            Self::CopyrightImpersonation => "copyright_impersonation",
-            Self::SpamAbuse => "spam_abuse",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::MalwareSuspicious => "Malware / Suspicious",
-            Self::BrokenCrashes => "Broken / Crashes",
-            Self::CopyrightImpersonation => "Copyright / Impersonation",
-            Self::SpamAbuse => "Spam / Abuse",
-        }
-    }
-
-    pub const ALL: [Self; 4] = [
-        Self::MalwareSuspicious,
-        Self::BrokenCrashes,
-        Self::CopyrightImpersonation,
-        Self::SpamAbuse,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditListingField {
-    Description,
-    DiscordInvite,
-    Readme,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSettingsAction {
     TogglePlugin { plugin_id: String, next_enabled: bool },
@@ -226,13 +184,8 @@ pub enum NativeSettingsAction {
     InstallMarketplacePlugin { plugin_id: String },
     UninstallMarketplacePlugin { plugin_id: String },
     RefreshMarketplace,
-    SubmitMarketplaceReport { plugin_id: String, reason: String, details: String },
-    UpdateOwnedMarketplaceListing {
-        plugin_id: String,
-        description: String,
-        discord_server: Option<String>,
-        readme_markdown: String,
-    },
+    /// The Marketplace is on screen now.
+    OpenMarketplace,
     CloseCustomModal { plugin_id: String, modal_id: String, on_close: Option<HandlerId> },
     OpenSafeModeDrawer,
     StartElementPicker,
@@ -279,7 +232,10 @@ pub struct NativeAuthorBadge {
 pub struct NativeMarketplaceEntry {
     pub id: String,
     pub name: String,
+    /// The installed version, or the one that would be installed.
     pub version: String,
+    /// Set if the catalog has a newer version than the installed one.
+    pub new_version: Option<String>,
     pub description: String,
     pub readme_markdown: String,
     pub category: String,
@@ -287,9 +243,9 @@ pub struct NativeMarketplaceEntry {
     pub discord_server: Option<String>,
     pub permissions: Vec<String>,
     pub sha256: String,
-    pub verified_signature: bool,
+    /// Where its code is in Sunrise's repository.
+    pub source_path: String,
     pub installed: bool,
-    pub owned_by_user: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -309,7 +265,6 @@ pub struct NativeSettingsPageSnapshot {
     pub plugins: Vec<NativePluginRow>,
     pub marketplace: Vec<NativeMarketplaceEntry>,
     pub themes: Vec<NativeThemeRow>,
-    pub marketplace_registry_url: String,
     pub marketplace_status: String,
 }
 
@@ -383,44 +338,13 @@ struct SettingsUiState {
     active_custom_modal: Option<ModalSpec>,
     selected_marketplace_id: Option<String>,
     open_overflow_menu_id: Option<String>,
-    report_modal_plugin_id: Option<String>,
-    report_reason: MarketplaceReportReason,
-    edit_modal_plugin_id: Option<String>,
-    edit_field_focus: Option<EditListingField>,
-    edit_description: String,
-    edit_discord_invite: String,
-    edit_readme: String,
-    edit_error: Option<String>,
-    submit_guide_open: bool,
     error_banner: Option<String>,
     last_copied_manifest: Option<String>,
-    /// Packages whose install animation must not show because they are being removed.
-    suppressed_installs: FxHashSet<String>,
 }
 
 impl SettingsUiState {
-    fn is_text_input_focused(&self) -> bool {
-        self.search_focused
-            || (self.edit_modal_plugin_id.is_some() && self.edit_field_focus.is_some())
-    }
-
-    /// The text being typed into, and how many bytes it may hold.
-    fn focused_text(&mut self) -> Option<(&mut String, usize)> {
-        if self.edit_modal_plugin_id.is_none() {
-            return self.search_focused.then_some((&mut self.search_query, 96));
-        }
-        Some(match self.edit_field_focus? {
-            EditListingField::Description => (&mut self.edit_description, 240),
-            EditListingField::DiscordInvite => (&mut self.edit_discord_invite, 128),
-            EditListingField::Readme => (&mut self.edit_readme, 4096),
-        })
-    }
-
     fn clear_text_focus(&mut self) -> bool {
-        let had_focus = self.search_focused || self.edit_field_focus.is_some();
-        self.search_focused = false;
-        self.edit_field_focus = None;
-        had_focus
+        std::mem::take(&mut self.search_focused)
     }
 
     fn close_menus(&mut self) -> bool {
@@ -435,15 +359,7 @@ impl SettingsUiState {
 
     /// Closes every dialog of the page itself. Returns whether one was open.
     fn close_dialogs(&mut self) -> bool {
-        let had_dialog = self.active_plugin_modal_id.is_some()
-            || self.report_modal_plugin_id.is_some()
-            || self.edit_modal_plugin_id.is_some();
-        self.active_plugin_modal_id = None;
-        self.report_modal_plugin_id = None;
-        self.edit_modal_plugin_id = None;
-        self.edit_field_focus = None;
-        self.edit_error = None;
-        had_dialog
+        self.active_plugin_modal_id.take().is_some()
     }
 
     fn reset_overlays(&mut self) {
@@ -474,7 +390,7 @@ fn ui_state() -> &'static Mutex<SettingsUiState> {
 fn update_state<R>(change: impl FnOnce(&mut SettingsUiState) -> R) -> R {
     let mut st = ui_state().lock();
     let out = change(&mut st);
-    SETTINGS_TEXT_INPUT_FOCUSED.store(st.is_text_input_focused(), Ordering::Release);
+    SETTINGS_TEXT_INPUT_FOCUSED.store(st.search_focused, Ordering::Release);
     out
 }
 
@@ -507,7 +423,11 @@ fn ensure_shell_callbacks() {
 
 pub fn activate_sunrise_settings_page() -> bool {
     ensure_shell_callbacks();
-    crate::settings_shell::activate_sunrise_settings_page()
+    let is_open = crate::settings_shell::activate_sunrise_settings_page();
+    if is_open && active_settings_tab() == SunriseSettingsTab::Marketplace {
+        emit_native_settings_action(NativeSettingsAction::OpenMarketplace);
+    }
+    is_open
 }
 
 pub fn register_native_settings_action_callback(
@@ -604,14 +524,45 @@ fn is_background_mode() -> bool {
 }
 
 fn open_validated_discord_invite(raw_url: &str) -> bool {
-    let Some(safe_url) = validate_discord_invite_url(raw_url) else {
-        return false;
+    validate_discord_invite_url(raw_url).is_some_and(|url| open_in_browser(&url))
+}
+
+/// How to add a plugin to the Marketplace.
+pub fn submit_plugin_url() -> String {
+    format!("{REPOSITORY_URL}/blob/main/CONTRIBUTING.md")
+}
+
+/// A GitHub issue that already says which plugin it is about.
+pub fn report_plugin_url(package: &NativeMarketplaceEntry, discord_version: &str) -> String {
+    let plain = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect()
     };
+    let (id, version) = (plain(&package.id), plain(&package.version));
+    let discord = plain(discord_version);
+    format!(
+        "{REPOSITORY_URL}/issues/new?template=plugin-report.yml&title=Report+{id}\
+         &plugin={id}&version={version}&discord={discord}"
+    )
+}
+
+pub fn plugin_source_url(package: &NativeMarketplaceEntry) -> Option<String> {
+    let path = &package.source_path;
+    let is_plain = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    (path.starts_with("plugins/") && is_plain && !path.contains(".."))
+        .then(|| format!("{REPOSITORY_URL}/tree/main/{path}"))
+}
+
+fn open_in_browser(url: &str) -> bool {
     if is_background_mode() {
         return true;
     }
     std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", &safe_url])
+        .args(["url.dll,FileProtocolHandler", url])
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .spawn()
         .is_ok()
@@ -619,21 +570,6 @@ fn open_validated_discord_invite(raw_url: &str) -> bool {
 
 pub fn update_native_settings_snapshot(snapshot: NativeSettingsPageSnapshot) {
     ensure_shell_callbacks();
-    let suppressed = update_state(|st| {
-        let suppressed = st.suppressed_installs.clone();
-        for m in snapshot.marketplace.iter().filter(|m| !m.installed) {
-            st.suppressed_installs.remove(&m.id);
-        }
-        suppressed
-    });
-    {
-        let mut engine = global_motion_engine().lock();
-        for m in &snapshot.marketplace {
-            if m.installed && !suppressed.contains(&m.id) {
-                engine.mark_install_completed(&m.id);
-            }
-        }
-    }
     let has_changed = {
         let mut shown = snapshot_store().write();
         // The page does not show this count, and it goes up all the time.
@@ -663,16 +599,7 @@ pub fn is_settings_text_input_focused() -> bool {
 
 /// Text fields whose text is kept here and not in the interaction store.
 pub fn is_settings_text_field(element_id: &str) -> bool {
-    element_id == "sunrise-search-input" || edit_field_from_id(element_id).is_some()
-}
-
-fn edit_field_from_id(element_id: &str) -> Option<EditListingField> {
-    match element_id {
-        "sunrise-market-edit-field-desc" => Some(EditListingField::Description),
-        "sunrise-market-edit-field-discord" => Some(EditListingField::DiscordInvite),
-        "sunrise-market-edit-field-readme" => Some(EditListingField::Readme),
-        _ => None,
-    }
+    element_id == "sunrise-search-input"
 }
 
 pub fn active_settings_tab() -> SunriseSettingsTab {
@@ -689,10 +616,12 @@ pub fn set_active_settings_tab(tab: SunriseSettingsTab) {
         st.category_filter = PluginCategoryFilter::All;
         st.filter_mode = PluginFilterMode::All;
         st.selected_marketplace_id = None;
-        st.submit_guide_open = false;
     });
     set_focused_input_key(None);
     invalidate_phoenix_window();
+    if tab == SunriseSettingsTab::Marketplace {
+        emit_native_settings_action(NativeSettingsAction::OpenMarketplace);
+    }
 }
 
 pub fn is_filter_dropdown_open() -> bool {
@@ -746,15 +675,9 @@ pub fn active_modal_id() -> Option<String> {
     if let Some(pid) = &st.active_plugin_modal_id {
         return Some(format!("plugin-settings:{pid}"));
     }
-    if let Some(spec) = &st.active_custom_modal {
-        return Some(spec.modal_id.clone());
-    }
-    if let Some(pid) = &st.report_modal_plugin_id {
-        return Some(format!("report:{pid}"));
-    }
-    st.edit_modal_plugin_id
+    st.active_custom_modal
         .as_ref()
-        .map(|pid| format!("edit:{pid}"))
+        .map(|spec| spec.modal_id.clone())
 }
 
 pub fn open_custom_modal(spec: ModalSpec) {
@@ -844,17 +767,27 @@ pub fn dismiss_active_settings_overlay_on_escape() -> bool {
 }
 
 pub fn marketplace_install_progress(plugin_id: &str) -> Option<f32> {
-    if ui_state().lock().suppressed_installs.contains(plugin_id) {
-        return None;
-    }
     global_motion_engine().lock().install_progress(plugin_id)
+}
+
+/// The other end of a click on Install or Update.
+pub fn finish_marketplace_install(plugin_id: &str, error: Option<String>) {
+    {
+        let mut engine = global_motion_engine().lock();
+        if error.is_none() {
+            engine.mark_install_completed(plugin_id);
+        } else {
+            engine.cancel_install(plugin_id);
+        }
+    }
+    // An error of another plugin stays until the next click.
+    if error.is_some() {
+        set_settings_error_banner(error);
+    }
 }
 
 pub fn set_settings_error_banner(error: Option<String>) {
     ensure_shell_callbacks();
-    if error.is_some() {
-        global_motion_engine().lock().cancel_all_installs();
-    }
     update_state(|st| st.error_banner = error);
     invalidate_phoenix_window();
 }
@@ -937,15 +870,10 @@ pub fn handle_settings_text_char(codepoint: u32) -> bool {
         return true;
     }
     let typed = update_state(|st| {
-        let is_invite = st.edit_field_focus == Some(EditListingField::DiscordInvite);
-        let Some((text, max_len)) = st.focused_text() else {
-            return false;
-        };
-        if text.len() + ch.len_utf8() <= max_len && !(is_invite && ch.is_whitespace()) {
-            text.push(ch);
+        if st.search_focused && st.search_query.len() + ch.len_utf8() <= MAX_SEARCH_BYTES {
+            st.search_query.push(ch);
         }
-        st.edit_error = None;
-        true
+        st.search_focused
     });
     if typed {
         redraw_page();
@@ -963,33 +891,16 @@ pub fn handle_settings_text_key_down(vk: u32) -> bool {
     const VK_ESCAPE_U32: u32 = 0x1B;
 
     let handled = update_state(|st| {
-        let field = st.edit_field_focus;
-        let Some((text, max_len)) = st.focused_text() else {
+        if !st.search_focused {
             return false;
-        };
+        }
         match vk {
             VK_BACK_U32 => {
-                text.pop();
+                st.search_query.pop();
             }
-            VK_ESCAPE_U32 if field.is_none() && !text.is_empty() => text.clear(),
-            VK_ESCAPE_U32 => {
-                st.clear_text_focus();
-            }
-            VK_RETURN_U32 if field == Some(EditListingField::Readme) => {
-                if text.len() < max_len {
-                    text.push('\n');
-                }
-            }
-            VK_RETURN_U32 => {
-                st.clear_text_focus();
-            }
-            VK_TAB_U32 => {
-                st.edit_field_focus = field.map(|f| match f {
-                    EditListingField::Description => EditListingField::DiscordInvite,
-                    EditListingField::DiscordInvite => EditListingField::Readme,
-                    EditListingField::Readme => EditListingField::Description,
-                });
-            }
+            VK_ESCAPE_U32 if !st.search_query.is_empty() => st.search_query.clear(),
+            VK_ESCAPE_U32 | VK_RETURN_U32 => st.search_focused = false,
+            VK_TAB_U32 => {}
             _ => return false,
         }
         true
@@ -1068,7 +979,6 @@ fn dispatch_view_control(element_id: &str) -> bool {
             update_state(|st| {
                 st.close_menus();
                 st.search_focused = true;
-                st.edit_field_focus = None;
                 if element_id == "sunrise-search-clear" {
                     st.search_query.clear();
                 }
@@ -1101,92 +1011,18 @@ fn dispatch_view_control(element_id: &str) -> bool {
 }
 
 fn dispatch_dialog_control(element_id: &str) -> bool {
-    if let Some(field) = edit_field_from_id(element_id) {
-        set_focused_input_key(None);
-        update_state(|st| {
-            st.edit_field_focus = Some(field);
-            st.search_focused = false;
-        });
-        redraw_page();
-        return true;
-    }
-    if let Some(reason) = element_id
-        .strip_prefix("sunrise-market-report-reason-")
-        .and_then(|code| {
-            MarketplaceReportReason::ALL
-                .into_iter()
-                .find(|r| r.code() == code)
-        })
-    {
-        update_state(|st| st.report_reason = reason);
-        redraw_page();
-        return true;
-    }
     match element_id {
         "sunrise-modal-scrim"
         | "sunrise-modal-close"
-        | "sunrise-modal-done"
-        | "sunrise-market-report-cancel"
-        | "sunrise-market-edit-cancel" => close_active_modal(),
+        | "sunrise-modal-done" => close_active_modal(),
         "sunrise-modal-card" => {
             if update_state(SettingsUiState::close_menus) {
                 redraw_page();
             }
             true
         }
-        "sunrise-market-report-submit" => {
-            submit_report();
-            true
-        }
-        "sunrise-market-edit-save" => {
-            save_edited_listing();
-            true
-        }
         _ => false,
     }
-}
-
-fn submit_report() {
-    let Some((plugin_id, reason)) = update_state(|st| {
-        st.error_banner = None;
-        let plugin_id = st.report_modal_plugin_id.take()?;
-        Some((plugin_id, st.report_reason))
-    }) else {
-        return;
-    };
-    emit_native_settings_action(NativeSettingsAction::SubmitMarketplaceReport {
-        plugin_id,
-        reason: reason.code().to_owned(),
-        details: "Submitted from Sunrise Marketplace UI".to_owned(),
-    });
-    invalidate_phoenix_window();
-}
-
-fn save_edited_listing() {
-    let listing = update_state(|st| {
-        let plugin_id = st.edit_modal_plugin_id.clone()?;
-        let invite = st.edit_discord_invite.trim();
-        let discord_server = validate_discord_invite_url(invite);
-        if discord_server.is_none() && !invite.is_empty() {
-            st.edit_error = Some(
-                "Use an invite link like https://discord.gg/code or https://discord.com/invite/code."
-                    .to_owned(),
-            );
-            return None;
-        }
-        st.close_dialogs();
-        st.error_banner = None;
-        Some(NativeSettingsAction::UpdateOwnedMarketplaceListing {
-            plugin_id,
-            description: st.edit_description.clone(),
-            discord_server,
-            readme_markdown: st.edit_readme.clone(),
-        })
-    });
-    if let Some(listing) = listing {
-        emit_native_settings_action(listing);
-    }
-    invalidate_phoenix_window();
 }
 
 /// Switches of plugins and themes, and the controls inside a plugin's settings.
@@ -1245,7 +1081,10 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
         redraw_page();
         return true;
     }
-    if let Some(compound) = element_id.strip_prefix("sunrise-modal-select-trigger-") {
+    if let Some(compound) = element_id
+        .strip_prefix("sunrise-modal-select-trigger-")
+        .filter(|compound| snapshot_store().read().setting(compound).is_some())
+    {
         set_focused_input_key(None);
         update_state(|st| {
             let was_open = st.modal_open_select_key.as_deref() == Some(compound);
@@ -1306,14 +1145,7 @@ fn dispatch_package_control(element_id: &str) -> bool {
             close_marketplace_detail();
             return true;
         }
-        "sunrise-market-submit-toggle" => {
-            update_state(|st| {
-                st.submit_guide_open = !st.submit_guide_open;
-                st.clear_text_focus();
-            });
-            invalidate_phoenix_window();
-            return true;
-        }
+        "sunrise-market-submit" => return open_in_browser(&submit_plugin_url()),
         "sunrise-market-refresh" => {
             emit_native_settings_action(NativeSettingsAction::RefreshMarketplace);
             redraw_page();
@@ -1344,7 +1176,6 @@ fn dispatch_package_control(element_id: &str) -> bool {
         update_state(|st| {
             st.close_menus();
             st.error_banner = None;
-            st.suppressed_installs.remove(pid);
         });
         global_motion_engine().lock().start_install(pid);
         emit_native_settings_action(NativeSettingsAction::InstallMarketplacePlugin {
@@ -1357,45 +1188,29 @@ fn dispatch_package_control(element_id: &str) -> bool {
         update_state(|st| {
             st.close_menus();
             st.error_banner = None;
-            st.suppressed_installs.insert(pid.to_owned());
         });
+        global_motion_engine().lock().cancel_install(pid);
         emit_native_settings_action(NativeSettingsAction::UninstallMarketplacePlugin {
             plugin_id: pid.to_owned(),
         });
         redraw_page();
         return true;
     }
-    if let Some(pid) = rest.strip_prefix("report-") {
-        if snapshot_store().read().package(pid).is_none() {
-            return false;
+    let github_page = {
+        let snap = snapshot_store().read();
+        if let Some(pid) = rest.strip_prefix("report-") {
+            snap.package(pid)
+                .map(|package| report_plugin_url(package, &snap.build_version))
+        } else if let Some(pid) = rest.strip_prefix("source-") {
+            snap.package(pid).and_then(plugin_source_url)
+        } else {
+            None
         }
-        update_state(|st| {
-            st.reset_overlays();
-            st.report_modal_plugin_id = Some(pid.to_owned());
-            st.report_reason = MarketplaceReportReason::default();
-        });
-        invalidate_phoenix_window();
-        return true;
-    }
-    if let Some(pid) = rest.strip_prefix("edit-") {
-        let owned = snapshot_store()
-            .read()
-            .package(pid)
-            .filter(|m| m.owned_by_user)
-            .cloned();
-        let Some(item) = owned else {
-            return false;
-        };
-        update_state(|st| {
-            st.reset_overlays();
-            st.edit_modal_plugin_id = Some(item.id);
-            st.edit_description = item.description;
-            st.edit_discord_invite = item.discord_server.unwrap_or_default();
-            st.edit_readme = item.readme_markdown;
-            st.edit_field_focus = Some(EditListingField::Description);
-        });
-        invalidate_phoenix_window();
-        return true;
+    };
+    if let Some(url) = github_page {
+        update_state(SettingsUiState::close_menus);
+        redraw_page();
+        return open_in_browser(&url);
     }
     if let Some(pid) = element_id
         .strip_prefix("sunrise-market-copy-hash-")

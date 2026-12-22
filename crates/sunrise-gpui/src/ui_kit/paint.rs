@@ -720,63 +720,46 @@ impl Resolver<'_> {
             })
         };
 
-        let content = if view.multiline {
-            let (shown, token) = match view.caret {
-                None if is_empty => (view.placeholder.clone(), "input_placeholder_text_default"),
-                None => (view.value.clone(), "input_text_default"),
-                Some(caret) => {
-                    let mut with_caret = view.value.clone();
-                    with_caret.insert(caret.min(view.value.len()), '|');
-                    (with_caret, "input_text_default")
-                }
-            };
-            super::wrapped_text(shown).with_style(|mut s| {
-                s.visual.font_size = None;
-                s.visual.line_height = None;
-                s.fg(mana(token))
-            })
-        } else {
-            let line = row().with_style(|s| {
-                s.flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .flex_basis(LengthValue::Px(0.0))
-                    .min_size(Some(0.0), None)
-                    .align(AlignValue::Center)
-                    .overflow_hidden()
-            });
-            match view.caret {
-                Some(caret) if !is_empty => {
-                    let caret = caret.min(view.value.len());
-                    let (before, after) = view.value.split_at(caret);
-                    // The end of a long text matters while typing, the start after Home.
-                    let anchor = if caret * 2 >= view.value.len() {
-                        JustifyValue::End
-                    } else {
-                        JustifyValue::Start
-                    };
-                    let overflows = view.value.chars().count() > 24;
-                    line.with_style(|s| if overflows { s.justify(anchor) } else { s })
-                        .child_opt(
-                            (!before.is_empty()).then(|| piece(show(before), "input_text_default")),
-                        )
-                        .child(caret_bar())
-                        .child_opt(
-                            (!after.is_empty()).then(|| piece(show(after), "input_text_default")),
-                        )
-                }
-                Some(_) => line.child(caret_bar()).child(piece(
-                    view.placeholder.clone(),
-                    "input_placeholder_text_default",
-                )),
-                None if is_empty => line.child(
-                    piece(view.placeholder.clone(), "input_placeholder_text_default")
-                        .with_style(|s| s.flex_shrink(1.0).truncate()),
-                ),
-                None => line.child(
-                    piece(show(&view.value), "input_text_default")
-                        .with_style(|s| s.flex_shrink(1.0).truncate()),
-                ),
+        let line = row().with_style(|s| {
+            s.flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(LengthValue::Px(0.0))
+                .min_size(Some(0.0), None)
+                .align(AlignValue::Center)
+                .overflow_hidden()
+        });
+        let content = match view.caret {
+            Some(caret) if !is_empty => {
+                let caret = caret.min(view.value.len());
+                let (before, after) = view.value.split_at(caret);
+                // The end of a long text matters while typing, the start after Home.
+                let anchor = if caret * 2 >= view.value.len() {
+                    JustifyValue::End
+                } else {
+                    JustifyValue::Start
+                };
+                let overflows = view.value.chars().count() > 24;
+                line.with_style(|s| if overflows { s.justify(anchor) } else { s })
+                    .child_opt(
+                        (!before.is_empty()).then(|| piece(show(before), "input_text_default")),
+                    )
+                    .child(caret_bar())
+                    .child_opt(
+                        (!after.is_empty()).then(|| piece(show(after), "input_text_default")),
+                    )
             }
+            Some(_) => line.child(caret_bar()).child(piece(
+                view.placeholder.clone(),
+                "input_placeholder_text_default",
+            )),
+            None if is_empty => line.child(
+                piece(view.placeholder.clone(), "input_placeholder_text_default")
+                    .with_style(|s| s.flex_shrink(1.0).truncate()),
+            ),
+            None => line.child(
+                piece(show(&view.value), "input_text_default")
+                    .with_style(|s| s.flex_shrink(1.0).truncate()),
+            ),
         };
 
         let trailing = std::mem::take(&mut node.children);

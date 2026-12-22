@@ -22,7 +22,6 @@ const guiFacade: GuiClient = {
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
   closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
   clearAll: () => createSunriseClient().gui.clearAll(),
 };
 

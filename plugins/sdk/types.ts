@@ -620,7 +620,6 @@ export interface RawSunriseHost {
     registerSettingsSchema?(defsJson: string): void;
     openModal?(modalJson: string): void;
     closeModal?(modalId?: string): void;
-    setSilentTyping(enabled: boolean): void;
     clearAll(): void;
   };
   settings?: {

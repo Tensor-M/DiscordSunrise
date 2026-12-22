@@ -26,7 +26,7 @@ export const settings = definePluginSettings({
   showNoticeOnBlock: {
     type: OptionType.BOOLEAN,
     title: "Show notice on block",
-    description: "Display a subtle toast each time a typing request is suppressed.",
+    description: "Tells you with a toast each time Discord wanted to show that you are typing.",
     default: false,
   },
 });
@@ -79,7 +79,7 @@ function syncEndpointAndButton(client: SunriseClient): void {
           settings.set("enabled", next);
           syncEndpointAndButton(client);
           client.notices.info(
-            next ? "SilentTyping enabled (typing hidden)" : "SilentTyping disabled (typing visible)",
+            next ? "Others can't see you typing" : "Others can see you typing",
             2000,
           );
         },
@@ -130,7 +130,7 @@ export default definePlugin({
       if (isTypingRequest(req.method, req.path)) {
         blockedCount += 1;
         if (settings.store.showNoticeOnBlock) {
-          ctx.notices.info(`Blocked typing request (#${blockedCount})`, 1800);
+          ctx.notices.info("SilentTyping hid that you are typing", 2000);
         }
         return false;
       }

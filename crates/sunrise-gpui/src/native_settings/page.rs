@@ -14,11 +14,11 @@ use sunrise_abi::{
 };
 
 use super::{
-    EditListingField, MarketplaceReportReason, NativeAuthorBadge, NativeMarketplaceEntry,
+    NativeAuthorBadge, NativeMarketplaceEntry,
     NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot, NativeThemeRow,
     PluginCategoryFilter, PluginFilterMode, SettingsUiState, SunriseSettingsTab,
     current_settings_grid_columns, emit_setting_value, format_number_json,
-    marketplace_install_progress, snapshot_store, ui_state, validate_discord_invite_url,
+    marketplace_install_progress, plugin_source_url, snapshot_store, ui_state, validate_discord_invite_url,
 };
 use crate::animations::{
     LAYER_SLIDE_TIMING, MENU_TIMING, MotionCurve, MotionPass, PhoenixTimingSpec,
@@ -38,10 +38,10 @@ use crate::splicer::{
 };
 use crate::theme_tokens::{ColorToken, current_live_tokens, mana, sync_live_tokens_if_changed};
 use crate::ui_kit::{
-    ControlSize, InputView, ModalStage, RetainedNode, SwitchStyleMode, UiStyle, VnodeContext,
-    badge, banner, button, card, col, divider, field_label, fill_col, format_slider_value,
-    heading, icon_button, input_field, materialize_retained_node, menu_panel, menu_row,
-    modal_shell, muted, progress_bar, radio, row, select_trigger, setting_row, sized_button,
+    ControlSize, InputView, ModalStage, RetainedNode, Select, SelectOption, SwitchStyleMode,
+    UiStyle, VnodeContext, badge, banner, button, card, col, divider, field_label, fill_col,
+    format_slider_value, heading, icon_button, input_field, materialize_retained_node, menu_panel,
+    menu_row, modal_shell, muted, progress_bar, row, select, setting_row, sized_button,
     slider, switch, tabs, text, text_input, vnode_to_retained, wrapped_text,
 };
 
@@ -50,8 +50,18 @@ const CONTENT_MAX_WIDTH: f32 = 696.0;
 const PAGE_SLIDE_PX: f32 = 8.0;
 const MENU_SLIDE_PX: f32 = 4.0;
 const MENU_ROW_PX: f32 = 34.0;
-const MENU_MAX_HEIGHT: f32 = 320.0;
 const MENU_MIN_HEIGHT: f32 = 84.0;
+const MENU_GAP_PX: f32 = 4.0;
+const PACKAGE_MENU_WIDTH: f32 = 196.0;
+/// Stands in for an element that was not drawn yet.
+const UNKNOWN_ANCHOR: ClipRectF = ClipRectF {
+    left: 24.0,
+    top: 120.0,
+    right: 212.0,
+    bottom: 160.0,
+};
+/// How far a select's list stays away from the edge of the window.
+const SELECT_MARGIN_PX: f32 = 12.0;
 
 const DIALOG_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
     enter_ms: 200.0,
@@ -65,7 +75,6 @@ const ICON_SEARCH: &str = "icons/MagnifyingGlass.svg";
 const ICON_CLOSE: &str = "icons/XSmall.svg";
 const ICON_MORE: &str = "icons/MoreHorizontal.svg";
 const ICON_BACK: &str = "icons/ArrowSmallLeft.svg";
-const ICON_REFRESH: &str = "icons/Refresh.svg";
 const ICON_EXTERNAL: &str = "icons/LinkExternalSmall.svg";
 
 /// Discord's element that the page scrolls in. It has its own padding around the page.
@@ -141,8 +150,13 @@ pub fn build_settings_page() -> RetainedNode {
         .child(slide_in(active_view(&snap, &state), &state));
 
     let dialog = DIALOG.present(active_dialog(&snap, &state, stage), slide_dialog);
-    let menu = active_menu(&snap, &state, stage);
-    let backdrop = menu.is_some().then(|| menu_backdrop(stage));
+    let list = open_select(&snap, &state).map(|select| below_field(select, stage));
+    let menu = package_menu(&snap, &state, stage);
+    let backdrop = (list.is_some() || menu.is_some()).then(|| menu_backdrop(stage));
+    let goes_below = list.as_ref().is_none_or(|(_, goes_below)| *goes_below);
+    let list = SELECT_LIST.present(list.map(|(list, _)| list), |list, shown| {
+        select::growing(list, shown, goes_below)
+    });
     let menu = MENU.present(menu, slide_menu);
 
     let min_height = dialog
@@ -169,6 +183,7 @@ pub fn build_settings_page() -> RetainedNode {
         .child(content)
         .child_opt(dialog)
         .child_opt(backdrop)
+        .child_opt(list)
         .child_opt(menu)
 }
 
@@ -183,6 +198,11 @@ struct Overlay {
 static DIALOG: Overlay = Overlay {
     motion_key: "overlay:dialog",
     timing: DIALOG_TIMING,
+    last_shown: Mutex::new(None),
+};
+static SELECT_LIST: Overlay = Overlay {
+    motion_key: "overlay:select",
+    timing: select::LIST_TIMING,
     last_shown: Mutex::new(None),
 };
 static MENU: Overlay = Overlay {
@@ -219,7 +239,9 @@ impl Overlay {
 
 pub(super) fn forget_motion() {
     *DIALOG.last_shown.lock() = None;
+    *SELECT_LIST.last_shown.lock() = None;
     *MENU.last_shown.lock() = None;
+    select::forget_selects();
     global_motion_engine().lock().forget_surface(MOTION_SURFACE);
 }
 
@@ -437,42 +459,18 @@ fn themes_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Re
 }
 
 fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> RetainedNode {
-    let submit_label = if state.submit_guide_open {
-        "Hide Guide"
-    } else {
-        "Submit Plugin"
-    };
-    let actions = vec![
-        icon_button(
-            "sunrise-market-refresh",
-            ICON_REFRESH,
-            20.0,
-            Some("Refresh the catalog"),
-        ),
-        sized_button(
-            "sunrise-market-submit-toggle",
-            submit_label,
-            "secondary",
-            ControlSize::Large,
-            None,
-            false,
-        ),
-    ];
+    let submit = sized_button(
+        "sunrise-market-submit",
+        "Submit Plugin",
+        "secondary",
+        ControlSize::Large,
+        Some(ICON_EXTERNAL),
+        false,
+    );
     let mut children = vec![
-        toolbar(state, "Search the Marketplace", actions),
+        toolbar(state, "Search the Marketplace", vec![submit]),
         category_chips(state.category_filter),
     ];
-    if state.submit_guide_open {
-        children.push(card(
-            "sunrise-market-submit-guide",
-            Some("Submit a Plugin to Sunrise Marketplace"),
-            Some(
-                "Build your package with bun run build, sign its manifest and include the SHA-256. \
-                 Then add it to the DiscordSunrise registry.",
-            ),
-            Vec::new(),
-        ));
-    }
     let cards: Vec<RetainedNode> = snap
         .marketplace
         .iter()
@@ -488,11 +486,15 @@ fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) 
     if !cards.is_empty() {
         children.push(card_grid(cards, current_settings_grid_columns().min(2)));
     } else if snap.marketplace.is_empty() {
-        children.push(empty_state(
-            "sunrise-empty-marketplace",
-            "The catalog is empty",
-            "Refresh it to look for plugins again.",
-        ));
+        let retry = button("sunrise-market-refresh", "Try Again", "secondary", false);
+        children.push(
+            empty_state(
+                "sunrise-empty-marketplace",
+                "No plugins here yet",
+                &snap.marketplace_status,
+            )
+            .child(retry),
+        );
     } else {
         children.push(no_results("sunrise-empty-marketplace"));
     }
@@ -560,20 +562,55 @@ fn toolbar(
     })
     .child_opt(clear);
 
-    let marketplace = state.active_tab == SunriseSettingsTab::Marketplace;
     let filter = (state.active_tab != SunriseSettingsTab::Themes).then(|| {
-        select_trigger(
-            "sunrise-filter-dropdown-trigger",
-            state.filter_mode.label(marketplace),
-            state.filter_dropdown_open,
-        )
-        .with_style(|s| s.w(140.0).flex_shrink(0.0))
+        filter_select(state)
+            .field()
+            .with_style(|s| s.w(160.0).flex_shrink(0.0))
     });
     row()
         .with_style(|s| s.w_full().align(AlignValue::Center).gap(8.0))
         .child(search)
         .child_opt(filter)
         .children(actions)
+}
+
+fn filter_select(state: &SettingsUiState) -> Select {
+    let marketplace = state.active_tab == SunriseSettingsTab::Marketplace;
+    Select {
+        id: "sunrise-filter-dropdown-trigger".to_owned(),
+        label: state.filter_mode.label(marketplace).to_owned(),
+        options: PluginFilterMode::ALL
+            .into_iter()
+            .map(|mode| SelectOption {
+                id: format!("sunrise-dropdown-item-{}", mode.as_str()),
+                label: mode.label(marketplace).to_owned(),
+            })
+            .collect(),
+        selected: PluginFilterMode::ALL
+            .into_iter()
+            .position(|mode| mode == state.filter_mode),
+        is_open: state.filter_dropdown_open,
+    }
+}
+
+fn setting_select(item: &NativePluginSettingItem, compound: &str, is_open: bool) -> Select {
+    let id = format!("sunrise-modal-select-trigger-{compound}");
+    let value = shown_text(&id, &item.selected_value);
+    let selected = item.select_options.iter().position(|(v, _)| *v == value);
+    Select {
+        label: selected.map_or(value, |index| item.select_options[index].1.clone()),
+        options: item
+            .select_options
+            .iter()
+            .map(|(value, label)| SelectOption {
+                id: format!("sunrise-modal-select-opt-{compound}__{value}"),
+                label: label.clone(),
+            })
+            .collect(),
+        id,
+        selected,
+        is_open,
+    }
 }
 
 fn category_chips(active: PluginCategoryFilter) -> RetainedNode {
@@ -696,16 +733,6 @@ fn card_grid(cards: Vec<RetainedNode>, columns: usize) -> RetainedNode {
         .children(lines)
 }
 
-fn verified_badge(entry: &NativeMarketplaceEntry) -> Option<RetainedNode> {
-    entry.verified_signature.then(|| {
-        badge(
-            "Verified",
-            Some(mana("chip_green_dark_background")),
-            Some(mana("chip_green_dark_text")),
-        )
-    })
-}
-
 fn authors_line(authors: &[NativeAuthorBadge]) -> Option<String> {
     if authors.is_empty() {
         return None;
@@ -720,7 +747,7 @@ fn authors_line(authors: &[NativeAuthorBadge]) -> Option<String> {
     Some(format!("By {}", names.join(", ")))
 }
 
-/// Install button, install progress, or the switch and settings of an installed package.
+/// Install button, install progress, or what there is to do with an installed package.
 fn package_controls(
     snap: &NativeSettingsPageSnapshot,
     entry: &NativeMarketplaceEntry,
@@ -742,18 +769,25 @@ fn package_controls(
             false,
         ))];
     }
-    vec![
-        on_card(icon_button(
-            format!("sunrise-market-gear-{}", entry.id),
-            ICON_SETTINGS,
-            16.0,
-            Some("Plugin settings"),
-        )),
-        plugin_switch(
-            &entry.id,
-            snap.is_plugin_enabled(&entry.id).unwrap_or(false),
-        ),
-    ]
+    let update = entry.new_version.is_some().then(|| {
+        on_card(button(
+            format!("sunrise-market-install-{}", entry.id),
+            "Update",
+            "primary",
+            false,
+        ))
+    });
+    let gear = on_card(icon_button(
+        format!("sunrise-market-gear-{}", entry.id),
+        ICON_SETTINGS,
+        16.0,
+        Some("Plugin settings"),
+    ));
+    let is_enabled = snap.is_plugin_enabled(&entry.id).unwrap_or(false);
+    update
+        .into_iter()
+        .chain([gear, plugin_switch(&entry.id, is_enabled)])
+        .collect()
 }
 
 fn more_button(entry: &NativeMarketplaceEntry) -> RetainedNode {
@@ -792,8 +826,7 @@ fn package_card(
         .child(
             row()
                 .with_style(|s| s.align(AlignValue::Center).gap(8.0))
-                .child(badge(&entry.category, None, None))
-                .child_opt(verified_badge(entry)),
+                .child(badge(&entry.category, None, None)),
         )
         .child(
             row()
@@ -836,6 +869,10 @@ fn package_view(
     );
     let mut controls = package_controls(snap, entry);
     controls.push(more_button(entry));
+    let version = match &entry.new_version {
+        Some(new) if *new != entry.version => format!("v{} (v{new} is available)", entry.version),
+        _ => format!("v{}", entry.version),
+    };
     let title = row()
         .with_style(|s| s.w_full().align(AlignValue::Center).gap(16.0))
         .child(
@@ -846,9 +883,8 @@ fn package_view(
                     row()
                         .with_style(|s| s.w_full().wrap().align(AlignValue::Center).gap(8.0))
                         .child_opt(authors_line(&entry.authors).map(muted))
-                        .child(muted(format!("v{}", entry.version)))
-                        .child(badge(&entry.category, None, None))
-                        .child_opt(verified_badge(entry)),
+                        .child(muted(version))
+                        .child(badge(&entry.category, None, None)),
                 ),
         )
         .child(
@@ -912,21 +948,6 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
     } else {
         &snap.build_version
     };
-    let catalog_status = if snap.marketplace_status.is_empty() {
-        "Verified"
-    } else {
-        &snap.marketplace_status
-    };
-    let catalog_source = if snap.marketplace_registry_url.is_empty() {
-        "Using the catalog that comes with Sunrise."
-    } else {
-        &snap.marketplace_registry_url
-    };
-    let catalog = if catalog_status.contains(catalog_source) {
-        catalog_status.to_owned()
-    } else {
-        format!("{catalog_status} \u{2022} {catalog_source}")
-    };
     col()
         .with_style(|s| s.w_full().gap(8.0))
         .child(setting_row(
@@ -949,8 +970,8 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
         ))
         .child(setting_row(
             "sunrise-tool-marketplace-status",
-            "Marketplace Catalog & Verification",
-            Some(&catalog),
+            "Marketplace Catalog",
+            Some(&snap.marketplace_status),
             button("sunrise-market-refresh", "Refresh", "secondary", false),
         ))
         .child(setting_row(
@@ -966,14 +987,6 @@ fn active_dialog(
     state: &SettingsUiState,
     stage: ModalStage,
 ) -> Option<RetainedNode> {
-    if let Some(pid) = &state.report_modal_plugin_id {
-        let name = snap.package(pid).map_or(pid.as_str(), |m| m.name.as_str());
-        return Some(report_dialog(name, state.report_reason, stage));
-    }
-    if let Some(pid) = &state.edit_modal_plugin_id {
-        let name = snap.package(pid).map_or(pid.as_str(), |m| m.name.as_str());
-        return Some(edit_dialog(name, state, stage));
-    }
     if let Some(pid) = &state.active_plugin_modal_id {
         if let Some(plugin) = snap.plugins.iter().find(|p| p.id == *pid) {
             let open_select = state.modal_open_select_key.as_deref();
@@ -1069,14 +1082,7 @@ fn setting_control(
 
     let mut value_label = None;
     let control = if !item.select_options.is_empty() {
-        let id = format!("sunrise-modal-select-trigger-{compound}");
-        let selected = shown_text(&id, &item.selected_value);
-        let label = item
-            .select_options
-            .iter()
-            .find(|(value, _)| *value == selected)
-            .map_or(selected.as_str(), |(_, label)| label.as_str());
-        select_trigger(id, label, open_select == Some(compound.as_str()))
+        setting_select(item, &compound, open_select == Some(compound.as_str())).field()
     } else if let Some((reported, min, max, step)) = item.slider {
         let id = format!("sunrise-modal-slider-track-{compound}");
         let value = shown_number(&id, reported);
@@ -1141,98 +1147,6 @@ fn text_setting(plugin_id: &str, item: &NativePluginSettingItem, compound: &str)
     })
 }
 
-fn report_dialog(
-    package_name: &str,
-    selected: MarketplaceReportReason,
-    stage: ModalStage,
-) -> RetainedNode {
-    let reasons = MarketplaceReportReason::ALL
-        .into_iter()
-        .map(|reason| {
-            radio(
-                format!("sunrise-market-report-reason-{}", reason.code()),
-                reason == selected,
-                false,
-                Some(reason.label().to_owned()),
-            )
-        })
-        .collect();
-    modal_shell(
-        "sunrise-modal-card",
-        format!("Report {package_name}"),
-        Some("What is wrong with this plugin?"),
-        440.0,
-        stage,
-        reasons,
-        vec![
-            button("sunrise-market-report-cancel", "Cancel", "secondary", false),
-            button(
-                "sunrise-market-report-submit",
-                "Submit Report",
-                "danger",
-                false,
-            ),
-        ],
-    )
-}
-
-fn edit_dialog(package_name: &str, state: &SettingsUiState, stage: ModalStage) -> RetainedNode {
-    let field = |id: &str, label: &str, placeholder: &str, value: &str, kind: EditListingField| {
-        let view = InputView {
-            value: value.to_owned(),
-            placeholder: placeholder.to_owned(),
-            caret: (state.edit_field_focus == Some(kind)).then_some(value.len()),
-            multiline: kind != EditListingField::DiscordInvite,
-            ..Default::default()
-        };
-        col()
-            .with_style(|s| s.w_full().gap(8.0))
-            .child(field_label(label, None))
-            .child(input_field(id, view, ControlSize::Medium))
-    };
-    let mut body = vec![
-        field(
-            "sunrise-market-edit-field-desc",
-            "Description",
-            "What does your plugin do?",
-            &state.edit_description,
-            EditListingField::Description,
-        ),
-        field(
-            "sunrise-market-edit-field-discord",
-            "Discord Server Invite",
-            "https://discord.gg/code",
-            &state.edit_discord_invite,
-            EditListingField::DiscordInvite,
-        ),
-        field(
-            "sunrise-market-edit-field-readme",
-            "README",
-            "Markdown",
-            &state.edit_readme,
-            EditListingField::Readme,
-        ),
-    ];
-    if let Some(error) = &state.edit_error {
-        body.insert(
-            0,
-            banner("sunrise-market-edit-error", ColorToken::Danger, error),
-        );
-    }
-    modal_shell(
-        "sunrise-modal-card",
-        format!("Edit {package_name}"),
-        None,
-        540.0,
-        stage,
-        body,
-        vec![
-            button("sunrise-market-edit-cancel", "Cancel", "secondary", false),
-            button("sunrise-market-edit-save", "Save Changes", "primary", false),
-        ],
-    )
-}
-
 /// A dialog a plugin opened.
 fn custom_dialog(spec: &ModalSpec, stage: ModalStage) -> RetainedNode {
     let ctx = VnodeContext {
@@ -1280,66 +1194,67 @@ fn menu_backdrop(stage: ModalStage) -> RetainedNode {
         .blocks_clicks()
 }
 
-fn active_menu(
+fn open_select(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Option<Select> {
+    if let Some(compound) = &state.modal_open_select_key {
+        let (_, item) = snap.setting(compound)?;
+        return Some(setting_select(item, compound, true));
+    }
+    state.filter_dropdown_open.then(|| filter_select(state))
+}
+
+/// The list of a select with the field it belongs to, and whether it is below that field. It
+/// only goes above if it does not fit below and does fit there.
+fn below_field(select: Select, stage: ModalStage) -> (RetainedNode, bool) {
+    let field = page_rect(&select.id).unwrap_or(UNKNOWN_ANCHOR);
+    let wanted = select.list_height();
+    let room_below =
+        stage.top + stage.height - SELECT_MARGIN_PX - field.bottom - MENU_GAP_PX;
+    let room_above = field.top - MENU_GAP_PX - stage.top;
+    let goes_below = wanted <= room_below || wanted > room_above;
+    let height = if goes_below {
+        wanted.min(room_below.max(MENU_MIN_HEIGHT))
+    } else {
+        wanted
+    };
+    let top = if goes_below {
+        field.bottom + MENU_GAP_PX
+    } else {
+        field.top - MENU_GAP_PX - height
+    };
+    let list = select
+        .list(format!("sunrise-select-list-{}", select.id), height, |_, row| row)
+        .with_style(|s| {
+            s.absolute(Some(top), None, None, Some(field.left))
+                .w(field.width())
+                .h(height)
+        });
+    (list, goes_below)
+}
+
+/// The menu behind the "..." button of a package.
+fn package_menu(
     snap: &NativeSettingsPageSnapshot,
     state: &SettingsUiState,
     stage: ModalStage,
 ) -> Option<RetainedNode> {
-    if let Some(compound) = &state.modal_open_select_key {
-        let (_, item) = snap.setting(compound)?;
-        let trigger_id = format!("sunrise-modal-select-trigger-{compound}");
-        let selected = shown_text(&trigger_id, &item.selected_value);
-        let rows = item
-            .select_options
-            .iter()
-            .map(|(value, label)| {
-                menu_row(
-                    format!("sunrise-modal-select-opt-{compound}__{value}"),
-                    label,
-                    None,
-                    *value == selected,
-                    false,
-                )
-            })
-            .collect();
-        return Some(anchored_menu(
-            format!("sunrise-modal-select-menu-{compound}"),
-            rows,
-            &trigger_id,
-            MenuSide::SameWidth,
-            stage,
-        ));
-    }
-    if state.filter_dropdown_open {
-        let marketplace = state.active_tab == SunriseSettingsTab::Marketplace;
-        let rows = PluginFilterMode::ALL
-            .into_iter()
-            .map(|mode| {
-                menu_row(
-                    format!("sunrise-dropdown-item-{}", mode.as_str()),
-                    mode.label(marketplace),
-                    None,
-                    mode == state.filter_mode,
-                    false,
-                )
-            })
-            .collect();
-        return Some(anchored_menu(
-            "sunrise-filter-dropdown-menu".to_owned(),
-            rows,
-            "sunrise-filter-dropdown-trigger",
-            MenuSide::SameWidth,
-            stage,
-        ));
-    }
     let entry = snap.package(state.open_overflow_menu_id.as_deref()?)?;
-    Some(anchored_menu(
-        format!("sunrise-market-menu-{}", entry.id),
-        package_menu_rows(entry),
-        &format!("sunrise-market-more-{}", entry.id),
-        MenuSide::AlignRight(196.0),
-        stage,
-    ))
+    let button = page_rect(&format!("sunrise-market-more-{}", entry.id)).unwrap_or(UNKNOWN_ANCHOR);
+    let rows = package_menu_rows(entry);
+    let height = rows.len() as f32 * MENU_ROW_PX + 16.0;
+    let room_below = stage.top + stage.height - button.bottom - MENU_GAP_PX;
+    let room_above = button.top - MENU_GAP_PX - stage.top;
+    let top = if height <= room_below || room_below >= room_above {
+        button.bottom + MENU_GAP_PX
+    } else {
+        button.top - MENU_GAP_PX - height
+    };
+    let left = (button.right - PACKAGE_MENU_WIDTH).max(8.0);
+    Some(
+        menu_panel(format!("sunrise-market-menu-{}", entry.id), rows).with_style(|s| {
+            s.absolute(Some(top), None, None, Some(left))
+                .w(PACKAGE_MENU_WIDTH)
+        }),
+    )
 }
 
 fn package_menu_rows(entry: &NativeMarketplaceEntry) -> Vec<RetainedNode> {
@@ -1347,62 +1262,19 @@ fn package_menu_rows(entry: &NativeMarketplaceEntry) -> Vec<RetainedNode> {
         menu_row(
             format!("sunrise-overflow-item-{action}-{}", entry.id),
             label,
-            Some(icon),
-            false,
+            icon,
             danger,
         )
     };
     let mut rows = vec![item("copy", "Copy SHA-256", "icons/Copy.svg", false)];
-    if entry.owned_by_user {
-        rows.push(item("edit", "Edit Listing", "icons/Pencil.svg", false));
+    if plugin_source_url(entry).is_some() {
+        rows.push(item("source", "View Source", ICON_EXTERNAL, false));
     }
     rows.push(item("report", "Report Plugin", "icons/Flag.svg", true));
     if entry.installed && marketplace_install_progress(&entry.id).is_none() {
         rows.push(item("uninstall", "Uninstall", "icons/Trash.svg", true));
     }
     rows
-}
-
-enum MenuSide {
-    /// As wide as the element that opened it.
-    SameWidth,
-    /// This wide, ending where the element that opened it ends.
-    AlignRight(f32),
-}
-
-/// A menu below the element that opened it, or above if there is more room. It scrolls if the
-/// rows need more than there is.
-fn anchored_menu(
-    id: String,
-    rows: Vec<RetainedNode>,
-    trigger_id: &str,
-    side: MenuSide,
-    stage: ModalStage,
-) -> RetainedNode {
-    let trigger = page_rect(trigger_id).unwrap_or(ClipRectF::new(24.0, 120.0, 212.0, 160.0));
-    let (left, width) = match side {
-        MenuSide::SameWidth => (trigger.left, trigger.width().max(140.0)),
-        MenuSide::AlignRight(width) => ((trigger.right - width).max(8.0), width),
-    };
-    let full_height = rows.len() as f32 * MENU_ROW_PX + 16.0;
-    let wanted = full_height.min(MENU_MAX_HEIGHT);
-    let room_below = stage.top + stage.height - trigger.bottom - 4.0;
-    let room_above = trigger.top - 4.0 - stage.top;
-    let goes_below = wanted <= room_below || room_below >= room_above;
-    let room = if goes_below { room_below } else { room_above };
-    let height = wanted.min(room.max(MENU_MIN_HEIGHT));
-    let top = if goes_below {
-        trigger.bottom + 4.0
-    } else {
-        trigger.top - 4.0 - height
-    };
-    menu_panel(id, rows).with_style(|s| {
-        let mut s = s.absolute(Some(top), None, None, Some(left)).w(width);
-        if height < full_height {
-            s = s.h(height).scroll_y();
-        }
-        s
-    })
 }
 
 /// Where an element was last drawn, measured from the page's own corner.

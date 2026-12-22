@@ -9,9 +9,11 @@
 //! and the render runs inside a `MotionPass`.
 
 mod paint;
+pub(crate) mod select;
 mod vnode;
 
 pub use paint::{materialize_retained_node, resolve_node_tree};
+pub use select::{Select, SelectOption};
 pub use vnode::{VnodeContext, materialize_vnode_tree, vnode_to_retained};
 
 use std::sync::Arc;
@@ -21,7 +23,6 @@ use sunrise_abi::{
     UiEvent, VisualStylePatch,
 };
 
-use crate::dcomp::ClipRectF;
 use crate::interaction::{PaintLayer, SliderDragSpec, hovered_element_id, text_input_caret};
 use crate::seams::StyleExtraPatch;
 use crate::splicer::{CURSOR_STYLE_IBEAM, CURSOR_STYLE_POINTING_HAND};
@@ -365,7 +366,6 @@ pub struct InputView {
     pub placeholder: String,
     pub caret: Option<usize>,
     pub password: bool,
-    pub multiline: bool,
     pub leading_icon: Option<String>,
 }
 
@@ -927,17 +927,10 @@ pub fn input_field(id: impl Into<String>, view: InputView, size: ControlSize) ->
     } else {
         style.text_lg()
     };
-    style = if view.multiline {
-        style
-            .align(AlignValue::Start)
-            .py(9.0)
-            .min_size(Some(0.0), Some(height * 2.0))
-    } else {
-        style
-            .align(AlignValue::Center)
-            .h(height)
-            .min_size(Some(0.0), None)
-    };
+    style = style
+        .align(AlignValue::Center)
+        .h(height)
+        .min_size(Some(0.0), None);
     style.extra.mouse_cursor = Some(CURSOR_STYLE_IBEAM);
     RetainedNode {
         id: id.into(),
@@ -1026,51 +1019,11 @@ pub fn format_slider_value(value: f32, step: f32) -> String {
     format!("{value:.decimals$}")
 }
 
-pub fn select_trigger(
-    id: impl Into<String>,
-    selected_label: impl Into<String>,
-    is_open: bool,
-) -> RetainedNode {
-    let (chevron, border) = if is_open {
-        ("icons/ChevronSmallUp.svg", mana("input_border_active"))
-    } else {
-        ("icons/ChevronSmallDown.svg", mana("input_border_default"))
-    };
-    row()
-        .with_id(id)
-        .with_style(|s| {
-            s.w_full()
-                .min_size(Some(0.0), Some(40.0))
-                .align(AlignValue::Center)
-                .justify(JustifyValue::SpaceBetween)
-                .gap(8.0)
-                .pad(Edges {
-                    top: 7.0,
-                    right: 7.0,
-                    bottom: 7.0,
-                    left: 11.0,
-                })
-                .radius(8.0)
-                .bg(mana("input_background_default"))
-                .border(1.0, border)
-                .cursor_pointer()
-                .hover(UiStyle::default().bg(mana("interactive_background_hover")))
-        })
-        .child(fill_col().child(text(selected_label).with_style(|s| {
-            s.text_lg()
-                .font_weight(500)
-                .fg(mana("input_text_default"))
-                .truncate()
-        })))
-        .child(icon_svg("", chevron, 20.0, Some(mana("input_icon_default"))))
-}
-
-/// One row of a menu or select list.
+/// One row of a menu.
 pub fn menu_row(
     id: impl Into<String>,
     label: impl Into<String>,
-    icon: Option<&str>,
-    selected: bool,
+    icon: &str,
     danger: bool,
 ) -> RetainedNode {
     let (rest_fg, hover_fg, hover_bg) = if danger {
@@ -1089,38 +1042,26 @@ pub fn menu_row(
     row()
         .with_id(id)
         .with_style(|s| {
-            let s = s
-                .w_full()
+            s.w_full()
                 .min_size(None, Some(32.0))
                 .flex_shrink(0.0)
                 .align(AlignValue::Center)
                 .gap(8.0)
                 .p(8.0)
                 .radius(4.0)
-                .cursor_pointer();
-            if selected {
-                s.bg(mana("interactive_background_selected"))
-                    .fg(mana("interactive_text_active"))
-            } else {
-                s.fg(rest_fg)
-                    .hover(UiStyle::default().bg(hover_bg).fg(hover_fg))
-            }
+                .fg(rest_fg)
+                .hover(UiStyle::default().bg(hover_bg).fg(hover_fg))
+                .cursor_pointer()
         })
-        .child_opt(icon.map(|path| icon_svg("", path, 16.0, None)))
-        .child(fill_col().child(
-            inherited_text(label).with_style(|s| s.text_md().font_weight(500).truncate()),
-        ))
-        .child_opt(selected.then(|| {
-            icon_svg(
-                "",
-                "icons/CheckmarkSmallBold.svg",
-                16.0,
-                Some(mana("text_brand")),
-            )
-        }))
+        .child(icon_svg("", icon, 16.0, None))
+        .child(
+            fill_col().child(
+                inherited_text(label).with_style(|s| s.text_md().font_weight(500).truncate()),
+            ),
+        )
 }
 
-/// The panel behind menus and select lists.
+/// The panel behind menus.
 pub fn menu_panel(id: impl Into<String>, rows: Vec<RetainedNode>) -> RetainedNode {
     col()
         .with_id(id)
@@ -1134,31 +1075,6 @@ pub fn menu_panel(id: impl Into<String>, rows: Vec<RetainedNode>) -> RetainedNod
                 .shadow_high()
         })
         .children(rows)
-}
-
-pub fn floating_menu(
-    id: impl Into<String>,
-    item_prefix: &str,
-    anchor: ClipRectF,
-    options: &[(String, String)],
-    selected: &str,
-) -> RetainedNode {
-    let rows = options
-        .iter()
-        .map(|(val, label)| {
-            menu_row(
-                format!("{item_prefix}{val}"),
-                label,
-                None,
-                val == selected,
-                false,
-            )
-        })
-        .collect();
-    menu_panel(id, rows).with_style(|s| {
-        s.absolute(Some(anchor.bottom + 4.0), None, None, Some(anchor.left))
-            .min_size(Some(anchor.width().max(188.0)), None)
-    })
 }
 
 /// Mana's underlined tab bar.

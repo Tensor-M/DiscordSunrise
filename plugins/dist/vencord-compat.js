@@ -671,7 +671,10 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     get: (id, key, scope) => parseJsonOrNull(resolveHost().meta.get(scopeOf(scope), toSnowflake(id), key)),
     set: (id, key, value, scope) => resolveHost().meta.set(scopeOf(scope), toSnowflake(id), key, JSON.stringify(value)),
     remove: (id, key, scope) => resolveHost().meta.remove(scopeOf(scope), toSnowflake(id), key),
-    snapshot: (id, scope) => parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id))) ?? {},
+    snapshot: (id, scope) => {
+      const texts = parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id)));
+      return Object.fromEntries(Object.entries(texts ?? {}).map(([key, text]) => [key, parseJsonOrNull(text)]));
+    },
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope)
   };
   const slots = {
@@ -999,9 +1002,6 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     closeModal(modalId) {
       resolveHost().gui?.closeModal?.(modalId);
-    },
-    setSilentTyping(enabled) {
-      resolveHost().gui?.setSilentTyping(Boolean(enabled));
     },
     clearAll() {
       resolveHost().gui?.clearAll();
@@ -1346,7 +1346,6 @@ var guiFacade = {
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
   closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
   clearAll: () => createSunriseClient().gui.clearAll()
 };
 var ui2 = Object.assign({}, ui, { gui: guiFacade });
