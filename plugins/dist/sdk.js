@@ -18,6 +18,28 @@ var CANONICAL_SLOTS = [
   "context_menu",
   "settings.page"
 ];
+var COLOR_TOKENS = [
+  "text.primary",
+  "text.muted",
+  "text.link",
+  "text.positive",
+  "text.warning",
+  "text.danger",
+  "bg.primary",
+  "bg.secondary",
+  "bg.tertiary",
+  "bg.accent",
+  "bg.floating",
+  "bg.overlay",
+  "brand.primary",
+  "brand.hover",
+  "border.subtle",
+  "border.strong",
+  "status.online",
+  "status.idle",
+  "status.dnd",
+  "status.offline"
+];
 function snowflakeTimestampMs(id) {
   if (id === null || id === undefined)
     return null;
@@ -235,7 +257,50 @@ function normalizeStyle(input) {
     out.font_weight = fw;
   if (input.monospace !== undefined)
     out.monospace = input.monospace;
+  const fg = input.flex_grow ?? input.flexGrow;
+  if (fg !== undefined)
+    out.flex_grow = fg;
+  const fsh = input.flex_shrink ?? input.flexShrink;
+  if (fsh !== undefined)
+    out.flex_shrink = fsh;
+  const fwr = input.flex_wrap ?? input.flexWrap;
+  if (fwr !== undefined)
+    out.flex_wrap = fwr;
+  const ai = input.align_items ?? input.alignItems;
+  if (ai !== undefined)
+    out.align_items = ai;
+  const jc = input.justify_content ?? input.justifyContent;
+  if (jc !== undefined)
+    out.justify_content = jc;
+  const mnw = input.min_width ?? input.minWidth;
+  if (mnw !== undefined)
+    out.min_width = mnw;
+  const mnh = input.min_height ?? input.minHeight;
+  if (mnh !== undefined)
+    out.min_height = mnh;
+  const mxw = input.max_width ?? input.maxWidth;
+  if (mxw !== undefined)
+    out.max_width = mxw;
+  const mxh = input.max_height ?? input.maxHeight;
+  if (mxh !== undefined)
+    out.max_height = mxh;
+  if (input.overflow !== undefined)
+    out.overflow = input.overflow;
+  if (input.cursor !== undefined)
+    out.cursor = input.cursor;
+  if (input.hover !== undefined)
+    out.hover = normalizeStyle(input.hover);
+  if (input.focus !== undefined)
+    out.focus = normalizeStyle(input.focus);
+  if (input.motion !== undefined)
+    out.motion = input.motion;
   return out;
+}
+function bindSetting(pluginId, key) {
+  return { Setting: { plugin_id: pluginId, key } };
+}
+function bindLocal(surfaceId, key) {
+  return { Local: { surface_id: surfaceId, key } };
 }
 function collectClasses(props) {
   if (!props)
@@ -279,6 +344,10 @@ function makeNode(tag, props, children) {
   return {
     tag,
     id: props?.id,
+    key: props?.key ?? null,
+    tooltip: props?.tooltip ?? null,
+    bind: props?.bind ?? null,
+    disabled: Boolean(props?.disabled),
     style: normalizeStyle(props?.style),
     classes: collectClasses(props),
     onClick,
@@ -294,6 +363,17 @@ function normalizeOptions(opts) {
   return opts.map((entry) => Array.isArray(entry) ? entry : [entry.value, entry.label]);
 }
 var Fragment = Symbol.for("sunrise.fragment");
+function collectText(nodes) {
+  let out = "";
+  for (const c of nodes) {
+    if (Array.isArray(c)) {
+      out += collectText(c);
+    } else if (typeof c === "string" || typeof c === "number") {
+      out += String(c);
+    }
+  }
+  return out;
+}
 function h(type, props, ...children) {
   const p = props ?? {};
   if (typeof type === "function") {
@@ -302,7 +382,7 @@ function h(type, props, ...children) {
   if (type === Fragment) {
     return makeNode("fragment", p, children);
   }
-  const textContent = children.flat(Infinity).filter((c) => typeof c === "string" || typeof c === "number").map(String).join("");
+  const textContent = collectText(children);
   switch (type.toLowerCase()) {
     case "box":
     case "div":
@@ -344,7 +424,59 @@ function h(type, props, ...children) {
         }
       }, p);
     case "toggle":
+    case "switch":
       return makeNode({ Toggle: Boolean(p.checked ?? p.value) }, p);
+    case "checkbox":
+      return makeNode({
+        Checkbox: {
+          checked: Boolean(p.checked ?? p.value),
+          label: p.label ?? (textContent || null),
+          disabled: Boolean(p.disabled)
+        }
+      }, p);
+    case "radio":
+      return makeNode({
+        Radio: {
+          selected: Boolean(p.selected ?? p.checked),
+          value: String(p.value ?? p.label ?? textContent ?? ""),
+          label: p.label ?? (textContent || null),
+          disabled: Boolean(p.disabled)
+        }
+      }, p);
+    case "progress":
+      return makeNode({
+        Progress: {
+          value: typeof p.value === "number" ? p.value : null,
+          indeterminate: Boolean(p.indeterminate),
+          label: p.label ?? (textContent || null)
+        }
+      }, p);
+    case "spinner":
+      return makeNode({ Spinner: { size: p.size ?? null } }, p);
+    case "tabs": {
+      const tabItems = p.items ? p.items : (p.tabs ?? []).map((t) => ({
+        id: t.id,
+        label: t.label,
+        badge: t.badge !== undefined ? String(t.badge) : null
+      }));
+      return makeNode({
+        Tabs: {
+          active: p.active ?? p.activeId ?? tabItems[0]?.id ?? "",
+          items: tabItems
+        }
+      }, p);
+    }
+    case "card":
+      return makeNode({
+        Card: {
+          title: p.title ?? null,
+          subtitle: p.subtitle ?? null,
+          collapsible: Boolean(p.collapsible),
+          open: p.open ?? true
+        }
+      }, p, children);
+    case "markdown":
+      return makeNode({ Markdown: p.markdown ?? p.text ?? textContent }, p);
     case "input":
       return makeNode({
         Input: {
@@ -356,7 +488,7 @@ function h(type, props, ...children) {
     case "select":
       return makeNode({
         Select: {
-          selected: p.selected ?? String(p.value ?? ""),
+          selected: typeof p.selected === "string" ? p.selected : String(p.value ?? ""),
           options: normalizeOptions(p.options)
         }
       }, p);
@@ -439,11 +571,16 @@ var ui = {
     }, [makeNode({ Icon: props.icon }), btnNode]);
   },
   switch(props) {
+    const toggleStyle = { motion: "Switch", ...props.label || props.description ? {} : props.style };
     const toggleNode = makeNode({ Toggle: Boolean(props.checked) }, {
       id: props.label || props.description ? undefined : props.id,
+      key: props.label || props.description ? undefined : props.key,
+      tooltip: props.tooltip,
+      bind: props.bind,
+      disabled: props.disabled,
       classes: props.label || props.description ? props.disabled ? ["sunrise-switch", "sunrise-disabled"] : ["sunrise-switch"] : props.disabled ? ["sunrise-switch", "sunrise-disabled", ...props.classes ?? []] : ["sunrise-switch", ...props.classes ?? []],
       className: props.label || props.description ? undefined : props.className,
-      style: props.label || props.description ? undefined : props.style,
+      style: toggleStyle,
       onChange: props.disabled ? undefined : props.onChange
     });
     if (!props.label && !props.description)
@@ -457,6 +594,8 @@ var ui = {
     }
     return makeNode("Row", {
       id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
       classes: ["sunrise-switch-row", ...props.classes ?? []],
       className: props.className,
       style: { direction: "Row", gap: 12, ...props.style }
@@ -464,6 +603,73 @@ var ui = {
       makeNode("Column", { style: { direction: "Column", gap: 2 } }, textChildren),
       toggleNode
     ]);
+  },
+  checkbox(props) {
+    return makeNode({
+      Checkbox: {
+        checked: Boolean(props.checked),
+        label: props.label ?? null,
+        disabled: Boolean(props.disabled)
+      }
+    }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      bind: props.bind,
+      disabled: props.disabled,
+      onChange: props.disabled ? undefined : props.onChange,
+      style: { motion: "Checkbox", ...props.style },
+      classes: ["sunrise-checkbox", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  radio(props) {
+    return makeNode({
+      Radio: {
+        selected: Boolean(props.selected),
+        value: props.value,
+        label: props.label ?? null,
+        disabled: Boolean(props.disabled)
+      }
+    }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      bind: props.bind,
+      disabled: props.disabled,
+      onChange: props.disabled ? undefined : props.onChange,
+      style: { motion: "Radio", ...props.style },
+      classes: ["sunrise-radio", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  progress(valueOrProps) {
+    const props = typeof valueOrProps === "number" ? { value: valueOrProps } : valueOrProps;
+    return makeNode({
+      Progress: {
+        value: props.value ?? null,
+        indeterminate: Boolean(props.indeterminate),
+        label: props.label ?? null
+      }
+    }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      style: props.style,
+      classes: ["sunrise-progress", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  spinner(sizeOrProps) {
+    const props = typeof sizeOrProps === "number" ? { size: sizeOrProps } : sizeOrProps ?? {};
+    return makeNode({ Spinner: { size: props.size ?? null } }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      style: { motion: "Spinner", ...props.style },
+      classes: ["sunrise-spinner", ...props.classes ?? []],
+      className: props.className
+    });
   },
   toggle(value, props) {
     return makeNode({ Toggle: value }, props);
@@ -477,7 +683,11 @@ var ui = {
       }
     }, {
       id: props.id,
-      onChange: props.onChange,
+      key: props.key,
+      tooltip: props.tooltip,
+      bind: props.bind,
+      disabled: props.disabled,
+      onChange: props.disabled ? undefined : props.onChange,
       style: props.style,
       classes: ["sunrise-text-input", ...props.classes ?? []],
       className: props.className
@@ -495,7 +705,11 @@ var ui = {
         }
       }, {
         id: selectedOrProps.id,
-        onChange: selectedOrProps.onChange,
+        key: selectedOrProps.key,
+        tooltip: selectedOrProps.tooltip,
+        bind: selectedOrProps.bind,
+        disabled: selectedOrProps.disabled,
+        onChange: selectedOrProps.disabled ? undefined : selectedOrProps.onChange,
         style: selectedOrProps.style,
         classes: ["sunrise-select", ...selectedOrProps.classes ?? []],
         className: selectedOrProps.className
@@ -514,7 +728,11 @@ var ui = {
         }
       }, {
         id: valueOrProps.id,
-        onChange: valueOrProps.onChange,
+        key: valueOrProps.key,
+        tooltip: valueOrProps.tooltip,
+        bind: valueOrProps.bind,
+        disabled: valueOrProps.disabled,
+        onChange: valueOrProps.disabled ? undefined : valueOrProps.onChange,
         style: valueOrProps.style,
         classes: ["sunrise-slider", ...valueOrProps.classes ?? []],
         className: valueOrProps.className
@@ -523,44 +741,64 @@ var ui = {
     return makeNode({ Slider: { value: valueOrProps, min: min ?? 0, max: max ?? 100, step } }, props);
   },
   tabs(props) {
-    const items = props.tabs.map((tab) => {
-      const isActive = tab.id === props.activeId;
-      const label = tab.badge !== undefined ? `${tab.label} (${tab.badge})` : tab.label;
-      return makeNode({
-        Button: {
-          label,
-          variant: isActive ? "tab-active" : "tab",
-          disabled: false
-        }
-      }, {
-        classes: isActive ? ["sunrise-tab", "sunrise-tab-active"] : ["sunrise-tab"],
-        onClick: props.onChange ? () => props.onChange?.(tab.id) : undefined
-      });
-    });
-    return makeNode("Row", {
+    const onChange = typeof props.onChange === "function" ? (ev) => {
+      if (typeof ev === "object" && "TabChange" in ev) {
+        props.onChange(ev.TabChange);
+      } else if (typeof ev === "string" && ev !== "Click" && ev !== "Dismiss") {
+        props.onChange(ev);
+      }
+    } : props.onChange;
+    return makeNode({
+      Tabs: {
+        active: props.activeId,
+        items: props.tabs.map((tab) => ({
+          id: tab.id,
+          label: tab.label,
+          badge: tab.badge !== undefined ? String(tab.badge) : null
+        }))
+      }
+    }, {
       id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      bind: props.bind,
+      onChange,
       classes: ["sunrise-tabs", ...props.classes ?? []],
       className: props.className,
-      style: { direction: "Row", gap: 16, ...props.style }
-    }, items);
+      style: { motion: "Tab", ...props.style }
+    });
   },
   card(props, ...children) {
     const body = [];
-    if (props?.title) {
-      body.push(makeNode({ Text: props.title }, { classes: ["sunrise-card-title"], style: { fontSize: 15, fontWeight: 600 } }));
-    }
-    if (props?.subtitle) {
-      body.push(makeNode({ Text: props.subtitle }, { classes: ["sunrise-card-subtitle"], style: { fontSize: 13 } }));
-    }
     if (props?.children)
       body.push(props.children);
     body.push(...children);
-    return makeNode("Column", {
+    return makeNode({
+      Card: {
+        title: props?.title ?? null,
+        subtitle: props?.subtitle ?? null,
+        collapsible: Boolean(props?.collapsible),
+        open: props?.open ?? true
+      }
+    }, {
       id: props?.id,
+      key: props?.key,
+      tooltip: props?.tooltip,
+      onChange: props?.onChange,
       classes: ["sunrise-card", ...props?.classes ?? []],
       className: props?.className,
       style: { direction: "Column", gap: 10, padding: 16, radius: 8, borderWidth: 1, ...props?.style }
     }, body);
+  },
+  markdown(content, props) {
+    return makeNode({ Markdown: content }, {
+      id: props?.id,
+      key: props?.key,
+      tooltip: props?.tooltip,
+      style: props?.style,
+      classes: ["sunrise-markdown", ...props?.classes ?? []],
+      className: props?.className
+    });
   },
   badge(text, props) {
     return makeNode({ Badge: text }, props);
@@ -608,7 +846,11 @@ function flattenTree(rootNode, startId = 1) {
       classes: vnode.classes,
       on_click: vnode.onClick,
       on_change: vnode.onChange,
-      children: childIds
+      children: childIds,
+      ...vnode.key !== undefined && vnode.key !== null ? { key: vnode.key } : {},
+      ...vnode.tooltip !== undefined && vnode.tooltip !== null ? { tooltip: vnode.tooltip } : {},
+      ...vnode.bind !== undefined && vnode.bind !== null ? { bind: vnode.bind } : {},
+      ...vnode.disabled ? { disabled: true } : {}
     });
     return id;
   };
@@ -762,7 +1004,10 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     get: (id, key, scope) => parseJsonOrNull(resolveHost().meta.get(scopeOf(scope), toSnowflake(id), key)),
     set: (id, key, value, scope) => resolveHost().meta.set(scopeOf(scope), toSnowflake(id), key, JSON.stringify(value)),
     remove: (id, key, scope) => resolveHost().meta.remove(scopeOf(scope), toSnowflake(id), key),
-    snapshot: (id, scope) => parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id))) ?? {},
+    snapshot: (id, scope) => {
+      const texts = parseJsonOrNull(resolveHost().meta.snapshot(scopeOf(scope), toSnowflake(id)));
+      return Object.fromEntries(Object.entries(texts ?? {}).map(([key, text]) => [key, parseJsonOrNull(text)]));
+    },
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope)
   };
   const slots = {
@@ -775,9 +1020,10 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
           callback(event);
         });
       }
+      const sf = toSnowflake(targetId);
       const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
-      host.slots.mount(slotId, toSnowflake(targetId), JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
-      return () => host.slots.unmount(slotId);
+      host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
+      return () => host.slots.unmount(slotId, sf);
     },
     mountTemplate(slotId, def) {
       const host = resolveHost();
@@ -800,12 +1046,14 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         bg_expr: def.bg ?? null,
         classes: def.classes ?? [],
         style: normalizeStyle(def.style),
-        on_click: onClickId
+        on_click: onClickId,
+        children: def.children ?? [],
+        intrinsic_size: def.intrinsicSize ?? null
       };
       host.slots.mountTemplate(JSON.stringify(template));
       return () => host.slots.unmount(slotId);
     },
-    unmount: (slotId) => resolveHost().slots.unmount(slotId),
+    unmount: (slotId, targetId) => resolveHost().slots.unmount(slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
     status: (slotId) => resolveHost().slots.status(slotId),
     onEvent(handlerId, handler) {
       resolveHost().slots.onEvent(handlerId, (eventJson) => {
@@ -1055,6 +1303,15 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       };
       host.gui?.registerSettingsSection(JSON.stringify(spec));
     },
+    registerSettingsSchema(defs) {
+      const host = resolveHost();
+      const json = JSON.stringify(defs);
+      if (host.settings?.registerSchema) {
+        host.settings.registerSchema(json);
+      } else {
+        host.gui?.registerSettingsSchema?.(json);
+      }
+    },
     openModal(opts) {
       const host = resolveHost();
       const bodyFlat = bindTreeHandlers(host, opts.body, 1);
@@ -1078,9 +1335,6 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     closeModal(modalId) {
       resolveHost().gui?.closeModal?.(modalId);
-    },
-    setSilentTyping(enabled) {
-      resolveHost().gui?.setSilentTyping(Boolean(enabled));
     },
     clearAll() {
       resolveHost().gui?.clearAll();
@@ -1183,7 +1437,16 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     commands,
     keybinds,
     rpc,
-    notices
+    notices,
+    registerSettingsSchema(defs) {
+      const host = resolveHost();
+      const json = JSON.stringify(defs);
+      if (host.settings?.registerSchema) {
+        host.settings.registerSchema(json);
+      } else {
+        host.gui?.registerSettingsSchema?.(json);
+      }
+    }
   };
 }
 var OptionType = {
@@ -1283,6 +1546,48 @@ function definePluginSettings(def) {
     }
   };
 }
+function optionTypeName(type) {
+  switch (type) {
+    case OptionType.BOOLEAN:
+      return "Boolean";
+    case OptionType.STRING:
+      return "String";
+    case OptionType.NUMBER:
+      return "Number";
+    case OptionType.BIGINT:
+      return "Integer";
+    case OptionType.SELECT:
+      return "Select";
+    case OptionType.SLIDER:
+      return "Slider";
+    case OptionType.COMPONENT:
+      return "Component";
+    case OptionType.CUSTOM:
+      return "Custom";
+    case OptionType.COLOR:
+      return "Color";
+    case OptionType.KEYBIND:
+      return "Keybind";
+    case OptionType.SECRET:
+      return "Secret";
+    case OptionType.BUTTON:
+      return "Button";
+  }
+}
+function toPluginSettingDefs(def) {
+  return Object.entries(def).map(([key, opt]) => ({
+    key,
+    label: opt.title ?? key,
+    description: opt.description ?? "",
+    option_type: optionTypeName(opt.type),
+    default_json: JSON.stringify(defaultForOption(opt)),
+    choices: (opt.options ?? []).map((o) => ({ label: String(o.label), value: String(o.value) })),
+    min: opt.min !== undefined ? opt.min : null,
+    max: opt.max !== undefined ? opt.max : null,
+    step: opt.step !== undefined ? opt.step : null,
+    restart_needed: Boolean(opt.restartNeeded)
+  }));
+}
 function slugifyPluginId(name) {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase();
 }
@@ -1315,6 +1620,9 @@ function definePlugin(def) {
       const client = ensureCtx(ctx);
       if (def.managedStyle) {
         managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
+      }
+      if (def.settings) {
+        client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
       }
       const res = def.start?.(client);
       if (typeof res === "function") {
@@ -1371,7 +1679,6 @@ var guiFacade = {
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
   closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
   clearAll: () => createSunriseClient().gui.clearAll()
 };
 var ui2 = Object.assign({}, ui, { gui: guiFacade });
@@ -1379,6 +1686,7 @@ export {
   ui2 as ui,
   toSnowflake,
   toSafeU64Number,
+  toPluginSettingDefs,
   snowflakeTimestampMs,
   snowflakeDeltaMs,
   slugifyPluginId,
@@ -1396,9 +1704,12 @@ export {
   definePluginSettings,
   definePlugin,
   createSunriseClient,
+  bindSetting,
+  bindLocal,
   allocateHandlerId,
   OptionType,
   Fragment,
   DISCORD_EPOCH,
+  COLOR_TOKENS,
   CANONICAL_SLOTS
 };

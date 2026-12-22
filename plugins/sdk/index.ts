@@ -22,7 +22,6 @@ const guiFacade: GuiClient = {
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
   closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  setSilentTyping: (enabled) => createSunriseClient().gui.setSilentTyping(enabled),
   clearAll: () => createSunriseClient().gui.clearAll(),
 };
 
@@ -31,6 +30,8 @@ export const ui = Object.assign({}, uiCore, { gui: guiFacade });
 export {
   Fragment,
   allocateHandlerId,
+  bindLocal,
+  bindSetting,
   flattenTree,
   h,
   normalizeEdges,
@@ -40,9 +41,14 @@ export {
   resetHandlerIds,
   type ButtonProps,
   type CardProps,
+  type CheckboxProps,
   type FlattenedTree,
+  type MarkdownProps,
+  type ProgressProps,
+  type RadioProps,
   type SelectProps,
   type SliderProps,
+  type SpinnerProps,
   type SwitchProps,
   type TabItemDef,
   type TabsProps,
@@ -55,6 +61,7 @@ export {
 export {
   OptionType,
   definePluginSettings,
+  toPluginSettingDefs,
   type OptionTypeValue,
   type PluginSettings,
   type SelectOptionDef,

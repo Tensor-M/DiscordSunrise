@@ -791,20 +791,10 @@ pub fn render_scissor_ui_batches_in_egui(
 }
 
 pub fn color_value_to_egui(value: &ColorValue, fallback: Color32) -> Color32 {
-    match value {
-        ColorValue::Rgba(r, g, b, a) => Color32::from_rgba_unmultiplied(*r, *g, *b, *a),
-        ColorValue::Token(token) => match token.as_str() {
-            "brand" | "brand_experiment" => Color32::from_rgb(88, 101, 242),
-            "danger" | "status_danger" => Color32::from_rgb(218, 55, 60),
-            "positive" | "status_positive" => Color32::from_rgb(35, 165, 90),
-            "warning" | "status_warning" => Color32::from_rgb(240, 178, 50),
-            "text_muted" => Color32::from_rgb(148, 155, 164),
-            "text_normal" => Color32::from_rgb(242, 243, 245),
-            "background_primary" => Color32::from_rgb(49, 51, 56),
-            "background_secondary" => Color32::from_rgb(43, 45, 49),
-            "background_tertiary" => Color32::from_rgb(30, 31, 34),
-            _ => fallback,
-        },
+    let tokens = crate::theme_tokens::current_live_tokens();
+    match tokens.resolve_color(value) {
+        Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
+        None => fallback,
     }
 }
 
@@ -1055,6 +1045,123 @@ pub fn render_ui_node_tree(
                     }
                     ui.label(egui::RichText::new(code).monospace().color(fg));
                 });
+        }
+        WidgetType::Checkbox {
+            checked,
+            label,
+            disabled,
+        } => {
+            let mut val = *checked;
+            let txt = label.as_deref().unwrap_or("");
+            ui.add_enabled_ui(!*disabled && !node.disabled, |ui| {
+                if ui.checkbox(&mut val, txt).changed() {
+                    let ev = UiEvent::Toggle(val);
+                    if let Some(ref b) = node.bind {
+                        crate::interaction::apply_bind_target_event(b, &ev);
+                    }
+                    if let Some(handler) = node.on_change.or(node.on_click) {
+                        on_event(handler, ev);
+                    }
+                }
+            });
+        }
+        WidgetType::Radio {
+            selected,
+            value,
+            label,
+            disabled,
+        } => {
+            let txt = label.as_deref().unwrap_or(value.as_str());
+            ui.add_enabled_ui(!*disabled && !node.disabled, |ui| {
+                if ui.radio(*selected, txt).clicked() {
+                    let ev = UiEvent::Radio(value.clone());
+                    if let Some(ref b) = node.bind {
+                        crate::interaction::apply_bind_target_event(b, &ev);
+                    }
+                    if let Some(handler) = node.on_change.or(node.on_click) {
+                        on_event(handler, ev);
+                    }
+                }
+            });
+        }
+        WidgetType::Progress {
+            value,
+            indeterminate,
+            label,
+        } => {
+            if let Some(lbl) = label {
+                ui.label(egui::RichText::new(lbl).small().color(fg));
+            }
+            let ratio = if *indeterminate {
+                0.5
+            } else {
+                value.unwrap_or(0.0).clamp(0.0, 1.0)
+            };
+            ui.add(egui::ProgressBar::new(ratio));
+        }
+        WidgetType::Spinner { .. } => {
+            ui.spinner();
+        }
+        WidgetType::Tabs { active, items } => {
+            ui.horizontal_wrapped(|ui| {
+                for item in items {
+                    let is_active = item.id == *active;
+                    let text = if let Some(ref b) = item.badge {
+                        format!("{} ({b})", item.label)
+                    } else {
+                        item.label.clone()
+                    };
+                    if ui.selectable_label(is_active, text).clicked() {
+                        let ev = UiEvent::TabChange(item.id.clone());
+                        if let Some(ref b) = node.bind {
+                            crate::interaction::apply_bind_target_event(b, &ev);
+                        }
+                        if let Some(handler) = node.on_change.or(node.on_click) {
+                            on_event(handler, ev);
+                        }
+                    }
+                }
+            });
+        }
+        WidgetType::Card {
+            title,
+            subtitle,
+            collapsible,
+            open,
+        } => {
+            let mut frame = egui::Frame::none()
+                .fill(bg.unwrap_or(Color32::from_rgb(36, 36, 41)))
+                .rounding(node.style.radius.unwrap_or(10.0))
+                .inner_margin(12.0);
+            if let Some(r) = node.style.radius {
+                frame = frame.rounding(r);
+            }
+            frame.show(ui, |ui| {
+                if let Some(t) = title {
+                    ui.heading(egui::RichText::new(t).color(fg));
+                }
+                if let Some(sub) = subtitle {
+                    ui.label(egui::RichText::new(sub).small().color(Color32::from_rgb(181, 186, 193)));
+                }
+                if !*collapsible || *open {
+                    for &child in &node.children {
+                        render_ui_node_tree(ui, nodes, child, on_event);
+                    }
+                }
+            });
+        }
+        WidgetType::Markdown(md) => {
+            for line in md.lines().take(24) {
+                let clean = line.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let mut rich = egui::RichText::new(clean.trim_start_matches('#').trim()).color(fg);
+                if clean.starts_with('#') {
+                    rich = rich.strong();
+                }
+                ui.label(rich);
+            }
         }
     }
 }

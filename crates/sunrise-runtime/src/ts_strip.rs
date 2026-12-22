@@ -40,9 +40,10 @@ pub fn strip_typescript(source: &str, filename: &str) -> Result<String, RuntimeE
 
     let mut options = TransformOptions::default();
     options.jsx.jsx_plugin = source_type.is_jsx();
-    options.jsx.runtime = JsxRuntime::Classic;
-    options.jsx.pragma = Some("h".to_owned());
-    options.jsx.pragma_frag = Some("Fragment".to_owned());
+    options.jsx.runtime = JsxRuntime::Automatic;
+    options.jsx.import_source = Some("@sunrise/sdk".to_owned());
+    options.jsx.pragma = None;
+    options.jsx.pragma_frag = None;
 
     let transformed = Transformer::new(&allocator, Path::new(filename), &options)
         .build_with_scoping(scoping, &mut program);

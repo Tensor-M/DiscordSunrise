@@ -1,7 +1,7 @@
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 pub const PHOENIX_SETTINGS_SIDEBAR_BUILD_RVA: u32 = 0x0025_6368;
 pub const PHOENIX_RAW_VEC_168_GROW_RVA: u32 = 0x0025_F600;
@@ -32,6 +32,9 @@ pub const SHARED_STRING_OPT_NONE: u8 = 0xFF;
 pub const TRAILING_NONE: u8 = 2;
 
 pub const SUNRISE_SETTINGS_ENTRY_ID: &str = "us-sunrise";
+/// Discord only lists its "Phoenix" page while it offers to switch back to the old app. Without
+/// it the Sunrise entry goes above "Log Out".
+const LOG_OUT_ENTRY_ID: &str = "us-logout";
 pub const SUNRISE_SETTINGS_ENTRY_LABEL: &str = "Sunrise";
 pub const SUNRISE_SETTINGS_DEFAULT_ICON: u16 = 300;
 pub const SUNRISE_SETTINGS_CUSTOM_ICON_ID: u16 = crate::assets::SUNRISE_ICON_ALIAS_ID;
@@ -67,8 +70,7 @@ static SETTINGS_SPLICE_ENABLED: AtomicBool = AtomicBool::new(true);
 static SETTINGS_SPLICE_COUNT: AtomicU64 = AtomicU64::new(0);
 static SETTINGS_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
 static SUNRISE_ICON_ID: AtomicU16 = AtomicU16::new(SUNRISE_SETTINGS_DEFAULT_ICON);
-static SETTINGS_CLICK_CALLBACK: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> =
-    OnceLock::new();
+static SETTINGS_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 unsafe extern "C" fn sunrise_noop_drop(_data: *mut c_void) {}
 
@@ -78,10 +80,9 @@ pub unsafe extern "C" fn sunrise_settings_entry_on_click(
     app: *mut c_void,
 ) {
     SETTINGS_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    if let Some(lock) = SETTINGS_CLICK_CALLBACK.get() {
-        if let Some(cb) = lock.lock().as_ref() {
-            cb();
-        }
+    let callback = SETTINGS_CLICK_CALLBACK.lock().clone();
+    if let Some(callback) = callback {
+        callback();
     }
     let _ = crate::native_settings::trigger_gpui_app_refresh_now(app);
 }
@@ -123,8 +124,7 @@ pub fn install_settings_sidebar_orig_ptrs(build_orig: *mut c_void, grow_fn: *mut
 }
 
 pub fn register_settings_click_callback(cb: impl Fn() + Send + Sync + 'static) {
-    let cell = SETTINGS_CLICK_CALLBACK.get_or_init(|| Mutex::new(None));
-    *cell.lock() = Some(Box::new(cb));
+    *SETTINGS_CLICK_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
 pub fn set_settings_sidebar_splice_enabled(enabled: bool) {
@@ -203,20 +203,21 @@ pub unsafe fn write_inline_shared_string_24(dst: *mut u8, text: &str) -> bool {
     true
 }
 
-unsafe fn entry_is_sunrise(entry_ptr: *const u8) -> bool {
+unsafe fn entry_has_id(entry_ptr: *const u8, id: &str) -> bool {
     if (entry_ptr as usize) < MIN_VALID_USER_PTR {
         return false;
     }
     let tag = unsafe { *(entry_ptr.add(OFF_ENTRY_TAG) as *const u32) };
-    if tag == SIDEBAR_ENTRY_TAG_BUTTON {
-        return unsafe { read_phoenix_shared_string_24(entry_ptr.add(OFF_ENTRY_BUTTON_ID)) }
-            == Some(SUNRISE_SETTINGS_ENTRY_ID);
-    }
-    if tag == SIDEBAR_ENTRY_TAG_EXPANDABLE {
-        return unsafe { read_phoenix_shared_string_24(entry_ptr.add(OFF_ENTRY_EXPANDABLE_ID)) }
-            == Some(SUNRISE_SETTINGS_ENTRY_ID);
-    }
-    false
+    let id_offset = match tag {
+        SIDEBAR_ENTRY_TAG_BUTTON => OFF_ENTRY_BUTTON_ID,
+        SIDEBAR_ENTRY_TAG_EXPANDABLE => OFF_ENTRY_EXPANDABLE_ID,
+        _ => return false,
+    };
+    unsafe { read_phoenix_shared_string_24(entry_ptr.add(id_offset)) == Some(id) }
+}
+
+unsafe fn entry_is_sunrise(entry_ptr: *const u8) -> bool {
+    unsafe { entry_has_id(entry_ptr, SUNRISE_SETTINGS_ENTRY_ID) }
 }
 
 unsafe fn button_entry_is_phoenix(entry_ptr: *const u8) -> bool {
@@ -357,10 +358,14 @@ pub unsafe fn splice_sunrise_under_phoenix(
 
     let mut phoenix_idx: Option<usize> = None;
     let mut phoenix_icon: u16 = 0;
+    let mut log_out_idx: Option<usize> = None;
     for i in 0..vec_ref.len {
         let entry_ptr = unsafe { vec_ref.ptr.add(i * SIDEBAR_ENTRY_SIZE) };
         if unsafe { entry_is_sunrise(entry_ptr) } {
             return false;
+        }
+        if unsafe { entry_has_id(entry_ptr, LOG_OUT_ENTRY_ID) } {
+            log_out_idx = Some(i);
         }
         if phoenix_idx.is_none() && unsafe { entry_is_phoenix(entry_ptr) } {
             phoenix_idx = Some(i);
@@ -381,7 +386,7 @@ pub unsafe fn splice_sunrise_under_phoenix(
         }
     }
 
-    let Some(idx) = phoenix_idx else {
+    let Some(insert_at) = phoenix_idx.map(|idx| idx + 1).or(log_out_idx) else {
         return false;
     };
 
@@ -407,7 +412,6 @@ pub unsafe fn splice_sunrise_under_phoenix(
         SUNRISE_ICON_ID.load(Ordering::Relaxed)
     };
 
-    let insert_at = idx + 1;
     let tail_count = vec_ref.len - insert_at;
     unsafe {
         if tail_count > 0 {

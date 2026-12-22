@@ -12,6 +12,9 @@
   "scripts": {
     "build": "bun run build.ts",
     "test": "bun test",
-    "check": "bun run build.ts && bun test"
+    "check": "tsc -p . && bun run build.ts && bun test"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
   }
 }

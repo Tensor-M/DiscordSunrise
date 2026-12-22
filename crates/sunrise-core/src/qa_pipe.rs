@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use sunrise_abi::BootPhase;
+use sunrise_gpui::animations::request_animation_frame_pace;
 use sunrise_gpui::assets::asset_intercept_hits;
 use sunrise_gpui::chatbar::{
     chatbar_click_count, chatbar_splice_count, hovered_chatbar_button_id,
@@ -13,29 +15,30 @@ use sunrise_gpui::chatbar::{
 };
 use sunrise_gpui::dcomp::set_root_fallback_count;
 use sunrise_gpui::drawer::DrawerCommand;
+use sunrise_gpui::interaction::set_hovered_element;
 use sunrise_gpui::live_overlay::query_hwnd_metrics;
 use sunrise_gpui::native_settings::{
     NativeSettingsAction, SunriseSettingsTab, activate_sunrise_settings_page,
     active_custom_modal_id, active_modal_id, active_plugin_settings_modal_id, active_settings_tab,
-    clear_settings_hover, close_active_modal, close_marketplace_detail,
-    current_settings_grid_columns, deactivate_sunrise_settings_page, gpui_app_refresh_count,
+    close_active_modal, close_marketplace_detail, current_settings_grid_columns,
+    deactivate_sunrise_settings_page, gpui_app_refresh_count,
     invalidate_phoenix_window, is_native_settings_page_ready, is_settings_animation_active,
     is_sunrise_settings_page_active, last_copied_manifest_summary, marketplace_install_progress,
     native_nav_unstick_count, native_settings_action_clicks, native_settings_page_renders,
     open_marketplace_detail, open_plugin_settings_modal, open_select_id,
     selected_marketplace_detail_id, set_active_settings_tab, set_settings_search_query,
-    settings_search_query, sync_settings_hover_from_hit_test,
+    settings_search_query,
 };
 use sunrise_gpui::prepaint::{
-    committed_hitbox_count, dispatch_native_hitbox_by_id, is_stateful_div_paint_hook_installed,
-    list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
+    committed_hitbox_count, dispatch_native_hitbox_by_id, hit_test_native_clickable,
+    is_stateful_div_paint_hook_installed, list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
     prepaint_recorded_hits,
 };
 use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::wndproc::{
-    is_chatbar_anim_timer_running, request_chatbar_anim_timer_start, request_overlay_redraw,
-    subclassed_hwnd,
+    is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
+    request_overlay_redraw, subclassed_hwnd,
 };
 use sunrise_hooks::{
     is_typing_drop_fast_path_active, list_endpoint_rules, should_drop_endpoint,
@@ -70,6 +73,8 @@ pub const QA_CONTROL_PIPE_NAME: &str = r"\\.\pipe\sunrise-qa-control";
 const MK_LBUTTON_WPARAM: usize = 0x0001;
 const PIPE_BUF_SIZE: u32 = 65536;
 const MAX_REQUEST_BYTES: usize = 65536;
+/// How long a request waits for the click it made to take effect.
+const UI_JOB_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize)]
 struct QaRequest {
@@ -106,16 +111,6 @@ struct QaRequest {
     tab: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    details: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    discord_server: Option<String>,
-    #[serde(default)]
-    readme_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,13 +147,6 @@ pub struct QaPipeServer {
 }
 
 impl QaPipeServer {
-    pub fn start(
-        session: Arc<SunriseCoreSession>,
-        boot_state: Option<Arc<BootStateHandle>>,
-    ) -> Self {
-        Self::start_named(QA_CONTROL_PIPE_NAME.to_owned(), session, boot_state)
-    }
-
     pub fn start_named(
         pipe_name: String,
         session: Arc<SunriseCoreSession>,
@@ -346,8 +334,6 @@ pub fn dispatch_qa_command(
         }
         "marketplace-install" => handle_marketplace_install(session, &req),
         "marketplace-uninstall" => handle_marketplace_uninstall(session, &req),
-        "marketplace-report" => handle_marketplace_report(session, &req),
-        "marketplace-edit" => handle_marketplace_edit(session, &req),
         "resize-background" => handle_resize_background(session, &req),
         "open-plugin-modal" => handle_open_plugin_modal(session, &req),
         "close-modal" => {
@@ -668,12 +654,9 @@ fn handle_post_hover(session: &SunriseCoreSession, req: &QaRequest) -> QaRespons
             "chatbar_anim_active": is_chatbar_animation_active()
         }));
     }
-    let fallback = if (scale - 1.0).abs() > 0.01 {
-        Some((px as f32, py as f32))
-    } else {
-        None
-    };
-    let _ = sync_settings_hover_from_hit_test(lx, ly, fallback);
+    if set_hovered_element(hit_test_native_clickable(lx, ly).as_deref()) {
+        let _ = post_ui_thread_task(hwnd, |_| request_animation_frame_pace());
+    }
     trigger_background_repaint(Some(hwnd));
     QaResponse::ok(json!({
         "posted": true,
@@ -689,7 +672,7 @@ fn handle_post_hover(session: &SunriseCoreSession, req: &QaRequest) -> QaRespons
 fn handle_post_mouseleave(session: &SunriseCoreSession) -> QaResponse {
     let hwnd = resolve_target_hwnd(session);
     let chatbar_cleared = set_chatbar_hovered_button(None);
-    let settings_cleared = clear_settings_hover();
+    let settings_cleared = set_hovered_element(None);
     if chatbar_cleared {
         request_chatbar_anim_timer_start();
     }
@@ -733,6 +716,7 @@ fn handle_click_id(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse 
         }
     }
     if dispatch_native_hitbox_by_id(id) || dispatch_native_hitbox_by_id(&chatbar_prefixed) {
+        session.wait_for_ui_jobs(UI_JOB_TIMEOUT);
         trigger_background_repaint(resolve_target_hwnd(session));
         return QaResponse::ok(json!({
             "id": id,
@@ -742,6 +726,7 @@ fn handle_click_id(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse 
         }));
     }
     if trigger_chatbar_button_click(id) {
+        session.wait_for_ui_jobs(UI_JOB_TIMEOUT);
         trigger_background_repaint(resolve_target_hwnd(session));
         return QaResponse::ok(json!({
             "id": id,
@@ -940,7 +925,6 @@ fn handle_marketplace_list(session: &SunriseCoreSession) -> QaResponse {
             idx.plugins
                 .into_iter()
                 .map(|e| {
-                    let owned = session.marketplace().is_owned_by_local_user(&e);
                     let installed = installed_ids.iter().any(|i| i == &e.id)
                         || loaded_ids.iter().any(|i| i == &e.id);
                     json!({
@@ -949,7 +933,7 @@ fn handle_marketplace_list(session: &SunriseCoreSession) -> QaResponse {
                         "version": e.version,
                         "category": e.category.as_str(),
                         "installed": installed,
-                        "owned_by_user": owned,
+                        "source_path": e.source_path,
                         "discord_server": e.discord_server,
                         "authors": e.display_authors().into_iter().map(|a| a.name).collect::<Vec<_>>(),
                         "has_readme": !e.readme_markdown.trim().is_empty(),
@@ -1011,44 +995,6 @@ fn handle_marketplace_uninstall(session: &SunriseCoreSession, req: &QaRequest) -
             }))
         }
         Err(err) => QaResponse::err(format!("uninstall failed: {err}")),
-    }
-}
-
-fn handle_marketplace_report(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
-    let Some(id) = req.id.as_deref().filter(|s| !s.is_empty()) else {
-        return QaResponse::err("marketplace-report requires id");
-    };
-    let reason = req.reason.as_deref().unwrap_or("broken_crashes");
-    let details = req.details.as_deref().unwrap_or("Submitted via QA control");
-    match session.submit_marketplace_report(id, reason, details) {
-        Ok(outcome) => QaResponse::ok(json!({
-            "submitted": true,
-            "id": id,
-            "outcome": format!("{outcome:?}"),
-            "pending_reports": session.marketplace().load_pending_reports().map(|r| r.len()).unwrap_or(0)
-        })),
-        Err(err) => QaResponse::err(format!("report failed: {err}")),
-    }
-}
-
-fn handle_marketplace_edit(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
-    let Some(id) = req.id.as_deref().filter(|s| !s.is_empty()) else {
-        return QaResponse::err("marketplace-edit requires id");
-    };
-    let desc = req.description.clone().unwrap_or_default();
-    let invite = req.discord_server.clone();
-    let readme = req.readme_markdown.clone().unwrap_or_default();
-    match session.update_owned_marketplace_listing(id, desc, invite, readme) {
-        Ok(entry) => {
-            trigger_background_repaint(resolve_target_hwnd(session));
-            QaResponse::ok(json!({
-                "updated": true,
-                "id": entry.id,
-                "description": entry.description,
-                "discord_server": entry.discord_server
-            }))
-        }
-        Err(err) => QaResponse::err(format!("edit failed: {err}")),
     }
 }
 

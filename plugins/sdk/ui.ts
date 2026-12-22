@@ -1,10 +1,14 @@
 import type {
+  BindTarget,
+  ColorToken,
   ColorValue,
   Edges,
   FlexDir,
   HandlerId,
+  MotionPreset,
   NodeId,
   StyleProps,
+  TabItemSpec,
   UiEvent,
   UiNode,
   UiOp,
@@ -19,22 +23,48 @@ export interface VNodeStyle {
   width?: number;
   height?: number;
   radius?: number;
-  bg?: ColorValue | string;
-  fg?: ColorValue | string;
+  bg?: ColorValue | ColorToken | string;
+  fg?: ColorValue | ColorToken | string;
   border_width?: number;
   borderWidth?: number;
-  border_color?: ColorValue | string;
-  borderColor?: ColorValue | string;
+  border_color?: ColorValue | ColorToken | string;
+  borderColor?: ColorValue | ColorToken | string;
   opacity?: number;
   font_size?: number;
   fontSize?: number;
   font_weight?: number;
   fontWeight?: number;
   monospace?: boolean;
+  flex_grow?: number;
+  flexGrow?: number;
+  flex_shrink?: number;
+  flexShrink?: number;
+  flex_wrap?: boolean;
+  flexWrap?: boolean;
+  align_items?: string;
+  alignItems?: string;
+  justify_content?: string;
+  justifyContent?: string;
+  min_width?: number;
+  minWidth?: number;
+  min_height?: number;
+  minHeight?: number;
+  max_width?: number;
+  maxWidth?: number;
+  max_height?: number;
+  maxHeight?: number;
+  overflow?: string;
+  cursor?: string;
+  hover?: VNodeStyle;
+  focus?: VNodeStyle;
+  motion?: MotionPreset;
 }
 
 export interface VNodeProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
   className?: string;
   class?: string;
   classes?: string[];
@@ -42,14 +72,25 @@ export interface VNodeProps {
   onClick?: HandlerId | ((event: UiEvent) => void);
   onChange?: HandlerId | ((event: UiEvent) => void);
   label?: string;
+  description?: string;
+  title?: string;
+  subtitle?: string;
   variant?: string;
   disabled?: boolean;
   value?: string | number | boolean;
   checked?: boolean;
   placeholder?: string;
   password?: boolean;
-  selected?: string;
+  selected?: string | boolean;
   options?: [string, string][] | { label: string; value: string }[];
+  tabs?: TabItemDef[];
+  items?: TabItemSpec[];
+  activeId?: string;
+  active?: string;
+  indeterminate?: boolean;
+  collapsible?: boolean;
+  open?: boolean;
+  size?: number;
   min?: number;
   max?: number;
   step?: number;
@@ -58,6 +99,7 @@ export interface VNodeProps {
   height?: number;
   language?: string;
   code?: string;
+  markdown?: string;
   text?: string;
   name?: string;
   children?: VNodeChild | VNodeChild[];
@@ -66,6 +108,10 @@ export interface VNodeProps {
 export interface VNode {
   tag: "fragment" | WidgetType;
   id?: NodeId;
+  key?: string | null;
+  tooltip?: string | null;
+  bind?: BindTarget | null;
+  disabled?: boolean;
   style: StyleProps;
   classes: string[];
   onClick: HandlerId | null;
@@ -169,7 +215,38 @@ export function normalizeStyle(input?: VNodeStyle): StyleProps {
   const fw = input.font_weight ?? input.fontWeight;
   if (fw !== undefined) out.font_weight = fw;
   if (input.monospace !== undefined) out.monospace = input.monospace;
+  const fg = input.flex_grow ?? input.flexGrow;
+  if (fg !== undefined) out.flex_grow = fg;
+  const fsh = input.flex_shrink ?? input.flexShrink;
+  if (fsh !== undefined) out.flex_shrink = fsh;
+  const fwr = input.flex_wrap ?? input.flexWrap;
+  if (fwr !== undefined) out.flex_wrap = fwr;
+  const ai = input.align_items ?? input.alignItems;
+  if (ai !== undefined) out.align_items = ai;
+  const jc = input.justify_content ?? input.justifyContent;
+  if (jc !== undefined) out.justify_content = jc;
+  const mnw = input.min_width ?? input.minWidth;
+  if (mnw !== undefined) out.min_width = mnw;
+  const mnh = input.min_height ?? input.minHeight;
+  if (mnh !== undefined) out.min_height = mnh;
+  const mxw = input.max_width ?? input.maxWidth;
+  if (mxw !== undefined) out.max_width = mxw;
+  const mxh = input.max_height ?? input.maxHeight;
+  if (mxh !== undefined) out.max_height = mxh;
+  if (input.overflow !== undefined) out.overflow = input.overflow;
+  if (input.cursor !== undefined) out.cursor = input.cursor;
+  if (input.hover !== undefined) out.hover = normalizeStyle(input.hover);
+  if (input.focus !== undefined) out.focus = normalizeStyle(input.focus);
+  if (input.motion !== undefined) out.motion = input.motion;
   return out;
+}
+
+export function bindSetting(pluginId: string, key: string): BindTarget {
+  return { Setting: { plugin_id: pluginId, key } };
+}
+
+export function bindLocal(surfaceId: string, key: string): BindTarget {
+  return { Local: { surface_id: surfaceId, key } };
 }
 
 function collectClasses(props?: VNodeProps): string[] {
@@ -212,6 +289,10 @@ function makeNode(tag: VNode["tag"], props?: VNodeProps, children?: VNodeChild[]
   return {
     tag,
     id: props?.id,
+    key: props?.key ?? null,
+    tooltip: props?.tooltip ?? null,
+    bind: props?.bind ?? null,
+    disabled: Boolean(props?.disabled),
     style: normalizeStyle(props?.style),
     classes: collectClasses(props),
     onClick,
@@ -231,6 +312,18 @@ function normalizeOptions(
 
 export const Fragment = Symbol.for("sunrise.fragment");
 
+function collectText(nodes: VNodeChild[]): string {
+  let out = "";
+  for (const c of nodes) {
+    if (Array.isArray(c)) {
+      out += collectText(c);
+    } else if (typeof c === "string" || typeof c === "number") {
+      out += String(c);
+    }
+  }
+  return out;
+}
+
 export function h(
   type: string | typeof Fragment | ((props: VNodeProps) => VNode),
   props: VNodeProps | null,
@@ -243,11 +336,7 @@ export function h(
   if (type === Fragment) {
     return makeNode("fragment", p, children);
   }
-  const textContent = children
-    .flat(Infinity)
-    .filter((c) => typeof c === "string" || typeof c === "number")
-    .map(String)
-    .join("");
+  const textContent = collectText(children);
   switch (type.toLowerCase()) {
     case "box":
     case "div":
@@ -295,7 +384,77 @@ export function h(
         p,
       );
     case "toggle":
+    case "switch":
       return makeNode({ Toggle: Boolean(p.checked ?? p.value) }, p);
+    case "checkbox":
+      return makeNode(
+        {
+          Checkbox: {
+            checked: Boolean(p.checked ?? p.value),
+            label: p.label ?? (textContent || null),
+            disabled: Boolean(p.disabled),
+          },
+        },
+        p,
+      );
+    case "radio":
+      return makeNode(
+        {
+          Radio: {
+            selected: Boolean(p.selected ?? p.checked),
+            value: String(p.value ?? p.label ?? textContent ?? ""),
+            label: p.label ?? (textContent || null),
+            disabled: Boolean(p.disabled),
+          },
+        },
+        p,
+      );
+    case "progress":
+      return makeNode(
+        {
+          Progress: {
+            value: typeof p.value === "number" ? p.value : null,
+            indeterminate: Boolean(p.indeterminate),
+            label: p.label ?? (textContent || null),
+          },
+        },
+        p,
+      );
+    case "spinner":
+      return makeNode({ Spinner: { size: p.size ?? null } }, p);
+    case "tabs": {
+      const tabItems: TabItemSpec[] = p.items
+        ? p.items
+        : (p.tabs ?? []).map((t) => ({
+            id: t.id,
+            label: t.label,
+            badge: t.badge !== undefined ? String(t.badge) : null,
+          }));
+      return makeNode(
+        {
+          Tabs: {
+            active: p.active ?? p.activeId ?? tabItems[0]?.id ?? "",
+            items: tabItems,
+          },
+        },
+        p,
+      );
+    }
+    case "card":
+      return makeNode(
+        {
+          Card: {
+            title: p.title ?? null,
+            subtitle: p.subtitle ?? null,
+            collapsible: Boolean(p.collapsible),
+            open: p.open ?? true,
+          },
+        },
+        p,
+        children,
+      );
+    case "markdown":
+      return makeNode({ Markdown: p.markdown ?? p.text ?? textContent }, p);
     case "input":
       return makeNode(
         {
@@ -311,7 +470,7 @@ export function h(
       return makeNode(
         {
           Select: {
-            selected: p.selected ?? String(p.value ?? ""),
+            selected: typeof p.selected === "string" ? p.selected : String(p.value ?? ""),
             options: normalizeOptions(p.options),
           },
         },
@@ -351,6 +510,10 @@ export function h(
 
 export interface SelectProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
+  disabled?: boolean;
   options: [string, string][] | { label: string; value: string }[];
   selected: string;
   onChange?: HandlerId | ((event: UiEvent) => void);
@@ -361,6 +524,9 @@ export interface SelectProps {
 
 export interface SwitchProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
   checked: boolean;
   label?: string;
   description?: string;
@@ -371,8 +537,71 @@ export interface SwitchProps {
   className?: string;
 }
 
+export interface CheckboxProps {
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
+  checked: boolean;
+  label?: string;
+  disabled?: boolean;
+  onChange?: HandlerId | ((event: UiEvent) => void);
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
+export interface RadioProps {
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
+  selected: boolean;
+  value: string;
+  label?: string;
+  disabled?: boolean;
+  onChange?: HandlerId | ((event: UiEvent) => void);
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
+export interface ProgressProps {
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  value?: number | null;
+  indeterminate?: boolean;
+  label?: string;
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
+export interface SpinnerProps {
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  size?: number;
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
+export interface MarkdownProps {
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
 export interface ButtonProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
   label: string;
   variant?: "primary" | "secondary" | "danger" | string;
   icon?: string;
@@ -385,6 +614,10 @@ export interface ButtonProps {
 
 export interface TextInputProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
+  disabled?: boolean;
   value: string;
   placeholder?: string;
   password?: boolean;
@@ -396,6 +629,10 @@ export interface TextInputProps {
 
 export interface SliderProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
+  disabled?: boolean;
   value: number;
   min: number;
   max: number;
@@ -414,9 +651,12 @@ export interface TabItemDef {
 
 export interface TabsProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  bind?: BindTarget;
   tabs: TabItemDef[];
   activeId: string;
-  onChange?: (tabId: string) => void;
+  onChange?: HandlerId | ((tabId: string) => void);
   style?: VNodeStyle;
   classes?: string[];
   className?: string;
@@ -424,8 +664,13 @@ export interface TabsProps {
 
 export interface CardProps {
   id?: NodeId;
+  key?: string;
+  tooltip?: string;
   title?: string;
   subtitle?: string;
+  collapsible?: boolean;
+  open?: boolean;
+  onChange?: HandlerId | ((event: UiEvent) => void);
   style?: VNodeStyle;
   classes?: string[];
   className?: string;
@@ -506,10 +751,15 @@ export const ui = {
     );
   },
   switch(props: SwitchProps): VNode {
+    const toggleStyle: VNodeStyle = { motion: "Switch", ...(props.label || props.description ? {} : props.style) };
     const toggleNode = makeNode(
       { Toggle: Boolean(props.checked) },
       {
         id: props.label || props.description ? undefined : props.id,
+        key: props.label || props.description ? undefined : props.key,
+        tooltip: props.tooltip,
+        bind: props.bind,
+        disabled: props.disabled,
         classes: props.label || props.description
           ? props.disabled
             ? ["sunrise-switch", "sunrise-disabled"]
@@ -518,7 +768,7 @@ export const ui = {
             ? ["sunrise-switch", "sunrise-disabled", ...(props.classes ?? [])]
             : ["sunrise-switch", ...(props.classes ?? [])],
         className: props.label || props.description ? undefined : props.className,
-        style: props.label || props.description ? undefined : props.style,
+        style: toggleStyle,
         onChange: props.disabled ? undefined : props.onChange,
       },
     );
@@ -534,6 +784,8 @@ export const ui = {
       "Row",
       {
         id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
         classes: ["sunrise-switch-row", ...(props.classes ?? [])],
         className: props.className,
         style: { direction: "Row", gap: 12, ...props.style },
@@ -542,6 +794,87 @@ export const ui = {
         makeNode("Column", { style: { direction: "Column", gap: 2 } }, textChildren),
         toggleNode,
       ],
+    );
+  },
+  checkbox(props: CheckboxProps): VNode {
+    return makeNode(
+      {
+        Checkbox: {
+          checked: Boolean(props.checked),
+          label: props.label ?? null,
+          disabled: Boolean(props.disabled),
+        },
+      },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        bind: props.bind,
+        disabled: props.disabled,
+        onChange: props.disabled ? undefined : props.onChange,
+        style: { motion: "Checkbox", ...props.style },
+        classes: ["sunrise-checkbox", ...(props.classes ?? [])],
+        className: props.className,
+      },
+    );
+  },
+  radio(props: RadioProps): VNode {
+    return makeNode(
+      {
+        Radio: {
+          selected: Boolean(props.selected),
+          value: props.value,
+          label: props.label ?? null,
+          disabled: Boolean(props.disabled),
+        },
+      },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        bind: props.bind,
+        disabled: props.disabled,
+        onChange: props.disabled ? undefined : props.onChange,
+        style: { motion: "Radio", ...props.style },
+        classes: ["sunrise-radio", ...(props.classes ?? [])],
+        className: props.className,
+      },
+    );
+  },
+  progress(valueOrProps: number | ProgressProps): VNode {
+    const props: ProgressProps =
+      typeof valueOrProps === "number" ? { value: valueOrProps } : valueOrProps;
+    return makeNode(
+      {
+        Progress: {
+          value: props.value ?? null,
+          indeterminate: Boolean(props.indeterminate),
+          label: props.label ?? null,
+        },
+      },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        style: props.style,
+        classes: ["sunrise-progress", ...(props.classes ?? [])],
+        className: props.className,
+      },
+    );
+  },
+  spinner(sizeOrProps?: number | SpinnerProps): VNode {
+    const props: SpinnerProps =
+      typeof sizeOrProps === "number" ? { size: sizeOrProps } : (sizeOrProps ?? {});
+    return makeNode(
+      { Spinner: { size: props.size ?? null } },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        style: { motion: "Spinner", ...props.style },
+        classes: ["sunrise-spinner", ...(props.classes ?? [])],
+        className: props.className,
+      },
     );
   },
   toggle(value: boolean, props?: VNodeProps): VNode {
@@ -558,7 +891,11 @@ export const ui = {
       },
       {
         id: props.id,
-        onChange: props.onChange,
+        key: props.key,
+        tooltip: props.tooltip,
+        bind: props.bind,
+        disabled: props.disabled,
+        onChange: props.disabled ? undefined : props.onChange,
         style: props.style,
         classes: ["sunrise-text-input", ...(props.classes ?? [])],
         className: props.className,
@@ -590,7 +927,11 @@ export const ui = {
         },
         {
           id: selectedOrProps.id,
-          onChange: selectedOrProps.onChange,
+          key: selectedOrProps.key,
+          tooltip: selectedOrProps.tooltip,
+          bind: selectedOrProps.bind,
+          disabled: selectedOrProps.disabled,
+          onChange: selectedOrProps.disabled ? undefined : selectedOrProps.onChange,
           style: selectedOrProps.style,
           classes: ["sunrise-select", ...(selectedOrProps.classes ?? [])],
           className: selectedOrProps.className,
@@ -618,7 +959,11 @@ export const ui = {
         },
         {
           id: valueOrProps.id,
-          onChange: valueOrProps.onChange,
+          key: valueOrProps.key,
+          tooltip: valueOrProps.tooltip,
+          bind: valueOrProps.bind,
+          disabled: valueOrProps.disabled,
+          onChange: valueOrProps.disabled ? undefined : valueOrProps.onChange,
           style: valueOrProps.style,
           classes: ["sunrise-slider", ...(valueOrProps.classes ?? [])],
           className: valueOrProps.className,
@@ -628,63 +973,75 @@ export const ui = {
     return makeNode({ Slider: { value: valueOrProps, min: min ?? 0, max: max ?? 100, step } }, props);
   },
   tabs(props: TabsProps): VNode {
-    const items = props.tabs.map((tab) => {
-      const isActive = tab.id === props.activeId;
-      const label = tab.badge !== undefined ? `${tab.label} (${tab.badge})` : tab.label;
-      return makeNode(
-        {
-          Button: {
-            label,
-            variant: isActive ? "tab-active" : "tab",
-            disabled: false,
-          },
-        },
-        {
-          classes: isActive ? ["sunrise-tab", "sunrise-tab-active"] : ["sunrise-tab"],
-          onClick: props.onChange ? () => props.onChange?.(tab.id) : undefined,
-        },
-      );
-    });
+    const onChange =
+      typeof props.onChange === "function"
+        ? (ev: UiEvent) => {
+            if (typeof ev === "object" && "TabChange" in ev) {
+              (props.onChange as (tabId: string) => void)(ev.TabChange);
+            } else if (typeof ev === "string" && ev !== "Click" && ev !== "Dismiss") {
+              (props.onChange as (tabId: string) => void)(ev);
+            }
+          }
+        : props.onChange;
     return makeNode(
-      "Row",
+      {
+        Tabs: {
+          active: props.activeId,
+          items: props.tabs.map((tab) => ({
+            id: tab.id,
+            label: tab.label,
+            badge: tab.badge !== undefined ? String(tab.badge) : null,
+          })),
+        },
+      },
       {
         id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        bind: props.bind,
+        onChange,
         classes: ["sunrise-tabs", ...(props.classes ?? [])],
         className: props.className,
-        style: { direction: "Row", gap: 16, ...props.style },
+        style: { motion: "Tab", ...props.style },
       },
-      items,
     );
   },
   card(props?: CardProps, ...children: VNodeChild[]): VNode {
     const body: VNodeChild[] = [];
-    if (props?.title) {
-      body.push(
-        makeNode(
-          { Text: props.title },
-          { classes: ["sunrise-card-title"], style: { fontSize: 15, fontWeight: 600 } },
-        ),
-      );
-    }
-    if (props?.subtitle) {
-      body.push(
-        makeNode(
-          { Text: props.subtitle },
-          { classes: ["sunrise-card-subtitle"], style: { fontSize: 13 } },
-        ),
-      );
-    }
     if (props?.children) body.push(props.children);
     body.push(...children);
     return makeNode(
-      "Column",
+      {
+        Card: {
+          title: props?.title ?? null,
+          subtitle: props?.subtitle ?? null,
+          collapsible: Boolean(props?.collapsible),
+          open: props?.open ?? true,
+        },
+      },
       {
         id: props?.id,
+        key: props?.key,
+        tooltip: props?.tooltip,
+        onChange: props?.onChange,
         classes: ["sunrise-card", ...(props?.classes ?? [])],
         className: props?.className,
         style: { direction: "Column", gap: 10, padding: 16, radius: 8, borderWidth: 1, ...props?.style },
       },
       body,
+    );
+  },
+  markdown(content: string, props?: MarkdownProps): VNode {
+    return makeNode(
+      { Markdown: content },
+      {
+        id: props?.id,
+        key: props?.key,
+        tooltip: props?.tooltip,
+        style: props?.style,
+        classes: ["sunrise-markdown", ...(props?.classes ?? [])],
+        className: props?.className,
+      },
     );
   },
   badge(text: string, props?: VNodeProps): VNode {
@@ -736,6 +1093,10 @@ export function flattenTree(rootNode: VNode | null | undefined, startId = 1): Fl
       on_click: vnode.onClick,
       on_change: vnode.onChange,
       children: childIds,
+      ...(vnode.key !== undefined && vnode.key !== null ? { key: vnode.key } : {}),
+      ...(vnode.tooltip !== undefined && vnode.tooltip !== null ? { tooltip: vnode.tooltip } : {}),
+      ...(vnode.bind !== undefined && vnode.bind !== null ? { bind: vnode.bind } : {}),
+      ...(vnode.disabled ? { disabled: true } : {}),
     });
     return id;
   };

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg-grad" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1c1b28" />
+      <stop offset="100%" stop-color="#14141c" />
+    </linearGradient>
+    <radialGradient id="dawn-glow" cx="256" cy="300" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff7a3d" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#ff5260" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#14141c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="sunrise-grad" x1="12" y1="1.95" x2="12" y2="20.8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffd466" />
+      <stop offset="38%" stop-color="#ffa947" />
+      <stop offset="70%" stop-color="#ff7a3d" />
+      <stop offset="100%" stop-color="#ff5260" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#bg-grad)" />
+  <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#dawn-glow)" />
+  <rect x="2" y="2" width="508" height="508" rx="114" stroke="#ffffff" stroke-opacity="0.07" stroke-width="4" />
+  <g transform="translate(64 74) scale(16)">
+    <path fill="url(#sunrise-grad)" fill-rule="evenodd" clip-rule="evenodd" d="M6.25 16.4A1.25 1.25 0 0 1 5 15.15A7 7 0 0 1 19 15.15A1.25 1.25 0 0 1 17.75 16.4ZM2.2 18.4H21.8a1.2 1.2 0 1 1 0 2.4H2.2a1.2 1.2 0 1 1 0 -2.4ZM3.15 10.42L1.49 9.3A1.15 1.15 0 0 1 2.78 7.39L4.44 8.51A1.15 1.15 0 0 1 3.15 10.42ZM6.34 6.8L5.4 5.03A1.15 1.15 0 0 1 7.43 3.95L8.37 5.72A1.15 1.15 0 0 1 6.34 6.8ZM10.85 5.1L10.85 3.1A1.15 1.15 0 0 1 13.15 3.1L13.15 5.1A1.15 1.15 0 0 1 10.85 5.1ZM15.63 5.72L16.57 3.95A1.15 1.15 0 0 1 18.6 5.03L17.66 6.8A1.15 1.15 0 0 1 15.63 5.72ZM19.56 8.51L21.22 7.39A1.15 1.15 0 0 1 22.51 9.3L20.85 10.42A1.15 1.15 0 0 1 19.56 8.51Z" />
+  </g>
+</svg>

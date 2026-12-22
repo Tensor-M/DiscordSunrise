@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use http::Uri;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
@@ -18,9 +17,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use windows::Win32::Security::Cryptography::{
-    BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
 
 use crate::error::DataError;
 use crate::storage::{atomic_write_file, validate_segment};
@@ -28,10 +24,11 @@ use crate::storage::{atomic_write_file, validate_segment};
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
 pub const INSTALLED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
-pub const DEFAULT_MAX_REPORT_DETAILS_CHARS: usize = 2000;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_SUNRISE_VERSION: &str = "0.1.0";
-pub const MARKETPLACE_SIG_DOMAIN: &[u8] = b"sunrise-marketplace-entry-v1\0";
+/// The catalog that GitHub Actions builds from the plugins on the main branch.
+pub const CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/index.json";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -90,97 +87,6 @@ pub struct MarketplaceAuthor {
     pub role: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ReportReason {
-    MalwareSuspicious,
-    BrokenCrashes,
-    CopyrightImpersonation,
-    SpamAbuse,
-}
-
-impl ReportReason {
-    pub const ALL: &'static [ReportReason] = &[
-        Self::MalwareSuspicious,
-        Self::BrokenCrashes,
-        Self::CopyrightImpersonation,
-        Self::SpamAbuse,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::MalwareSuspicious => "Malware / Suspicious",
-            Self::BrokenCrashes => "Broken / Crashes",
-            Self::CopyrightImpersonation => "Copyright / Impersonation",
-            Self::SpamAbuse => "Spam / Abuse",
-        }
-    }
-
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::MalwareSuspicious => "malware_suspicious",
-            Self::BrokenCrashes => "broken_crashes",
-            Self::CopyrightImpersonation => "copyright_impersonation",
-            Self::SpamAbuse => "spam_abuse",
-        }
-    }
-}
-
-impl fmt::Display for ReportReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginReport {
-    pub plugin_id: String,
-    pub reason: ReportReason,
-    pub details: String,
-    pub submitted_at_unix: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reporter_pubkey_hex: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReportSubmissionOutcome {
-    SentRemote { status: u16 },
-    QueuedOffline { path: PathBuf },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeveloperIdentity {
-    pub pubkey_hex: String,
-    pub signing_key_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-}
-
-impl DeveloperIdentity {
-    pub fn from_signing_key(signing_key: &SigningKey, display_name: Option<String>) -> Self {
-        Self {
-            pubkey_hex: hex::encode(signing_key.verifying_key().to_bytes()),
-            signing_key_hex: hex::encode(signing_key.to_bytes()),
-            display_name,
-        }
-    }
-
-    pub fn to_signing_key(&self) -> Result<SigningKey, DataError> {
-        let raw = hex::decode(self.signing_key_hex.trim())
-            .map_err(|err| DataError::InvalidArgument(format!("invalid signing key hex: {err}")))?;
-        let arr: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| DataError::InvalidArgument("signing key must be 32 bytes".to_owned()))?;
-        let key = SigningKey::from_bytes(&arr);
-        let expected_pub = parse_ed25519_pubkey_hex(&self.pubkey_hex)?;
-        if key.verifying_key().to_bytes() != expected_pub {
-            return Err(DataError::InvalidArgument(
-                "developer pubkey does not match signing key".to_owned(),
-            ));
-        }
-        Ok(key)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketplaceAsset {
     pub path: String,
@@ -208,16 +114,15 @@ pub struct MarketplaceEntry {
     pub subscribed_events: Vec<String>,
     pub sha256: String,
     #[serde(default)]
-    pub signature_ed25519: Option<String>,
-    #[serde(default)]
-    pub owner_pubkey: Option<String>,
-    #[serde(default)]
     pub discord_server: Option<String>,
     pub bundle_path_or_url: String,
     #[serde(default)]
     pub assets: Vec<MarketplaceAsset>,
     #[serde(default)]
     pub min_sunrise_version: String,
+    /// Where the plugin's code is in the repository.
+    #[serde(default)]
+    pub source_path: String,
 }
 
 impl MarketplaceEntry {
@@ -237,65 +142,27 @@ impl MarketplaceEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarketplaceEntryPatch {
-    pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub readme_markdown: Option<String>,
-    #[serde(default)]
-    pub authors: Option<Vec<MarketplaceAuthor>>,
-    #[serde(default)]
-    pub discord_server: Option<Option<String>>,
+/// The checked files of a plugin that is not installed yet.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MarketplacePackage {
+    entry: MarketplaceEntry,
+    bundle: Vec<u8>,
+    assets: Vec<(PathBuf, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmissionManifest {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub description: String,
-    pub category: MarketplaceCategory,
-    #[serde(default)]
-    pub author: String,
-    #[serde(default)]
-    pub authors: Vec<MarketplaceAuthor>,
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    #[serde(default)]
-    pub subscribed_events: Vec<String>,
-    #[serde(default)]
-    pub entry: Option<String>,
-    #[serde(default)]
-    pub readme: Option<String>,
-    #[serde(default)]
-    pub discord_server: Option<String>,
-    #[serde(default)]
-    pub min_sunrise_version: String,
-    #[serde(default)]
-    pub assets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackagedSubmission {
-    pub entry: MarketplaceEntry,
-    pub bundle_bytes: Vec<u8>,
-    pub readme_markdown: String,
-    pub asset_payloads: Vec<(String, Vec<u8>)>,
-    pub output_dir: PathBuf,
+impl std::fmt::Debug for MarketplacePackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarketplacePackage")
+            .field("id", &self.entry.id)
+            .field("version", &self.entry.version)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketplaceIndex {
     pub schema_version: u32,
     pub registry_name: String,
-    #[serde(default, alias = "generated_at")]
-    pub updated_at: Option<String>,
     pub plugins: Vec<MarketplaceEntry>,
 }
 
@@ -341,7 +208,9 @@ pub struct InstalledPluginPackage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketplaceSource {
     Remote,
-    LocalFallback,
+    /// What the registry said last time.
+    Saved,
+    /// The catalog that came with Sunrise.
     Local,
 }
 
@@ -373,7 +242,6 @@ pub struct MarketplaceConfig {
     pub data_dir: PathBuf,
     pub local_catalog_dir: Option<PathBuf>,
     pub registry_url: Option<String>,
-    pub trusted_publisher_pubkey_hex: Option<String>,
     pub sunrise_version: String,
     pub max_download_bytes: usize,
     pub request_timeout: Duration,
@@ -387,7 +255,6 @@ impl MarketplaceConfig {
             data_dir: data_dir.into(),
             local_catalog_dir: None,
             registry_url: None,
-            trusted_publisher_pubkey_hex: None,
             sunrise_version: DEFAULT_SUNRISE_VERSION.to_owned(),
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
@@ -397,9 +264,9 @@ impl MarketplaceConfig {
     }
 }
 
-struct MarketplaceSettings {
-    registry_url: Option<String>,
-    trusted_pubkey: Option<[u8; 32]>,
+struct Catalog {
+    index: MarketplaceIndex,
+    source: MarketplaceSource,
 }
 
 struct ParsedUrl {
@@ -420,9 +287,8 @@ pub struct MarketplaceClient {
     allow_loopback_http: bool,
     tls_config: Arc<rustls::ClientConfig>,
     runtime: Option<tokio::runtime::Handle>,
-    settings: RwLock<MarketplaceSettings>,
-    cached_index: RwLock<Option<MarketplaceIndex>>,
-    last_source: RwLock<Option<MarketplaceSource>>,
+    registry_url: Option<String>,
+    catalog: RwLock<Option<Catalog>>,
 }
 
 fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
@@ -475,18 +341,6 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), DataErr
         )));
     }
     Ok(())
-}
-
-pub fn parse_ed25519_pubkey_hex(hex_str: &str) -> Result<[u8; 32], DataError> {
-    let trimmed = hex_str.trim();
-    let decoded = hex::decode(trimmed)
-        .map_err(|err| DataError::InvalidArgument(format!("invalid ed25519 pubkey hex: {err}")))?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| DataError::InvalidArgument("ed25519 pubkey must be 32 bytes".to_owned()))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|err| DataError::InvalidArgument(format!("invalid ed25519 pubkey: {err}")))?;
-    Ok(bytes)
 }
 
 pub fn sanitize_discord_invite(raw: &str) -> Result<String, DataError> {
@@ -543,106 +397,27 @@ pub fn sanitize_discord_invite(raw: &str) -> Result<String, DataError> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_metadata_and_invite(
-    discord_server: Option<&str>,
-    authors: &[MarketplaceAuthor],
-) -> Result<(), DataError> {
-    if let Some(url) = discord_server.filter(|u| !u.trim().is_empty()) {
+fn validate_entry(entry: &MarketplaceEntry) -> Result<(), DataError> {
+    validate_plugin_id(&entry.id)?;
+    let _ = parse_sha256_hex(&entry.sha256)?;
+    if let Some(url) = entry
+        .discord_server
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+    {
         let _ = sanitize_discord_invite(url)?;
     }
-    for author in authors {
-        if author.name.trim().is_empty() {
-            return Err(DataError::InvalidArgument(
-                "author name must not be empty".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn canonical_entry_payload(entry: &MarketplaceEntry) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(512);
-    buf.extend_from_slice(MARKETPLACE_SIG_DOMAIN);
-    for field in [
-        entry.id.as_str(),
-        entry.name.as_str(),
-        entry.version.as_str(),
-        entry.author.as_str(),
-        entry.description.as_str(),
-        entry.readme_markdown.as_str(),
-        entry.category.as_str(),
-    ] {
-        buf.extend_from_slice(field.as_bytes());
-        buf.push(0);
-    }
-    for author in &entry.authors {
-        buf.extend_from_slice(author.name.as_bytes());
-        buf.push(b'|');
-        buf.extend_from_slice(author.role.as_deref().unwrap_or("").as_bytes());
-        buf.push(b';');
-    }
-    buf.push(0);
-    buf.extend_from_slice(entry.permissions.join(",").as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(entry.subscribed_events.join(",").as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(entry.sha256.trim().to_ascii_lowercase().as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(
-        entry
-            .owner_pubkey
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    buf.push(0);
-    for field in [
-        entry.discord_server.as_deref().unwrap_or(""),
-        entry.bundle_path_or_url.as_str(),
-        entry.min_sunrise_version.as_str(),
-    ] {
-        buf.extend_from_slice(field.as_bytes());
-        buf.push(0);
+    if entry.authors.iter().any(|a| a.name.trim().is_empty()) {
+        return Err(DataError::InvalidArgument(format!(
+            "author name of {} must not be empty",
+            entry.id
+        )));
     }
     for asset in &entry.assets {
-        buf.extend_from_slice(asset.path.as_bytes());
-        buf.push(b'=');
-        buf.extend_from_slice(asset.sha256.trim().to_ascii_lowercase().as_bytes());
-        buf.push(b';');
+        let _ = validate_relative_path(&asset.path)?;
+        let _ = parse_sha256_hex(&asset.sha256)?;
     }
-    buf
-}
-
-pub fn sign_entry_ed25519(entry: &MarketplaceEntry, signing_key: &SigningKey) -> String {
-    let payload = canonical_entry_payload(entry);
-    let sig = signing_key.sign(&payload);
-    hex::encode(sig.to_bytes())
-}
-
-pub fn verify_entry_signature(
-    entry: &MarketplaceEntry,
-    pubkey_bytes: &[u8; 32],
-) -> Result<(), DataError> {
-    let sig_hex = entry.signature_ed25519.as_deref().ok_or_else(|| {
-        DataError::Storage(format!(
-            "missing ed25519 signature for plugin {}",
-            entry.id
-        ))
-    })?;
-    let sig_bytes = hex::decode(sig_hex.trim())
-        .map_err(|err| DataError::Storage(format!("invalid ed25519 signature hex: {err}")))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| DataError::Storage("ed25519 signature must be 64 bytes".to_owned()))?;
-    let signature = Signature::from_bytes(&sig_arr);
-    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
-        .map_err(|err| DataError::InvalidArgument(format!("invalid ed25519 pubkey: {err}")))?;
-    let payload = canonical_entry_payload(entry);
-    verifying_key
-        .verify(&payload, &signature)
-        .map_err(|_| DataError::Storage(format!("invalid ed25519 signature for {}", entry.id)))
+    Ok(())
 }
 
 pub fn validate_plugin_id(id: &str) -> Result<(), DataError> {
@@ -770,30 +545,6 @@ fn parse_remote_url(raw: &str, allow_loopback_http: bool) -> Result<ParsedUrl, D
     })
 }
 
-fn derive_reports_url(registry_url: &str, allow_loopback_http: bool) -> Result<String, DataError> {
-    let parsed = parse_remote_url(registry_url, allow_loopback_http)?;
-    let path = parsed.path_and_query.split('?').next().unwrap_or("/");
-    let report_path = if let Some(prefix) = path.strip_suffix("/index.json") {
-        if prefix.is_empty() {
-            "/reports".to_owned()
-        } else {
-            format!("{prefix}/reports")
-        }
-    } else if path.ends_with('/') {
-        format!("{path}reports")
-    } else {
-        format!("{path}/reports")
-    };
-    let port_part = if (parsed.is_https && parsed.port == 443)
-        || (!parsed.is_https && parsed.port == 80)
-    {
-        String::new()
-    } else {
-        format!(":{}", parsed.port)
-    };
-    Ok(format!("{}://{}{}{}", parsed.scheme, parsed.host, port_part, report_path))
-}
-
 fn resolve_contained_file(base_dir: &Path, relative: &str) -> Result<PathBuf, DataError> {
     let rel = validate_relative_path(relative)?;
     let base_canon = fs::canonicalize(base_dir)?;
@@ -825,17 +576,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), DataError> {
         }
     }
     Ok(())
-}
-
-fn normalize_optional_field(input: Option<String>) -> Option<String> {
-    input.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
 }
 
 pub fn filter_entries(
@@ -897,10 +637,6 @@ impl MarketplaceClient {
         if let Some(ref url) = config.registry_url {
             let _ = parse_remote_url(url, config.allow_loopback_http)?;
         }
-        let trusted_pubkey = match config.trusted_publisher_pubkey_hex.as_deref() {
-            Some(hex_str) if !hex_str.trim().is_empty() => Some(parse_ed25519_pubkey_hex(hex_str)?),
-            _ => None,
-        };
         let tls_config = match config.tls_config {
             Some(cfg) => cfg,
             None => default_tls_config()?,
@@ -919,12 +655,8 @@ impl MarketplaceClient {
             allow_loopback_http: config.allow_loopback_http,
             tls_config,
             runtime,
-            settings: RwLock::new(MarketplaceSettings {
-                registry_url: config.registry_url.map(|u| u.trim().to_owned()),
-                trusted_pubkey,
-            }),
-            cached_index: RwLock::new(None),
-            last_source: RwLock::new(None),
+            registry_url: config.registry_url.map(|u| u.trim().to_owned()),
+            catalog: RwLock::new(None),
         })
     }
 
@@ -944,113 +676,17 @@ impl MarketplaceClient {
         self.installed_root.join("installed.json")
     }
 
-    pub fn developer_key_path(&self) -> PathBuf {
-        self.local_catalog_dir.join("developer-key.json")
-    }
-
-    pub fn pending_reports_path(&self) -> PathBuf {
-        self.local_catalog_dir.join("pending-reports.json")
-    }
-
-    pub fn submissions_root(&self) -> PathBuf {
-        self.local_catalog_dir.join("submissions")
-    }
-
-    pub fn registry_url(&self) -> Option<String> {
-        self.settings.read().registry_url.clone()
-    }
-
-    pub fn set_registry_url(&self, url: Option<String>) -> Result<(), DataError> {
-        let normalized = match url {
-            Some(raw) if !raw.trim().is_empty() => {
-                let _ = parse_remote_url(&raw, self.allow_loopback_http)?;
-                Some(raw.trim().to_owned())
-            }
-            _ => None,
-        };
-        self.settings.write().registry_url = normalized;
-        Ok(())
-    }
-
-    pub fn set_trusted_publisher_pubkey_hex(
-        &self,
-        pubkey_hex: Option<String>,
-    ) -> Result<(), DataError> {
-        let parsed = match pubkey_hex {
-            Some(raw) if !raw.trim().is_empty() => Some(parse_ed25519_pubkey_hex(&raw)?),
-            _ => None,
-        };
-        self.settings.write().trusted_pubkey = parsed;
-        Ok(())
-    }
-
-    pub fn save_developer_identity(&self, identity: &DeveloperIdentity) -> Result<(), DataError> {
-        let _ = identity.to_signing_key()?;
-        let bytes = serde_json::to_vec_pretty(identity)?;
-        atomic_write_file(&self.developer_key_path(), &bytes)
-    }
-
-    pub fn load_developer_identity(&self) -> Result<Option<DeveloperIdentity>, DataError> {
-        let path = self.developer_key_path();
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let bytes = fs::read(path)?;
-        let identity: DeveloperIdentity = serde_json::from_slice(&bytes)?;
-        let _ = identity.to_signing_key()?;
-        Ok(Some(identity))
-    }
-
-    pub fn ensure_developer_identity(
-        &self,
-        display_name: Option<String>,
-    ) -> Result<DeveloperIdentity, DataError> {
-        if let Some(existing) = self.load_developer_identity()? {
-            return Ok(existing);
-        }
-        let mut seed = [0u8; 32];
-        let status = unsafe {
-            BCryptGenRandom(
-                BCRYPT_ALG_HANDLE::default(),
-                &mut seed,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status.is_err() {
-            return Err(DataError::Storage(format!(
-                "BCryptGenRandom failed: 0x{:x}",
-                status.0
-            )));
-        }
-        let signing_key = SigningKey::from_bytes(&seed);
-        let identity = DeveloperIdentity::from_signing_key(&signing_key, display_name);
-        self.save_developer_identity(&identity)?;
-        Ok(identity)
-    }
-
-    pub fn local_developer_pubkey_hex(&self) -> Option<String> {
-        self.load_developer_identity()
-            .ok()
-            .flatten()
-            .map(|id| id.pubkey_hex.to_ascii_lowercase())
-    }
-
-    pub fn is_owned_by_local_user(&self, entry: &MarketplaceEntry) -> bool {
-        let Some(owner) = entry.owner_pubkey.as_deref() else {
-            return false;
-        };
-        let Some(local) = self.local_developer_pubkey_hex() else {
-            return false;
-        };
-        owner.trim().eq_ignore_ascii_case(&local)
+    pub fn registry_url(&self) -> Option<&str> {
+        self.registry_url.as_deref()
     }
 
     pub fn last_source(&self) -> Option<MarketplaceSource> {
-        *self.last_source.read()
+        self.catalog.read().as_ref().map(|catalog| catalog.source)
     }
 
     pub fn cached_index(&self) -> Option<MarketplaceIndex> {
-        self.cached_index.read().clone()
+        let catalog = self.catalog.read();
+        catalog.as_ref().map(|catalog| catalog.index.clone())
     }
 
     fn run_blocking<F, T>(&self, fut: F) -> Result<T, DataError>
@@ -1194,297 +830,209 @@ impl MarketplaceClient {
             .map_err(|_| DataError::Proxy(format!("marketplace request timed out for {url}")))?
     }
 
-    async fn http_post_json(
-        url: String,
-        body_bytes: Vec<u8>,
-        tls_config: Arc<rustls::ClientConfig>,
-        timeout_dur: Duration,
-        allow_loopback_http: bool,
-    ) -> Result<u16, DataError> {
-        let parsed = parse_remote_url(&url, allow_loopback_http)?;
-        let post_fut = async move {
-            let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-            let (mut sender, conn_handle) = if parsed.is_https {
-                let server_name = ServerName::try_from(parsed.host.clone())
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                let connector = TlsConnector::from(tls_config);
-                let tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                let io = TokioIo::new(tls);
-                let (sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
-                let handle = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                (sender, handle)
-            } else {
-                let io = TokioIo::new(tcp);
-                let (sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
-                let handle = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                (sender, handle)
-            };
+    /// Leaves out the entries this version of Sunrise cannot use, so that one of them does not
+    /// take the others away.
+    fn parse_index(bytes: &[u8]) -> Result<MarketplaceIndex, DataError> {
+        #[derive(Deserialize)]
+        struct RawIndex {
+            schema_version: u32,
+            registry_name: String,
+            plugins: Vec<serde_json::Value>,
+        }
 
-            let host_header = if (parsed.is_https && parsed.port == 443)
-                || (!parsed.is_https && parsed.port == 80)
-            {
-                parsed.host.clone()
-            } else {
-                format!("{}:{}", parsed.host, parsed.port)
-            };
-
-            let req = hyper::Request::builder()
-                .method(http::Method::POST)
-                .uri(&parsed.path_and_query)
-                .header(http::header::HOST, host_header)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .header(http::header::ACCEPT, "application/json")
-                .body(Full::new(Bytes::from(body_bytes)))
-                .map_err(|err| DataError::Proxy(err.to_string()))?;
-
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|err| DataError::Proxy(err.to_string()))?;
-            let status = resp.status().as_u16();
-            conn_handle.abort();
-            if !(200..300).contains(&status) {
-                return Err(DataError::Proxy(format!(
-                    "marketplace report rejected: HTTP {status}"
-                )));
-            }
-            Ok(status)
-        };
-
-        tokio::time::timeout(timeout_dur, post_fut)
-            .await
-            .map_err(|_| DataError::Proxy(format!("marketplace report timed out for {url}")))?
-    }
-
-    fn validate_index(&self, index: &MarketplaceIndex) -> Result<(), DataError> {
-        if index.schema_version != MARKETPLACE_SCHEMA_VERSION {
+        let raw: RawIndex = serde_json::from_slice(bytes)?;
+        if raw.schema_version != MARKETPLACE_SCHEMA_VERSION {
             return Err(DataError::Storage(format!(
                 "unsupported marketplace schema version: {}",
-                index.schema_version
+                raw.schema_version
             )));
         }
         let mut seen = BTreeSet::new();
-        for entry in &index.plugins {
-            validate_plugin_id(&entry.id)?;
-            if !seen.insert(entry.id.as_str()) {
-                return Err(DataError::InvalidArgument(format!(
-                    "duplicate plugin id in catalog: {}",
-                    entry.id
-                )));
-            }
-            let _ = parse_sha256_hex(&entry.sha256)?;
-            if let Some(ref owner) = entry.owner_pubkey {
-                if !owner.trim().is_empty() {
-                    let _ = parse_ed25519_pubkey_hex(owner)?;
+        let mut plugins = Vec::with_capacity(raw.plugins.len());
+        for value in raw.plugins {
+            let entry = serde_json::from_value::<MarketplaceEntry>(value)
+                .map_err(DataError::from)
+                .and_then(|entry| validate_entry(&entry).map(|()| entry));
+            match entry {
+                Ok(entry) if !seen.insert(entry.id.clone()) => {
+                    tracing::warn!(plugin = %entry.id, "skipped a second catalog entry");
                 }
-            }
-            validate_metadata_and_invite(
-                entry.discord_server.as_deref(),
-                &entry.authors,
-            )?;
-            for asset in &entry.assets {
-                let _ = validate_relative_path(&asset.path)?;
-                let _ = parse_sha256_hex(&asset.sha256)?;
+                Ok(entry) => plugins.push(entry),
+                Err(err) => tracing::warn!(error = %err, "skipped a broken catalog entry"),
             }
         }
-        Ok(())
+        Ok(MarketplaceIndex {
+            schema_version: raw.schema_version,
+            registry_name: raw.registry_name,
+            plugins,
+        })
+    }
+
+    fn show_index(&self, index: &MarketplaceIndex, source: MarketplaceSource) {
+        *self.catalog.write() = Some(Catalog {
+            index: index.clone(),
+            source,
+        });
     }
 
     pub fn load_local_index(&self) -> Result<MarketplaceIndex, DataError> {
-        let path = self.local_catalog_dir.join("index.json");
-        let bytes = fs::read(&path)?;
-        let index: MarketplaceIndex = serde_json::from_slice(&bytes)?;
-        self.validate_index(&index)?;
-        *self.cached_index.write() = Some(index.clone());
-        *self.last_source.write() = Some(MarketplaceSource::Local);
+        let bytes = fs::read(self.local_catalog_dir.join("index.json"))?;
+        let index = Self::parse_index(&bytes)?;
+        self.show_index(&index, MarketplaceSource::Local);
         Ok(index)
     }
 
+    /// Asks the registry if there is one, and otherwise does what [`Self::load_saved_index`] does.
     pub fn load_index(&self) -> Result<MarketplaceIndex, DataError> {
-        let registry_url = self.registry_url();
-        if let Some(url) = registry_url {
-            let tls = Arc::clone(&self.tls_config);
-            let max_bytes = self.max_download_bytes;
-            let timeout = self.request_timeout;
-            let allow_loopback = self.allow_loopback_http;
-            let remote = self.run_blocking(async move {
-                Self::http_get_bytes(url, tls, max_bytes, timeout, allow_loopback).await
-            });
-            match remote.and_then(|bytes| {
-                let idx: MarketplaceIndex = serde_json::from_slice(&bytes)?;
-                self.validate_index(&idx)?;
-                Ok(idx)
-            }) {
-                Ok(index) => {
-                    *self.cached_index.write() = Some(index.clone());
-                    *self.last_source.write() = Some(MarketplaceSource::Remote);
-                    return Ok(index);
+        let Some(url) = self.registry_url() else {
+            return self.load_local_index();
+        };
+        let answer = self
+            .download(url.to_owned())
+            .and_then(|bytes| Ok((Self::parse_index(&bytes)?, bytes)));
+        match answer {
+            Ok((index, bytes)) => {
+                if let Err(err) = atomic_write_file(&self.saved_index_path(), &bytes) {
+                    tracing::warn!(error = %err, "could not save the catalog");
                 }
-                Err(remote_err) => {
-                    if self.local_catalog_dir.join("index.json").is_file() {
-                        let index = self.load_local_index()?;
-                        *self.last_source.write() = Some(MarketplaceSource::LocalFallback);
-                        return Ok(index);
-                    }
-                    return Err(remote_err);
-                }
+                self.show_index(&index, MarketplaceSource::Remote);
+                Ok(index)
+            }
+            Err(err) => {
+                tracing::info!(error = %err, "the plugin registry did not answer");
+                self.load_saved_index().map_err(|_| err)
             }
         }
-        self.load_local_index()
     }
 
-    pub async fn load_index_async(&self) -> Result<MarketplaceIndex, DataError> {
-        let registry_url = self.registry_url();
-        if let Some(url) = registry_url {
-            let remote = Self::http_get_bytes(
-                url,
-                Arc::clone(&self.tls_config),
-                self.max_download_bytes,
-                self.request_timeout,
-                self.allow_loopback_http,
-            )
-            .await;
-            match remote.and_then(|bytes| {
-                let idx: MarketplaceIndex = serde_json::from_slice(&bytes)?;
-                self.validate_index(&idx)?;
-                Ok(idx)
-            }) {
-                Ok(index) => {
-                    *self.cached_index.write() = Some(index.clone());
-                    *self.last_source.write() = Some(MarketplaceSource::Remote);
-                    return Ok(index);
-                }
-                Err(remote_err) => {
-                    if self.local_catalog_dir.join("index.json").is_file() {
-                        let index = self.load_local_index()?;
-                        *self.last_source.write() = Some(MarketplaceSource::LocalFallback);
-                        return Ok(index);
-                    }
-                    return Err(remote_err);
-                }
+    fn saved_index_path(&self) -> PathBuf {
+        self.data_dir.join("marketplace-index.json")
+    }
+
+    /// The catalog without asking the registry: what it said last, or the one that came with
+    /// Sunrise if that is newer.
+    pub fn load_saved_index(&self) -> Result<MarketplaceIndex, DataError> {
+        let saved = self.registry_url().and_then(|_| {
+            let path = self.saved_index_path();
+            let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            if modified(&path) < modified(&self.local_catalog_dir.join("index.json")) {
+                return None;
             }
-        }
-        self.load_local_index()
+            Self::parse_index(&fs::read(path).ok()?).ok()
+        });
+        let Some(index) = saved else {
+            return self.load_local_index();
+        };
+        self.show_index(&index, MarketplaceSource::Saved);
+        Ok(index)
     }
 
     pub fn search(&self, query: &str, category: Option<MarketplaceCategory>) -> Vec<MarketplaceEntry> {
-        let guard = self.cached_index.read();
-        match guard.as_ref() {
-            Some(index) => filter_entries(&index.plugins, query, category),
-            None => Vec::new(),
-        }
+        let catalog = self.catalog.read();
+        catalog.as_ref().map_or_else(Vec::new, |catalog| {
+            filter_entries(&catalog.index.plugins, query, category)
+        })
     }
 
     pub fn verify_entry(&self, entry: &MarketplaceEntry) -> Result<(), DataError> {
-        validate_plugin_id(&entry.id)?;
-        let _ = parse_sha256_hex(&entry.sha256)?;
-        if let Some(ref owner) = entry.owner_pubkey {
-            if !owner.trim().is_empty() {
-                let _ = parse_ed25519_pubkey_hex(owner)?;
-            }
-        }
-        validate_metadata_and_invite(
-            entry.discord_server.as_deref(),
-            &entry.authors,
-        )?;
+        validate_entry(entry)?;
         if !version_satisfies(&self.sunrise_version, &entry.min_sunrise_version) {
             return Err(DataError::InvalidArgument(format!(
                 "plugin {} requires Sunrise {} (current {})",
                 entry.id, entry.min_sunrise_version, self.sunrise_version
             )));
         }
-        if let Some(pubkey) = self.settings.read().trusted_pubkey {
-            verify_entry_signature(entry, &pubkey)?;
-        }
-        for asset in &entry.assets {
-            let _ = validate_relative_path(&asset.path)?;
-            let _ = parse_sha256_hex(&asset.sha256)?;
-        }
         Ok(())
     }
 
-    fn resolve_entry(&self, id: &str) -> Result<MarketplaceEntry, DataError> {
+    fn resolve_entry(&self, id: &str) -> Result<(MarketplaceEntry, MarketplaceSource), DataError> {
         validate_plugin_id(id)?;
-        if self.cached_index.read().is_none() {
+        if self.catalog.read().is_none() {
             let _ = self.load_index()?;
         }
-        self.cached_index
-            .read()
+        let catalog = self.catalog.read();
+        catalog
             .as_ref()
-            .and_then(|idx| idx.plugins.iter().find(|e| e.id == id).cloned())
+            .and_then(|catalog| {
+                let entry = catalog.index.plugins.iter().find(|e| e.id == id)?;
+                Some((entry.clone(), catalog.source))
+            })
             .ok_or_else(|| DataError::InvalidArgument(format!("plugin not found in catalog: {id}")))
     }
 
-    fn read_resource_sync(&self, loc: &str) -> Result<Vec<u8>, DataError> {
-        if is_url_like(loc) {
-            let url = loc.trim().to_owned();
-            let tls = Arc::clone(&self.tls_config);
-            let max_bytes = self.max_download_bytes;
-            let timeout = self.request_timeout;
-            let allow_loopback = self.allow_loopback_http;
-            self.run_blocking(async move {
-                Self::http_get_bytes(url, tls, max_bytes, timeout, allow_loopback).await
-            })
-        } else {
-            let path = resolve_contained_file(&self.local_catalog_dir, loc)?;
-            let meta = fs::metadata(&path)?;
-            if meta.len() as usize > self.max_download_bytes {
-                return Err(DataError::QuotaExceeded(format!(
-                    "local bundle exceeds limit: {} > {}",
-                    meta.len(),
-                    self.max_download_bytes
-                )));
-            }
-            Ok(fs::read(path)?)
-        }
+    fn download(&self, url: String) -> Result<Vec<u8>, DataError> {
+        let tls = Arc::clone(&self.tls_config);
+        let max_bytes = self.max_download_bytes;
+        let timeout = self.request_timeout;
+        let allow_loopback = self.allow_loopback_http;
+        self.run_blocking(async move {
+            Self::http_get_bytes(url, tls, max_bytes, timeout, allow_loopback).await
+        })
     }
 
-    async fn read_resource_async(&self, loc: &str) -> Result<Vec<u8>, DataError> {
-        if is_url_like(loc) {
-            Self::http_get_bytes(
-                loc.trim().to_owned(),
-                Arc::clone(&self.tls_config),
-                self.max_download_bytes,
-                self.request_timeout,
-                self.allow_loopback_http,
-            )
-            .await
-        } else {
-            let path = resolve_contained_file(&self.local_catalog_dir, loc)?;
-            let meta = fs::metadata(&path)?;
-            if meta.len() as usize > self.max_download_bytes {
-                return Err(DataError::QuotaExceeded(format!(
-                    "local bundle exceeds limit: {} > {}",
-                    meta.len(),
-                    self.max_download_bytes
-                )));
-            }
-            Ok(fs::read(path)?)
-        }
-    }
-
-    fn commit_verified_package(
+    /// Where a file of a package is downloaded from. None if it can only be in the local catalog.
+    fn resource_url(
         &self,
-        entry: &MarketplaceEntry,
-        bundle_bytes: &[u8],
-        asset_payloads: &[(PathBuf, String, Vec<u8>)],
-    ) -> Result<InstalledPluginPackage, DataError> {
-        verify_sha256_hex(bundle_bytes, &entry.sha256)?;
-        for (_, expected_hash, bytes) in asset_payloads {
-            verify_sha256_hex(bytes, expected_hash)?;
+        loc: &str,
+        source: MarketplaceSource,
+    ) -> Result<Option<String>, DataError> {
+        if is_url_like(loc) {
+            return Ok(Some(loc.trim().to_owned()));
         }
+        let registry = self
+            .registry_url()
+            .filter(|_| source != MarketplaceSource::Local);
+        let Some(registry) = registry else {
+            return Ok(None);
+        };
+        let path = validate_relative_path(loc)?;
+        let folder = registry
+            .rsplit_once('/')
+            .map_or(registry, |(folder, _)| folder);
+        let path = path.to_string_lossy().replace('\\', "/");
+        Ok(Some(format!("{folder}/{path}")))
+    }
 
+    fn read_resource(
+        &self,
+        loc: &str,
+        sha256: &str,
+        source: MarketplaceSource,
+    ) -> Result<Vec<u8>, DataError> {
+        let local = self.read_local_resource(loc);
+        let Some(url) = self.resource_url(loc, source)? else {
+            return local;
+        };
+        // Most plugins come with Sunrise and need no download.
+        match local {
+            Ok(bytes) if verify_sha256_hex(&bytes, sha256).is_ok() => Ok(bytes),
+            _ => self.download(url),
+        }
+    }
+
+    fn read_local_resource(&self, loc: &str) -> Result<Vec<u8>, DataError> {
+        let path = resolve_contained_file(&self.local_catalog_dir, loc)?;
+        let meta = fs::metadata(&path)?;
+        if meta.len() as usize > self.max_download_bytes {
+            return Err(DataError::QuotaExceeded(format!(
+                "local bundle exceeds limit: {} > {}",
+                meta.len(),
+                self.max_download_bytes
+            )));
+        }
+        Ok(fs::read(path)?)
+    }
+
+    /// Puts the package where the installed plugins are. An older version of it is replaced.
+    pub fn install_package(
+        &self,
+        package: &MarketplacePackage,
+    ) -> Result<InstalledPluginPackage, DataError> {
+        let MarketplacePackage {
+            entry,
+            bundle,
+            assets,
+        } = package;
         fs::create_dir_all(&self.installed_root)?;
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1497,9 +1045,9 @@ impl MarketplaceClient {
         fs::create_dir_all(&stage_dir)?;
 
         let write_result = (|| -> Result<Vec<String>, DataError> {
-            atomic_write_file(&stage_dir.join("plugin.js"), bundle_bytes)?;
-            let mut asset_names = Vec::with_capacity(asset_payloads.len());
-            for (rel_path, _, bytes) in asset_payloads {
+            atomic_write_file(&stage_dir.join("plugin.js"), bundle)?;
+            let mut asset_names = Vec::with_capacity(assets.len());
+            for (rel_path, bytes) in assets {
                 let target = stage_dir.join(rel_path);
                 atomic_write_file(&target, bytes)?;
                 asset_names.push(rel_path.to_string_lossy().replace('\\', "/"));
@@ -1573,7 +1121,7 @@ impl MarketplaceClient {
             entry: "plugin.js".to_owned(),
             assets: asset_names.clone(),
             installed_at_unix: now_unix_secs(),
-            source_registry: self.registry_url(),
+            source_registry: self.registry_url().map(str::to_owned),
         };
         registry.plugins.insert(entry.id.clone(), record.clone());
         self.save_installed_registry(&registry)?;
@@ -1590,51 +1138,34 @@ impl MarketplaceClient {
         })
     }
 
-    pub fn install(&self, id: &str) -> Result<InstalledPluginPackage, DataError> {
-        let entry = self.resolve_entry(id)?;
+    /// Gets the files of a plugin and checks them. This can take as long as the registry takes to
+    /// answer.
+    pub fn fetch_package(&self, id: &str) -> Result<MarketplacePackage, DataError> {
+        let (entry, source) = self.resolve_entry(id)?;
         self.verify_entry(&entry)?;
-        let bundle_bytes = self.read_resource_sync(&entry.bundle_path_or_url)?;
-        let mut asset_payloads = Vec::with_capacity(entry.assets.len());
+        let bundle = self.read_resource(&entry.bundle_path_or_url, &entry.sha256, source)?;
+        verify_sha256_hex(&bundle, &entry.sha256)?;
+        let mut assets = Vec::with_capacity(entry.assets.len());
         for asset in &entry.assets {
-            let rel_path = validate_relative_path(&asset.path)?;
-            let src = if asset.source.trim().is_empty() {
-                asset.path.as_str()
+            let path = validate_relative_path(&asset.path)?;
+            let loc = if asset.source.trim().is_empty() {
+                &asset.path
             } else {
-                asset.source.as_str()
+                &asset.source
             };
-            let bytes = self.read_resource_sync(src)?;
-            asset_payloads.push((rel_path, asset.sha256.clone(), bytes));
+            let bytes = self.read_resource(loc, &asset.sha256, source)?;
+            verify_sha256_hex(&bytes, &asset.sha256)?;
+            assets.push((path, bytes));
         }
-        self.commit_verified_package(&entry, &bundle_bytes, &asset_payloads)
+        Ok(MarketplacePackage {
+            entry,
+            bundle,
+            assets,
+        })
     }
 
-    pub async fn install_async(&self, id: &str) -> Result<InstalledPluginPackage, DataError> {
-        validate_plugin_id(id)?;
-        if self.cached_index.read().is_none() {
-            let _ = self.load_index_async().await?;
-        }
-        let entry = self
-            .cached_index
-            .read()
-            .as_ref()
-            .and_then(|idx| idx.plugins.iter().find(|e| e.id == id).cloned())
-            .ok_or_else(|| {
-                DataError::InvalidArgument(format!("plugin not found in catalog: {id}"))
-            })?;
-        self.verify_entry(&entry)?;
-        let bundle_bytes = self.read_resource_async(&entry.bundle_path_or_url).await?;
-        let mut asset_payloads = Vec::with_capacity(entry.assets.len());
-        for asset in &entry.assets {
-            let rel_path = validate_relative_path(&asset.path)?;
-            let src = if asset.source.trim().is_empty() {
-                asset.path.as_str()
-            } else {
-                asset.source.as_str()
-            };
-            let bytes = self.read_resource_async(src).await?;
-            asset_payloads.push((rel_path, asset.sha256.clone(), bytes));
-        }
-        self.commit_verified_package(&entry, &bundle_bytes, &asset_payloads)
+    pub fn install(&self, id: &str) -> Result<InstalledPluginPackage, DataError> {
+        self.install_package(&self.fetch_package(id)?)
     }
 
     pub fn uninstall(&self, id: &str) -> Result<bool, DataError> {
@@ -1642,15 +1173,22 @@ impl MarketplaceClient {
         let mut registry = self.load_installed_registry()?;
         let removed_record = registry.plugins.remove(id).is_some();
         let target_dir = self.installed_root.join(id);
-        let removed_dir = if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
-            true
-        } else {
-            false
-        };
-        if removed_record {
-            self.save_installed_registry(&registry)?;
+        let removed_dir = target_dir.exists();
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let trash_dir = self
+            .installed_root
+            .join(format!(".removed-{id}-{}-{seq}", std::process::id()));
+        // If one of its files is in use, this changes nothing. Deleting would stop halfway.
+        if removed_dir {
+            fs::rename(&target_dir, &trash_dir)?;
         }
+        if removed_record {
+            if let Err(err) = self.save_installed_registry(&registry) {
+                let _ = fs::rename(&trash_dir, &target_dir);
+                return Err(err);
+            }
+        }
+        let _ = fs::remove_dir_all(&trash_dir);
         Ok(removed_record || removed_dir)
     }
 
@@ -1707,331 +1245,5 @@ impl MarketplaceClient {
             }
         }
         Ok(true)
-    }
-
-    fn build_report(&self, plugin_id: &str, reason: ReportReason, details: &str) -> Result<PluginReport, DataError> {
-        validate_plugin_id(plugin_id)?;
-        let trimmed = details.trim();
-        if trimmed.is_empty() {
-            return Err(DataError::InvalidArgument(
-                "report details must not be empty".to_owned(),
-            ));
-        }
-        if trimmed.chars().count() > DEFAULT_MAX_REPORT_DETAILS_CHARS {
-            return Err(DataError::InvalidArgument(format!(
-                "report details exceed {DEFAULT_MAX_REPORT_DETAILS_CHARS} characters"
-            )));
-        }
-        Ok(PluginReport {
-            plugin_id: plugin_id.to_owned(),
-            reason,
-            details: trimmed.to_owned(),
-            submitted_at_unix: now_unix_secs(),
-            reporter_pubkey_hex: self.local_developer_pubkey_hex(),
-        })
-    }
-
-    fn queue_report_offline(&self, report: &PluginReport) -> Result<ReportSubmissionOutcome, DataError> {
-        let path = self.pending_reports_path();
-        let mut reports = self.load_pending_reports()?;
-        reports.push(report.clone());
-        let bytes = serde_json::to_vec_pretty(&reports)?;
-        atomic_write_file(&path, &bytes)?;
-        Ok(ReportSubmissionOutcome::QueuedOffline { path })
-    }
-
-    pub fn load_pending_reports(&self) -> Result<Vec<PluginReport>, DataError> {
-        let path = self.pending_reports_path();
-        if !path.is_file() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(path)?;
-        let reports: Vec<PluginReport> = serde_json::from_slice(&bytes)?;
-        Ok(reports)
-    }
-
-    pub fn submit_report(
-        &self,
-        plugin_id: &str,
-        reason: ReportReason,
-        details: &str,
-    ) -> Result<ReportSubmissionOutcome, DataError> {
-        let report = self.build_report(plugin_id, reason, details)?;
-        if let Some(registry_url) = self.registry_url() {
-            if let Ok(reports_url) = derive_reports_url(&registry_url, self.allow_loopback_http) {
-                if let Ok(payload) = serde_json::to_vec(&report) {
-                    let tls = Arc::clone(&self.tls_config);
-                    let timeout = self.request_timeout;
-                    let allow_loopback = self.allow_loopback_http;
-                    if let Ok(status) = self.run_blocking(async move {
-                        Self::http_post_json(reports_url, payload, tls, timeout, allow_loopback)
-                            .await
-                    }) {
-                        return Ok(ReportSubmissionOutcome::SentRemote { status });
-                    }
-                }
-            }
-        }
-        self.queue_report_offline(&report)
-    }
-
-    pub async fn submit_report_async(
-        &self,
-        plugin_id: &str,
-        reason: ReportReason,
-        details: &str,
-    ) -> Result<ReportSubmissionOutcome, DataError> {
-        let report = self.build_report(plugin_id, reason, details)?;
-        if let Some(registry_url) = self.registry_url() {
-            if let Ok(reports_url) = derive_reports_url(&registry_url, self.allow_loopback_http) {
-                if let Ok(payload) = serde_json::to_vec(&report) {
-                    if let Ok(status) = Self::http_post_json(
-                        reports_url,
-                        payload,
-                        Arc::clone(&self.tls_config),
-                        self.request_timeout,
-                        self.allow_loopback_http,
-                    )
-                    .await
-                    {
-                        return Ok(ReportSubmissionOutcome::SentRemote { status });
-                    }
-                }
-            }
-        }
-        self.queue_report_offline(&report)
-    }
-
-    pub fn validate_and_package_submission(
-        &self,
-        submission_dir: &Path,
-    ) -> Result<PackagedSubmission, DataError> {
-        let manifest_path = resolve_contained_file(submission_dir, "sunrise.manifest.json")?;
-        let manifest_bytes = fs::read(manifest_path)?;
-        let manifest: SubmissionManifest = serde_json::from_slice(&manifest_bytes)?;
-
-        validate_plugin_id(&manifest.id)?;
-        if manifest.name.trim().is_empty() {
-            return Err(DataError::InvalidArgument("plugin name empty".to_owned()));
-        }
-        if parse_semver(&manifest.version).is_none() {
-            return Err(DataError::InvalidArgument(format!(
-                "invalid semver version: {}",
-                manifest.version
-            )));
-        }
-        if manifest.description.trim().is_empty() {
-            return Err(DataError::InvalidArgument(
-                "plugin description empty".to_owned(),
-            ));
-        }
-        let discord_server = normalize_optional_field(manifest.discord_server);
-        validate_metadata_and_invite(discord_server.as_deref(), &manifest.authors)?;
-        for perm in &manifest.permissions {
-            let trimmed = perm.trim();
-            if trimmed.is_empty()
-                || !trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            {
-                return Err(DataError::InvalidArgument(format!(
-                    "invalid permission identifier: {perm}"
-                )));
-            }
-        }
-
-        let entry_rel = manifest.entry.as_deref().unwrap_or("plugin.js");
-        let entry_path = resolve_contained_file(submission_dir, entry_rel)?;
-        let entry_meta = fs::metadata(&entry_path)?;
-        if entry_meta.len() as usize > self.max_download_bytes {
-            return Err(DataError::QuotaExceeded(format!(
-                "submission bundle exceeds limit: {} > {}",
-                entry_meta.len(),
-                self.max_download_bytes
-            )));
-        }
-        let bundle_bytes = fs::read(&entry_path)?;
-        if bundle_bytes.is_empty() {
-            return Err(DataError::InvalidArgument("plugin bundle is empty".to_owned()));
-        }
-
-        let readme_markdown = match manifest.readme.as_deref() {
-            Some(rel) => {
-                let path = resolve_contained_file(submission_dir, rel)?;
-                fs::read_to_string(path)?
-            }
-            None => {
-                let default_readme = submission_dir.join("README.md");
-                if default_readme.is_file() {
-                    let path = resolve_contained_file(submission_dir, "README.md")?;
-                    fs::read_to_string(path)?
-                } else {
-                    String::new()
-                }
-            }
-        };
-
-        let mut asset_payloads = Vec::with_capacity(manifest.assets.len());
-        let mut entry_assets = Vec::with_capacity(manifest.assets.len());
-        for rel in &manifest.assets {
-            let clean_rel = validate_relative_path(rel)?;
-            let src_path = resolve_contained_file(submission_dir, rel)?;
-            let bytes = fs::read(src_path)?;
-            let normalized = clean_rel.to_string_lossy().replace('\\', "/");
-            entry_assets.push(MarketplaceAsset {
-                path: normalized.clone(),
-                sha256: compute_sha256_hex(&bytes),
-                source: format!("packages/{}/{normalized}", manifest.id),
-            });
-            asset_payloads.push((normalized, bytes));
-        }
-
-        let dev_identity = self.load_developer_identity()?;
-        let dev_pubkey = dev_identity
-            .as_ref()
-            .map(|id| id.pubkey_hex.to_ascii_lowercase());
-        let author = if !manifest.author.trim().is_empty() {
-            manifest.author.trim().to_owned()
-        } else {
-            manifest
-                .authors
-                .first()
-                .map(|a| a.name.clone())
-                .unwrap_or_default()
-        };
-        let min_sunrise_version = if manifest.min_sunrise_version.trim().is_empty() {
-            DEFAULT_SUNRISE_VERSION.to_owned()
-        } else {
-            if parse_semver(&manifest.min_sunrise_version).is_none() {
-                return Err(DataError::InvalidArgument(format!(
-                    "invalid min_sunrise_version: {}",
-                    manifest.min_sunrise_version
-                )));
-            }
-            manifest.min_sunrise_version.trim().to_owned()
-        };
-
-        let mut entry = MarketplaceEntry {
-            id: manifest.id.clone(),
-            name: manifest.name.trim().to_owned(),
-            version: manifest.version.trim().to_owned(),
-            author,
-            authors: manifest.authors,
-            description: manifest.description.trim().to_owned(),
-            readme_markdown: readme_markdown.clone(),
-            category: manifest.category,
-            permissions: manifest.permissions,
-            subscribed_events: manifest.subscribed_events,
-            sha256: compute_sha256_hex(&bundle_bytes),
-            signature_ed25519: None,
-            owner_pubkey: dev_pubkey,
-            discord_server,
-            bundle_path_or_url: format!("packages/{}/{}.js", manifest.id, manifest.id),
-            assets: entry_assets,
-            min_sunrise_version,
-        };
-        if let Some(identity) = dev_identity {
-            let signing_key = identity.to_signing_key()?;
-            entry.signature_ed25519 = Some(sign_entry_ed25519(&entry, &signing_key));
-        }
-
-        let output_dir = self.submissions_root().join(&entry.id);
-        fs::create_dir_all(&output_dir)?;
-        atomic_write_file(&output_dir.join(format!("{}.js", entry.id)), &bundle_bytes)?;
-        atomic_write_file(&output_dir.join("sunrise.manifest.json"), &manifest_bytes)?;
-        if !readme_markdown.is_empty() {
-            atomic_write_file(&output_dir.join("README.md"), readme_markdown.as_bytes())?;
-        }
-        for (rel, bytes) in &asset_payloads {
-            atomic_write_file(&output_dir.join(validate_relative_path(rel)?), bytes)?;
-        }
-        atomic_write_file(
-            &output_dir.join("entry.json"),
-            &serde_json::to_vec_pretty(&entry)?,
-        )?;
-
-        Ok(PackagedSubmission {
-            entry,
-            bundle_bytes,
-            readme_markdown,
-            asset_payloads,
-            output_dir,
-        })
-    }
-
-    pub fn update_owned_listing(
-        &self,
-        patch: MarketplaceEntryPatch,
-    ) -> Result<MarketplaceEntry, DataError> {
-        validate_plugin_id(&patch.id)?;
-        let identity = self.load_developer_identity()?.ok_or_else(|| {
-            DataError::Storage("no local developer identity configured".to_owned())
-        })?;
-        let signing_key = identity.to_signing_key()?;
-
-        let mut index = self.load_local_index()?;
-        let pos = index
-            .plugins
-            .iter()
-            .position(|e| e.id == patch.id)
-            .ok_or_else(|| {
-                DataError::InvalidArgument(format!("plugin not found in local catalog: {}", patch.id))
-            })?;
-        let mut entry = index.plugins[pos].clone();
-        if !entry
-            .owner_pubkey
-            .as_deref()
-            .map(|o| o.trim().eq_ignore_ascii_case(&identity.pubkey_hex))
-            .unwrap_or(false)
-        {
-            return Err(DataError::DisallowedHost(format!(
-                "local developer key does not own plugin {}",
-                patch.id
-            )));
-        }
-
-        if let Some(name) = patch.name {
-            if name.trim().is_empty() {
-                return Err(DataError::InvalidArgument("plugin name empty".to_owned()));
-            }
-            entry.name = name.trim().to_owned();
-        }
-        if let Some(version) = patch.version {
-            if parse_semver(&version).is_none() {
-                return Err(DataError::InvalidArgument(format!(
-                    "invalid semver version: {version}"
-                )));
-            }
-            entry.version = version.trim().to_owned();
-        }
-        if let Some(desc) = patch.description {
-            if desc.trim().is_empty() {
-                return Err(DataError::InvalidArgument(
-                    "plugin description empty".to_owned(),
-                ));
-            }
-            entry.description = desc.trim().to_owned();
-        }
-        if let Some(readme) = patch.readme_markdown {
-            entry.readme_markdown = readme;
-        }
-        if let Some(authors) = patch.authors {
-            entry.author = authors.first().map(|a| a.name.clone()).unwrap_or_default();
-            entry.authors = authors;
-        }
-        if let Some(discord) = patch.discord_server {
-            entry.discord_server = normalize_optional_field(discord);
-        }
-
-        validate_metadata_and_invite(entry.discord_server.as_deref(), &entry.authors)?;
-
-        entry.signature_ed25519 = Some(sign_entry_ed25519(&entry, &signing_key));
-        index.plugins[pos] = entry.clone();
-        self.validate_index(&index)?;
-
-        let bytes = serde_json::to_vec_pretty(&index)?;
-        atomic_write_file(&self.local_catalog_dir.join("index.json"), &bytes)?;
-        *self.cached_index.write() = Some(index);
-        Ok(entry)
     }
 }

@@ -7,16 +7,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use sunrise_abi::ui::{
+    BindTarget, ChatbarAnchor, ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationAction,
+    GuiMutationRule, GuiSelector, ModalSize, ModalSpec, MotionPreset, PluginSettingsSectionSpec,
+    TabItemSpec, TemplateChildSpec,
+};
 use sunrise_abi::{
-    ColorValue, Edges, FlexDir, HostBridge, HttpMethod, IntrinsicSize, LayerOrder,
-    PluginPermission, RestRequest, ScrollPolicy, SlotCommitBatch, StyleProps, TemplateDef,
-    UiEvent, UiNode, UiOp, WidgetType,
+    ColorValue, Edges, EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod,
+    IntrinsicSize, KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission,
+    PluginSettingDef, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
+    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
+use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
+use crate::js_host::ExternalFetchHandler;
 use crate::permissions::PermissionBroker;
 use crate::slot_evaluator::SlotEvaluator;
 use crate::template_eval::parse_expr_value_json;
@@ -64,6 +72,9 @@ pub struct WasmPluginState {
     pub bridge: Arc<dyn HostBridge>,
     pub slots: Arc<SlotEvaluator>,
     pub commands: Arc<CommandRegistry>,
+    pub rpc: Arc<IpcRpcClient>,
+    pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub limits: StoreLimits,
 }
 
@@ -194,19 +205,38 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn set_meta(&mut self, scope: String, key: String, value_json: String) -> Result<(), String> {
-        let eff_scope = if scope.is_empty() { &self.plugin_id } else { &scope };
-        self.bridge
-            .set_meta(eff_scope, 0, &key, &value_json)
-            .map_err(|e| e.to_string())?;
-        self.slots
-            .meta_store()
-            .set_meta_value(eff_scope, 0, &key, parse_expr_value_json(&value_json));
-        Ok(())
+        self.set_target_meta(scope, 0, key, value_json)
     }
 
     fn get_meta(&mut self, scope: String, key: String) -> Option<String> {
+        self.get_target_meta(scope, 0, key)
+    }
+
+    fn set_target_meta(
+        &mut self,
+        scope: String,
+        target_id: u64,
+        key: String,
+        value_json: String,
+    ) -> Result<(), String> {
         let eff_scope = if scope.is_empty() { &self.plugin_id } else { &scope };
-        self.bridge.get_meta(eff_scope, 0, &key)
+        self.bridge
+            .set_meta(eff_scope, target_id, &key, &value_json)
+            .map_err(|e| e.to_string())?;
+        self.slots
+            .meta_store()
+            .set_meta_value(eff_scope, target_id, &key, parse_expr_value_json(&value_json));
+        Ok(())
+    }
+
+    fn get_target_meta(
+        &mut self,
+        scope: String,
+        target_id: u64,
+        key: String,
+    ) -> Option<String> {
+        let eff_scope = if scope.is_empty() { &self.plugin_id } else { &scope };
+        self.bridge.get_meta(eff_scope, target_id, &key)
     }
 
     fn commit_ui_ops(
@@ -274,6 +304,11 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let children = template
+            .children
+            .into_iter()
+            .map(convert_wit_template_child)
+            .collect::<Result<Vec<_>, String>>()?;
         let def = TemplateDef {
             plugin_id: if template.plugin_id.is_empty() {
                 self.plugin_id.clone()
@@ -288,6 +323,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             classes: template.classes,
             style: convert_wit_style(template.style),
             on_click: template.on_click,
+            children,
+            intrinsic_size: template.intrinsic_size.map(|s| IntrinsicSize {
+                width: s.width,
+                height: s.height,
+                min_height: s.min_height,
+            }),
         };
         self.slots
             .mount_template(def.clone())
@@ -296,11 +337,263 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn unmount_slot(&mut self, slot_id: String) -> Result<(), String> {
+        self.unmount_target(slot_id, None)
+    }
+
+    fn unmount_target(&mut self, slot_id: String, target_id: Option<u64>) -> Result<(), String> {
         self.broker
-            .require(PluginPermission::UI_SLOTS, "unmount-slot")
+            .require(PluginPermission::UI_SLOTS, "unmount-target")
             .map_err(|e| e.to_string())?;
-        self.slots.unmount_plugin_slot(&self.plugin_id, &slot_id);
-        Ok(())
+        self.slots
+            .unmount_plugin_slot_target(&self.plugin_id, &slot_id, target_id);
+        self.bridge
+            .unmount_slot_target(&self.plugin_id, &slot_id, target_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn slot_status(&mut self, slot_id: String) -> String {
+        match self.bridge.slot_status(&slot_id) {
+            sunrise_abi::SlotStatus::ActiveNative => "ActiveNative".to_owned(),
+            sunrise_abi::SlotStatus::DegradedOverlay => "DegradedOverlay".to_owned(),
+            sunrise_abi::SlotStatus::Unavailable => "Unavailable".to_owned(),
+        }
+    }
+
+    fn register_svg_asset(&mut self, asset_path: String, svg_bytes: Vec<u8>) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "register-svg-asset")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .register_svg_asset(&self.plugin_id, &asset_path, svg_bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn upsert_chatbar_button(
+        &mut self,
+        button: sunrise::plugin::types::ChatbarButtonSpec,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "upsert-chatbar-button")
+            .map_err(|e| e.to_string())?;
+        let spec = ChatbarButtonSpec {
+            button_id: button.button_id,
+            plugin_id: self.plugin_id.clone(),
+            anchor: match button.anchor {
+                sunrise::plugin::types::ChatbarAnchor::LeftOfGift => ChatbarAnchor::LeftOfGift,
+                sunrise::plugin::types::ChatbarAnchor::RightOfEmoji => ChatbarAnchor::RightOfEmoji,
+            },
+            tooltip: button.tooltip,
+            icon_id: button.icon_id,
+            active_icon_id: button.active_icon_id,
+            svg_asset_path: button.svg_asset_path,
+            active_svg_asset_path: button.active_svg_asset_path,
+            active: button.active,
+            handler_id: button.handler_id,
+        };
+        self.bridge
+            .upsert_chatbar_button(spec)
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_chatbar_button(&mut self, button_id: String) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "remove-chatbar-button")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .remove_chatbar_button(&self.plugin_id, &button_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn add_context_menu_item(
+        &mut self,
+        item: sunrise::plugin::types::ContextMenuItemSpec,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "add-context-menu-item")
+            .map_err(|e| e.to_string())?;
+        let spec = ContextMenuItemSpec {
+            item_id: item.item_id,
+            plugin_id: self.plugin_id.clone(),
+            label: item.label,
+            danger: item.danger,
+            handler_id: item.handler_id,
+        };
+        self.bridge
+            .add_context_menu_item(spec)
+            .map_err(|e| e.to_string())
+    }
+
+    fn register_settings_section(
+        &mut self,
+        section: sunrise::plugin::types::SettingsSectionSpec,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "register-settings-section")
+            .map_err(|e| e.to_string())?;
+        let spec = PluginSettingsSectionSpec {
+            section_id: section.section_id,
+            plugin_id: self.plugin_id.clone(),
+            title: section.title,
+            description: section.description,
+            root: section.root,
+            nodes: section.nodes.into_iter().map(convert_wit_ui_node).collect(),
+        };
+        self.bridge
+            .register_settings_section(spec)
+            .map_err(|e| e.to_string())
+    }
+
+    fn register_settings_schema(
+        &mut self,
+        defs: Vec<sunrise::plugin::types::PluginSettingDef>,
+    ) -> Result<(), String> {
+        let converted = defs
+            .into_iter()
+            .map(|d| PluginSettingDef {
+                key: d.key,
+                label: d.label,
+                description: d.description,
+                option_type: match d.option_type {
+                    sunrise::plugin::types::SettingOptionType::Boolean => SettingOptionType::Boolean,
+                    sunrise::plugin::types::SettingOptionType::Text => SettingOptionType::String,
+                    sunrise::plugin::types::SettingOptionType::Number => SettingOptionType::Number,
+                    sunrise::plugin::types::SettingOptionType::Integer => SettingOptionType::Integer,
+                    sunrise::plugin::types::SettingOptionType::Select => SettingOptionType::Select,
+                    sunrise::plugin::types::SettingOptionType::Slider => SettingOptionType::Slider,
+                    sunrise::plugin::types::SettingOptionType::Color => SettingOptionType::Color,
+                    sunrise::plugin::types::SettingOptionType::Component => {
+                        SettingOptionType::Component
+                    }
+                    sunrise::plugin::types::SettingOptionType::Secret => SettingOptionType::Secret,
+                    sunrise::plugin::types::SettingOptionType::Keybind => SettingOptionType::Keybind,
+                    sunrise::plugin::types::SettingOptionType::Button => SettingOptionType::Button,
+                    sunrise::plugin::types::SettingOptionType::Custom => SettingOptionType::Custom,
+                },
+                default_json: d.default_json,
+                choices: d
+                    .choices
+                    .into_iter()
+                    .map(|c| SettingSelectChoice {
+                        label: c.label,
+                        value: c.value,
+                    })
+                    .collect(),
+                min: d.min,
+                max: d.max,
+                step: d.step,
+                restart_needed: d.restart_needed,
+            })
+            .collect();
+        self.bridge
+            .register_settings_schema(&self.plugin_id, converted)
+            .map_err(|e| e.to_string())
+    }
+
+    fn open_modal(&mut self, modal: sunrise::plugin::types::ModalSpec) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "open-modal")
+            .map_err(|e| e.to_string())?;
+        let spec = ModalSpec {
+            modal_id: modal.modal_id,
+            plugin_id: self.plugin_id.clone(),
+            title: modal.title,
+            subtitle: modal.subtitle,
+            size: match modal.size {
+                sunrise::plugin::types::ModalSize::Small => ModalSize::Small,
+                sunrise::plugin::types::ModalSize::Medium => ModalSize::Medium,
+                sunrise::plugin::types::ModalSize::Large => ModalSize::Large,
+            },
+            body_root: modal.body_root,
+            body_nodes: modal.body_nodes.into_iter().map(convert_wit_ui_node).collect(),
+            footer_root: modal.footer_root,
+            footer_nodes: modal.footer_nodes.into_iter().map(convert_wit_ui_node).collect(),
+            on_close: modal.on_close,
+        };
+        self.bridge.open_modal(spec).map_err(|e| e.to_string())
+    }
+
+    fn close_modal(&mut self, modal_id: Option<String>) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "close-modal")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .close_modal(&self.plugin_id, modal_id.as_deref())
+            .map_err(|e| e.to_string())
+    }
+
+    fn upsert_gui_mutation(
+        &mut self,
+        rule: sunrise::plugin::types::GuiMutationRule,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "upsert-gui-mutation")
+            .map_err(|e| e.to_string())?;
+        let selector = GuiSelector::parse(&rule.selector)
+            .ok_or_else(|| format!("invalid gui selector: {}", rule.selector))?;
+        let nodes: Vec<UiNode> = rule.nodes.into_iter().map(convert_wit_ui_node).collect();
+        let root = rule.root.or_else(|| nodes.first().map(|n| n.id));
+        let action = match rule.mode.to_ascii_lowercase().as_str() {
+            "prepend" => GuiMutationAction::Prepend { root, nodes },
+            "append" => GuiMutationAction::Append { root, nodes },
+            "replace" | "replacechildren" | "replace-children" => {
+                GuiMutationAction::ReplaceChildren { root, nodes }
+            }
+            "removechildren" | "remove-children" => GuiMutationAction::RemoveChildren,
+            "hide" => GuiMutationAction::Hide,
+            "patchstyle" | "patch-style" => GuiMutationAction::PatchStyle {
+                style: rule.style.map(convert_wit_style).unwrap_or_default(),
+            },
+            other => return Err(format!("unknown gui mutation mode: {other}")),
+        };
+        let converted = GuiMutationRule {
+            rule_id: rule.rule_id,
+            plugin_id: self.plugin_id.clone(),
+            selector,
+            action,
+        };
+        self.bridge
+            .upsert_gui_mutation(converted)
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_gui_mutation(&mut self, rule_id: String) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "remove-gui-mutation")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .remove_gui_mutation(&self.plugin_id, &rule_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn upsert_endpoint_rule(
+        &mut self,
+        rule: sunrise::plugin::types::EndpointRuleSpec,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::REST_INTERCEPT, "upsert-endpoint-rule")
+            .map_err(|e| e.to_string())?;
+        let converted = EndpointRuleSpec {
+            rule_id: rule.rule_id,
+            plugin_id: self.plugin_id.clone(),
+            method: rule.method.to_ascii_uppercase(),
+            path_pattern: rule.path_pattern,
+            action: match rule.action {
+                sunrise::plugin::types::EndpointRuleAction::DropRequest => EndpointRuleAction::Drop,
+                sunrise::plugin::types::EndpointRuleAction::PassRequest => EndpointRuleAction::Pass,
+            },
+        };
+        self.bridge
+            .upsert_endpoint_rule(converted)
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_endpoint_rule(&mut self, rule_id: String) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::REST_INTERCEPT, "remove-endpoint-rule")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .remove_endpoint_rule(&self.plugin_id, &rule_id)
+            .map_err(|e| e.to_string())
     }
 
     fn upsert_stylesheet(
@@ -328,7 +621,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         );
         self.bridge
             .upsert_stylesheet(sheet)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let mut reg = self.registered_styles.lock();
+        if !reg.contains(&style_id) {
+            reg.push(style_id);
+        }
+        Ok(())
     }
 
     fn remove_stylesheet(&mut self, style_id: String) -> Result<(), String> {
@@ -337,6 +635,17 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())?;
         self.bridge
             .remove_stylesheet(&style_id)
+            .map_err(|e| e.to_string())?;
+        self.registered_styles.lock().retain(|s| s != &style_id);
+        Ok(())
+    }
+
+    fn set_stylesheet_enabled(&mut self, style_id: String, enabled: bool) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::STYLESHEETS, "set-stylesheet-enabled")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .set_stylesheet_enabled(&style_id, enabled)
             .map_err(|e| e.to_string())
     }
 
@@ -417,6 +726,18 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())
     }
 
+    fn fetch_url(&mut self, url: String, options_json: Option<String>) -> Result<String, String> {
+        self.broker
+            .check_network_url(&url)
+            .map_err(|e| e.to_string())?;
+        match &self.external_fetch {
+            Some(handler) => handler
+                .fetch(&self.plugin_id, &url, options_json.as_deref())
+                .map_err(|e| e.to_string()),
+            None => Err("external fetch transport unavailable".to_owned()),
+        }
+    }
+
     fn register_command(
         &mut self,
         cmd: sunrise::plugin::types::CommandDef,
@@ -452,12 +773,91 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .register_command(abi_cmd)
             .map_err(|e| e.to_string())
     }
+
+    fn unregister_commands(&mut self) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::COMMANDS, "unregister-commands")
+            .map_err(|e| e.to_string())?;
+        self.commands.unregister_plugin(&self.plugin_id);
+        self.bridge
+            .unregister_plugin_commands(&self.plugin_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn register_keybind(
+        &mut self,
+        action_id: String,
+        label: String,
+        shortcut: String,
+    ) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::KEYBINDS, "register-keybind")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .register_keybind(KeybindDef {
+                action_id,
+                plugin_id: self.plugin_id.clone(),
+                label,
+                shortcut,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn unregister_keybinds(&mut self) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::KEYBINDS, "unregister-keybinds")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .unregister_plugin_keybinds(&self.plugin_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_rpc_activity(&mut self, activity_json: String) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::LOCAL_IPC, "set-rpc-activity")
+            .map_err(|e| e.to_string())?;
+        let activity: ActivityPayload =
+            serde_json::from_str(&activity_json).map_err(|e| e.to_string())?;
+        self.rpc
+            .set_activity(&self.plugin_id, activity)
+            .map_err(|e| e.to_string())
+    }
+
+    fn clear_rpc_activity(&mut self) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::LOCAL_IPC, "clear-rpc-activity")
+            .map_err(|e| e.to_string())?;
+        self.rpc
+            .clear_activity(&self.plugin_id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn show_notice(
+        &mut self,
+        level: sunrise::plugin::types::NoticeLevel,
+        message: String,
+        duration_ms: u32,
+    ) {
+        let abi_level = match level {
+            sunrise::plugin::types::NoticeLevel::Info => NoticeLevel::Info,
+            sunrise::plugin::types::NoticeLevel::Success => NoticeLevel::Success,
+            sunrise::plugin::types::NoticeLevel::Warning => NoticeLevel::Warning,
+            sunrise::plugin::types::NoticeLevel::Error => NoticeLevel::Error,
+        };
+        self.bridge.show_notice(NoticeRequest {
+            plugin_id: self.plugin_id.clone(),
+            level: abi_level,
+            message,
+            duration_ms,
+        });
+    }
 }
 
 enum LoadedWasmPlugin {
     Component {
         store: Store<WasmPluginState>,
         bindings: SunrisePlugin,
+        registered_styles: Arc<Mutex<Vec<String>>>,
         epoch_deadline_ticks: u64,
     },
     Core {
@@ -515,6 +915,8 @@ pub struct WasmHost {
     bridge: Arc<dyn HostBridge>,
     slots: Arc<SlotEvaluator>,
     commands: Arc<CommandRegistry>,
+    rpc: Arc<IpcRpcClient>,
+    external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     engine: OnceLock<EngineBundle>,
     init_lock: Mutex<()>,
     plugins: Mutex<FxHashMap<String, LoadedWasmPlugin>>,
@@ -528,12 +930,16 @@ impl WasmHost {
         bridge: Arc<dyn HostBridge>,
         slots: Arc<SlotEvaluator>,
         commands: Arc<CommandRegistry>,
+        rpc: Arc<IpcRpcClient>,
+        external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     ) -> Self {
         Self {
             config,
             bridge,
             slots,
             commands,
+            rpc,
+            external_fetch,
             engine: OnceLock::new(),
             init_lock: Mutex::new(()),
             plugins: Mutex::new(FxHashMap::default()),
@@ -744,12 +1150,16 @@ impl WasmHost {
         let bundle = self.ensure_engine()?;
         let component = self.load_or_compile_component(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
+        let registered_styles = Arc::new(Mutex::new(Vec::new()));
         let state = WasmPluginState {
             plugin_id: plugin_id.clone(),
             broker,
             bridge: self.bridge.clone(),
             slots: self.slots.clone(),
             commands: self.commands.clone(),
+            rpc: self.rpc.clone(),
+            external_fetch: self.external_fetch.clone(),
+            registered_styles: registered_styles.clone(),
             limits,
         };
         let mut store = Store::new(&bundle.engine, state);
@@ -774,6 +1184,7 @@ impl WasmHost {
             LoadedWasmPlugin::Component {
                 store,
                 bindings,
+                registered_styles,
                 epoch_deadline_ticks: self.config.epoch_deadline_ticks,
             },
         );
@@ -786,14 +1197,17 @@ impl WasmHost {
             .lock()
             .remove(plugin_id)
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        let mut styles_to_remove = Vec::new();
         match plugin {
             LoadedWasmPlugin::Component {
                 mut store,
                 bindings,
+                registered_styles,
                 epoch_deadline_ticks,
             } => {
                 store.set_epoch_deadline(epoch_deadline_ticks);
                 let _ = bindings.sunrise_plugin_lifecycle().call_on_stop(&mut store);
+                styles_to_remove = std::mem::take(&mut *registered_styles.lock());
             }
             LoadedWasmPlugin::Core {
                 mut store,
@@ -808,6 +1222,20 @@ impl WasmHost {
         }
         self.slots.unmount_plugin(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
+        let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
+        let _ = self.bridge.unregister_plugin_svg_assets(plugin_id);
+        let _ = self.bridge.clear_plugin_chatbar_buttons(plugin_id);
+        let _ = self.bridge.clear_plugin_context_menu_items(plugin_id);
+        let _ = self.bridge.clear_plugin_settings_sections(plugin_id);
+        let _ = self.bridge.clear_settings_schema(plugin_id);
+        let _ = self.bridge.clear_plugin_modals(plugin_id);
+        let _ = self.bridge.clear_plugin_endpoint_rules(plugin_id);
+        self.commands.unregister_plugin(plugin_id);
+        let _ = self.bridge.unregister_plugin_commands(plugin_id);
+        let _ = self.bridge.unregister_plugin_keybinds(plugin_id);
+        for style_id in styles_to_remove {
+            let _ = self.bridge.remove_stylesheet(&style_id);
+        }
         Ok(())
     }
 
@@ -825,6 +1253,7 @@ impl WasmHost {
             LoadedWasmPlugin::Component {
                 store,
                 bindings,
+                registered_styles: _,
                 epoch_deadline_ticks,
             } => {
                 store.set_epoch_deadline(*epoch_deadline_ticks);
@@ -882,6 +1311,7 @@ impl WasmHost {
             LoadedWasmPlugin::Component {
                 store,
                 bindings,
+                registered_styles: _,
                 epoch_deadline_ticks,
             } => {
                 store.set_epoch_deadline(*epoch_deadline_ticks);
@@ -928,6 +1358,7 @@ impl WasmHost {
             LoadedWasmPlugin::Component {
                 store,
                 bindings,
+                registered_styles: _,
                 epoch_deadline_ticks,
             } => {
                 store.set_epoch_deadline(*epoch_deadline_ticks);
@@ -937,6 +1368,10 @@ impl WasmHost {
                     UiEvent::Input(s) => sunrise::plugin::types::UiEvent::Input(s.clone()),
                     UiEvent::Select(s) => sunrise::plugin::types::UiEvent::Select(s.clone()),
                     UiEvent::Slider(v) => sunrise::plugin::types::UiEvent::Slider(*v),
+                    UiEvent::Submit(s) => sunrise::plugin::types::UiEvent::Submit(s.clone()),
+                    UiEvent::TabChange(s) => sunrise::plugin::types::UiEvent::TabChange(s.clone()),
+                    UiEvent::Radio(s) => sunrise::plugin::types::UiEvent::Radio(s.clone()),
+                    UiEvent::Dismiss => sunrise::plugin::types::UiEvent::Dismiss,
                 };
                 bindings
                     .sunrise_plugin_events()
@@ -947,9 +1382,30 @@ impl WasmHost {
                         message: msg,
                     })
             }
-            LoadedWasmPlugin::Core { .. } => Err(RuntimeError::Wasm(
-                "core c-abi module does not export on_ui_event".to_owned(),
-            )),
+            LoadedWasmPlugin::Core {
+                store,
+                instance,
+                epoch_deadline_ticks,
+            } => {
+                store.set_epoch_deadline(*epoch_deadline_ticks);
+                let event_json = serde_json::to_vec(event)?;
+                let (ptr, len) = write_guest_bytes(store, instance, &event_json)?;
+                let func = instance
+                    .get_typed_func::<(i32, i32, i32), i32>(&mut *store, "sunrise_on_ui_event")
+                    .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+                let rc = func
+                    .call(&mut *store, (handler_id as i32, ptr, len))
+                    .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+                free_guest_bytes(store, instance, ptr, len);
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(RuntimeError::Plugin {
+                        plugin_id: plugin_id.to_owned(),
+                        message: format!("sunrise_on_ui_event failed with code {rc}"),
+                    })
+                }
+            }
         }
     }
 
@@ -1078,6 +1534,33 @@ fn convert_wit_color(c: sunrise::plugin::types::ColorValue) -> ColorValue {
     }
 }
 
+fn convert_wit_motion(m: sunrise::plugin::types::MotionPreset) -> MotionPreset {
+    match m {
+        sunrise::plugin::types::MotionPreset::Switch => MotionPreset::Switch,
+        sunrise::plugin::types::MotionPreset::Checkbox => MotionPreset::Checkbox,
+        sunrise::plugin::types::MotionPreset::Radio => MotionPreset::Radio,
+        sunrise::plugin::types::MotionPreset::Snappy => MotionPreset::Snappy,
+        sunrise::plugin::types::MotionPreset::Popout => MotionPreset::Popout,
+        sunrise::plugin::types::MotionPreset::Tab => MotionPreset::Tab,
+        sunrise::plugin::types::MotionPreset::Modal => MotionPreset::Modal,
+        sunrise::plugin::types::MotionPreset::Overlay => MotionPreset::Overlay,
+        sunrise::plugin::types::MotionPreset::Drawer => MotionPreset::Drawer,
+        sunrise::plugin::types::MotionPreset::Spinner => MotionPreset::Spinner,
+        sunrise::plugin::types::MotionPreset::CustomSpring(s) => MotionPreset::CustomSpring {
+            stiffness: s.stiffness,
+            damping: s.damping,
+            mass: s.mass,
+        },
+        sunrise::plugin::types::MotionPreset::CustomBezier(b) => MotionPreset::CustomBezier {
+            p1x: b.p1x,
+            p1y: b.p1y,
+            p2x: b.p2x,
+            p2y: b.p2y,
+            duration_ms: b.duration_ms,
+        },
+    }
+}
+
 fn convert_wit_style(s: sunrise::plugin::types::StyleProps) -> StyleProps {
     StyleProps {
         direction: s.direction.map(|d| match d {
@@ -1108,11 +1591,25 @@ fn convert_wit_style(s: sunrise::plugin::types::StyleProps) -> StyleProps {
         font_size: s.font_size,
         font_weight: s.font_weight,
         monospace: s.monospace,
+        flex_grow: s.flex_grow,
+        flex_shrink: s.flex_shrink,
+        flex_wrap: s.flex_wrap,
+        align_items: s.align_items,
+        justify_content: s.justify_content,
+        min_width: s.min_width,
+        min_height: s.min_height,
+        max_width: s.max_width,
+        max_height: s.max_height,
+        overflow: s.overflow,
+        cursor: s.cursor,
+        hover: None,
+        focus: None,
+        motion: s.motion.map(convert_wit_motion),
     }
 }
 
-fn convert_wit_ui_node(n: sunrise::plugin::types::UiNode) -> UiNode {
-    let widget_type = match n.widget {
+fn convert_wit_widget_type(w: sunrise::plugin::types::WidgetType) -> WidgetType {
+    match w {
         sunrise::plugin::types::WidgetType::Container => WidgetType::Box,
         sunrise::plugin::types::WidgetType::Row => WidgetType::Row,
         sunrise::plugin::types::WidgetType::Column => WidgetType::Column,
@@ -1153,15 +1650,98 @@ fn convert_wit_ui_node(n: sunrise::plugin::types::UiNode) -> UiNode {
             language: spec.language,
             code: spec.code,
         },
-    };
+        sunrise::plugin::types::WidgetType::Checkbox(spec) => WidgetType::Checkbox {
+            checked: spec.checked,
+            label: spec.label,
+            disabled: spec.disabled,
+        },
+        sunrise::plugin::types::WidgetType::Radio(spec) => WidgetType::Radio {
+            selected: spec.selected,
+            value: spec.value,
+            label: spec.label,
+            disabled: spec.disabled,
+        },
+        sunrise::plugin::types::WidgetType::Progress(spec) => WidgetType::Progress {
+            value: spec.value,
+            indeterminate: spec.indeterminate,
+            label: spec.label,
+        },
+        sunrise::plugin::types::WidgetType::Spinner(size) => WidgetType::Spinner { size },
+        sunrise::plugin::types::WidgetType::Tabs(spec) => WidgetType::Tabs {
+            active: spec.active,
+            items: spec
+                .items
+                .into_iter()
+                .map(|t| TabItemSpec {
+                    id: t.id,
+                    label: t.label,
+                    badge: t.badge,
+                })
+                .collect(),
+        },
+        sunrise::plugin::types::WidgetType::Card(spec) => WidgetType::Card {
+            title: spec.title,
+            subtitle: spec.subtitle,
+            collapsible: spec.collapsible,
+            open: spec.open,
+        },
+        sunrise::plugin::types::WidgetType::Markdown(md) => WidgetType::Markdown(md),
+    }
+}
+
+fn convert_wit_template_child(
+    c: sunrise::plugin::types::TemplateChildSpec,
+) -> Result<TemplateChildSpec, String> {
+    Ok(TemplateChildSpec {
+        widget_type: convert_wit_widget_type(c.widget),
+        text_expr: c
+            .text_expr_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        fg_expr: c
+            .fg_expr_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        bg_expr: c
+            .bg_expr_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        style: convert_wit_style(c.style),
+        classes: c.classes,
+    })
+}
+
+fn convert_wit_ui_node(n: sunrise::plugin::types::UiNode) -> UiNode {
+    let mut style = convert_wit_style(n.style);
+    style.hover = n.hover.map(|h| Box::new(convert_wit_style(h)));
+    style.focus = n.focus.map(|f| Box::new(convert_wit_style(f)));
     UiNode {
         id: n.id,
-        widget_type,
-        style: convert_wit_style(n.style),
+        widget_type: convert_wit_widget_type(n.widget),
+        style,
         classes: n.classes,
         on_click: n.on_click,
         on_change: n.on_change,
         children: n.children,
+        key: n.key,
+        tooltip: n.tooltip,
+        bind: n.bind.map(|b| match b {
+            sunrise::plugin::types::BindTarget::Setting(s) => BindTarget::Setting {
+                plugin_id: s.plugin_id,
+                key: s.key,
+            },
+            sunrise::plugin::types::BindTarget::Local(l) => BindTarget::Local {
+                surface_id: l.surface_id,
+                key: l.key,
+            },
+        }),
+        disabled: n.disabled,
     }
 }
 

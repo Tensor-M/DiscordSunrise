@@ -15,7 +15,6 @@ describe("Tier 1 built-in plugins", () => {
 
     expect(host.state.svgAssets.has("sunrise/icons/silent-typing/keyboard.svg")).toBe(true);
     expect(host.state.svgAssets.has("sunrise/icons/silent-typing/keyboard-slash.svg")).toBe(true);
-    expect(host.state.silentTypingEnabled).toBe(false);
 
     const mounted = host.state.chatbarButtons.get("silent-typing-toggle");
     expect(mounted).toBeDefined();

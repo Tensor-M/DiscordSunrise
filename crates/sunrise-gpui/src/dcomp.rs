@@ -118,7 +118,7 @@ static FALLBACK_PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static SET_ROOT_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
 
 static ACTIVE_SANDWICH: OnceLock<Arc<Mutex<DCompSandwich>>> = OnceLock::new();
-static COMMIT_CALLBACK: OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static COMMIT_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static COMMIT_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
 static CREATE_TARGET_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
 static SET_ROOT_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
@@ -320,8 +320,7 @@ pub fn global_sandwich() -> Option<Arc<Mutex<DCompSandwich>>> {
 }
 
 pub fn register_commit_callback(cb: impl Fn() + Send + Sync + 'static) {
-    let cell = COMMIT_CALLBACK.get_or_init(|| Mutex::new(None));
-    *cell.lock() = Some(Box::new(cb));
+    *COMMIT_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
 pub struct DCompIatHooks {
@@ -1406,10 +1405,9 @@ unsafe fn run_commit_hook(device_raw: *mut c_void, orig_store: &AtomicPtr<c_void
         }
     });
     if !reentrant {
-        if let Some(cb_lock) = COMMIT_CALLBACK.get() {
-            if let Some(cb) = cb_lock.lock().as_ref() {
-                cb();
-            }
+        let callback = COMMIT_CALLBACK.lock().clone();
+        if let Some(callback) = callback {
+            callback();
         }
     }
     let hr = unsafe { orig(device_raw) };

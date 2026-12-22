@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2022",
+    "lib": ["ES2022"],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
@@ -14,8 +15,10 @@
     "paths": {
       "@sunrise/sdk": ["./sdk/index.ts"],
       "@sunrise/sdk/jsx-runtime": ["./sdk/jsx-runtime.ts"],
+      "@sunrise/sdk/jsx-dev-runtime": ["./sdk/jsx-runtime.ts"],
       "@sunrise/vencord-compat": ["./vencord-compat/index.ts"]
     }
   },
-  "include": ["sdk/**/*.ts", "vencord-compat/**/*.ts", "builtin/**/*.ts", "tests/**/*.ts", "build.ts"]
+  "include": ["sdk", "vencord-compat", "builtin", "community"],
+  "exclude": ["**/*.test.ts"]
 }

@@ -3,12 +3,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use sunrise_abi::{
     BootPhase, BootStage, CommandResult, GatewayEvent, GatewayInterceptOutcome, HandlerId,
-    HostBridge, LayerOrder, LocatorTable, PluginManifest, PluginPermission, PluginSettingDef,
-    RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
+    HostBridge, LayerOrder, LocatorTable, OwnedUiEvent, PluginManifest, PluginPermission,
+    PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
     StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
 };
 use sunrise_css::{
@@ -16,26 +17,30 @@ use sunrise_css::{
     import_legacy_theme,
 };
 use sunrise_data::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport, LoopbackProxy,
-    LoopbackProxyConfig, MarketplaceClient, MarketplaceConfig, MarketplaceEntry,
-    MarketplaceEntryPatch, MarketplaceSource, ReportReason, ReportSubmissionOutcome,
-    RestHookOutcome, RestResponseHookOutcome, RestTransport, UpstreamOverride,
+    DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
+    InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
+    MarketplaceConfig, MarketplacePackage, MarketplaceSource, RestHookOutcome,
+    RestResponseHookOutcome, RestTransport, UpstreamOverride, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
 use sunrise_gpui::drawer::{
     DiagnosticsSnapshot, DrawerCommand, DrawerPluginEntry, DrawerThemeEntry,
 };
+use sunrise_gpui::interaction::{
+    lookup_handler_owner, register_owned_ui_event_sink, register_setting_bind_mutator,
+};
 use sunrise_gpui::native_settings::{
     NativeAuthorBadge, NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
-    NativeSettingsAction, NativeSettingsPageSnapshot, NativeThemeRow, invalidate_phoenix_window,
-    register_native_settings_action_callback, set_settings_error_banner,
+    NativeSettingsAction, NativeSettingsPageSnapshot, NativeThemeRow, finish_marketplace_install,
+    invalidate_phoenix_window, register_native_settings_action_callback, set_settings_error_banner,
     update_native_settings_snapshot,
 };
 use sunrise_gpui::prepaint::register_plugin_click_callback;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::PhoenixHostOps;
-use sunrise_hooks::should_drop_endpoint;
+use sunrise_gpui::wndproc::register_before_exit_callback;
+use sunrise_hooks::{report_dropped_request, set_dropped_request_callback, should_drop_endpoint};
 use sunrise_hooks::telemetry_guard::{
     blocked_telemetry_count, is_telemetry_guard_enabled,
 };
@@ -46,6 +51,7 @@ use sunrise_runtime::{
 
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
+use crate::ui_worker::{UiJob, UiWorker};
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistManifestEntry {
@@ -82,6 +88,8 @@ pub struct SunriseSessionConfig {
     pub wasm_plugins_dir: Option<PathBuf>,
     pub themes_dir: Option<PathBuf>,
     pub marketplace_dir: Option<PathBuf>,
+    /// Where new plugins are looked up. Only the catalog in `marketplace_dir` is used without it.
+    pub registry_url: Option<String>,
     pub locators: LocatorTable,
     pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
     pub rest_transport: Option<Arc<dyn RestTransport>>,
@@ -106,6 +114,7 @@ impl SunriseSessionConfig {
             wasm_plugins_dir: None,
             themes_dir: None,
             marketplace_dir: None,
+            registry_url: None,
             locators,
             host_ops: None,
             rest_transport: None,
@@ -124,6 +133,11 @@ impl SunriseSessionConfig {
 
 const CONFIG_DISABLED_PLUGINS: &str = "_sunrise_disabled_plugins";
 const CONFIG_ENABLED_THEMES: &str = "_sunrise_enabled_themes";
+const LOADING_CATALOG: &str = "Loading the list of plugins.";
+/// Opening the Marketplace looks for new plugins if the last look is longer ago.
+const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+/// How long Discord may take longer to close so that the last changes get saved.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 struct LoadedPluginSource {
@@ -139,6 +153,10 @@ pub struct SunriseCoreSession {
     runtime: Arc<SunriseRuntime>,
     marketplace: Arc<MarketplaceClient>,
     marketplace_status: RwLock<String>,
+    /// Locked while the registry is being asked.
+    catalog_checked_at: Mutex<Option<Instant>>,
+    /// The last install that was asked for, for each plugin that is being fetched.
+    wanted_installs: Mutex<BTreeMap<String, u64>>,
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
     proxy: Mutex<Option<LoopbackProxy>>,
@@ -149,6 +167,7 @@ pub struct SunriseCoreSession {
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
     boot_stage: BootStage,
     build_version: String,
+    ui_worker: OnceLock<UiWorker>,
 }
 
 struct DefaultExternalFetchHandler {
@@ -261,6 +280,7 @@ impl SunriseCoreSession {
             .rest_pipeline()
             .register_request_hook("sunrise-runtime", move |_caller, req| {
                 if should_drop_endpoint(req.method.as_str(), &req.path) {
+                    report_dropped_request(req.method, &req.path);
                     return RestHookOutcome::Cancel(RestResponse {
                         status: 204,
                         headers: BTreeMap::from([(
@@ -330,27 +350,22 @@ impl SunriseCoreSession {
         if let Some(mp_dir) = config.marketplace_dir.clone() {
             mp_cfg.local_catalog_dir = Some(mp_dir);
         }
+        mp_cfg.registry_url = config.registry_url;
         let marketplace = Arc::new(MarketplaceClient::with_runtime(
             mp_cfg,
             tokio_rt.handle().clone(),
         )?);
-        let _ = marketplace.ensure_developer_identity(Some("Local Developer".to_owned()));
-        ensure_local_sample_owned_entry(&marketplace, &config.data_dir);
-        let initial_mp_status = match marketplace.load_index() {
-            Ok(idx) => format!(
-                "{} • {} packages",
-                marketplace_source_label(marketplace.last_source()),
-                idx.plugins.len()
-            ),
-            Err(_) => "Catalog unavailable".to_owned(),
-        };
+        let _ = marketplace.load_saved_index();
+        let marketplace_status = describe_catalog(&marketplace, false);
 
         let session = Arc::new(Self {
             data_dir: config.data_dir,
             bridge,
             runtime,
             marketplace,
-            marketplace_status: RwLock::new(initial_mp_status),
+            marketplace_status: RwLock::new(marketplace_status),
+            catalog_checked_at: Mutex::new(None),
+            wanted_installs: Mutex::new(BTreeMap::new()),
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
             proxy: Mutex::new(proxy),
@@ -361,6 +376,7 @@ impl SunriseCoreSession {
             plugin_sources: RwLock::new(BTreeMap::new()),
             boot_stage: config.boot_stage,
             build_version: config.build_version,
+            ui_worker: OnceLock::new(),
         });
 
         if let Some(dist_dir) = config.plugins_dist_dir {
@@ -368,7 +384,6 @@ impl SunriseCoreSession {
                 let _ = session.load_plugins_from_dist(&dist_dir)?;
             }
         }
-        let _ = session.load_installed_marketplace_plugins();
         if let Some(wasm_dir) = config.wasm_plugins_dir {
             let _ = session.load_wasm_plugins_from_dir(&wasm_dir);
         }
@@ -377,6 +392,7 @@ impl SunriseCoreSession {
         }
 
         session.refresh_drawer_diagnostics(BootPhase::RuntimeBoot, 0);
+        session.sync_native_settings_snapshot();
         Ok(session)
     }
 
@@ -388,24 +404,35 @@ impl SunriseCoreSession {
         self.marketplace_status.read().clone()
     }
 
+    /// Looks for new plugins. This can take as long as the registry takes to answer.
     pub fn refresh_marketplace(&self) -> Result<usize, CoreError> {
-        ensure_local_sample_owned_entry(&self.marketplace, &self.data_dir);
-        match self.marketplace.load_index() {
-            Ok(idx) => {
-                let count = idx.plugins.len();
-                *self.marketplace_status.write() = format!(
-                    "{} • {} packages",
-                    marketplace_source_label(self.marketplace.last_source()),
-                    count
-                );
-                self.sync_native_settings_snapshot();
-                Ok(count)
-            }
-            Err(err) => {
-                *self.marketplace_status.write() = format!("Refresh failed: {err}");
-                self.sync_native_settings_snapshot();
-                Err(err.into())
-            }
+        let mut checked_at = self.catalog_checked_at.lock();
+        *checked_at = Some(Instant::now());
+        if self.marketplace.cached_index().is_none() {
+            LOADING_CATALOG.clone_into(&mut self.marketplace_status.write());
+            self.sync_native_settings_snapshot();
+        }
+        let loaded = self.marketplace.load_index();
+        *self.marketplace_status.write() = match &loaded {
+            Ok(_) => describe_catalog(&self.marketplace, true),
+            Err(err) => format!("The list of plugins could not be loaded: {err}"),
+        };
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
+        Ok(loaded?.plugins.len())
+    }
+
+    /// Looks for new plugins, unless it has done so a short while ago.
+    pub(crate) fn refresh_old_marketplace(&self) {
+        let is_recent = match self.catalog_checked_at.try_lock() {
+            Some(checked_at) => checked_at.is_some_and(|at| at.elapsed() < CATALOG_MAX_AGE),
+            None => true,
+        };
+        if is_recent {
+            return;
+        }
+        if let Err(err) = self.refresh_marketplace() {
+            tracing::warn!(error = %err, "could not look for new plugins");
         }
     }
 
@@ -480,17 +507,21 @@ impl SunriseCoreSession {
                         }
                     }
                 }
-                if let Err(err) = self.runtime.load_js_plugin_with_broker(
+                match self.runtime.load_js_plugin_with_broker(
                     manifest.clone(),
                     broker,
                     &source,
                     &manifest.entry,
                 ) {
-                    tracing::warn!(plugin = %manifest.id, error = %err, "failed to start installed marketplace plugin");
-                    continue;
+                    Ok(_) => {
+                        let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
+                        (true, defs, vals)
+                    }
+                    Err(err) => {
+                        tracing::warn!(plugin = %manifest.id, error = %err, "failed to start installed marketplace plugin");
+                        (false, Vec::new(), BTreeMap::new())
+                    }
                 }
-                let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
-                (true, defs, vals)
             };
             {
                 let mut drawer = self.bridge.gpui().drawer.lock();
@@ -515,8 +546,17 @@ impl SunriseCoreSession {
         Ok(loaded_ids)
     }
 
+    /// Installs a plugin or its new version.
     pub fn install_marketplace_plugin(&self, plugin_id: &str) -> Result<PluginManifest, CoreError> {
-        let pkg = self.marketplace.install(plugin_id)?;
+        self.install_marketplace_package(&self.marketplace.fetch_package(plugin_id)?)
+    }
+
+    fn install_marketplace_package(
+        &self,
+        package: &MarketplacePackage,
+    ) -> Result<PluginManifest, CoreError> {
+        let installed_before = self.marketplace.list_installed()?;
+        let pkg = self.marketplace.install_package(package)?;
         let raw_manifest = std::fs::read_to_string(&pkg.manifest_path)?;
         let entry: DistManifestEntry = serde_json::from_str(&raw_manifest)?;
         let source = std::fs::read_to_string(&pkg.entry_path)?;
@@ -549,13 +589,27 @@ impl SunriseCoreSession {
         if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
             broker = broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id))?;
         }
-        self.runtime.load_js_plugin_with_broker(
-            manifest.clone(),
-            broker,
-            &source,
-            &manifest.entry,
-        )?;
-        let (settings_defs, settings_values) = self.sync_plugin_settings_from_js(&manifest.id);
+        let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        // A new version does not turn a plugin on that was turned off.
+        let stays_off = disabled.contains(&manifest.id)
+            && installed_before.iter().any(|r| r.id == manifest.id);
+        let started = if stays_off {
+            Ok(())
+        } else {
+            self.runtime
+                .load_js_plugin_with_broker(manifest.clone(), broker, &source, &manifest.entry)
+                .map(|_| ())
+        };
+        if started.is_err() {
+            // The old version would keep running otherwise.
+            let _ = self.runtime.unload_plugin(&manifest.id);
+        }
+        let is_running = started.is_ok() && !stays_off;
+        let (settings_defs, settings_values) = if is_running {
+            self.sync_plugin_settings_from_js(&manifest.id)
+        } else {
+            Default::default()
+        };
 
         self.plugin_sources.write().insert(
             manifest.id.clone(),
@@ -571,7 +625,7 @@ impl SunriseCoreSession {
             drawer.plugins.retain(|p| p.manifest.id != manifest.id);
             drawer.plugins.push(DrawerPluginEntry {
                 manifest: manifest.clone(),
-                enabled: true,
+                enabled: is_running,
                 settings_defs,
                 settings_values,
             });
@@ -581,18 +635,66 @@ impl SunriseCoreSession {
             list.retain(|m| m.id != manifest.id);
             list.push(manifest.clone());
         }
-        let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
-        disabled.retain(|d| d != &manifest.id);
-        self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
-        *self.marketplace_status.write() = format!("Installed {} {}", manifest.name, manifest.version);
+        started?;
+        if !stays_off {
+            disabled.retain(|d| d != &manifest.id);
+            self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
+        }
         self.sync_native_settings_snapshot();
         invalidate_phoenix_window();
         Ok(manifest)
     }
 
+    pub(crate) fn fetch_marketplace_package(
+        &self,
+        plugin_id: &str,
+    ) -> Result<MarketplacePackage, String> {
+        self.marketplace
+            .fetch_package(plugin_id)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Returns a number for [`Self::finish_marketplace_install`].
+    pub(crate) fn begin_marketplace_install(&self, plugin_id: &str) -> u64 {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        self.wanted_installs
+            .lock()
+            .insert(plugin_id.to_owned(), request);
+        request
+    }
+
+    /// Does nothing if the plugin was removed or asked for again while it was fetched.
+    fn finish_marketplace_install(
+        &self,
+        plugin_id: &str,
+        request: u64,
+        package: &Result<MarketplacePackage, String>,
+    ) {
+        {
+            let mut wanted = self.wanted_installs.lock();
+            if wanted.get(plugin_id) != Some(&request) {
+                return;
+            }
+            wanted.remove(plugin_id);
+        }
+        let installed = package.as_ref().map_err(Clone::clone).and_then(|package| {
+            self.install_marketplace_package(package)
+                .map_err(|err| err.to_string())
+        });
+        if let Err(err) = &installed {
+            tracing::warn!(plugin = %plugin_id, error = %err, "marketplace install failed");
+        }
+        // Some of it can have changed even if it failed.
+        self.sync_native_settings_snapshot();
+        let error = installed.err().map(|err| format!("Install failed: {err}"));
+        finish_marketplace_install(plugin_id, error);
+    }
+
     pub fn uninstall_marketplace_plugin(&self, plugin_id: &str) -> Result<bool, CoreError> {
-        let _ = self.runtime.unload_plugin(plugin_id);
+        self.wanted_installs.lock().remove(plugin_id);
         let removed = self.marketplace.uninstall(plugin_id)?;
+        let _ = self.runtime.unload_plugin(plugin_id);
         self.plugin_sources.write().remove(plugin_id);
         self.plugin_categories.write().remove(plugin_id);
         {
@@ -606,68 +708,9 @@ impl SunriseCoreSession {
         let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         disabled.retain(|d| d != plugin_id);
         self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
-        *self.marketplace_status.write() = format!("Uninstalled {plugin_id}");
         self.sync_native_settings_snapshot();
         invalidate_phoenix_window();
         Ok(removed)
-    }
-
-    pub fn submit_marketplace_report(
-        &self,
-        plugin_id: &str,
-        reason: &str,
-        details: &str,
-    ) -> Result<ReportSubmissionOutcome, CoreError> {
-        let parsed = parse_report_reason(reason);
-        let eff_details = if details.trim().is_empty() {
-            format!("User submitted {} report for {plugin_id}", parsed.as_str())
-        } else {
-            details.to_owned()
-        };
-        let outcome = self
-            .marketplace
-            .submit_report(plugin_id, parsed, &eff_details)?;
-        *self.marketplace_status.write() = match &outcome {
-            ReportSubmissionOutcome::SentRemote { status } => {
-                format!("Report sent for {plugin_id} (HTTP {status})")
-            }
-            ReportSubmissionOutcome::QueuedOffline { .. } => {
-                format!("Report recorded locally for {plugin_id}")
-            }
-        };
-        self.sync_native_settings_snapshot();
-        Ok(outcome)
-    }
-
-    pub fn update_owned_marketplace_listing(
-        &self,
-        plugin_id: &str,
-        description: String,
-        discord_server: Option<String>,
-        readme_markdown: String,
-    ) -> Result<MarketplaceEntry, CoreError> {
-        let patch = MarketplaceEntryPatch {
-            id: plugin_id.to_owned(),
-            name: None,
-            version: None,
-            description: if description.trim().is_empty() {
-                None
-            } else {
-                Some(description)
-            },
-            readme_markdown: if readme_markdown.trim().is_empty() {
-                None
-            } else {
-                Some(readme_markdown)
-            },
-            authors: None,
-            discord_server: Some(discord_server.filter(|s| !s.trim().is_empty())),
-        };
-        let updated = self.marketplace.update_owned_listing(patch)?;
-        *self.marketplace_status.write() = format!("Updated listing for {}", updated.name);
-        self.sync_native_settings_snapshot();
-        invalidate_phoenix_window();
-        Ok(updated)
     }
 
     fn lookup_catalog_category(&self, plugin_id: &str) -> Option<String> {
@@ -819,10 +862,106 @@ impl SunriseCoreSession {
         Ok(loaded_ids)
     }
 
+    /// Brings a plugin's settings and what was saved for them together. What was saved wins.
     pub fn sync_plugin_settings_from_js(
         &self,
         plugin_id: &str,
     ) -> (Vec<PluginSettingDef>, BTreeMap<String, serde_json::Value>) {
+        let Some((defs, mut values)) = self.read_plugin_settings_from_js(plugin_id) else {
+            let defs = self
+                .bridge
+                .plugin_settings_schemas(plugin_id)
+                .unwrap_or_default();
+            return (defs, self.bridge.get_plugin_settings(plugin_id));
+        };
+
+        let mut persisted_overrides = Vec::new();
+        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(plugin_id) {
+            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
+                for (k, v) in saved {
+                    if is_button_setting(&defs, &k) {
+                        continue;
+                    }
+                    let differs = values.get(&k) != Some(&v);
+                    values.insert(k.clone(), v.clone());
+                    if differs {
+                        persisted_overrides.push((k, v));
+                    }
+                }
+            }
+        }
+
+        for (k, v) in &values {
+            self.bridge.sync_plugin_setting(plugin_id, k, v.clone());
+        }
+        for (k, v) in persisted_overrides {
+            if let Ok(v_json) = serde_json::to_string(&v) {
+                let _ = self
+                    .runtime
+                    .js_host()
+                    .notify_setting_change(plugin_id, &k, &v_json);
+            }
+        }
+        let defs = if defs.is_empty() {
+            self.bridge
+                .plugin_settings_schemas(plugin_id)
+                .unwrap_or_default()
+        } else {
+            defs
+        };
+        (defs, values)
+    }
+
+    /// Sends an event to a plugin. It can change its own settings meanwhile, like the SilentTyping
+    /// button does, and that is saved like a change on the settings page. Returns whether it did.
+    fn send_event_to_plugin(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) -> bool {
+        let read_values = || {
+            self.read_plugin_settings_from_js(plugin_id)
+                .map(|(_, values)| values)
+                .unwrap_or_default()
+        };
+        let before = read_values();
+        let _ = self.runtime.dispatch_ui_event(plugin_id, handler_id, event);
+        let changed: Vec<_> = read_values()
+            .into_iter()
+            .filter(|(key, value)| before.get(key) != Some(value))
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        for (key, value) in changed {
+            self.bridge.sync_plugin_setting(plugin_id, &key, value);
+        }
+        let saved = serde_json::to_string(&self.bridge.get_plugin_settings(plugin_id))
+            .map_err(CoreError::from)
+            .and_then(|json| Ok(self.bridge.storage().configs.set(plugin_id, &json)?));
+        if let Err(err) = saved {
+            tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
+        }
+        true
+    }
+
+    fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
+        let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+        {
+            let mut drawer = self.bridge.gpui().drawer.lock();
+            if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
+                if !defs.is_empty() {
+                    entry.settings_defs = defs;
+                }
+                if !vals.is_empty() {
+                    entry.settings_values = vals;
+                }
+            }
+        }
+        self.sync_native_settings_snapshot();
+    }
+
+    /// The settings a plugin declares and their values in the plugin right now.
+    fn read_plugin_settings_from_js(
+        &self,
+        plugin_id: &str,
+    ) -> Option<(Vec<PluginSettingDef>, BTreeMap<String, serde_json::Value>)> {
         let probe = r#"
 (function() {
     var p = globalThis.__sunrise_plugin;
@@ -871,12 +1010,12 @@ impl SunriseCoreSession {
 })()
 "#;
 
-        let Ok(raw) = self.runtime.js_host().eval_plugin_script(plugin_id, probe) else {
-            return (Vec::new(), BTreeMap::new());
-        };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return (Vec::new(), BTreeMap::new());
-        };
+        let raw = self
+            .runtime
+            .js_host()
+            .eval_plugin_script(plugin_id, probe)
+            .ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
 
         let mut defs = Vec::new();
         if let Some(arr) = parsed.get("defs").and_then(serde_json::Value::as_array) {
@@ -914,6 +1053,12 @@ impl SunriseCoreSession {
                             .collect()
                     })
                     .unwrap_or_default();
+                let min = item.get("min").and_then(serde_json::Value::as_f64);
+                let default_json = item
+                    .get("default_json")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|json| *json != "null")
+                    .map_or_else(|| empty_setting_json(option_type, min), str::to_owned);
                 defs.push(PluginSettingDef {
                     key,
                     label: item
@@ -927,13 +1072,9 @@ impl SunriseCoreSession {
                         .unwrap_or_default()
                         .to_owned(),
                     option_type,
-                    default_json: item
-                        .get("default_json")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("null")
-                        .to_owned(),
+                    default_json,
                     choices,
-                    min: item.get("min").and_then(serde_json::Value::as_f64),
+                    min,
                     max: item.get("max").and_then(serde_json::Value::as_f64),
                     step: item.get("step").and_then(serde_json::Value::as_f64),
                     restart_needed: item
@@ -951,31 +1092,8 @@ impl SunriseCoreSession {
             }
         }
 
-        let mut persisted_overrides = Vec::new();
-        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(plugin_id) {
-            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
-                for (k, v) in saved {
-                    let differs = values.get(&k) != Some(&v);
-                    values.insert(k.clone(), v.clone());
-                    if differs {
-                        persisted_overrides.push((k, v));
-                    }
-                }
-            }
-        }
-
-        for (k, v) in &values {
-            self.bridge.sync_plugin_setting(plugin_id, k, v.clone());
-        }
-        for (k, v) in persisted_overrides {
-            if let Ok(v_json) = serde_json::to_string(&v) {
-                let _ = self
-                    .runtime
-                    .js_host()
-                    .notify_setting_change(plugin_id, &k, &v_json);
-            }
-        }
-        (defs, values)
+        values.retain(|key, _| !is_button_setting(&defs, key));
+        Some((defs, values))
     }
 
     pub fn load_wasm_plugin(
@@ -1014,14 +1132,35 @@ impl SunriseCoreSession {
                 wasm_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
             },
         );
+        let settings_defs = self
+            .bridge
+            .plugin_settings_schemas(&info.id)
+            .unwrap_or_default();
+        let mut settings_values = BTreeMap::new();
+        for def in &settings_defs {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&def.default_json) {
+                settings_values.insert(def.key.clone(), v);
+            }
+        }
+        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(&info.id) {
+            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
+                for (k, v) in saved {
+                    if let Ok(v_json) = serde_json::to_string(&v) {
+                        let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
+                    }
+                    self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
+                    settings_values.insert(k, v);
+                }
+            }
+        }
         {
             let mut drawer = self.bridge.gpui().drawer.lock();
             drawer.plugins.retain(|p| p.manifest.id != manifest.id);
             drawer.plugins.push(DrawerPluginEntry {
                 manifest: manifest.clone(),
                 enabled: true,
-                settings_defs: Vec::new(),
-                settings_values: BTreeMap::new(),
+                settings_defs,
+                settings_values,
             });
         }
         self.loaded_manifests.write().push(manifest);
@@ -1034,6 +1173,7 @@ impl SunriseCoreSession {
         if !dir.is_dir() {
             return Ok(loaded);
         }
+        let disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1046,6 +1186,16 @@ impl SunriseCoreSession {
                     .trim_start_matches("sunrise_wasm_")
                     .replace('_', "-");
                 if let Ok(id) = self.load_wasm_plugin(&plugin_id, &["ui:slots"], &path) {
+                    // Only a loaded plugin can say what its id is.
+                    if disabled.contains(&id) {
+                        let _ = self.runtime.unload_plugin(&id);
+                        let mut drawer = self.bridge.gpui().drawer.lock();
+                        for plugin in drawer.plugins.iter_mut().filter(|p| p.manifest.id == id) {
+                            plugin.enabled = false;
+                        }
+                        drop(drawer);
+                        self.sync_native_settings_snapshot();
+                    }
                     loaded.push(id);
                 }
             }
@@ -1284,8 +1434,6 @@ impl SunriseCoreSession {
             blocked_telemetry_requests: tel_stats.total,
             blocked_crash_reports: tel_stats.crash_reports + tel_stats.sentry + guard_blocks,
         };
-        drop(drawer);
-        self.sync_native_settings_snapshot();
     }
 
     pub fn sync_native_settings_snapshot(&self) {
@@ -1297,7 +1445,7 @@ impl SunriseCoreSession {
             let drawer = self.bridge.gpui().drawer.lock();
             let installed_ids: Vec<String> =
                 drawer.plugins.iter().map(|p| p.manifest.id.clone()).collect();
-            let plugins = drawer
+            let plugins: Vec<NativePluginRow> = drawer
                 .plugins
                 .iter()
                 .map(|p| {
@@ -1309,6 +1457,13 @@ impl SunriseCoreSession {
                     let settings = p
                         .settings_defs
                         .iter()
+                        // Only the plugin itself can draw these.
+                        .filter(|def| {
+                            !matches!(
+                                def.option_type,
+                                SettingOptionType::Component | SettingOptionType::Custom
+                            )
+                        })
                         .map(|def| {
                             let val = p.settings_values.get(&def.key);
                             let bool_value = match def.option_type {
@@ -1322,6 +1477,7 @@ impl SunriseCoreSession {
                                 _ => None,
                             };
                             let text_value = match val {
+                                Some(serde_json::Value::Null) => String::new(),
                                 Some(serde_json::Value::String(s)) => s.clone(),
                                 Some(other) => other.to_string(),
                                 None => serde_json::from_str::<String>(&def.default_json)
@@ -1337,10 +1493,17 @@ impl SunriseCoreSession {
                             } else {
                                 String::new()
                             };
+                            let is_number = matches!(
+                                def.option_type,
+                                SettingOptionType::Number | SettingOptionType::Integer
+                            );
+                            let has_range = def.min.is_some() && def.max.is_some();
                             let slider = match def.option_type {
                                 SettingOptionType::Slider
                                 | SettingOptionType::Number
-                                | SettingOptionType::Integer => {
+                                | SettingOptionType::Integer
+                                    if has_range || !is_number =>
+                                {
                                     let cur = val
                                         .and_then(serde_json::Value::as_f64)
                                         .or_else(|| serde_json::from_str::<f64>(&def.default_json).ok())
@@ -1361,6 +1524,9 @@ impl SunriseCoreSession {
                                 select_options,
                                 selected_value,
                                 slider,
+                                numeric: is_number && !has_range,
+                                is_action: def.option_type == SettingOptionType::Button,
+                                is_secret: def.option_type == SettingOptionType::Secret,
                             }
                         })
                         .collect();
@@ -1387,23 +1553,32 @@ impl SunriseCoreSession {
                 .collect();
             (plugins, themes, installed_ids)
         };
-        let persisted_installed: Vec<String> = self
+        let mut records: BTreeMap<String, InstalledPluginRecord> = self
             .marketplace
             .list_installed()
             .unwrap_or_default()
             .into_iter()
-            .map(|r| r.id)
+            .map(|r| (r.id.clone(), r))
             .collect();
-        let marketplace_rows: Vec<NativeMarketplaceEntry> = self
+        let mut marketplace_rows: Vec<NativeMarketplaceEntry> = self
             .marketplace
             .cached_index()
             .map(|idx| {
                 idx.plugins
                     .into_iter()
                     .map(|e| {
-                        let installed = installed_ids.iter().any(|id| id == &e.id)
-                            || persisted_installed.iter().any(|id| id == &e.id);
-                        let owned_by_user = self.marketplace.is_owned_by_local_user(&e);
+                        let record = records.remove(&e.id);
+                        let installed =
+                            record.is_some() || installed_ids.iter().any(|id| id == &e.id);
+                        let new_version = record
+                            .as_ref()
+                            .filter(|r| {
+                                // Whoever writes a plugin does not raise its version each time.
+                                let is_changed = self.marketplace.registry_url().is_none()
+                                    && !r.sha256.eq_ignore_ascii_case(e.sha256.trim());
+                                is_changed || !version_satisfies(&r.version, &e.version)
+                            })
+                            .map(|_| e.version.clone());
                         let authors = e
                             .display_authors()
                             .into_iter()
@@ -1412,29 +1587,44 @@ impl SunriseCoreSession {
                                 role: a.role,
                             })
                             .collect();
+                        let (version, sha256) =
+                            record.map_or((e.version, e.sha256), |r| (r.version, r.sha256));
                         NativeMarketplaceEntry {
                             id: e.id,
                             name: e.name,
-                            version: e.version,
+                            version,
+                            new_version,
                             description: e.description,
                             readme_markdown: e.readme_markdown,
                             category: e.category.as_str().to_owned(),
                             authors,
                             discord_server: e.discord_server,
                             permissions: e.permissions,
-                            sha256: e.sha256,
-                            verified_signature: e.signature_ed25519.is_some(),
+                            sha256,
+                            source_path: e.source_path,
                             installed,
-                            owned_by_user,
                         }
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let marketplace_registry_url = self
-            .marketplace
-            .registry_url()
-            .unwrap_or_else(|| "Local Verified Catalog".to_owned());
+        // These are no longer in the catalog, but whoever has them must be able to remove them.
+        marketplace_rows.extend(records.into_values().map(|record| {
+            let plugin = plugins.iter().find(|p| p.id == record.id);
+            NativeMarketplaceEntry {
+                description: plugin.map(|p| p.description.clone()).unwrap_or_default(),
+                category: plugin.map_or_else(
+                    || infer_plugin_category(&record.id).to_owned(),
+                    |p| p.category.clone(),
+                ),
+                id: record.id,
+                name: record.name,
+                version: record.version,
+                sha256: record.sha256,
+                installed: true,
+                ..Default::default()
+            }
+        }));
         let marketplace_status = self.marketplace_status.read().clone();
         update_native_settings_snapshot(NativeSettingsPageSnapshot {
             build_version: self.build_version.clone(),
@@ -1444,7 +1634,6 @@ impl SunriseCoreSession {
             plugins,
             marketplace: marketplace_rows,
             themes,
-            marketplace_registry_url,
             marketplace_status,
         });
     }
@@ -1513,6 +1702,9 @@ impl SunriseCoreSession {
                     }
                 }
             }
+            NativeSettingsAction::RunPluginAction { plugin_id, key } => {
+                self.run_plugin_action(plugin_id, key);
+            }
             NativeSettingsAction::ResetPluginSettings { plugin_id } => {
                 let defaults: Vec<(String, String)> = {
                     let drawer = self.bridge.gpui().drawer.lock();
@@ -1523,6 +1715,7 @@ impl SunriseCoreSession {
                         .map(|p| {
                             p.settings_defs
                                 .iter()
+                                .filter(|d| d.option_type != SettingOptionType::Button)
                                 .map(|d| (d.key.clone(), d.default_json.clone()))
                                 .collect()
                         })
@@ -1573,24 +1766,16 @@ impl SunriseCoreSession {
             }
             NativeSettingsAction::ToggleTelemetryShield { .. } => {}
             NativeSettingsAction::InstallMarketplacePlugin { plugin_id } => {
-                match self.install_marketplace_plugin(plugin_id) {
-                    Ok(_) => set_settings_error_banner(None),
-                    Err(err) => {
-                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace install failed");
-                        let msg = format!("Install failed: {err}");
-                        *self.marketplace_status.write() = msg.clone();
-                        set_settings_error_banner(Some(msg));
-                    }
-                }
+                let request = self.begin_marketplace_install(plugin_id);
+                let package = self.fetch_marketplace_package(plugin_id);
+                self.finish_marketplace_install(plugin_id, request, &package);
             }
             NativeSettingsAction::UninstallMarketplacePlugin { plugin_id } => {
                 match self.uninstall_marketplace_plugin(plugin_id) {
                     Ok(_) => set_settings_error_banner(None),
                     Err(err) => {
                         tracing::warn!(plugin = %plugin_id, error = %err, "marketplace uninstall failed");
-                        let msg = format!("Uninstall failed: {err}");
-                        *self.marketplace_status.write() = msg.clone();
-                        set_settings_error_banner(Some(msg));
+                        set_settings_error_banner(Some(format!("Uninstall failed: {err}")));
                     }
                 }
             }
@@ -1598,59 +1783,91 @@ impl SunriseCoreSession {
                 Ok(_) => set_settings_error_banner(None),
                 Err(err) => set_settings_error_banner(Some(format!("Refresh failed: {err}"))),
             },
-            NativeSettingsAction::SubmitMarketplaceReport {
-                plugin_id,
-                reason,
-                details,
-            } => {
-                match self.submit_marketplace_report(plugin_id, reason, details) {
-                    Ok(_) => set_settings_error_banner(None),
-                    Err(err) => {
-                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace report failed");
-                        let msg = format!("Report failed: {err}");
-                        *self.marketplace_status.write() = msg.clone();
-                        set_settings_error_banner(Some(msg));
-                    }
-                }
+            NativeSettingsAction::OpenMarketplace => {
+                self.refresh_old_marketplace();
+                return;
             }
-            NativeSettingsAction::UpdateOwnedMarketplaceListing {
+            NativeSettingsAction::CloseCustomModal {
                 plugin_id,
-                description,
-                discord_server,
-                readme_markdown,
+                on_close,
+                ..
             } => {
-                match self.update_owned_marketplace_listing(
-                    plugin_id,
-                    description.clone(),
-                    discord_server.clone(),
-                    readme_markdown.clone(),
-                ) {
-                    Ok(_) => set_settings_error_banner(None),
-                    Err(err) => {
-                        tracing::warn!(plugin = %plugin_id, error = %err, "marketplace listing update failed");
-                        let msg = format!("Update failed: {err}");
-                        *self.marketplace_status.write() = msg.clone();
-                        set_settings_error_banner(Some(msg));
-                    }
-                }
-            }
-            NativeSettingsAction::CloseCustomModal { on_close, .. } => {
-                if let Some(hid) = on_close {
-                    for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
-                        let _ = self
-                            .runtime
-                            .dispatch_ui_event(&plugin_id, *hid, UiEvent::Click);
-                    }
+                if let Some(handler_id) = on_close {
+                    self.run_plugin_handler(plugin_id, *handler_id, UiEvent::Dismiss);
                 }
             }
             NativeSettingsAction::OpenSafeModeDrawer | NativeSettingsAction::OpenRuntimeConsole => {
                 self.bridge.gpui().open_drawer_live();
+                return;
             }
             NativeSettingsAction::StartElementPicker => {
                 self.apply_drawer_command(&DrawerCommand::StartElementPicker);
+                return;
             }
         }
         self.sync_native_settings_snapshot();
+    }
+
+    pub(crate) fn run_ui_job(&self, job: &UiJob) {
+        match job {
+            UiJob::SettingsAction(action) => self.handle_native_settings_action(action),
+            UiJob::InstallPackage {
+                plugin_id,
+                request,
+                package,
+            } => self.finish_marketplace_install(plugin_id, *request, package),
+            UiJob::DrawerCommand(command) => self.apply_drawer_command(command),
+            UiJob::ChatbarClick {
+                button_id,
+                handler_id,
+            } => self.handle_chatbar_button_click(button_id, *handler_id),
+            UiJob::PluginClick(handler_id) => self.handle_plugin_click(*handler_id),
+            UiJob::PluginEvent(event) => self.dispatch_plugin_event(event),
+            UiJob::OverlayEvents => self.drain_and_dispatch_ui_events(),
+            UiJob::DroppedRequest(request) => {
+                // It is gone already, whatever the plugins answer.
+                if let Err(err) = self.runtime.dispatch_rest_request(request) {
+                    tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
+                }
+            }
+            UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
+        }
+    }
+
+    /// Does `job` in the background, or right away if there is no UI to keep responsive.
+    pub fn queue_ui_job(&self, job: UiJob) {
+        match self.ui_worker.get() {
+            Some(worker) => worker.push(job),
+            None => self.run_ui_job(&job),
+        }
+    }
+
+    /// Opening something is left to the UI thread, everything else is queued.
+    fn queue_settings_action(&self, action: NativeSettingsAction) {
+        match action {
+            NativeSettingsAction::OpenSafeModeDrawer
+            | NativeSettingsAction::OpenRuntimeConsole
+            | NativeSettingsAction::StartElementPicker => {
+                self.handle_native_settings_action(&action);
+            }
+            _ => self.queue_ui_job(UiJob::SettingsAction(action)),
+        }
+    }
+
+    pub fn queue_drawer_command(&self, command: DrawerCommand) {
+        match command {
+            DrawerCommand::StartElementPicker
+            | DrawerCommand::CloseDrawer
+            | DrawerCommand::UpdateWallpaper { .. } => self.apply_drawer_command(&command),
+            _ => self.queue_ui_job(UiJob::DrawerCommand(command)),
+        }
+    }
+
+    /// Returns false if the queued jobs took longer than `timeout`.
+    pub fn wait_for_ui_jobs(&self, timeout: Duration) -> bool {
+        self.ui_worker
+            .get()
+            .is_none_or(|worker| worker.wait_until_idle(timeout))
     }
 
     pub fn handle_chatbar_button_click(&self, button_id: &str, handler_id: Option<HandlerId>) {
@@ -1668,50 +1885,138 @@ impl SunriseCoreSession {
         let Some(plugin_id) = plugin_id else {
             return;
         };
-        let _ = self
-            .runtime
-            .dispatch_ui_event(&plugin_id, hid, UiEvent::Click);
-        let (defs, vals) = self.sync_plugin_settings_from_js(&plugin_id);
+        self.send_event_to_plugin(&plugin_id, hid, UiEvent::Click);
+        self.refresh_plugin_settings_shown(&plugin_id);
+    }
+
+    pub fn resolve_handler_owner(&self, handler_id: HandlerId) -> Option<String> {
+        if let Some(owner) = lookup_handler_owner(handler_id) {
+            return Some(owner);
+        }
+        if let Some(owner) = self
+            .bridge
+            .gpui()
+            .chatbar
+            .list_buttons()
+            .into_iter()
+            .find(|b| b.handler_id == Some(handler_id))
+            .map(|b| b.plugin_id)
         {
-            let mut drawer = self.bridge.gpui().drawer.lock();
-            if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
-                if !defs.is_empty() {
-                    entry.settings_defs = defs;
-                }
-                if !vals.is_empty() {
-                    entry.settings_values = vals;
-                }
+            return Some(owner);
+        }
+        for section in self.bridge.plugin_settings_sections() {
+            if section
+                .nodes
+                .iter()
+                .any(|n| n.on_click == Some(handler_id) || n.on_change == Some(handler_id))
+            {
+                return Some(section.plugin_id);
             }
         }
-        self.sync_native_settings_snapshot();
+        None
+    }
+
+    fn dispatch_plugin_event(&self, event: &OwnedUiEvent) {
+        self.run_plugin_handler(&event.plugin_id, event.handler_id, event.event.clone());
+    }
+
+    fn run_plugin_handler(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) {
+        let owner = if plugin_id.is_empty() {
+            self.resolve_handler_owner(handler_id)
+        } else {
+            Some(plugin_id.to_owned())
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+        if self.send_event_to_plugin(&owner, handler_id, event) {
+            self.refresh_plugin_settings_shown(&owner);
+        }
+    }
+
+    pub fn drain_and_dispatch_ui_events(&self) {
+        for (handler_id, event) in self.bridge.gpui().drain_ui_events() {
+            if let Some(owner) = self.resolve_handler_owner(handler_id) {
+                let _ = self.runtime.dispatch_ui_event(&owner, handler_id, event);
+            }
+        }
     }
 
     pub fn handle_plugin_click(&self, handler_id: HandlerId) {
-        for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
+        if let Some(owner) = self.resolve_handler_owner(handler_id) {
             let _ = self
                 .runtime
-                .dispatch_ui_event(&plugin_id, handler_id, UiEvent::Click);
+                .dispatch_ui_event(&owner, handler_id, UiEvent::Click);
         }
+        self.drain_and_dispatch_ui_events();
         self.sync_native_settings_snapshot();
     }
 
     pub fn install_global_ui_callbacks(self: &Arc<Self>) {
-        let weak_settings = Arc::downgrade(self);
+        if self.ui_worker.get().is_none() {
+            match UiWorker::start(Arc::downgrade(self)) {
+                Ok(worker) => {
+                    let _ = self.ui_worker.set(worker);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "UI work will run on the UI thread");
+                }
+            }
+        }
+        let weak = Arc::downgrade(self);
         register_native_settings_action_callback(move |action| {
-            if let Some(session) = weak_settings.upgrade() {
-                session.handle_native_settings_action(&action);
+            if let Some(session) = weak.upgrade() {
+                session.queue_settings_action(action);
             }
         });
-        let weak_chatbar = Arc::downgrade(self);
+        let weak = Arc::downgrade(self);
         register_chatbar_click_callback(move |button_id, handler_id| {
-            if let Some(session) = weak_chatbar.upgrade() {
-                session.handle_chatbar_button_click(button_id, handler_id);
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::ChatbarClick {
+                    button_id: button_id.to_owned(),
+                    handler_id,
+                });
             }
         });
-        let weak_plugin_click = Arc::downgrade(self);
+        let weak = Arc::downgrade(self);
         register_plugin_click_callback(move |handler_id| {
-            if let Some(session) = weak_plugin_click.upgrade() {
-                session.handle_plugin_click(handler_id);
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::PluginClick(handler_id));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        register_owned_ui_event_sink(move |event| {
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::PluginEvent(event));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        set_dropped_request_callback(move |method, path| {
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::DroppedRequest(RestRequest {
+                    method,
+                    path: path.to_owned(),
+                    headers: BTreeMap::new(),
+                    body: None,
+                }));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        register_before_exit_callback(move || {
+            if let Some(session) = weak.upgrade() {
+                if !session.wait_for_ui_jobs(EXIT_FLUSH_TIMEOUT) {
+                    tracing::warn!("Discord closed before every Sunrise change was saved");
+                }
+            }
+        });
+        let weak = Arc::downgrade(self);
+        register_setting_bind_mutator(move |plugin_id, key, value_json| {
+            if let Some(session) = weak.upgrade() {
+                session.queue_settings_action(NativeSettingsAction::UpdatePluginSetting {
+                    plugin_id: plugin_id.to_owned(),
+                    key: key.to_owned(),
+                    value_json: value_json.to_owned(),
+                });
             }
         });
     }
@@ -1747,12 +2052,7 @@ impl SunriseCoreSession {
             self.apply_drawer_command(cmd);
         }
 
-        let ui_events = self.bridge.gpui().drain_ui_events();
-        for (handler_id, ev) in ui_events {
-            for plugin_id in self.runtime.js_host().loaded_plugin_ids() {
-                let _ = self.runtime.dispatch_ui_event(&plugin_id, handler_id, ev.clone());
-            }
-        }
+        self.drain_and_dispatch_ui_events();
         output
     }
 
@@ -1828,6 +2128,34 @@ impl SunriseCoreSession {
         false
     }
 
+    fn is_plugin_action(&self, plugin_id: &str, key: &str) -> bool {
+        let drawer = self.bridge.gpui().drawer.lock();
+        drawer
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .and_then(|p| p.settings_defs.iter().find(|d| d.key == key))
+            .is_some_and(|d| d.option_type == SettingOptionType::Button)
+    }
+
+    /// Presses a button among a plugin's settings. Plugins hear of it as a change of that
+    /// setting, but nothing is stored, or the button would press itself on the next start.
+    fn run_plugin_action(&self, plugin_id: &str, key: &str) {
+        let _ = self.runtime.notify_setting_change(plugin_id, key, "true");
+        let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
+        let mut drawer = self.bridge.gpui().drawer.lock();
+        if let Some(entry) = drawer
+            .plugins
+            .iter_mut()
+            .find(|p| p.manifest.id == plugin_id)
+        {
+            if !defs.is_empty() {
+                entry.settings_defs = defs;
+                entry.settings_values = vals;
+            }
+        }
+    }
+
     pub fn apply_drawer_command(&self, cmd: &DrawerCommand) {
         match cmd {
             DrawerCommand::ToggleTelemetryShield { .. } => {}
@@ -1862,6 +2190,13 @@ impl SunriseCoreSession {
             DrawerCommand::UpdatePluginSetting {
                 plugin_id,
                 key,
+                ..
+            } if self.is_plugin_action(plugin_id, key) => {
+                self.run_plugin_action(plugin_id, key);
+            }
+            DrawerCommand::UpdatePluginSetting {
+                plugin_id,
+                key,
                 value_json,
             } => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(value_json) {
@@ -1873,12 +2208,7 @@ impl SunriseCoreSession {
                 }
                 let _ = self
                     .runtime
-                    .js_host()
                     .notify_setting_change(plugin_id, key, value_json);
-                let _ = self
-                    .runtime
-                    .wasm_host()
-                    .on_setting_change(plugin_id, key, value_json);
             }
             DrawerCommand::UpdateWallpaper { opacity, blur_px } => {
                 {
@@ -1897,31 +2227,25 @@ impl SunriseCoreSession {
                 self.bridge.gpui().drawer.lock().set_open(false);
             }
             DrawerCommand::TogglePlugin { plugin_id, enabled } => {
-                if !enabled {
-                    let _ = self.runtime.unload_plugin(plugin_id);
+                let is_running = *enabled && self.reload_plugin_from_source(plugin_id);
+                if !is_running {
+                    if !enabled {
+                        let _ = self.runtime.unload_plugin(plugin_id);
+                    }
                     let mut drawer = self.bridge.gpui().drawer.lock();
-                    if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id) {
+                    if let Some(entry) = drawer
+                        .plugins
+                        .iter_mut()
+                        .find(|p| p.manifest.id == *plugin_id)
+                    {
                         entry.enabled = false;
                     }
-                } else {
-                    let ok = self.reload_plugin_from_source(plugin_id);
-                    if !ok {
-                        let mut drawer = self.bridge.gpui().drawer.lock();
-                        if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id) {
-                            entry.enabled = false;
-                        }
-                    }
                 }
-                let disabled_ids: Vec<String> = self
-                    .bridge
-                    .gpui()
-                    .drawer
-                    .lock()
-                    .plugins
-                    .iter()
-                    .filter(|p| !p.enabled)
-                    .map(|p| p.manifest.id.clone())
-                    .collect();
+                let mut disabled_ids = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+                disabled_ids.retain(|id| id != plugin_id);
+                if !is_running {
+                    disabled_ids.push(plugin_id.clone());
+                }
                 self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled_ids);
             }
             DrawerCommand::ReloadPlugin { plugin_id } => {
@@ -1978,6 +2302,27 @@ fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
     }
 }
 
+/// What a setting without a default starts as.
+fn empty_setting_json(option_type: SettingOptionType, min: Option<f64>) -> String {
+    match option_type {
+        SettingOptionType::Boolean => "false".to_owned(),
+        SettingOptionType::Number | SettingOptionType::Integer | SettingOptionType::Slider => {
+            serde_json::Value::from(min.unwrap_or(0.0)).to_string()
+        }
+        SettingOptionType::String
+        | SettingOptionType::Color
+        | SettingOptionType::Secret
+        | SettingOptionType::Keybind => "\"\"".to_owned(),
+        _ => "null".to_owned(),
+    }
+}
+
+/// Pressing a button is not a value to keep or to bring back.
+fn is_button_setting(defs: &[PluginSettingDef], key: &str) -> bool {
+    defs.iter()
+        .any(|d| d.key == key && d.option_type == SettingOptionType::Button)
+}
+
 fn parse_option_type(raw: &str) -> SettingOptionType {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "boolean" => SettingOptionType::Boolean,
@@ -1987,7 +2332,11 @@ fn parse_option_type(raw: &str) -> SettingOptionType {
         "4" | "select" => SettingOptionType::Select,
         "5" | "slider" => SettingOptionType::Slider,
         "6" | "component" => SettingOptionType::Component,
+        "7" | "custom" => SettingOptionType::Custom,
         "8" | "color" => SettingOptionType::Color,
+        "9" | "keybind" => SettingOptionType::Keybind,
+        "10" | "secret" => SettingOptionType::Secret,
+        "11" | "button" => SettingOptionType::Button,
         _ => SettingOptionType::String,
     }
 }
@@ -2008,68 +2357,50 @@ fn infer_plugin_category(plugin_id: &str) -> &'static str {
     }
 }
 
-fn marketplace_source_label(source: Option<MarketplaceSource>) -> &'static str {
-    match source {
-        Some(MarketplaceSource::Remote) => "Remote Registry",
-        Some(MarketplaceSource::LocalFallback) => "Local Fallback",
-        Some(MarketplaceSource::Local) | None => "Local Verified Catalog",
-    }
+/// `was_asked` says whether GitHub had the chance to answer.
+fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String {
+    let Some(index) = marketplace.cached_index() else {
+        return LOADING_CATALOG.to_owned();
+    };
+    let source = match (marketplace.last_source(), marketplace.registry_url()) {
+        (Some(MarketplaceSource::Remote), _) => "Up to date with GitHub".to_owned(),
+        (_, None) => format!("Read from {}", marketplace.local_catalog_dir().display()),
+        (Some(MarketplaceSource::Saved), _) if was_asked => {
+            "GitHub did not answer, so this is the last known list".to_owned()
+        }
+        (Some(MarketplaceSource::Saved), _) => "This is the last known list".to_owned(),
+        _ if was_asked => {
+            "GitHub did not answer, so this is the list that comes with Sunrise".to_owned()
+        }
+        _ => "This is the list that comes with Sunrise".to_owned(),
+    };
+    format!("{} plugins. {source}.", index.plugins.len())
 }
 
-fn parse_report_reason(raw: &str) -> ReportReason {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "malware_suspicious" | "malware" | "suspicious" => ReportReason::MalwareSuspicious,
-        "broken_crashes" | "broken" | "crashes" => ReportReason::BrokenCrashes,
-        "copyright_impersonation" | "copyright" | "impersonation" => {
-            ReportReason::CopyrightImpersonation
-        }
-        "spam_abuse" | "spam" | "abuse" => ReportReason::SpamAbuse,
-        _ => ReportReason::BrokenCrashes,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn ensure_local_sample_owned_entry(client: &MarketplaceClient, data_dir: &Path) {
-    let catalog_dir = client.local_catalog_dir();
-    if !catalog_dir.starts_with(data_dir) {
-        return;
-    }
-    let index_path = catalog_dir.join("index.json");
-    if !index_path.is_file() {
-        return;
-    }
-    let Some(local_pub) = client.local_developer_pubkey_hex() else {
-        return;
-    };
-    let Ok(bytes) = std::fs::read(&index_path) else {
-        return;
-    };
-    let Ok(mut idx) = serde_json::from_slice::<sunrise_data::MarketplaceIndex>(&bytes) else {
-        return;
-    };
-    let already_owned = idx.plugins.iter().any(|e| {
-        e.owner_pubkey
-            .as_deref()
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case(&local_pub))
-    });
-    if already_owned {
-        return;
-    }
-    if let Some(sample) = idx
-        .plugins
-        .iter_mut()
-        .find(|e| e.id == "quick-css" && e.owner_pubkey.is_none())
-    {
-        sample.owner_pubkey = Some(local_pub);
-        if let Ok(Some(identity)) = client.load_developer_identity() {
-            if let Ok(key) = identity.to_signing_key() {
-                sample.signature_ed25519 = Some(sunrise_data::sign_entry_ed25519(sample, &key));
-            }
-        }
-        if let Ok(encoded) = serde_json::to_vec_pretty(&idx) {
-            let tmp = index_path.with_extension("json.tmp");
-            if std::fs::write(&tmp, encoded).is_ok() {
-                let _ = std::fs::rename(&tmp, &index_path);
-            }
-        }
+    #[test]
+    fn a_plugin_that_was_removed_while_it_was_fetched_stays_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.marketplace_dir =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace"));
+        let session = SunriseCoreSession::new(config).unwrap();
+        let is_installed = || session.marketplace.is_installed("clear-urls").unwrap();
+        let package = session.fetch_marketplace_package("clear-urls");
+
+        let request = session.begin_marketplace_install("clear-urls");
+        session.uninstall_marketplace_plugin("clear-urls").unwrap();
+        session.finish_marketplace_install("clear-urls", request, &package);
+        assert!(!is_installed());
+
+        let older = session.begin_marketplace_install("clear-urls");
+        let newer = session.begin_marketplace_install("clear-urls");
+        session.finish_marketplace_install("clear-urls", older, &package);
+        assert!(!is_installed());
+        session.finish_marketplace_install("clear-urls", newer, &package);
+        assert!(is_installed());
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
-    CommandResult, GatewayEvent, GatewayInterceptOutcome, HostBridge, PluginManifest,
+    CommandResult, GatewayEvent, GatewayInterceptOutcome, HostBridge, OwnedUiEvent, PluginManifest,
     RestRequest, RestResponse, Snowflake, UiEvent,
 };
 
@@ -46,9 +46,16 @@ impl SunriseRuntime {
             slots.clone(),
             commands.clone(),
             rpc.clone(),
-            external_fetch,
+            external_fetch.clone(),
         )?;
-        let wasm_host = WasmHost::new(config.wasm, bridge.clone(), slots.clone(), commands.clone());
+        let wasm_host = WasmHost::new(
+            config.wasm,
+            bridge.clone(),
+            slots.clone(),
+            commands.clone(),
+            rpc.clone(),
+            external_fetch,
+        );
         Ok(Self {
             bridge,
             meta,
@@ -170,6 +177,25 @@ impl SunriseRuntime {
                 .dispatch_ui_event(plugin_id, handler_id, &event)?;
         }
         Ok(())
+    }
+
+    pub fn dispatch_owned_ui_event(&self, evt: &OwnedUiEvent) -> Result<(), RuntimeError> {
+        self.dispatch_ui_event(&evt.plugin_id, evt.handler_id, evt.event.clone())
+    }
+
+    pub fn notify_setting_change(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), RuntimeError> {
+        if self.js_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+            return self.js_host.notify_setting_change(plugin_id, key, value_json);
+        }
+        if self.wasm_host.loaded_plugin_ids().contains(&plugin_id.to_owned()) {
+            return self.wasm_host.on_setting_change(plugin_id, key, value_json);
+        }
+        Err(RuntimeError::PluginNotFound(plugin_id.to_owned()))
     }
 
     pub fn execute_command(

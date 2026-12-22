@@ -8,12 +8,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
-    RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_MANA_ICON_INTO_ANY, RVA_MANA_SWITCH,
-    RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
+    RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_GPUI_SVG_INTO_ANY,
+    RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX,
+    RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT,
+    RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
 };
 use sunrise_css::WatchSource;
-use sunrise_gpui::splicer::{LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps};
+use sunrise_data::CATALOG_URL;
+use sunrise_gpui::splicer::{
+    LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps, TierAComponentFns,
+};
 use sunrise_hooks::{
     EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
@@ -26,7 +32,7 @@ use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use crate::hooks_bridge::{
     ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
 };
-use crate::qa_pipe::QaPipeServer;
+use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer};
 use crate::session::{SunriseCoreSession, SunriseSessionConfig};
 
 const DLL_PROCESS_DETACH: u32 = 0;
@@ -290,12 +296,14 @@ fn run_entrypoint_bootstrap() {
 
     let host_ops = if stage != BootStage::MinimalMode {
         let native_fns = resolve_native_component_fns(host_base, &locators);
+        let tier_a_fns = resolve_tier_a_component_fns(host_base, &locators);
         LivePhoenixHostOps::resolve(host_base, &locators)
             .ok()
             .map(|ops| {
                 Arc::new(
                     ops.with_fn_wrapper(|va| make_cfg_call_thunk(va).unwrap_or(va))
-                        .with_native_components(native_fns),
+                        .with_native_components(native_fns)
+                        .with_tier_a_components(tier_a_fns),
                 ) as Arc<dyn PhoenixHostOps>
             })
     } else {
@@ -306,13 +314,20 @@ fn run_entrypoint_bootstrap() {
         .map(|v| v == "1")
         .unwrap_or(false);
 
-    let marketplace_dir = discover_marketplace_dir(&data_dir);
+    // For trying out plugins that are not on GitHub yet.
+    let local_catalog = std::env::var_os("SUNRISE_MARKETPLACE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let marketplace_dir = local_catalog
+        .clone()
+        .or_else(|| discover_marketplace_dir(&data_dir));
     let session_cfg = SunriseSessionConfig {
         data_dir: data_dir.clone(),
         plugins_dist_dir: None,
         wasm_plugins_dir: None,
         themes_dir: None,
         marketplace_dir,
+        registry_url: local_catalog.is_none().then(|| CATALOG_URL.to_owned()),
         locators: locators.clone(),
         host_ops,
         rest_transport: None,
@@ -341,6 +356,14 @@ fn run_entrypoint_bootstrap() {
     };
 
     session.bridge().gpui().install_global_singletons();
+    if stage != BootStage::MinimalMode && host_base != 0 {
+        session
+            .bridge()
+            .gpui()
+            .install_host_motion_and_theme_hooks(host_base, |va| {
+                make_cfg_call_thunk(va).unwrap_or(va)
+            });
+    }
     session.install_global_ui_callbacks();
 
     if let Some(ref bs) = boot_state {
@@ -405,11 +428,17 @@ fn run_entrypoint_bootstrap() {
             boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
         });
 
-    let qa_pipe = if !isolated {
-        Some(QaPipeServer::start(session.clone(), boot_state.clone()))
+    // A sandboxed Discord runs next to the real one, so it gets a pipe of its own.
+    let pipe_name = if isolated {
+        format!("{QA_CONTROL_PIPE_NAME}-{}", std::process::id())
     } else {
-        None
+        QA_CONTROL_PIPE_NAME.to_owned()
     };
+    let qa_pipe = Some(QaPipeServer::start_named(
+        pipe_name,
+        session.clone(),
+        boot_state.clone(),
+    ));
 
     store_live_runtime(LiveCoreRuntime {
         boot_state,
@@ -500,8 +529,11 @@ fn boot_plugins_and_themes_background(
         tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
     }
 
-    let marketplace_entries = session.refresh_marketplace().unwrap_or(0);
     session.sync_native_settings_snapshot();
+    let marketplace_entries = session
+        .marketplace()
+        .cached_index()
+        .map_or(0, |index| index.plugins.len());
 
     tracing::info!(
         js_loaded,
@@ -522,6 +554,8 @@ fn boot_plugins_and_themes_background(
     if let Some(bs) = boot_state {
         bs.heartbeat();
     }
+    // Last, because GitHub can take a while to answer.
+    session.refresh_old_marketplace();
 }
 
 fn store_live_runtime(live: LiveCoreRuntime) {
@@ -716,6 +750,54 @@ fn resolve_native_component_fns(
         mana_icon_into_any: resolve_host_fn(module_base, locators, RVA_MANA_ICON_INTO_ANY),
         gpui_svg_new: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_NEW),
         gpui_svg_into_any: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_INTO_ANY),
+    }
+}
+
+fn resolve_tier_a_component_fns(
+    module_base: usize,
+    locators: &LocatorTable,
+) -> TierAComponentFns {
+    let caps = locators.caps();
+    let component_caps = caps & SunriseCaps::tier_components();
+    TierAComponentFns {
+        div_set_tooltip: if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+            resolve_host_fn(module_base, locators, RVA_DIV_SET_TOOLTIP)
+        } else {
+            None
+        },
+        any_element_drop: if caps.contains(SunriseCaps::ANY_ELEMENT_DROP) {
+            resolve_host_fn(module_base, locators, RVA_ANY_ELEMENT_DROP)
+        } else {
+            None
+        },
+        mana_switch: if component_caps.contains(SunriseCaps::MANA_SWITCH) {
+            resolve_host_fn(module_base, locators, RVA_MANA_SWITCH)
+        } else {
+            None
+        },
+        mana_checkbox: if component_caps.contains(SunriseCaps::MANA_CHECKBOX) {
+            resolve_host_fn(module_base, locators, RVA_MANA_CHECKBOX)
+        } else {
+            None
+        },
+        mana_radio: if component_caps.contains(SunriseCaps::MANA_RADIO) {
+            resolve_host_fn(module_base, locators, RVA_MANA_RADIO)
+        } else {
+            None
+        },
+        caps,
+        style_size: locators.offset(OFF_STYLE_SIZE).unwrap_or(640),
+        switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
+        checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
+        radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
+        progress_bar_present: component_caps.contains(SunriseCaps::LEY_PROGRESS_BAR)
+            && locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
+        spinner_present: component_caps.contains(SunriseCaps::LEY_SPINNER)
+            && locators.rva(RVA_LEY_SPINNER).is_some(),
+        tooltip_present: component_caps.contains(SunriseCaps::LEY_TOOLTIP)
+            && locators.rva(RVA_LEY_TOOLTIP).is_some(),
+        mana_icon_present: component_caps.contains(SunriseCaps::MANA_ICON)
+            && locators.rva(RVA_MANA_ICON).is_some(),
     }
 }
 

@@ -5,6 +5,7 @@ use rquickjs::{
     CaughtError, Context, Ctx, Error as QjsError, Exception, Function, Object, Runtime, Value,
 };
 use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,8 +17,9 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, RestRequest, RestResponse,
-    ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
+    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, RestRequest,
+    RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
+    UiNode, UiOp,
 };
 
 use crate::commands::CommandRegistry;
@@ -143,7 +145,7 @@ impl Loader for VirtualModuleStore {
 struct PendingHostMutations {
     slot_batches: Vec<SlotCommitBatch>,
     templates: Vec<TemplateDef>,
-    unmounted_slots: Vec<String>,
+    unmounted_slots: Vec<(String, Option<Snowflake>)>,
     stylesheets: Vec<(String, String, LayerOrder)>,
     removed_stylesheets: Vec<String>,
     toggled_stylesheets: Vec<(String, bool)>,
@@ -158,6 +160,7 @@ struct PendingHostMutations {
     removed_chatbar_buttons: Vec<String>,
     context_menu_items: Vec<ContextMenuItemSpec>,
     settings_sections: Vec<PluginSettingsSectionSpec>,
+    settings_schemas: Option<Vec<PluginSettingDef>>,
     opened_modals: Vec<ModalSpec>,
     closed_modals: Vec<Option<String>>,
     endpoint_rules: Vec<EndpointRuleSpec>,
@@ -186,6 +189,7 @@ impl Default for PendingHostMutations {
             removed_chatbar_buttons: Vec::new(),
             context_menu_items: Vec::new(),
             settings_sections: Vec::new(),
+            settings_schemas: None,
             opened_modals: Vec::new(),
             closed_modals: Vec::new(),
             endpoint_rules: Vec::new(),
@@ -285,8 +289,12 @@ impl PluginHostState {
         if mutations.clear_keybinds {
             let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
         }
-        for slot_id in mutations.unmounted_slots {
-            self.slots.unmount_plugin_slot(&self.plugin_id, &slot_id);
+        for (slot_id, target_id) in mutations.unmounted_slots {
+            self.slots
+                .unmount_plugin_slot_target(&self.plugin_id, &slot_id, target_id);
+            let _ = self
+                .bridge
+                .unmount_slot_target(&self.plugin_id, &slot_id, target_id);
         }
         for batch in mutations.slot_batches {
             let _ = self.slots.commit_ops(batch.clone())?;
@@ -358,6 +366,9 @@ impl PluginHostState {
         for section in mutations.settings_sections {
             self.bridge.register_settings_section(section)?;
         }
+        if let Some(defs) = mutations.settings_schemas {
+            self.bridge.register_settings_schema(&self.plugin_id, defs)?;
+        }
         for modal_id in mutations.closed_modals {
             let _ = self.bridge.close_modal(&self.plugin_id, modal_id.as_deref());
         }
@@ -384,6 +395,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
+        let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
         self.commands.unregister_plugin(&self.plugin_id);
@@ -393,6 +405,33 @@ impl PluginHostState {
         for style_id in styles {
             let _ = self.bridge.remove_stylesheet(&style_id);
         }
+    }
+}
+
+thread_local! {
+    /// Plugins whose code is on this thread's stack right now.
+    static RUNNING_CONTEXTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Kept while a plugin's code runs. Its context stays locked until then, and the lock cannot be
+/// taken twice, so what a plugin causes from inside a call must not call back into it.
+struct RunningContext(usize);
+
+impl RunningContext {
+    fn enter(context: &Arc<Context>) -> Option<Self> {
+        let key = Arc::as_ptr(context) as usize;
+        RUNNING_CONTEXTS.with_borrow_mut(|running| {
+            (!running.contains(&key)).then(|| {
+                running.push(key);
+                Self(key)
+            })
+        })
+    }
+}
+
+impl Drop for RunningContext {
+    fn drop(&mut self) {
+        RUNNING_CONTEXTS.with_borrow_mut(|running| running.retain(|key| *key != self.0));
     }
 }
 
@@ -417,12 +456,17 @@ impl JsPluginRef {
         }
     }
 
+    /// Does nothing if the plugin itself caused the event, for example with a request that its
+    /// own hook would see.
     fn call_dispatcher(
         &self,
         event_tag: &str,
         arg1: &str,
         arg2: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
+        let Some(_running) = RunningContext::enter(&self.context) else {
+            return Ok(None);
+        };
         self.watchdog.arm(self.timeout_ms);
         let result = self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
             let globals = ctx.globals();
@@ -480,6 +524,9 @@ struct LoadedJsPlugin {
 
 impl LoadedJsPlugin {
     fn invoke_stop(&self) {
+        let Some(_running) = RunningContext::enter(&self.context) else {
+            return;
+        };
         self.watchdog.arm(self.timeout_ms);
         let _ = self.context.with(|ctx| {
             let globals = ctx.globals();
@@ -488,6 +535,12 @@ impl LoadedJsPlugin {
             }
         });
         self.watchdog.disarm();
+    }
+
+    fn retire(self) {
+        self.invoke_stop();
+        self.host_state.cleanup_bridge_registrations();
+        *self.plugin_ref_slot.lock() = None;
     }
 
     fn as_ref_handle(&self) -> JsPluginRef {
@@ -509,6 +562,8 @@ pub struct PluginRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Never run a plugin's code while `plugins` is locked: the code can send a request, and the
+/// request goes back through `plugins` to the hooks of all plugins.
 pub struct JsHost {
     config: JsHostConfig,
     bridge: Arc<dyn HostBridge>,
@@ -567,6 +622,67 @@ impl JsHost {
         external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     ) -> Result<Self, RuntimeError> {
         let virtual_modules = VirtualModuleStore::default();
+        virtual_modules.modules.write().insert(
+            "@sunrise/sdk/jsx-runtime".to_owned(),
+            r#"
+export const Fragment = Symbol.for("sunrise.fragment");
+let handlerSeed = 1000;
+function normChildren(c) {
+    if (c === null || c === undefined || typeof c === "boolean") return [];
+    if (Array.isArray(c)) return c.flatMap(normChildren);
+    if (typeof c === "string" || typeof c === "number") {
+        return [{ tag: { Text: String(c) }, style: {}, classes: [], onClick: null, onChange: null, children: [] }];
+    }
+    if (c.tag === "fragment") return c.children;
+    return [c];
+}
+export function jsx(type, props) {
+    const p = props || {};
+    if (typeof type === "function") return type(p);
+    if (type === Fragment) return { tag: "fragment", style: {}, classes: [], onClick: null, onChange: null, children: normChildren(p.children) };
+    const children = normChildren(p.children);
+    const clickCb = typeof p.onClick === "function" ? p.onClick : undefined;
+    const changeCb = typeof p.onChange === "function" ? p.onChange : undefined;
+    const onClick = typeof p.onClick === "number" ? p.onClick : (clickCb ? handlerSeed++ : null);
+    const onChange = typeof p.onChange === "number" ? p.onChange : (changeCb ? handlerSeed++ : null);
+    let tag = "Box";
+    const t = String(type).toLowerCase();
+    if (t === "row") tag = "Row";
+    else if (t === "column" || t === "col") tag = "Column";
+    else if (t === "scrollview" || t === "scroll") tag = "ScrollView";
+    else if (t === "spacer") tag = "Spacer";
+    else if (t === "divider" || t === "hr") tag = "Divider";
+    else if (t === "text" || t === "span" || t === "p") tag = { Text: p.text !== undefined ? String(p.text) : "" };
+    else if (t === "badge") tag = { Badge: p.text !== undefined ? String(p.text) : "" };
+    else if (t === "icon") tag = { Icon: p.name !== undefined ? String(p.name) : String(p.text || "") };
+    else if (t === "button") tag = { Button: { label: String(p.label || ""), variant: p.variant || "primary", disabled: Boolean(p.disabled) } };
+    else if (t === "toggle" || t === "switch") tag = { Toggle: Boolean(p.checked !== undefined ? p.checked : p.value) };
+    else if (t === "checkbox") tag = { Checkbox: { checked: Boolean(p.checked !== undefined ? p.checked : p.value), label: p.label ?? null, disabled: Boolean(p.disabled) } };
+    else if (t === "radio") tag = { Radio: { selected: Boolean(p.selected), value: String(p.value || ""), label: p.label ?? null, disabled: Boolean(p.disabled) } };
+    else if (t === "progress") tag = { Progress: { value: p.value ?? null, indeterminate: Boolean(p.indeterminate), label: p.label ?? null } };
+    else if (t === "spinner") tag = { Spinner: { size: p.size ?? null } };
+    else if (t === "markdown") tag = { Markdown: String(p.markdown ?? p.text ?? "") };
+    return {
+        tag,
+        id: p.id,
+        style: p.style || {},
+        classes: p.classes || (p.className ? String(p.className).split(/\s+/).filter(Boolean) : []),
+        onClick,
+        onChange,
+        clickCallback: clickCb,
+        changeCallback: changeCb,
+        key: p.key ?? null,
+        tooltip: p.tooltip ?? null,
+        bind: p.bind ?? null,
+        disabled: Boolean(p.disabled),
+        children
+    };
+}
+export const jsxs = jsx;
+export const jsxDEV = jsx;
+"#
+            .to_owned(),
+        );
         Ok(Self {
             config,
             bridge,
@@ -594,17 +710,15 @@ impl JsHost {
         filename: &str,
     ) -> Result<(), RuntimeError> {
         let loaded = self.build_staging_plugin(&manifest, &broker, source, filename)?;
-        let mut plugins = self.plugins.lock();
-        if let Some(old) = plugins.remove(&manifest.id) {
-            old.invoke_stop();
-            old.host_state.cleanup_bridge_registrations();
-            *old.plugin_ref_slot.lock() = None;
+        let old = self.plugins.lock().remove(&manifest.id);
+        if let Some(old) = old {
+            old.retire();
         }
         let handle = loaded.as_ref_handle();
         *loaded.plugin_ref_slot.lock() = Some(handle);
         loaded.host_state.promote();
         loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
-        plugins.insert(manifest.id.clone(), loaded);
+        self.plugins.lock().insert(manifest.id.clone(), loaded);
         Ok(())
     }
 
@@ -633,15 +747,11 @@ impl JsHost {
             }
         };
 
-        let mut plugins = self.plugins.lock();
-        let prev_reloads = if let Some(old) = plugins.remove(plugin_id) {
-            old.invoke_stop();
-            old.host_state.cleanup_bridge_registrations();
-            *old.plugin_ref_slot.lock() = None;
-            old.reload_count
-        } else {
-            0
-        };
+        let old = self.plugins.lock().remove(plugin_id);
+        let prev_reloads = old.as_ref().map_or(0, |old| old.reload_count);
+        if let Some(old) = old {
+            old.retire();
+        }
         staging.reload_count = prev_reloads + 1;
         staging.last_error = None;
         let handle = staging.as_ref_handle();
@@ -651,7 +761,7 @@ impl JsHost {
             staging.last_error = Some(err.to_string());
             return Err(err);
         }
-        plugins.insert(plugin_id.to_owned(), staging);
+        self.plugins.lock().insert(plugin_id.to_owned(), staging);
         Ok(started.elapsed())
     }
 
@@ -661,40 +771,44 @@ impl JsHost {
             .lock()
             .remove(plugin_id)
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
-        old.invoke_stop();
-        old.host_state.cleanup_bridge_registrations();
-        *old.plugin_ref_slot.lock() = None;
+        old.retire();
         Ok(())
     }
 
     pub fn eval_plugin_script(&self, plugin_id: &str, script: &str) -> Result<String, RuntimeError> {
-        let plugins = self.plugins.lock();
-        let plugin = plugins
-            .get(plugin_id)
-            .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        let (plugin, memory_limit) = {
+            let plugins = self.plugins.lock();
+            let plugin = plugins
+                .get(plugin_id)
+                .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+            (plugin.as_ref_handle(), plugin.memory_limit)
+        };
+        let Some(_running) = RunningContext::enter(&plugin.context) else {
+            return Err(RuntimeError::QuickJs(format!("{plugin_id} is already running")));
+        };
         plugin.watchdog.arm(plugin.timeout_ms);
         let result = plugin.context.with(|ctx| {
             let val: Value = ctx
                 .eval(script)
-                .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms))?;
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms))?;
             if val.is_undefined() || val.is_null() {
                 return Ok(String::new());
             }
             if let Some(s) = val.as_string() {
                 return s
                     .to_string()
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms));
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms));
             }
             match ctx.json_stringify(val) {
                 Ok(Some(s)) => s
                     .to_string()
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, plugin.memory_limit, plugin.timeout_ms)),
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms)),
                 Ok(None) => Ok(String::new()),
                 Err(e) => Err(map_qjs_error(
                     ctx.clone(),
                     e,
                     &plugin.watchdog,
-                    plugin.memory_limit,
+                    memory_limit,
                     plugin.timeout_ms,
                 )),
             }
@@ -963,24 +1077,29 @@ impl JsHost {
     }
 
     pub fn plugin_statuses(&self) -> Vec<PluginRuntimeStatus> {
-        self.plugins
+        let mut statuses: Vec<_> = self
+            .plugins
             .lock()
             .values()
             .map(|p| {
-                let memory_used_bytes = p
-                    .runtime
-                    .as_ref()
-                    .map_or(0, |rt| rt.memory_usage().memory_used_size.max(0) as usize);
-                PluginRuntimeStatus {
+                let status = PluginRuntimeStatus {
                     id: p.manifest.id.clone(),
                     builtin: p.manifest.builtin,
-                    memory_used_bytes,
+                    memory_used_bytes: 0,
                     memory_limit_bytes: p.memory_limit,
                     reload_count: p.reload_count,
                     last_error: p.last_error.clone(),
-                }
+                };
+                (status, p.runtime.clone())
             })
-            .collect()
+            .collect();
+        // This waits until the plugin is not running.
+        for (status, runtime) in &mut statuses {
+            if let Some(runtime) = runtime {
+                status.memory_used_bytes = runtime.memory_usage().memory_used_size.max(0) as usize;
+            }
+        }
+        statuses.into_iter().map(|(status, _)| status).collect()
     }
 
     pub fn loaded_plugin_ids(&self) -> Vec<String> {
@@ -1250,6 +1369,27 @@ globalThis.__sunrise_start_plugin = function() {
     if (!isSdkPlugin && p.managedStyle && typeof p.managedStyle === "string" && __sunrise_host.capabilities().indexOf("styles:write") !== -1) {
         __sunrise_host.styles.add((p.id || p.name || __sunrise_host.pluginId) + ":managed", p.managedStyle, 1);
     }
+    if (p.settings && p.settings.def && __sunrise_host.settings && typeof __sunrise_host.settings.registerSchema === "function") {
+        var schemaDefs = Object.keys(p.settings.def).map(function(k) {
+            var d = p.settings.def[k] || {};
+            var t = d.type;
+            var optType = t === 0 ? "Boolean" : t === 1 ? "String" : t === 2 ? "Number" : t === 3 ? "Integer" : t === 4 ? "Select" : t === 5 ? "Slider" : t === 6 ? "Component" : t === 7 ? "Custom" : t === 8 ? "Color" : t === 9 ? "Keybind" : t === 10 ? "Secret" : t === 11 ? "Button" : "String";
+            var choices = Array.isArray(d.options) ? d.options.map(function(o) { return { label: String(o.label), value: String(o.value) }; }) : [];
+            return {
+                key: k,
+                label: String(d.title || k),
+                description: String(d.description || ""),
+                option_type: optType,
+                default_json: JSON.stringify(d.default !== undefined ? d.default : (t === 0 ? false : (t === 2 || t === 5 ? (d.min || 0) : ""))),
+                choices: choices,
+                min: d.min !== undefined ? Number(d.min) : null,
+                max: d.max !== undefined ? Number(d.max) : null,
+                step: d.step !== undefined ? Number(d.step) : null,
+                restart_needed: Boolean(d.restartNeeded)
+            };
+        });
+        try { __sunrise_host.settings.registerSchema(JSON.stringify(schemaDefs)); } catch (_) {}
+    }
     var ctx = {
         pluginId: __sunrise_host.pluginId,
         host: __sunrise_host,
@@ -1267,6 +1407,7 @@ globalThis.__sunrise_start_plugin = function() {
         keybinds: __sunrise_host.keybinds,
         rpc: __sunrise_host.rpc,
         notices: __sunrise_host.notices,
+        settings: __sunrise_host.settings,
         fetch: __sunrise_host.fetch,
         log: __sunrise_host.log
     };
@@ -1615,7 +1756,7 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
 
     let notices = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     {
-        let st = state;
+        let st = state.clone();
         let f = Function::new(
             ctx.clone(),
             move |level: String, message: String, duration_ms: rquickjs::function::Opt<Value<'js>>| {
@@ -1635,10 +1776,43 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     host.set("notices", notices)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
+    let settings = build_settings_object(ctx, state)?;
+    host.set("settings", settings)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
     ctx.globals()
         .set("__sunrise_host", host)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     Ok(())
+}
+
+fn build_settings_object<'js>(
+    ctx: &Ctx<'js>,
+    state: Arc<PluginHostState>,
+) -> Result<Object<'js>, RuntimeError> {
+    let settings = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    settings
+        .set(
+            "registerSchema",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, defs_json: String| -> rquickjs::Result<()> {
+                let defs: Vec<PluginSettingDef> = serde_json::from_str(&defs_json)
+                    .map_err(|e| throw_js(&ctx, e.into()))?;
+                if state.is_staging() {
+                    state.pending.lock().settings_schemas = Some(defs);
+                    Ok(())
+                } else {
+                    state.bridge
+                        .register_settings_schema(&state.plugin_id, defs)
+                        .map_err(|e| throw_js(&ctx, e.into()))
+                }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    Ok(settings)
 }
 
 fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
@@ -2105,17 +2279,44 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
     slots
         .set(
             "unmount",
-            Function::new(ctx.clone(), move |ctx: Ctx<'js>, slot_id: String| -> rquickjs::Result<()> {
-                st.broker
-                    .require(PluginPermission::UI_SLOTS, "slots.unmount")
-                    .map_err(|e| throw_js(&ctx, e))?;
-                if st.is_staging() {
-                    st.pending.lock().unmounted_slots.push(slot_id);
-                } else {
-                    st.slots.unmount_plugin_slot(&st.plugin_id, &slot_id);
-                }
-                Ok(())
-            })
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      slot_id: String,
+                      target_id: rquickjs::function::Opt<Value<'js>>|
+                      -> rquickjs::Result<()> {
+                    st.broker
+                        .require(PluginPermission::UI_SLOTS, "slots.unmount")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                    let target_sf = match target_id.0 {
+                        Some(ref v) if !v.is_null() && !v.is_undefined() => {
+                            if let Some(s) = v.as_string() {
+                                let text = s.to_string()?;
+                                if text.trim().is_empty() || text.trim() == "null" {
+                                    None
+                                } else {
+                                    Some(parse_snowflake(&text).map_err(|e| throw_js(&ctx, e))?)
+                                }
+                            } else if let Some(n) = v.as_number() {
+                                (n.is_finite() && n >= 0.0).then_some(n as u64)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if st.is_staging() {
+                        st.pending.lock().unmounted_slots.push((slot_id, target_sf));
+                    } else {
+                        st.slots
+                            .unmount_plugin_slot_target(&st.plugin_id, &slot_id, target_sf);
+                        st.bridge
+                            .unmount_slot_target(&st.plugin_id, &slot_id, target_sf)
+                            .map_err(|e| throw_js(&ctx, e.into()))?;
+                    }
+                    Ok(())
+                },
+            )
             .map_err(make_err)?,
         )
         .map_err(make_err)?;
@@ -2827,6 +3028,28 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 st.bridge
                     .register_settings_section(spec)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "registerSettingsSchema",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, defs_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.registerSettingsSchema")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let defs: Vec<PluginSettingDef> = serde_json::from_str(&defs_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if st.is_staging() {
+                st.pending.lock().settings_schemas = Some(defs);
+                Ok(())
+            } else {
+                st.bridge
+                    .register_settings_schema(&st.plugin_id, defs)
                     .map_err(|e| throw_js(&ctx, e.into()))
             }
         })

@@ -12,11 +12,9 @@ export interface PluginCatalogMeta {
   readme_markdown: string;
 }
 
-const COMMUNITY_DISCORD = "https://discord.gg/sunrise-plugins";
-
 export const SILENT_TYPING_META: PluginCatalogMeta = {
   authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-  discord_server: COMMUNITY_DISCORD,
+  discord_server: null,
   readme_markdown: [
     "# SilentTyping",
     "",
@@ -41,7 +39,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "call-timer": {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# CallTimer",
       "",
@@ -65,7 +63,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       { name: "Sunrise Team", role: "Maintainer" },
       { name: "Tensor", role: "Contributor" },
     ],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# ClearURLs",
       "",
@@ -128,7 +126,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "message-latency": {
     category: "Chat",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# MessageLatency",
       "",
@@ -149,7 +147,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "message-logger": {
     category: "Privacy",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# MessageLogger",
       "",
@@ -212,7 +210,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "pronoun-db": {
     category: "Chat",
     authors: [{ name: "Community Port", role: "Author" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# PronounDB",
       "",
@@ -233,7 +231,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "quick-css": {
     category: "Appearance",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# QuickCSS",
       "",
@@ -275,7 +273,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "relationship-notifier": {
     category: "Privacy",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# RelationshipNotifier",
       "",
@@ -359,7 +357,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "spotify-controls": {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# SpotifyControls",
       "",
@@ -401,7 +399,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   translate: {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# Translate",
       "",
@@ -422,7 +420,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
   "typing-indicator": {
     category: "Chat",
     authors: [],
-    discord_server: COMMUNITY_DISCORD,
+    discord_server: null,
     readme_markdown: [
       "# TypingIndicator",
       "",

@@ -10,13 +10,12 @@ use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualSt
 use crate::scope_tree::{
     PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
 };
-use crate::seams::{
-    ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher, global_seam_coordinator,
-};
+use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
 use crate::splicer::{
     PHOENIX_ANY_ELEMENT_SIZE, PHOENIX_DIV_CHILDREN_INLINE_CAP, PHOENIX_DIV_CHILDREN_TAG_OFFSET,
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, VNodeMaterializer,
-    global_materializer, push_child_into_phoenix_div, style_props_to_patches,
+    global_materializer, patch_div_style_with, push_child_into_phoenix_div,
+    style_props_to_patches,
 };
 
 pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
@@ -313,6 +312,27 @@ impl GuiMutationEngine {
         patcher: &StyleRefinementPatcher,
         tokens: &ManaThemeTokens,
     ) -> usize {
+        self.apply_rules_to_div_live(
+            div_buf,
+            element_id,
+            materializer,
+            patcher,
+            tokens,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+
+    pub fn apply_rules_to_div_live(
+        &self,
+        div_buf: &mut [u8; PHOENIX_DIV_SIZE],
+        element_id: &str,
+        materializer: &VNodeMaterializer,
+        patcher: &StyleRefinementPatcher,
+        tokens: &ManaThemeTokens,
+        window: *mut c_void,
+        app: *mut c_void,
+    ) -> usize {
         let rules = self.match_element_id(element_id);
         if rules.is_empty() {
             return 0;
@@ -321,9 +341,15 @@ impl GuiMutationEngine {
         let mut applied = 0usize;
 
         for rule in &rules {
+            let materialize = |nodes: &[UiNode], root: NodeId| {
+                let owner = Some(rule.plugin_id.as_str());
+                materializer.materialize_tree_live(host, nodes, root, owner, tokens, window, app)
+            };
             match &rule.op {
                 GuiMutationOp::Append { root, nodes } => {
-                    if let Ok(child) = materializer.materialize_tree(nodes, *root, tokens) {
+                    if let Ok(child) =
+                        materialize(nodes, *root)
+                    {
                         if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
                             applied += 1;
                         } else {
@@ -332,7 +358,9 @@ impl GuiMutationEngine {
                     }
                 }
                 GuiMutationOp::Prepend { root, nodes } => {
-                    if let Ok(child) = materializer.materialize_tree(nodes, *root, tokens) {
+                    if let Ok(child) =
+                        materialize(nodes, *root)
+                    {
                         if insert_child_into_phoenix_div(host, div_buf, 0, child).is_ok() {
                             applied += 1;
                         } else {
@@ -345,7 +373,9 @@ impl GuiMutationEngine {
                     root,
                     nodes,
                 } => {
-                    if let Ok(child) = materializer.materialize_tree(nodes, *root, tokens) {
+                    if let Ok(child) =
+                        materialize(nodes, *root)
+                    {
                         if insert_child_into_phoenix_div(host, div_buf, *anchor_child_index, child)
                             .is_ok()
                         {
@@ -360,7 +390,9 @@ impl GuiMutationEngine {
                     root,
                     nodes,
                 } => {
-                    if let Ok(child) = materializer.materialize_tree(nodes, *root, tokens) {
+                    if let Ok(child) =
+                        materialize(nodes, *root)
+                    {
                         let target_idx = anchor_child_index.saturating_add(1);
                         if insert_child_into_phoenix_div(host, div_buf, target_idx, child).is_ok() {
                             applied += 1;
@@ -370,7 +402,9 @@ impl GuiMutationEngine {
                     }
                 }
                 GuiMutationOp::ReplaceChildren { root, nodes } => {
-                    if let Ok(child) = materializer.materialize_tree(nodes, *root, tokens) {
+                    if let Ok(child) =
+                        materialize(nodes, *root)
+                    {
                         clear_children_of_phoenix_div(host, div_buf);
                         if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
                             applied += 1;
@@ -553,17 +587,20 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                         if !engine.match_element_id(id_str).is_empty()
                             && engine.mark_div_mutated(div_ptr as usize)
                         {
+                            crate::theme_tokens::sync_live_tokens_if_changed();
                             if let (Some(patcher), Some(tokens)) =
                                 (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
                             {
                                 let div_buf =
                                     unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                                let _ = engine.apply_rules_to_div(
+                                let _ = engine.apply_rules_to_div_live(
                                     div_buf,
                                     id_str,
                                     mat.as_ref(),
                                     &patcher,
                                     &tokens,
+                                    window,
+                                    app_ptr,
                                 );
                             }
                         }
@@ -602,16 +639,19 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
                     if !engine.match_element_id(id_str).is_empty()
                         && engine.mark_div_mutated(div_ptr as usize)
                     {
+                        crate::theme_tokens::sync_live_tokens_if_changed();
                         if let (Some(patcher), Some(tokens)) =
                             (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
                         {
                             let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                            let _ = engine.apply_rules_to_div(
+                            let _ = engine.apply_rules_to_div_live(
                                 div_buf,
                                 id_str,
                                 mat.as_ref(),
                                 &patcher,
                                 &tokens,
+                                window,
+                                app,
                             );
                         }
                     }
@@ -751,19 +791,5 @@ fn patch_div_style_refinement(
     patcher: &StyleRefinementPatcher,
     tokens: &ManaThemeTokens,
 ) -> bool {
-    let inter_ptr = unsafe { *(div_buf.as_ptr().add(8) as *const *mut u8) };
-    if (inter_ptr as usize) < 0x10000 {
-        return false;
-    }
-    let style_ptr = unsafe {
-        *(inter_ptr.add(host.interactivity_style_ptr_offset()) as *const *mut u8)
-    };
-    if (style_ptr as usize) < 0x10000 {
-        return false;
-    }
-    let style_slice = unsafe { std::slice::from_raw_parts_mut(style_ptr, STYLE_REFINEMENT_SIZE) };
-    patcher
-        .patch_buffer(style_slice, taffy, visual, tokens, true)
-        .map(|writes| writes > 0)
-        .unwrap_or(false)
+    patch_div_style_with(host, div_buf, patcher, tokens, taffy, visual, None)
 }

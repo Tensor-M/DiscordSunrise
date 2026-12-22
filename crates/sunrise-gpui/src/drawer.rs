@@ -190,6 +190,7 @@ impl SafeModeDrawer {
         let brand = rgba_to_color32(tokens.brand_experiment);
         let muted = rgba_to_color32(tokens.text_muted);
         let positive = rgba_to_color32(tokens.status_positive);
+        let warning = rgba_to_color32(tokens.status_warning);
         let danger = rgba_to_color32(tokens.status_danger);
 
         let resp = SidePanel::right("sunrise_safe_mode_drawer")
@@ -226,13 +227,13 @@ impl SafeModeDrawer {
                 ui.separator();
 
                 match self.active_tab {
-                    DrawerTab::Plugins => self.render_plugins_tab(ui, muted, &mut commands),
+                    DrawerTab::Plugins => self.render_plugins_tab(ui, muted, warning, &mut commands),
                     DrawerTab::Themes => self.render_themes_tab(ui, muted, danger, &mut commands),
                     DrawerTab::QuickCss => {
                         self.render_quickcss_tab(ui, muted, danger, &mut commands)
                     }
                     DrawerTab::Diagnostics => {
-                        self.render_diagnostics_tab(ui, muted, positive, danger, &mut commands)
+                        self.render_diagnostics_tab(ui, muted, positive, warning, danger, &mut commands)
                     }
                 }
             });
@@ -247,6 +248,7 @@ impl SafeModeDrawer {
         &mut self,
         ui: &mut egui::Ui,
         muted: Color32,
+        warning: Color32,
         commands: &mut Vec<DrawerCommand>,
     ) {
         ui.horizontal(|ui| {
@@ -281,7 +283,7 @@ impl SafeModeDrawer {
                         ui.label(RichText::new(&entry.manifest.name).strong());
                         ui.label(RichText::new(&entry.manifest.version).small().color(muted));
                         if entry.manifest.is_wasm {
-                            ui.label(RichText::new("[WASM]").small().color(Color32::from_rgb(240, 178, 50)));
+                            ui.label(RichText::new("[WASM]").small().color(warning));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Reload").clicked() {
@@ -432,6 +434,7 @@ impl SafeModeDrawer {
         ui: &mut egui::Ui,
         muted: Color32,
         positive: Color32,
+        warning: Color32,
         danger: Color32,
         commands: &mut Vec<DrawerCommand>,
     ) {
@@ -479,6 +482,7 @@ impl SafeModeDrawer {
                 render_cap_tier(ui, "Tier 0 (OS / COM)", SunriseCaps::tier0(), self.diagnostics.caps, positive, danger);
                 render_cap_tier(ui, "Tier 1 (Core Choke Points)", SunriseCaps::tier1(), self.diagnostics.caps, positive, danger);
                 render_cap_tier(ui, "Tier 2 (GPUI / Leyline)", SunriseCaps::tier2(), self.diagnostics.caps, positive, danger);
+                render_cap_tier(ui, "Tier A Components", SunriseCaps::tier_components(), self.diagnostics.caps, positive, danger);
             });
 
             ui.add_space(6.0);
@@ -506,7 +510,7 @@ impl SafeModeDrawer {
                 for slot in &self.diagnostics.slots {
                     let (tag, col) = match slot.status {
                         SlotStatus::ActiveNative => ("NATIVE", positive),
-                        SlotStatus::DegradedOverlay => ("OVERLAY", Color32::from_rgb(240, 178, 50)),
+                        SlotStatus::DegradedOverlay => ("OVERLAY", warning),
                         SlotStatus::Unavailable => ("OFFLINE", danger),
                     };
                     ui.horizontal(|ui| {
@@ -569,7 +573,7 @@ fn render_plugin_settings_form(
                         });
                     }
                 }
-                SettingOptionType::String | SettingOptionType::Color => {
+                SettingOptionType::String | SettingOptionType::Color | SettingOptionType::Keybind => {
                     let mut s = current.as_str().unwrap_or("").to_owned();
                     if ui.text_edit_singleline(&mut s).changed() {
                         *current = serde_json::Value::String(s);
@@ -577,6 +581,26 @@ fn render_plugin_settings_form(
                             plugin_id: plugin_id.to_owned(),
                             key: def.key.clone(),
                             value_json: current.to_string(),
+                        });
+                    }
+                }
+                SettingOptionType::Secret => {
+                    let mut s = current.as_str().unwrap_or("").to_owned();
+                    if ui.add(TextEdit::singleline(&mut s).password(true)).changed() {
+                        *current = serde_json::Value::String(s);
+                        commands.push(DrawerCommand::UpdatePluginSetting {
+                            plugin_id: plugin_id.to_owned(),
+                            key: def.key.clone(),
+                            value_json: current.to_string(),
+                        });
+                    }
+                }
+                SettingOptionType::Button => {
+                    if ui.button(&def.label).clicked() {
+                        commands.push(DrawerCommand::UpdatePluginSetting {
+                            plugin_id: plugin_id.to_owned(),
+                            key: def.key.clone(),
+                            value_json: "true".to_owned(),
                         });
                     }
                 }
@@ -645,7 +669,7 @@ fn render_plugin_settings_form(
                             }
                         });
                 }
-                SettingOptionType::Component => {
+                SettingOptionType::Component | SettingOptionType::Custom => {
                     ui.label(RichText::new("(custom component)").small().color(muted));
                 }
             }

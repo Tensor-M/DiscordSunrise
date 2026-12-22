@@ -1,4 +1,4 @@
-package sunrise:plugin@0.1.0;
+package sunrise:plugin@0.2.0;
 
 interface types {
     type snowflake = u64;
@@ -13,9 +13,47 @@ interface types {
         error,
     }
 
+    enum notice-level {
+        info,
+        success,
+        warning,
+        error,
+    }
+
     enum flex-dir {
         row,
         column,
+    }
+
+    enum chatbar-anchor {
+        left-of-gift,
+        right-of-emoji,
+    }
+
+    enum modal-size {
+        small,
+        medium,
+        large,
+    }
+
+    enum endpoint-rule-action {
+        drop-request,
+        pass-request,
+    }
+
+    enum setting-option-type {
+        boolean,
+        text,
+        number,
+        integer,
+        select,
+        slider,
+        color,
+        component,
+        secret,
+        keybind,
+        button,
+        custom,
     }
 
     record edges {
@@ -28,6 +66,50 @@ interface types {
     variant color-value {
         rgba(tuple<u8, u8, u8, u8>),
         token(string),
+    }
+
+    record spring-spec {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+    }
+
+    record bezier-spec {
+        p1x: f32,
+        p1y: f32,
+        p2x: f32,
+        p2y: f32,
+        duration-ms: u32,
+    }
+
+    variant motion-preset {
+        switch,
+        checkbox,
+        radio,
+        snappy,
+        popout,
+        tab,
+        modal,
+        overlay,
+        drawer,
+        spinner,
+        custom-spring(spring-spec),
+        custom-bezier(bezier-spec),
+    }
+
+    record setting-bind {
+        plugin-id: string,
+        key: string,
+    }
+
+    record local-bind {
+        surface-id: string,
+        key: string,
+    }
+
+    variant bind-target {
+        setting(setting-bind),
+        local(local-bind),
     }
 
     record style-props {
@@ -46,6 +128,18 @@ interface types {
         font-size: option<f32>,
         font-weight: option<u16>,
         monospace: option<bool>,
+        flex-grow: option<f32>,
+        flex-shrink: option<f32>,
+        flex-wrap: option<bool>,
+        align-items: option<string>,
+        justify-content: option<string>,
+        min-width: option<f32>,
+        min-height: option<f32>,
+        max-width: option<f32>,
+        max-height: option<f32>,
+        overflow: option<string>,
+        cursor: option<string>,
+        motion: option<motion-preset>,
     }
 
     record image-spec {
@@ -88,6 +182,43 @@ interface types {
         code: string,
     }
 
+    record checkbox-spec {
+        checked: bool,
+        label: option<string>,
+        disabled: bool,
+    }
+
+    record radio-spec {
+        selected: bool,
+        value: string,
+        label: option<string>,
+        disabled: bool,
+    }
+
+    record progress-spec {
+        value: option<f32>,
+        indeterminate: bool,
+        label: option<string>,
+    }
+
+    record tab-item-spec {
+        id: string,
+        label: string,
+        badge: option<string>,
+    }
+
+    record tabs-spec {
+        active: string,
+        items: list<tab-item-spec>,
+    }
+
+    record card-spec {
+        title: option<string>,
+        subtitle: option<string>,
+        collapsible: bool,
+        open: bool,
+    }
+
     variant widget-type {
         container,
         row,
@@ -106,16 +237,29 @@ interface types {
         badge(string),
         tooltip(string),
         code-block(code-block-spec),
+        checkbox(checkbox-spec),
+        radio(radio-spec),
+        progress(progress-spec),
+        spinner(option<f32>),
+        tabs(tabs-spec),
+        card(card-spec),
+        markdown(string),
     }
 
     record ui-node {
         id: node-id,
         widget: widget-type,
         style: style-props,
+        hover: option<style-props>,
+        focus: option<style-props>,
         classes: list<string>,
         on-click: option<handler-id>,
         on-change: option<handler-id>,
         children: list<node-id>,
+        key: option<string>,
+        tooltip: option<string>,
+        bind: option<bind-target>,
+        disabled: bool,
     }
 
     record replace-tree-op {
@@ -147,6 +291,10 @@ interface types {
         input(string),
         select(string),
         slider(f32),
+        submit(string),
+        tab-change(string),
+        radio(string),
+        dismiss,
     }
 
     enum scroll-policy {
@@ -160,6 +308,15 @@ interface types {
         min-height: option<f32>,
     }
 
+    record template-child-spec {
+        widget: widget-type,
+        text-expr-json: option<string>,
+        fg-expr-json: option<string>,
+        bg-expr-json: option<string>,
+        style: style-props,
+        classes: list<string>,
+    }
+
     record template-def {
         plugin-id: string,
         slot-id: string,
@@ -170,6 +327,81 @@ interface types {
         classes: list<string>,
         style: style-props,
         on-click: option<handler-id>,
+        children: list<template-child-spec>,
+        intrinsic-size: option<intrinsic-size>,
+    }
+
+    record gui-mutation-rule {
+        rule-id: string,
+        selector: string,
+        mode: string,
+        root: option<node-id>,
+        nodes: list<ui-node>,
+        style: option<style-props>,
+    }
+
+    record chatbar-button-spec {
+        button-id: string,
+        anchor: chatbar-anchor,
+        tooltip: string,
+        icon-id: u16,
+        active-icon-id: option<u16>,
+        svg-asset-path: option<string>,
+        active-svg-asset-path: option<string>,
+        active: bool,
+        handler-id: handler-id,
+    }
+
+    record context-menu-item-spec {
+        item-id: string,
+        label: string,
+        danger: bool,
+        handler-id: handler-id,
+    }
+
+    record settings-section-spec {
+        section-id: string,
+        title: string,
+        description: string,
+        root: option<node-id>,
+        nodes: list<ui-node>,
+    }
+
+    record modal-spec {
+        modal-id: string,
+        title: string,
+        subtitle: option<string>,
+        size: modal-size,
+        body-root: option<node-id>,
+        body-nodes: list<ui-node>,
+        footer-root: option<node-id>,
+        footer-nodes: list<ui-node>,
+        on-close: option<handler-id>,
+    }
+
+    record endpoint-rule-spec {
+        rule-id: string,
+        method: string,
+        path-pattern: string,
+        action: endpoint-rule-action,
+    }
+
+    record setting-select-choice {
+        label: string,
+        value: string,
+    }
+
+    record plugin-setting-def {
+        key: string,
+        label: string,
+        description: string,
+        option-type: setting-option-type,
+        default-json: string,
+        choices: list<setting-select-choice>,
+        min: option<f64>,
+        max: option<f64>,
+        step: option<f64>,
+        restart-needed: bool,
     }
 
     record gateway-event {
@@ -274,9 +506,11 @@ interface types {
 
 interface host {
     use types.{
-        snowflake, log-level, ui-op, scroll-policy, intrinsic-size,
+        snowflake, log-level, notice-level, ui-op, scroll-policy, intrinsic-size,
         template-def, rest-request, rest-response, user-snapshot,
         guild-snapshot, channel-snapshot, message-snapshot, command-def,
+        gui-mutation-rule, chatbar-button-spec, context-menu-item-spec,
+        settings-section-spec, modal-spec, endpoint-rule-spec, plugin-setting-def,
     };
 
     log: func(level: log-level, message: string);
@@ -294,13 +528,31 @@ interface host {
 
     set-meta: func(scope: string, key: string, value-json: string) -> result<_, string>;
     get-meta: func(scope: string, key: string) -> option<string>;
+    set-target-meta: func(scope: string, target-id: snowflake, key: string, value-json: string) -> result<_, string>;
+    get-target-meta: func(scope: string, target-id: snowflake, key: string) -> option<string>;
 
     commit-ui-ops: func(slot-id: string, target-id: snowflake, ops: list<ui-op>, size: intrinsic-size, policy: scroll-policy) -> result<_, string>;
     mount-template: func(template: template-def) -> result<_, string>;
     unmount-slot: func(slot-id: string) -> result<_, string>;
+    unmount-target: func(slot-id: string, target-id: option<snowflake>) -> result<_, string>;
+    slot-status: func(slot-id: string) -> string;
+
+    register-svg-asset: func(asset-path: string, svg-bytes: list<u8>) -> result<_, string>;
+    upsert-chatbar-button: func(button: chatbar-button-spec) -> result<_, string>;
+    remove-chatbar-button: func(button-id: string) -> result<_, string>;
+    add-context-menu-item: func(item: context-menu-item-spec) -> result<_, string>;
+    register-settings-section: func(section: settings-section-spec) -> result<_, string>;
+    register-settings-schema: func(defs: list<plugin-setting-def>) -> result<_, string>;
+    open-modal: func(modal: modal-spec) -> result<_, string>;
+    close-modal: func(modal-id: option<string>) -> result<_, string>;
+    upsert-gui-mutation: func(rule: gui-mutation-rule) -> result<_, string>;
+    remove-gui-mutation: func(rule-id: string) -> result<_, string>;
+    upsert-endpoint-rule: func(rule: endpoint-rule-spec) -> result<_, string>;
+    remove-endpoint-rule: func(rule-id: string) -> result<_, string>;
 
     upsert-stylesheet: func(style-id: string, source: string, layer: u8) -> result<_, string>;
     remove-stylesheet: func(style-id: string) -> result<_, string>;
+    set-stylesheet-enabled: func(style-id: string, enabled: bool) -> result<_, string>;
 
     kv-get: func(key: string) -> option<string>;
     kv-set: func(key: string, value-json: string) -> result<_, string>;
@@ -308,7 +560,14 @@ interface host {
 
     send-rest: func(req: rest-request) -> result<rest-response, string>;
     enqueue-synthetic-gateway: func(event-name: string, payload-json: string) -> result<_, string>;
+    fetch-url: func(url: string, options-json: option<string>) -> result<string, string>;
     register-command: func(cmd: command-def) -> result<_, string>;
+    unregister-commands: func() -> result<_, string>;
+    register-keybind: func(action-id: string, label: string, shortcut: string) -> result<_, string>;
+    unregister-keybinds: func() -> result<_, string>;
+    set-rpc-activity: func(activity-json: string) -> result<_, string>;
+    clear-rpc-activity: func() -> result<_, string>;
+    show-notice: func(level: notice-level, message: string, duration-ms: u32);
 }
 
 interface lifecycle {

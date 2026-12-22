@@ -1,9 +1,10 @@
-use crate::splicer::{
-    ALIGN_ITEMS_CENTER, ALIGN_ITEMS_START, PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps,
-    build_styled_text_div, div_style_ptr, push_child_into_phoenix_div, style_set_bg_rgba,
-    style_set_border, style_set_border_edges, style_set_flex, style_set_flex_grow_shrink_basis,
-    style_set_flex_wrap, style_set_gap, style_set_margin, style_set_padding, style_set_radius,
-    style_set_size_px, style_set_text, style_set_w_full,
+use sunrise_abi::{AlignValue, Edges};
+
+use crate::splicer::{PhoenixAnyElement, PhoenixHostOps};
+use crate::theme_tokens::{ColorToken, current_live_tokens, mana};
+use crate::ui_kit::{
+    MONOSPACE_FONT, RetainedNode, code_block, col, divider, fill_col, materialize_retained_node,
+    row, text, wrapped_text,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,9 +199,9 @@ pub fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
         if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
             if let Some(end_rel) = input[i + 2..].find("**") {
                 flush_plain(&mut plain, &mut out);
-                let text = &input[i + 2..i + 2 + end_rel];
-                if !text.is_empty() {
-                    out.push(InlineSpan::Bold(strip_markdown_links(text)));
+                let segment = &input[i + 2..i + 2 + end_rel];
+                if !segment.is_empty() {
+                    out.push(InlineSpan::Bold(strip_markdown_links(segment)));
                 }
                 i += end_rel + 4;
                 continue;
@@ -210,8 +211,8 @@ pub fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
             if let Some(end_rel) = input[i + 1..].find('*') {
                 if end_rel > 0 {
                     flush_plain(&mut plain, &mut out);
-                    let text = &input[i + 1..i + 1 + end_rel];
-                    out.push(InlineSpan::Italic(strip_markdown_links(text)));
+                    let segment = &input[i + 1..i + 1 + end_rel];
+                    out.push(InlineSpan::Italic(strip_markdown_links(segment)));
                     i += end_rel + 2;
                     continue;
                 }
@@ -263,279 +264,145 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
-fn render_inline_row(
-    host: &dyn PhoenixHostOps,
-    spans: &[InlineSpan],
-    base_size: f32,
-    base_weight: f32,
-    base_color: [u8; 4],
-) -> Option<PhoenixAnyElement> {
-    if spans.len() == 1 {
-        if let InlineSpan::Plain(text) = &spans[0] {
-            return build_styled_text_div(
-                host,
-                text,
-                base_size,
-                base_weight,
-                base_color,
-                Some(base_size * 1.45),
-            );
-        }
-    }
+/// Text styles of Discord's own markdown: size, line height, weight, colour token.
+struct TextLook {
+    size: f32,
+    line: f32,
+    weight: u16,
+    color: &'static str,
+}
 
-    let mut row = [0u8; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut row);
-    if let Some(sp) = unsafe { div_style_ptr(host, &mut row) } {
-        unsafe {
-            style_set_flex(sp, 0, Some(ALIGN_ITEMS_CENTER), None);
-            style_set_flex_wrap(sp, true);
-            style_set_gap(sp, 4.0, 2.0);
-            style_set_w_full(sp);
-        }
-    }
+const BODY: TextLook = TextLook {
+    size: 14.0,
+    line: 20.0,
+    weight: 400,
+    color: "text_subtle",
+};
 
+fn styled(node: RetainedNode, look: &TextLook, weight: u16, color: &str) -> RetainedNode {
+    node.with_style(|s| {
+        s.font_size(look.size)
+            .line_height(look.line)
+            .font_weight(weight)
+            .fg(mana(color))
+    })
+}
+
+/// Text that shares its line with other styles has to wrap word by word. Each word keeps the
+/// space after it, so punctuation stays attached to what it follows.
+fn push_words(out: &mut Vec<RetainedNode>, content: &str, look: &TextLook, weight: u16, color: &str) {
+    for word in content.split_inclusive(' ') {
+        out.push(styled(text(word), look, weight, color));
+    }
+}
+
+fn build_inline_row(spans: &[InlineSpan], look: &TextLook) -> RetainedNode {
+    if let [InlineSpan::Plain(content)] = spans {
+        return styled(wrapped_text(content), look, look.weight, look.color);
+    }
+    let mut pieces = Vec::new();
     for span in spans {
-        let elem = match span {
-            InlineSpan::Plain(t) => build_styled_text_div(
-                host,
-                t,
-                base_size,
-                base_weight,
-                base_color,
-                Some(base_size * 1.45),
-            ),
-            InlineSpan::Bold(t) => build_styled_text_div(
-                host,
-                t,
-                base_size,
-                700.0,
-                [0xF3, 0xF3, 0xF4, 0xFF],
-                Some(base_size * 1.45),
-            ),
-            InlineSpan::Italic(t) => build_styled_text_div(
-                host,
-                t,
-                base_size,
-                500.0,
-                [0xDB, 0xDE, 0xE1, 0xFF],
-                Some(base_size * 1.45),
-            ),
-            InlineSpan::Code(code) => {
-                let mut pill = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut pill);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut pill) } {
-                    unsafe {
-                        style_set_bg_rgba(sp, [0x00, 0x00, 0x00, 0x38]);
-                        style_set_border(sp, 1.0, [0x97, 0x97, 0x9F, 0x1F]);
-                        style_set_radius(sp, 4.0);
-                        style_set_padding(sp, 1.0, 6.0, 1.0, 6.0);
-                        style_set_text(sp, (base_size - 1.0).max(11.0), 500.0, [0xF3, 0xF3, 0xF4, 0xFF], None);
-                    }
-                }
-                if let Some(txt) = host.gpui_shared_string_into_any(code) {
-                    if push_child_into_phoenix_div(host, &mut pill, txt).is_err() {
-                        host.release_any_element(txt);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut pill);
-                if any.is_valid() { Some(any) } else { None }
+        match span {
+            InlineSpan::Plain(t) => push_words(&mut pieces, t, look, look.weight, look.color),
+            InlineSpan::Bold(t) => {
+                push_words(&mut pieces, t, look, look.weight.max(600), "text_strong");
             }
-        };
-        if let Some(child) = elem {
-            if push_child_into_phoenix_div(host, &mut row, child).is_err() {
-                host.release_any_element(child);
-            }
+            InlineSpan::Italic(t) => push_words(&mut pieces, t, look, look.weight, "text_strong"),
+            InlineSpan::Code(code) => pieces.push(
+                row()
+                    .with_style(|s| {
+                        s.align(AlignValue::Center)
+                            .bg(ColorToken::BgBase.to_color_value())
+                            .border(1.0, ColorToken::BorderSubtle.to_color_value())
+                            .radius(4.0)
+                            .px(3.0)
+                    })
+                    .child(text(code).with_style(|s| {
+                        s.font_family(MONOSPACE_FONT)
+                            .font_size((look.size * 0.875).round())
+                            .line_height(look.line - 2.0)
+                    })),
+            ),
         }
     }
+    row()
+        .with_style(|s| s.w_full().wrap().align(AlignValue::Center))
+        .children(pieces)
+}
 
-    let any = host.gpui_div_into_any(&mut row);
-    if any.is_valid() { Some(any) } else { None }
+fn build_block(block: &MarkdownBlock) -> RetainedNode {
+    match block {
+        MarkdownBlock::Heading { level, spans } => {
+            let (size, line, top) = match level {
+                1 => (20.0, 24.0, 8.0),
+                2 => (16.0, 20.0, 8.0),
+                _ => (14.0, 18.0, 4.0),
+            };
+            let look = TextLook {
+                size,
+                line,
+                weight: 600,
+                color: "text_strong",
+            };
+            col()
+                .with_style(|s| {
+                    s.w_full().pad(Edges {
+                        top,
+                        ..Default::default()
+                    })
+                })
+                .child(build_inline_row(spans, &look))
+        }
+        MarkdownBlock::Paragraph(spans) => build_inline_row(spans, &BODY),
+        MarkdownBlock::BulletItem { marker, spans } => row()
+            .with_style(|s| s.w_full().align(AlignValue::Start).gap(8.0).pad(Edges {
+                left: 8.0,
+                ..Default::default()
+            }))
+            .child(styled(text(marker), &BODY, BODY.weight, "text_subtle"))
+            .child(fill_col().child(build_inline_row(spans, &BODY))),
+        MarkdownBlock::Blockquote(spans) => row()
+            .with_style(|s| s.w_full().align(AlignValue::Stretch).gap(12.0))
+            .child(RetainedNode::default().with_style(|s| {
+                s.w(4.0)
+                    .flex_shrink(0.0)
+                    .radius(4.0)
+                    .bg(ColorToken::BorderNormal.to_color_value())
+            }))
+            .child(fill_col().child(build_inline_row(spans, &BODY))),
+        MarkdownBlock::CodeBlock { lines, .. } => code_block(lines.join("\n")),
+        MarkdownBlock::HorizontalRule => divider(),
+    }
+}
+
+pub fn build_markdown_nodes(markdown: &str) -> Vec<RetainedNode> {
+    parse_markdown_blocks(markdown).iter().map(build_block).collect()
+}
+
+pub fn build_markdown_card_node(markdown: &str) -> RetainedNode {
+    col()
+        .with_id("sunrise-markdown-readme")
+        .with_style(|s| s.w_full().gap(8.0))
+        .children(build_markdown_nodes(markdown))
 }
 
 pub fn render_markdown_card(
     host: &dyn PhoenixHostOps,
     markdown: &str,
 ) -> Option<PhoenixAnyElement> {
-    let blocks = parse_markdown_blocks(markdown);
-    let mut card = [0u8; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut card);
-    host.gpui_div_set_id_str(&mut card, "sunrise-markdown-readme");
-    if let Some(sp) = unsafe { div_style_ptr(host, &mut card) } {
-        unsafe {
-            style_set_flex(sp, 1, Some(ALIGN_ITEMS_START), None);
-            style_set_w_full(sp);
-            style_set_bg_rgba(sp, [0x97, 0x97, 0x9F, 0x0D]);
-            style_set_border(sp, 1.0, [0x97, 0x97, 0x9F, 0x1F]);
-            style_set_radius(sp, 8.0);
-            style_set_padding(sp, 16.0, 18.0, 16.0, 18.0);
-            style_set_gap(sp, 0.0, 10.0);
-        }
-    }
-
-    for block in &blocks {
-        let child = match block {
-            MarkdownBlock::Heading { level, spans } => {
-                let (sz, wt, col, pb, rule) = match level {
-                    1 => (20.0, 700.0, [0xF3, 0xF3, 0xF4, 0xFF], 8.0, true),
-                    2 => (16.0, 600.0, [0xF3, 0xF3, 0xF4, 0xFF], 2.0, false),
-                    _ => (14.0, 600.0, [0xE3, 0xE5, 0xE8, 0xFF], 0.0, false),
-                };
-                let mut hdr = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut hdr);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut hdr) } {
-                    unsafe {
-                        style_set_flex(sp, 1, Some(ALIGN_ITEMS_START), None);
-                        style_set_w_full(sp);
-                        if pb > 0.0 {
-                            style_set_padding(sp, 2.0, 0.0, pb, 0.0);
-                        }
-                        if rule {
-                            style_set_border_edges(sp, [0.0, 0.0, 1.0, 0.0], [0x97, 0x97, 0x9F, 0x1F]);
-                        }
-                    }
-                }
-                if let Some(inner) = render_inline_row(host, spans, sz, wt, col) {
-                    if push_child_into_phoenix_div(host, &mut hdr, inner).is_err() {
-                        host.release_any_element(inner);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut hdr);
-                if any.is_valid() { Some(any) } else { None }
-            }
-            MarkdownBlock::Paragraph(spans) => {
-                render_inline_row(host, spans, 13.0, 400.0, [0xC5, 0xC6, 0xCA, 0xFF])
-            }
-            MarkdownBlock::BulletItem { marker, spans } => {
-                let mut row = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut row);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut row) } {
-                    unsafe {
-                        style_set_flex(sp, 0, Some(ALIGN_ITEMS_START), None);
-                        style_set_w_full(sp);
-                        style_set_gap(sp, 8.0, 0.0);
-                        style_set_padding(sp, 0.0, 0.0, 0.0, 6.0);
-                    }
-                }
-                if let Some(m) =
-                    build_styled_text_div(host, marker, 13.0, 600.0, [0x58, 0x65, 0xF2, 0xFF], Some(19.0))
-                {
-                    if push_child_into_phoenix_div(host, &mut row, m).is_err() {
-                        host.release_any_element(m);
-                    }
-                }
-                let mut body = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut body);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut body) } {
-                    unsafe {
-                        style_set_flex(sp, 1, Some(ALIGN_ITEMS_START), None);
-                        style_set_flex_grow_shrink_basis(sp, Some(1.0), Some(1.0), Some(0.0));
-                    }
-                }
-                if let Some(inner) =
-                    render_inline_row(host, spans, 13.0, 400.0, [0xC5, 0xC6, 0xCA, 0xFF])
-                {
-                    if push_child_into_phoenix_div(host, &mut body, inner).is_err() {
-                        host.release_any_element(inner);
-                    }
-                }
-                let body_any = host.gpui_div_into_any(&mut body);
-                if body_any.is_valid() {
-                    if push_child_into_phoenix_div(host, &mut row, body_any).is_err() {
-                        host.release_any_element(body_any);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut row);
-                if any.is_valid() { Some(any) } else { None }
-            }
-            MarkdownBlock::Blockquote(spans) => {
-                let mut bq = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut bq);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut bq) } {
-                    unsafe {
-                        style_set_flex(sp, 1, Some(ALIGN_ITEMS_START), None);
-                        style_set_w_full(sp);
-                        style_set_bg_rgba(sp, [0x97, 0x97, 0x9F, 0x14]);
-                        style_set_border_edges(sp, [0.0, 0.0, 0.0, 3.0], [0x58, 0x65, 0xF2, 0xFF]);
-                        style_set_radius(sp, 4.0);
-                        style_set_padding(sp, 8.0, 12.0, 8.0, 12.0);
-                    }
-                }
-                if let Some(inner) =
-                    render_inline_row(host, spans, 13.0, 400.0, [0xDB, 0xDE, 0xE1, 0xFF])
-                {
-                    if push_child_into_phoenix_div(host, &mut bq, inner).is_err() {
-                        host.release_any_element(inner);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut bq);
-                if any.is_valid() { Some(any) } else { None }
-            }
-            MarkdownBlock::CodeBlock { language, lines } => {
-                let mut cb = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut cb);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut cb) } {
-                    unsafe {
-                        style_set_flex(sp, 1, Some(ALIGN_ITEMS_START), None);
-                        style_set_w_full(sp);
-                        style_set_bg_rgba(sp, [0x00, 0x00, 0x00, 0x3D]);
-                        style_set_border(sp, 1.0, [0x97, 0x97, 0x9F, 0x1F]);
-                        style_set_radius(sp, 8.0);
-                        style_set_padding(sp, 10.0, 12.0, 10.0, 12.0);
-                        style_set_gap(sp, 0.0, 2.0);
-                    }
-                }
-                if !language.is_empty() {
-                    if let Some(lang_el) = build_styled_text_div(
-                        host,
-                        &language.to_ascii_uppercase(),
-                        10.0,
-                        600.0,
-                        [0x80, 0x84, 0x8E, 0xFF],
-                        Some(14.0),
-                    ) {
-                        if push_child_into_phoenix_div(host, &mut cb, lang_el).is_err() {
-                            host.release_any_element(lang_el);
-                        }
-                    }
-                }
-                let joined = lines.join("\n");
-                if let Some(code_el) = build_styled_text_div(
-                    host,
-                    &joined,
-                    12.0,
-                    400.0,
-                    [0xDB, 0xDE, 0xE1, 0xFF],
-                    Some(17.0),
-                ) {
-                    if push_child_into_phoenix_div(host, &mut cb, code_el).is_err() {
-                        host.release_any_element(code_el);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut cb);
-                if any.is_valid() { Some(any) } else { None }
-            }
-            MarkdownBlock::HorizontalRule => {
-                let mut hr = [0u8; PHOENIX_DIV_SIZE];
-                host.gpui_div_new(&mut hr);
-                if let Some(sp) = unsafe { div_style_ptr(host, &mut hr) } {
-                    unsafe {
-                        style_set_w_full(sp);
-                        style_set_size_px(sp, None, Some(1.0));
-                        style_set_bg_rgba(sp, [0x97, 0x97, 0x9F, 0x26]);
-                        style_set_margin(sp, 4.0, 0.0, 4.0, 0.0);
-                    }
-                }
-                let any = host.gpui_div_into_any(&mut hr);
-                if any.is_valid() { Some(any) } else { None }
-            }
-        };
-        if let Some(elem) = child {
-            if push_child_into_phoenix_div(host, &mut card, elem).is_err() {
-                host.release_any_element(elem);
-            }
-        }
-    }
-
-    let any = host.gpui_div_into_any(&mut card);
-    if any.is_valid() { Some(any) } else { None }
+    let card = build_markdown_card_node(markdown);
+    let patcher = crate::seams::global_seam_coordinator()
+        .map(|s| s.style_patcher.read().clone())
+        .unwrap_or_else(crate::seams::StyleRefinementPatcher::canonical);
+    let tokens = current_live_tokens();
+    materialize_retained_node(
+        host,
+        &patcher,
+        &tokens,
+        &card,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
+    .ok()
+    .filter(|elem| elem.is_valid())
 }

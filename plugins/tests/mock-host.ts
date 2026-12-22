@@ -68,15 +68,16 @@ export interface MockHostState {
   secrets: Map<string, string>;
   styles: Map<string, RecordedStyle>;
   mountedSlots: Map<string, MountedSlot>;
+  mountedTargets: Map<string, MountedSlot>;
   templates: TemplateDef[];
   guiRules: Map<string, { ruleId: string; selector: string; mode: string; payload: any }>;
   svgAssets: Map<string, string>;
   chatbarButtons: Map<string, any>;
   contextMenuItems: any[];
   settingsSections: any[];
+  settingsSchemas: any[];
   modals: Map<string, any>;
   endpointRules: Map<string, any>;
-  silentTypingEnabled: boolean;
   uiHandlers: Map<number, (eventJson: string) => void>;
   gatewayHandlers: { id: number; event: string; fn: (eventJson: string) => string | null | undefined }[];
   restReqHandlers: { id: number; fn: (reqJson: string) => string | boolean | null | undefined }[];
@@ -95,7 +96,61 @@ export interface MockHostState {
   fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
 }
 
-export function createMockHost(pluginId = "test-plugin") {
+const ALL_PERMISSIONS = [
+  "STORE_READ",
+  "GATEWAY_LISTEN",
+  "GATEWAY_MUTATE",
+  "GATEWAY_REPLAY",
+  "REST_SEND",
+  "REST_INTERCEPT",
+  "UI_SLOTS",
+  "STYLESHEETS",
+  "STORAGE_KV",
+  "STORAGE_SECRETS",
+  "COMMANDS",
+  "KEYBINDS",
+  "EXTERNAL_FETCH",
+  "LOCAL_IPC",
+];
+
+/** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
+const NEEDED_PERMISSIONS: Record<string, string | null> = {
+  fetch: "EXTERNAL_FETCH",
+  "gateway.on": "GATEWAY_LISTEN",
+  "gateway.replay": "GATEWAY_REPLAY",
+  rest: "REST_INTERCEPT",
+  "rest.send": "REST_SEND",
+  store: "STORE_READ",
+  slots: "UI_SLOTS",
+  "slots.status": null,
+  "slots.onEvent": null,
+  gui: "UI_SLOTS",
+  net: "REST_INTERCEPT",
+  styles: "STYLESHEETS",
+  storage: "STORAGE_KV",
+  secrets: "STORAGE_SECRETS",
+  commands: "COMMANDS",
+  keybinds: "KEYBINDS",
+  rpc: "LOCAL_IPC",
+};
+
+function refuseWithoutPermission(host: Record<string, any>, permissions: string[], group = "") {
+  for (const [key, value] of Object.entries(host)) {
+    const name = group ? `${group}.${key}` : key;
+    if (typeof value === "object") {
+      refuseWithoutPermission(value, permissions, name);
+      continue;
+    }
+    const needed = name in NEEDED_PERMISSIONS ? NEEDED_PERMISSIONS[name] : NEEDED_PERMISSIONS[group];
+    if (typeof value === "function" && needed && !permissions.includes(needed)) {
+      host[key] = () => {
+        throw new Error(`${name} needs ${needed} in permissions`);
+      };
+    }
+  }
+}
+
+export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
   const state: MockHostState = {
     currentUserId: "100000000000000001",
@@ -116,15 +171,16 @@ export function createMockHost(pluginId = "test-plugin") {
     secrets: new Map(),
     styles: new Map(),
     mountedSlots: new Map(),
+    mountedTargets: new Map(),
     templates: [],
     guiRules: new Map(),
     svgAssets: new Map(),
     chatbarButtons: new Map(),
     contextMenuItems: [],
     settingsSections: [],
+    settingsSchemas: [],
     modals: new Map(),
     endpointRules: new Map(),
-    silentTypingEnabled: false,
     uiHandlers: new Map(),
     gatewayHandlers: [],
     restReqHandlers: [],
@@ -142,22 +198,7 @@ export function createMockHost(pluginId = "test-plugin") {
 
   const raw: RawSunriseHost = {
     pluginId,
-    capabilities: () => [
-      "STORE_READ",
-      "GATEWAY_LISTEN",
-      "GATEWAY_MUTATE",
-      "GATEWAY_REPLAY",
-      "REST_SEND",
-      "REST_INTERCEPT",
-      "UI_SLOTS",
-      "STYLESHEETS",
-      "STORAGE_KV",
-      "STORAGE_SECRETS",
-      "COMMANDS",
-      "KEYBINDS",
-      "EXTERNAL_FETCH",
-      "LOCAL_IPC",
-    ],
+    capabilities: () => permissions,
     log(level, message) {
       state.logs.push({ level, message });
     },
@@ -282,11 +323,7 @@ export function createMockHost(pluginId = "test-plugin") {
       snapshot(scope, id) {
         const rec = state.meta.get(scope)?.get(id);
         if (!rec) return "{}";
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of rec.entries()) {
-          out[k] = JSON.parse(v);
-        }
-        return JSON.stringify(out);
+        return JSON.stringify(Object.fromEntries(rec));
       },
       clear(scope) {
         if (scope) {
@@ -298,19 +335,42 @@ export function createMockHost(pluginId = "test-plugin") {
     },
     slots: {
       mount(slotId, targetIdStr, nodesJson, intrinsicJson, policy) {
-        state.mountedSlots.set(slotId, {
+        const entry: MountedSlot = {
           slotId,
           targetId: targetIdStr,
           nodes: JSON.parse(nodesJson) as UiNode[],
           intrinsic: intrinsicJson ? (JSON.parse(intrinsicJson) as Record<string, unknown>) : null,
           policy: policy ?? "Reserve",
-        });
+        };
+        state.mountedTargets.set(`${slotId}:${targetIdStr}`, entry);
+        state.mountedSlots.set(slotId, entry);
       },
       mountTemplate(templateDefJson) {
         state.templates.push(JSON.parse(templateDefJson) as TemplateDef);
       },
       commit() {},
-      unmount(slotId) {
+      unmount(slotId, targetIdStr) {
+        if (targetIdStr !== undefined) {
+          state.mountedTargets.delete(`${slotId}:${targetIdStr}`);
+          let remaining: MountedSlot | undefined;
+          for (const entry of state.mountedTargets.values()) {
+            if (entry.slotId === slotId) {
+              remaining = entry;
+              break;
+            }
+          }
+          if (remaining) {
+            state.mountedSlots.set(slotId, remaining);
+          } else {
+            state.mountedSlots.delete(slotId);
+          }
+          return;
+        }
+        for (const [k, entry] of state.mountedTargets.entries()) {
+          if (entry.slotId === slotId) {
+            state.mountedTargets.delete(k);
+          }
+        }
         state.mountedSlots.delete(slotId);
       },
       status(): SlotStatus {
@@ -358,6 +418,9 @@ export function createMockHost(pluginId = "test-plugin") {
       registerSettingsSection(sectionJson) {
         state.settingsSections.push(JSON.parse(sectionJson));
       },
+      registerSettingsSchema(defsJson) {
+        state.settingsSchemas = JSON.parse(defsJson);
+      },
       openModal(modalJson) {
         const parsed = JSON.parse(modalJson);
         state.modals.set(parsed.modal_id, parsed);
@@ -368,9 +431,6 @@ export function createMockHost(pluginId = "test-plugin") {
         } else {
           state.modals.clear();
         }
-      },
-      setSilentTyping(enabled) {
-        state.silentTypingEnabled = Boolean(enabled);
       },
       clearAll() {
         state.guiRules.clear();
@@ -386,6 +446,11 @@ export function createMockHost(pluginId = "test-plugin") {
       },
       removeEndpointRule(ruleId) {
         state.endpointRules.delete(ruleId);
+      },
+    },
+    settings: {
+      registerSchema(defsJson) {
+        state.settingsSchemas = JSON.parse(defsJson);
       },
     },
     styles: {
@@ -453,6 +518,7 @@ export function createMockHost(pluginId = "test-plugin") {
     },
   };
 
+  refuseWithoutPermission(raw, permissions);
   setSunriseHost(raw);
 
   return {

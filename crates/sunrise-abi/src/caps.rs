@@ -27,6 +27,18 @@ bitflags! {
         const MESSAGE_SLOTS      = 1 << 25;
         const SHELL_SLOTS        = 1 << 26;
         const WEB_STUDIO         = 1 << 27;
+
+        const GPUI_TEXT_STYLE     = 1 << 28;
+        const MANA_PALETTE_TOKENS = 1 << 29;
+        const ANY_ELEMENT_DROP    = 1 << 30;
+        const INVALIDATOR_PACING  = 1 << 31;
+        const MANA_SWITCH         = 1 << 32;
+        const MANA_CHECKBOX       = 1 << 33;
+        const MANA_RADIO          = 1 << 34;
+        const LEY_PROGRESS_BAR    = 1 << 35;
+        const LEY_SPINNER         = 1 << 36;
+        const LEY_TOOLTIP         = 1 << 37;
+        const MANA_ICON           = 1 << 38;
     }
 }
 
@@ -59,6 +71,24 @@ impl SunriseCaps {
             | Self::MESSAGE_SLOTS
             | Self::SHELL_SLOTS
             | Self::WEB_STUDIO
+    }
+
+    pub fn tier_components() -> Self {
+        Self::GPUI_TEXT_STYLE
+            | Self::MANA_PALETTE_TOKENS
+            | Self::ANY_ELEMENT_DROP
+            | Self::INVALIDATOR_PACING
+            | Self::MANA_SWITCH
+            | Self::MANA_CHECKBOX
+            | Self::MANA_RADIO
+            | Self::LEY_PROGRESS_BAR
+            | Self::LEY_SPINNER
+            | Self::LEY_TOOLTIP
+            | Self::MANA_ICON
+    }
+
+    pub fn all_verified() -> Self {
+        Self::tier0() | Self::tier1() | Self::tier2() | Self::tier_components()
     }
 
     pub fn names(self) -> Vec<&'static str> {

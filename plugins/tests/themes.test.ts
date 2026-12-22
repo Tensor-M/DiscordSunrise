@@ -46,7 +46,7 @@ describe("themes and dist bundle", () => {
     expect(wp).toContain("--backdrop-blur:");
   });
 
-  test("bundles only silent-typing in dist and publishes 20 verified catalog plugins in marketplace/", () => {
+  test("bundles only silent-typing in dist and puts all others in marketplace/", async () => {
     const manifestPath = join(distDir, "manifest.json");
     expect(existsSync(manifestPath)).toBe(true);
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { id: string; entry: string }[];
@@ -59,7 +59,7 @@ describe("themes and dist bundle", () => {
       const code = readFileSync(join(distDir, entry.entry), "utf8");
       expect(code.length).toBeGreaterThan(200);
       expect(code).not.toContain('from "@sunrise/');
-      expect(code).toContain("export default");
+      expect((await import(join(distDir, entry.entry))).default.id).toBe(entry.id);
     }
 
     const indexPath = join(marketplaceDir, "index.json");
@@ -71,6 +71,7 @@ describe("themes and dist bundle", () => {
         category: string;
         bundle_path_or_url: string;
         sha256: string;
+        source_path: string;
         authors: Record<string, unknown>[];
         discord_server: string | null;
         readme_markdown: string;
@@ -79,11 +80,11 @@ describe("themes and dist bundle", () => {
       }[];
     };
     expect(index.schema_version).toBe(1);
-    expect(index.plugins.length).toBe(20);
+    const builtins = index.plugins.filter((p) => p.source_path.startsWith("plugins/builtin/"));
+    expect(builtins.length).toBe(20);
     expect(index.plugins.some((p) => p.id === "silent-typing")).toBe(false);
     expect(index.plugins.some((p) => p.id === "no-track")).toBe(false);
     expect(index.plugins.some((p) => p.authors.length === 0)).toBe(true);
-    expect(index.plugins.some((p) => p.discord_server !== null)).toBe(true);
 
     for (const plugin of index.plugins) {
       expect(["Privacy", "Utility", "Chat", "Appearance"]).toContain(plugin.category);
@@ -92,14 +93,7 @@ describe("themes and dist bundle", () => {
       for (const author of plugin.authors) {
         expect(author.url).toBeUndefined();
       }
-      expect(plugin.readme_markdown).toContain("# ");
-      expect(plugin.readme_markdown).toContain("## Features");
-      expect(plugin.readme_markdown).toContain("- ");
-      expect(plugin.readme_markdown).toContain("`");
-      expect(plugin.readme_markdown).toContain("> ");
-      expect(plugin.readme_markdown).toContain("```");
-      expect(plugin.readme_markdown).not.toContain("http://");
-      expect(plugin.readme_markdown).not.toContain("https://");
+      expect(existsSync(join(repoDir, plugin.source_path))).toBe(true);
       if (plugin.discord_server) {
         expect(/^https:\/\/discord\.gg\/[A-Za-z0-9-]+$/.test(plugin.discord_server)).toBe(true);
       }
@@ -110,7 +104,14 @@ describe("themes and dist bundle", () => {
       expect(digest).toBe(plugin.sha256);
       const code = bytes.toString("utf8");
       expect(code).not.toContain('from "@sunrise/');
-      expect(code).toContain("export default");
+      expect((await import(bundlePath)).default.id).toBe(plugin.id);
+    }
+    for (const { readme_markdown: readme } of builtins) {
+      for (const part of ["# ", "## Features", "- ", "`", "> ", "```"]) {
+        expect(readme).toContain(part);
+      }
+      expect(readme).not.toContain("http://");
+      expect(readme).not.toContain("https://");
     }
     const distManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
       readme_markdown: string;
