@@ -25,10 +25,10 @@
       "subscribed_events": [
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "a961f054b068b3fe254e12774ca113cbb794d0f0f11cf303282634f97a72484c",
+      "sha256": "0618215a078153c674be030e1fefa765dedb852fd6e698fb1572d660eb3c683f",
       "source_path": "plugins/builtin/call-timer.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/call-timer/a961f054b068b3fe.js",
+      "bundle_path_or_url": "packages/call-timer/0618215a078153c6.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -60,10 +60,10 @@
         "MESSAGE_CREATE",
         "MESSAGE_UPDATE"
       ],
-      "sha256": "2caf843f1ef1ccae19473d93f430c47cab1954da83330857726d2b5435cb05d6",
+      "sha256": "7c56d4682abaad37a1376966a7a23c21a0516812a7fea2c4071cfc19054e28ad",
       "source_path": "plugins/builtin/clear-urls.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/clear-urls/2caf843f1ef1ccae.js",
+      "bundle_path_or_url": "packages/clear-urls/7c56d4682abaad37.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -81,10 +81,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "a7a0fc24a552d001e0b855fca1c243792c822e2a791b377c42cdec794d146cea",
+      "sha256": "82173a87f400ab2b80b8cec491d41e1868b7586f53e4c76eee19a04e1adfda4b",
       "source_path": "plugins/builtin/custom-rpc.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/custom-rpc/a7a0fc24a552d001.js",
+      "bundle_path_or_url": "packages/custom-rpc/82173a87f400ab2b.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -116,10 +116,10 @@
         "PRESENCE_UPDATE",
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "2ec0b8a575e2e3a6902ee51249446fd1ed7ecd7488f83553adb4d887651f1b68",
+      "sha256": "a2c87be91b18789e750d553926111a4a462adb66d4be1ec77831f0a1f9e0963f",
       "source_path": "plugins/builtin/member-count.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/member-count/2ec0b8a575e2e3a6.js",
+      "bundle_path_or_url": "packages/member-count/a2c87be91b18789e.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -145,10 +145,10 @@
       "subscribed_events": [
         "MESSAGE_CREATE"
       ],
-      "sha256": "ce9c03e992fdccdf36585e346a0457e102be5a1cf15458bde904620495ee0ddd",
+      "sha256": "b1c07db6a19fd1f58f4b6aaaa26dd21a14fa58b6ea2fa51cab8034f708965eca",
       "source_path": "plugins/builtin/message-latency.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-latency/ce9c03e992fdccdf.js",
+      "bundle_path_or_url": "packages/message-latency/b1c07db6a19fd1f5.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -183,10 +183,10 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "15115321467c2d09cc018386ebb81437b0c252e624c0952d5ea7f0caa6e1d8d2",
+      "sha256": "d5d7469644c7dec65004968381dce2f9ce240024c8d748fd32de1bfc14ae67fa",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/15115321467c2d09.js",
+      "bundle_path_or_url": "packages/message-logger/d5d7469644c7dec6.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -205,10 +205,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "23392027845ba9eb2abde06c521d50d0e36899f525e4465be731737f5063e9a6",
+      "sha256": "e03f1bc2f1175358e23861b427a40cdb6be878c504c74a630b848202565765aa",
       "source_path": "plugins/builtin/permissions-viewer.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/permissions-viewer/23392027845ba9eb.js",
+      "bundle_path_or_url": "packages/permissions-viewer/e03f1bc2f1175358.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -234,10 +234,10 @@
       "subscribed_events": [
         "PRESENCE_UPDATE"
       ],
-      "sha256": "778568e1fa95182586473da699707c6ebf311c94efe3c5ac7be706f68c237c5d",
+      "sha256": "2baed76cf47dc7a89f15b7f67ef8b2a46f79129308c31ee3360de2ec35a5fdce",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/778568e1fa951825.js",
+      "bundle_path_or_url": "packages/platform-indicators/2baed76cf47dc7a8.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -264,17 +264,17 @@
       "subscribed_events": [
         "MESSAGE_CREATE"
       ],
-      "sha256": "63dd5096154c173fc9be50c421e26b1a65352893800e8717220f3761cca4bdc1",
+      "sha256": "0fbf41981485491b5099e5d184e899f7019f03006e295c12d63e5ac73f59d79b",
       "source_path": "plugins/builtin/pronoun-db.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/pronoun-db/63dd5096154c173f.js",
+      "bundle_path_or_url": "packages/pronoun-db/0fbf41981485491b.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
     {
       "id": "quick-css",
       "name": "QuickCSS",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -283,7 +283,7 @@
         }
       ],
       "description": "Manages a live user-layer SunriseSS stylesheet with hot-reload and a Studio trigger.",
-      "readme_markdown": "# QuickCSS\n\nManages a live user-layer SunriseSS stylesheet with instant hot-reload and a Studio trigger keybind.\n\n## Features\n- Injects CSS at user layer precedence (`layer: 2`) for safe overrides.\n- Persists stylesheet edits across restarts using local KV storage.\n- Registers `/quickcss` commands (`set`, `toggle`, `clear`, `studio`).\n\n> Removing or disabling QuickCSS unloads `quick-css.user` cleanly with zero residual styles.\n\n```css\nview(chat) { opacity: 0.96; }\n```",
+      "readme_markdown": "# QuickCSS\n\nManages a live user-layer SunriseSS stylesheet with instant hot-reload and a Studio trigger keybind.\n\n## Features\n- Injects CSS at user layer precedence (`layer: 2`) for safe overrides.\n- Persists stylesheet edits across restarts using local KV storage.\n- Registers `/quickcss` commands (`set`, `toggle`, `clear`, `studio`).\n- Opens the Studio on Sunrise's settings page with Ctrl+Shift+Q.\n\n> Removing or disabling QuickCSS unloads `quick-css.user` cleanly with zero residual styles.\n\n```css\nview(chat) { opacity: 0.96; }\n```",
       "category": "Appearance",
       "permissions": [
         "STYLESHEETS",
@@ -293,10 +293,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "c2410f50636fb68b28e35db0e8d776eca41e50d8decb47e9af222bd428f560e4",
+      "sha256": "413692b1d50f466c5bfa552b7e7851e91b3bbbd63378a375a0a83864ccdf3d10",
       "source_path": "plugins/builtin/quick-css.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/quick-css/c2410f50636fb68b.js",
+      "bundle_path_or_url": "packages/quick-css/413692b1d50f466c.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -327,10 +327,10 @@
         "MESSAGE_ACK",
         "CHANNEL_CREATE"
       ],
-      "sha256": "5986d660d8c18855b78739d2155eafbc362acb7abbe3343d417de9f638c42d9c",
+      "sha256": "7dfa10eebff1e0913dd0325827dff0366134a748703b1b70ae326db9706363b3",
       "source_path": "plugins/builtin/read-all-notifications.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/read-all-notifications/5986d660d8c18855.js",
+      "bundle_path_or_url": "packages/read-all-notifications/7dfa10eebff1e091.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -362,10 +362,10 @@
         "RELATIONSHIP_REMOVE",
         "CHANNEL_DELETE"
       ],
-      "sha256": "e9da02860a0a6791ced5d05b38014a59e3c5099dbf6a32ce54e4ac3495121f12",
+      "sha256": "6af64b7cb685c5e7e4ddafa26e90e5dae9cd2270b3cdc556d6eb27daadbf3234",
       "source_path": "plugins/builtin/relationship-notifier.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/relationship-notifier/e9da02860a0a6791.js",
+      "bundle_path_or_url": "packages/relationship-notifier/6af64b7cb685c5e7.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -394,10 +394,10 @@
         "GUILD_MEMBER_UPDATE",
         "GUILD_ROLE_UPDATE"
       ],
-      "sha256": "9a72d7a6eb65e9caeb24a8a160408f010f09ae6dd948531232f7bedfee49d740",
+      "sha256": "ff72735dc6353f45dbd571b1f1d80dc1d4fa71bb6e2b8891a2c1adb3f1baf212",
       "source_path": "plugins/builtin/role-color-everywhere.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/role-color-everywhere/9a72d7a6eb65e9ca.js",
+      "bundle_path_or_url": "packages/role-color-everywhere/ff72735dc6353f45.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -420,10 +420,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "87b0dc491163ffbd71fadc0a198b4a4c12fe8e843bc53e8f51d2a68a7110128d",
+      "sha256": "736fb4887c82a65c0c5fd11399962ff0cb7feb8c975c59866cb4c1b3e189eb8b",
       "source_path": "plugins/builtin/send-timestamps.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/send-timestamps/87b0dc491163ffbd.js",
+      "bundle_path_or_url": "packages/send-timestamps/736fb4887c82a65c.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -442,10 +442,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "bb6e43fde4686f06506c0fb70a6480a35b86a00fc6763a9ff52c2c6093314f68",
+      "sha256": "f9522408e2216a1de17793af3303b5cc01b2f9f02ba5a5c2b1e3a06a816c2347",
       "source_path": "plugins/builtin/server-info.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/server-info/bb6e43fde4686f06.js",
+      "bundle_path_or_url": "packages/server-info/f9522408e2216a1d.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -473,10 +473,10 @@
       "subscribed_events": [
         "PRESENCE_UPDATE"
       ],
-      "sha256": "efe3f13f6cf16c79fedf0ccc4500afb65f8d9de87419d46bf146721a6166d82b",
+      "sha256": "50575dec100249c310389935b8e1087db6651c08e9b63ef9d5bfbf2cf21b2eaa",
       "source_path": "plugins/builtin/spotify-controls.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/spotify-controls/efe3f13f6cf16c79.js",
+      "bundle_path_or_url": "packages/spotify-controls/50575dec100249c3.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -500,10 +500,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "0bec55d6c953201aea87ac2f240e28f2b6e36e7191989651cd294d23165d640b",
+      "sha256": "a860df013718c284843e6965a95c8e436145c017a03cdf50194968d4f1482f5a",
       "source_path": "plugins/builtin/text-replace.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/text-replace/0bec55d6c953201a.js",
+      "bundle_path_or_url": "packages/text-replace/a860df013718c284.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -530,10 +530,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "5c757e087d604fe80a2e96dfbfcfa88bff894e4db9124913149f49648143944d",
+      "sha256": "feaadaf78d71483a715eafeeecccf7ef90001ed12f8b2ee4f7b95880d432328f",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/5c757e087d604fe8.js",
+      "bundle_path_or_url": "packages/translate/feaadaf78d71483a.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -555,10 +555,10 @@
         "TYPING_START",
         "MESSAGE_CREATE"
       ],
-      "sha256": "84caa43c858ffa184de3ded42a5e579759afbbc3e551c113bfaa575f60fe1823",
+      "sha256": "2ce26ca6661f3c8b099a844014aff5789f855605a3a9e91dcec640da568c2198",
       "source_path": "plugins/builtin/typing-indicator.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/typing-indicator/84caa43c858ffa18.js",
+      "bundle_path_or_url": "packages/typing-indicator/2ce26ca6661f3c8b.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -583,10 +583,10 @@
         "COMMANDS"
       ],
       "subscribed_events": [],
-      "sha256": "d8f5fc2b7fb7fa9154f445b0dcfdb7a947e7d2d9e1e2cc308dd09af25571be6f",
+      "sha256": "c81f3bfa72c89fda36003eba3231523536b54e7be24371188fae970d771f3cb2",
       "source_path": "plugins/builtin/view-raw.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/view-raw/d8f5fc2b7fb7fa91.js",
+      "bundle_path_or_url": "packages/view-raw/c81f3bfa72c89fda.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     }
