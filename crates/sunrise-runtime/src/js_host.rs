@@ -2695,7 +2695,9 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     .require(PluginPermission::KEYBINDS, "keybinds.unregisterAll")
                     .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().clear_keybinds = true;
+                    let mut pending = st.pending.lock();
+                    pending.keybinds.clear();
+                    pending.clear_keybinds = true;
                 } else {
                     let _ = st.bridge.unregister_plugin_keybinds(&st.plugin_id);
                 }

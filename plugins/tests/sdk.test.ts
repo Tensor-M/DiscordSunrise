@@ -397,4 +397,33 @@ describe("@sunrise/sdk", () => {
     expect(host.state.mountedSlots.has("message.time")).toBe(false);
     host.cleanup();
   });
+
+  test("a removed shortcut leaves the plugin's others alone", () => {
+    const host = createMockHost();
+    const pressed: string[] = [];
+    const press = () => {
+      for (const keybind of host.state.keybinds) host.fireUiEvent(keybind.handler_id);
+      return pressed.splice(0);
+    };
+    const plugin = definePlugin({
+      name: "Shortcuts",
+      id: "shortcuts",
+      description: "Has two shortcuts",
+      start(ctx) {
+        const offOne = ctx.keybinds.register(
+          { action_id: "one", label: "One", shortcut: "ctrl-shift-1" },
+          () => pressed.push("one"),
+        );
+        ctx.keybinds.register(
+          { action_id: "two", label: "Two", shortcut: "alt-f2" },
+          () => pressed.push("two"),
+        );
+        expect(press()).toEqual(["one", "two"]);
+        offOne();
+        expect(press()).toEqual(["two"]);
+      },
+    });
+    plugin.start();
+    host.cleanup();
+  });
 });

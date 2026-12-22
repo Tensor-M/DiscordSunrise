@@ -2316,6 +2316,89 @@ fn e2e_typed_commands_run_in_the_background_and_answer_with_a_notice() {
 }
 
 #[test]
+fn e2e_a_shortcut_runs_its_plugin_and_the_first_plugin_keeps_it() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::wndproc::intercept_queued_message_with_mods;
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    let load = |id: &str, shortcut: &str| {
+        let manifest = sunrise_abi::PluginManifest {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Has a shortcut".to_owned(),
+            authors: vec!["Sunrise".to_owned()],
+            entry: format!("{id}.js"),
+            builtin: false,
+            is_wasm: false,
+            permissions: sunrise_abi::PluginPermission::KEYBINDS,
+            subscribed_events: Vec::new(),
+        };
+        // Both use the same handler number, as plugins do.
+        let source = format!(
+            r#"globalThis.__sunrise_register({{
+                start(ctx) {{
+                    ctx.slots.onEvent(7, () => ctx.log("info", "pressed"));
+                    ctx.keybinds.register(JSON.stringify({{
+                        action_id: "go", plugin_id: "", label: "Go", shortcut: "{shortcut}",
+                        handler_id: 7
+                    }}));
+                }}
+            }});"#
+        );
+        let broker = sunrise_runtime::PermissionBroker::from_scopes(id, &["keybinds"]).unwrap();
+        session
+            .runtime()
+            .load_js_plugin_with_broker(manifest, broker, &source, &format!("{id}.js"))
+    };
+    let pressed_by = || {
+        let mut msg = MSG {
+            message: WM_KEYDOWN,
+            wParam: WPARAM(b'Q'.into()),
+            ..Default::default()
+        };
+        let before = session.bridge().plugin_logs().len();
+        let is_taken = intercept_queued_message_with_mods(&mut msg, true, true, false);
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        let logs = session.bridge().plugin_logs();
+        let ran: Vec<String> = logs[before..]
+            .iter()
+            .filter(|entry| entry.message == "pressed")
+            .map(|entry| entry.plugin_id.clone())
+            .collect();
+        assert_eq!(is_taken, !ran.is_empty());
+        ran
+    };
+
+    assert!(pressed_by().is_empty());
+    load("first", "ctrl-shift-q").expect("load first");
+    load("second", "Shift+Ctrl+Q").expect("load second");
+    assert_eq!(pressed_by(), ["first"]);
+    let warned = session.bridge().plugin_logs();
+    assert!(
+        warned
+            .iter()
+            .any(|entry| entry.plugin_id == "second" && entry.message.contains("belongs to first")),
+        "{warned:?}"
+    );
+
+    let _ = session.runtime().unload_plugin("first");
+    assert_eq!(pressed_by(), ["second"]);
+    let _ = session.runtime().unload_plugin("second");
+    assert!(pressed_by().is_empty());
+
+    let error = load("third", "q").expect_err("typing would trigger it").to_string();
+    assert!(error.contains("without ctrl or alt"), "{error}");
+}
+
+#[test]
 fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off() {
     let _guard = FULL_SESSION_LOCK.lock();
     use sunrise_gpui::native_settings::NativeSettingsAction;

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::store::Snowflake;
+use crate::ui::HandlerId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispatchPhase {
@@ -255,4 +256,7 @@ pub struct KeybindDef {
     pub plugin_id: String,
     pub label: String,
     pub shortcut: String,
+    /// Gets a click when the shortcut is pressed.
+    #[serde(default)]
+    pub handler_id: Option<HandlerId>,
 }

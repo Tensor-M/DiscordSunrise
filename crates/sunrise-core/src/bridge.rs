@@ -11,7 +11,7 @@ use sunrise_abi::{
     KeybindDef, LocatorTable, MemberRecord, MessageEdit, MessageRecord, MetaStore, ModalSpec,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
-    SettingOptionType, ShadowStoreReader, ShadowStoreStats, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
+    SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord,
@@ -28,6 +28,7 @@ use sunrise_gpui::dom_mutations::{
     GuiMutationRule as GpuiGuiMutationRule,
 };
 use sunrise_gpui::interaction::register_handler_owner;
+use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::slots::MapTemplateContext;
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
@@ -866,18 +867,54 @@ impl RestDispatcher for SunriseHostBridge {
     }
 }
 
+fn parse_shortcut(keybind: &KeybindDef) -> Result<Shortcut, BridgeError> {
+    keybind.shortcut.parse().map_err(|err| {
+        BridgeError::InvalidArgument(format!("shortcut \"{}\": {err}", keybind.shortcut))
+    })
+}
+
+/// Plugins built before shortcuts did anything have no handler. Discord keeps their keys.
+fn use_keybinds(keybinds: &[KeybindDef]) {
+    let keybinds = keybinds.iter().filter_map(|keybind| {
+        Some(Keybind {
+            plugin_id: keybind.plugin_id.clone(),
+            handler_id: keybind.handler_id?,
+            shortcut: parse_shortcut(keybind).ok()?,
+        })
+    });
+    set_keybinds(keybinds.collect());
+}
+
 impl ActionKeybindRegistry for SunriseHostBridge {
     fn register_keybind(&self, keybind: KeybindDef) -> Result<(), BridgeError> {
+        let shortcut = parse_shortcut(&keybind)?;
         let mut guard = self.keybinds.write();
-        guard.retain(|k| !(k.plugin_id == keybind.plugin_id && k.action_id == keybind.action_id));
-        guard.push(keybind);
+        let is_same = |k: &KeybindDef| {
+            k.plugin_id == keybind.plugin_id && k.action_id == keybind.action_id
+        };
+        let other = guard
+            .iter()
+            .take_while(|k| !is_same(k))
+            .find(|k| k.handler_id.is_some() && parse_shortcut(k).ok() == Some(shortcut));
+        if let Some(other) = other {
+            let message = format!(
+                "{} already belongs to {}, so it does nothing here",
+                keybind.shortcut, other.plugin_id
+            );
+            self.log_plugin(&keybind.plugin_id, "warn", &message);
+        }
+        match guard.iter().position(is_same) {
+            Some(at) => guard[at] = keybind,
+            None => guard.push(keybind),
+        }
+        use_keybinds(&guard);
         Ok(())
     }
 
     fn unregister_plugin_keybinds(&self, plugin_id: &str) -> Result<(), BridgeError> {
-        self.keybinds
-            .write()
-            .retain(|k| k.plugin_id != plugin_id);
+        let mut guard = self.keybinds.write();
+        guard.retain(|k| k.plugin_id != plugin_id);
+        use_keybinds(&guard);
         Ok(())
     }
 

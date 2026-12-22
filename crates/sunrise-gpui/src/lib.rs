@@ -8,6 +8,7 @@ pub mod drawer;
 pub mod error;
 pub mod fonts;
 pub mod interaction;
+pub mod keybinds;
 pub mod live_overlay;
 pub mod markdown;
 pub mod native_settings;

@@ -506,7 +506,7 @@ interface types {
 
 interface host {
     use types.{
-        snowflake, log-level, notice-level, ui-op, scroll-policy, intrinsic-size,
+        snowflake, handler-id, log-level, notice-level, ui-op, scroll-policy, intrinsic-size,
         template-def, rest-request, rest-response, user-snapshot,
         guild-snapshot, channel-snapshot, message-snapshot, command-def,
         gui-mutation-rule, chatbar-button-spec, context-menu-item-spec,
@@ -563,7 +563,8 @@ interface host {
     fetch-url: func(url: string, options-json: option<string>) -> result<string, string>;
     register-command: func(cmd: command-def) -> result<_, string>;
     unregister-commands: func() -> result<_, string>;
-    register-keybind: func(action-id: string, label: string, shortcut: string) -> result<_, string>;
+    /// `handler` gets a click when the shortcut is pressed, for example "ctrl-shift-q".
+    register-keybind: func(action-id: string, label: string, shortcut: string, handler: handler-id) -> result<_, string>;
     unregister-keybinds: func() -> result<_, string>;
     set-rpc-activity: func(activity-json: string) -> result<_, string>;
     clear-rpc-activity: func() -> result<_, string>;

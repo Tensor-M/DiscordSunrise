@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use sunrise_abi::HandlerId;
+use sunrise_abi::{HandlerId, Shortcut};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::{
@@ -39,6 +39,8 @@ pub const SUNRISE_CHATBAR_ANIM_TIMER_ID: usize = 0x5352_0002;
 const SUNRISE_TASK_TIMER_ID: usize = 0x5352_0003;
 pub const CHATBAR_ANIM_TIMER_INTERVAL_MS: u32 = 16;
 const MK_LBUTTON_FLAG: usize = 0x0001;
+/// A key code that no key has.
+const UNASSIGNED_KEY: usize = 0xE8;
 
 pub type FnPeekMessageW =
     unsafe extern "system" fn(*mut MSG, HWND, u32, u32, PEEK_MESSAGE_REMOVE_TYPE) -> BOOL;
@@ -1058,6 +1060,24 @@ pub fn intercept_queued_message_with_mods(
                 }
             }
             _ => {}
+        }
+    }
+
+    if !consumed && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let pressed = Shortcut {
+            ctrl,
+            shift,
+            alt,
+            key: msg.wParam.0 as u32,
+        };
+        let is_repeat = (msg.lParam.0 & (1isize << 30)) != 0;
+        if crate::keybinds::press(pressed, is_repeat) {
+            match msg.message {
+                // Windows opens the window's menu when Alt is released and no other key came.
+                WM_SYSKEYDOWN => msg.wParam = WPARAM(UNASSIGNED_KEY),
+                _ => msg.message = WM_NULL,
+            }
+            return true;
         }
     }
 

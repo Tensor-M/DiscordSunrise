@@ -360,3 +360,34 @@ fn endpoint_rules_and_chatbar_anchor_serde() {
     ));
     assert!(matches_endpoint_path_pattern("/**", "/users/@me"));
 }
+
+#[test]
+fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
+    let parse = |text: &str| text.parse::<Shortcut>();
+    let shortcut = |ctrl, shift, alt, key: u32| Shortcut {
+        ctrl,
+        shift,
+        alt,
+        key,
+    };
+    for text in ["ctrl-shift-q", "Shift+Ctrl+Q", "control - shift - q"] {
+        assert_eq!(parse(text), Ok(shortcut(true, true, false, 0x51)), "{text}");
+    }
+    assert_eq!(parse("alt-7"), Ok(shortcut(false, false, true, 0x37)));
+    assert_eq!(parse("ctrl-f"), Ok(shortcut(true, false, false, 0x46)));
+    assert_eq!(parse("ctrl-f1"), Ok(shortcut(true, false, false, 0x70)));
+    assert_eq!(parse("ctrl-alt-f24"), Ok(shortcut(true, false, true, 0x87)));
+
+    for text in ["", "ctrl", "ctrl-", "ctrl-f0", "ctrl-f25", "ctrl-\u{e9}", "ctrl-qq", "win-q", "q-ctrl"] {
+        assert_eq!(parse(text), Err(ShortcutError::UnknownKey), "{text}");
+    }
+    for text in ["q", "shift-q", "f5"] {
+        assert_eq!(parse(text), Err(ShortcutError::NoModifier), "{text}");
+    }
+    for text in ["ctrl-shift-s", "ctrl-shift-i", "ctrl-c", "ctrl-v", "alt-f4", "alt-shift-f4"] {
+        assert!(matches!(parse(text), Err(ShortcutError::Taken(_))), "{text}");
+    }
+    for text in ["ctrl-shift-f4", "ctrl-shift-c", "ctrl-alt-s"] {
+        assert!(parse(text).is_ok(), "{text}");
+    }
+}
