@@ -1,0 +1,594 @@
+{
+  "schema_version": 1,
+  "registry_name": "Sunrise Official Catalog",
+  "plugins": [
+    {
+      "id": "call-timer",
+      "name": "CallTimer",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Tracks how long you have been connected to a voice channel and renders a live duration pill.",
+      "readme_markdown": "# CallTimer\n\nTracks elapsed time inside the active voice channel and renders a compact pill in `user_area.panel`.\n\n## Features\n- Listens to `VOICE_STATE_UPDATE` events for the current user session.\n- Formats durations as `MM:SS` or `HH:MM:SS` with optional seconds toggle.\n- Exposes `/calltimer` to inspect the active call duration at any time.\n\n> Optionally posts a summary toast when disconnecting from a voice call.\n\n```text\n/calltimer -> 1:02:05\n```",
+      "category": "Utility",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "VOICE_STATE_UPDATE"
+      ],
+      "sha256": "a961f054b068b3fe254e12774ca113cbb794d0f0f11cf303282634f97a72484c",
+      "source_path": "plugins/builtin/call-timer.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/call-timer/a961f054b068b3fe.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "clear-urls",
+      "name": "ClearURLs",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        },
+        {
+          "name": "Tensor",
+          "role": "Contributor"
+        }
+      ],
+      "description": "Removes tracking query parameters from incoming and outgoing links.",
+      "readme_markdown": "# ClearURLs\n\nStrips known tracking query parameters from both incoming messages and outbound links before send.\n\n## Features\n- Cleans `utm_*`, `fbclid`, `gclid`, `si`, and custom user-defined parameters.\n- Works across gateway `MESSAGE_CREATE`/`MESSAGE_UPDATE` and outgoing `POST` payloads.\n- Preserves URL fragments (`#section`) and legitimate query arguments.\n\n> You can supply extra comma-separated tracking keys in plugin settings without restarting.\n\n```text\nquery?utm_source=x&id=42 -> query?id=42\n```",
+      "category": "Privacy",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "GATEWAY_MUTATE",
+        "REST_INTERCEPT",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_CREATE",
+        "MESSAGE_UPDATE"
+      ],
+      "sha256": "2caf843f1ef1ccae19473d93f430c47cab1954da83330857726d2b5435cb05d6",
+      "source_path": "plugins/builtin/clear-urls.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/clear-urls/2caf843f1ef1ccae.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "custom-rpc",
+      "name": "CustomRPC",
+      "version": "1.0.0",
+      "author": "",
+      "authors": [],
+      "description": "Publishes a customizable Rich Presence activity via the local Discord IPC bridge.",
+      "readme_markdown": "# CustomRPC\n\nPublishes a customizable Rich Presence activity through the local Discord IPC bridge.\n\n## Features\n- Configure activity title, details, state, activity type, and large image text.\n- Toggle custom status updates cleanly at runtime.\n- Clears presence cleanly when disabled or stopped.\n\n> Presence updates stay strictly scoped to the local Discord IPC socket.\n\n```text\n/rpc action:set details:\"Building plugins\" state:\"Online\"\n```",
+      "category": "Utility",
+      "permissions": [
+        "LOCAL_IPC",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "a7a0fc24a552d001e0b855fca1c243792c822e2a791b377c42cdec794d146cea",
+      "source_path": "plugins/builtin/custom-rpc.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/custom-rpc/a7a0fc24a552d001.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "member-count",
+      "name": "MemberCount",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Displays guild total, online, and active voice member counts in the header bar.",
+      "readme_markdown": "# MemberCount\n\nDisplays cached guild total, online, and active voice member counts in the header bar.\n\n## Features\n- Updates live on `GUILD_CREATE`, `GUILD_MEMBER_ADD`, and `PRESENCE_UPDATE`.\n- Mounts a lightweight summary chip into `headerbar.action`.\n- Toggle online and voice counters independently in plugin settings.\n\n> Uses the Shadow State Store cache so it incurs zero extra REST requests.\n\n```text\n/membercount -> 51 total, 2 online, 1 in voice\n```",
+      "category": "Utility",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "GUILD_CREATE",
+        "GUILD_UPDATE",
+        "GUILD_MEMBER_ADD",
+        "GUILD_MEMBER_REMOVE",
+        "PRESENCE_UPDATE",
+        "VOICE_STATE_UPDATE"
+      ],
+      "sha256": "2ec0b8a575e2e3a6902ee51249446fd1ed7ecd7488f83553adb4d887651f1b68",
+      "source_path": "plugins/builtin/member-count.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/member-count/2ec0b8a575e2e3a6.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "message-latency",
+      "name": "MessageLatency",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Displays message send latency beside timestamps using Path A2 templates with zero content mutation.",
+      "readme_markdown": "# MessageLatency\n\nShows send latency pills beside message timestamps whenever message ID and nonce deltas exceed a threshold.\n\n## Features\n- Uses Path A2 `message.time` template rendering with **zero** `message.content` mutation.\n- Computes exact millisecond deltas from Discord snowflake nonces.\n- Configurable threshold and bot-message filtering.\n\n> Zero DOM bloat: badges evaluate declaratively from `meta.latencyMs`.\n\n```text\nthresholdSec: 2 -> renders +3.4s pill beside timestamp\n```",
+      "category": "Chat",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "UI_SLOTS",
+        "STYLESHEETS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_CREATE"
+      ],
+      "sha256": "ce9c03e992fdccdf36585e346a0457e102be5a1cf15458bde904620495ee0ddd",
+      "source_path": "plugins/builtin/message-latency.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/message-latency/ce9c03e992fdccdf.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "message-logger",
+      "name": "MessageLogger",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Logs deleted and edited messages to persistent KV storage with collapsible diff cards and synthetic replay.",
+      "readme_markdown": "# MessageLogger\n\nRetains deleted and edited messages in local KV storage with collapsible revision cards.\n\n## Features\n- Intercepts `MESSAGE_DELETE` and `MESSAGE_UPDATE` events locally.\n- Renders expandable diff panels inside `message.accessory`.\n- Replays deleted entries synthetically without altering server state.\n\n> Data stays strictly on your machine inside the local `redb` KV namespace.\n\n```text\n/ml-stats -> 1 deleted, 1 edited cached locally\n```",
+      "category": "Privacy",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "GATEWAY_MUTATE",
+        "GATEWAY_REPLAY",
+        "REST_INTERCEPT",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STYLESHEETS",
+        "STORAGE_KV",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_CREATE",
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+        "MESSAGE_DELETE_BULK"
+      ],
+      "sha256": "15115321467c2d09cc018386ebb81437b0c252e624c0952d5ea7f0caa6e1d8d2",
+      "source_path": "plugins/builtin/message-logger.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/message-logger/15115321467c2d09.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "permissions-viewer",
+      "name": "PermissionsViewer",
+      "version": "1.0.0",
+      "author": "",
+      "authors": [],
+      "description": "Computes and displays effective guild member permissions from the Shadow State Store.",
+      "readme_markdown": "# PermissionsViewer\n\nComputes effective Discord guild permissions for any cached member from role bitfields.\n\n## Features\n- Handles `@everyone`, hoisted/stacked roles, and guild owner overrides.\n- Reads directly from the local Shadow State Store with zero network polling.\n- Formats readable flag lists via the `/permissions` command.\n\n> Useful for server moderators verifying channel access without opening Server Settings.\n\n```text\n/permissions guild_id:300 user_id:99\n```",
+      "category": "Utility",
+      "permissions": [
+        "STORE_READ",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "23392027845ba9eb2abde06c521d50d0e36899f525e4465be731737f5063e9a6",
+      "source_path": "plugins/builtin/permissions-viewer.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/permissions-viewer/23392027845ba9eb.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "platform-indicators",
+      "name": "PlatformIndicators",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows desktop, mobile, and web online status indicators next to users.",
+      "readme_markdown": "# PlatformIndicators\n\nDisplays desktop, mobile, and web online status indicators next to users in member lists and profiles.\n\n## Features\n- Parses `client_status` maps from live `PRESENCE_UPDATE` payloads.\n- Mounts compact platform badges inside `member_list.decorator`.\n- Toggle profile badge mirroring directly from plugin settings.\n\n> Indicators clear automatically when a user disconnects from a platform.\n\n```text\n{ desktop: \"online\", mobile: \"dnd\" } -> D M\n```",
+      "category": "Appearance",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [
+        "PRESENCE_UPDATE"
+      ],
+      "sha256": "778568e1fa95182586473da699707c6ebf311c94efe3c5ac7be706f68c237c5d",
+      "source_path": "plugins/builtin/platform-indicators.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/platform-indicators/778568e1fa951825.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "pronoun-db",
+      "name": "PronounDB",
+      "version": "1.0.0",
+      "author": "Community Port",
+      "authors": [
+        {
+          "name": "Community Port",
+          "role": "Author"
+        }
+      ],
+      "description": "Displays user pronouns beside usernames and on profiles using cached PronounDB lookups.",
+      "readme_markdown": "# PronounDB\n\nDisplays user pronouns beside usernames and on profiles using cached PronounDB lookups.\n\n## Features\n- Resolves English pronoun sets (`she/her`, `they/them`, `she/they`, etc.).\n- Caches responses in local plugin KV storage to minimize external requests.\n- Renders badges declaratively inside `username.badges`.\n\n> Configure a custom lookup endpoint in plugin settings if self-hosting.\n\n```text\n{ en: [\"she\", \"they\"] } -> she/they\n```",
+      "category": "Chat",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "EXTERNAL_FETCH",
+        "UI_SLOTS",
+        "STORAGE_KV"
+      ],
+      "subscribed_events": [
+        "MESSAGE_CREATE"
+      ],
+      "sha256": "63dd5096154c173fc9be50c421e26b1a65352893800e8717220f3761cca4bdc1",
+      "source_path": "plugins/builtin/pronoun-db.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/pronoun-db/63dd5096154c173f.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "quick-css",
+      "name": "QuickCSS",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Manages a live user-layer SunriseSS stylesheet with hot-reload and a Studio trigger.",
+      "readme_markdown": "# QuickCSS\n\nManages a live user-layer SunriseSS stylesheet with instant hot-reload and a Studio trigger keybind.\n\n## Features\n- Injects CSS at user layer precedence (`layer: 2`) for safe overrides.\n- Persists stylesheet edits across restarts using local KV storage.\n- Registers `/quickcss` commands (`set`, `toggle`, `clear`, `studio`).\n\n> Removing or disabling QuickCSS unloads `quick-css.user` cleanly with zero residual styles.\n\n```css\nview(chat) { opacity: 0.96; }\n```",
+      "category": "Appearance",
+      "permissions": [
+        "STYLESHEETS",
+        "STORAGE_KV",
+        "UI_SLOTS",
+        "KEYBINDS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "c2410f50636fb68b28e35db0e8d776eca41e50d8decb47e9af222bd428f560e4",
+      "source_path": "plugins/builtin/quick-css.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/quick-css/c2410f50636fb68b.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "read-all-notifications",
+      "name": "ReadAllNotificationsButton",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Adds a server list button and slash command to acknowledge unread channels through the token-blind REST bridge.",
+      "readme_markdown": "# ReadAllNotificationsButton\n\nAdds a server list action and `/readall` command to acknowledge unread channels cleanly.\n\n## Features\n- Reads unread `last_message_id` cursors from the local Shadow State Store.\n- Sends token-blind `/channels/*/messages/*/ack` POSTs through the host bridge.\n- Optionally skips or includes unread DM channels.\n\n> Authorization headers are never exposed to plugin code.\n\n```text\nPOST /channels/200/messages/999/ack\n```",
+      "category": "Utility",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "REST_SEND",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "READY",
+        "MESSAGE_CREATE",
+        "MESSAGE_ACK",
+        "CHANNEL_CREATE"
+      ],
+      "sha256": "5986d660d8c18855b78739d2155eafbc362acb7abbe3343d417de9f638c42d9c",
+      "source_path": "plugins/builtin/read-all-notifications.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/read-all-notifications/5986d660d8c18855.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "relationship-notifier",
+      "name": "RelationshipNotifier",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Tracks friends, guilds, and group DMs to alert you when relationships or servers are removed.",
+      "readme_markdown": "# RelationshipNotifier\n\nTracks friends, guilds, and group DMs to alert you when relationships or servers disappear.\n\n## Features\n- Compares `RELATIONSHIP_REMOVE`, `GUILD_DELETE`, and `CHANNEL_DELETE` events.\n- Ignores transient guild outages (`unavailable: true`) to prevent false alerts.\n- Stores recent removal history readable via `/relhistory`.\n\n> All relationship snapshots stay local to your device.\n\n```text\n/relhistory -> lists recent removals with timestamps\n```",
+      "category": "Privacy",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "STORAGE_KV",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "READY",
+        "GUILD_CREATE",
+        "GUILD_DELETE",
+        "RELATIONSHIP_ADD",
+        "RELATIONSHIP_REMOVE",
+        "CHANNEL_DELETE"
+      ],
+      "sha256": "e9da02860a0a6791ced5d05b38014a59e3c5099dbf6a32ce54e4ac3495121f12",
+      "source_path": "plugins/builtin/relationship-notifier.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/relationship-notifier/e9da02860a0a6791.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "role-color-everywhere",
+      "name": "RoleColorEverywhere",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Applies each member's highest role color to author headers and member list decorators.",
+      "readme_markdown": "# RoleColorEverywhere\n\nApplies each member's highest colored role to message author headers and member list decorators.\n\n## Features\n- Resolves highest-positioned non-zero role color from cached guild role maps.\n- Populates `meta.roleColor` for declarative Path A2 templates.\n- Toggle author headers and member list decoration separately.\n\n> Handles partial guild hydration gracefully until full role data arrives.\n\n```text\n0x5865f2 -> #5865f2\n```",
+      "category": "Appearance",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STYLESHEETS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_CREATE",
+        "GUILD_MEMBER_UPDATE",
+        "GUILD_ROLE_UPDATE"
+      ],
+      "sha256": "9a72d7a6eb65e9caeb24a8a160408f010f09ae6dd948531232f7bedfee49d740",
+      "source_path": "plugins/builtin/role-color-everywhere.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/role-color-everywhere/9a72d7a6eb65e9ca.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "send-timestamps",
+      "name": "SendTimestamps",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Converts relative or natural timestamps into Discord <t:unix:style> tags via /timestamp or {{ts:...}} syntax.",
+      "readme_markdown": "# SendTimestamps\n\nConverts relative expressions and inline tokens into native Discord `<t:unix:style>` tags.\n\n## Features\n- Supports inline syntax like `{{ts:in 10m:R}}` and `{{ts:unix:1700000000:F}}`.\n- Exposes `/timestamp` slash command with customizable default style flag.\n- Expands tokens automatically on outbound message requests.\n\n> Default timestamp format (`R`, `f`, `F`, `t`, `T`, `d`, `D`) is configurable in settings.\n\n```text\nmeet {{ts:unix:1700000000:F}} -> meet <t:1700000000:F>\n```",
+      "category": "Chat",
+      "permissions": [
+        "REST_INTERCEPT",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "87b0dc491163ffbd71fadc0a198b4a4c12fe8e843bc53e8f51d2a68a7110128d",
+      "source_path": "plugins/builtin/send-timestamps.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/send-timestamps/87b0dc491163ffbd.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "server-info",
+      "name": "ServerInfo",
+      "version": "1.0.0",
+      "author": "",
+      "authors": [],
+      "description": "Displays detailed guild metadata, features, creation date, owner, and role counts.",
+      "readme_markdown": "# ServerInfo\n\nRenders a concise summary card showing guild metadata, features, creation date, owner, and role count.\n\n## Features\n- Reads directly from cached `GuildRecord` state with zero extra API calls.\n- Derives exact server creation date from the guild snowflake ID.\n- Accessible via `/serverinfo` inside any guild.\n\n> Ideal for quickly checking guild features and owner IDs.\n\n```text\n/serverinfo guild_id:300\n```",
+      "category": "Utility",
+      "permissions": [
+        "STORE_READ",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "bb6e43fde4686f06506c0fb70a6480a35b86a00fc6763a9ff52c2c6093314f68",
+      "source_path": "plugins/builtin/server-info.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/server-info/bb6e43fde4686f06.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "spotify-controls",
+      "name": "SpotifyControls",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows the active Spotify track and compact playback controls inside the user area panel.",
+      "readme_markdown": "# SpotifyControls\n\nDisplays the active Spotify track inside `user_area.panel` with compact playback controls.\n\n## Features\n- Tracks active Spotify listening activity from `PRESENCE_UPDATE`.\n- Renders previous, play/pause, and next buttons cleanly beside your user panel.\n- Stores optional user-supplied OAuth token strictly inside the OS secret vault.\n\n> Works read-only for track display even without configuring a Connect token.\n\n```text\nuser_area.panel -> [<<] [||] [>>] Daybreak - Artist X\n```",
+      "category": "Utility",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STORAGE_SECRETS",
+        "EXTERNAL_FETCH"
+      ],
+      "subscribed_events": [
+        "PRESENCE_UPDATE"
+      ],
+      "sha256": "efe3f13f6cf16c79fedf0ccc4500afb65f8d9de87419d46bf146721a6166d82b",
+      "source_path": "plugins/builtin/spotify-controls.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/spotify-controls/efe3f13f6cf16c79.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "text-replace",
+      "name": "TextReplace",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Applies configurable literal or regex text replacements to outgoing messages while skipping code blocks.",
+      "readme_markdown": "# TextReplace\n\nApplies configurable literal or regex text replacements to outgoing messages before dispatch.\n\n## Features\n- Supports literal, regex, and case-sensitive replacement rules.\n- Preserves triple-backtick fenced code blocks automatically.\n- Persists rules locally and exposes `/textreplace` management.\n\n> Test regex patterns carefully before enabling global rules.\n\n```text\nhi :shrug: -> hi ¯\\_(ツ)_/¯\n```",
+      "category": "Chat",
+      "permissions": [
+        "REST_INTERCEPT",
+        "STORAGE_KV",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "0bec55d6c953201aea87ac2f240e28f2b6e36e7191989651cd294d23165d640b",
+      "source_path": "plugins/builtin/text-replace.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/text-replace/0bec55d6c953201a.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "translate",
+      "name": "Translate",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Translates messages on demand using a configurable external translation service and vault-stored API key.",
+      "readme_markdown": "# Translate\n\nTranslates messages on demand using a configurable translation endpoint and vault-backed API key.\n\n## Features\n- Stores optional API keys strictly in OS credential storage (`STORAGE_SECRETS`).\n- Caches completed translations locally to avoid repeat requests.\n- Renders inline translation cards inside `message.accessory`.\n\n> Supports any JSON endpoint accepting `{ q, source, target }` payloads.\n\n```text\n/translate message_id:7001 target:en\n```",
+      "category": "Utility",
+      "permissions": [
+        "EXTERNAL_FETCH",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STORAGE_KV",
+        "STORAGE_SECRETS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "5c757e087d604fe80a2e96dfbfcfa88bff894e4db9124913149f49648143944d",
+      "source_path": "plugins/builtin/translate.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/translate/5c757e087d604fe8.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "typing-indicator",
+      "name": "TypingIndicator",
+      "version": "1.0.0",
+      "author": "",
+      "authors": [],
+      "description": "Displays live typing indicators on channel list rows using TYPING_START events.",
+      "readme_markdown": "# TypingIndicator\n\nShows live typing badges directly on channel list rows when other members start typing.\n\n## Features\n- Subscribes to `TYPING_START` and clears immediately on `MESSAGE_CREATE`.\n- Summarizes multiple typers cleanly beyond a configurable threshold.\n- Option to hide your own typing indicator from channel rows.\n\n> Mounts lightweight badges inside `channel_list.decorator`.\n\n```text\n#general [Maya typing]\n```",
+      "category": "Chat",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [
+        "TYPING_START",
+        "MESSAGE_CREATE"
+      ],
+      "sha256": "84caa43c858ffa184de3ded42a5e579759afbbc3e551c113bfaa575f60fe1823",
+      "source_path": "plugins/builtin/typing-indicator.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/typing-indicator/84caa43c858ffa18.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "view-raw",
+      "name": "ViewRaw",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Inspect raw JSON payloads for messages, users, channels, and guilds with REST fallback.",
+      "readme_markdown": "# ViewRaw\n\nInspect raw JSON payloads for messages, users, channels, and guilds with local cache and REST fallback.\n\n## Features\n- Queries the Shadow State Store first for instant payload inspection.\n- Falls back to token-blind REST reads when an entity is not yet cached.\n- Formats syntax-indented JSON inside a `CodeBlock` accessory card.\n\n> Indentation width is configurable via plugin settings.\n\n```text\n/viewraw type:message id:8888\n```",
+      "category": "Utility",
+      "permissions": [
+        "STORE_READ",
+        "REST_SEND",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [],
+      "sha256": "d8f5fc2b7fb7fa9154f445b0dcfdb7a947e7d2d9e1e2cc308dd09af25571be6f",
+      "source_path": "plugins/builtin/view-raw.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/view-raw/d8f5fc2b7fb7fa91.js",
+      "assets": [],
+      "min_sunrise_version": "0.1.0"
+    }
+  ]
+}
