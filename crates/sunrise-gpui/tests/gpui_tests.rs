@@ -1376,6 +1376,83 @@ fn live_overlay_host_real_d3d11_composition_render_and_close_clear() {
 }
 
 #[test]
+fn plugin_shortcuts_run_before_discord_gets_the_keys() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::interaction::register_owned_ui_event_sink;
+    use sunrise_gpui::keybinds::{Keybind, set_keybinds};
+    use sunrise_gpui::wndproc::{
+        global_input_router, intercept_queued_message_with_mods, register_global_input_router,
+    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_SYSKEYDOWN,
+    };
+
+    let router = global_input_router().unwrap_or_else(|| {
+        let r = Arc::new(Mutex::new(InputRouter::new()));
+        register_global_input_router(r.clone());
+        r
+    });
+    *router.lock() = InputRouter::new();
+
+    let keybind = |plugin_id: &str, shortcut: &str| Keybind {
+        plugin_id: plugin_id.to_owned(),
+        handler_id: 7,
+        shortcut: shortcut.parse().unwrap(),
+    };
+    set_keybinds(vec![
+        keybind("shortcut-first", "ctrl-shift-q"),
+        keybind("shortcut-second", "ctrl-shift-q"),
+        keybind("shortcut-second", "alt-q"),
+    ]);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let sink = ran.clone();
+    register_owned_ui_event_sink(move |event| {
+        if event.plugin_id.starts_with("shortcut-") {
+            sink.lock().push((event.plugin_id, event.handler_id));
+        }
+    });
+
+    // What Discord gets, and who ran.
+    let press = |message: u32, key: u8, is_repeat: bool, (ctrl, shift, alt): (bool, bool, bool)| {
+        let mut msg = MSG {
+            message,
+            wParam: WPARAM(key.into()),
+            lParam: LPARAM(isize::from(is_repeat) << 30),
+            ..Default::default()
+        };
+        intercept_queued_message_with_mods(&mut msg, ctrl, shift, alt);
+        let ran = std::mem::take(&mut *ran.lock());
+        ((msg.message, msg.wParam.0), ran)
+    };
+    let first = ("shortcut-first".to_owned(), 7);
+    let second = ("shortcut-second".to_owned(), 7);
+    let q = usize::from(b'Q');
+    let ctrl_shift = (true, true, false);
+    let alt = (false, false, true);
+
+    assert_eq!(press(WM_KEYDOWN, b'Q', false, ctrl_shift), ((WM_NULL, q), vec![first]));
+    assert_eq!(press(WM_KEYDOWN, b'Q', true, ctrl_shift), ((WM_NULL, q), vec![]));
+    // Windows has to see that Alt was not pressed alone.
+    assert_eq!(press(WM_SYSKEYDOWN, b'Q', false, alt), ((WM_SYSKEYDOWN, 0xE8), vec![second]));
+
+    for (message, key, mods) in [
+        (WM_KEYDOWN, b'Q', (false, false, false)),
+        (WM_KEYDOWN, b'Q', (true, false, false)),
+        (WM_KEYDOWN, b'Q', (true, true, true)),
+        (WM_KEYDOWN, b'W', ctrl_shift),
+        (WM_KEYUP, b'Q', ctrl_shift),
+        (WM_CHAR, b'Q', ctrl_shift),
+    ] {
+        assert_eq!(press(message, key, false, mods), ((message, key.into()), vec![]));
+    }
+
+    set_keybinds(Vec::new());
+    assert_eq!(press(WM_KEYDOWN, b'Q', false, ctrl_shift), ((WM_KEYDOWN, q), vec![]));
+}
+
+#[test]
 fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use parking_lot::Mutex;

@@ -337,11 +337,27 @@ export interface CommandResult {
   send_content: string | null;
 }
 
+type ShortcutModifiers = "ctrl" | "alt" | "ctrl-shift" | "ctrl-alt" | "alt-shift" | "ctrl-alt-shift";
+type ShortcutLetter =
+  | "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m"
+  | "n" | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z";
+type ShortcutDigit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
+type ShortcutFunctionKey = `f${"1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | `1${ShortcutDigit}` | "20" | "21" | "22" | "23" | "24"}`;
+
+/** Keys that Sunrise, text fields and Windows need themselves are left out. */
+export type Shortcut = Exclude<
+  `${ShortcutModifiers}-${ShortcutLetter | ShortcutDigit | ShortcutFunctionKey}`,
+  | "ctrl-shift-s" | "ctrl-shift-i"
+  | "ctrl-a" | "ctrl-c" | "ctrl-v" | "ctrl-x" | "ctrl-y" | "ctrl-z"
+  | "alt-f4" | "alt-shift-f4"
+>;
+
 export interface KeybindDef {
   action_id: string;
   plugin_id: string;
   label: string;
-  shortcut: string;
+  shortcut: Shortcut;
+  handler_id: HandlerId;
 }
 
 export interface UserRecord {

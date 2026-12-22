@@ -184,7 +184,11 @@ export interface CommandsClient {
 }
 
 export interface KeybindsClient {
-  register(def: Omit<KeybindDef, "plugin_id"> & { plugin_id?: string }): () => void;
+  /**
+   * `onPress` runs instead of what Discord would do with the keys, wherever in Discord they are pressed.
+   * If several plugins want the same shortcut, the one that registered it first has it.
+   */
+  register(def: Pick<KeybindDef, "action_id" | "label" | "shortcut">, onPress: () => void): () => void;
   unregisterAll(): void;
 }
 
@@ -819,19 +823,30 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     unregisterAll: () => resolveHost().commands.unregisterAll(),
   };
 
+  const registeredKeybinds = new Map<string, KeybindDef>();
   const keybinds: KeybindsClient = {
-    register(def) {
+    register(def, onPress) {
       const host = resolveHost();
       const full: KeybindDef = {
         action_id: def.action_id,
-        plugin_id: def.plugin_id ?? pluginIdOf(),
+        plugin_id: pluginIdOf(),
         label: def.label,
         shortcut: def.shortcut,
+        handler_id: bindClick(host, () => onPress()),
       };
       host.keybinds.register(JSON.stringify(full));
-      return () => host.keybinds.unregisterAll();
+      registeredKeybinds.set(full.action_id, full);
+      return () => {
+        if (registeredKeybinds.get(full.action_id) !== full) return;
+        registeredKeybinds.delete(full.action_id);
+        host.keybinds.unregisterAll();
+        for (const other of registeredKeybinds.values()) host.keybinds.register(JSON.stringify(other));
+      };
     },
-    unregisterAll: () => resolveHost().keybinds.unregisterAll(),
+    unregisterAll() {
+      registeredKeybinds.clear();
+      resolveHost().keybinds.unregisterAll();
+    },
   };
 
   const rpc: RpcClient = {

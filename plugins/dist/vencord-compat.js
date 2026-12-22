@@ -1056,19 +1056,32 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     unregisterAll: () => resolveHost().commands.unregisterAll()
   };
+  const registeredKeybinds = new Map;
   const keybinds = {
-    register(def) {
+    register(def, onPress) {
       const host = resolveHost();
       const full = {
         action_id: def.action_id,
-        plugin_id: def.plugin_id ?? pluginIdOf(),
+        plugin_id: pluginIdOf(),
         label: def.label,
-        shortcut: def.shortcut
+        shortcut: def.shortcut,
+        handler_id: bindClick(host, () => onPress())
       };
       host.keybinds.register(JSON.stringify(full));
-      return () => host.keybinds.unregisterAll();
+      registeredKeybinds.set(full.action_id, full);
+      return () => {
+        if (registeredKeybinds.get(full.action_id) !== full)
+          return;
+        registeredKeybinds.delete(full.action_id);
+        host.keybinds.unregisterAll();
+        for (const other of registeredKeybinds.values())
+          host.keybinds.register(JSON.stringify(other));
+      };
     },
-    unregisterAll: () => resolveHost().keybinds.unregisterAll()
+    unregisterAll() {
+      registeredKeybinds.clear();
+      resolveHost().keybinds.unregisterAll();
+    }
   };
   const rpc = {
     setActivity: (activity) => resolveHost().rpc.setActivity(JSON.stringify(activity)),

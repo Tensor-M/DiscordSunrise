@@ -789,6 +789,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         action_id: String,
         label: String,
         shortcut: String,
+        handler: u32,
     ) -> Result<(), String> {
         self.broker
             .require(PluginPermission::KEYBINDS, "register-keybind")
@@ -799,6 +800,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 plugin_id: self.plugin_id.clone(),
                 label,
                 shortcut,
+                handler_id: Some(handler),
             })
             .map_err(|e| e.to_string())
     }

@@ -18,11 +18,12 @@ export const settings = definePluginSettings({
 const QUICK_CSS_ID = "quick-css.user";
 const SOURCE_KEY = "quickcss:source";
 const ENABLED_KEY = "quickcss:enabled";
+const STUDIO_ID = "quick-css-studio";
 
 export default definePlugin({
   id: "quick-css",
   name: "QuickCSS",
-  version: "1.0.0",
+  version: "1.1.0",
   description: "Manages a live user-layer SunriseSS stylesheet with hot-reload and a Studio trigger.",
   authors: ["Sunrise"],
   permissions: ["STYLESHEETS", "STORAGE_KV", "UI_SLOTS", "KEYBINDS", "COMMANDS"],
@@ -41,15 +42,16 @@ export default definePlugin({
     };
     applySheet();
 
+    // Dialogs are part of Sunrise's page, so that is where it can be seen.
     const openStudio = () => {
-      ctx.slots.mount(
-        "settings.page",
-        "0",
-        ui.column(
-          { classes: ["quick-css-studio"], style: { gap: 8, padding: 10, radius: 8, bg: "#181b24" } },
+      ctx.gui.openModal({
+        id: STUDIO_ID,
+        title: "QuickCSS Studio",
+        body: ui.column(
+          { style: { gap: 8 } },
           ui.row(
             { style: { gap: 8 } },
-            ui.text("QuickCSS Studio", { style: { fg: "#f2f4f8", font_size: 15, font_weight: 700 } }),
+            ui.text("Use this stylesheet"),
             ui.toggle(settings.store.enabled, {
               onChange: (event) => {
                 if (typeof event === "object" && "Toggle" in event) {
@@ -62,16 +64,18 @@ export default definePlugin({
           ),
           ui.codeBlock("css", settings.store.css),
         ),
-        { intrinsicSize: { min_height: 160 }, scrollPolicy: "Reserve" },
-      );
-      ctx.notices.info("Opened QuickCSS Studio.", 2000);
+      });
+      return "QuickCSS Studio is open on Sunrise's page in Discord's settings.";
     };
 
-    const offKeybind = ctx.keybinds.register({
-      action_id: "sunrise.quick_css.open_studio",
-      label: "Open QuickCSS Studio",
-      shortcut: "ctrl-shift-q",
-    });
+    const offKeybind = ctx.keybinds.register(
+      {
+        action_id: "sunrise.quick_css.open_studio",
+        label: "Open QuickCSS Studio",
+        shortcut: "ctrl-shift-q",
+      },
+      () => ctx.notices.info(openStudio(), 4000),
+    );
 
     const offCmd = ctx.commands.register(
       {
@@ -104,8 +108,7 @@ export default definePlugin({
           applySheet();
           return { ok: true, reply_text: "QuickCSS cleared.", send_content: null };
         }
-        openStudio();
-        return { ok: true, reply_text: "QuickCSS Studio opened.", send_content: null };
+        return { ok: true, reply_text: openStudio(), send_content: null };
       },
     );
 
@@ -113,7 +116,7 @@ export default definePlugin({
       offKeybind();
       offCmd();
       ctx.styles.remove(QUICK_CSS_ID);
-      ctx.slots.unmount("settings.page");
+      ctx.gui.closeModal(STUDIO_ID);
     };
   },
 

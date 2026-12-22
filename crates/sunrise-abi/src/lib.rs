@@ -4,6 +4,7 @@ pub mod css;
 pub mod locators;
 pub mod proto;
 pub mod sandbox;
+pub mod shortcut;
 pub mod store;
 pub mod ui;
 pub mod watchdog;
@@ -74,6 +75,7 @@ pub use sandbox::{
     SandboxGuardEvent, SandboxPaths, build_sandbox_args, is_blocked_registry_subkey,
     is_path_inside, is_sandbox_isolated,
 };
+pub use shortcut::{Shortcut, ShortcutError};
 pub use store::{
     ActivityRecord, ChannelRecord, GuildRecord, HydrationLevel, MemberRecord, MessageEdit,
     MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,

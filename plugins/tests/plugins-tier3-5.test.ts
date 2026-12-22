@@ -91,10 +91,18 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     expect(host.state.styles.get("quick-css.user")?.source).toContain("opacity: 0.95");
     host.runCommand("quickcss", { action: "toggle" });
     expect(host.state.styles.get("quick-css.user")?.enabled).toBe(false);
-    host.runCommand("quickcss", { action: "studio" });
-    expect(host.state.mountedSlots.has("settings.page")).toBe(true);
+    expect(host.runCommand("quickcss", { action: "studio" }).ok).toBe(true);
+    expect(host.state.modals.has("quick-css-studio")).toBe(true);
+    host.state.modals.clear();
+    const [studio] = host.state.keybinds;
+    expect(studio!.shortcut).toBe("ctrl-shift-q");
+    host.fireUiEvent(studio!.handler_id);
+    expect(host.state.modals.has("quick-css-studio")).toBe(true);
+    expect(host.state.notices.length).toBe(1);
     quickCss.stop();
     expect(host.state.styles.has("quick-css.user")).toBe(false);
+    expect(host.state.modals.size).toBe(0);
+    expect(host.state.keybinds.length).toBe(0);
     host.cleanup();
   });
 

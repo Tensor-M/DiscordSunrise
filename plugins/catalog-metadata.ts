@@ -241,6 +241,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "- Injects CSS at user layer precedence (`layer: 2`) for safe overrides.",
       "- Persists stylesheet edits across restarts using local KV storage.",
       "- Registers `/quickcss` commands (`set`, `toggle`, `clear`, `studio`).",
+      "- Opens the Studio on Sunrise's settings page with Ctrl+Shift+Q.",
       "",
       "> Removing or disabling QuickCSS unloads `quick-css.user` cleanly with zero residual styles.",
       "",
