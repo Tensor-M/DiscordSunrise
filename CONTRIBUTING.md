@@ -58,7 +58,7 @@ bun run check
 
 This checks and builds your plugin, then starts and stops it once. It cannot find everything, so try the plugin in Discord too.
 
-Plugins do not run in a browser. `window`, `fetch`, `console`, `Intl` and timers do not exist, and nothing after an `await` or in a `.then()` runs. What there is instead is in [`plugins/sdk/host.ts`](plugins/sdk/host.ts). A few things in there have no effect in Discord yet: slash commands, keyboard shortcuts and items in context menus. `ctx.rest.send` sends requests without the user's login, so it only reaches what everyone can see.
+Plugins do not run in a browser. `window`, `fetch`, `console`, `Intl` and timers do not exist, and nothing after an `await` or in a `.then()` runs. What there is instead is in [`plugins/sdk/host.ts`](plugins/sdk/host.ts). Slash commands from `ctx.commands.register` run when someone sends them in Discord's message box, and Discord lists them with its own. If Discord has a command with the same name, Discord's runs. Keyboard shortcuts and items in context menus have no effect in Discord yet. `ctx.rest.send` sends requests without the user's login, so it only reaches what everyone can see.
 
 To see the plugin in Discord, [build Sunrise](README.md#build) once. Then close Discord and start it with the Marketplace you just built:
 

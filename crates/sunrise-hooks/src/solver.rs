@@ -16,9 +16,12 @@ use sunrise_abi::{
     OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
-    OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID, OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
+    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
+    OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
-    RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
+    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -45,6 +48,7 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
 };
 
+use crate::chat_commands::{find_command_table, solve_chat_submit, solve_command_list};
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::pe::{PeImage, RuntimeFunction};
@@ -894,6 +898,32 @@ pub fn resolve_binary_with_report(
         }
     }
 
+    if let Some(commands) = find_command_table(&pe) {
+        if let Some(rva) = solve_command_list(&pe, commands) {
+            table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
+        }
+        if let Some(chat) = solve_chat_submit(&pe, commands) {
+            for (key, rva) in [
+                (RVA_CHAT_SUBMIT, chat.submit),
+                (RVA_CHAT_PLAN, chat.plan),
+                (RVA_CHAT_PLAN_DROP, chat.plan_drop),
+                (RVA_CHAT_ENTER, chat.enter.rva),
+                (RVA_APP_ENTITY, chat.entity),
+            ] {
+                table.rvas.insert(key.to_owned(), rva as u64);
+            }
+            for (key, off) in [
+                (OFF_APP_ENTITIES, chat.entities_off),
+                (OFF_CHAT_BOX, chat.box_off),
+                (OFF_CHAT_BOX_TEXT, chat.text_off),
+                (OFF_CHAT_ENTER_PICKS, chat.enter.picks_off),
+                (OFF_CHAT_LIST_ROW, chat.enter.row_off),
+            ] {
+                table.struct_offsets.insert(key.to_owned(), off);
+            }
+        }
+    }
+
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
     if let Some(theme_upd) = mana_theme_update {
@@ -1247,6 +1277,34 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if table.rva(RVA_MANA_ICON).is_some() || table.rva(RVA_MANA_ICON_INTO_ANY).is_some() {
         caps |= SunriseCaps::MANA_ICON;
     }
+    if [
+        RVA_CHAT_SUBMIT,
+        RVA_CHAT_PLAN,
+        RVA_CHAT_PLAN_DROP,
+        RVA_CHAT_ENTER,
+        RVA_APP_ENTITY,
+        RVA_APP_FINISH_UPDATE,
+        RVA_APP_BORROW_DROP,
+    ]
+    .iter()
+    .all(|key| table.rva(key).is_some())
+        && [
+            OFF_APP_ENTITIES,
+            OFF_CHAT_BOX,
+            OFF_CHAT_BOX_TEXT,
+            OFF_CHAT_ENTER_PICKS,
+            OFF_CHAT_LIST_ROW,
+        ]
+        .iter()
+        .all(|key| table.offset(key).is_some())
+        && table.offset(OFF_APP_PENDING_UPDATES).is_some()
+        && caps.contains(SunriseCaps::INVALIDATOR_PACING)
+    {
+        caps |= SunriseCaps::CHAT_COMMANDS;
+        if table.rva(RVA_COMMAND_LIST).is_some() {
+            caps |= SunriseCaps::COMMAND_LIST;
+        }
+    }
     caps
 }
 
@@ -1428,7 +1486,7 @@ fn sample_heavy_hitters(pe: &PeImage) -> Vec<(u32, u32)> {
     ranked
 }
 
-fn find_direct_callers_batch(pe: &PeImage, targets: &[u32]) -> FxHashMap<u32, Vec<u32>> {
+pub(crate) fn find_direct_callers_batch(pe: &PeImage, targets: &[u32]) -> FxHashMap<u32, Vec<u32>> {
     let mut result: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     if targets.is_empty() {
         return result;
@@ -1489,13 +1547,14 @@ fn find_direct_callers_batch(pe: &PeImage, targets: &[u32]) -> FxHashMap<u32, Ve
     result
 }
 
-fn find_single_rdata_lea_func(pe: &PeImage, target_rdata_rva: u32) -> Option<u32> {
+/// Where `lea reg, [rip+target]` takes the address of something in `.rdata`.
+pub(crate) fn rdata_lea_sites(pe: &PeImage, target_rdata_rva: u32) -> Vec<u32> {
     let text = pe.text_bytes();
     let text_va = pe.text.virtual_address;
     let chunk_size = 4 * 1024 * 1024;
     let num_chunks = text.len().div_ceil(chunk_size);
 
-    let hits: Vec<u32> = (0..num_chunks)
+    (0..num_chunks)
         .into_par_iter()
         .flat_map_iter(|cidx| {
             let start = cidx * chunk_size;
@@ -1528,9 +1587,11 @@ fn find_single_rdata_lea_func(pe: &PeImage, target_rdata_rva: u32) -> Option<u32
             }
             local
         })
-        .collect();
+        .collect()
+}
 
-    for site in hits {
+fn find_single_rdata_lea_func(pe: &PeImage, target_rdata_rva: u32) -> Option<u32> {
+    for site in rdata_lea_sites(pe, target_rdata_rva) {
         if let Some(f) = pe.find_function(site) {
             if f.len() <= 256 {
                 return Some(f.begin_rva);

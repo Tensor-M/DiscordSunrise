@@ -401,6 +401,8 @@ fn run_entrypoint_bootstrap() {
         background_focus_iat = hooks.background_focus_iat.len(),
         composer_gift = hooks.composer_gift_detour.is_some(),
         composer_apps = hooks.composer_apps_detour.is_some(),
+        chat_commands = hooks.chat_command_detours.len(),
+        command_list = hooks.command_list_detour.is_some(),
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
         http_polls = hooks.http_polls.is_some(),

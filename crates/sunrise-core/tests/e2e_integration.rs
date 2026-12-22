@@ -2208,6 +2208,114 @@ fn e2e_plugin_buttons_run_once_per_click_and_events_come_after_their_setting() {
 }
 
 #[test]
+fn e2e_typed_commands_run_in_the_background_and_answer_with_a_notice() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_abi::NoticeLevel;
+    use sunrise_core::ui_worker::UiJob;
+    use sunrise_gpui::slash_commands::TypedCommand;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    session.process_gateway_event(&GatewayEvent {
+        name: "CHANNEL_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": "1300000000000000001",
+            "guild_id": "1300000000000000003",
+            "type": 0,
+            "name": "general"
+        })
+        .to_string(),
+        seq: Some(1),
+        synthetic: false,
+    });
+
+    let manifest = sunrise_abi::PluginManifest {
+        id: "echo".to_owned(),
+        name: "Echo".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Has commands".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "echo.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::COMMANDS,
+        subscribed_events: Vec::new(),
+    };
+    let source = r#"
+        const store = { times: 0 };
+        globalThis.__sunrise_register({
+            settings: { def: { times: { type: 3, default: 0 } }, store },
+            start(ctx) {
+                const register = (name, options, run) => ctx.commands.register(
+                    JSON.stringify({ plugin_id: "echo", name, description: name, options }),
+                    (raw) => JSON.stringify(run(JSON.parse(raw)))
+                );
+                const text = {
+                    name: "text", description: "Text", option_type: "String", required: true
+                };
+                register("where", [], (inv) => {
+                    store.times += 1;
+                    return { ok: true, reply_text: `in ${inv.guild_id}`, send_content: null };
+                });
+                register("say", [text], (inv) => ({
+                    ok: true, reply_text: null, send_content: JSON.parse(inv.args_json).text
+                }));
+                register("no", [], () => ({ ok: false, reply_text: "No.", send_content: null }));
+                register("crash", [], () => { throw new Error("oh no"); });
+            }
+        });
+    "#;
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("echo", &["commands"]).unwrap(),
+            source,
+            "echo.js",
+        )
+        .expect("load echo");
+
+    // Nobody typed these, so what they send has nowhere to go.
+    let run = |text: &str| {
+        let before = session.bridge().notices().len();
+        let command = TypedCommand::new(text, 1_300_000_000_000_000_001);
+        session.queue_ui_job(UiJob::RunCommand(command));
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        let notices = session.bridge().notices();
+        notices[before..]
+            .iter()
+            .map(|notice| {
+                assert_eq!(notice.plugin_id, "echo");
+                (notice.level, notice.message.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let failed = |message: &str| vec![(NoticeLevel::Error, message.to_owned())];
+    assert_eq!(
+        run("/where"),
+        [(NoticeLevel::Info, "in 1300000000000000003".to_owned())]
+    );
+    assert_eq!(
+        session.bridge().get_plugin_settings("echo").get("times"),
+        Some(&json!(1)),
+        "a setting that a command changed is saved"
+    );
+    assert_eq!(run("/no"), failed("No."));
+    assert_eq!(run("/say"), failed("command '/say' missing required option 'text'"));
+    assert_eq!(run("/say hi"), failed("Discord did not send the message of /say"));
+    let crash = run("/crash");
+    assert_eq!(crash.len(), 1);
+    assert_eq!(crash[0].0, NoticeLevel::Error);
+    assert!(crash[0].1.contains("/crash failed") && crash[0].1.contains("oh no"), "{crash:?}");
+    assert_eq!(run("/unknown"), []);
+}
+
+#[test]
 fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off() {
     let _guard = FULL_SESSION_LOCK.lock();
     use sunrise_gpui::native_settings::NativeSettingsAction;

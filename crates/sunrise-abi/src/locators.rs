@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 13;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 14;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -116,6 +116,12 @@ pub const RVA_TOAST_NEW: &str = "toast_new";
 pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_APP_FINISH_UPDATE: &str = "app_finish_update";
 pub const RVA_APP_BORROW_DROP: &str = "app_borrow_drop";
+pub const RVA_APP_ENTITY: &str = "app_entity";
+pub const RVA_CHAT_SUBMIT: &str = "chat_submit";
+pub const RVA_CHAT_PLAN: &str = "chat_plan";
+pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
+pub const RVA_CHAT_ENTER: &str = "chat_enter";
+pub const RVA_COMMAND_LIST: &str = "command_list";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -129,6 +135,11 @@ pub const OFF_APP_WINDOWS: &str = "app_windows";
 pub const OFF_WINDOW_VIEW_STACK_LEN: &str = "window_view_stack_len";
 pub const OFF_WINDOW_CONTENT_MASK_LEN: &str = "window_content_mask_len";
 pub const OFF_APP_PENDING_UPDATES: &str = "app_pending_updates";
+pub const OFF_APP_ENTITIES: &str = "app_entities";
+pub const OFF_CHAT_BOX: &str = "chat_box";
+pub const OFF_CHAT_BOX_TEXT: &str = "chat_box_text";
+pub const OFF_CHAT_ENTER_PICKS: &str = "chat_enter_picks";
+pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
@@ -231,6 +242,12 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TOAST_SHOW_FOR,
     RVA_APP_FINISH_UPDATE,
     RVA_APP_BORROW_DROP,
+    RVA_APP_ENTITY,
+    RVA_CHAT_SUBMIT,
+    RVA_CHAT_PLAN,
+    RVA_CHAT_PLAN_DROP,
+    RVA_CHAT_ENTER,
+    RVA_COMMAND_LIST,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -258,6 +275,11 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_WINDOW_VIEW_STACK_LEN,
     OFF_WINDOW_CONTENT_MASK_LEN,
     OFF_APP_PENDING_UPDATES,
+    OFF_APP_ENTITIES,
+    OFF_CHAT_BOX,
+    OFF_CHAT_BOX_TEXT,
+    OFF_CHAT_ENTER_PICKS,
+    OFF_CHAT_LIST_ROW,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_MANA_PALETTE_SIZE,

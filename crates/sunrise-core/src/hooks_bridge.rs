@@ -11,7 +11,7 @@ use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
-    RVA_COMPOSER_APPS,
+    RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_COMPOSER_APPS,
     RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
@@ -62,6 +62,11 @@ use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
 use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
+};
+use sunrise_gpui::slash_commands::{
+    chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target, command_list_hook_target,
+    install_chat_enter_orig_ptr, install_chat_plan_orig_ptr, install_chat_submit_orig_ptr,
+    install_command_list_orig_ptr,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
@@ -358,6 +363,8 @@ pub struct ActiveHooksBundle {
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
     pub composer_apps_detour: Option<InlineDetour>,
+    pub chat_command_detours: Vec<InlineDetour>,
+    pub command_list_detour: Option<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
     pub seam1_detours: Vec<InlineDetour>,
     pub cert_pin: Option<CertVerifyPinHook>,
@@ -389,6 +396,8 @@ impl Default for ActiveHooksBundle {
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
             composer_apps_detour: None,
+            chat_command_detours: Vec::new(),
+            command_list_detour: None,
             seam3_detours: Vec::new(),
             seam1_detours: Vec::new(),
             cert_pin: None,
@@ -1074,6 +1083,66 @@ impl ActiveHooksBundle {
                     boot_state,
                     |tramp| install_composer_apps_orig_ptr(tramp as *mut c_void),
                 );
+            }
+        }
+
+        if caps.contains(SunriseCaps::CHAT_COMMANDS)
+            && !is_hook_quarantined(quarantined, "chat_plan")
+            && !is_hook_quarantined(quarantined, "chat_submit")
+            && !is_hook_quarantined(quarantined, "chat_enter")
+        {
+            let plan = locators.rva(RVA_CHAT_PLAN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    chat_plan_hook_target() as usize,
+                    47,
+                    "chat_plan",
+                    boot_state,
+                    |tramp| install_chat_plan_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let submit = locators.rva(RVA_CHAT_SUBMIT).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    chat_submit_hook_target() as usize,
+                    48,
+                    "chat_submit",
+                    boot_state,
+                    |tramp| install_chat_submit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let enter = locators.rva(RVA_CHAT_ENTER).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    chat_enter_hook_target() as usize,
+                    50,
+                    "chat_enter",
+                    boot_state,
+                    |tramp| install_chat_enter_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            // Listing commands that would be sent as text helps nobody.
+            let can_run = plan.is_some() && submit.is_some() && enter.is_some();
+            self.chat_command_detours
+                .extend([plan, submit, enter].into_iter().flatten());
+            if can_run
+                && caps.contains(SunriseCaps::COMMAND_LIST)
+                && !is_hook_quarantined(quarantined, "command_list")
+            {
+                if let Some(rva) = locators.rva(RVA_COMMAND_LIST) {
+                    self.command_list_detour = install_tracked_detour(
+                        module_base,
+                        rva,
+                        command_list_hook_target() as usize,
+                        49,
+                        "command_list",
+                        boot_state,
+                        |tramp| install_command_list_orig_ptr(tramp as *mut c_void),
+                    );
+                }
             }
         }
 

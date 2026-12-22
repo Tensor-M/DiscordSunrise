@@ -13,9 +13,9 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use sunrise_abi::{
-    LocatorTable, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY, OFF_WINDOW_CONTENT_MASK_LEN,
-    OFF_WINDOW_INVALIDATOR, OFF_WINDOW_VIEW_STACK_LEN, RVA_WINDOW_NOTIFY_NEXT_FRAME,
-    RVA_WINDOW_REFRESH,
+    LocatorTable, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY,
+    OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_INVALIDATOR, OFF_WINDOW_VIEW_STACK_LEN,
+    RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_WINDOW_NOTIFY_NEXT_FRAME, RVA_WINDOW_REFRESH,
 };
 
 use crate::dcomp::ClipRectF;
@@ -123,31 +123,51 @@ unsafe fn read_at<T: Copy>(base: usize, offset: usize) -> T {
     unsafe { std::ptr::read_unaligned((base + offset) as *const T) }
 }
 
-/// Windows that are open and not being updated right now. Empty while an App update is on the
-/// stack, because Phoenix takes a window out of the list while it works on it.
-fn live_windows() -> Vec<usize> {
-    let app = crate::seams::latest_gpui_app_ptr() as usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowSlot {
+    index: usize,
+    version: u32,
+    window: usize,
+}
+
+/// Where the App keeps its windows, and how many places there are.
+fn window_list(app: usize) -> Option<(usize, usize)> {
     let list_offset = APP_WINDOWS_OFFSET.load(Ordering::Acquire);
     if !is_plausible_ptr(app) || list_offset == 0 {
-        return Vec::new();
+        return None;
     }
+    let entries: usize = unsafe { read_at(app, list_offset) };
+    let len: usize = unsafe { read_at(app, list_offset + 8) };
+    (is_plausible_ptr(entries) && (1..=MAX_WINDOWS).contains(&len)).then_some((entries, len))
+}
+
+/// Windows that are open and not being updated right now. Empty while an App update is on the
+/// stack, because Phoenix takes a window out of the list while it works on it.
+fn live_window_slots() -> Vec<WindowSlot> {
+    let app = crate::seams::latest_gpui_app_ptr() as usize;
+    let Some((entries, len)) = window_list(app) else {
+        return Vec::new();
+    };
     let borrow: isize = unsafe { read_at(app - APP_CELL_BORROW_BACK_OFFSET, 0) };
     if borrow != 0 {
         return Vec::new();
     }
-    let entries: usize = unsafe { read_at(app, list_offset) };
-    let len: usize = unsafe { read_at(app, list_offset + 8) };
-    if !is_plausible_ptr(entries) || len == 0 || len > MAX_WINDOWS {
-        return Vec::new();
-    }
     (0..len)
-        .filter_map(|i| {
-            let slot = entries + i * WINDOW_LIST_STRIDE;
+        .filter_map(|index| {
+            let slot = entries + index * WINDOW_LIST_STRIDE;
             let window: usize = unsafe { read_at(slot, 0) };
             let version: u32 = unsafe { read_at(slot, 8) };
-            (version & 1 == 1 && is_plausible_ptr(window)).then_some(window)
+            (version & 1 == 1 && is_plausible_ptr(window)).then_some(WindowSlot {
+                index,
+                version,
+                window,
+            })
         })
         .collect()
+}
+
+fn live_windows() -> Vec<usize> {
+    live_window_slots().iter().map(|slot| slot.window).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +176,37 @@ pub(crate) struct AppUpdateBindings {
     pub finish_update: unsafe extern "C" fn(app: *mut c_void),
     /// Also wakes the tasks that found the App borrowed.
     pub drop_borrow: unsafe extern "C" fn(guard: *const AppRefMut),
+}
+
+impl AppUpdateBindings {
+    pub fn from_locators(
+        module_base: usize,
+        locators: &LocatorTable,
+        wrap: impl Fn(usize) -> usize,
+    ) -> Option<Self> {
+        let function = |key: &str| {
+            locators
+                .rva(key)
+                .filter(|rva| *rva > 0)
+                .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+        };
+        let pending_updates_off = locators.offset(OFF_APP_PENDING_UPDATES)?;
+        let finish_update = function(RVA_APP_FINISH_UPDATE)?;
+        let drop_borrow = function(RVA_APP_BORROW_DROP)?;
+        Some(unsafe {
+            Self {
+                pending_updates_off,
+                finish_update: std::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(*mut c_void),
+                >(finish_update),
+                drop_borrow: std::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(*const AppRefMut),
+                >(drop_borrow),
+            }
+        })
+    }
 }
 
 /// Rust's `RefMut<App>`.
@@ -188,17 +239,61 @@ pub(crate) fn with_app_update(
         return false;
     };
     let app = crate::seams::latest_gpui_app_ptr();
+    // This may close the window.
+    unsafe { update_app(bindings, app, || update(window as *mut c_void, app)) };
+    true
+}
+
+/// Like `with_app_update`, but for one window. It is out of the App's list for as long as the
+/// update takes, which is how GPUI keeps an update from starting another one for the same window.
+/// False while Discord is busy, and if the window is gone.
+pub(crate) fn with_window_update(
+    bindings: AppUpdateBindings,
+    window: usize,
+    update: impl FnOnce(*mut c_void, *mut c_void),
+) -> bool {
+    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
+        return false;
+    }
+    let slots = live_window_slots();
+    let Some(slot) = slots.into_iter().find(|slot| slot.window == window) else {
+        return false;
+    };
+    let app = crate::seams::latest_gpui_app_ptr();
+    unsafe {
+        update_app(bindings, app, || {
+            replace_window(app, slot, slot.window, 0);
+            update(window as *mut c_void, app);
+            replace_window(app, slot, 0, slot.window);
+        });
+    }
+    true
+}
+
+/// The list may have moved since `slot` was read.
+unsafe fn replace_window(app: *mut c_void, slot: WindowSlot, from: usize, to: usize) {
+    let Some((entries, _)) = window_list(app as usize).filter(|(_, len)| slot.index < *len) else {
+        return;
+    };
+    let at = entries + slot.index * WINDOW_LIST_STRIDE;
+    unsafe {
+        if read_at::<u32>(at, 8) == slot.version && read_at::<usize>(at, 0) == from {
+            *(at as *mut usize) = to;
+        }
+    }
+}
+
+/// `app` must not be borrowed.
+unsafe fn update_app(bindings: AppUpdateBindings, app: *mut c_void, update: impl FnOnce()) {
     let borrow = (app as usize - APP_CELL_BORROW_BACK_OFFSET) as *mut isize;
     let pending_updates = (app as usize + bindings.pending_updates_off) as *mut usize;
     unsafe {
         *borrow = -1;
         *pending_updates += 1;
-        update(window as *mut c_void, app);
-        // This may close the window.
+        update();
         (bindings.finish_update)(app);
         (bindings.drop_borrow)(&AppRefMut { app, borrow });
     }
-    true
 }
 
 /// `Window::refresh` ignores the call while the window is laying out or painting, and panics if

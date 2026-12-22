@@ -7,12 +7,12 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::time::Duration;
 use sunrise_abi::{
-    LocatorTable, NoticeLevel, NoticeRequest, OFF_APP_PENDING_UPDATES, OFF_TOAST_ID,
-    OFF_TOAST_KIND, RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    LocatorTable, NoticeLevel, NoticeRequest, OFF_TOAST_ID, OFF_TOAST_KIND, RVA_TOAST_NEW,
+    RVA_TOAST_SHOW_FOR,
 };
 use windows::Win32::Foundation::HWND;
 
-use crate::redraw::{AppRefMut, AppUpdateBindings, with_app_update};
+use crate::redraw::{AppUpdateBindings, with_app_update};
 use crate::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -38,8 +38,6 @@ type FnToastShowFor = unsafe extern "C" fn(
     nanos: u32,
     app: *mut c_void,
 );
-type FnAppFinishUpdate = unsafe extern "C" fn(app: *mut c_void);
-type FnAppBorrowDrop = unsafe extern "C" fn(guard: *const AppRefMut);
 
 #[repr(C, align(16))]
 struct Toast([u8; TOAST_SIZE]);
@@ -76,11 +74,7 @@ pub fn install_toasts_from_locators(
     ) else {
         return;
     };
-    let (Some(finish_update), Some(drop_borrow), Some(pending_updates_off)) = (
-        function(RVA_APP_FINISH_UPDATE),
-        function(RVA_APP_BORROW_DROP),
-        locators.offset(OFF_APP_PENDING_UPDATES),
-    ) else {
+    let Some(app) = AppUpdateBindings::from_locators(module_base, locators, &wrap) else {
         return;
     };
     if kind >= TOAST_SIZE || id + SHARED_STRING_SIZE > TOAST_SIZE {
@@ -90,11 +84,7 @@ pub fn install_toasts_from_locators(
         Bindings {
             new: std::mem::transmute::<usize, FnToastNew>(new),
             show_for: std::mem::transmute::<usize, FnToastShowFor>(show_for),
-            app: AppUpdateBindings {
-                pending_updates_off,
-                finish_update: std::mem::transmute::<usize, FnAppFinishUpdate>(finish_update),
-                drop_borrow: std::mem::transmute::<usize, FnAppBorrowDrop>(drop_borrow),
-            },
+            app,
             kind_off: kind,
             id_off: id,
         }

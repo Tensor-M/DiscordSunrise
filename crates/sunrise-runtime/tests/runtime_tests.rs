@@ -725,6 +725,39 @@ export default definePlugin({
 }
 
 #[test]
+fn slash_commands_get_ids_that_javascript_does_not_round() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.commands.register(
+                    JSON.stringify({
+                        plugin_id: "where", name: "where", description: "Where", options: []
+                    }),
+                    (raw) => {
+                        const inv = JSON.parse(raw);
+                        const reply_text = `${inv.guild_id}/${inv.channel_id}`;
+                        return JSON.stringify({ ok: true, reply_text, send_content: null });
+                    }
+                );
+            }
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("where", false, PluginPermission::COMMANDS), source, "where.js")
+        .expect("load where");
+    let run = |channel_id, guild_id| {
+        let result = runtime.execute_command("/where", channel_id, guild_id);
+        result.unwrap().unwrap().reply_text.unwrap()
+    };
+    assert_eq!(
+        run(Some(1_300_000_000_000_000_001), Some(1_300_000_000_000_000_003)),
+        "1300000000000000003/1300000000000000001"
+    );
+    assert_eq!(run(None, None), "null/null");
+}
+
+#[test]
 fn quickjs_watchdog_interrupts_infinite_loop() {
     let (runtime, _bridge, _frames) = make_runtime();
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
@@ -1374,6 +1407,12 @@ fn settings_form_generator_commands_and_mock_ipc_rpc() {
         .expect("matched greet");
     assert_eq!(res.reply_text.as_deref(), Some("999|hello world|true"));
     assert!(cmds.parse_and_dispatch("/greet", None, None).is_err());
+    let found = |text: &str| cmds.find(text).map(|command| command.name);
+    assert_eq!(found(" /GREET you").as_deref(), Some("greet"));
+    for text in ["", "/", "greet", "say /greet", "/ greet", "/greet/x", "//greet", "/greeting"] {
+        assert_eq!(found(text), None, "{text}");
+        assert!(cmds.parse_and_dispatch(text, None, None).unwrap().is_none(), "{text}");
+    }
 
     let (rpc, frames) = IpcRpcClient::mock();
     assert!(rpc.is_mock());

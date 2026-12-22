@@ -36,6 +36,10 @@ use sunrise_gpui::prepaint::{
 };
 use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
+use sunrise_gpui::slash_commands::{
+    held_messages, hold_messages, is_command_list_hook_installed, is_holding_messages,
+    is_slash_commands_hook_installed, submit_count,
+};
 use sunrise_gpui::wndproc::{
     is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
     request_overlay_redraw, subclassed_hwnd,
@@ -299,6 +303,11 @@ pub fn dispatch_qa_command(
             }))
         }
         "toggle-silent-typing" => handle_toggle_silent_typing(session, req.enabled),
+        "hold-messages" => {
+            hold_messages(req.enabled.unwrap_or(true));
+            QaResponse::ok(build_slash_commands_status(session))
+        }
+        "slash-commands" => QaResponse::ok(build_slash_commands_status(session)),
         "toggle-drawer" => handle_toggle_drawer(session, req.open),
         "toggle-picker" => handle_toggle_picker(session, req.active),
         "close-overlay" => {
@@ -347,6 +356,19 @@ pub fn dispatch_qa_command(
         other => QaResponse::err(format!("unknown cmd: {other}")),
     };
     serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"encode failed"}"#.to_owned())
+}
+
+fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
+    let commands = session.runtime().list_commands();
+    json!({
+        "can_run": is_slash_commands_hook_installed(),
+        "can_list": is_command_list_hook_installed(),
+        "commands": commands.into_iter().map(|c| c.name).collect::<Vec<_>>(),
+        "submit_count": submit_count(),
+        "is_holding": is_holding_messages(),
+        "held": held_messages(),
+        "notices": session.bridge().notices().into_iter().map(|n| n.message).collect::<Vec<_>>(),
+    })
 }
 
 fn build_status_response(

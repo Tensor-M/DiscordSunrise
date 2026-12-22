@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandResult, GatewayEvent, GatewayInterceptOutcome, HandlerId,
-    HostBridge, LayerOrder, LocatorTable, OwnedUiEvent, PluginManifest, PluginPermission,
-    PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
-    StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
+    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayInterceptOutcome,
+    HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
+    PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
+    ShadowStoreReader, StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
 };
 use sunrise_css::{
     CompileOptions, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
@@ -37,6 +37,9 @@ use sunrise_gpui::native_settings::{
     update_native_settings_snapshot,
 };
 use sunrise_gpui::prepaint::register_plugin_click_callback;
+use sunrise_gpui::slash_commands::{
+    AfterCommand, CommandHost, TypedCommand, finish_command, register_command_host,
+};
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::wndproc::register_before_exit_callback;
@@ -46,7 +49,7 @@ use sunrise_hooks::telemetry_guard::{
 };
 use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
-    SlotEvalResult, SunriseRuntime, WasmHostConfig,
+    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
 
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
@@ -80,6 +83,34 @@ pub struct LoadedThemeInfo {
     pub rule_count: usize,
     pub has_wallpaper: bool,
     pub diagnostics: Vec<ThemeImportDiagnostic>,
+}
+
+/// Lets the message box run the commands of the session's plugins.
+struct SessionCommands(Weak<SunriseCoreSession>);
+
+impl CommandHost for SessionCommands {
+    fn is_command(&self, text: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|session| session.runtime.find_command(text).is_some())
+    }
+
+    fn run(&self, command: TypedCommand) {
+        if let Some(session) = self.0.upgrade() {
+            session.queue_ui_job(UiJob::RunCommand(command));
+        }
+    }
+
+    fn commands(&self) -> Vec<CommandDef> {
+        self.0
+            .upgrade()
+            .map(|session| session.runtime.list_commands())
+            .unwrap_or_default()
+    }
+}
+
+fn reading_time_ms(text: &str) -> u32 {
+    3000 + 50 * text.chars().count().min(140) as u32
 }
 
 pub struct SunriseSessionConfig {
@@ -915,19 +946,27 @@ impl SunriseCoreSession {
     /// Sends an event to a plugin. It can change its own settings meanwhile, like the SilentTyping
     /// button does, and that is saved like a change on the settings page. Returns whether it did.
     fn send_event_to_plugin(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) -> bool {
+        let (_, has_changed) = self.saving_plugin_settings(plugin_id, || {
+            self.runtime.dispatch_ui_event(plugin_id, handler_id, event)
+        });
+        has_changed
+    }
+
+    /// Also returns whether the plugin changed its own settings while it ran.
+    fn saving_plugin_settings<T>(&self, plugin_id: &str, run: impl FnOnce() -> T) -> (T, bool) {
         let read_values = || {
             self.read_plugin_settings_from_js(plugin_id)
                 .map(|(_, values)| values)
                 .unwrap_or_default()
         };
         let before = read_values();
-        let _ = self.runtime.dispatch_ui_event(plugin_id, handler_id, event);
+        let result = run();
         let changed: Vec<_> = read_values()
             .into_iter()
             .filter(|(key, value)| before.get(key) != Some(value))
             .collect();
         if changed.is_empty() {
-            return false;
+            return (result, false);
         }
         for (key, value) in changed {
             self.bridge.sync_plugin_setting(plugin_id, &key, value);
@@ -938,7 +977,7 @@ impl SunriseCoreSession {
         if let Err(err) = saved {
             tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
         }
-        true
+        (result, true)
     }
 
     fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
@@ -1822,6 +1861,7 @@ impl SunriseCoreSession {
                 handler_id,
             } => self.handle_chatbar_button_click(button_id, *handler_id),
             UiJob::PluginClick(handler_id) => self.handle_plugin_click(*handler_id),
+            UiJob::RunCommand(command) => self.run_typed_command(command),
             UiJob::PluginEvent(event) => self.dispatch_plugin_event(event),
             UiJob::OverlayEvents => self.drain_and_dispatch_ui_events(),
             UiJob::DroppedRequest(request) => {
@@ -1887,6 +1927,67 @@ impl SunriseCoreSession {
         };
         self.send_event_to_plugin(&plugin_id, hid, UiEvent::Click);
         self.refresh_plugin_settings_shown(&plugin_id);
+    }
+
+    fn run_typed_command(&self, typed: &TypedCommand) {
+        let Some(command) = self.runtime.find_command(&typed.text) else {
+            return finish_command(typed, AfterCommand::Keep, || {});
+        };
+        let after = self.run_command(&command, typed);
+        let bridge = self.bridge.clone();
+        finish_command(typed, after, move || {
+            bridge.show_notice(NoticeRequest {
+                plugin_id: command.plugin_id,
+                level: NoticeLevel::Error,
+                message: format!("Discord did not send the message of /{}", command.name),
+                duration_ms: 0,
+            });
+        });
+    }
+
+    fn run_command(&self, command: &CommandDef, typed: &TypedCommand) -> AfterCommand {
+        let guild_id = self
+            .bridge
+            .shadow_store()
+            .get_channel(typed.channel_id)
+            .and_then(|channel| channel.guild_id);
+        let (result, has_changed) = self.saving_plugin_settings(&command.plugin_id, || {
+            self.runtime
+                .execute_command(&typed.text, Some(typed.channel_id), guild_id)
+        });
+        if has_changed {
+            self.refresh_plugin_settings_shown(&command.plugin_id);
+        }
+        let failed = |message: String| CommandResult {
+            ok: false,
+            reply_text: Some(message),
+            send_content: None,
+        };
+        let result = match result {
+            Ok(Some(result)) => result,
+            Ok(None) => return AfterCommand::Keep,
+            Err(RuntimeError::Command(message)) => failed(message),
+            Err(err) => {
+                tracing::warn!(error = %err, command = %command.name, "slash command failed");
+                failed(format!("/{} failed: {err}", command.name))
+            }
+        };
+        if let Some(message) = result.reply_text.filter(|text| !text.trim().is_empty()) {
+            self.bridge.show_notice(NoticeRequest {
+                plugin_id: command.plugin_id.clone(),
+                level: match result.ok {
+                    true => NoticeLevel::Info,
+                    false => NoticeLevel::Error,
+                },
+                duration_ms: reading_time_ms(&message),
+                message,
+            });
+        }
+        match result.send_content.filter(|text| !text.trim().is_empty()) {
+            _ if !result.ok => AfterCommand::Keep,
+            Some(content) => AfterCommand::Send(content),
+            None => AfterCommand::Clear,
+        }
     }
 
     pub fn resolve_handler_owner(&self, handler_id: HandlerId) -> Option<String> {
@@ -1978,6 +2079,7 @@ impl SunriseCoreSession {
                 });
             }
         });
+        register_command_host(Arc::new(SessionCommands(Arc::downgrade(self))));
         let weak = Arc::downgrade(self);
         register_plugin_click_callback(move |handler_id| {
             if let Some(session) = weak.upgrade() {
