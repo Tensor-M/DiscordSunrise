@@ -89,12 +89,24 @@ impl CommandRegistry {
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 
+    /// The command that `input` would run.
+    pub fn find(&self, input: &str) -> Option<CommandDef> {
+        if !Self::is_slash_command(input) {
+            return None;
+        }
+        let (name, _) = tokenize_slash_command(input)?;
+        self.commands.read().get(&name).map(|entry| entry.def.clone())
+    }
+
     pub fn parse_and_dispatch(
         &self,
         input: &str,
         channel_id: Option<Snowflake>,
         guild_id: Option<Snowflake>,
     ) -> Result<Option<CommandResult>, RuntimeError> {
+        if !Self::is_slash_command(input) {
+            return Ok(None);
+        }
         let Some((name, tokens)) = tokenize_slash_command(input) else {
             return Ok(None);
         };

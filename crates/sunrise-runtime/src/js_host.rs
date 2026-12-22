@@ -444,7 +444,14 @@ struct JsPluginRef {
 
 impl JsPluginRef {
     fn call_command(&self, inv: &CommandInvocation) -> Result<CommandResult, RuntimeError> {
-        let inv_json = serde_json::to_string(inv)?;
+        // JavaScript would round the ids if they were numbers.
+        let inv_json = serde_json::json!({
+            "command_name": inv.command_name,
+            "channel_id": inv.channel_id.map(|id| id.to_string()),
+            "guild_id": inv.guild_id.map(|id| id.to_string()),
+            "args_json": inv.args_json,
+        })
+        .to_string();
         let out = self.call_dispatcher("command", &inv_json, None)?;
         match out {
             Some(json) => Ok(serde_json::from_str(&json)?),

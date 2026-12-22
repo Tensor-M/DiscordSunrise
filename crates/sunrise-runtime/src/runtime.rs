@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
-    CommandResult, GatewayEvent, GatewayInterceptOutcome, HostBridge, OwnedUiEvent, PluginManifest,
-    RestRequest, RestResponse, Snowflake, UiEvent,
+    CommandDef, CommandResult, GatewayEvent, GatewayInterceptOutcome, HostBridge, OwnedUiEvent,
+    PluginManifest, RestRequest, RestResponse, Snowflake, UiEvent,
 };
 
 use crate::commands::CommandRegistry;
@@ -205,6 +205,14 @@ impl SunriseRuntime {
         guild_id: Option<Snowflake>,
     ) -> Result<Option<CommandResult>, RuntimeError> {
         self.commands.parse_and_dispatch(input, channel_id, guild_id)
+    }
+
+    pub fn find_command(&self, input: &str) -> Option<CommandDef> {
+        self.commands.find(input)
+    }
+
+    pub fn list_commands(&self) -> Vec<CommandDef> {
+        self.commands.list()
     }
 
     pub fn js_statuses(&self) -> Vec<PluginRuntimeStatus> {

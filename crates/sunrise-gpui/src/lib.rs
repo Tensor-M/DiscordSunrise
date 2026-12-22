@@ -18,6 +18,7 @@ pub mod scope_tree;
 pub mod seams;
 pub mod settings_nav;
 pub mod settings_shell;
+pub mod slash_commands;
 pub mod slots;
 pub mod splicer;
 pub mod theme_tokens;
@@ -196,6 +197,7 @@ impl GpuiSubsystem {
         );
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
         crate::toast::install_toasts_from_locators(module_base, &locators, wrap);
+        crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

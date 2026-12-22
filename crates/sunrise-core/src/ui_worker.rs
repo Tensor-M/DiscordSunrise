@@ -15,6 +15,7 @@ use sunrise_data::MarketplacePackage;
 use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
 use sunrise_gpui::native_settings::{NativeSettingsAction, invalidate_phoenix_window};
+use sunrise_gpui::slash_commands::TypedCommand;
 
 use crate::session::SunriseCoreSession;
 
@@ -33,6 +34,7 @@ pub enum UiJob {
         handler_id: Option<HandlerId>,
     },
     PluginClick(HandlerId),
+    RunCommand(TypedCommand),
     /// Something the user did with a plugin's control. It waits its turn behind the setting
     /// changes that came before it, so the plugin reads the new values.
     PluginEvent(OwnedUiEvent),

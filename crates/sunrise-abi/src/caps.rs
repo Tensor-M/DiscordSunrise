@@ -39,6 +39,8 @@ bitflags! {
         const LEY_SPINNER         = 1 << 36;
         const LEY_TOOLTIP         = 1 << 37;
         const MANA_ICON           = 1 << 38;
+        const CHAT_COMMANDS       = 1 << 39;
+        const COMMAND_LIST        = 1 << 40;
     }
 }
 
@@ -85,6 +87,8 @@ impl SunriseCaps {
             | Self::LEY_SPINNER
             | Self::LEY_TOOLTIP
             | Self::MANA_ICON
+            | Self::CHAT_COMMANDS
+            | Self::COMMAND_LIST
     }
 
     pub fn all_verified() -> Self {
