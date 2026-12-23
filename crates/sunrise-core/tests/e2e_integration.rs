@@ -126,7 +126,7 @@ fn build_full_session(
         .filter(|p| p.source_path.starts_with("plugins/builtin/"))
         .map(|p| p.id)
         .collect();
-    assert_eq!(catalog_ids.len(), 23, "23 built-in catalog plugins expected");
+    assert_eq!(catalog_ids.len(), 24, "24 built-in catalog plugins expected");
     for id in catalog_ids {
         session
             .install_marketplace_plugin(&id)
@@ -149,7 +149,7 @@ fn build_full_session(
 }
 
 #[test]
-fn e2e_loads_all_24_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
+fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -158,13 +158,13 @@ fn e2e_loads_all_24_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
 
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
-        23,
-        "all 23 JS plugins must load"
+        24,
+        "all 24 JS plugins must load"
     );
     assert_eq!(
         session.loaded_manifests().len(),
-        24,
-        "23 JS + 1 WASM plugin manifests expected"
+        25,
+        "24 JS + 1 WASM plugin manifests expected"
     );
     assert_eq!(
         session.loaded_themes().len(),
@@ -654,7 +654,7 @@ fn e2e_loads_all_24_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     assert!(frame_out.overlay_active);
     let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
     assert!(diag.telemetry_shield_enabled);
-    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 24);
+    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 25);
     assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
 }
 

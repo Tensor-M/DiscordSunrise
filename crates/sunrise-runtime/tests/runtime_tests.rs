@@ -71,6 +71,7 @@ struct TestBridge {
     media_commands: Mutex<Vec<MediaCommand>>,
     media_heard: Mutex<Vec<u32>>,
     read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
+    volume_calls: Mutex<Vec<String>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -110,6 +111,7 @@ impl Default for TestBridge {
             media_commands: Mutex::new(Vec::new()),
             media_heard: Mutex::new(Vec::new()),
             read_requests: Mutex::new(Vec::new()),
+            volume_calls: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -600,7 +602,38 @@ impl sunrise_abi::MediaControl for TestBridge {
 
 impl sunrise_abi::OutgoingMessages for TestBridge {}
 
-impl sunrise_abi::VoiceVolume for TestBridge {}
+impl sunrise_abi::VoiceVolume for TestBridge {
+    fn voice_volume(&self, source: sunrise_abi::VoiceSource) -> Result<Option<f32>, BridgeError> {
+        Ok(match source {
+            sunrise_abi::VoiceSource::Person(_) => Some(150.0),
+            sunrise_abi::VoiceSource::Stream(_) => None,
+        })
+    }
+    fn set_voice_volume(&self, source: sunrise_abi::VoiceSource, percent: f32) -> Result<(), BridgeError> {
+        self.volume_calls.lock().push(format!("{source:?} {percent}"));
+        Ok(())
+    }
+    fn raise_volume_limit(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        limit: sunrise_abi::VolumeLimit,
+    ) -> Result<u32, BridgeError> {
+        let sunrise_abi::VolumeLimit { max, saved } = limit;
+        let mut calls = self.volume_calls.lock();
+        calls.push(format!("raise {plugin_id} {handler_id} {max} {:?} {:?}", saved.people, saved.streams));
+        Ok(calls.len() as u32)
+    }
+    fn volume_boosts(&self) -> sunrise_abi::VoiceBoosts {
+        sunrise_abi::VoiceBoosts {
+            people: [(42, 250.0)].into(),
+            streams: BTreeMap::new(),
+        }
+    }
+    fn restore_volume_limit(&self, raised: u32) {
+        self.volume_calls.lock().push(format!("restore {raised}"));
+    }
+}
 
 impl sunrise_abi::SyntheticGatewayInjector for TestBridge {
     fn enqueue_synthetic_dispatch(&self, request: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> {
@@ -881,6 +914,64 @@ fn plugins_follow_and_control_a_known_player() {
     assert!(!after_reload.contains(&watches[0]));
     runtime.unload_plugin("media-js").expect("unload");
     assert!(bridge.media_watches.lock().is_empty());
+}
+
+const VOLUME_PLUGIN: &str = r#"
+export default {
+    id: "volume-js",
+    name: "VolumeJS",
+    start(ctx) {
+        const voice = ctx.host.voice;
+        voice.raiseLimit(JSON.stringify({ max: 300, saved: { people: { "42": 250 } } }), 7, () => {
+            ctx.storage.set("boosts", voice.boosts());
+        });
+        voice.setVolume("42", true, 80);
+        ctx.storage.set("volumes", JSON.stringify([
+            voice.getVolume("42", false),
+            voice.getVolume("42", true) ?? null,
+        ]));
+    }
+};
+"#;
+
+fn load_volume_plugin(scopes: &[&str]) -> (SunriseRuntime, Arc<TestBridge>, Result<(), RuntimeError>) {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("volume-js", scopes).expect("broker");
+    let manifest = manifest("volume-js", true, broker.permissions());
+    let loaded = runtime.load_js_plugin_with_broker(manifest, broker, VOLUME_PLUGIN, "volume.js");
+    (runtime, bridge, loaded)
+}
+
+#[test]
+fn a_raised_volume_limit_goes_back_with_its_plugin() {
+    let (runtime, bridge, loaded) = load_volume_plugin(&["voice:volume", "storage:kv"]);
+    loaded.expect("load volume plugin");
+    let saved = |key: &str| bridge.kv.lock().get(&("volume-js".to_owned(), key.to_owned())).cloned();
+    let raise = "raise volume-js 7 300 {42: 250.0} {}";
+    assert_eq!(*bridge.volume_calls.lock(), [raise, "Stream(42) 80"]);
+    assert_eq!(saved("volumes").as_deref(), Some("[150,null]"));
+
+    let changed = UiEvent::Input(String::new());
+    runtime.dispatch_ui_event("volume-js", 7, changed).expect("changed boosts");
+    assert_eq!(saved("boosts").as_deref(), Some(r#"{"people":{"42":250.0},"streams":{}}"#));
+
+    // The plugin itself never puts it back.
+    bridge.volume_calls.lock().clear();
+    runtime
+        .js_host()
+        .reload_plugin("volume-js", VOLUME_PLUGIN, "volume.js")
+        .expect("reload");
+    assert_eq!(*bridge.volume_calls.lock(), [raise, "Stream(42) 80", "restore 1"]);
+    bridge.volume_calls.lock().clear();
+    runtime.js_host().unload_plugin("volume-js").expect("unload");
+    assert_eq!(*bridge.volume_calls.lock(), ["restore 1"]);
+}
+
+#[test]
+fn volumes_need_the_permission() {
+    let (_runtime, bridge, loaded) = load_volume_plugin(&["storage:kv"]);
+    assert!(loaded.is_err());
+    assert!(bridge.volume_calls.lock().is_empty());
 }
 
 #[test]

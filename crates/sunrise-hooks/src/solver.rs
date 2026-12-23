@@ -64,6 +64,7 @@ use crate::chat_commands::{
 };
 use crate::account_actions;
 use crate::read_all;
+use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
 use crate::loaded_messages::solve_message_from_json;
 use crate::image_element::solve_image_element;
@@ -1029,6 +1030,7 @@ pub fn resolve_binary_with_report(
 
     account_actions::add_account_locators(&pe, &mut table);
     read_all::add_read_all_locators(&pe, &mut table);
+    voice_volume::add_volume_locators(&pe, &mut table);
 
     insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -1466,6 +1468,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::NODE_RENDER;
     }
+    caps |= voice_volume::resolved_caps(table, caps);
     caps
 }
 

@@ -25,4 +25,5 @@ export const PLUGIN_SUMMARIES: Record<string, string> = {
   translate: "Translates a message with a service you choose.",
   "typing-indicator": "Shows in the channel list where someone is typing.",
   "view-raw": "Shows the raw data behind a message, person, channel or server.",
+  "volume-booster": "Makes quiet people and streams louder than 200%.",
 };

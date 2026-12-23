@@ -47,6 +47,7 @@ bitflags! {
         const MARK_READ           = 1 << 46;
         const LOADED_MESSAGES     = 1 << 48;
         const NODE_RENDER         = 1 << 49;
+        const VOICE_VOLUME        = 1 << 47;
     }
 }
 
@@ -101,6 +102,7 @@ impl SunriseCaps {
             | Self::MARK_READ
             | Self::LOADED_MESSAGES
             | Self::NODE_RENDER
+            | Self::VOICE_VOLUME
     }
 
     pub fn all_verified() -> Self {

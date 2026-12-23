@@ -407,6 +407,7 @@ fn run_entrypoint_bootstrap() {
         command_list = hooks.command_list_detour.is_some(),
         command_options = hooks.command_option_detours.len(),
         title_bar = hooks.title_bar_detours.len(),
+        volume = hooks.volume_detours.len(),
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
         http_polls = hooks.http_polls.is_some(),
