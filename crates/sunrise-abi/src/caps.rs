@@ -45,6 +45,7 @@ bitflags! {
         const CHAT_REPLY          = 1 << 42;
         const CHAT_EDITS          = 1 << 44;
         const SHOW_ACTIVITY       = 1 << 45;
+        const NODE_RENDER         = 1 << 49;
     }
 }
 
@@ -97,6 +98,7 @@ impl SunriseCaps {
             | Self::CHAT_REPLY
             | Self::CHAT_EDITS
             | Self::SHOW_ACTIVITY
+            | Self::NODE_RENDER
     }
 
     pub fn all_verified() -> Self {

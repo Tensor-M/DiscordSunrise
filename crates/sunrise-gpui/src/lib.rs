@@ -6,6 +6,7 @@ pub mod chat_reply;
 pub mod chatbar;
 pub mod d3d11_renderer;
 pub mod dcomp;
+pub mod decorate;
 pub mod dom_mutations;
 pub mod drawer;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod keybinds;
 pub mod live_overlay;
 pub mod markdown;
 pub mod native_settings;
+pub mod node_tree;
 pub mod picker;
 pub mod prepaint;
 pub mod redraw;
@@ -207,6 +209,7 @@ impl GpuiSubsystem {
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
         crate::chat_edits::install_chat_edits_from_locators(module_base, &locators, wrap);
         crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
+        crate::node_tree::install_nodes_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {
@@ -247,6 +250,7 @@ impl GpuiSubsystem {
     pub fn on_dcomp_commit_frame_end(&self) {
         on_seam3_frame_committed();
         self.mutations.on_frame_end();
+        crate::decorate::global_decorations().on_frame_end();
         crate::prepaint::on_prepaint_frame_committed();
     }
 

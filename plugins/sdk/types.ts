@@ -461,6 +461,15 @@ export interface MessageRecord {
   received_at_ms: number | null;
 }
 
+/** The voice call that this Discord is in. Calls on the user's other devices do not count. */
+export interface CurrentCall {
+  channel_id: Snowflake;
+  /** `null` in a direct message or a group. */
+  guild_id: Snowflake | null;
+  /** When the user joined this channel, like `Date.now()`. */
+  since_ms: number;
+}
+
 export interface VoiceStateRecord {
   guild_id: number | string | null;
   channel_id: number | string | null;
@@ -617,6 +626,7 @@ export interface RawSunriseHost {
     getMember(guildId: string, userId: string): string | null;
     getMessage(id: string): string | null;
     getVoiceState(userId: string): string | null;
+    currentCall(): string | null;
     getPresence(userId: string): string | null;
     getRelationships(): string;
     isMessageDeleted(id: string): boolean;

@@ -1,7 +1,7 @@
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sunrise_abi::{PluginManifest, PluginPermission, StorageProvider};
+use sunrise_abi::{GatewayEvent, PluginManifest, PluginPermission, StorageProvider};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
@@ -36,7 +36,9 @@ impl Setup {
             entry: "timed.js".to_owned(),
             builtin: true,
             is_wasm: false,
-            permissions: PluginPermission::STORAGE_KV,
+            permissions: PluginPermission::STORAGE_KV
+                | PluginPermission::STORE_READ
+                | PluginPermission::GATEWAY_LISTEN,
             subscribed_events: Vec::new(),
         };
         self.session
@@ -155,6 +157,49 @@ fn a_reload_replaces_the_timers_and_a_failed_one_keeps_them() {
     reload(r#"ctx.timers.every(250, () => count("new"));"#).expect("reload");
     t.run(&t.all_timers());
     assert_eq!((t.stored("old").as_deref(), t.stored("new").as_deref()), (Some("1"), Some("1")));
+}
+
+#[test]
+fn a_timer_started_by_a_voice_event_sees_the_new_call() {
+    let t = setup();
+    t.load(
+        r#"
+        const store = (key) => ctx.storage.set(key, ctx.store.currentCall() || "none");
+        ctx.gateway.on("VOICE_STATE_UPDATE", () => {
+            store("in the event");
+            ctx.timers.after(50, () => store("in the timer"));
+        });
+        "#,
+    );
+    let event = |name: &str, data: serde_json::Value| {
+        t.session.process_gateway_event(&GatewayEvent {
+            name: name.to_owned(),
+            domain_id: 0,
+            payload_json: data.to_string(),
+            seq: None,
+            synthetic: false,
+        });
+    };
+    let user = serde_json::json!({ "id": "1300000000000000001", "username": "someone" });
+    event("READY", serde_json::json!({ "user": user, "session_id": "here" }));
+    event(
+        "VOICE_STATE_UPDATE",
+        serde_json::json!({
+            "user_id": "1300000000000000001",
+            "channel_id": "1300000000000000003",
+            "session_id": "here",
+        }),
+    );
+    assert_eq!(t.stored("in the event").as_deref(), Some("none"));
+    t.run(&t.all_timers());
+    let call: serde_json::Value = serde_json::from_str(&t.stored("in the timer").unwrap()).unwrap();
+    assert_eq!(call["channel_id"], "1300000000000000003", "a number would be rounded");
+    assert!(call["guild_id"].is_null());
+    let since = Duration::from_millis(call["since_ms"].as_u64().unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(now >= since && now - since < Duration::from_secs(60));
 }
 
 #[test]

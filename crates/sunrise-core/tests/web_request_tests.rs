@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sunrise_abi::StorageProvider;
+use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_gpui::native_settings::NativeSettingsAction;
 
@@ -71,7 +72,7 @@ fn ask(session: &SunriseCoreSession, plugin_id: &str) -> String {
 fn press(session: &SunriseCoreSession, plugin_id: &str, button: &str) -> String {
     let storage = session.bridge().storage();
     storage.kv_delete(plugin_id, "reply").unwrap();
-    session.handle_native_settings_action(&NativeSettingsAction::RunPluginAction {
+    change(session, NativeSettingsAction::RunPluginAction {
         plugin_id: plugin_id.to_owned(),
         key: button.to_owned(),
     });
@@ -85,8 +86,14 @@ fn press(session: &SunriseCoreSession, plugin_id: &str, button: &str) -> String 
     }
 }
 
+/// On the worker, like everything that people do on the settings page.
+fn change(session: &SunriseCoreSession, action: NativeSettingsAction) {
+    session.queue_ui_job(UiJob::SettingsAction(action));
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+}
+
 fn type_server(session: &SunriseCoreSession, plugin_id: &str, url: &str) {
-    session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+    change(session, NativeSettingsAction::UpdatePluginSetting {
         plugin_id: plugin_id.to_owned(),
         key: "server".to_owned(),
         value_json: serde_json::json!(url).to_string(),
