@@ -682,6 +682,12 @@ fn plugin_card(plugin: &NativePluginRow) -> RetainedNode {
             Some("Plugin settings"),
         ))
     });
+    let asks_for = (!plugin.asks_for.is_empty()).then(|| {
+        col()
+            .with_style(|s| s.w_full().gap(8.0))
+            .child(muted("If you turn it on, it can:"))
+            .child(permission_badges(plugin.asks_for.iter().map(|scope| permission_text(scope))))
+    });
     item_card(
         format!("sunrise-plugin-{}", plugin.id),
         vec![
@@ -694,6 +700,37 @@ fn plugin_card(plugin: &NativePluginRow) -> RetainedNode {
             .chain([plugin_switch(&plugin.id, plugin.enabled)])
             .collect(),
     )
+    .child_opt(asks_for)
+}
+
+fn permission_badges(permissions: impl Iterator<Item = String>) -> RetainedNode {
+    row()
+        .with_style(|s| s.w_full().wrap().gap(8.0))
+        .children(permissions.map(|permission| badge(permission, None, None)).collect())
+}
+
+fn permission_text(scope: &str) -> String {
+    if let Some(host) = scope.strip_prefix("network:") {
+        return format!("Connect to {host}");
+    }
+    let text = match scope {
+        "store:read" => "See your servers, channels and messages",
+        "gateway:listen" => "See what happens in Discord live",
+        "gateway:mutate" => "Change what Discord receives",
+        "gateway:replay" => "Make Discord show things that nobody sent",
+        "rest:send" => "Load public things from Discord",
+        "rest:write" => "Send requests to Discord without your login",
+        "rest:intercept" => "Block requests of Discord",
+        "styles:write" => "Change how Discord looks",
+        "storage:kv" => "Save data on your PC",
+        "storage:secrets" => "Save secrets on your PC",
+        "keybinds" => "Use keyboard shortcuts",
+        "external:fetch" => "Connect to websites",
+        "local:ipc" => "Change your activity",
+        "message:box" => "Start replies",
+        other => other,
+    };
+    text.to_owned()
 }
 
 fn theme_card(theme: &NativeThemeRow) -> RetainedNode {
@@ -911,15 +948,7 @@ fn package_view(
         col()
             .with_style(|s| s.w_full().gap(8.0))
             .child(heading("Permissions", 3))
-            .child(
-                row().with_style(|s| s.w_full().wrap().gap(8.0)).children(
-                    entry
-                        .permissions
-                        .iter()
-                        .map(|permission| badge(permission, None, None))
-                        .collect(),
-                ),
-            )
+            .child(permission_badges(entry.permissions.iter().cloned()))
     });
     let readme = (!entry.readme_markdown.trim().is_empty()).then(|| {
         col()

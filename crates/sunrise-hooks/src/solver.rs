@@ -59,6 +59,7 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
 };
 
+use crate::analytics::{AnalyticsSend, Answer, solve_send};
 use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
     solve_command_selected_event,
@@ -102,7 +103,6 @@ const RS_ANCHOR_SUFFIXES: &[&str] = &[
     "vendor/gpui/src/action.rs",
     "directx_renderer/discord_frame_latency.rs",
     "gpui_platform_windows/src/direct_write.rs",
-    "crates/client/src/ops/monitoring.rs",
 ];
 
 const RS_DOMAINS_MOD: usize = 0;
@@ -125,7 +125,6 @@ const RS_A11Y_SNAPSHOT: usize = 16;
 const RS_GPUI_ACTION: usize = 17;
 const RS_FRAME_LATENCY: usize = 18;
 const RS_DIRECT_WRITE: usize = 19;
-const RS_CLIENT_MONITORING: usize = 20;
 
 const STR_ANCHORS: &[&[u8]] = &[
     b"no domains::ALL row has this name",
@@ -182,6 +181,8 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"TOAST_IMAGE_SAVED",
     b"title-bar-update-bounce",
     b"UPDATE_DOWNLOADED",
+    b"/science",
+    b"/beaker",
 ];
 
 const TAG_STR_BASE: u16 = 0;
@@ -241,6 +242,8 @@ const STR_VE_MANA_ICON: u16 = TAG_STR_BASE + 50;
 const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 51;
 const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 52;
 const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
+const STR_SCIENCE: u16 = TAG_STR_BASE + 54;
+const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 55;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -259,7 +262,9 @@ pub struct StageTimingsMs {
 pub struct TelemetryChokePoints {
     pub sentry_hook_minidump: Option<u64>,
     pub live_minidump_writer: Option<u64>,
-    pub metrics_v2_submit: Option<u64>,
+    pub science: Option<AnalyticsSend>,
+    pub client_telemetry: Option<AnalyticsSend>,
+    pub metrics: Option<AnalyticsSend>,
 }
 
 impl TelemetryChokePoints {
@@ -271,8 +276,8 @@ impl TelemetryChokePoints {
         if let Some(r) = self.live_minidump_writer {
             out.push(r);
         }
-        if let Some(r) = self.metrics_v2_submit {
-            out.push(r);
+        for send in [self.science, self.client_telemetry, self.metrics] {
+            out.extend(send.map(|send| send.poll));
         }
         out
     }
@@ -575,6 +580,10 @@ pub fn resolve_binary_with_report(
         table.rvas.insert(RVA_DWRITE_INIT.to_owned(), rva as u64);
     }
 
+    let analytics_send = |tag: u16, answer: Answer| {
+        let functions = funcs_for_whole_text(&pe, &xrefs_by_tag, tag);
+        solve_send(&pe, &functions, answer, &text_ptr_relocs)
+    };
     let telemetry_choke_points = TelemetryChokePoints {
         sentry_hook_minidump: funcs_for_tag(&pe, &xrefs_by_tag, STR_HOOK_MINIDUMP_KEPT)
             .into_iter()
@@ -584,7 +593,9 @@ pub fn resolve_binary_with_report(
             .into_iter()
             .next()
             .map(|r| r as u64),
-        metrics_v2_submit: solve_metrics_v2_submit(&pe, &xrefs_by_tag).map(|r| r as u64),
+        science: analytics_send(STR_SCIENCE, Answer::Words(2)),
+        client_telemetry: analytics_send(STR_CLIENT_TELEMETRY, Answer::Words(1)),
+        metrics: analytics_send(STR_METRICS_V2, Answer::Flag),
     };
 
     let div_new_candidates = find_div_new_candidates(&pe, &xrefs_by_tag, tracking_alloc);
@@ -1815,6 +1826,24 @@ fn funcs_for_tag(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>, tag: u16)
     v
 }
 
+fn funcs_for_whole_text(
+    pe: &PeImage,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+    tag: u16,
+) -> Vec<u32> {
+    let len = STR_ANCHORS[(tag - TAG_STR_BASE) as usize].len() as u32;
+    let mut functions: Vec<u32> = xrefs
+        .get(&tag)
+        .into_iter()
+        .flatten()
+        .filter(|xref| xref.fat_len == Some(len))
+        .filter_map(|xref| Some(pe.find_function(xref.site_rva)?.begin_rva))
+        .collect();
+    functions.sort_unstable();
+    functions.dedup();
+    functions
+}
+
 fn func_tag_counts(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>, tag: u16) -> FxHashMap<u32, usize> {
     let mut counts = FxHashMap::default();
     if let Some(list) = xrefs.get(&tag) {
@@ -2952,13 +2981,6 @@ fn solve_dwrite_init(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Op
         }
     }
     cands.first().copied()
-}
-
-fn solve_metrics_v2_submit(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let by_path = funcs_for_tag(pe, xrefs, STR_METRICS_V2);
-    let by_mon = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_CLIENT_MONITORING as u16);
-    let both = intersect_funcs(&by_path, &by_mon);
-    both.first().copied().or_else(|| by_mon.first().copied())
 }
 
 fn pick_highest_caller(

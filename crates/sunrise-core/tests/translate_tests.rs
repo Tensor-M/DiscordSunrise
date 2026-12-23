@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sunrise_abi::{
     GatewayEvent, LocatorTable, OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, RVA_APP_BORROW_DROP,
-    RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_PLAN_DROP, StorageProvider, UiEvent,
+    RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_PLAN_DROP, UiEvent,
 };
 use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
@@ -228,8 +228,6 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     ] {
         change_setting(&session, key, value);
     }
-    let storage = session.bridge().storage();
-    storage.kv_set(PLUGIN, "allowed", r#"["libretranslate"]"#, None).unwrap();
     event(&session, "READY", json!({ "user": { "id": ME, "username": "someone" } }));
     event(
         &session,

@@ -35,6 +35,8 @@ const STYLE: usize = 0x68;
 const ROLE: usize = 0xFB;
 const ROLE_OF_NAMES: u8 = 4;
 const PROFILE_USER: usize = 0x258;
+const LAYOUT: usize = 0x210;
+static NAME_LINES: [u64; 2] = [1, 2];
 const PART_WORDS: usize = 96;
 const LABEL: usize = 0x198;
 const GROUP: usize = 0x120;
@@ -308,12 +310,17 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
             (OFF_NODE_RARE_ID, ID),
             (OFF_NODE_STYLE, STYLE),
             (OFF_NODE_ROLE, ROLE),
+            (OFF_NODE_RARE_LAYOUT, LAYOUT),
             (OFF_NODE_ROLE_OF_NAMES, ROLE_OF_NAMES.into()),
             (OFF_PROFILE_USER, PROFILE_USER),
         ] {
             locators.struct_offsets.insert(key.to_owned(), offset);
         }
         const BASE: usize = 0x20000;
+        for (key, layout) in [GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER].into_iter().zip(&NAME_LINES) {
+            let at = layout as *const u64 as usize - BASE;
+            locators.globals.insert(key.to_owned(), at as u64);
+        }
         install_nodes_from_locators(BASE, &locators, |va| functions[va - BASE - 1].1);
         install_node_render_orig_ptr(mock_render as *mut c_void);
         install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
@@ -599,6 +606,33 @@ fn a_decorated_element_can_be_a_node_or_not() {
     assert_eq!(lay_out(discord, &name), 0);
 }
 
+/// The bar with buttons on a message: Discord gives it a key, and its ID only as a label.
+#[test]
+fn a_button_goes_behind_the_ones_in_the_bar_of_a_message() {
+    let (_guard, discord) = discord();
+    const MESSAGE: Snowflake = 200_000_000_000_000_002;
+    let name = format!("msg-bar-{MESSAGE}");
+    let bar = || {
+        let named = Named {
+            key: Some("hover-bar-frame"),
+            label: Some(&name),
+            children: 4,
+            ..Default::default()
+        };
+        draw(node(named)).unwrap()
+    };
+    decorate("msg-bar-");
+    assert_eq!(bar(), ["0", "1", "2", "3"]);
+    assert_eq!(questions(), [format!("[\"{MESSAGE}\"]")]);
+    let overview = |drawn| [(PLUGIN.to_owned(), "msg-bar-".to_owned(), 1, drawn)];
+    assert_eq!(global_decorations().overview(), overview(0));
+    answer(MESSAGE, Some("translate"));
+    assert_eq!(global_decorations().overview(), overview(1));
+    let buttons = bar();
+    assert_eq!(buttons[..4], ["0", "1", "2", "3"]);
+    assert_eq!(lay_out(discord, &buttons[4]), 1);
+}
+
 #[test]
 fn old_rows_are_forgotten() {
     let (_guard, _) = discord();
@@ -767,12 +801,56 @@ fn a_drawing_can_go_right_after_the_name() {
     assert_eq!(host_in(names), Some(1));
     assert_eq!(host_in(shown), None);
 
-    // Without a line around the name, or without a name, the end has to do.
+    // Without a line around the name, or without a name, the end of a row has to do.
     for without in [node(Named::default()), with_children(node(Named::default()), &[person()])] {
-        let shown = row(without);
+        let column = row(without);
+        draw(column);
+        assert_eq!(host_in(column), None, "it would get a line of its own");
+        let shown = line(&[without]);
+        unsafe { write_text(part(shown, RARE).add(GROUP), "member-row-5") };
         draw(shown);
-        assert_eq!(host_in(shown), Some(2));
+        assert_eq!(host_in(shown), Some(1));
     }
+}
+
+/// The first line of a message: something that is always there, the name, and what follows.
+fn text_line(layout: &'static u64, children: &[*mut u64]) -> *mut u64 {
+    let line = with_children(node(Named::default()), children);
+    unsafe {
+        let rare = part(line, RARE);
+        word(rare, LAYOUT - 8).write(1);
+        word(rare, LAYOUT).write(layout as *const u64 as u64);
+    }
+    line
+}
+
+#[test]
+fn in_a_message_it_goes_between_the_name_and_the_time() {
+    let (_guard, _) = discord();
+    known("message-header-", 7);
+    let plain = || node(Named::default());
+    let label = |header: *mut u64| unsafe {
+        write_text(part(header, LABELS).add(LABEL), "message-header-7");
+        header
+    };
+    for layout in &NAME_LINES {
+        let line = text_line(layout, &[plain(), plain(), plain()]);
+        let header = label(with_children(plain(), &[with_children(plain(), &[line])]));
+        draw(header);
+        assert_eq!(host_in(line), Some(2));
+        draw(header);
+        assert_eq!(unsafe { children_of(inner(line)) }.len(), 4, "only once");
+        assert_eq!(host_in(header), None);
+
+        let line = label(text_line(layout, &[plain(), plain()]));
+        draw(line);
+        assert_eq!(host_in(line), Some(2));
+    }
+    static OTHER: u64 = 3;
+    let other = text_line(&OTHER, &[plain(), plain(), plain()]);
+    let header = label(with_children(plain(), &[other]));
+    draw(header);
+    assert_eq!([host_in(header), host_in(other)], [None, None], "better nothing than another line");
 }
 
 #[test]

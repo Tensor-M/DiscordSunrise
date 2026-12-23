@@ -103,13 +103,15 @@ interface Place {
   prefix: string;
   /** Where Discord leaves no room between a name and what comes after it. */
   space: number;
+  /** As high as the line it is in, where Discord does not center it. */
+  height?: number;
   beside?: "name";
   userOf(ctx: SunriseClient, id: Snowflake): Snowflake | null;
 }
 
 const PLACES: Place[] = [
   { setting: "showInMemberList", prefix: "member-row-", space: 0, beside: "name", userOf: (_, id) => id },
-  { setting: "showInChat", prefix: "message-header-", space: 4, beside: "name", userOf: authorOf },
+  { setting: "showInChat", prefix: "message-header-", space: 0, height: 22, beside: "name", userOf: authorOf },
   { setting: "showInDirectMessages", prefix: "dm-name-box-", space: 4, userOf: recipientOf },
   { setting: "showInProfiles", prefix: "profile-card-", space: 4, beside: "name", userOf: (_, id) => id },
 ];
@@ -138,13 +140,13 @@ export function devicesOf(presence: PresenceRecord): { icon: string; tooltip: st
   });
 }
 
-function draw(ctx: SunriseClient, icons: Map<string, string>, userId: Snowflake, space: number): VNode | null {
+function draw(ctx: SunriseClient, icons: Map<string, string>, userId: Snowflake, { space, height }: Place): VNode | null {
   const presence = ctx.store.getPresence(userId);
   if (!presence || ctx.store.getUser(userId)?.bot) return null;
   const devices = devicesOf(presence);
   if (devices.length === 0) return null;
   return ui.row(
-    { classes: ["platform-indicators"], style: { gap: 2, alignItems: "center", margin: { top: 0, right: 0, bottom: 0, left: space } } },
+    { classes: ["platform-indicators"], style: { gap: 2, alignItems: "center", height, margin: { top: 0, right: 0, bottom: 0, left: space } } },
     ...devices.map(({ icon, tooltip, color }) =>
       ui.row({ tooltip }, ui.icon(icons.get(icon)!, { style: { width: ICON_SIZE, fg: color } })),
     ),
@@ -162,7 +164,7 @@ function decorate(ctx: SunriseClient, icons: Map<string, string>, place: Place) 
       drawn.delete(id);
       drawn.set(id, userId);
       if (drawn.size > MAX_DRAWN) drawn.delete(drawn.keys().next().value!);
-      return userId === null ? null : draw(ctx, icons, userId, place.space);
+      return userId === null ? null : draw(ctx, icons, userId, place);
     },
     { beside: place.beside },
   );

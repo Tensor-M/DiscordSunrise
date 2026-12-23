@@ -66,9 +66,6 @@ pub enum DrawerCommand {
     UnquarantineHook {
         hook_id: String,
     },
-    ToggleTelemetryShield {
-        enabled: bool,
-    },
     CloseDrawer,
 }
 
@@ -82,6 +79,7 @@ pub struct DiagnosticsSnapshot {
     pub allocator_live_bytes: i64,
     pub build_version: String,
     pub telemetry_shield_enabled: bool,
+    pub unblocked_analytics: Vec<&'static str>,
     pub blocked_telemetry_requests: u64,
     pub blocked_crash_reports: u64,
 }
@@ -97,6 +95,7 @@ impl Default for DiagnosticsSnapshot {
             allocator_live_bytes: 0,
             build_version: String::new(),
             telemetry_shield_enabled: true,
+            unblocked_analytics: Vec::new(),
             blocked_telemetry_requests: 0,
             blocked_crash_reports: 0,
         }
@@ -455,19 +454,11 @@ impl SafeModeDrawer {
                     "Tracking Allocator Live Bytes: {}",
                     self.diagnostics.allocator_live_bytes
                 ));
-                ui.horizontal(|ui| {
-                    let mut shield = self.diagnostics.telemetry_shield_enabled;
-                    if ui
-                        .checkbox(&mut shield, "Block Outbound Telemetry & Crash Reports")
-                        .changed()
-                    {
-                        self.diagnostics.telemetry_shield_enabled = shield;
-                        commands.push(DrawerCommand::ToggleTelemetryShield { enabled: shield });
-                    }
-                });
+                let (text, color) = telemetry_status(&self.diagnostics, positive, danger);
+                ui.label(RichText::new(text).color(color));
                 ui.label(
                     RichText::new(format!(
-                        "Blocked: {} analytics/metrics, {} crash/Sentry reports",
+                        "Stopped since Discord started: {} analytics, {} crash reports",
                         self.diagnostics.blocked_telemetry_requests,
                         self.diagnostics.blocked_crash_reports
                     ))
@@ -523,6 +514,21 @@ impl SafeModeDrawer {
                 }
             });
         });
+    }
+}
+
+fn telemetry_status(
+    diagnostics: &DiagnosticsSnapshot,
+    positive: Color32,
+    danger: Color32,
+) -> (String, Color32) {
+    if !diagnostics.telemetry_shield_enabled {
+        ("Discord's analytics and crash reports are not blocked".to_owned(), danger)
+    } else if !diagnostics.unblocked_analytics.is_empty() {
+        let requests = diagnostics.unblocked_analytics.join(", ");
+        (format!("This version of Discord still sends {requests}"), danger)
+    } else {
+        ("Discord's analytics and crash reports are blocked".to_owned(), positive)
     }
 }
 
@@ -682,4 +688,27 @@ fn render_plugin_settings_form(
 
 fn rgba_to_color32(rgba: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_says_what_discord_still_sends() {
+        let (positive, danger) = (Color32::GREEN, Color32::RED);
+        let mut diagnostics = DiagnosticsSnapshot::default();
+        let status = telemetry_status(&diagnostics, positive, danger);
+        assert_eq!(status.1, positive);
+
+        diagnostics.unblocked_analytics = vec!["POST /science", "POST /beaker"];
+        let status = telemetry_status(&diagnostics, positive, danger);
+        assert!(status.0.ends_with("still sends POST /science, POST /beaker"));
+        assert_eq!(status.1, danger);
+
+        diagnostics.telemetry_shield_enabled = false;
+        let status = telemetry_status(&diagnostics, positive, danger);
+        assert!(status.0.ends_with("not blocked"));
+        assert_eq!(status.1, danger);
+    }
 }

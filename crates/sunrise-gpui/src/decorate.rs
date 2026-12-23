@@ -28,7 +28,9 @@ use crate::native_settings::invalidate_phoenix_window;
 use crate::node_tree::{
     HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, style_host_div,
 };
-use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
+use crate::redraw::{
+    HostView, RedrawSurface, record_surface_view, redraw_views_with_new_sizes, view_being_drawn,
+};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, push_child_into_phoenix_div,
@@ -255,6 +257,18 @@ impl Decorations {
         (drawn, self.drawn_nanos.load(Ordering::Relaxed) / drawn.max(1))
     }
 
+    /// For each decorator: what it is for, how many names of that kind were on screen, and on how
+    /// many of them the plugin draws something. Tells apart why something is not there.
+    pub fn overview(&self) -> Vec<(String, String, usize, usize)> {
+        let state = self.state.lock();
+        let decorators = state.decorators.iter().map(|decorator| {
+            let DecoratorSpec { plugin_id, prefix, .. } = &decorator.spec;
+            let drawn = decorator.entries.values().filter(|entry| !entry.look.is_empty());
+            (plugin_id.clone(), prefix.clone(), decorator.entries.len(), drawn.count())
+        });
+        decorators.collect()
+    }
+
     pub fn add(&self, decorator: DecoratorSpec) {
         self.filter.add(&decorator.prefix, false);
         self.is_active.store(true, Ordering::Release);
@@ -339,7 +353,7 @@ impl Decorations {
             let event = UiEvent::Submit(serde_json::json!(ids).to_string());
             emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, event);
         }
-        redraw_views(&outdated);
+        redraw_views_with_new_sizes(&outdated);
     }
 
     fn apply_changes(&self, state: &mut State) {

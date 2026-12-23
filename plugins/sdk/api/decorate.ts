@@ -12,8 +12,9 @@ export type Drawing = VNode | { tree?: VNode | null; style?: VNodeStyle | null }
 
 export interface DecorateOptions {
   /**
-   * `"name"` puts the drawing right after the name of the person that the element is about.
-   * Otherwise, and if there is no name on it, it goes to the end.
+   * `"name"` puts the drawing right after the name of the person that the element is about, in
+   * the same line. If there is no name on it, it goes to the end of a row, and is left out
+   * anywhere else. Without this option it always goes to the end.
    */
   beside?: "name";
 }

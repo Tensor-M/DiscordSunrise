@@ -338,8 +338,12 @@ impl BootStateHandle {
     }
 }
 
+const TELEMETRY_CHOKES_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedTelemetryChokes {
+    #[serde(default)]
+    pub version: u32,
     pub sampled_blake3: String,
     pub chokes: TelemetryChokePoints,
 }
@@ -347,7 +351,7 @@ pub struct CachedTelemetryChokes {
 pub fn load_cached_telemetry_chokes(path: &Path, blake3: &str) -> Option<TelemetryChokePoints> {
     let raw = std::fs::read_to_string(path).ok()?;
     let cached: CachedTelemetryChokes = serde_json::from_str(&raw).ok()?;
-    if cached.sampled_blake3 == blake3 {
+    if cached.version == TELEMETRY_CHOKES_VERSION && cached.sampled_blake3 == blake3 {
         Some(cached.chokes)
     } else {
         None
@@ -359,6 +363,7 @@ pub fn save_cached_telemetry_chokes(path: &Path, blake3: &str, chokes: &Telemetr
         let _ = std::fs::create_dir_all(parent);
     }
     let payload = CachedTelemetryChokes {
+        version: TELEMETRY_CHOKES_VERSION,
         sampled_blake3: blake3.to_owned(),
         chokes: chokes.clone(),
     };
@@ -1667,6 +1672,7 @@ impl ActiveHooksBundle {
             self.kept_message_detours.extend(detour);
         }
         sunrise_gpui::chat_reply::skip_messages(sunrise_hooks::is_message_kept);
+        sunrise_hooks::set_shown_change_callback(sunrise_gpui::redraw::redraw_with_new_sizes);
     }
 
     pub fn upgrade_telemetry_choke_points(
@@ -1676,10 +1682,8 @@ impl ActiveHooksBundle {
         boot_state: Option<&Arc<BootStateHandle>>,
         quarantined: &[String],
     ) {
-        let has_detourable = chokes.sentry_hook_minidump.is_some_and(|r| r != 0)
-            || chokes.live_minidump_writer.is_some_and(|r| r != 0);
         if !is_telemetry_guard_enabled()
-            || !has_detourable
+            || chokes.as_rva_list().is_empty()
             || is_hook_quarantined(quarantined, "telemetry_choke_points")
         {
             return;

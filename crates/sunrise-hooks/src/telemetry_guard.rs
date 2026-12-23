@@ -5,6 +5,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::S_OK;
 use windows::core::{HRESULT, PCWSTR};
 
+use crate::analytics::AnalyticsBlock;
 use crate::detour::InlineDetour;
 use crate::error::HooksError;
 use crate::iat::{IatHook, IatHookTable, find_iat_slots_any_dll};
@@ -39,6 +40,7 @@ const BLOCKED_TELEMETRY_HOSTS: &[&str] = &[
 
 const BLOCKED_TELEMETRY_EXACT_OR_PREFIX_PATHS: &[&str] = &[
     "/science",
+    "/beaker",
     "/track",
     "/metrics",
     "/error-reporting",
@@ -59,6 +61,7 @@ pub struct TelemetryBlockRecord {
 
 static TELEMETRY_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static TELEMETRY_BLOCKED_COUNT: AtomicU64 = AtomicU64::new(0);
+static ANALYTICS_BLOCKED_COUNT: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_BLOCK_LOG: Mutex<Vec<TelemetryBlockRecord>> = Mutex::new(Vec::new());
 
 pub fn should_enable_telemetry_guard_from_env() -> bool {
@@ -83,6 +86,10 @@ pub fn blocked_telemetry_count() -> u64 {
     TELEMETRY_BLOCKED_COUNT.load(Ordering::Acquire)
 }
 
+pub fn blocked_analytics_count() -> u64 {
+    ANALYTICS_BLOCKED_COUNT.load(Ordering::Acquire)
+}
+
 pub fn blocked_telemetry_records() -> Vec<TelemetryBlockRecord> {
     TELEMETRY_BLOCK_LOG.lock().clone()
 }
@@ -90,6 +97,7 @@ pub fn blocked_telemetry_records() -> Vec<TelemetryBlockRecord> {
 pub fn clear_telemetry_block_records() {
     TELEMETRY_BLOCK_LOG.lock().clear();
     TELEMETRY_BLOCKED_COUNT.store(0, Ordering::Release);
+    ANALYTICS_BLOCKED_COUNT.store(0, Ordering::Release);
 }
 
 pub fn record_telemetry_block(source: &str, target: &str) {
@@ -102,6 +110,11 @@ pub fn record_telemetry_block(source: &str, target: &str) {
         source: source.to_owned(),
         target: target.into(),
     });
+}
+
+pub(crate) fn record_analytics_block(request: &str) {
+    ANALYTICS_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+    record_telemetry_block("analytics", request);
 }
 
 pub fn is_crash_reporter_spawn(application_name: &str, command_line: &str) -> bool {
@@ -259,6 +272,7 @@ pub unsafe extern "C" fn suppress_live_minidump_stub(
 pub struct TelemetryGuard {
     hooks: IatHookTable,
     suppressed_detours: Vec<InlineDetour>,
+    analytics: Option<AnalyticsBlock>,
 }
 
 impl TelemetryGuard {
@@ -277,6 +291,7 @@ impl TelemetryGuard {
             return Ok(Self {
                 hooks,
                 suppressed_detours,
+                analytics: None,
             });
         }
 
@@ -319,14 +334,26 @@ impl TelemetryGuard {
             }
         }
 
+        let analytics = unsafe {
+            AnalyticsBlock::install(
+                module_base,
+                chokes.science,
+                chokes.client_telemetry,
+                chokes.metrics,
+            )
+        };
+
         Ok(Self {
             hooks,
             suppressed_detours,
+            analytics: Some(analytics),
         })
     }
 
     pub fn installed_hook_count(&self) -> usize {
-        self.hooks.len() + self.suppressed_detours.len()
+        self.hooks.len()
+            + self.suppressed_detours.len()
+            + self.analytics.as_ref().map_or(0, AnalyticsBlock::len)
     }
 }
 
