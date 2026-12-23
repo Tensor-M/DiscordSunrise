@@ -34,6 +34,7 @@ use crate::settings_shell::{
 pub const PHOENIX_DIV_SIZE: usize = 136;
 pub const MAX_PHOENIX_DIV_SIZE: usize = 512;
 pub const PHOENIX_SVG_SIZE: usize = 0x5A8;
+const BLOCK_MOUSE: u8 = 1;
 const BLOCK_MOUSE_EXCEPT_SCROLL: u8 = 2;
 pub const PHOENIX_INTERACTIVITY_SIZE: usize = 1272;
 pub const PHOENIX_ANY_ELEMENT_SIZE: usize = 32;
@@ -734,8 +735,8 @@ pub trait PhoenixHostOps: Send + Sync {
     fn gpui_div_set_tooltip(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
         let _ = (div_buf, text);
     }
-    fn gpui_div_block_hover(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE]) {
-        let _ = div_buf;
+    fn gpui_div_block_mouse(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], blocks_scroll: bool) {
+        let _ = (div_buf, blocks_scroll);
     }
     fn mana_switch_into_any(
         &self,
@@ -1226,12 +1227,17 @@ impl PhoenixHostOps for LivePhoenixHostOps {
         }
     }
 
-    fn gpui_div_block_hover(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE]) {
+    fn gpui_div_block_mouse(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], blocks_scroll: bool) {
         let Some(hitbox_off) = self.tier_a.div_hitbox_off else {
             return;
         };
+        let behavior = if blocks_scroll {
+            BLOCK_MOUSE
+        } else {
+            BLOCK_MOUSE_EXCEPT_SCROLL
+        };
         if let Some(interactivity) = unsafe { div_interactivity_ptr(div_buf) } {
-            unsafe { *interactivity.add(hitbox_off) = BLOCK_MOUSE_EXCEPT_SCROLL };
+            unsafe { *interactivity.add(hitbox_off) = behavior };
         }
     }
 

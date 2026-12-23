@@ -12,6 +12,7 @@ use sunrise_abi::{
     BuildFingerprint, GLOBAL_ACTION_LIST_HEAD, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
     LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
+    OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
     OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
     OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
@@ -247,6 +248,8 @@ const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
 const STR_SCIENCE: u16 = TAG_STR_BASE + 54;
 const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 55;
 const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 56;
+
+const INTERACTIVITY_FIELDS: std::ops::Range<usize> = 0x100..0x1000;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -927,6 +930,15 @@ pub fn resolve_binary_with_report(
         table
             .struct_offsets
             .insert(OFF_WINDOW_CONTENT_MASK_LEN.to_owned(), len_off);
+    }
+
+    if let Some((scroll_offset, content_size)) = solve_scroll_fields(&pe) {
+        for (key, off) in [
+            (OFF_INTERACTIVITY_SCROLL_OFFSET, scroll_offset),
+            (OFF_INTERACTIVITY_CONTENT_SIZE, content_size),
+        ] {
+            table.struct_offsets.insert(key.to_owned(), off);
+        }
     }
 
     if let Some(toast) = solve_toast(&pe, &xrefs_by_tag) {
@@ -4785,6 +4797,67 @@ fn solve_hitbox_offset(pe: &PeImage, occlude: u32) -> Option<usize> {
     found
 }
 
+fn solve_scroll_fields(pe: &PeImage) -> Option<(usize, usize)> {
+    let (at, scroll_offset) = find_scroll_clamp(pe.text_bytes())?;
+    let clamp = pe.find_function(pe.text.virtual_address + at as u32)?;
+    let code = pe.function_bytes(clamp)?;
+    let mut dec = Decoder::with_ip(64, code, clamp.begin_rva as u64, DecoderOptions::NONE);
+    let mut content_size = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        let reads_size = instr.mnemonic() == Mnemonic::Movsd
+            && instr.op1_kind() == OpKind::Memory
+            && !matches!(instr.memory_base(), Register::RSP | Register::RBP | Register::RIP);
+        let field = instr.memory_displacement64() as usize;
+        if reads_size
+            && INTERACTIVITY_FIELDS.contains(&field)
+            && content_size.replace(field).is_some_and(|other| other != field)
+        {
+            return None;
+        }
+    }
+    Some((scroll_offset, content_size?))
+}
+
+fn find_scroll_clamp(text: &[u8]) -> Option<(usize, usize)> {
+    const MAX_GAP: usize = 12;
+    let mut found = None;
+    for cmp in memchr::memchr_iter(0x83, text) {
+        let is_borrow_check = cmp > 0
+            && matches!(text[cmp - 1], 0x48 | 0x49)
+            && matches!(text.get(cmp + 1..cmp + 4), Some([0x78..=0x7F, 0x10, 0]));
+        if !is_borrow_check {
+            continue;
+        }
+        let Some((handle, _)) = checked_field_before(text, cmp - 1) else {
+            continue;
+        };
+        let Some(offset) = (0..=MAX_GAP.min(handle))
+            .find_map(|gap| checked_field_before(text, handle - gap))
+        else {
+            continue;
+        };
+        if found.replace(offset).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+fn checked_field_before(text: &[u8], end: usize) -> Option<(usize, usize)> {
+    let before = text.get(..end)?;
+    let code = match before {
+        [code @ .., 0x74, _] | [code @ .., 0x0F, 0x84, _, _, _, _] => code,
+        _ => return None,
+    };
+    let [.., 0x48 | 0x4C, 0x8B, modrm, a, b, c, d, 0x48 | 0x4D, 0x85, _] = code else {
+        return None;
+    };
+    let field = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    let is_rcx_field = modrm & 0xC7 == 0x81 && INTERACTIVITY_FIELDS.contains(&field);
+    is_rcx_field.then_some((code.len() - 10, field))
+}
+
 fn solve_update_state(pe: &PeImage, f: RuntimeFunction, before: u32) -> Option<u32> {
     let code = pe.slice_rva(f.begin_rva, (before - f.begin_rva) as usize)?;
     let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
@@ -5393,6 +5466,34 @@ mod tests {
         text.extend(read_mask(0x2E88, false));
         assert_eq!(solve_window_content_mask(&text), None);
         assert_eq!(solve_window_content_mask(&[0xC1, 0xE0, 0x04]), None);
+    }
+
+    #[test]
+    fn scroll_offset_is_solved_only_if_one_place_matches() {
+        let field = |modrm: u8, offset: u32| {
+            [&[0x4C, 0x8B, modrm][..], &offset.to_le_bytes(), &[0x4D, 0x85, 0xFF]].concat()
+        };
+        let clamp = |has_long_jump: bool| {
+            let jump: &[u8] = if has_long_jump {
+                &[0x0F, 0x84, 0x9E, 0, 0, 0]
+            } else {
+                &[0x74, 0x12]
+            };
+            [
+                &[0x90; 8][..],
+                &field(0xB9, 0x470),
+                jump,
+                &[0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF],
+                &field(0xA9, 0x458),
+                jump,
+                &[0x49, 0x83, 0x7D, 0x10, 0],
+            ]
+            .concat()
+        };
+        assert_eq!(find_scroll_clamp(&clamp(false)), Some((8, 0x470)));
+        assert_eq!(find_scroll_clamp(&clamp(true)), Some((8, 0x470)));
+        assert_eq!(find_scroll_clamp(&clamp(true).repeat(2)), None);
+        assert_eq!(find_scroll_clamp(&[0x49, 0x83, 0x7D, 0x10, 0]), None);
     }
 
     #[test]

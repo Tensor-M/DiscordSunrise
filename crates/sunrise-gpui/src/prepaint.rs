@@ -993,6 +993,19 @@ unsafe fn record_drawable_div_hitbox(
     }
 }
 
+unsafe fn measure_scroll_box(drawable_div: *const u8) {
+    if (drawable_div as usize) < MIN_VALID_USER_PTR
+        || unsafe { *drawable_div } != DRAWABLE_DIV_STATE_READY
+    {
+        return;
+    }
+    unsafe {
+        let inter_ptr = *(drawable_div.add(DRAWABLE_DIV_INTERACTIVITY_OFFSET) as *const *const u8);
+        let height = *(drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET + 12) as *const f32);
+        crate::smooth_scroll::measure_box(inter_ptr, height);
+    }
+}
+
 pub unsafe extern "C" fn sunrise_div_prepaint_detour(
     sret: *mut u8,
     drawable_div: *mut u8,
@@ -1000,6 +1013,7 @@ pub unsafe extern "C" fn sunrise_div_prepaint_detour(
     app: *mut c_void,
 ) -> *mut u8 {
     unsafe { record_drawable_div_hitbox(drawable_div, window, app) };
+    unsafe { measure_scroll_box(drawable_div) };
 
     let orig_raw = ORIG_DIV_PREPAINT.load(Ordering::Acquire);
     if !orig_raw.is_null() {

@@ -7403,6 +7403,88 @@ fn the_list_of_a_select_stays_in_the_window() {
 }
 
 #[test]
+fn nothing_scrolls_behind_a_dialog() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::interaction::record_measured_anchor;
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot,
+        build_settings_page, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::ui_kit::RetainedNode;
+    use sunrise_gpui::wndproc::{
+        InputRouter, global_input_router, handle_native_pointer_message,
+        intercept_queued_message_with_mods, register_global_input_router,
+    };
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_MOUSEWHEEL};
+
+    fn blocks_scroll(node: &RetainedNode, id: &str) -> Option<bool> {
+        if node.id == id {
+            return Some(node.blocks_scroll);
+        }
+        node.children.iter().find_map(|child| blocks_scroll(child, id))
+    }
+    let page_blocks = |id: &str| blocks_scroll(&build_settings_page(), id);
+    let wheel_at = |x: isize| {
+        let turned = WPARAM((-120i16 as u16 as usize) << 16);
+        let at = LPARAM(400 << 16 | x);
+        handle_native_pointer_message(HWND::default(), WM_MOUSEWHEEL, turned, at, 1.0)
+    };
+    let press = |code: usize, ctrl: bool| {
+        let mut msg = MSG { message: WM_KEYDOWN, wParam: WPARAM(code), ..Default::default() };
+        intercept_queued_message_with_mods(&mut msg, ctrl, false, false)
+    };
+    const END: usize = 0x23;
+    const HOME: usize = 0x24;
+    const PAGE_DOWN: usize = 0x22;
+    const PANE: &str = "user-settings-content";
+
+    if global_input_router().is_none() {
+        register_global_input_router(Arc::new(parking_lot::Mutex::new(InputRouter::new())));
+    }
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "demo".into(),
+            name: "Demo".into(),
+            enabled: true,
+            settings: vec![NativePluginSettingItem {
+                key: "mode".into(),
+                select_options: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                selected_value: "a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    open_settings_page_for_tests();
+    record_measured_anchor(PANE, ClipRectF::new(300.0, 0.0, 1100.0, 800.0));
+
+    assert!(!wheel_at(100) && !wheel_at(700) && !press(END, false) && !press(HOME, false));
+    assert!(dispatch_native_settings_hit("sunrise-filter-dropdown-trigger"));
+    assert_eq!(page_blocks("sunrise-dropdown-scrim"), Some(false));
+
+    assert!(dispatch_native_settings_hit("sunrise-plugin-gear-demo"));
+    assert_eq!(page_blocks("sunrise-modal-scrim"), Some(true));
+    assert_eq!(page_blocks("sunrise-modal-card"), Some(false));
+    assert!(wheel_at(100), "the sidebar does not scroll");
+    assert!(!wheel_at(700), "the dialog does");
+    assert!(press(END, false) && press(HOME, false));
+    assert!(!press(END, true) && !press(PAGE_DOWN, false));
+    assert!(dispatch_native_settings_hit("sunrise-modal-select-trigger-demo__mode"));
+    assert_eq!(page_blocks("sunrise-dropdown-scrim"), Some(true));
+
+    assert!(dispatch_native_settings_hit("sunrise-modal-close"));
+    assert!(!wheel_at(100) && !press(END, false));
+
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+    record_measured_anchor(PANE, ClipRectF::new(0.0, 0.0, 720.0, 720.0));
+}
+
+#[test]
 fn github_links_only_contain_what_belongs_in_them() {
     use sunrise_gpui::native_settings::{
         NativeMarketplaceEntry, plugin_source_url, report_plugin_url,
