@@ -619,24 +619,23 @@ fn old_rows_are_forgotten() {
 }
 
 #[test]
-fn numbers_are_used_again_but_not_in_the_same_frame() {
-    let (_guard, discord) = discord();
-    next_frame(discord);
-    let start = |id: Snowflake| {
+fn numbers_rest_for_long_before_they_are_used_again() {
+    let (_guard, _) = discord();
+    let mut last_used = std::collections::HashMap::new();
+    let mut shortest_rest = None;
+    for round in 1..=9_000_u64 {
         decorate("member-row-");
-        let name = format!("member-row-{id}");
+        let name = format!("member-row-{round}");
         draw(node(Named { group: Some(&name), ..Default::default() }));
-        answer(id, Some("online"));
-        host_of(&name)
-    };
-    let first = start(1);
-    global_decorations().remove(PLUGIN, 7);
-    let second = start(2);
-    assert_ne!(first, second);
-    global_decorations().remove(PLUGIN, 7);
-    global_decorations().flush();
-    next_frame(discord);
-    assert!([first, second].contains(&start(3)));
+        answer(round, Some("online"));
+        if let Some(before) = last_used.insert(host_of(&name), round) {
+            let rest = round - before;
+            shortest_rest = Some(shortest_rest.map_or(rest, |known: u64| known.min(rest)));
+        }
+        global_decorations().remove(PLUGIN, 7);
+        global_decorations().flush();
+    }
+    assert!(shortest_rest.is_some_and(|rest| rest > 8_000), "{shortest_rest:?}");
 }
 
 #[test]
