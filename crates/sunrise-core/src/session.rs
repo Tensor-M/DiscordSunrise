@@ -1439,13 +1439,8 @@ impl SunriseCoreSession {
         self.bridge.dispatch_inbound_gateway(event)
     }
 
-    /// READY and READY_SUPPLEMENTAL are only for the store. Plugins never get them, because READY
-    /// holds the user's sessions and keys.
     pub fn read_login_event(&self, name: &str, json: &str) {
-        if let Err(err) = self.bridge.shadow_store().ingest_event(name, json) {
-            tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");
-        }
-        self.bridge.tell_changed_presences();
+        self.bridge.read_login_event(name, json);
     }
 
     pub fn process_rest_request(

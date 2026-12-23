@@ -5,6 +5,7 @@
 
 use super::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_runtime::MessageVerdict;
 
 /// A little longer than one web request may take, and shorter than the time after which pressing
@@ -25,6 +26,7 @@ struct Run {
 pub(super) struct OutgoingMessages {
     runs: Mutex<BTreeMap<u64, Run>>,
     session: OnceLock<Weak<SunriseCoreSession>>,
+    asked_count: AtomicU64,
 }
 
 impl OutgoingMessages {
@@ -43,6 +45,13 @@ fn unsent(message: &TypedCommand, why: &str) -> String {
 }
 
 impl SunriseCoreSession {
+    /// The plugins that see messages before they are sent, and how often one was asked.
+    pub fn message_listeners(&self) -> (Vec<String>, u64) {
+        let listeners = self.runtime.js_host().message_listeners();
+        let plugin_ids = listeners.into_iter().map(|(plugin_id, _)| plugin_id).collect();
+        (plugin_ids, self.outgoing.asked_count.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn check_message(&self, message: &TypedCommand) {
         let is_unchanged_edit = message.edited.is_some_and(|id| {
             let known = self.bridge.shadow_store().get_message(id);
@@ -53,6 +62,12 @@ impl SunriseCoreSession {
             false => self.runtime.js_host().message_listeners().into(),
         };
         let run = message.run();
+        if let (true, Some((plugin_id, _))) = (message.is_correction, listeners.front()) {
+            let name = self.plugin_name(plugin_id);
+            let why = format!("{name} cannot change corrections like s/old/new, so edit the message");
+            finish_command(message, AfterCommand::Keep, || {});
+            return self.show_unsent(plugin_id, unsent(message, &why));
+        }
         self.outgoing.runs.lock().insert(
             run,
             Run {
@@ -95,6 +110,7 @@ impl SunriseCoreSession {
         let Some((plugin_id, listener, turn, message)) = next else {
             return self.release_message(run);
         };
+        self.outgoing.asked_count.fetch_add(1, Ordering::Relaxed);
         let session = self.outgoing.session.get().cloned().unwrap_or_default();
         let on_verdict = move |verdict| {
             if let Some(session) = session.upgrade() {
@@ -195,9 +211,8 @@ mod tests {
         SunriseCoreSession::new(SunriseSessionConfig::headless(dir.path())).unwrap()
     }
 
-    fn load(session: &SunriseCoreSession, id: &str, listener: &str) {
-        let scopes = ["message:send", "storage:kv"];
-        let manifest = PluginManifest {
+    fn manifest(id: &str) -> PluginManifest {
+        PluginManifest {
             id: id.to_owned(),
             name: id.to_uppercase(),
             version: "1.0.0".to_owned(),
@@ -208,7 +223,12 @@ mod tests {
             is_wasm: false,
             permissions: PluginPermission::MESSAGE_SEND | PluginPermission::STORAGE_KV,
             subscribed_events: Vec::new(),
-        };
+        }
+    }
+
+    fn load(session: &SunriseCoreSession, id: &str, listener: &str) {
+        let scopes = ["message:send", "storage:kv"];
+        let manifest = manifest(id);
         let source = format!(
             r#"globalThis.__sunrise_register({{ start(ctx) {{
                 ctx.messages.onSend((json) => {{
@@ -340,6 +360,40 @@ mod tests {
         let bridge = session.bridge.clone();
         drop(session);
         assert_eq!(bridge.notices().len(), 1, "nothing happens any more when Discord closes");
+    }
+
+    #[test]
+    fn a_correction_is_not_a_text_that_plugins_can_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        load(&session, "a", "return 'changed';");
+        let mut correction = TypedCommand::new("s/old/new", CHANNEL);
+        correction.is_correction = true;
+        session.check_message(&correction);
+        assert_eq!(read(&session, "a", "saw"), None);
+        let expected = "A cannot change corrections like s/old/new, so edit the message. Your \
+                        message was not sent and is still in the message box.";
+        assert_eq!(notices(&session), [expected]);
+        assert_eq!(session.message_listeners(), (vec!["a".to_owned()], 0));
+        check(&session, "hi");
+        assert_eq!(session.message_listeners().1, 1);
+    }
+
+    #[test]
+    fn a_plugin_is_told_if_messages_are_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        session.runtime.js_host().set_messages_in_reach(false);
+        let source = r#"globalThis.__sunrise_register({ start(ctx) {
+            try { ctx.messages.onSend(() => null); }
+            catch (err) { ctx.storage.set("why", err.message); }
+        } });"#;
+        let broker = PermissionBroker::from_scopes("a", &["message:send", "storage:kv"]).unwrap();
+        let manifest = manifest("a");
+        session.runtime.load_js_plugin_with_broker(manifest, broker, source, "plugin.js").unwrap();
+        assert!(!session.runtime.js_host().wants_messages());
+        let why = read(&session, "a", "why").unwrap();
+        assert_eq!(why, "Sunrise cannot change messages in this version of Discord yet");
     }
 
     #[test]

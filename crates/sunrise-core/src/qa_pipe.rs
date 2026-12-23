@@ -7,6 +7,7 @@ use std::time::Duration;
 use sunrise_abi::BootPhase;
 use sunrise_gpui::animations::request_animation_frame_pace;
 use sunrise_gpui::assets::asset_intercept_hits;
+use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
 use sunrise_gpui::chatbar::{
     chatbar_click_count, chatbar_splice_count, hovered_chatbar_button_id,
     is_any_chatbar_button_hovered, is_chatbar_animation_active, last_spliced_chatbar_angle_deg,
@@ -41,7 +42,7 @@ use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
-    TypedCommand, is_holding_messages, is_slash_commands_hook_installed, submit_count,
+    TypedCommand, is_holding_messages, is_slash_commands_hook_installed, last_plan, submit_count,
 };
 use sunrise_gpui::title_bar_buttons::{title_bar_buttons, title_bar_clicks};
 use sunrise_gpui::wndproc::{
@@ -366,6 +367,18 @@ pub fn dispatch_qa_command(
     serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"encode failed"}"#.to_owned())
 }
 
+/// Shows whether plugins really get to see messages before they are sent.
+fn build_outgoing_status(session: &SunriseCoreSession) -> Value {
+    let (listeners, asked) = session.message_listeners();
+    json!({
+        "reaches_messages": is_slash_commands_hook_installed(),
+        "reaches_edits": is_chat_edits_hook_installed(),
+        "listeners": listeners,
+        "asked": asked,
+        "last_plan": last_plan(),
+    })
+}
+
 fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
     let commands = session.runtime().list_commands();
     json!({
@@ -376,6 +389,7 @@ fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
         "submit_count": submit_count(),
         "is_holding": is_holding_messages(),
         "held": held_messages(),
+        "outgoing": build_outgoing_status(session),
         "notices": session.bridge().notices().into_iter().map(|n| n.message).collect::<Vec<_>>(),
     })
 }
@@ -435,6 +449,7 @@ fn build_status_response(
     data.insert("boot_phase".to_owned(), json!(boot_phase));
     data.insert("silent_typing".to_owned(), json!(typing_dropped));
     data.insert("typing_endpoint_dropped".to_owned(), json!(typing_dropped));
+    data.insert("outgoing".to_owned(), build_outgoing_status(session));
     data.insert("typing_drop_fast_path".to_owned(), json!(is_typing_drop_fast_path_active()));
     data.insert("endpoint_rules_count".to_owned(), json!(endpoint_rules_count));
     data.insert("sunrise_page_active".to_owned(), json!(is_sunrise_settings_page_active()));

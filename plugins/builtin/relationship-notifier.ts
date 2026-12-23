@@ -82,7 +82,10 @@ export default definePlugin({
     };
 
     const seedFromStore = () => {
-      for (const rel of ctx.store.getRelationships()) {
+      const known = ctx.store.getRelationships();
+      if (known.length === 0) return;
+      relationships.clear();
+      for (const rel of known) {
         const userId = String(rel.user_id);
         const user = ctx.store.getUser(userId);
         relationships.set(userId, {
@@ -95,31 +98,8 @@ export default definePlugin({
     };
     seedFromStore();
 
-    const offReady = ctx.gateway.on("READY", (payload) => {
-      if (Array.isArray(payload.relationships)) {
-        relationships.clear();
-        for (const r of payload.relationships) {
-          const userId = String(r.user?.id ?? r.user_id ?? r.id ?? "");
-          if (!userId) continue;
-          relationships.set(userId, {
-            userId,
-            username: r.user?.global_name ?? r.user?.username ?? userId,
-            type: Number(r.type ?? 0),
-          });
-        }
-        saveRelationships();
-      }
-      if (Array.isArray(payload.guilds)) {
-        for (const g of payload.guilds) {
-          const id = String(g.id ?? "");
-          if (id && g.name) {
-            guilds.set(id, { id, name: String(g.name) });
-          }
-        }
-        saveGuilds();
-      }
-      return null;
-    });
+    // The store has everyone by the time this comes.
+    const offReady = ctx.gateway.on("READY", seedFromStore);
 
     const offGuildCreate = ctx.gateway.on("GUILD_CREATE", (payload) => {
       const id = String(payload.id ?? "");

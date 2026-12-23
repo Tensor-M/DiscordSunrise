@@ -91,6 +91,10 @@ function parseJsonOrNull<T>(raw: string | null | undefined): T | null {
 }
 
 export interface GatewayClient {
+  /**
+   * Runs for every event Discord gets. `READY` and `READY_SUPPLEMENTAL` come with an empty payload,
+   * because they hold the user's sessions and keys. What plugins need of them is in `ctx.store` by then.
+   */
   on(
     eventName: string,
     handler: (payload: any, event: GatewayEvent) => GatewayInterceptOutcome | Record<string, any> | void | null,
