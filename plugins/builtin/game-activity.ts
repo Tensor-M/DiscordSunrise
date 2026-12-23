@@ -39,7 +39,10 @@ function tooltipFor(isShown: boolean | null): string {
   return isShown ? "Stop sharing my activity" : "Share my activity";
 }
 
-/** The same size and colors as the button that opens Discord's settings. Red like a muted one. */
+/**
+ * The same size and colors as the button that opens Discord's settings. Red like a muted one if the
+ * activity is hidden. Dimmed if that is not known, so that it never looks like one of the two.
+ */
 function drawButton(ctx: SunriseClient): void {
   const isShown = ctx.account.getShowActivity();
   const isHidden = isShown === false;
@@ -54,6 +57,7 @@ function drawButton(ctx: SunriseClient): void {
         radius: 8,
         alignItems: "center",
         justifyContent: "center",
+        opacity: isShown === null ? 0.4 : 1,
         fg: isHidden ? "control-critical-secondary-icon-default" : "icon-subtle",
         hover: {
           bg: "control-secondary-background-hover",
