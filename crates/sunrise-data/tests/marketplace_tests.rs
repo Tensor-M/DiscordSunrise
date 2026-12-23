@@ -486,7 +486,7 @@ fn the_built_catalog_loads_and_installs() {
     let repo_catalog = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
-        .join("marketplace");
+        .join("marketplace-all");
     assert!(
         repo_catalog.join("index.json").is_file(),
         "run `bun run --cwd plugins build` first"
@@ -499,8 +499,8 @@ fn the_built_catalog_loads_and_installs() {
 
     let index = client.load_index().unwrap();
     let count = index.plugins.len();
-    assert!(count >= 20);
-    assert!(index.plugins.iter().all(|p| p.id != "silent-typing" && p.id != "no-track"));
+    assert!(count >= 21);
+    assert!(index.plugins.iter().all(|p| p.id != "no-track"));
     assert!(index.plugins.iter().any(|p| p.display_authors().is_empty()));
 
     for entry in &index.plugins {

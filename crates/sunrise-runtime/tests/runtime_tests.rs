@@ -1504,7 +1504,7 @@ fn wasm_loads_real_code_highlight_and_aot_caches() {
 fn quickjs_loads_real_dist_plugin_bundles() {
     let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
     let market_pkgs =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace/packages");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace-all/packages");
     if !dist.join("silent-typing.js").is_file() {
         return;
     }

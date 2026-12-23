@@ -1,19 +1,13 @@
-import type { SunrisePlugin } from "@sunrise/sdk";
-import clearUrls from "@plugins/clear-urls.ts";
-import sendTimestamps from "@plugins/send-timestamps.ts";
 import silentTyping from "@plugins/silent-typing.ts";
-import textReplace from "@plugins/text-replace.ts";
-import { renderDiscordText } from "./discord-text.ts";
 import { PreviewHost, type ShownButton } from "./preview-host.ts";
 
-const PLUGINS: SunrisePlugin<any>[] = [silentTyping, clearUrls, sendTimestamps, textReplace];
-const CHANNEL = "/channels/1";
+const TYPING_PATH = "/channels/1/typing";
 const TYPING_SHOWN_MS = 5000;
 const NOTICE_SHOWN_MS = 2400;
 
 export function startChatPreview(root: HTMLElement): void {
   const input = root.querySelector<HTMLTextAreaElement>("textarea")!;
-  const message = root.querySelector<HTMLElement>("[data-message]")!;
+  const toggle = root.querySelector<HTMLInputElement>("[data-plugin-switch]")!;
   const typing = root.querySelector<HTMLElement>("[data-typing]")!;
   const buttons = root.querySelector<HTMLElement>("[data-chatbar-buttons]")!;
   const notice = root.querySelector<HTMLElement>("[data-notice]")!;
@@ -47,33 +41,18 @@ export function startChatPreview(root: HTMLElement): void {
     return button;
   }
 
-  function showMessage(): void {
-    const sent = host.send("POST", `${CHANNEL}/messages`, JSON.stringify({ content: input.value }));
-    const content: string = JSON.parse(sent?.body ?? "{}").content ?? "";
-    message.replaceChildren(...renderDiscordText(content));
-  }
-
   function showTyping(): void {
     clearTimeout(typingTimer);
-    const isVisible = input.value !== "" && host.send("POST", `${CHANNEL}/typing`) !== null;
+    const isVisible = input.value !== "" && host.send("POST", TYPING_PATH) !== null;
     typing.classList.toggle("is-shown", isVisible);
     typingTimer = window.setTimeout(() => typing.classList.remove("is-shown"), TYPING_SHOWN_MS);
   }
 
-  for (const plugin of PLUGINS) {
-    const toggle = root.querySelector<HTMLInputElement>(`[data-plugin-switch="${plugin.id}"]`)!;
-    if (toggle.checked) host.start(plugin);
-    toggle.addEventListener("change", () => {
-      if (toggle.checked) host.start(plugin);
-      else plugin.stop();
-      showMessage();
-      if (plugin === silentTyping) showTyping();
-    });
-  }
-
-  input.addEventListener("input", () => {
-    showMessage();
+  if (toggle.checked) host.start(silentTyping);
+  toggle.addEventListener("change", () => {
+    if (toggle.checked) host.start(silentTyping);
+    else silentTyping.stop();
     showTyping();
   });
-  showMessage();
+  input.addEventListener("input", showTyping);
 }

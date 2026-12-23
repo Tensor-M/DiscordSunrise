@@ -1,10 +1,11 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { builtinPlugins } from "./builtin/index.ts";
 import { loadCommunityPlugins } from "./community.ts";
 import {
   CATALOG_METADATA,
   SILENT_TYPING_META,
+  TESTED_IDS,
   type MarketplaceAuthorMeta,
   type MarketplaceCategory,
 } from "./catalog-metadata.ts";
@@ -50,7 +51,8 @@ const rootDir = import.meta.dir;
 const repoDir = join(rootDir, "..");
 const distDir = join(rootDir, "dist");
 const marketplaceDir = join(repoDir, "marketplace");
-const packagesDir = join(marketplaceDir, "packages");
+const allPluginsDir = join(repoDir, "marketplace-all");
+const packagesDir = join(allPluginsDir, "packages");
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
@@ -149,7 +151,6 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
       subscribed_events: plugin.subscribedEvents,
       entry: `${plugin.id}.js`,
     });
-    continue;
   }
 
   if (!meta || !meta.category) {
@@ -179,7 +180,7 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
   const sha256 = sha256Hex(bundleBytes);
   // Every version has its own name, so an older catalog still finds the package it describes.
   const packagePath = `packages/${plugin.id}/${sha256.slice(0, 16)}.js`;
-  await rename(builtPath, join(marketplaceDir, packagePath));
+  await rename(builtPath, join(allPluginsDir, packagePath));
   catalogEntries.push({
     id: plugin.id,
     name: plugin.name,
@@ -203,21 +204,34 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
 catalogEntries.sort((a, b) => a.name.localeCompare(b.name));
 
 await writeFile(join(distDir, "manifest.json"), JSON.stringify(distManifest, null, 2), "utf8");
-const index = JSON.stringify(
-  { schema_version: 1, registry_name: "Sunrise Official Catalog", plugins: catalogEntries },
-  // Sunrise cannot read a catalog with half of a surrogate pair in it.
-  (key, value) => {
-    if (typeof value === "string" && !value.isWellFormed()) {
-      throw new Error(`the catalog has a broken character in ${key}: ${JSON.stringify(value)}`);
-    }
-    return value;
-  },
-  2,
-);
-if (Buffer.byteLength(index) > MAX_INDEX_BYTES) {
-  throw new Error(`the catalog is larger than ${MAX_INDEX_BYTES} bytes`);
+async function writeCatalog(dir: string, plugins: MarketplaceEntry[]): Promise<void> {
+  const index = JSON.stringify(
+    { schema_version: 1, registry_name: "Sunrise Official Catalog", plugins },
+    // Sunrise cannot read a catalog with half of a surrogate pair in it.
+    (key, value) => {
+      if (typeof value === "string" && !value.isWellFormed()) {
+        throw new Error(`the catalog has a broken character in ${key}: ${JSON.stringify(value)}`);
+      }
+      return value;
+    },
+    2,
+  );
+  if (Buffer.byteLength(index) > MAX_INDEX_BYTES) {
+    throw new Error(`the catalog is larger than ${MAX_INDEX_BYTES} bytes`);
+  }
+  await writeFile(join(dir, "index.json"), index, "utf8");
 }
-await writeFile(join(marketplaceDir, "index.json"), index, "utf8");
+
+const published = catalogEntries.filter(
+  ({ id, source_path }) => TESTED_IDS.has(id) || source_path.startsWith("plugins/community/"),
+);
+await rm(marketplaceDir, { recursive: true, force: true });
+await mkdir(join(marketplaceDir, "packages"), { recursive: true });
+for (const { bundle_path_or_url: path } of published) {
+  await cp(join(allPluginsDir, path), join(marketplaceDir, path));
+}
+await writeCatalog(marketplaceDir, published);
+await writeCatalog(allPluginsDir, catalogEntries);
 console.log(
-  `Built ${distManifest.length} default plugin(s) into plugins/dist/ and ${catalogEntries.length} catalog plugin(s) into marketplace/`,
+  `Built ${published.length} tested plugin(s) into marketplace/ and all ${catalogEntries.length} into marketplace-all/`,
 );

@@ -15,41 +15,24 @@ export interface Plugin {
   readme: string;
   sourcePath: string;
   discordServer: string | null;
-  /** Comes with Sunrise, so it is not in the Marketplace. */
-  isPreinstalled: boolean;
 }
 
-function toPlugin(entry: any, isPreinstalled: boolean): Plugin {
+function toPlugin(entry: any): Plugin {
   return {
     id: entry.id,
     name: entry.name,
     version: entry.version,
-    category: entry.category ?? "Privacy",
+    category: entry.category,
     summary: PLUGIN_SUMMARIES[entry.id] ?? entry.description,
-    authors: entry.authors.map((author: string | { name: string }) =>
-      typeof author === "string" ? author : author.name,
-    ),
+    authors: entry.authors.map((author: { name: string }) => author.name),
     permissions: entry.permissions,
     readme: entry.readme_markdown,
-    sourcePath: entry.source_path ?? `plugins/builtin/${entry.id}.ts`,
+    sourcePath: entry.source_path,
     discordServer: entry.discord_server,
-    isPreinstalled,
   };
 }
 
 /** What the Marketplace lists, from the same file that Sunrise downloads. */
 export const marketplacePlugins: Plugin[] = JSON.parse(
   readRepoFile("marketplace/index.json"),
-).plugins.map(
-  (entry: any) => toPlugin(entry, false),
-);
-
-export const preinstalledPlugins: Plugin[] = JSON.parse(
-  readRepoFile("plugins/dist/manifest.json"),
-).map(
-  (entry: any) => toPlugin(entry, true),
-);
-
-export const allPlugins: Plugin[] = [...preinstalledPlugins, ...marketplacePlugins].sort((a, b) =>
-  a.name.localeCompare(b.name),
-);
+).plugins.map(toPlugin);

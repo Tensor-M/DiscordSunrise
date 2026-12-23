@@ -2,14 +2,14 @@
 import "../../styles/prose.css";
 import Icon from "../../components/Icon.astro";
 import PageHeading from "../../components/PageHeading.astro";
-import { allPlugins } from "../../data/catalog.ts";
+import { marketplacePlugins } from "../../data/catalog.ts";
 import { PERMISSION_MEANINGS } from "../../data/permissions.ts";
 import Page from "../../layouts/Page.astro";
 import { renderMarkdown, withoutTitle } from "../../lib/markdown.ts";
 import { repositoryFile } from "../../site.ts";
 
 export function getStaticPaths() {
-  return allPlugins.map((plugin) => ({ params: { id: plugin.id }, props: { plugin } }));
+  return marketplacePlugins.map((plugin) => ({ params: { id: plugin.id }, props: { plugin } }));
 }
 
 const { plugin } = Astro.props;
@@ -26,9 +26,7 @@ const { plugin } = Astro.props;
     <aside>
       <section>
         <h2>Get {plugin.name}</h2>
-        {plugin.isPreinstalled
-          ? <p>It comes with <a href="/install">Sunrise</a>.</p>
-          : <p>In Discord, open Settings, Sunrise, Marketplace. You need <a href="/install">Sunrise</a> for that.</p>}
+        <p>In Discord, open Settings, Sunrise, Marketplace. You need <a href="/install">Sunrise</a> for that.</p>
       </section>
 
       <section>

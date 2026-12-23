@@ -98,7 +98,7 @@ fn build_default_session(
 ) -> Arc<SunriseCoreSession> {
     let root = repo_root();
     let mp_dst = data_dir.join("marketplace");
-    copy_dir_all(&root.join("marketplace"), &mp_dst);
+    copy_dir_all(&root.join("marketplace-all"), &mp_dst);
     let mut cfg = SunriseSessionConfig::headless(data_dir);
     cfg.plugins_dist_dir = Some(root.join("plugins/dist"));
     cfg.themes_dir = Some(root.join("plugins/themes"));
@@ -126,7 +126,7 @@ fn build_full_session(
         .filter(|p| p.source_path.starts_with("plugins/builtin/"))
         .map(|p| p.id)
         .collect();
-    assert_eq!(catalog_ids.len(), 20, "20 built-in catalog plugins expected");
+    assert_eq!(catalog_ids.len(), 21, "21 built-in catalog plugins expected");
     for id in catalog_ids {
         session
             .install_marketplace_plugin(&id)
@@ -159,7 +159,7 @@ fn e2e_loads_all_22_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
         21,
-        "1 preinstalled + 20 marketplace JS plugins must load"
+        "all 21 JS plugins must load"
     );
     assert_eq!(
         session.loaded_manifests().len(),
@@ -1726,12 +1726,38 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
 }
 
 #[test]
+fn e2e_published_marketplace_installs_silent_typing() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = SunriseSessionConfig::headless(tmp.path());
+    cfg.marketplace_dir = Some(repo_root().join("marketplace"));
+    let session = SunriseCoreSession::new(cfg).expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    assert!(session.runtime().js_host().loaded_plugin_ids().is_empty());
+
+    session.install_marketplace_plugin("silent-typing").expect("install silent-typing");
+    let has_button = || {
+        let buttons = session.bridge().gpui().chatbar.list_buttons();
+        buttons.iter().any(|b| b.id == "silent-typing-toggle")
+    };
+    let blocks_typing = || sunrise_hooks::should_drop_endpoint("POST", "/channels/1/typing");
+    assert!(has_button());
+    assert!(blocks_typing());
+
+    session.uninstall_marketplace_plugin("silent-typing").expect("uninstall silent-typing");
+    assert!(!has_button());
+    assert!(!blocks_typing());
+}
+
+#[test]
 fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = repo_root();
     let mp_dst = tmp.path().join("marketplace");
-    copy_dir_all(&root.join("marketplace"), &mp_dst);
+    copy_dir_all(&root.join("marketplace-all"), &mp_dst);
     let mut cfg = SunriseSessionConfig::headless(tmp.path());
     cfg.marketplace_dir = Some(mp_dst);
     let session = SunriseCoreSession::new(cfg).expect("headless core session");

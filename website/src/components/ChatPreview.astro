@@ -1,29 +1,20 @@
 ---
-/** Four of the real plugins, run in the browser by scripts/chat-preview.ts. */
+/** The real SilentTyping, run in the browser by scripts/chat-preview.ts. */
 import "../styles/discord.css";
-import { allPlugins } from "../data/catalog.ts";
+import { marketplacePlugins } from "../data/catalog.ts";
 
-const SHOWN_IDS = ["clear-urls", "send-timestamps", "text-replace", "silent-typing"];
-const plugins = SHOWN_IDS.map((id) => allPlugins.find((plugin) => plugin.id === id)!);
-
-const SAMPLE =
-  "Movie starts {{ts:in 2h:R}} :shrug: https://tickets.example.com/show?id=42&utm_source=newsletter&fbclid=IwAR0xK3";
+const plugin = marketplacePlugins.find(({ id }) => id === "silent-typing")!;
+const SAMPLE = "seven, but I might be late";
 ---
 
 <div class="chat-preview" id="chat-preview">
-  <ul class="plugins">
-    {plugins.map((plugin) => (
-      <li>
-        <label>
-          <span>
-            <strong>{plugin.name}</strong>
-            {plugin.summary}
-          </span>
-          <input class="switch" type="checkbox" role="switch" checked data-plugin-switch={plugin.id} />
-        </label>
-      </li>
-    ))}
-  </ul>
+  <label class="plugin">
+    <span>
+      <strong>{plugin.name}</strong>
+      {plugin.summary}
+    </span>
+    <input class="switch" type="checkbox" role="switch" checked data-plugin-switch />
+  </label>
 
   <div class="discord chat">
     <div class="channel-name">movie-night</div>
@@ -41,13 +32,6 @@ const SAMPLE =
           <strong class="mira">mira</strong>
           <p>yesss</p>
           <p>when do we need to be there?</p>
-        </div>
-      </div>
-      <div class="message">
-        <span class="avatar is-ollie" aria-hidden="true"></span>
-        <div>
-          <strong class="ollie">ollie</strong>
-          <p data-message>{SAMPLE}</p>
         </div>
       </div>
     </div>
@@ -76,42 +60,33 @@ const SAMPLE =
     align-items: center;
   }
 
-  .plugins {
-    list-style: none;
-  }
-
-  .plugins li + li {
-    border-top: 2px solid color-mix(in srgb, currentColor 22%, transparent);
-  }
-
-  .plugins label {
+  .plugin {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 1.5rem;
-    padding-block: 1.15rem;
     line-height: 1.4;
   }
 
-  .plugins strong {
+  .plugin strong {
     display: block;
     margin-bottom: 0.2rem;
     font: 700 1.5rem/1.15 var(--font-display);
   }
 
-  .plugins .switch {
+  .plugin .switch {
     --switch-height: round(2rem, 1px);
     --switch-inset: 4px;
     --switch-on: var(--night);
     --switch-off: #1c1b2870;
   }
 
-  :global([data-sunrise="off"]) .plugins .switch {
+  :global([data-sunrise="off"]) .plugin .switch {
     --switch-on: var(--sun);
     --switch-off: #7c7899;
   }
 
-  :global([data-sunrise="off"]) .plugins .switch:checked {
+  :global([data-sunrise="off"]) .plugin .switch:checked {
     --switch-thumb: var(--night);
   }
 
@@ -223,12 +198,6 @@ const SAMPLE =
     gap: 0.9rem;
   }
 
-  .message p {
-    min-height: 1.4em;
-    overflow-wrap: anywhere;
-    white-space: pre-wrap;
-  }
-
   .avatar {
     width: 2.5rem;
     height: 2.5rem;
@@ -249,16 +218,6 @@ const SAMPLE =
 
   .ollie {
     color: #b7a0ff;
-  }
-
-  .message :global(.link) {
-    color: var(--d-link);
-  }
-
-  .message :global(.timestamp) {
-    padding: 0 0.2rem;
-    border-radius: 0.25rem;
-    background: var(--d-normal);
   }
 
   .typing {

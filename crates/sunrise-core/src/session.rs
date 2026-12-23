@@ -2476,7 +2476,11 @@ fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String 
         }
         _ => "This is the list that comes with Sunrise".to_owned(),
     };
-    format!("{} plugins. {source}.", index.plugins.len())
+    let count = match index.plugins.len() {
+        1 => "1 plugin".to_owned(),
+        count => format!("{count} plugins"),
+    };
+    format!("{count}. {source}.")
 }
 
 #[cfg(test)]
@@ -2488,7 +2492,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = SunriseSessionConfig::headless(tmp.path());
         config.marketplace_dir =
-            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace"));
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace-all"));
         let session = SunriseCoreSession::new(config).unwrap();
         let is_installed = || session.marketplace.is_installed("clear-urls").unwrap();
         let package = session.fetch_marketplace_package("clear-urls");

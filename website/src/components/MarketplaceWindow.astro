@@ -4,7 +4,7 @@
  * crates/sunrise-gpui/src/native_settings/page.rs. scripts/marketplace-window.ts makes it work.
  */
 import "../styles/discord.css";
-import { CATEGORIES, marketplacePlugins, preinstalledPlugins, type Plugin } from "../data/catalog.ts";
+import { CATEGORIES, marketplacePlugins, type Plugin } from "../data/catalog.ts";
 import { readRepoFile } from "../lib/repo-docs.ts";
 import Icon from "./Icon.astro";
 
@@ -50,7 +50,7 @@ const authorsLine = (plugin: Plugin) =>
 
     <div class="tabs" role="tablist" aria-label="Sunrise">
       <button role="tab" id="tab-plugins" aria-controls="panel-plugins" aria-selected="false" tabindex="-1">
-        Plugins (<span data-count="installed">{preinstalledPlugins.length}</span>)
+        Plugins (<span data-count="installed">0</span>)
       </button>
       <button role="tab" id="tab-marketplace" aria-controls="panel-marketplace" aria-selected="true">
         Marketplace ({marketplacePlugins.length})
@@ -58,8 +58,8 @@ const authorsLine = (plugin: Plugin) =>
     </div>
 
     <div class="panel" role="tabpanel" id="panel-plugins" aria-labelledby="tab-plugins" hidden>
-      {[...preinstalledPlugins, ...marketplacePlugins].map((plugin) => (
-        <div class="card row" data-installed-plugin={plugin.id} hidden={!plugin.isPreinstalled}>
+      {marketplacePlugins.map((plugin) => (
+        <div class="card row" data-installed-plugin={plugin.id} hidden>
           <div>
             <div class="name-line">
               <strong>{plugin.name}</strong>
@@ -71,6 +71,10 @@ const authorsLine = (plugin: Plugin) =>
           <input class="switch" type="checkbox" role="switch" checked aria-label={`Use ${plugin.name}`} />
         </div>
       ))}
+      <div class="nothing-found" data-nothing-installed>
+        <strong>No plugins yet</strong>
+        <p class="subtle">Plugins you install from the Marketplace show up here.</p>
+      </div>
     </div>
 
     <div class="panel" role="tabpanel" id="panel-marketplace" aria-labelledby="tab-marketplace">
@@ -111,7 +115,7 @@ const authorsLine = (plugin: Plugin) =>
           </article>
         ))}
       </div>
-      <div class="nothing-found" hidden>
+      <div class="nothing-found" data-nothing-listed hidden>
         <strong>Nothing found</strong>
         <p class="subtle">Try another search or filter.</p>
       </div>

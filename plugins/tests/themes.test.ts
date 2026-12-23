@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { TESTED_IDS } from "../catalog-metadata.ts";
 
 const rootDir = join(import.meta.dir, "..");
 const repoDir = join(rootDir, "..");
 const themesDir = join(rootDir, "themes");
 const distDir = join(rootDir, "dist");
-const marketplaceDir = join(repoDir, "marketplace");
+const publishedDir = join(repoDir, "marketplace");
+const marketplaceDir = join(repoDir, "marketplace-all");
 
 describe("themes and dist bundle", () => {
   test("ships 3 valid SunriseSS themes exercising required selectors and tokens", () => {
@@ -46,7 +48,19 @@ describe("themes and dist bundle", () => {
     expect(wp).toContain("--backdrop-blur:");
   });
 
-  test("bundles only silent-typing in dist and puts all others in marketplace/", async () => {
+  test("publishes only tested and community plugins", () => {
+    const read = (dir: string) => JSON.parse(readFileSync(join(dir, "index.json"), "utf8")).plugins;
+    const published = read(publishedDir) as { id: string; source_path: string; bundle_path_or_url: string }[];
+    const builtins = published.filter((p) => p.source_path.startsWith("plugins/builtin/"));
+    expect(builtins.map((p) => p.id).sort()).toEqual([...TESTED_IDS].sort());
+    expect(readdirSync(join(publishedDir, "packages")).sort()).toEqual(published.map((p) => p.id).sort());
+    for (const plugin of published) {
+      expect(read(marketplaceDir)).toContainEqual(plugin);
+      expect(existsSync(join(publishedDir, plugin.bundle_path_or_url))).toBe(true);
+    }
+  });
+
+  test("bundles only silent-typing in dist and puts every plugin in marketplace-all/", async () => {
     const manifestPath = join(distDir, "manifest.json");
     expect(existsSync(manifestPath)).toBe(true);
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { id: string; entry: string }[];
@@ -81,8 +95,8 @@ describe("themes and dist bundle", () => {
     };
     expect(index.schema_version).toBe(1);
     const builtins = index.plugins.filter((p) => p.source_path.startsWith("plugins/builtin/"));
-    expect(builtins.length).toBe(20);
-    expect(index.plugins.some((p) => p.id === "silent-typing")).toBe(false);
+    expect(builtins.length).toBe(21);
+    expect(index.plugins.some((p) => p.id === "silent-typing")).toBe(true);
     expect(index.plugins.some((p) => p.id === "no-track")).toBe(false);
     expect(index.plugins.some((p) => p.authors.length === 0)).toBe(true);
 

@@ -1,17 +1,19 @@
 ---
 import Icon from "../../components/Icon.astro";
 import PageHeading from "../../components/PageHeading.astro";
-import { allPlugins, CATEGORIES } from "../../data/catalog.ts";
+import { CATEGORIES, marketplacePlugins } from "../../data/catalog.ts";
 import Page from "../../layouts/Page.astro";
 ---
 
 <Page
   title="Plugins for Sunrise"
-  description={`All ${allPlugins.length} plugins for Sunrise, what they do and what they are allowed to do.`}
+  description="The plugins for Sunrise, what they do and what they are allowed to do."
 >
-  <PageHeading title="Plugins" />
+  <PageHeading title="Plugins">
+    <p>More are on the way. Each one gets tested in Discord first.</p>
+  </PageHeading>
   <div class="page-width content" id="plugin-list">
-    <form role="search">
+    <form role="search" hidden={marketplacePlugins.length < 2}>
       <label class="search">
         <Icon name="search" size={1.35} />
         <span class="visually-hidden">Search plugins</span>
@@ -27,11 +29,11 @@ import Page from "../../layouts/Page.astro";
     </form>
 
     <ul>
-      {allPlugins.map((plugin) => (
+      {marketplacePlugins.map((plugin) => (
         <li data-category={plugin.category}>
           <h2><a href={`/plugins/${plugin.id}`}>{plugin.name}</a></h2>
           <p>{plugin.summary}</p>
-          <p class="details">{plugin.category}{plugin.isPreinstalled && ", comes with Sunrise"}</p>
+          <p class="details">{plugin.category}</p>
         </li>
       ))}
     </ul>

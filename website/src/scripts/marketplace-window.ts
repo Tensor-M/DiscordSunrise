@@ -18,7 +18,7 @@ export function startMarketplaceWindow(root: HTMLElement): void {
   const status = root.querySelector<HTMLElement>("[role=status]")!;
 
   const state: State = {
-    installed: new Map(rows.filter((row) => !row.hidden).map((row) => [row.dataset.installedPlugin!, true])),
+    installed: new Map(),
     installing: new Set(),
     search: "",
     filter: "Show All",
@@ -50,7 +50,8 @@ export function startMarketplaceWindow(root: HTMLElement): void {
       row.hidden = !state.installed.has(id);
       row.querySelector<HTMLInputElement>(".switch")!.checked = state.installed.get(id) ?? true;
     }
-    root.querySelector(".nothing-found")!.toggleAttribute("hidden", cards.some((card) => !card.hidden));
+    root.querySelector("[data-nothing-listed]")!.toggleAttribute("hidden", cards.some((card) => !card.hidden));
+    root.querySelector("[data-nothing-installed]")!.toggleAttribute("hidden", state.installed.size > 0);
     root.querySelector("[data-count=installed]")!.textContent = String(state.installed.size);
     for (const button of root.querySelectorAll<HTMLElement>("button[data-category]")) {
       button.setAttribute("aria-pressed", String(button.dataset.category === state.category));

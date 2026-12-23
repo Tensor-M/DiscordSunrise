@@ -12,7 +12,10 @@ export interface PluginCatalogMeta {
   readme_markdown: string;
 }
 
+export const TESTED_IDS = new Set(["silent-typing"]);
+
 export const SILENT_TYPING_META: PluginCatalogMeta = {
+  category: "Privacy",
   authors: [{ name: "Sunrise Team", role: "Maintainer" }],
   discord_server: null,
   readme_markdown: [
@@ -36,6 +39,7 @@ export const SILENT_TYPING_META: PluginCatalogMeta = {
 };
 
 export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
+  "silent-typing": SILENT_TYPING_META,
   "call-timer": {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],

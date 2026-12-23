@@ -55,7 +55,7 @@ const FACTS = [
           </p>
           <div class="actions">
             <a class="button" href={DOWNLOAD_URL ?? "/install"}>Install Sunrise</a>
-            <a class="button is-outlined" href="/plugins">See all {marketplacePlugins.length} plugins</a>
+            <a class="button is-outlined" href="/plugins">See the plugins</a>
           </div>
         </div>
         <label class="sunrise-switch">
@@ -68,15 +68,24 @@ const FACTS = [
 
     <section class="band-section is-amber">
       <div class="page-width">
-        <h2>Four plugins, running on this page</h2>
+        <h2>Try SilentTyping on this page</h2>
         <ChatPreview />
       </div>
     </section>
 
     <section class="band-section is-sun">
       <div class="page-width">
-        <h2>Everything in the Marketplace</h2>
-        <PluginNames />
+        {marketplacePlugins.length > 1 ? (
+          <Fragment>
+            <h2>Everything in the Marketplace</h2>
+            <PluginNames />
+          </Fragment>
+        ) : (
+          <Fragment>
+            <h2>More plugins are on the way</h2>
+            <p>Each one gets tested in Discord first.</p>
+          </Fragment>
+        )}
       </div>
     </section>
 
