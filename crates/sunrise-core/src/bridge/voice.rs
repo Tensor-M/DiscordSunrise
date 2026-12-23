@@ -1,8 +1,8 @@
 use sunrise_abi::{
-    BridgeError, HandlerId, ShadowStoreReader, VoiceSource, VoiceVolume, VolumeLimit,
+    BridgeError, HandlerId, ShadowStoreReader, VoiceBoosts, VoiceSource, VoiceVolume, VolumeLimit,
 };
 use sunrise_gpui::voice_volume::{
-    is_voice_volume_ready, raise_limit, restore_limit, set_voice_volume, volume,
+    boosts, is_voice_volume_ready, raise_limit, restore_limit, set_voice_volume, volume,
 };
 
 use super::SunriseHostBridge;
@@ -39,6 +39,10 @@ impl VoiceVolume for SunriseHostBridge {
     ) -> Result<u32, BridgeError> {
         raise_limit(plugin_id, handler_id, limit, self.current_user_id())
             .ok_or_else(|| problem("the highest volume has to be between 200 and 400"))
+    }
+
+    fn volume_boosts(&self) -> VoiceBoosts {
+        boosts()
     }
 
     fn restore_volume_limit(&self, raised: u32) {

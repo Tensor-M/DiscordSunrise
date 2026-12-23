@@ -35,7 +35,8 @@ export interface VoiceClient {
 export interface RawVoice {
   getVolume(userId: string, isStream: boolean): number | null | undefined;
   setVolume(userId: string, isStream: boolean, percent: number): void;
-  raiseLimit(limitJson: string, handlerId: number, onChange: (eventJson: string) => void): void;
+  boosts(): string;
+  raiseLimit(limitJson: string, handlerId: number, onChange: () => void): void;
   restoreLimit(): void;
 }
 
@@ -45,9 +46,8 @@ export function createVoice(raw: () => RawVoice): VoiceClient {
     getVolume: (userId, options) => raw().getVolume(userId, options?.stream ?? false) ?? null,
     setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
     raiseLimit({ max, saved, onChange }) {
-      raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), (eventJson) => {
-        const event = JSON.parse(eventJson) as { Input: string };
-        onChange?.(JSON.parse(event.Input) as VoiceBoosts);
+      raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
+        onChange?.(JSON.parse(raw().boosts()) as VoiceBoosts);
       });
       const raise = ++raises;
       return () => {

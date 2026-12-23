@@ -541,6 +541,12 @@ impl sunrise_abi::VoiceVolume for TestBridge {
         calls.push(format!("raise {plugin_id} {handler_id} {max} {:?} {:?}", saved.people, saved.streams));
         Ok(calls.len() as u32)
     }
+    fn volume_boosts(&self) -> sunrise_abi::VoiceBoosts {
+        sunrise_abi::VoiceBoosts {
+            people: [(42, 250.0)].into(),
+            streams: BTreeMap::new(),
+        }
+    }
     fn restore_volume_limit(&self, raised: u32) {
         self.volume_calls.lock().push(format!("restore {raised}"));
     }
@@ -700,8 +706,8 @@ export default {
     name: "VolumeJS",
     start(ctx) {
         const voice = ctx.host.voice;
-        voice.raiseLimit(JSON.stringify({ max: 300, saved: { people: { "42": 250 } } }), 7, (event) => {
-            ctx.storage.set("event", event);
+        voice.raiseLimit(JSON.stringify({ max: 300, saved: { people: { "42": 250 } } }), 7, () => {
+            ctx.storage.set("boosts", voice.boosts());
         });
         voice.setVolume("42", true, 80);
         ctx.storage.set("volumes", JSON.stringify([
@@ -729,9 +735,9 @@ fn a_raised_volume_limit_goes_back_with_its_plugin() {
     assert_eq!(*bridge.volume_calls.lock(), [raise, "Stream(42) 80"]);
     assert_eq!(saved("volumes").as_deref(), Some("[150,null]"));
 
-    let boosts = UiEvent::Input(r#"{"people":{},"streams":{}}"#.to_owned());
-    runtime.dispatch_ui_event("volume-js", 7, boosts).expect("changed boosts");
-    assert!(saved("event").is_some_and(|event| event.contains("streams")));
+    let changed = UiEvent::Input(String::new());
+    runtime.dispatch_ui_event("volume-js", 7, changed).expect("changed boosts");
+    assert_eq!(saved("boosts").as_deref(), Some(r#"{"people":{"42":250.0},"streams":{}}"#));
 
     // The plugin itself never puts it back.
     bridge.volume_calls.lock().clear();

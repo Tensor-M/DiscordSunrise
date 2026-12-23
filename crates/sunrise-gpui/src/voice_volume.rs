@@ -471,24 +471,21 @@ pub unsafe extern "C" fn sunrise_set_stream_detour(
     }
 }
 
-/// Hands all boosts to the plugin, because a change that another one follows is skipped.
+/// The event is empty, so that nobody's id gets into a log.
 fn tell_plugin() {
-    let state = STATE.read();
-    let Some(limit) = &state.limit else {
-        return;
-    };
-    let Ok(boosts) = serde_json::to_string(&state.boosts) else {
-        return;
-    };
-    let (plugin_id, handler_id) = (limit.plugin_id.clone(), limit.handler_id);
-    drop(state);
-    emit_owned_ui_event(
-        Some(&plugin_id),
-        handler_id,
-        None,
-        None,
-        UiEvent::Input(boosts),
-    );
+    let listener = STATE
+        .read()
+        .limit
+        .as_ref()
+        .map(|limit| (limit.plugin_id.clone(), limit.handler_id));
+    if let Some((plugin_id, handler_id)) = listener {
+        let changed = UiEvent::Input(String::new());
+        emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, changed);
+    }
+}
+
+pub fn boosts() -> VoiceBoosts {
+    STATE.read().boosts.clone()
 }
 
 unsafe fn user_id_from(text: *const u8, len: usize) -> Option<Snowflake> {

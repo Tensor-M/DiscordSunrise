@@ -29,7 +29,7 @@ pub struct VoiceBoosts {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct VolumeLimit {
     pub max: f32,
-    /// What `UiEvent::Input` handed over the last time, as JSON.
+    /// What `volume_boosts` returned the last time.
     #[serde(default)]
     pub saved: VoiceBoosts,
 }
@@ -51,8 +51,8 @@ pub trait VoiceVolume: Send + Sync {
         unavailable()
     }
 
-    /// Lets the sliders go up to `limit.max`. The handler gets all boosts whenever they change.
-    /// Returns what `restore_volume_limit` needs.
+    /// Lets the sliders go up to `limit.max`. The handler gets an empty `UiEvent::Input` when the
+    /// boosts have changed. Returns what `restore_volume_limit` needs.
     fn raise_volume_limit(
         &self,
         _plugin_id: &str,
@@ -60,6 +60,10 @@ pub trait VoiceVolume: Send + Sync {
         _limit: VolumeLimit,
     ) -> Result<u32, BridgeError> {
         unavailable()
+    }
+
+    fn volume_boosts(&self) -> VoiceBoosts {
+        VoiceBoosts::default()
     }
 
     /// Does nothing if somebody else has raised the limit since.
