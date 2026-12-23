@@ -130,8 +130,15 @@ pub const RVA_CHAT_ENTER: &str = "chat_enter";
 pub const RVA_COMMAND_LIST: &str = "command_list";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
+pub const RVA_LAYER_OPEN: &str = "layer_open";
 pub const RVA_MESSAGE_ACTION: &str = "message_action";
 pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
+pub const RVA_CHAT_IN_SLOT: &str = "chat_in_slot";
+pub const RVA_ESCAPE_CHANNELS: &str = "escape_channels";
+pub const RVA_ESCAPE_CHANNELS_ACTION: &str = "escape_channels_action";
+pub const RVA_REPLY_JUMP: &str = "reply_jump";
+pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
+pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
@@ -166,6 +173,7 @@ pub const OFF_CHAT_BOX: &str = "chat_box";
 pub const OFF_CHAT_BOX_TEXT: &str = "chat_box_text";
 pub const OFF_CHAT_ENTER_PICKS: &str = "chat_enter_picks";
 pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
+pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
@@ -304,8 +312,15 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_COMMAND_LIST,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
+    RVA_LAYER_OPEN,
     RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL,
+    RVA_CHAT_IN_SLOT,
+    RVA_ESCAPE_CHANNELS,
+    RVA_ESCAPE_CHANNELS_ACTION,
+    RVA_REPLY_JUMP,
+    RVA_SCROLL_TO_MESSAGE,
+    RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
@@ -354,6 +369,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_BOX_TEXT,
     OFF_CHAT_ENTER_PICKS,
     OFF_CHAT_LIST_ROW,
+    OFF_CHAT_FOCUS_MESSAGE,
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
