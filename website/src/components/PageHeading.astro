@@ -11,7 +11,7 @@ interface Props {
   <SunriseSky />
   <div class="page-width">
     <slot name="above" />
-    <h1>{Astro.props.title}</h1>
+    <h1>{Astro.props.title.split(/(?<=[a-z])(?=[A-Z])/).map((word) => <>{word}<wbr /></>)}</h1>
     <slot />
   </div>
 </div>
