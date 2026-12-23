@@ -668,9 +668,16 @@ impl sunrise_abi::PluginNotifier for TestBridge {
 
 struct StubFetcher;
 
+/// Requests to `/held/`, which wait until the test answers them.
+static HELD: Mutex<Vec<FetchDone>> = Mutex::new(Vec::new());
+
 /// Answers from another thread.
 impl ExternalFetchHandler for StubFetcher {
     fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
+        if url.contains("/held/") {
+            HELD.lock().push(done);
+            return;
+        }
         let answer = match url.contains("broken") {
             true => Err("the server is broken".to_owned()),
             false => Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}")),
@@ -2666,18 +2673,24 @@ fn a_plugin_that_waits_does_not_hold_up_anything() {
         &["example.com"],
         r#"
         let answers = 0;
+        ctx.fetch("https://example.com/held/loop").then(() => { for (;;) {} });
         for (let i = 0; i < 12; i++) {
-            ctx.fetch("https://example.com/" + i).then(
+            ctx.fetch("https://example.com/held/" + i).then(
                 () => ctx.storage.set("answers", String(++answers)),
                 (err) => ctx.storage.set("limit", JSON.stringify(err.message)));
         }
-        ctx.fetch("https://example.com/slow").catch(() => {});
-        ctx.fetch("https://example.com/x").then(() => { for (;;) {} }, () => {});
         "#,
     );
     let read = |key: &str| bridge.kv_get("waiting", key).unwrap().unwrap_or_default();
-    answer_until(&runtime, || !read("answers").is_empty() && !read("limit").is_empty());
+    answer_until(&runtime, || !read("limit").is_empty());
     assert!(read("limit").contains("8 requests at a time"), "{}", read("limit"));
+    assert_eq!(read("answers"), "");
+    let held = std::mem::take(&mut *HELD.lock());
+    assert_eq!(held.len(), 8);
+    for done in held {
+        std::thread::spawn(move || done(Ok("{}".to_owned())));
+    }
+    answer_until(&runtime, || read("answers") == "7");
 
     // Answers for a plugin that is gone have nowhere to go.
     load_waiting(&runtime, &["example.com"], r#"ctx.fetch("https://example.com/late");"#);
