@@ -40,11 +40,10 @@ function answerLikeGoogle(from = "de") {
     json({ sentences: [{ trans: sentText(body).toUpperCase() }], src: from });
 }
 
-function start(values: Record<string, unknown> = {}, isAllowed = true) {
+function start(values: Record<string, unknown> = {}) {
   host = createMockHost("translate");
   host.state.currentUserId = ME;
   settings.reset();
-  if (isAllowed) host.state.storage.set("allowed", JSON.stringify([values.service ?? "google"]));
   addMessage(HELLO, "hallo welt");
   addMessage(OWN, "mein text", ME);
   addMessage(LINK_ONLY, "https://example.com/abc :wave:");
@@ -112,25 +111,17 @@ describe("reading", () => {
     expect(host.state.fetchCalls.length).toBe(1);
   });
 
-  test("nothing is sent before the user knows who gets it", async () => {
-    start({}, false);
-    host.decorate.show(`message-content-${HELLO}`);
-    pressBar(HELLO);
+  test("the user's own messages can be translated too", async () => {
+    start();
+    host.decorate.show(`message-content-${OWN}`);
+    pressBar(OWN);
     await settle();
-    expect(below(HELLO)[0]).toBe("Google gets the text of the messages that you translate.");
-    click(`message-content-${HELLO}`, "Cancel");
-    expect(below(HELLO)).toEqual([]);
-    expect(host.state.fetchCalls).toEqual([]);
+    expect(below(OWN)[0]).toBe("MEIN TEXT");
+  });
 
-    pressBar(HELLO);
-    click(`message-content-${HELLO}`, "Translate");
-    await settle();
-    expect(below(HELLO)[0]).toBe("HALLO WELT");
-    // Another service is somebody else.
-    change("service", "libretranslate");
-    host.decorate.show(`message-content-${HELLO}`);
-    pressBar(HELLO);
-    expect(below(HELLO)[0]).toBe("Your LibreTranslate server gets the text of the messages that you translate.");
+  test("the description says who gets the text", () => {
+    start();
+    expect(translate.description).toContain("Google by default");
   });
 
   test("a refusal is explained and not repeated", async () => {
@@ -255,14 +246,6 @@ describe("reading automatically", () => {
     expect(below(HELLO)[0]).toBe("hello");
     expect(host.state.fetchCalls.map(({ url }) => new URL(url).host)).toEqual(["api.deepl.com"]);
     expect(host.state.notices).toEqual([]);
-    expect(JSON.parse(host.state.storage.get("allowed")!)).toEqual(["deepl"]);
-  });
-
-  test("says who gets the messages before it starts", async () => {
-    start({}, false);
-    change("auto", true);
-    expect(lastNotice()).toBe("Every message you see now goes to Google, except your own.");
-    expect(host.state.fetchCalls).toEqual([]);
   });
 
   test("takes a break when something goes wrong", async () => {
@@ -282,15 +265,13 @@ describe("reading automatically", () => {
 });
 
 describe("writing", () => {
-  test("is off at first, and only starts after the user was told", async () => {
-    start({ writeLanguage: "de" }, false);
+  test("is off at first, one press turns it on and another one off", async () => {
+    start({ writeLanguage: "de" });
     expect(host.outgoing.listening).toBe(0);
     const button = () => host.state.chatbarButtons.get("translate-writing");
     expect(button().active).toBe(false);
     pressChatbar();
-    expect(lastNotice()).toContain("will go to Google");
-    expect(host.outgoing.listening).toBe(0);
-    pressChatbar();
+    expect(lastNotice()).toBe("Your messages are translated into German before they are sent");
     expect(button().active).toBe(true);
     expect(button().tooltip).toBe("Translate what you write into German: on");
     answerLikeGoogle("en");
@@ -332,6 +313,36 @@ describe("writing", () => {
     host.state.fetchCalls.length = 0;
     expect(await host.outgoing.send("https://example.com :wave:")).toBe("https://example.com :wave:");
     expect(host.state.fetchCalls).toEqual([]);
+  });
+
+  test("a message right after the start waits for the settings", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    translate.stop();
+    settings.reset();
+    translate.start();
+    const sent = host.outgoing.send("good morning");
+    change("key", "made-up");
+    change("service", "deepl");
+    change("writeLanguage", "fr");
+    await settle();
+    expect(host.state.fetchCalls).toEqual([]);
+    host.state.fetchResponder = () => json({ translations: [{ text: "bonjour", detected_source_language: "EN" }] });
+    host.timers.advance(500);
+    expect(await sent).toBe("bonjour");
+    expect(JSON.parse(host.state.fetchCalls[0].options.body).target_lang).toBe("FR");
+  });
+
+  test("does not say that it is on if Sunrise cannot change messages", () => {
+    start();
+    host.raw.messages.onSend = () => {
+      throw new Error("Sunrise cannot change messages in this version of Discord yet");
+    };
+    pressChatbar();
+    expect(host.state.chatbarButtons.get("translate-writing").active).toBe(false);
+    expect(host.state.notices.map(({ message }) => message)).toEqual([
+      "Sunrise cannot change messages in this version of Discord yet.",
+    ]);
   });
 
   test("stays on after a restart until the button is taken away", () => {
