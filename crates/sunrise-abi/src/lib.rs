@@ -1,3 +1,4 @@
+mod avatar;
 pub mod bridge;
 pub mod caps;
 pub mod css;
@@ -10,6 +11,7 @@ pub mod store;
 pub mod ui;
 pub mod watchdog;
 
+pub use avatar::*;
 pub use bridge::{
     ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher,
@@ -60,7 +62,9 @@ pub use locators::{
     OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
-    GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER, OFF_NODE_RARE_LAYOUT,
+    GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER, GLOBAL_PERSON_PICTURE, OFF_NODE_RARE_LAYOUT,
+    RVA_AVATAR_AS_NODE,
+    RVA_AVATAR_GPUI, RVA_AVATAR_NATIVE,
     OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES, OFF_PROFILE_USER, RVA_NODE_OWN, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,

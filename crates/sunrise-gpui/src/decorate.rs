@@ -19,10 +19,12 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode,
+    VisualStylePatch, WidgetType,
 };
 
 use crate::animations::MotionPass;
+use crate::avatar_dots::{DOT_PREFIX, Person};
 use crate::interaction::emit_owned_ui_event;
 use crate::native_settings::invalidate_phoenix_window;
 use crate::node_tree::{
@@ -31,7 +33,8 @@ use crate::node_tree::{
 use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
 use crate::splicer::{
-    PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, push_child_into_phoenix_div,
+    PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, patch_div_style_with,
+    push_child_into_phoenix_div,
 };
 use crate::ui_kit::{
     RetainedNode, VnodeContext, materialize_retained_node, vnode_to_retained,
@@ -63,6 +66,8 @@ pub(crate) struct HostTree {
     /// The tree ready to be drawn, if nothing in it reacts to the pointer. Then it looks the same
     /// in every place.
     still: Option<RetainedNode>,
+    /// The same tree for places that say how large its icons are.
+    sizes: Mutex<SmallVec<[(u32, Arc<HostTree>); 2]>>,
 }
 
 impl HostTree {
@@ -73,7 +78,25 @@ impl HostTree {
             root,
             nodes,
             still,
+            sizes: Mutex::default(),
         }
+    }
+
+    /// This tree with icons of that width, except for those that have one of their own.
+    fn at_icon_width(&self, width: f32) -> Arc<Self> {
+        let mut sizes = self.sizes.lock();
+        if let Some((_, tree)) = sizes.iter().find(|(known, _)| *known == width.to_bits()) {
+            return tree.clone();
+        }
+        let mut nodes = self.nodes.clone();
+        for node in &mut nodes {
+            if matches!(node.widget_type, WidgetType::Icon(_)) {
+                node.style.width.get_or_insert(width);
+            }
+        }
+        let tree = Arc::new(Self::new(self.plugin_id.clone(), self.root, nodes));
+        sizes.push((width.to_bits(), tree.clone()));
+        tree
     }
 }
 
@@ -205,9 +228,14 @@ struct State {
 #[derive(Default)]
 struct TreePool(FxHashMap<String, Weak<HostTree>>);
 
+type OwnUser = Box<dyn Fn() -> Option<Snowflake> + Send + Sync>;
+
 #[derive(Default)]
 pub struct Decorations {
     is_active: AtomicBool,
+    /// Whether someone draws on the dots of avatars.
+    wants_dots: AtomicBool,
+    own_user: Mutex<Option<OwnUser>>,
     filter: NameFilter,
     has_changes: AtomicBool,
     is_flush_posted: AtomicBool,
@@ -255,9 +283,21 @@ impl Decorations {
         (drawn, self.drawn_nanos.load(Ordering::Relaxed) / drawn.max(1))
     }
 
+    /// Whom an avatar shows that only says that it is the user's own.
+    pub fn set_own_user(&self, own_user: impl Fn() -> Option<Snowflake> + Send + Sync + 'static) {
+        *self.own_user.lock() = Some(Box::new(own_user));
+    }
+
+    pub(crate) fn wants_dots(&self) -> bool {
+        self.wants_dots.load(Ordering::Relaxed)
+    }
+
     pub fn add(&self, decorator: DecoratorSpec) {
         self.filter.add(&decorator.prefix, false);
         self.is_active.store(true, Ordering::Release);
+        if decorator.prefix == DOT_PREFIX {
+            self.wants_dots.store(true, Ordering::Release);
+        }
         self.change(Change::Add(decorator));
         invalidate_phoenix_window();
     }
@@ -363,6 +403,8 @@ impl Decorations {
         }
         self.is_active
             .store(!state.decorators.is_empty(), Ordering::Release);
+        let wants_dots = state.decorators.iter().any(Decorator::is_for_dots);
+        self.wants_dots.store(wants_dots, Ordering::Release);
     }
 
     pub fn on_frame_end(&self) {
@@ -458,6 +500,35 @@ impl Decorations {
         found
     }
 
+    /// What to draw on the dot of this person's avatar.
+    pub(crate) fn plan_dot(
+        &self,
+        person: Person,
+        window: *mut c_void,
+    ) -> Option<(u32, Arc<HostTree>)> {
+        let id = match person {
+            Person::Id(id) => id,
+            Person::Own => self.own_user.lock().as_ref()?()?,
+        };
+        let mut state = self.state.try_lock()?;
+        self.apply_changes(&mut state);
+        let mut is_asking = false;
+        let mut found = None;
+        for index in 0..state.decorators.len() {
+            if !state.decorators[index].is_for_dots() {
+                continue;
+            }
+            let seen = state.see(index, id, window, &mut is_asking);
+            let drawn = seen.and_then(|(host, look)| Some((host, look.tree?)));
+            found = found.or(drawn);
+        }
+        drop(state);
+        if is_asking {
+            self.post_flush();
+        }
+        found
+    }
+
     pub(crate) fn tree(&self, host: u32) -> Option<Arc<HostTree>> {
         let state = self.state.try_lock()?;
         let (index, id) = state.hosts.get(&host)?;
@@ -474,6 +545,10 @@ impl Decorations {
 impl Decorator {
     fn id_of(&self, name: &str) -> Option<Snowflake> {
         name.strip_prefix(self.spec.prefix.as_str()).and_then(id_in)
+    }
+
+    fn is_for_dots(&self) -> bool {
+        self.spec.prefix == DOT_PREFIX
     }
 
     fn is(&self, plugin_id: &str, handler_id: HandlerId) -> bool {
@@ -723,6 +798,13 @@ pub(crate) fn fill_host_div(
     app: *mut c_void,
 ) -> bool {
     style_host_div(host, div, patcher, tokens);
+    let mut sized = None;
+    if let HostId::Dot { size, .. } = id {
+        let visual = VisualStylePatch::default();
+        patch_div_style_with(host, div, patcher, tokens, &size.style(), &visual, None);
+        sized = Some(tree.at_icon_width(size.width()));
+    }
+    let tree = sized.as_deref().unwrap_or(tree);
     let Some(element) = materialize_tree(host, patcher, tokens, id, tree, window, app) else {
         return false;
     };
@@ -750,6 +832,7 @@ fn materialize_tree(
     let prefix = match id {
         HostId::Rule(number) | HostId::Ruler(number) => format!("sunrise-vnode-r{number}"),
         HostId::Decoration(number) => format!("sunrise-vnode-d{number}"),
+        HostId::Dot { host, size } => format!("sunrise-vnode-s{host}-{}", size.number()),
     };
     let pass = MotionPass::begin(&prefix, window);
     record_surface_view(RedrawSurface::PluginSlots, window);

@@ -885,7 +885,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
                 }
                 None
             }
-            HostId::Decoration(number) => decorations.tree(number),
+            HostId::Decoration(host) | HostId::Dot { host, .. } => decorations.tree(host),
         };
         let started = Instant::now();
         if tree.is_some_and(|tree| {

@@ -1,6 +1,7 @@
 mod account_actions;
 pub mod actions;
 pub mod allocator;
+mod avatars;
 mod chat_commands;
 mod chat_edits;
 mod chat_reply;

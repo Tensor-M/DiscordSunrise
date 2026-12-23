@@ -27,7 +27,8 @@ use sunrise_abi::{
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    RVA_PROFILE_NAME, RVA_PROFILE_NAME_OTHER,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_NATIVE, RVA_PROFILE_NAME,
+    RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
@@ -36,6 +37,10 @@ use sunrise_abi::{
 };
 use sunrise_gpui::assets::{
     composite_asset_load_hook_target, install_composite_asset_load_orig_ptr,
+};
+use sunrise_gpui::avatar_dots::{
+    gpui_avatar_hook_target, install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr,
+    install_node_avatar_orig_ptr, install_person_picture, native_avatar_hook_target, node_avatar_hook_target,
 };
 use sunrise_gpui::chatbar::{
     composer_apps_hook_target, composer_gift_hook_target, install_composer_apps_orig_ptr,
@@ -400,6 +405,7 @@ pub struct ActiveHooksBundle {
     pub node_render_detour: Option<InlineDetour>,
     pub node_render_plain_detour: Option<InlineDetour>,
     pub profile_name_detours: [Option<InlineDetour>; 2],
+    pub avatar_detours: Vec<InlineDetour>,
     pub div_prepaint_detour: Option<InlineDetour>,
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
@@ -445,6 +451,7 @@ impl Default for ActiveHooksBundle {
             node_render_detour: None,
             node_render_plain_detour: None,
             profile_name_detours: [None, None],
+            avatar_detours: Vec::new(),
             div_prepaint_detour: None,
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
@@ -1387,6 +1394,12 @@ impl ActiveHooksBundle {
                     )
                 });
             }
+            if !is_hook_quarantined(quarantined, "avatar_gpui")
+                && !is_hook_quarantined(quarantined, "avatar_native")
+                && !is_hook_quarantined(quarantined, "avatar_as_node")
+            {
+                self.avatar_detours = install_avatar_hooks(module_base, locators, boot_state);
+            }
         }
 
         if caps.contains(SunriseCaps::VOICE_VOLUME)
@@ -1687,6 +1700,56 @@ fn install_tracked_detour(
     } else {
         None
     }
+}
+
+/// Without the first two or the pictures, dots would only be replaced in some places. Then none is.
+fn install_avatar_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let install = |key: &str, target: *const c_void, id: u32, set_orig: fn(*mut c_void)| {
+        install_tracked_detour(
+            module_base,
+            locators.rva(key)?,
+            target as usize,
+            id,
+            key,
+            boot_state,
+            |tramp| set_orig(tramp as *mut c_void),
+        )
+    };
+    let hooks = || {
+        locators.rva(RVA_AVATAR_NATIVE)?;
+        let person_picture = locators.global(GLOBAL_PERSON_PICTURE)?;
+        install_person_picture(module_base + person_picture as usize);
+        let gpui = install(
+            RVA_AVATAR_GPUI,
+            gpui_avatar_hook_target(),
+            120,
+            install_gpui_avatar_orig_ptr,
+        )?;
+        let native = install(
+            RVA_AVATAR_NATIVE,
+            native_avatar_hook_target(),
+            121,
+            install_native_avatar_orig_ptr,
+        );
+        let Some(native) = native else {
+            drop(gpui);
+            install_gpui_avatar_orig_ptr(std::ptr::null_mut());
+            install_native_avatar_orig_ptr(std::ptr::null_mut());
+            return None;
+        };
+        let as_node = install(
+            RVA_AVATAR_AS_NODE,
+            node_avatar_hook_target(),
+            122,
+            install_node_avatar_orig_ptr,
+        );
+        Some([Some(gpui), Some(native), as_node].into_iter().flatten().collect())
+    };
+    hooks().unwrap_or_default()
 }
 
 /// All of them or none. Only then Discord's volume sliders can go further than 200%.

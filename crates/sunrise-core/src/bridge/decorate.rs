@@ -1,15 +1,23 @@
-use sunrise_abi::{BridgeError, Decoration, DecoratorSpec, HandlerId, RowDecorator, Snowflake};
+use sunrise_abi::{
+    BridgeError, Decoration, DecoratorSpec, HandlerId, RowDecorator, ShadowStoreReader, Snowflake,
+};
 use sunrise_gpui::decorate::global_decorations;
 
 use super::SunriseHostBridge;
 
 impl RowDecorator for SunriseHostBridge {
+    fn can_replace_status_dots(&self) -> bool {
+        sunrise_gpui::avatar_dots::can_replace_dots()
+    }
+
     fn add_decorator(&self, decorator: DecoratorSpec) -> Result<(), BridgeError> {
         if decorator.prefix.is_empty() {
             return Err(BridgeError::InvalidArgument(
                 "gui.decorate needs the start of a name".to_owned(),
             ));
         }
+        let store = self.shadow_store.clone();
+        global_decorations().set_own_user(move || store.current_user_id());
         global_decorations().add(decorator);
         Ok(())
     }

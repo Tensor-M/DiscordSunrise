@@ -43,6 +43,13 @@ pub(super) fn add_to<'js>(
 
     let st = state.clone();
     gui.set(
+        "canReplaceStatusDots",
+        Function::new(ctx.clone(), move || st.bridge.can_replace_status_dots()).map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
         "addDecorator",
         Function::new(
             ctx.clone(),

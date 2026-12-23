@@ -3,16 +3,21 @@
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use sunrise_abi::GatewayEvent;
+use sunrise_abi::{GPUI_AVATAR, GatewayEvent};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
+use sunrise_gpui::avatar_dots::{
+    install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr, sunrise_gpui_avatar_detour,
+};
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
     DRAWABLE_DIV_INNER_OFFSET, INTERACTIVITY_ELEMENT_ID_OFFSET,
     install_div_request_layout_orig_ptr, sunrise_div_request_layout_detour,
 };
-use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+use sunrise_gpui::splicer::{
+    PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, SimulatedPhoenixHostOps,
+};
 
 // JavaScript cannot hold any of these as a number.
 const ME: u64 = 1_300_000_000_000_000_001;
@@ -157,4 +162,59 @@ fn the_icons_follow_the_devices_everywhere() {
     session.uninstall_marketplace_plugin("platform-indicators").expect("uninstall");
     wait_for(&[]);
     assert!(!global_decorations().is_active());
+
+    // A Discord where the dots on avatars can be replaced.
+    AVATAR_HOST.set(host.clone()).ok().unwrap();
+    install_gpui_avatar_orig_ptr(discords_avatar as *mut c_void);
+    install_native_avatar_orig_ptr(discords_avatar as *mut c_void);
+    session.install_marketplace_plugin("platform-indicators").expect("install");
+    presence("idle", json!({ "web": "dnd", "mobile": "idle" }));
+    let started = Instant::now();
+    let expected = ["Browser: Do Not Disturb, Phone: Idle"];
+    while draw_direct_message_avatar(&host) != expected {
+        assert!(started.elapsed() < Duration::from_secs(20), "the avatar has no device");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(lay_out(&host, &places[0]).is_empty(), "not a second time beside the name");
+    session.uninstall_marketplace_plugin("platform-indicators").expect("uninstall");
+}
+
+static AVATAR_HOST: OnceLock<Arc<SimulatedPhoenixHostOps>> = OnceLock::new();
+
+unsafe extern "C" fn discords_avatar(
+    out: *mut PhoenixAnyElement,
+    _: *mut u8,
+    _: *mut c_void,
+    _: *mut c_void,
+) -> *mut c_void {
+    let host = AVATAR_HOST.get().unwrap();
+    let mut div = [0; PHOENIX_DIV_SIZE];
+    host.gpui_div_new(&mut div);
+    unsafe { out.write(host.gpui_div_into_any(&mut div)) };
+    out as *mut c_void
+}
+
+/// Draws the avatar of a direct message with someone who has no picture. Returns the tooltips.
+fn draw_direct_message_avatar(host: &SimulatedPhoenixHostOps) -> Vec<String> {
+    const IDLE: u8 = 1;
+    let before = host.recorded_tooltips().len();
+    let mut avatar = [0_u64; 48];
+    let at = avatar.as_mut_ptr() as *mut u8;
+    let name = "dm-avatar";
+    let mut out = PhoenixAnyElement::empty();
+    unsafe {
+        at.add(GPUI_AVATAR.size).write(3);
+        at.add(GPUI_AVATAR.status).write(IDLE);
+        let id = at.add(GPUI_AVATAR.name);
+        id.write(5);
+        (id.add(8) as *mut u64).write(CHANNEL);
+        id.add(16).write(name.len() as u8);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), id.add(17), name.len());
+        let null = std::ptr::null_mut();
+        sunrise_gpui_avatar_detour(&mut out, at, null, null);
+    }
+    host.release_any_element(out);
+    global_decorations().on_frame_end();
+    global_decorations().flush();
+    host.recorded_tooltips().split_off(before)
 }

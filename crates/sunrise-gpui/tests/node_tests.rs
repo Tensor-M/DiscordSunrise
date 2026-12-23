@@ -6,6 +6,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
 use sunrise_abi::*;
+use sunrise_gpui::avatar_dots::{
+    can_replace_dots, install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr,
+    install_node_avatar_orig_ptr, install_person_picture, sunrise_gpui_avatar_detour, sunrise_native_avatar_detour,
+    sunrise_node_avatar_detour,
+};
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
     ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
@@ -910,6 +915,269 @@ fn a_node_that_looks_wrong_turns_drawing_off() {
 }
 
 /// `cargo test --workspace --test node_tests cost -- --ignored --nocapture`
+/// What Discord says about an avatar. The colors are only in front of the ones in its own UI layer.
+struct Avatar {
+    words: Box<[u64; 64]>,
+    layout: AvatarLayout,
+}
+
+const IDLE: u8 = 1;
+const OFFLINE: u8 = 3;
+const AVATAR_COLOR: u32 = 0xF0B232FF;
+
+impl Avatar {
+    fn new(layout: AvatarLayout, picture: &str, name: &str) -> Self {
+        let mut avatar = Self { words: Box::new([0; 64]), layout };
+        let is_gpui = layout == GPUI_AVATAR;
+        unsafe {
+            if !is_gpui {
+                write_text(avatar.at(layout.picture), picture);
+            } else if let Some(person) = picture.strip_prefix(PERSON_PICTURE) {
+                let loader = Box::leak(Box::new([0_u64; PERSON_PICTURE_SIZE / 8]));
+                loader[PERSON_PICTURE_USER / 8] = person.parse().unwrap();
+                let table = &raw const PICTURE_TABLE as u64;
+                let picture = [PICTURE_TO_LOAD as u64, loader.as_ptr() as u64, table];
+                (avatar.at(layout.picture) as *mut [u64; 3]).write(picture);
+            }
+            match (is_gpui, name.strip_prefix("dm-avatar-")) {
+                (true, Some(number)) => {
+                    avatar.at(layout.name).write(5);
+                    word(avatar.at(layout.name), 8).write(number.parse().unwrap());
+                    write_text(avatar.at(layout.name + 16), "dm-avatar");
+                }
+                (true, None) => {
+                    avatar.at(layout.name).write(2);
+                    write_text(avatar.at(layout.name + 8), name);
+                }
+                (false, _) => write_text(avatar.at(layout.name), name),
+            }
+        }
+        avatar.set(layout.size, 3).set(layout.status, IDLE)
+    }
+
+    fn at(&mut self, offset: usize) -> *mut u8 {
+        unsafe { (self.words.as_mut_ptr() as *mut u8).add(AVATAR_COLORS_SIZE + offset) }
+    }
+
+    fn set(mut self, offset: usize, value: u8) -> Self {
+        unsafe { self.at(offset).write(value) };
+        self
+    }
+
+    fn dot_color(&mut self) -> (u8, u32) {
+        let layout = self.layout;
+        unsafe {
+            let color = self.at(layout.dot_color) as *const u32;
+            (*self.at(layout.has_dot_color), color.read())
+        }
+    }
+}
+
+/// How the dot looked when Discord drew the avatar, and whether it can draw one directly.
+static DOT_SEEN: Mutex<Option<(u8, u32)>> = Mutex::new(None);
+static IS_NATIVE: Mutex<bool> = Mutex::new(true);
+const SEEN: (u8, u32) = (0, 0);
+const HIDDEN: (u8, u32) = (1, 0);
+
+unsafe fn draw_avatar(out: *mut PhoenixAnyElement, dot: (u8, u32)) -> *mut c_void {
+    let host = DISCORDS_HOST.get().unwrap();
+    *DOT_SEEN.lock() = Some(dot);
+    let mut div = [0; PHOENIX_DIV_SIZE];
+    host.gpui_div_new(&mut div);
+    unsafe { out.write(host.gpui_div_into_any(&mut div)) };
+    out as *mut c_void
+}
+
+static DISCORDS_HOST: OnceLock<Arc<SimulatedPhoenixHostOps>> = OnceLock::new();
+
+unsafe extern "C" fn mock_gpui_avatar(
+    out: *mut PhoenixAnyElement,
+    avatar: *mut u8,
+    _: *mut c_void,
+    _: *mut c_void,
+) -> *mut c_void {
+    unsafe {
+        let color = (avatar.add(GPUI_AVATAR.dot_color) as *const u32).read();
+        draw_avatar(out, (*avatar.add(GPUI_AVATAR.has_dot_color), color))
+    }
+}
+
+unsafe extern "C" fn mock_native_avatar(
+    out: *mut PhoenixAnyElement,
+    component: *mut u8,
+    _: *mut c_void,
+    _: *mut c_void,
+) -> *mut c_void {
+    unsafe {
+        if !*IS_NATIVE.lock() {
+            (out as *mut u64).write(0);
+            return out as *mut c_void;
+        }
+        let avatar = component.add(AVATAR_COLORS_SIZE);
+        let color = (avatar.add(NODE_AVATAR.dot_color) as *const u32).read();
+        draw_avatar(out, (*avatar.add(NODE_AVATAR.has_dot_color), color))
+    }
+}
+
+unsafe extern "C" fn mock_node_avatar(_: *mut u8, colors: *mut u8, _: usize) -> *mut c_void {
+    let color = unsafe { (colors.add(AVATAR_COLORS_DOT) as *const u32).read() };
+    *DOT_SEEN.lock() = Some((0, color));
+    node(Named { children: 2, ..Default::default() }) as *mut c_void
+}
+
+impl Discord {
+    fn draws_avatars(&self) {
+        let _ = DISCORDS_HOST.set(self.host.clone());
+        install_gpui_avatar_orig_ptr(mock_gpui_avatar as *mut c_void);
+        install_native_avatar_orig_ptr(mock_native_avatar as *mut c_void);
+        install_node_avatar_orig_ptr(mock_node_avatar as *mut c_void);
+        install_person_picture(&raw const PICTURE_TABLE as usize);
+        *IS_NATIVE.lock() = true;
+        self.host.clear_recorded_texts();
+        self.host.clear_recorded_svgs();
+    }
+
+    /// How the dot looked, and what plugins put on it.
+    fn avatar(&self, avatar: &mut Avatar) -> ((u8, u32), Vec<String>) {
+        let null = std::ptr::null_mut();
+        let mut out = PhoenixAnyElement::empty();
+        self.host.clear_recorded_texts();
+        unsafe {
+            if avatar.layout == GPUI_AVATAR {
+                sunrise_gpui_avatar_detour(&mut out, avatar.at(0), null, null);
+            } else {
+                let component = avatar.words.as_mut_ptr() as *mut u8;
+                sunrise_native_avatar_detour(&mut out, component, null, null);
+            }
+        }
+        self.host.release_any_element(out);
+        global_decorations().flush();
+        (DOT_SEEN.lock().take().unwrap(), self.host.recorded_texts())
+    }
+}
+
+const PERSON: Snowflake = 200_000_000_000_000_002;
+const PICTURE: &str = "https://cdn.example/avatars/200000000000000002/abc.webp?size=80";
+const NO_PICTURE: &str = "https://cdn.example/embed/avatars/2.png";
+/// GPUI gets a picture that knows whom it shows, and no address.
+const PERSON_PICTURE: &str = "person:";
+static PICTURE_TABLE: [u64; 6] = [0; 6];
+
+fn picture_for(layout: AvatarLayout) -> String {
+    if layout == GPUI_AVATAR { format!("{PERSON_PICTURE}{PERSON}") } else { PICTURE.to_owned() }
+}
+
+#[test]
+fn dots_on_avatars_can_be_replaced() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    assert!(can_replace_dots());
+    decorate("avatar-status-");
+    global_decorations().flush();
+    let online = || vec!["online".to_owned()];
+    for layout in [NODE_AVATAR, GPUI_AVATAR] {
+        let mut avatar = Avatar::new(layout, &picture_for(layout), "some-avatar");
+        global_decorations().refresh(PLUGIN, 7, None);
+        assert_eq!(discord.avatar(&mut avatar).0, SEEN, "Discord's dot, until there is an answer");
+        assert_eq!(questions(), [format!("[\"{PERSON}\"]")]);
+        answer(PERSON, Some("online"));
+        assert_eq!(discord.avatar(&mut avatar), (HIDDEN, online()));
+        if layout == NODE_AVATAR {
+            assert_eq!(avatar.dot_color(), SEEN, "Discord can use this description again");
+        }
+        answer(PERSON, None);
+        let mut avatar = Avatar::new(layout, &picture_for(layout), "some-avatar");
+        assert_eq!(discord.avatar(&mut avatar), (SEEN, Vec::new()));
+    }
+}
+
+#[test]
+fn discord_keeps_its_other_signs_on_avatars() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    decorate("avatar-status-");
+    for layout in [NODE_AVATAR, GPUI_AVATAR] {
+        let avatar = || Avatar::new(layout, &picture_for(layout), "some-avatar");
+        discord.avatar(&mut avatar());
+        answer(PERSON, Some("online"));
+        assert_eq!(discord.avatar(&mut avatar()).0, HIDDEN);
+        const ONLINE: u8 = 0;
+        const NOTHING: u8 = 0xFF;
+        for (what, mut kept) in [
+            ("offline", avatar().set(layout.status, OFFLINE)),
+            ("no status", avatar().set(layout.status, NOTHING)),
+            ("typing", avatar().set(layout.is_typing, 1)),
+            ("phone", avatar().set(layout.status, ONLINE).set(layout.is_on_phone, 1)),
+            ("headset", avatar().set(layout.status, ONLINE).set(layout.is_in_vr, 1)),
+            ("other size", avatar().set(layout.size, 13)),
+        ] {
+            assert_eq!(discord.avatar(&mut kept), (SEEN, Vec::new()), "{what}");
+        }
+        let mut colored = avatar().set(layout.has_dot_color, 1);
+        unsafe { (colored.at(layout.dot_color) as *mut u32).write(AVATAR_COLOR) };
+        assert_eq!(discord.avatar(&mut colored), ((1, AVATAR_COLOR), Vec::new()));
+    }
+}
+
+#[test]
+fn people_without_a_picture_are_known_by_the_name_of_their_avatar() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    decorate("avatar-status-");
+    global_decorations().set_own_user(|| Some(100_000_000_000_000_001));
+    let asked = |layout, name: &str| {
+        global_decorations().refresh(PLUGIN, 7, None);
+        discord.avatar(&mut Avatar::new(layout, NO_PICTURE, name));
+        questions()
+    };
+    let member = asked(NODE_AVATAR, "member-avatar-200000000000000002");
+    assert_eq!(member, [format!("[\"{PERSON}\"]")]);
+    assert_eq!(asked(GPUI_AVATAR, "dm-avatar-300000000000000003"), ["[\"300000000000000003\"]"]);
+    assert_eq!(asked(NODE_AVATAR, "user-panel-avatar"), ["[\"100000000000000001\"]"]);
+    assert!(asked(NODE_AVATAR, "dm-header-avatar").is_empty());
+    assert!(asked(GPUI_AVATAR, "friend-avatar").is_empty());
+}
+
+#[test]
+fn an_avatar_made_of_nodes_gets_its_drawing_as_a_node() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    decorate("avatar-status-");
+    let mut avatar = Avatar::new(NODE_AVATAR, PICTURE, "some-avatar");
+    discord.avatar(&mut avatar);
+    let icon = UiNode {
+        id: 1,
+        widget_type: WidgetType::Icon("sunrise/test/phone.svg".to_owned()),
+        ..Default::default()
+    };
+    let icon = Decoration { id: PERSON, root: Some(1), nodes: vec![icon], style: None };
+    global_decorations().set_drawn(PLUGIN, 7, vec![icon]);
+    global_decorations().flush();
+
+    *IS_NATIVE.lock() = false;
+    let null = std::ptr::null_mut();
+    let mut out = PhoenixAnyElement::empty();
+    let component = avatar.words.as_mut_ptr() as *mut u8;
+    let node = unsafe {
+        component.add(AVATAR_COLORS_HAS_DOT).write(1);
+        (component.add(AVATAR_COLORS_DOT) as *mut u32).write(AVATAR_COLOR);
+        sunrise_native_avatar_detour(&mut out, component, null, null);
+        assert_eq!((&raw const out as *const u64).read(), 0, "Discord goes on with the nodes");
+        sunrise_node_avatar_detour(avatar.at(0), component, 0)
+    };
+    assert_eq!(DOT_SEEN.lock().take(), Some((0, 0)));
+    let restored = unsafe { (component.add(AVATAR_COLORS_DOT) as *const u32).read() };
+    assert_eq!(restored, AVATAR_COLOR);
+
+    let shown = shown(inner(node as *mut u64));
+    assert_eq!(shown.len(), 3);
+    assert!(shown[2].starts_with("snr-s"), "{shown:?}");
+    discord.host.clear_recorded_svgs();
+    assert_eq!(lay_out(discord, &shown[2]), 1);
+    let widths: Vec<_> = discord.host.recorded_svgs().iter().map(|(_, width, _)| *width).collect();
+    assert_eq!(widths, [LengthValue::Px(12.0)], "it fits an avatar of 32 pixels");
+}
+
 #[test]
 #[ignore = "prints what the hook costs"]
 fn cost() {
