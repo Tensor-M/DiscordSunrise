@@ -141,6 +141,9 @@ pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
 pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
+pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
+pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -170,6 +173,7 @@ pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
+pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -301,6 +305,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
     RVA_SHARE_ACTIVITY,
+    RVA_SERVERS_UNREAD,
+    RVA_MARK_SERVERS_READ,
+    RVA_MARK_CHANNELS_READ,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -344,6 +351,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
+    OFF_MARK_CHANNELS_STATE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

@@ -6,10 +6,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::time::Duration;
-use sunrise_abi::{HandlerId, LocatorTable, RVA_ICON_TABLE, TitleBarButtonSpec};
+use sunrise_abi::{HandlerId, LocatorTable, RVA_ICON_TABLE, TitleBarButtonSpec, UiEvent};
 
 use crate::chatbar::RC_PINNED_SENTINEL;
 use crate::dom_mutations::insert_child_into_phoenix_div;
+use crate::interaction::emit_owned_ui_event;
 use crate::prepaint::dispatch_plugin_click_handler;
 use crate::redraw::read_at;
 use crate::seams::global_seam_coordinator;
@@ -281,14 +282,15 @@ pub(crate) fn note_mouse_button(is_down: bool) {
     } else if let Some(hwnd) = subclassed_hwnd().filter(|_| !handlers_outside(None).is_empty()) {
         post_ui_thread_task_after(hwnd, CLICK_TIME, |_| {
             let clicked = unsafe { CLICKED.load(Ordering::Acquire).as_ref() };
-            for handler in handlers_outside(clicked.map(|target| &target.name)) {
-                dispatch_plugin_click_handler(handler);
+            for (plugin_id, handler) in handlers_outside(clicked.map(|target| &target.name)) {
+                // Not a click, because a click on something else must not count as permission.
+                emit_owned_ui_event(Some(&plugin_id), handler, None, None, UiEvent::Dismiss);
             }
         });
     }
 }
 
-fn handlers_outside(clicked: Option<&ButtonName>) -> Vec<HandlerId> {
+fn handlers_outside(clicked: Option<&ButtonName>) -> Vec<(String, HandlerId)> {
     let is_clicked = |button: &&TitleBarButtonSpec| {
         clicked.is_some_and(|name| {
             name.plugin_id == button.plugin_id && name.button_id == button.button_id
@@ -296,7 +298,9 @@ fn handlers_outside(clicked: Option<&ButtonName>) -> Vec<HandlerId> {
     };
     let buttons = BUTTONS.read();
     let others = buttons.iter().filter(|button| !is_clicked(button));
-    others.filter_map(|button| button.outside_handler_id).collect()
+    others
+        .filter_map(|button| Some((button.plugin_id.clone(), button.outside_handler_id?)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -376,9 +380,10 @@ mod tests {
         };
         upsert_title_bar_button(waiting("outside-1", 71));
         upsert_title_bar_button(waiting("outside-2", 72));
-        assert_eq!(handlers_outside(None), [71, 72]);
+        let (first, second) = (("outside-1".to_owned(), 71), ("outside-2".to_owned(), 72));
+        assert_eq!(handlers_outside(None), [first, second.clone()]);
         let clicked = click_target("outside-1", "a");
-        assert_eq!(handlers_outside(Some(&clicked.name)), [72]);
+        assert_eq!(handlers_outside(Some(&clicked.name)), [second]);
         clear_title_bar_buttons("outside-1");
         clear_title_bar_buttons("outside-2");
     }

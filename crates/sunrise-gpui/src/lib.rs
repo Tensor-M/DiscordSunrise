@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod native_settings;
 pub mod picker;
 pub mod prepaint;
+pub mod read_all;
 pub mod redraw;
 pub mod scope_tree;
 pub mod seams;
@@ -207,6 +208,7 @@ impl GpuiSubsystem {
         crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
         crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
+        crate::read_all::install_read_all_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

@@ -34,12 +34,14 @@ use sunrise_gpui::prepaint::{
     is_stateful_div_paint_hook_installed, list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
     prepaint_recorded_hits,
 };
+use sunrise_gpui::read_all::{ReadMode, mark_read};
 use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
     is_holding_messages, is_slash_commands_hook_installed, submit_count,
 };
+use sunrise_gpui::title_bar_buttons::title_bar_buttons;
 use sunrise_gpui::wndproc::{
     is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
     request_overlay_redraw, subclassed_hwnd,
@@ -79,6 +81,7 @@ const PIPE_BUF_SIZE: u32 = 65536;
 const MAX_REQUEST_BYTES: usize = 65536;
 /// How long a request waits for the click it made to take effect.
 const UI_JOB_TIMEOUT: Duration = Duration::from_secs(5);
+const COUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize)]
 struct QaRequest {
@@ -308,6 +311,7 @@ pub fn dispatch_qa_command(
             QaResponse::ok(build_slash_commands_status(session))
         }
         "slash-commands" => QaResponse::ok(build_slash_commands_status(session)),
+        "count-unread" => handle_count_unread(session),
         "toggle-drawer" => handle_toggle_drawer(session, req.open),
         "toggle-picker" => handle_toggle_picker(session, req.active),
         "close-overlay" => {
@@ -474,6 +478,7 @@ fn build_status_response(
     data.insert("installed_marketplace_ids".to_owned(), json!(installed_marketplace_ids));
     data.insert("marketplace_status".to_owned(), json!(session.marketplace_status()));
     data.insert("chatbar_buttons".to_owned(), json!(chatbar_buttons));
+    data.insert("title_bar_buttons".to_owned(), json!(title_bar_buttons()));
     QaResponse::ok(Value::Object(data))
 }
 
@@ -821,6 +826,29 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
     QaResponse::ok(json!({
         "silent_typing": should_drop_endpoint("POST", "/channels/0/typing"),
         "typing_suppressed_count": suppressed_endpoint_count()
+    }))
+}
+
+/// What "mark everything as read" would mark now. It marks nothing and names nothing.
+fn handle_count_unread(session: &SunriseCoreSession) -> QaResponse {
+    let targets = session.bridge().read_targets(true, true);
+    let (servers, dms) = (targets.servers.len(), targets.dms.len());
+    let muted = servers - session.bridge().read_targets(false, false).servers.len();
+    let (tell, told) = std::sync::mpsc::channel();
+    let is_running = mark_read(targets, ReadMode::Count, move |marked| {
+        let _ = tell.send(marked);
+    });
+    if !is_running {
+        return QaResponse::err("this version of Discord cannot mark everything as read");
+    }
+    let Ok(Some(unread)) = told.recv_timeout(COUNT_TIMEOUT) else {
+        return QaResponse::err("Discord is busy, or it is not clear which account this is for");
+    };
+    QaResponse::ok(json!({
+        "servers": servers,
+        "muted_servers": muted,
+        "unread_servers": unread.servers,
+        "possibly_unread_dms": dms
     }))
 }
 

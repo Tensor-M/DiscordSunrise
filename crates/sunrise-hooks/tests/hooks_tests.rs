@@ -57,6 +57,7 @@ use sunrise_abi::{
 use sunrise_abi::{
     OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
+    OFF_MARK_CHANNELS_STATE, RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD,
 };
 use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -211,6 +212,9 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_FIRST_ACCOUNT, 0x0a406d59),
         (RVA_ACCOUNT_GENERATION, 0x0c943660),
         (RVA_SHARE_ACTIVITY, 0x04a1fa20),
+        (RVA_SERVERS_UNREAD, 0x07994650),
+        (RVA_MARK_SERVERS_READ, 0x079942e2),
+        (RVA_MARK_CHANNELS_READ, 0x03c5e2a0),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
@@ -278,6 +282,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ACCOUNT_COUNT, 0xc8),
         (OFF_ACCOUNT_CLIENT, 0x20),
         (OFF_ACCOUNT_ID, 0x30),
+        (OFF_MARK_CHANNELS_STATE, 0x1c0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
         (OFF_CLICKABLE_SIZE, 0x2d8),

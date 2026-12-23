@@ -65,6 +65,7 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -99,6 +100,7 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            read_requests: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -525,6 +527,10 @@ impl sunrise_abi::AccountActions for TestBridge {
         self.account_actions.lock().push(action);
         Ok(())
     }
+    fn mark_all_read(&self, request: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> {
+        self.read_requests.lock().push(request);
+        Ok(())
+    }
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {}
@@ -622,6 +628,16 @@ export default {
         ctx.slots.onEvent(1, () => {
             change("first", false);
             change("second", true);
+        });
+        ctx.slots.onEvent(2, () => {
+            for (const where of ["read", "read again"]) {
+                try {
+                    ctx.host.account.markAllRead(true, false, 9);
+                    ctx.storage.set(where, "done");
+                } catch (error) {
+                    ctx.storage.set(where, String(error));
+                }
+            }
         });
         ctx.gateway.on("MESSAGE_CREATE", () => change("message", true));
     }
@@ -2150,6 +2166,30 @@ fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
     assert_eq!(read("first", "sent").as_deref(), Some("yes"));
     assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
     assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}
+
+#[test]
+fn everything_is_only_marked_as_read_once_for_a_real_click() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    // What a click on something else sends.
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Dismiss).expect("dismiss");
+    assert!(bridge.read_requests.lock().is_empty());
+
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    let expected = sunrise_abi::MarkAllRead {
+        plugin_id: "account-js".to_owned(),
+        dms: true,
+        muted_servers: false,
+        handler_id: 9,
+    };
+    assert_eq!(*bridge.read_requests.lock(), [expected]);
+    let again = ("account-js".to_owned(), "read again".to_owned());
+    assert!(bridge.kv.lock()[&again].contains("once for each click"));
+
+    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    assert!(bridge.read_requests.lock().is_empty());
 }
 
 #[test]

@@ -920,7 +920,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
-    account: createAccount(() => resolveHost().account),
+    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
     media: createMedia(() => resolveHost().media),
     messages: {
       ...createOutgoing(() => resolveHost().messages),

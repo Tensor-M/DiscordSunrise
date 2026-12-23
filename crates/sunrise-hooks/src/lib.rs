@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod update;
 pub mod net;
 pub mod pe;
+mod read_all;
 pub mod sandbox_shield;
 pub mod solver;
 pub mod style_recovery;
