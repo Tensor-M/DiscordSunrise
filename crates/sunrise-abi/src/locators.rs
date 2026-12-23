@@ -10,6 +10,8 @@ pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
 pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
 
 pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
+pub const RVA_GATEWAY_READY: &str = "gateway_ready";
+pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
@@ -244,6 +246,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC,
     RVA_GATEWAY_DISPATCH_SINGLE,
+    RVA_GATEWAY_READY,
+    RVA_GATEWAY_READY_SUPPLEMENTAL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_HTTP_CLIENT_POLL,

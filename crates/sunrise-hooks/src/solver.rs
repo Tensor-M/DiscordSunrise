@@ -63,6 +63,7 @@ use crate::chat_commands::{
     solve_command_selected_event,
 };
 use crate::account_actions;
+use crate::gateway_login::add_login_locators;
 use crate::read_all;
 use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
@@ -1112,6 +1113,7 @@ pub fn resolve_binary_with_report(
             }
         }
     }
+    add_login_locators(&pe, &mut table);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage5_start = Instant::now();
@@ -1464,6 +1466,11 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
     caps |= account_actions::resolved_caps(table, caps);
+    if table.rva(sunrise_abi::RVA_GATEWAY_READY).is_some()
+        && caps.contains(SunriseCaps::GATEWAY_DISPATCH)
+    {
+        caps |= SunriseCaps::GATEWAY_LOGIN;
+    }
     caps |= read_all::resolved_caps(table, caps);
     if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::NODE_RENDER;

@@ -6,6 +6,7 @@ mod chat_reply;
 pub mod detour;
 pub mod error;
 pub mod gateway;
+pub mod gateway_login;
 pub mod iat;
 mod icon_table;
 mod loaded_messages;
