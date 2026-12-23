@@ -23,8 +23,8 @@ use sunrise_gpui::splicer::{
 use sunrise_hooks::{
     EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
-    prewarm_cfg_call_thunks, resolve_binary_with_report, restore_entrypoint_prologue,
-    should_enable_telemetry_guard_from_env,
+    prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
+    restore_entrypoint_prologue, should_enable_telemetry_guard_from_env, unblocked_analytics,
 };
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
@@ -232,9 +232,12 @@ fn run_entrypoint_bootstrap() {
     let choke_cache_path = data_dir.join("telemetry_chokes.cache.json");
     let (mut locators, telemetry_chokes, build_version) = match std::env::current_exe()
         .ok()
-        .and_then(|exe| resolve_binary_with_report(&exe, Some(&cache_path), None, None).ok())
+        .and_then(|exe| {
+            let report = resolve_binary_with_report(&exe, Some(&cache_path), None, None).ok()?;
+            Some((exe, report))
+        })
     {
-        Some(report) => {
+        Some((exe, report)) => {
             let blake3 = report
                 .locators
                 .fingerprint
@@ -247,17 +250,19 @@ fn run_entrypoint_bootstrap() {
                 .as_ref()
                 .map(|fp| fp.file_version.clone())
                 .unwrap_or_default();
-            let mut chokes = report.telemetry_choke_points;
-            let has_resolved = chokes.sentry_hook_minidump.is_some()
-                || chokes.live_minidump_writer.is_some()
-                || chokes.metrics_v2_submit.is_some();
-            if !has_resolved && !blake3.is_empty() {
-                if let Some(cached) = load_cached_telemetry_chokes(&choke_cache_path, &blake3) {
-                    chokes = cached;
-                }
-            } else if has_resolved && !blake3.is_empty() {
+            let cached = report
+                .cache_hit
+                .then(|| load_cached_telemetry_chokes(&choke_cache_path, &blake3))
+                .flatten();
+            let chokes = cached.unwrap_or_else(|| {
+                let chokes = if report.cache_hit {
+                    resolve_telemetry_choke_points(&exe).unwrap_or_default()
+                } else {
+                    report.telemetry_choke_points
+                };
                 save_cached_telemetry_chokes(&choke_cache_path, &blake3, &chokes);
-            }
+                chokes
+            });
             (report.locators, chokes, version)
         }
         None => {
@@ -416,6 +421,7 @@ fn run_entrypoint_bootstrap() {
             .as_ref()
             .map(|g| g.installed_hook_count())
             .unwrap_or(0),
+        unblocked_analytics = ?unblocked_analytics(),
         process_launch = hooks.process_launch.is_some(),
         "sunrise hooks installed"
     );

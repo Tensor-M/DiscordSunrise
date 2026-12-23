@@ -26,7 +26,6 @@ use sunrise_data::{
     ZstdStreamDecompressor,
 };
 use sunrise_gpui::dcomp::ClipRectF;
-use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_hooks::{
@@ -687,6 +686,7 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
 
     let blocked_paths = [
         (HttpMethod::Post, Some("discord.com"), "/api/v9/science", 204u16),
+        (HttpMethod::Post, Some("discord.com"), "/api/v9/beaker", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/metrics/v2", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/api/v9/metrics/v2", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/sentry/events", 200u16),
@@ -788,13 +788,16 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
     ));
 
     let stats = session.bridge().telemetry_blocker().stats();
-    assert!(stats.total >= 9);
+    assert!(stats.total >= 10);
     assert!(transport.requests.lock().is_empty());
 
-    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: false });
-    assert!(session.bridge().telemetry_blocker().is_enabled());
-    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: true });
-    assert!(session.bridge().telemetry_blocker().is_enabled());
+    session.refresh_drawer_diagnostics(sunrise_abi::BootPhase::Healthy, 0);
+    let diagnostics = session.bridge().gpui().drawer.lock().diagnostics.clone();
+    assert_eq!(diagnostics.blocked_crash_reports, stats.crash_reports + stats.sentry);
+    assert_eq!(
+        diagnostics.blocked_telemetry_requests,
+        stats.total - stats.crash_reports - stats.sentry
+    );
 }
 
 #[test]
@@ -1257,7 +1260,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     let chokes = sunrise_hooks::TelemetryChokePoints {
         sentry_hook_minidump: Some(0x11ce_9390),
         live_minidump_writer: Some(0x11ce_ab0e),
-        metrics_v2_submit: Some(0x0c58_5ff0),
+        science: Some(sunrise_hooks::AnalyticsSend {
+            poll: 0x0d32_db40,
+            state_off: 0x588,
+        }),
+        ..Default::default()
     };
     sunrise_core::save_cached_telemetry_chokes(&choke_path, "blake3-abc", &chokes);
     assert_eq!(
@@ -1266,6 +1273,12 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     );
     assert_eq!(
         sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-other"),
+        None
+    );
+    let from_old_version = r#"{"sampled_blake3":"blake3-abc","chokes":{"sentry_hook_minidump":1,"live_minidump_writer":2,"metrics_v2_submit":3}}"#;
+    std::fs::write(&choke_path, from_old_version).expect("write old choke cache");
+    assert_eq!(
+        sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-abc"),
         None
     );
 
