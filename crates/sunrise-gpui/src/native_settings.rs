@@ -671,6 +671,10 @@ pub fn open_select_id() -> Option<String> {
         .or_else(|| st.filter_dropdown_open.then(|| "filter-mode".to_owned()))
 }
 
+pub(crate) fn is_dialog_open() -> bool {
+    crate::settings_shell::is_sunrise_settings_page_active() && active_modal_id().is_some()
+}
+
 pub fn active_modal_id() -> Option<String> {
     let st = ui_state().lock();
     if let Some(pid) = &st.active_plugin_modal_id {

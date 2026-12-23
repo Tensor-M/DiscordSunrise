@@ -153,7 +153,8 @@ pub fn build_settings_page() -> RetainedNode {
     let dialog = DIALOG.present(active_dialog(&snap, &state, stage), slide_dialog);
     let list = open_select(&snap, &state).map(|select| below_field(select, stage));
     let menu = package_menu(&snap, &state, stage);
-    let backdrop = (list.is_some() || menu.is_some()).then(|| menu_backdrop(stage));
+    let backdrop = (list.is_some() || menu.is_some())
+        .then(|| menu_backdrop(stage, dialog.is_some()));
     let goes_below = list.as_ref().is_none_or(|(_, goes_below)| *goes_below);
     let list = SELECT_LIST.present(list.map(|(list, _)| list), |list, shown| {
         select::growing(list, shown, goes_below)
@@ -1216,12 +1217,16 @@ fn custom_dialog(spec: &ModalSpec, stage: ModalStage) -> RetainedNode {
 
 /// Lies behind an open menu, so that a click anywhere else closes the menu and does nothing
 /// more.
-fn menu_backdrop(stage: ModalStage) -> RetainedNode {
-    stage
+fn menu_backdrop(stage: ModalStage, is_in_dialog: bool) -> RetainedNode {
+    let backdrop = stage
         .cover(row())
         .with_id("sunrise-dropdown-scrim")
-        .with_layer(PaintLayer::FloatingPopover)
-        .blocks_clicks()
+        .with_layer(PaintLayer::FloatingPopover);
+    if is_in_dialog {
+        backdrop.blocks_mouse()
+    } else {
+        backdrop.blocks_clicks()
+    }
 }
 
 fn open_select(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Option<Select> {

@@ -839,6 +839,19 @@ fn release_native_element_at(hwnd: HWND, x: f32, y: f32, dpi_scale: f32) -> bool
     dragged || consumed_down
 }
 
+fn wheel_position(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+    let (x, y) = unpack_xy(lparam);
+    let mut pt = POINT {
+        x: x as i32,
+        y: y as i32,
+    };
+    if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        (pt.x as f32, pt.y as f32)
+    } else {
+        (x, y)
+    }
+}
+
 pub fn handle_native_pointer_message(
     hwnd: HWND,
     msg: u32,
@@ -868,7 +881,15 @@ pub fn handle_native_pointer_message(
             let _ = handle_native_mouse_hover_at(hwnd, x, y, dpi_scale);
             false
         }
-        WM_MOUSEWHEEL => crate::ui_kit::select::scroll_rows((wparam.0 >> 16) as u16 as i16),
+        WM_MOUSEWHEEL => {
+            if crate::ui_kit::select::scroll_rows((wparam.0 >> 16) as u16 as i16) {
+                return true;
+            }
+            let scale = dpi_scale.max(0.5);
+            let (x, y) = wheel_position(hwnd, lparam);
+            crate::native_settings::is_dialog_open()
+                && crate::native_settings::is_outside_pane(x / scale, y / scale)
+        }
         WM_MOUSELEAVE => {
             let _ = handle_native_mouse_leave(hwnd);
             false
@@ -992,6 +1013,13 @@ fn route_key_to_select(msg: &MSG) -> bool {
         }
         _ => false,
     }
+}
+
+fn scrolls_behind_dialog(msg: &MSG) -> bool {
+    let key = msg.wParam.0 as u16;
+    msg.message == WM_KEYDOWN
+        && (key == VK_HOME.0 || key == VK_END.0)
+        && crate::native_settings::is_dialog_open()
 }
 
 pub fn intercept_queued_message(msg: &mut MSG) -> bool {
@@ -1125,7 +1153,7 @@ pub fn intercept_queued_message_with_mods(
             msg.message = WM_NULL;
             return true;
         }
-    } else if !ctrl && !alt && route_key_to_select(msg) {
+    } else if !ctrl && !alt && (route_key_to_select(msg) || scrolls_behind_dialog(msg)) {
         msg.message = WM_NULL;
         return true;
     } else if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -1478,16 +1506,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                         || router.studio_open
                         || !router.hit_rects.is_empty()
                     {
-                        let (sx, sy) = unpack_xy(lparam);
-                        let mut pt = POINT {
-                            x: sx as i32,
-                            y: sy as i32,
-                        };
-                        let (cx, cy) = if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
-                            (pt.x as f32, pt.y as f32)
-                        } else {
-                            (sx, sy)
-                        };
+                        let (cx, cy) = wheel_position(hwnd, lparam);
                         let (_, _, _, mods) = current_win32_modifiers();
                         let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                         let d = router.route_mouse_wheel(cx, cy, delta, mods);

@@ -445,6 +445,7 @@ pub struct RetainedNode {
     pub hovered: bool,
     /// Takes clicks without reacting to them, so nothing behind the element does.
     pub blocks_clicks: bool,
+    pub blocks_scroll: bool,
     pub show_on_hover: Option<bool>,
     pub handler_id: Option<HandlerId>,
     pub plugin_id: Option<String>,
@@ -493,6 +494,11 @@ impl RetainedNode {
     pub fn blocks_clicks(mut self) -> Self {
         self.blocks_clicks = true;
         self
+    }
+
+    pub fn blocks_mouse(mut self) -> Self {
+        self.blocks_scroll = true;
+        self.blocks_clicks()
     }
 
     pub fn child(mut self, child: RetainedNode) -> Self {
@@ -1424,7 +1430,7 @@ pub fn modal_shell(
         .cover(col())
         .with_id("sunrise-modal-scrim")
         .with_layer(PaintLayer::OverlayScrim)
-        .blocks_clicks()
+        .blocks_mouse()
         .with_style(|s| s.bg(ColorToken::Scrim.to_color_value()))
         .child(
             row()

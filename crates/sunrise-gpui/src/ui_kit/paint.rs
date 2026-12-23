@@ -1078,7 +1078,8 @@ impl Emitter<'_> {
             self.host.gpui_div_set_tooltip(&mut div.buf, tip);
         }
         if node.blocks_clicks {
-            self.host.gpui_div_block_hover(&mut div.buf);
+            self.host
+                .gpui_div_block_mouse(&mut div.buf, node.blocks_scroll);
         }
         patch_div_style_with(
             self.host,
