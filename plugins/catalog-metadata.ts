@@ -269,7 +269,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "- Skips messages that cannot be replied to.",
       "- Turn off **Ping the author** in the settings to start replies without a mention.",
       "",
-      "> The shortcuts work while the cursor is in the message box.",
+      "> The chat scrolls to the message you picked, and your cursor stays in the message box.",
       "",
       "```text",
       "Ctrl+Up, Ctrl+Up -> reply to the second newest message",
