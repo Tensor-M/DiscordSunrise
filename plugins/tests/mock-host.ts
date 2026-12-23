@@ -176,7 +176,7 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
 export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
   const account = createMockAccount();
-  const decorate = createMockDecorate();
+  const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const loaded = createMockLoaded();
   const media = createMockMedia();
   const outgoing = createMockOutgoing();

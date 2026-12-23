@@ -1,0 +1,662 @@
+//! What plugins draw on every element of a kind, like all member rows or all messages.
+//!
+//! Discord draws many rows per frame, so nothing here waits for a plugin. A row gets what is known
+//! about its ID. If that is nothing yet, the ID is noted, the plugin is asked in the background,
+//! and the view with the row is drawn again once the answer is there. Until a newer answer comes, a
+//! row keeps what it had.
+//!
+//! `state` belongs to Discord's UI thread. Everyone else leaves a [`Change`], which the UI thread
+//! picks up when it is free.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use sunrise_abi::{Decoration, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode};
+
+use crate::animations::MotionPass;
+use crate::interaction::emit_owned_ui_event;
+use crate::native_settings::invalidate_phoenix_window;
+use crate::node_tree::{HostId, NodePlan, Place, style_host_div};
+use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
+use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
+use crate::splicer::{
+    PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, push_child_into_phoenix_div,
+};
+use crate::ui_kit::{VnodeContext, materialize_retained_node, vnode_to_retained};
+
+/// Names of the nodes Sunrise adds start like this. Not with `sunrise-`, because that would make
+/// them something to click on.
+pub(crate) const HOST_PREFIX: &str = "snr-";
+
+/// Per decorator. Enough for every row that was on screen for a while.
+const MAX_ENTRIES: usize = 2048;
+const KEPT_ENTRIES: usize = 1536;
+const MAX_IDS_PER_REQUEST: usize = 64;
+const MAX_VIEWS_PER_ENTRY: usize = 4;
+/// A plugin that failed is asked again after this long.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// IDs from Discord have at least this many digits. Shorter numbers in a name only count things.
+const MIN_ID_DIGITS: usize = 15;
+const MAX_SHARED_TREES: usize = 1024;
+
+/// What goes into one place, and who drew it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct HostTree {
+    pub plugin_id: Arc<str>,
+    pub root: NodeId,
+    pub nodes: Vec<UiNode>,
+}
+
+enum Change {
+    Add(DecoratorSpec),
+    Drawn {
+        plugin_id: String,
+        handler_id: HandlerId,
+        drawn: Vec<(Snowflake, Option<Arc<HostTree>>)>,
+    },
+    Refresh {
+        plugin_id: String,
+        handler_id: HandlerId,
+        ids: Option<Vec<Snowflake>>,
+    },
+    Remove {
+        plugin_id: String,
+        handler_id: HandlerId,
+    },
+    RemovePlugin(String),
+}
+
+struct Entry {
+    host: u32,
+    tree: Option<Arc<HostTree>>,
+    /// Goes up when the plugin says that something changed.
+    wanted: u32,
+    /// What the plugin was asked for last, and when.
+    asked: u32,
+    asked_at: Option<Instant>,
+    views: SmallVec<[HostView; 1]>,
+    last_seen: u64,
+}
+
+impl Entry {
+    fn needs_asking(&self, now: impl FnOnce() -> Instant) -> bool {
+        self.asked != self.wanted
+            || self
+                .asked_at
+                .is_some_and(|at| now().saturating_duration_since(at) > ANSWER_TIMEOUT)
+    }
+}
+
+struct Decorator {
+    spec: DecoratorSpec,
+    entries: FxHashMap<Snowflake, Entry>,
+    /// IDs the plugin has to be asked for.
+    questions: Vec<Snowflake>,
+}
+
+#[derive(Default)]
+struct State {
+    decorators: Vec<Decorator>,
+    /// Which entry a node of Sunrise belongs to.
+    hosts: FxHashMap<u32, (usize, Snowflake)>,
+    next_host: u32,
+    frame: u64,
+    /// Views in which something changed.
+    outdated: Vec<HostView>,
+    /// Elements of this frame that were decorated when they were still nodes.
+    on_node: FxHashSet<Box<str>>,
+    /// Elements of this frame that were decorated as elements.
+    divs: FxHashSet<usize>,
+}
+
+/// Plugins answer with the same few trees for many rows, so each is kept once.
+#[derive(Default)]
+struct TreePool(FxHashMap<String, Weak<HostTree>>);
+
+#[derive(Default)]
+pub struct Decorations {
+    is_active: AtomicBool,
+    has_changes: AtomicBool,
+    is_flush_posted: AtomicBool,
+    changes: Mutex<Vec<Change>>,
+    state: Mutex<State>,
+    trees: Mutex<TreePool>,
+    drawn: AtomicU64,
+    drawn_nanos: AtomicU64,
+}
+
+static DECORATIONS: OnceLock<Decorations> = OnceLock::new();
+
+pub fn global_decorations() -> &'static Decorations {
+    DECORATIONS.get_or_init(Decorations::default)
+}
+
+/// The ID in what follows the prefix of a name. If there are several, the last one: messages have
+/// their channel in front.
+fn id_in(rest: &str) -> Option<Snowflake> {
+    let mut found = None;
+    for part in rest.split('-') {
+        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if found.is_none() || part.len() >= MIN_ID_DIGITS {
+            found = Some(part.parse().ok()?);
+        }
+    }
+    found
+}
+
+impl Decorations {
+    pub fn is_active(&self) -> bool {
+        self.is_active.load(Ordering::Relaxed)
+    }
+
+    /// How often something a plugin drew was put on an element, and how many nanoseconds that
+    /// took for one of them.
+    pub fn cost(&self) -> (u64, u64) {
+        let drawn = self.drawn.load(Ordering::Relaxed);
+        (drawn, self.drawn_nanos.load(Ordering::Relaxed) / drawn.max(1))
+    }
+
+    pub fn add(&self, decorator: DecoratorSpec) {
+        self.is_active.store(true, Ordering::Release);
+        self.change(Change::Add(decorator));
+        invalidate_phoenix_window();
+    }
+
+    pub fn set_drawn(&self, plugin_id: &str, handler_id: HandlerId, drawn: Vec<Decoration>) {
+        let owner: Arc<str> = plugin_id.into();
+        let drawn = drawn
+            .into_iter()
+            .map(|decoration| {
+                let tree = decoration.root.map(|root| {
+                    self.trees.lock().share(HostTree {
+                        plugin_id: owner.clone(),
+                        root,
+                        nodes: decoration.nodes,
+                    })
+                });
+                (decoration.id, tree)
+            })
+            .collect();
+        self.change(Change::Drawn {
+            plugin_id: plugin_id.to_owned(),
+            handler_id,
+            drawn,
+        });
+    }
+
+    pub fn refresh(&self, plugin_id: &str, handler_id: HandlerId, ids: Option<Vec<Snowflake>>) {
+        self.change(Change::Refresh {
+            plugin_id: plugin_id.to_owned(),
+            handler_id,
+            ids,
+        });
+    }
+
+    pub fn remove(&self, plugin_id: &str, handler_id: HandlerId) {
+        self.change(Change::Remove {
+            plugin_id: plugin_id.to_owned(),
+            handler_id,
+        });
+    }
+
+    pub fn remove_plugin(&self, plugin_id: &str) {
+        if self.is_active() {
+            self.change(Change::RemovePlugin(plugin_id.to_owned()));
+        }
+    }
+
+    fn change(&self, change: Change) {
+        self.changes.lock().push(change);
+        self.has_changes.store(true, Ordering::Release);
+        self.post_flush();
+    }
+
+    /// Has the UI thread run [`Self::flush`] once it is done with what it is doing.
+    fn post_flush(&self) {
+        if self.is_flush_posted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let is_posted = crate::wndproc::subclassed_hwnd().is_some_and(|hwnd| {
+            crate::wndproc::post_ui_thread_task(hwnd, |_| {
+                let decorations = global_decorations();
+                decorations.is_flush_posted.store(false, Ordering::Release);
+                decorations.flush();
+            })
+        });
+        if !is_posted {
+            self.is_flush_posted.store(false, Ordering::Release);
+        }
+    }
+
+    /// Takes in what changed, asks the plugins what is missing, and has Discord draw again where
+    /// something is new. Runs on the UI thread, between frames.
+    pub fn flush(&self) {
+        let (questions, outdated) = {
+            let mut state = self.state.lock();
+            self.apply_changes(&mut state);
+            (state.take_questions(), std::mem::take(&mut state.outdated))
+        };
+        for (plugin_id, handler_id, ids) in questions {
+            // As text, because JavaScript would round the IDs.
+            let ids: Vec<String> = ids.iter().map(Snowflake::to_string).collect();
+            let event = UiEvent::Submit(serde_json::json!(ids).to_string());
+            emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, event);
+        }
+        redraw_views(&outdated);
+    }
+
+    fn apply_changes(&self, state: &mut State) {
+        if !self.has_changes.load(Ordering::Acquire) {
+            return;
+        }
+        // If someone is adding a change right now, the next frame is soon enough.
+        let Some(mut changes) = self.changes.try_lock() else {
+            return;
+        };
+        let changes = {
+            self.has_changes.store(false, Ordering::Release);
+            std::mem::take(&mut *changes)
+        };
+        for change in changes {
+            state.apply(change);
+        }
+        self.is_active
+            .store(!state.decorators.is_empty(), Ordering::Release);
+    }
+
+    pub fn on_frame_end(&self) {
+        if !self.is_active() {
+            return;
+        }
+        if let Some(mut state) = self.state.try_lock() {
+            state.frame += 1;
+            state.on_node.clear();
+            state.divs.clear();
+        }
+    }
+
+    pub(crate) fn plan_node(
+        &self,
+        names: &[(&str, bool)],
+        window: *mut c_void,
+        plan: &mut NodePlan,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        let Some(mut state) = self.state.try_lock() else {
+            return;
+        };
+        self.apply_changes(&mut state);
+        let mut is_asking = false;
+        for &(name, is_element_name) in names {
+            for index in 0..state.decorators.len() {
+                let Some(id) = state.decorators[index].id_of(name) else {
+                    continue;
+                };
+                let host = state.see(index, id, window, &mut is_asking);
+                if is_element_name {
+                    state.on_node.insert(name.into());
+                }
+                let host = host.map(|host| (HostId::Decoration(host), Place::End));
+                if let Some(host) = host.filter(|host| !plan.hosts.contains(host)) {
+                    plan.hosts.push(host);
+                }
+            }
+        }
+        drop(state);
+        if is_asking {
+            self.post_flush();
+        }
+    }
+
+    /// What to draw on an element that never was a node, or whose node had another name. Empty the
+    /// second time in a frame.
+    pub(crate) fn plan_div(
+        &self,
+        name: &str,
+        div_addr: usize,
+        window: *mut c_void,
+    ) -> SmallVec<[(HostId, Arc<HostTree>); 2]> {
+        let mut found = SmallVec::new();
+        if !self.is_active() {
+            return found;
+        }
+        let Some(mut state) = self.state.try_lock() else {
+            return found;
+        };
+        self.apply_changes(&mut state);
+        let mut is_asking = false;
+        for index in 0..state.decorators.len() {
+            let Some(id) = state.decorators[index].id_of(name) else {
+                continue;
+            };
+            if state.on_node.contains(name) || state.divs.contains(&div_addr) {
+                break;
+            }
+            if let Some(host) = state.see(index, id, window, &mut is_asking) {
+                let tree = state.decorators[index].entries[&id].tree.clone();
+                found.extend(tree.map(|tree| (HostId::Decoration(host), tree)));
+            }
+        }
+        if !found.is_empty() {
+            state.divs.insert(div_addr);
+        }
+        drop(state);
+        if is_asking {
+            self.post_flush();
+        }
+        found
+    }
+
+    pub(crate) fn tree(&self, host: u32) -> Option<Arc<HostTree>> {
+        let state = self.state.try_lock()?;
+        let (index, id) = state.hosts.get(&host)?;
+        state.decorators.get(*index)?.entries.get(id)?.tree.clone()
+    }
+
+    pub(crate) fn count_drawn(&self, started: Instant) {
+        self.drawn.fetch_add(1, Ordering::Relaxed);
+        let nanos = started.elapsed().as_nanos() as u64;
+        self.drawn_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
+
+impl Decorator {
+    fn id_of(&self, name: &str) -> Option<Snowflake> {
+        name.strip_prefix(self.spec.prefix.as_str()).and_then(id_in)
+    }
+
+    fn is(&self, plugin_id: &str, handler_id: HandlerId) -> bool {
+        self.spec.handler_id == handler_id && self.spec.plugin_id == plugin_id
+    }
+}
+
+impl State {
+    fn find(&mut self, plugin_id: &str, handler_id: HandlerId) -> Option<&mut Decorator> {
+        self.decorators
+            .iter_mut()
+            .find(|decorator| decorator.is(plugin_id, handler_id))
+    }
+
+    /// The row with this ID is being drawn. Returns the node to add if there is something in it.
+    fn see(
+        &mut self,
+        index: usize,
+        id: Snowflake,
+        window: *mut c_void,
+        is_asking: &mut bool,
+    ) -> Option<u32> {
+        let view = view_being_drawn(window);
+        let decorator = &mut self.decorators[index];
+        if !decorator.entries.contains_key(&id) {
+            if decorator.entries.len() >= MAX_ENTRIES {
+                self.hosts.retain(|_, (owner, _)| *owner != index);
+                decorator.forget_oldest();
+                self.hosts
+                    .extend(decorator.entries.iter().map(|(id, e)| (e.host, (index, *id))));
+            }
+            let host = self.next_host;
+            self.next_host = self.next_host.wrapping_add(1);
+            self.hosts.insert(host, (index, id));
+            decorator.entries.insert(
+                id,
+                Entry {
+                    host,
+                    tree: None,
+                    wanted: 1,
+                    asked: 0,
+                    asked_at: None,
+                    views: SmallVec::new(),
+                    last_seen: self.frame,
+                },
+            );
+        }
+        let entry = decorator.entries.get_mut(&id)?;
+        entry.last_seen = self.frame;
+        if let Some(view) = view.filter(|view| entry.views.last() != Some(view)) {
+            entry.views.retain(|seen| *seen != view);
+            if entry.views.len() >= MAX_VIEWS_PER_ENTRY {
+                entry.views.remove(0);
+            }
+            entry.views.push(view);
+        }
+        if entry.needs_asking(Instant::now) {
+            entry.asked = entry.wanted;
+            entry.asked_at = Some(Instant::now());
+            decorator.questions.push(id);
+        }
+        *is_asking |= !decorator.questions.is_empty();
+        entry.tree.is_some().then_some(entry.host)
+    }
+
+    fn apply(&mut self, change: Change) {
+        match change {
+            Change::Add(spec) => {
+                self.remove_where(|decorator| decorator.is(&spec.plugin_id, spec.handler_id));
+                self.decorators.push(Decorator {
+                    spec,
+                    entries: FxHashMap::default(),
+                    questions: Vec::new(),
+                });
+            }
+            Change::Drawn {
+                plugin_id,
+                handler_id,
+                drawn,
+            } => {
+                let Some(decorator) = self.find(&plugin_id, handler_id) else {
+                    return;
+                };
+                let mut outdated = Vec::new();
+                for (id, tree) in drawn {
+                    let Some(entry) = decorator.entries.get_mut(&id) else {
+                        continue;
+                    };
+                    entry.asked_at = None;
+                    if entry.tree != tree {
+                        entry.tree = tree;
+                        outdated.extend_from_slice(&entry.views);
+                    }
+                }
+                self.mark_outdated(outdated);
+            }
+            Change::Refresh {
+                plugin_id,
+                handler_id,
+                ids,
+            } => {
+                let Some(decorator) = self.find(&plugin_id, handler_id) else {
+                    return;
+                };
+                let mut outdated = Vec::new();
+                match ids {
+                    Some(ids) => {
+                        for id in ids {
+                            let Some(entry) = decorator.entries.get_mut(&id) else {
+                                continue;
+                            };
+                            entry.wanted = entry.wanted.wrapping_add(1);
+                            entry.asked = entry.wanted;
+                            entry.asked_at = Some(Instant::now());
+                            if !decorator.questions.contains(&id) {
+                                decorator.questions.push(id);
+                            }
+                        }
+                    }
+                    // The rows that are still on screen ask for themselves.
+                    None => {
+                        for entry in decorator.entries.values_mut() {
+                            entry.wanted = entry.wanted.wrapping_add(1);
+                            outdated.extend_from_slice(&entry.views);
+                        }
+                    }
+                }
+                self.mark_outdated(outdated);
+            }
+            Change::Remove {
+                plugin_id,
+                handler_id,
+            } => self.remove_where(|decorator| decorator.is(&plugin_id, handler_id)),
+            Change::RemovePlugin(plugin_id) => {
+                self.remove_where(|decorator| decorator.spec.plugin_id == plugin_id);
+            }
+        }
+    }
+
+    fn remove_where(&mut self, is_removed: impl Fn(&Decorator) -> bool) {
+        let before = self.decorators.len();
+        let mut outdated = Vec::new();
+        self.decorators.retain(|decorator| {
+            let is_removed = is_removed(decorator);
+            if is_removed {
+                let views = decorator.entries.values().flat_map(|entry| &entry.views);
+                outdated.extend(views.copied());
+            }
+            !is_removed
+        });
+        if self.decorators.len() == before {
+            return;
+        }
+        self.hosts = self
+            .decorators
+            .iter()
+            .enumerate()
+            .flat_map(|(index, decorator)| {
+                let entries = decorator.entries.iter();
+                entries.map(move |(id, entry)| (entry.host, (index, *id)))
+            })
+            .collect();
+        self.mark_outdated(outdated);
+    }
+
+    fn mark_outdated(&mut self, views: Vec<HostView>) {
+        for view in views {
+            if !self.outdated.contains(&view) {
+                self.outdated.push(view);
+            }
+        }
+    }
+
+    fn take_questions(&mut self) -> Vec<(String, HandlerId, Vec<Snowflake>)> {
+        self.decorators
+            .iter_mut()
+            .flat_map(|decorator| {
+                let ids = std::mem::take(&mut decorator.questions);
+                ids.chunks(MAX_IDS_PER_REQUEST)
+                    .map(|ids| {
+                        let spec = &decorator.spec;
+                        (spec.plugin_id.clone(), spec.handler_id, ids.to_vec())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+impl Decorator {
+    fn forget_oldest(&mut self) {
+        let mut seen: Vec<u64> = self.entries.values().map(|entry| entry.last_seen).collect();
+        let kept_from = seen.len() - KEPT_ENTRIES;
+        let (_, &mut oldest_kept, _) = seen.select_nth_unstable(kept_from);
+        self.entries.retain(|_, entry| entry.last_seen > oldest_kept);
+    }
+}
+
+impl TreePool {
+    fn share(&mut self, tree: HostTree) -> Arc<HostTree> {
+        let content = serde_json::to_string(&(&*tree.plugin_id, tree.root, &tree.nodes));
+        let Ok(content) = content else {
+            return Arc::new(tree);
+        };
+        if let Some(shared) = self.0.get(&content).and_then(Weak::upgrade) {
+            return shared;
+        }
+        if self.0.len() >= MAX_SHARED_TREES {
+            self.0.retain(|_, tree| tree.strong_count() > 0);
+        }
+        let shared = Arc::new(tree);
+        if self.0.len() < MAX_SHARED_TREES {
+            self.0.insert(content, Arc::downgrade(&shared));
+        }
+        shared
+    }
+}
+
+/// Fills the box that a node of Sunrise became.
+pub(crate) fn fill_host_div(
+    host: &dyn PhoenixHostOps,
+    div: &mut [u8; PHOENIX_DIV_SIZE],
+    patcher: &StyleRefinementPatcher,
+    tokens: &ManaThemeTokens,
+    id: HostId,
+    tree: &HostTree,
+    window: *mut c_void,
+    app: *mut c_void,
+) -> bool {
+    style_host_div(host, div, patcher, tokens);
+    let Some(element) = materialize_tree(host, patcher, tokens, id, tree, window, app) else {
+        return false;
+    };
+    if push_child_into_phoenix_div(host, div, element).is_err() {
+        host.release_any_element(element);
+        return false;
+    }
+    true
+}
+
+fn materialize_tree(
+    host: &dyn PhoenixHostOps,
+    patcher: &StyleRefinementPatcher,
+    tokens: &ManaThemeTokens,
+    id: HostId,
+    tree: &HostTree,
+    window: *mut c_void,
+    app: *mut c_void,
+) -> Option<PhoenixAnyElement> {
+    let nodes: FxHashMap<NodeId, &UiNode> = tree.nodes.iter().map(|node| (node.id, node)).collect();
+    // The same tree can be on many rows, so its own numbers are not enough to tell them apart.
+    let prefix = match id {
+        HostId::Rule(number) => format!("sunrise-vnode-r{number}"),
+        HostId::Decoration(number) => format!("sunrise-vnode-d{number}"),
+    };
+    let pass = MotionPass::begin(&prefix, window);
+    record_surface_view(RedrawSurface::PluginSlots, window);
+    let context = VnodeContext {
+        id_prefix: Some(prefix),
+        plugin_id: Some(tree.plugin_id.to_string()),
+        ..Default::default()
+    };
+    let mut visited = 0;
+    let retained = vnode_to_retained(&nodes, tree.root, &context, &mut visited).ok()?;
+    let element =
+        materialize_retained_node(host, patcher, tokens, &retained, window, app).ok()?;
+    pass.complete();
+    Some(element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_id_is_the_last_long_number_of_a_name() {
+        assert_eq!(id_in("55"), Some(55));
+        assert_eq!(id_in("100000000000000001-2"), Some(100_000_000_000_000_001));
+        assert_eq!(
+            id_in("100000000000000001-200000000000000002"),
+            Some(200_000_000_000_000_002)
+        );
+        for not_an_id in ["", "-", "55-", "content-55", "+5", "99999999999999999999999"] {
+            assert_eq!(id_in(not_an_id), None, "{not_an_id}");
+        }
+    }
+}

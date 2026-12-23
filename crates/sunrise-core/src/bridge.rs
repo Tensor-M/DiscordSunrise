@@ -37,6 +37,7 @@ use sunrise_gpui::dom_mutations::{
 };
 use sunrise_gpui::interaction::register_handler_owner;
 use sunrise_gpui::chat_reply::move_reply;
+use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::slots::MapTemplateContext;
@@ -564,7 +565,7 @@ impl SlotCommitSink for SunriseHostBridge {
 
     fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
         let selector = match rule.selector {
-            GuiSelector::Exact(s) => GpuiElementSelector::Exact(s),
+            GuiSelector::Exact(s) => GpuiElementSelector::exact(&s),
             GuiSelector::Prefix(s) => GpuiElementSelector::Prefix(s),
             GuiSelector::Contains(s) => GpuiElementSelector::Contains(s),
         };
@@ -613,6 +614,7 @@ impl SlotCommitSink for SunriseHostBridge {
             priority: 0,
             enabled: true,
         });
+        invalidate_phoenix_window();
         Ok(())
     }
 
@@ -623,14 +625,17 @@ impl SlotCommitSink for SunriseHostBridge {
             .list_rules()
             .into_iter()
             .any(|r| r.rule_id == rule_id && r.plugin_id == plugin_id);
-        if owned {
-            let _ = self.gpui.mutations.unregister_rule(rule_id);
+        if owned && self.gpui.mutations.unregister_rule(rule_id) {
+            invalidate_phoenix_window();
         }
         Ok(())
     }
 
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
-        let _ = self.gpui.mutations.unregister_plugin_rules(plugin_id);
+        global_decorations().remove_plugin(plugin_id);
+        if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
+            invalidate_phoenix_window();
+        }
         Ok(())
     }
 
