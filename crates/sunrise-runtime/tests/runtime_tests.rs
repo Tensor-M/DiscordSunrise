@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
 };
@@ -17,11 +17,11 @@ use sunrise_abi::{
     ReadStateRecord, RelationshipRecord, RestRequest, RestResponse, ScrollPolicy,
     SettingOptionType, SettingSelectChoice, ShadowStoreReader, SlotCommitBatch, SlotStatus,
     Snowflake, StyleProps, TemplateDef, TemplateExpr, TypingRecord, UiEvent, UiNode, UiOp,
-    UserRecord, VoiceStateRecord, WidgetType,
+    StorageProvider, UserRecord, VoiceStateRecord, WidgetType,
 };
 use sunrise_runtime::{
     ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
-    ExternalFetchHandler, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
+    ExternalFetchHandler, FetchDone, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
     PermissionBroker, PluginSettingSchema, RuntimeConfig, RuntimeError,
     SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
     compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
@@ -539,9 +539,14 @@ impl sunrise_abi::PluginNotifier for TestBridge {
 
 struct StubFetcher;
 
+/// Answers from another thread.
 impl ExternalFetchHandler for StubFetcher {
-    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>) -> Result<String, RuntimeError> {
-        Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}"))
+    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
+        let answer = match url.contains("broken") {
+            true => Err("the server is broken".to_owned()),
+            false => Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}")),
+        };
+        std::thread::spawn(move || done(answer));
     }
 }
 
@@ -2132,4 +2137,114 @@ fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
     assert_eq!(read("first", "sent").as_deref(), Some("yes"));
     assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
     assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}
+
+fn load_waiting(runtime: &SunriseRuntime, hosts: &[&str], start: &str) {
+    let mut scopes = vec!["storage:kv".to_owned()];
+    scopes.extend(hosts.iter().map(|host| format!("network:{host}")));
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let broker = PermissionBroker::from_scopes("waiting", &scopes).unwrap();
+    let permissions = PluginPermission::STORAGE_KV | PluginPermission::EXTERNAL_FETCH;
+    let source = format!("globalThis.__sunrise_register({{ start(ctx) {{ {start} }} }});");
+    runtime
+        .load_js_plugin_with_broker(manifest("waiting", true, permissions), broker, &source, "w.js")
+        .expect("load");
+}
+
+/// Hands over answers like the session's worker does, until `is_done`.
+fn answer_until(runtime: &SunriseRuntime, is_done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "no answer came");
+        for plugin_id in runtime.js_host().plugins_with_answers() {
+            runtime.js_host().answer_promises(&plugin_id);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn what_stands_after_an_await_runs() {
+    let (runtime, bridge, _) = make_runtime();
+    load_waiting(
+        &runtime,
+        &["example.com"],
+        r#"
+        const set = (key, value) => ctx.storage.set(key, JSON.stringify(value));
+        const wait = async () => { await null; set("plain", 1); };
+        wait();
+        const load = async (key, url) => {
+            try {
+                set(key, JSON.parse(await ctx.fetch(url)).url);
+            } catch (err) {
+                set(key, err instanceof Error ? err.message : "not an error");
+            }
+        };
+        load("good", "https://example.com/a");
+        load("broken", "https://example.com/broken");
+        load("refused", "https://elsewhere.example/");
+        ctx.fetch("https://example.com/broken").then(() => {});
+        "#,
+    );
+    let read = |key: &str| bridge.kv_get("waiting", key).unwrap().unwrap_or_default();
+    assert_eq!(read("plain"), "1", "it did not have to wait for anything");
+    assert_eq!(read("good"), "", "the plugin did not wait");
+    let is_logged = || {
+        let logs = bridge.logs.lock();
+        logs.iter().any(|(_, _, text)| text == "nobody caught: the server is broken")
+    };
+    answer_until(&runtime, || {
+        is_logged() && ["good", "broken", "refused"].iter().all(|key| !read(key).is_empty())
+    });
+    assert_eq!(read("good"), "\"https://example.com/a\"");
+    assert_eq!(read("broken"), "\"the server is broken\"");
+    assert!(read("refused").contains("network:elsewhere.example"), "{}", read("refused"));
+    assert_eq!(bridge.logs.lock().len(), 1, "only what nobody caught is logged");
+}
+
+#[test]
+fn a_plugin_that_waits_does_not_hold_up_anything() {
+    let (runtime, bridge, _) = make_runtime();
+    load_waiting(
+        &runtime,
+        &["example.com"],
+        r#"
+        let answers = 0;
+        for (let i = 0; i < 12; i++) {
+            ctx.fetch("https://example.com/" + i).then(
+                () => ctx.storage.set("answers", String(++answers)),
+                (err) => ctx.storage.set("limit", JSON.stringify(err.message)));
+        }
+        ctx.fetch("https://example.com/slow").catch(() => {});
+        ctx.fetch("https://example.com/x").then(() => { for (;;) {} }, () => {});
+        "#,
+    );
+    let read = |key: &str| bridge.kv_get("waiting", key).unwrap().unwrap_or_default();
+    answer_until(&runtime, || !read("answers").is_empty() && !read("limit").is_empty());
+    assert!(read("limit").contains("8 requests at a time"), "{}", read("limit"));
+
+    // Answers for a plugin that is gone have nowhere to go.
+    load_waiting(&runtime, &["example.com"], r#"ctx.fetch("https://example.com/late");"#);
+    runtime.unload_plugin("waiting").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(runtime.js_host().plugins_with_answers(), Vec::<String>::new());
+}
+
+#[test]
+fn a_typed_server_can_be_reached_until_it_changes() {
+    let server = sunrise_runtime::TypedServer::default();
+    let broker = PermissionBroker::from_scopes("t", &["network:example.com"])
+        .unwrap()
+        .with_typed_server(server.clone());
+    let may_reach = |url: &str| broker.check_network_url(url).is_ok();
+    assert!(may_reach("https://example.com/") && !may_reach("http://localhost:5000/translate"));
+    server.set("http://LocalHost:5000/ ");
+    assert!(may_reach("http://localhost:5000/translate"));
+    assert!(!may_reach("http://localhost.example.com/") && !may_reach("https://other.example/"));
+    for not_a_server in ["", "localhost", "https://", "ftp://localhost"] {
+        server.set("http://localhost");
+        server.set(not_a_server);
+        assert_eq!(server.host(), None, "{not_a_server}");
+        assert!(!may_reach("http://localhost/"));
+    }
 }

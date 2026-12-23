@@ -1,9 +1,27 @@
+use parking_lot::RwLock;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use sunrise_abi::{
     HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
 };
 
 use crate::error::RuntimeError;
+
+/// The server that someone typed on a plugin's settings page.
+#[derive(Debug, Clone, Default)]
+pub struct TypedServer(Arc<RwLock<Option<String>>>);
+
+impl TypedServer {
+    /// Anything that is not the address of a server takes the permission away.
+    pub fn set(&self, url: &str) {
+        let is_url = ["https://", "http://"].iter().any(|scheme| url.trim().starts_with(scheme));
+        *self.0.write() = normalize_host(url).ok().filter(|_| is_url);
+    }
+
+    pub fn host(&self) -> Option<String> {
+        self.0.read().clone()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PermissionBroker {
@@ -11,6 +29,7 @@ pub struct PermissionBroker {
     permissions: PluginPermission,
     rest_write_allowed: bool,
     allowed_hosts: BTreeSet<String>,
+    typed_server: TypedServer,
     declared_scopes: BTreeSet<String>,
 }
 
@@ -28,6 +47,7 @@ impl PermissionBroker {
             permissions: perms,
             rest_write_allowed,
             allowed_hosts: BTreeSet::new(),
+            typed_server: TypedServer::default(),
             declared_scopes,
         }
     }
@@ -154,6 +174,7 @@ impl PermissionBroker {
             permissions,
             rest_write_allowed,
             allowed_hosts,
+            typed_server: TypedServer::default(),
             declared_scopes,
         })
     }
@@ -169,6 +190,11 @@ impl PermissionBroker {
             self.declared_scopes.insert(format!("network:{host}"));
         }
         Ok(self)
+    }
+
+    pub fn with_typed_server(mut self, server: TypedServer) -> Self {
+        self.typed_server = server;
+        self
     }
 
     pub fn with_rest_write(mut self, allowed: bool) -> Self {
@@ -318,7 +344,7 @@ impl PermissionBroker {
             )));
         }
         let host = normalize_host(raw_host)?;
-        if self.allowed_hosts.contains(&host) {
+        if self.allowed_hosts.contains(&host) || self.typed_server.host().as_ref() == Some(&host) {
             return Ok(host);
         }
         Err(RuntimeError::PermissionDenied(format!(

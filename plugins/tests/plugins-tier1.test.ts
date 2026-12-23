@@ -140,7 +140,7 @@ describe("Tier 1 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("Translate uses secret vault API key, caches results, and mounts message.accessory card", () => {
+  test("Translate uses secret vault API key, caches results, and mounts message.accessory card", async () => {
     const host = createMockHost("translate");
     host.state.messages.set("7001", {
       id: "7001",
@@ -168,12 +168,14 @@ describe("Tier 1 built-in plugins", () => {
 
     const res = host.runCommand("translate", { message_id: "7001", target: "en" });
     expect(res.ok).toBe(true);
-    expect(res.reply_text).toBe("hello world");
+    await Bun.sleep(1);
+    expect(host.state.notices.at(-1)?.message).toBe("hello world");
     expect(host.state.mountedSlots.has("message.accessory")).toBe(true);
     expect(host.state.fetchCalls.length).toBe(1);
 
-    const cached = host.runCommand("translate", { message_id: "7001", target: "en" });
-    expect(cached.reply_text).toBe("hello world");
+    host.runCommand("translate", { message_id: "7001", target: "en" });
+    await Bun.sleep(1);
+    expect(host.state.notices.length).toBe(2);
     expect(host.state.fetchCalls.length).toBe(1);
     translate.stop();
     host.cleanup();

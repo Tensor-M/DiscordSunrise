@@ -19,9 +19,9 @@ pub use ipc_rpc::{
 };
 pub use js_host::{
     DEFAULT_MAX_STACK_SIZE, DEFAULT_THIRD_PARTY_MEMORY_LIMIT, DEFAULT_WATCHDOG_TIMEOUT_MS,
-    ExternalFetchHandler, JsHost, JsHostConfig, PluginRuntimeStatus,
+    ExternalFetchHandler, FetchDone, JsHost, JsHostConfig, PluginRuntimeStatus,
 };
-pub use permissions::PermissionBroker;
+pub use permissions::{PermissionBroker, TypedServer};
 pub use runtime::{RuntimeConfig, SunriseRuntime};
 pub use settings_ui::{
     ExtendedOptionType, GeneratedSettingsForm, PluginSettingSchema, SettingHandlerBinding,

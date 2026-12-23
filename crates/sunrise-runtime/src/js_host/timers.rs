@@ -23,7 +23,7 @@ struct Timer {
 pub(super) struct TimerAlarm(RwLock<Option<Arc<dyn Fn(Instant) + Send + Sync>>>);
 
 impl TimerAlarm {
-    fn ring_at(&self, due: Instant) {
+    pub(super) fn ring_at(&self, due: Instant) {
         let alarm = self.0.read().clone();
         if let Some(alarm) = alarm {
             alarm(due);
@@ -135,7 +135,10 @@ impl JsPluginRef {
                 run.call::<_, Value>(())?;
                 Ok(())
             };
-            call().map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))
+            let outcome = call()
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms));
+            super::promises::run_jobs(&ctx, &self.watchdog);
+            outcome
         })
     }
 }

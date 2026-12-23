@@ -35,7 +35,7 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("PronounDB fetches, caches, and registers username.badges template", () => {
+  test("PronounDB fetches, caches, and registers username.badges template", async () => {
     const host = createMockHost("pronoun-db");
     expect(formatPronounSets({ en: ["they", "them"] })).toBe("they/them");
     expect(formatPronounSets({ en: ["she", "they"] })).toBe("she/they");
@@ -47,7 +47,19 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     pronounDb.start();
     expect(host.state.templates.some((t) => t.slot_id === "username.badges")).toBe(true);
     host.emitGateway("MESSAGE_CREATE", { id: "900", author: { id: "77", bot: false } });
-    expect(host.state.meta.get("pronoun-db")?.get("900")?.get("pronouns")).toBe('"she/her"');
+    host.emitGateway("MESSAGE_CREATE", { id: "901", author: { id: "77", bot: false } });
+    await Bun.sleep(1);
+    const pronounsOf = (id: string) => host.state.meta.get("pronoun-db")?.get(id)?.get("pronouns");
+    expect(pronounsOf("900")).toBe('"she/her"');
+    expect(pronounsOf("901")).toBe('"she/her"');
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    host.state.fetchResponder = () => {
+      throw new Error("no network");
+    };
+    host.emitGateway("MESSAGE_CREATE", { id: "902", author: { id: "78", bot: false } });
+    await Bun.sleep(1);
+    expect(pronounsOf("902")).toBeUndefined();
     pronounDb.stop();
     host.cleanup();
   });

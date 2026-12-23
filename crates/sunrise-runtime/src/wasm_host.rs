@@ -730,12 +730,9 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .check_network_url(&url)
             .map_err(|e| e.to_string())?;
-        match &self.external_fetch {
-            Some(handler) => handler
-                .fetch(&self.plugin_id, &url, options_json.as_deref())
-                .map_err(|e| e.to_string()),
-            None => Err("external fetch transport unavailable".to_owned()),
-        }
+        // Waiting for the answer here would stop everything else that plugins do.
+        let _ = options_json;
+        Err("only plugins in JavaScript can send web requests".to_owned())
     }
 
     fn register_command(

@@ -66,15 +66,15 @@ function parseTranslationPayload(body: string): TranslationResult | null {
   }
 }
 
-export function translateWithHost(
+export async function translateWithHost(
   ctx: SunriseClient,
   text: string,
   targetLang: string,
   messageId?: string,
-): TranslationResult | null {
+): Promise<TranslationResult | null> {
   const cacheKey = `${CACHE_PREFIX}${targetLang}:${text.slice(0, 64)}:${text.length}`;
   const cached = ctx.storage.get<TranslationResult>(cacheKey);
-  const result = cached ?? (() => {
+  const result = cached ?? await (async () => {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const apiKey = ctx.secrets.get(API_KEY_SECRET);
     const bodyObj: Record<string, string> = {
@@ -86,12 +86,12 @@ export function translateWithHost(
     if (apiKey) {
       bodyObj.api_key = apiKey;
     }
-    const resp = ctx.fetch(settings.store.endpoint, {
+    const resp = await ctx.fetch(settings.store.endpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(bodyObj),
     });
-    if (!resp || resp.status < 200 || resp.status >= 300) return null;
+    if (resp.status < 200 || resp.status >= 300) return null;
     const parsed = parseTranslationPayload(resp.body);
     if (parsed) {
       ctx.storage.set(cacheKey, parsed, 3600);
@@ -182,15 +182,11 @@ export default definePlugin({
         if (!text) {
           return { ok: false, reply_text: "Provide text or a valid cached message_id.", send_content: null };
         }
-        const res = translateWithHost(ctx, text, target, messageId);
-        if (!res) {
-          return { ok: false, reply_text: "Translation request failed.", send_content: null };
-        }
-        return {
-          ok: true,
-          reply_text: res.translatedText,
-          send_content: null,
-        };
+        void translateWithHost(ctx, text, target, messageId).catch(() => null).then((res) => {
+          if (res) ctx.notices.info(res.translatedText);
+          else ctx.notices.error("Translation request failed.");
+        });
+        return { ok: true, reply_text: null, send_content: null };
       },
     );
 
