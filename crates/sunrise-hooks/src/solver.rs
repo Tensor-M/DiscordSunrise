@@ -65,6 +65,7 @@ use crate::chat_commands::{
 };
 use crate::chat_edits::solve_chat_edits;
 use crate::account_actions;
+use crate::cached_servers::add_cached_server_locators;
 use crate::gateway_login::add_login_locators;
 use crate::read_all;
 use crate::voice_volume;
@@ -1125,6 +1126,7 @@ pub fn resolve_binary_with_report(
         }
     }
     add_login_locators(&pe, &mut table);
+    add_cached_server_locators(&pe, &mut table);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage5_start = Instant::now();

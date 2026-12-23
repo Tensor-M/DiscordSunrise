@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 22;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 23;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -12,6 +12,8 @@ pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
 pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
 pub const RVA_GATEWAY_READY: &str = "gateway_ready";
 pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
+pub const RVA_CACHED_SERVER: &str = "cached_server";
+pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
@@ -272,6 +274,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_GATEWAY_DISPATCH_SINGLE,
     RVA_GATEWAY_READY,
     RVA_GATEWAY_READY_SUPPLEMENTAL,
+    RVA_CACHED_SERVER,
+    RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_HTTP_CLIENT_POLL,

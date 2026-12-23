@@ -8,6 +8,7 @@ pub mod detour;
 pub mod error;
 pub mod gateway;
 pub mod gateway_login;
+pub mod cached_servers;
 pub mod iat;
 mod icon_table;
 mod kept_messages;

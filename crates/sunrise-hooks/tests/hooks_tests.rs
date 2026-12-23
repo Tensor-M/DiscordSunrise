@@ -119,6 +119,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_GATEWAY_DISPATCH_SINGLE, 0x0cd14d30),
         (sunrise_abi::RVA_GATEWAY_READY, 0x0cd25980),
         (sunrise_abi::RVA_GATEWAY_READY_SUPPLEMENTAL, 0x0cd30100),
+        (sunrise_abi::RVA_CACHED_SERVER, 0x11e69030),
+        (sunrise_abi::RVA_CACHED_CHANNEL, 0x115154c0),
         (RVA_GATEWAY_LOOKUP, 0x0beb85c0),
         (RVA_GATEWAY_REGISTRY_BUILDER, 0x0bdf1440),
         (RVA_HTTP_CLIENT_POLL, 0x00227370),

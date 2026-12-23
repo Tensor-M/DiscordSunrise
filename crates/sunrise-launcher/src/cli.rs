@@ -73,6 +73,9 @@ pub enum Command {
         timeout_ms: u64,
         #[arg(long)]
         background: bool,
+        /// Let Discord keep its local cache of servers and messages, inside the sandbox.
+        #[arg(long)]
+        with_store: bool,
         #[arg(long)]
         pretty: bool,
     },

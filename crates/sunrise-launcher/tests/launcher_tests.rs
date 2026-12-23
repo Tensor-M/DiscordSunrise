@@ -21,7 +21,7 @@ use sunrise_launcher::privacy::{
 use sunrise_launcher::sandbox::{
     SandboxPrepareOptions, build_isolated_sandbox_args, build_isolated_sandbox_env,
     prepare_sandbox, should_skip_sandbox_file, validate_sandbox_exe_target,
-    validate_sandbox_launch_contract,
+    validate_sandbox_launch_contract, validate_sandbox_launch_with_store,
 };
 use sunrise_launcher::watchdog::{
     BootStateFile, QuarantineStore, WatchdogDecision, evaluate_boot_outcome,
@@ -295,6 +295,51 @@ fn sandbox_prepare_and_guard_enforcement() {
         live_root.join("data").to_string_lossy().into_owned(),
     );
     assert!(validate_sandbox_launch_contract(&args, &escaped_env, &sb, &[live_root]).is_err());
+}
+
+#[test]
+fn discord_keeps_a_local_store_only_if_asked_to_and_only_inside_the_sandbox() {
+    let smoke = |more: &[&str]| {
+        let args = ["sunrise-launcher", "sandbox-smoke"].iter().chain(more);
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::SandboxSmoke { with_store, .. } => with_store,
+            _ => unreachable!(),
+        }
+    };
+    assert!(!smoke(&[]) && smoke(&["--with-store"]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SandboxPaths::from_root(dir.path(), "phoenix-2.0.101989");
+    let env = build_isolated_sandbox_env(&paths);
+    let default = build_isolated_sandbox_args(1280, 720);
+    assert!(default.iter().any(|arg| arg == "--no-store"));
+    let args: Vec<String> = default.iter().filter(|arg| *arg != "--no-store").cloned().collect();
+
+    let dll = dir.path().join("sunrise_core.dll");
+    let live = dir.path().join("live");
+    let check = |args: &[String], env: &BTreeMap<String, String>, dll: Option<&Path>| {
+        validate_sandbox_launch_with_store(args, env, dll, dir.path(), &[live.clone()]).is_ok()
+    };
+    assert!(check(&args, &env, Some(&dll)));
+    assert!(!check(&default, &env, Some(&dll)));
+    assert!(!check(&args, &env, None), "without the DLL nothing blocks the credential store");
+
+    for left_out in ["--secrets", "file", "--multi-instance"] {
+        let args: Vec<String> = args.iter().filter(|arg| *arg != left_out).cloned().collect();
+        assert!(!check(&args, &env, Some(&dll)), "{left_out}");
+    }
+    for name in ["DATA_DIR", "ROAMING_DIR"].iter().flat_map(|dir| {
+        [format!("DISCORD_{dir}"), format!("LIBDISCORD_{dir}")]
+    }) {
+        let mut without = env.clone();
+        without.remove(&name);
+        assert!(!check(&args, &without, Some(&dll)), "{name}");
+        for elsewhere in [dir.path().join("other"), live.join("data"), PathBuf::from(r"C:\Elsewhere")] {
+            let mut moved = env.clone();
+            moved.insert(name.clone(), elsewhere.to_string_lossy().into_owned());
+            assert!(!check(&args, &moved, Some(&dll)), "{name}");
+        }
+    }
 }
 
 #[test]

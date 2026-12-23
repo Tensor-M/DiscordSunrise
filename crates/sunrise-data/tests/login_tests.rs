@@ -240,3 +240,139 @@ fn an_unknown_layout_is_reported_without_what_was_in_it() {
     }
     assert_eq!(store.current_user_id(), None);
 }
+
+/// The first server of `ready()` the way Discord keeps it: without its id, and its channels apart.
+fn cached_server() -> String {
+    let server = &ready()["guilds"][0];
+    let mut row = json!({ "member_count": 5, "joined_at_ms": 1, "emojis": [], "stickers": [] });
+    row["properties"] = server["properties"].clone();
+    row["properties"].as_object_mut().unwrap().remove("id");
+    row["roles"] = server["roles"].clone();
+    row.to_string()
+}
+
+fn cached_channel(id: &str, name: &str) -> String {
+    json!({ "id": id, "guild_id": "200", "type": 0, "name": name }).to_string()
+}
+
+/// READY if Discord knows the first server already, and only one channel changed since.
+fn ready_with_changes() -> Value {
+    let mut ready = ready();
+    ready["guilds"][0] = json!({
+        "id": "200", "data_mode": "partial", "member_count": 6,
+        "partial_updates": {
+            "channels": [{ "id": "400", "type": 0, "name": "renamed" }],
+            "deleted_channel_ids": ["402"],
+            "roles": [{ "id": "300", "name": "Boss", "color": 1, "position": 1, "permissions": "8" }],
+            "deleted_role_ids": ["301"]
+        }
+    });
+    ready
+}
+
+fn fill_from_cache(store: &ShadowStore) {
+    store.ingest_cached_server("200", &cached_server()).unwrap();
+    for (id, name) in [("400", "general"), ("401", "talk"), ("402", "deleted since")] {
+        store.ingest_cached_channel(&cached_channel(id, name)).unwrap();
+    }
+}
+
+fn log_in(store: &ShadowStore, ready: &Value) {
+    store.ingest_event("READY", &ready.to_string()).unwrap();
+}
+
+#[test]
+fn the_cache_fills_what_ready_leaves_out_whichever_comes_first() {
+    for is_cache_first in [true, false] {
+        let store = ShadowStore::new();
+        if is_cache_first {
+            fill_from_cache(&store);
+            assert!(store.get_guild(200).is_none(), "maybe the user is not in it any more");
+            log_in(&store, &ready_with_changes());
+        } else {
+            log_in(&store, &ready_with_changes());
+            assert_eq!(store.hydration_level(), HydrationLevel::Partial);
+            fill_from_cache(&store);
+        }
+        let server = store.get_guild(200).unwrap();
+        assert_eq!((server.name.as_str(), server.icon.as_deref()), ("First", Some("abc")));
+        assert_eq!((server.owner_id, server.member_count), (101, 6));
+        let roles: Vec<_> = server.roles.values().map(|role| (role.id, role.name.as_str())).collect();
+        assert_eq!(roles, [(300, "Boss")], "the newer name stays, and the deleted role away");
+        let name = |id| store.get_channel(id).and_then(|channel| channel.name);
+        assert_eq!(name(400).as_deref(), Some("renamed"));
+        assert_eq!(name(401).as_deref(), Some("talk"));
+        assert_eq!(name(402), None);
+        assert_eq!(store.hydration_level(), HydrationLevel::Full);
+    }
+}
+
+#[test]
+fn the_cache_never_brings_anything_back() {
+    let store = logged_in();
+    // The server came as a whole, so a channel that was not in it is gone.
+    store.ingest_cached_channel(&cached_channel("403", "gone")).unwrap();
+    assert!(store.get_channel(403).is_none());
+    store.ingest_cached_server("201", &cached_server()).unwrap();
+    assert_eq!(store.get_guild(201).unwrap().name, "Second");
+    // Not in READY: the user left.
+    store.ingest_cached_server("202", &cached_server()).unwrap();
+    assert!(store.get_guild(202).is_none());
+
+    let store = ShadowStore::new();
+    log_in(&store, &ready_with_changes());
+    fill_from_cache(&store);
+    let gone = [("CHANNEL_DELETE", json!({ "id": "401", "guild_id": "200" })),
+        ("GUILD_ROLE_DELETE", json!({ "guild_id": "200", "role_id": "300" }))];
+    for (event, data) in gone {
+        store.ingest_event(event, &data.to_string()).unwrap();
+    }
+    fill_from_cache(&store);
+    log_in(&store, &ready_with_changes());
+    fill_from_cache(&store);
+    assert!(store.get_channel(401).is_none());
+    assert!(store.get_channel(400).is_some());
+
+    store.ingest_event("GUILD_DELETE", r#"{"id":"200"}"#).unwrap();
+    fill_from_cache(&store);
+    assert!(store.get_guild(200).is_none() && store.get_channel(400).is_none());
+}
+
+#[test]
+fn another_account_sees_its_own_channels_of_the_same_server() {
+    let store = logged_in();
+    store.ingest_cached_server("200", &cached_server()).unwrap();
+    store.ingest_cached_channel(&cached_channel("450", "only for the other one")).unwrap();
+    let mut ready = ready_with_changes();
+    ready["user"]["id"] = json!("150");
+    log_in(&store, &ready);
+    assert_eq!(store.get_guild(200).unwrap().name, "First");
+    assert!(store.get_channel(450).is_some());
+    assert!(store.get_channel(401).is_none(), "the first account saw this one");
+}
+
+#[test]
+fn a_server_that_is_down_during_the_login_still_gets_its_cached_part() {
+    let store = ShadowStore::new();
+    fill_from_cache(&store);
+    let mut ready = ready_with_changes();
+    let changes = std::mem::replace(&mut ready["guilds"][0], json!({ "id": "200", "unavailable": true }));
+    log_in(&store, &ready);
+    store.ingest_event("GUILD_CREATE", &changes.to_string()).unwrap();
+    assert_eq!(store.get_guild(200).unwrap().name, "First");
+    assert!(store.get_channel(401).is_some());
+}
+
+#[test]
+fn a_cached_row_with_another_layout_is_refused_without_repeating_it() {
+    let store = ShadowStore::new();
+    for broken in [r#""SECRET""#, r#"["SECRET"]"#, r#"{"properties":SECRET}"#] {
+        for error in [store.ingest_cached_server("200", broken), store.ingest_cached_channel(broken)] {
+            assert!(!error.unwrap_err().to_string().contains("SECRET"));
+        }
+    }
+    for incomplete in ["null", "{}", r#"{"id":"1"}"#] {
+        store.ingest_cached_server("x", incomplete).unwrap();
+        store.ingest_cached_channel(incomplete).unwrap();
+    }
+}
