@@ -1,5 +1,3 @@
-//! Finds how Discord puts a tooltip on something that can be clicked.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rustc_hash::FxHashSet;
@@ -20,14 +18,10 @@ const DIV_SIZE: u32 = 136;
 const MAX_WRAPPER_LEN: usize = 32;
 
 struct Tooltip {
-    /// Takes a name and what it is called for screen readers.
     new_clickable: u32,
-    /// Puts a text on a clickable. The result is something else, with a function of its own.
     add_text: u32,
     into_any: u32,
-    /// In a clickable: the element itself.
     div_off: usize,
-    /// In a clickable: whether the Tab key stops there.
     tab_stop_off: usize,
 }
 
@@ -76,7 +70,6 @@ fn solve(pe: &PeImage, title_bar_button: u32, new_div: u32) -> Option<Tooltip> {
     })
 }
 
-/// The short function in Discord's tooltip file that others call, and where they do.
 fn solve_into_any(pe: &PeImage) -> Option<(u32, Vec<u32>)> {
     let rdata = pe.rdata_bytes();
     let rdata_rva = pe.rdata.virtual_address;
@@ -107,7 +100,6 @@ fn uses(instr: &Instruction, register: Register) -> bool {
         || instr.memory_index() == register
 }
 
-/// It hands the clickable and the text on as it got them, with where and how to show it.
 fn adds_text(code: &[Instruction]) -> bool {
     code.len() <= MAX_WRAPPER_LEN
         && calls(code).count() == 1
@@ -119,7 +111,6 @@ fn adds_text(code: &[Instruction]) -> bool {
             .any(|instr| uses(instr, Register::RDX) || uses(instr, Register::R8))
 }
 
-/// Where a function that makes a clickable copies the element to.
 fn clickable_div(code: &[Instruction], new_div: u32) -> Option<usize> {
     calls(code).find(|rva| *rva == new_div)?;
     single(code.windows(6).filter_map(|window| {
@@ -143,7 +134,6 @@ fn clickable_div(code: &[Instruction], new_div: u32) -> Option<usize> {
     }))
 }
 
-/// The only flag that a new clickable has on.
 fn tab_stop(code: &[Instruction]) -> Option<usize> {
     single(code.iter().filter_map(|instr| {
         let is_flag = instr.mnemonic() == Mnemonic::Mov

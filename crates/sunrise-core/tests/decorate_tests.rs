@@ -1,5 +1,3 @@
-//! A plugin that draws on rows, from its JavaScript to Discord's element.
-
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,12 +39,10 @@ const SOURCE: &str = r#"
     });
 "#;
 
-/// Drawings are shared by all sessions.
 static ONE_SESSION: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
 
-/// Lays out an element with this name, and returns how many children it has then.
 fn lay_out(host: &dyn PhoenixHostOps, name: &str) -> usize {
     let mut div = [0; PHOENIX_DIV_SIZE];
     host.gpui_div_new(&mut div);
@@ -81,7 +77,6 @@ fn start_session(data_dir: &Path) -> Arc<SunriseCoreSession> {
     session
 }
 
-/// Discord's UI thread does this between frames. The answer comes with the second one.
 fn settle(session: &SunriseCoreSession) {
     for _ in 0..2 {
         global_decorations().flush();
@@ -139,7 +134,6 @@ fn a_plugin_draws_on_rows_until_it_is_turned_off() {
     assert!(!global_decorations().is_active());
 }
 
-/// Puts the built plugin where a session looks for plugins to install.
 fn copy_message_logger(marketplace: &Path) {
     let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace-all");
     let index = std::fs::read_to_string(built.join("index.json")).expect("build the plugins first");

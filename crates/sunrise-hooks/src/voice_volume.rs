@@ -1,6 +1,3 @@
-//! Finds how Discord reads, changes and sends how loud a person or a stream is, and the numbers
-//! that end its volume sliders at 200%.
-
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rayon::prelude::*;
@@ -24,15 +21,12 @@ const STREAM_ITEM: &[u8] = b"stream-volume";
 const HOVER_SLIDER: &[u8] = b"stream-volume-slider";
 const SEND_VOLUME: &[u8] = b"set_user_volume";
 const SEND_GAIN: &[u8] = b"set_user_source_gain";
-/// How the two setters are told apart: the name they save the volume under.
 const PERSON_NAME: &[u8] = b"default";
 const STREAM_NAME: &[u8] = b"stream";
 const DISCORD_MAX: f32 = 200.0;
 const PERSON_DEFAULT: f32 = 100.0;
 const STREAM_DEFAULT: f32 = 18.0;
-/// Below 100%, the volume is the percentage to the power of this.
 const CURVE: f64 = 2.8;
-/// How many sliders the menu keeps.
 const KEPT_SLIDERS: u32 = 32;
 const MAX_REQUESTS: u64 = 1024;
 const ENUM_NICHE: u64 = 1 << 63;
@@ -71,7 +65,6 @@ pub(crate) fn add_volume_locators(pe: &PeImage, table: &mut LocatorTable) {
     }
 }
 
-/// Everything or nothing: a slider that goes further than the sound must not exist.
 pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseCaps {
     if has_account(table, caps)
         && table.global(GLOBAL_VOLUME_SLIDERS).is_some()
@@ -125,7 +118,6 @@ fn next_call(code: &[Instruction]) -> Option<u32> {
     calls(code).next()
 }
 
-/// The functions that use each of the texts.
 fn functions_with<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet<u32>; N] {
     let rdata_rva = pe.rdata.virtual_address;
     let places = texts.map(|text| {
@@ -143,8 +135,6 @@ fn functions_with<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet
     })
 }
 
-/// Where an instruction keeps the distance to the number it reads, if it reads `number`. The
-/// distance is the last thing in all the instructions this is for.
 fn reads(pe: &PeImage, instr: &Instruction, mnemonic: Mnemonic, number: &[u8]) -> Option<u32> {
     let is_read = instr.mnemonic() == mnemonic
         && instr.is_ip_rel_memory_operand()
@@ -169,7 +159,6 @@ struct Menu {
     max: u32,
 }
 
-/// The volume in the menu of a person or a stream.
 fn solve_menu(pe: &PeImage, texts: &[FxHashSet<u32>; 3]) -> Option<Menu> {
     let code = single(texts[0].intersection(&texts[1]).filter_map(|&rva| {
         let code = code_at(pe, rva);
@@ -229,10 +218,8 @@ fn solve_menu(pe: &PeImage, texts: &[FxHashSet<u32>; 3]) -> Option<Menu> {
     })
 }
 
-/// How loud somebody is that nobody has changed, from two functions below the one that is asked.
 fn default_volume(pe: &PeImage, getter: u32) -> Option<f32> {
     single(calls(&code_at(pe, getter)).filter_map(|thunk| {
-        // add rcx, offset; jmp read
         let code = pe.slice_rva(thunk, 12)?;
         let [0x48, 0x81, 0xC1, _, _, _, _, 0xE9, jump @ ..] = code else {
             return None;
@@ -249,7 +236,6 @@ fn default_volume(pe: &PeImage, getter: u32) -> Option<f32> {
 
 struct Setter {
     set: u32,
-    /// Sends what is saved to the call.
     apply: u32,
 }
 
@@ -276,7 +262,6 @@ fn solve_setters(pe: &PeImage) -> Option<[Setter; 2]> {
     (person_recorder == stream_recorder).then_some([person, stream])
 }
 
-/// The functions with `movsd xmm1, [number]`.
 fn functions_reading(pe: &PeImage, number: f64) -> FxHashSet<u32> {
     const MOVSD_XMM1: [u8; 4] = [0xF2, 0x0F, 0x10, 0x0D];
     let wanted = number.to_le_bytes();
@@ -293,7 +278,6 @@ fn functions_reading(pe: &PeImage, number: f64) -> FxHashSet<u32> {
         .collect()
 }
 
-/// Looks through all of Discord's code in parallel, for something `len` bytes long.
 fn text_places(pe: &PeImage, len: usize, find: impl Fn(&[u8]) -> Vec<usize> + Sync) -> Vec<u32> {
     let text = pe.text_bytes();
     let text_rva = pe.text.virtual_address;
@@ -316,7 +300,6 @@ struct Hover {
     fill_max: u32,
 }
 
-/// The slider that comes up over a stream or a person in a call.
 fn solve_hover(pe: &PeImage, renders: &FxHashSet<u32>, menu: &Menu) -> Option<Hover> {
     let max = DISCORD_MAX.to_le_bytes();
     let fill_max = single(renders.iter().filter_map(|&rva| {
@@ -349,8 +332,6 @@ fn solve_hover(pe: &PeImage, renders: &FxHashSet<u32>, menu: &Menu) -> Option<Ho
     })
 }
 
-/// What sends a person's volume and "source gain" to the media process. Both are methods of the
-/// same trait, in the order of the requests they send.
 fn solve_requests(pe: &PeImage) -> Option<(u32, u32)> {
     let (volume, gain) = (request_number(pe, SEND_VOLUME)?, request_number(pe, SEND_GAIN)?);
     let methods_apart = gain.checked_sub(volume)? as u32;
@@ -369,7 +350,6 @@ fn solve_requests(pe: &PeImage) -> Option<(u32, u32)> {
     }))
 }
 
-/// Discord lists its requests as name and number.
 fn request_number(pe: &PeImage, name: &[u8]) -> Option<u64> {
     let rdata = pe.rdata_bytes();
     let rdata_rva = pe.rdata.virtual_address;
@@ -385,7 +365,6 @@ fn request_number(pe: &PeImage, name: &[u8]) -> Option<u64> {
     .filter(|&number| number < MAX_REQUESTS)
 }
 
-/// Functions that build request `number` out of a name and one float.
 fn functions_sending(pe: &PeImage, number: u64) -> FxHashSet<u32> {
     let tag = (ENUM_NICHE | number).to_le_bytes();
     let finder = memmem::Finder::new(&tag);

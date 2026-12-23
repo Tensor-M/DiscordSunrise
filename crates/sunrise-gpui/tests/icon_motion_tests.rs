@@ -40,7 +40,6 @@ fn button(icon: &str, hover_motion: Option<HoverMotion>) -> RetainedNode {
     vnode_to_retained(&nodes, 1, &VnodeContext::default(), &mut 0).expect("tree")
 }
 
-/// The degrees of the icon and its colour, as they are drawn now.
 fn drawn(tree: &RetainedNode, surface: &str) -> (i16, ColorValue) {
     global_motion_engine().lock().begin_pass(surface);
     let tree = resolve_node_tree(&current_live_tokens(), tree.clone(), SunriseCaps::empty());
@@ -79,14 +78,12 @@ fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
         assert!(right < left, "{angles:?}");
         assert!(angles[46..].iter().all(|angle| *angle == 0), "never settles: {angles:?}");
 
-        // Leaving does not play it again.
         set_hovered_element(None);
         for _ in 0..10 {
             assert_eq!(drawn(&moving, "moving"), (0, REST));
             frame();
         }
 
-        // It does not finish the swing without the pointer either.
         set_hovered_element(Some(&moving.id));
         let angles = [0; 12].map(|_| {
             let (angle, _) = drawn(&moving, "moving");

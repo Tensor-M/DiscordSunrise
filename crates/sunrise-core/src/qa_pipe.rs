@@ -368,7 +368,6 @@ pub fn dispatch_qa_command(
     serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"encode failed"}"#.to_owned())
 }
 
-/// Shows whether plugins really get to see messages before they are sent.
 fn build_outgoing_status(session: &SunriseCoreSession) -> Value {
     let (listeners, asked) = session.message_listeners();
     json!({
@@ -894,8 +893,6 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
     }))
 }
 
-/// Runs a plugin's command as if it was typed in the channel with this ID. Nothing is ever sent to
-/// the channel.
 fn handle_run_command(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
     let text = req.query.as_deref().unwrap_or_default();
     let Some(command) = session.runtime().find_command(text) else {
@@ -914,7 +911,6 @@ fn handle_run_command(session: &SunriseCoreSession, req: &QaRequest) -> QaRespon
     }))
 }
 
-/// What "mark everything as read" would mark now. It marks nothing and names nothing.
 fn handle_count_unread(session: &SunriseCoreSession) -> QaResponse {
     let targets = session.bridge().read_targets(true, true);
     let (servers, dms) = (targets.servers.len(), targets.dms.len());

@@ -1,6 +1,3 @@
-//! "Share my activity": whether others see what the user is playing. Read the way Discord's own
-//! switch reads it, and only once a plugin has asked.
-
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -16,14 +13,10 @@ use crate::redraw::read_at;
 use crate::title_bar::SourceLocation;
 use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
 
-/// Discord still holds the lock on the settings when it says that they changed.
 const SETTLE_TIME: Duration = Duration::from_millis(50);
-/// Discord takes that long at most to take over what it gets at login.
 const LOGIN_TIME: Duration = Duration::from_secs(3);
-/// While Discord is busy or still starting.
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_RETRIES: u32 = 120;
-/// Settings from Discord's server, not the ones for apps or recently used things.
 const PRELOADED_SETTINGS: u8 = 1;
 
 const NO_SESSION: u64 = u64::MAX;
@@ -60,14 +53,12 @@ pub type FnApplyUserSettings = unsafe extern "C" fn(
     checks_version: usize,
 ) -> *mut c_void;
 
-/// What Discord's own switch remembers.
 #[repr(C)]
 struct Switch {
     account: [u64; 3],
     changes_status: u8,
 }
 
-/// Discord's read lock on what it knows about an account. It starts with where that is.
 #[repr(C)]
 struct AccountData([usize; 8]);
 
@@ -121,12 +112,10 @@ impl ShareActivity {
         })
     }
 
-    /// None until Discord has the user's settings. It has its defaults before that.
     pub(crate) unsafe fn is_on(&self, account: Account) -> Option<bool> {
         let mut data = AccountData([0; 8]);
         unsafe {
             (self.read)(&mut data, &account.client, &LOCATION);
-            // They come with the login, or from Discord's cache or server without one.
             let has_session = read_at::<u64>(data.0[0], self.session_off) != NO_SESSION;
             let is_loaded = has_session || read_at::<u8>(data.0[0], self.loaded_off) != 0;
             let is_on = is_loaded.then(|| (self.is_on)(data.0[0] + self.settings_off) != 0);
@@ -153,7 +142,6 @@ impl ShareActivity {
     }
 }
 
-/// None while it is not known, which is also the case if several accounts are open.
 pub fn shows_activity() -> Option<bool> {
     IS_WANTED.store(true, Ordering::Release);
     let state = match STATE.load(Ordering::Acquire) {
@@ -189,13 +177,11 @@ pub(crate) fn refresh_shows_activity() {
     }
 }
 
-/// Call for every new window. What was queued for the one before it may never run.
 pub(crate) fn window_opened() {
     IS_QUEUED.store(false, Ordering::Release);
     refresh_shows_activity();
 }
 
-/// Call when Discord gets what it needs at login. It takes over the settings after that.
 pub fn account_is_loading() {
     if !IS_WANTED.load(Ordering::Acquire) {
         return;
@@ -218,7 +204,6 @@ fn queue_read(delay: Duration, retries: u32) {
 }
 
 fn read_or_retry(retries: u32) {
-    // What changes from here on needs another read.
     IS_QUEUED.store(false, Ordering::Release);
     let state = read_shares_activity();
     if let Some(state) = state {
@@ -237,7 +222,6 @@ pub fn install_set_user_setting_orig_ptr(orig: *mut c_void) {
     ORIG_SET_USER_SETTING.store(orig, Ordering::Release);
 }
 
-/// Runs for every setting that is changed on this device.
 pub unsafe extern "C" fn sunrise_set_user_setting_detour(
     out: *mut c_void,
     client: *mut c_void,
@@ -263,8 +247,6 @@ pub fn install_apply_user_settings_orig_ptr(orig: *mut c_void) {
     ORIG_APPLY_USER_SETTINGS.store(orig, Ordering::Release);
 }
 
-/// Runs for the settings that Discord's server sends: after signing in, when they were changed on
-/// another device and as the answer to a change.
 pub unsafe extern "C" fn sunrise_apply_user_settings_detour(
     data: *mut c_void,
     kind: u8,
@@ -300,7 +282,6 @@ mod tests {
         id: [42, 7],
     };
 
-    /// Discord's lock, whether the setting is on, whether the settings are loaded, and the session.
     static DATA: Mutex<[u64; 4]> = Mutex::new([0; 4]);
     static SWITCHED: Mutex<Vec<([u64; 3], u8, u8)>> = Mutex::new(Vec::new());
     static TEST: Mutex<()> = Mutex::new(());

@@ -1,9 +1,3 @@
-//! Lets plugins change an edited message before Discord saves it.
-//!
-//! Enter in the edit box calls `save`. It reads the box and asks `plan` what the edit is, like
-//! `submit` does with new messages. If a plugin wants the text, nothing is saved yet and the box
-//! stays open. When the plugins are done, `save` runs, and `plan` is asked about their text.
-
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -45,10 +39,8 @@ struct Bindings {
     entity: FnAppEntity,
     has_blank: FnHasBlank,
     entities_off: usize,
-    /// In an edit box: its text.
     text_off: usize,
     state_off: usize,
-    /// In a chat's state: which message is being edited, then which entity its box is.
     edit_off: usize,
 }
 
@@ -83,12 +75,10 @@ pub fn install_plan_edit_orig_ptr(orig: *mut c_void) {
     ORIG_PLAN.store(orig, Ordering::Release);
 }
 
-/// With only one of the hooks, Discord would save the text that plugins wanted to change.
 pub fn set_chat_edits_hooked(are_both_hooked: bool) {
     ARE_BOTH_HOOKED.store(are_both_hooked, Ordering::Release);
 }
 
-/// Edits are saved as they are if something is missing.
 fn bindings() -> Option<Bindings> {
     let bindings = *BINDINGS.lock();
     bindings.filter(|_| ARE_BOTH_HOOKED.load(Ordering::Acquire))
@@ -127,7 +117,6 @@ pub fn install_chat_edits_from_locators(
     is_found
 }
 
-/// The message that is being edited in a chat.
 struct Edit<'a> {
     channel_id: u64,
     message_id: u64,
@@ -179,7 +168,6 @@ pub unsafe extern "C" fn sunrise_save_edit_detour(
     unsafe { orig(chat, window, cx) }
 }
 
-/// Whether the edit waits now. Otherwise Discord goes on with it.
 unsafe fn take_edit(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext) -> bool {
     let is_holding = is_holding_messages();
     if !is_holding && !wants_messages() {
@@ -193,7 +181,6 @@ unsafe fn take_edit(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext
         let Some(edit) = open_edit(bindings, chat, cx.app()) else {
             return false;
         };
-        // Discord asks whether to delete the message, or moves to the field to fill in.
         let app = cx.app() as *mut c_void;
         if edit.text.trim().is_empty() || (bindings.has_blank)(edit.message_box, window, app) != 0 {
             return false;
@@ -208,7 +195,6 @@ unsafe fn take_edit(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext
     }
 }
 
-/// Saves `content` if the same message is still being edited and its text is still `text`.
 pub(crate) unsafe fn save(
     chat: *mut c_void,
     window: *mut c_void,
@@ -278,7 +264,6 @@ mod tests {
     const CHANNEL: u64 = 200;
     const MESSAGE: u64 = 300;
 
-    /// What the pretended Discord does.
     #[derive(Default)]
     struct Discord {
         text: String,

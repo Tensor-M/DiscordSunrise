@@ -1,5 +1,3 @@
-//! Buttons that plugins put in the title bar, on the left of Discord's own.
-
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
@@ -27,12 +25,10 @@ const ICON_SIZE: usize = 80;
 const ICON_VARIANTS: usize = 0x10;
 const VARIANT_PATH: usize = 0x18;
 const INVISIBLE: [u8; 4] = [0; 4];
-/// Discord runs a click right after the mouse button goes up.
 const CLICK_TIME: Duration = Duration::from_millis(50);
 
 static BUTTONS: RwLock<Vec<TitleBarButtonSpec>> = RwLock::new(Vec::new());
 static HAS_BUTTONS: AtomicBool = AtomicBool::new(false);
-/// The button that was clicked since the mouse button last went down.
 static CLICKED: AtomicPtr<ClickTarget> = AtomicPtr::new(std::ptr::null_mut());
 static MOUSE_DOWNS: AtomicU64 = AtomicU64::new(0);
 static LISTENER_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -50,7 +46,6 @@ static CLICK_VTABLE: ClickVtable = ClickVtable {
     call: button_clicked,
 };
 
-/// The content of the `Rc` that Discord keeps as the click listener.
 #[repr(C)]
 struct ButtonName {
     plugin_id: String,
@@ -64,7 +59,6 @@ struct ClickTarget {
     name: ButtonName,
 }
 
-/// How far clicks got: seen by the window, reported by Discord, and sent to the plugin.
 pub fn title_bar_clicks() -> [u64; 3] {
     [&MOUSE_DOWNS, &LISTENER_CALLS, &SENT_CLICKS].map(|count| count.load(Ordering::Relaxed))
 }
@@ -117,7 +111,6 @@ pub fn install_icon_table_from_locators(module_base: usize, locators: &LocatorTa
     }
 }
 
-/// The number of one of Discord's own icons. It changes between versions, the path does not.
 pub fn discord_icon(path: &str) -> Option<usize> {
     let table = ICON_TABLE.load(Ordering::Acquire);
     if table == 0 {
@@ -152,7 +145,6 @@ unsafe fn read_icons(table: usize) -> FxHashMap<&'static str, usize> {
 #[derive(Debug, PartialEq, Eq)]
 enum ButtonIcon {
     Discord(usize),
-    /// An icon that Discord does not have.
     Svg(String),
 }
 
@@ -233,7 +225,6 @@ unsafe fn build_plugin_button(
     Some(unsafe { build_button(bindings, build, look, on_click, app) })
 }
 
-/// Lives as long as Discord, because a button that was removed can still be on screen.
 fn click_target(plugin_id: &str, button_id: &str) -> &'static ClickTarget {
     let mut targets = CLICK_TARGETS.lock();
     let known = targets
@@ -268,7 +259,6 @@ unsafe extern "C" fn button_clicked(
     click_title_bar_button(&name.plugin_id, &name.button_id);
 }
 
-/// False if there is no such button anymore.
 pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {
     let target = click_target(plugin_id, button_id);
     CLICKED.store(std::ptr::from_ref(target).cast_mut(), Ordering::Release);
@@ -281,12 +271,10 @@ pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {
         return false;
     };
     SENT_CLICKS.fetch_add(1, Ordering::Relaxed);
-    // Handler ids are not enough to find the plugin, because every plugin has the same ones.
     emit_owned_ui_event(Some(plugin_id), handler, None, None, UiEvent::Click);
     true
 }
 
-/// Tells the buttons that want to know when the user clicked something else.
 pub(crate) fn note_mouse_button(is_down: bool) {
     if !has_title_bar_buttons() {
         return;
@@ -298,7 +286,6 @@ pub(crate) fn note_mouse_button(is_down: bool) {
         post_ui_thread_task_after(hwnd, CLICK_TIME, |_| {
             let clicked = unsafe { CLICKED.load(Ordering::Acquire).as_ref() };
             for (plugin_id, handler) in handlers_outside(clicked.map(|target| &target.name)) {
-                // Not a click, because a click on something else must not count as permission.
                 emit_owned_ui_event(Some(&plugin_id), handler, None, None, UiEvent::Dismiss);
             }
         });

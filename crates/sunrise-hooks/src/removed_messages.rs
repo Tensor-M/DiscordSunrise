@@ -1,8 +1,3 @@
-//! Hears of it when Discord removes a message from its list by itself.
-//!
-//! If the user deletes a message, Discord removes it as soon as the server has agreed. The gateway
-//! event for it comes later, often after the chat was drawn without the message.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,8 +20,6 @@ type RemovedMessageCallback = Arc<dyn Fn(Snowflake, Snowflake) + Send + Sync>;
 static ORIG_REMOVE_MESSAGE: AtomicUsize = AtomicUsize::new(0);
 static ON_REMOVED_MESSAGE: RwLock<Option<RemovedMessageCallback>> = RwLock::new(None);
 
-/// `callback(channel, message)` runs right before Discord removes the message, and Discord waits
-/// for it.
 pub fn set_removed_message_callback(
     callback: impl Fn(Snowflake, Snowflake) + Send + Sync + 'static,
 ) {
@@ -57,16 +50,7 @@ unsafe extern "C" fn remove_message_detour(
     unsafe { orig(client, channel_id, message_id) }
 }
 
-/// ```text
-/// fn message_was_deleted(client, channel_id, message_id) {
-///     client.remove(&[Change::Deleted(channel_id)], &channel_id, &message_id);
-///     client.forget_local(channel_id, message_id);
-///     client.mark_changed(&Part::Messages(channel_id), false);
-///     client.tell(&Event::Messages);
-/// }
-/// ```
 pub(crate) fn solve_remove_message(pe: &PeImage) -> Option<u32> {
-    // mov reg, 0x80000000000000xx, which is how Rust stores the kind of the event
     let functions = functions_with_bytes(pe, &[0, 0, 0, 0, 0, 0, 0x80], |text, at| {
         at >= 3 && text[at - 3] & 0xFE == 0x48 && text[at - 2] & 0xF8 == 0xB8
     });

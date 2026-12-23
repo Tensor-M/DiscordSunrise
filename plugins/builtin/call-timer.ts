@@ -9,11 +9,9 @@ export const settings = definePluginSettings({
   },
 });
 
-/** Noise suppression and hanging up, across from "Voice Connected". */
 const PLACE = "#rtc-voice-buttons";
 const CLOCK_ID = "call-timer:clock";
 
-/** `3:07`, or `1:02:45` from an hour on, like Discord and `ui.clock` write it. */
 export function formatDuration(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   const minutes = Math.floor(seconds / 60);
@@ -59,7 +57,6 @@ export default definePlugin({
     refresh();
     const offVoice = ctx.gateway.on("VOICE_STATE_UPDATE", (state) => {
       if (String(state.user_id) !== ctx.store.currentUserId()) return;
-      // The store knows about it once all plugins have seen the event, and one of them can be slow.
       for (const ms of [50, 1000]) ctx.timers.after(ms, refresh);
     });
 

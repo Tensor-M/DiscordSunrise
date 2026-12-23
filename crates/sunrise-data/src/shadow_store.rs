@@ -28,12 +28,10 @@ pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;
 pub const DEFAULT_DELETED_TOMBSTONE_CAP: usize = 16_000;
 pub const DEFAULT_EDIT_HISTORY_CAP: usize = 4_000;
 pub const MAX_MESSAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
-/// DMs and group DMs.
 const DM_TYPES: [u8; 2] = [1, 3];
 
 struct LruNode {
     record: MessageRecord,
-    /// The message the way Discord sent it.
     json: Arc<str>,
     prev: Option<Snowflake>,
     next: Option<Snowflake>,
@@ -127,7 +125,6 @@ impl MessageLru {
         }
     }
 
-    /// Lets go of the oldest messages. The newest one stays, however big it is.
     fn trim(&mut self) {
         while self.map.len() > self.capacity || self.json_bytes > MAX_MESSAGE_JSON_BYTES {
             match self.tail.filter(|_| self.map.len() > 1) {
@@ -218,7 +215,6 @@ impl ShadowStore {
         }
     }
 
-    /// Every server the user is in. Which of them have something unread, only Discord knows.
     pub fn server_ids(&self, include_muted: bool) -> Vec<Snowflake> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let now_ms = now.as_millis() as i64;
@@ -227,7 +223,6 @@ impl ShadowStore {
             .collect()
     }
 
-    /// DMs and group DMs, without the ones that are certainly read.
     pub fn unread_dm_ids(&self) -> Vec<Snowflake> {
         let is_unread = |dm: &ChannelRecord| match self.read_states.get(&dm.id) {
             Some(read) => read.mention_count > 0 || read.last_message_id < dm.last_message_id,
@@ -334,8 +329,6 @@ impl ShadowStore {
         Ok(())
     }
 
-    /// Takes in a message that Discord read from a page of its history or from its own cache.
-    /// Returns its JSON, or None if there was nothing new in it.
     pub fn ingest_loaded_message(&self, json: &str) -> Option<Arc<str>> {
         let mut value: Value = serde_json::from_str(json).ok()?;
         let author = value.get("author").and_then(parse_user)?;
@@ -361,7 +354,6 @@ impl ShadowStore {
             );
         }
         if message.guild_id.is_none() {
-            // Pages of a server's history do not say which server it is.
             message.guild_id = self
                 .channels
                 .get(&message.channel_id)
@@ -376,8 +368,6 @@ impl ShadowStore {
         Some(json)
     }
 
-    /// The newest messages of a channel, or of all channels, the way Discord sent them. Oldest
-    /// first, without the deleted ones.
     pub fn loaded_messages(&self, channel_id: Option<Snowflake>, limit: usize) -> Vec<Arc<str>> {
         let messages = self.messages.read();
         let mut found: Vec<&LruNode> = messages
@@ -394,7 +384,6 @@ impl ShadowStore {
             .collect()
     }
 
-    /// Whether a message that still exists is known between two others of the same channel.
     pub fn has_message_between(&self, channel_id: Snowflake, older: Snowflake, newer: Snowflake) -> bool {
         self.messages.read().map.values().any(|node| {
             let message = &node.record;
@@ -405,7 +394,6 @@ impl ShadowStore {
         })
     }
 
-    /// Lets go of a message's text and of its earlier versions.
     pub fn forget_message(&self, message_id: Snowflake) {
         self.messages.write().unlink(message_id);
         self.forget_edits(message_id);
@@ -590,7 +578,6 @@ impl ShadowStore {
         let guild_hint = data.get("guild_id").and_then(parse_snowflake_value);
         if let Some(mut channel) = parse_channel(data, guild_hint) {
             if channel.recipient_ids.is_empty() {
-                // Updates do not always say who is in it.
                 if let Some(known) = self.channels.get(&channel.id) {
                     channel.recipient_ids = known.recipient_ids.clone();
                 }
@@ -603,7 +590,6 @@ impl ShadowStore {
         }
     }
 
-    /// Someone joined or left a group.
     fn handle_recipient(&self, data: &Value, has_joined: bool) {
         let channel = data.get("channel_id").and_then(parse_snowflake_value);
         let user = data.get("user").and_then(parse_user);
@@ -803,7 +789,6 @@ impl ShadowStore {
         }
     }
 
-    /// The presences that come with `READY_SUPPLEMENTAL`: friends, and people in servers.
     fn handle_merged_presences(&self, data: &Value) {
         if let Some(merged_presences) = data.get("merged_presences") {
             if let Some(friends) = merged_presences.get("friends").and_then(Value::as_array) {
@@ -823,7 +808,6 @@ impl ShadowStore {
         }
     }
 
-    /// Events that are about many people at once.
     fn handle_people(&self, event: &str, data: &Value) {
         for person in people_in(event, data) {
             let user = person.user.and_then(parse_user);
@@ -1103,7 +1087,6 @@ fn parse_channel(val: &Value, guild_hint: Option<Snowflake>) -> Option<ChannelRe
     })
 }
 
-/// Discord sends their IDs, or all it knows about them.
 fn parse_recipients(channel: &Value) -> Vec<Snowflake> {
     let list = |name: &str| channel.get(name).and_then(Value::as_array);
     if let Some(ids) = list("recipient_ids") {
@@ -1147,7 +1130,6 @@ fn parse_member(val: &Value, guild_id: Snowflake) -> Option<MemberRecord> {
     })
 }
 
-/// An update only has the fields that changed.
 fn with_update(json: &str, update: &Value) -> Option<Arc<str>> {
     let mut message: Value = serde_json::from_str(json).ok()?;
     let fields = message.as_object_mut()?;

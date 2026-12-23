@@ -1571,7 +1571,6 @@ fn loaded_messages_fill_the_store_without_undoing_what_the_gateway_said() {
             r#"{"id":"3","channel_id":"400","content":"changed","edited_timestamp":"2026-01-01T00:05:00Z"}"#,
         )
         .unwrap();
-    // The page was read before the edit and arrives late.
     assert!(store.ingest_loaded_message(&loaded_message(3, "third", None)).is_none());
     assert_eq!(contents(&store.loaded_messages(Some(400), 10)), ["first", "changed"]);
 

@@ -34,7 +34,6 @@ function addMessage(id: string, content: string, author = FRIEND) {
 const json = (value: unknown, status = 200) => ({ status, headers: {}, body: JSON.stringify(value) });
 const sentText = (body: string) => decodeURIComponent(body.replace(/^q=/, ""));
 
-/** Google, but it only knows how to shout. */
 function answerLikeGoogle(from = "de") {
   host.state.fetchResponder = (_url, { body }) =>
     json({ sentences: [{ trans: sentText(body).toUpperCase() }], src: from });
@@ -51,7 +50,6 @@ function start(values: Record<string, unknown> = {}) {
   begin(values);
 }
 
-/** Like Sunrise does it: the saved settings come after the start. */
 function begin(values: Record<string, unknown>) {
   translate.start();
   for (const key of Object.keys(values).sort()) change(key, values[key]);
@@ -162,7 +160,6 @@ describe("reading", () => {
       type: 0,
       attachments: [],
     });
-    // It is on screen before the plugin gets to know it.
     expect(below(old)).toEqual([]);
     host.loaded.load([page(old, "alter text")]);
     await settle();

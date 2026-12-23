@@ -1,5 +1,3 @@
-//! The built Translate plugin in the real core, with a server that only knows how to shout.
-
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::ffi::c_void;
@@ -102,10 +100,8 @@ fn wait_for(what: &str, is_done: impl Fn() -> bool) {
     }
 }
 
-/// What is in Discord's message box, and what left it.
 static MESSAGE_BOX: Mutex<String> = Mutex::new(String::new());
 static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// How long an answer of Discord's `plan` is, and what it starts with for a message.
 const PLAN_SIZE: usize = 9;
 const PLAN_TEXT: u64 = 12;
 
@@ -177,7 +173,6 @@ fn press_chatbar_button(session: &SunriseCoreSession) {
 
 unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
 
-/// Lays out an element with this name, and returns whether something was drawn on it.
 fn is_drawn_on(session: &SunriseCoreSession, name: &'static str) -> bool {
     global_decorations().flush();
     let host = session.bridge().gpui().splicer.host().clone();
@@ -219,7 +214,6 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     install_div_request_layout_orig_ptr(discords_layout as *mut c_void);
     hook_message_box();
 
-    // What someone chose the last time.
     for (key, value) in [
         ("server", json!(url)),
         ("service", json!("libretranslate")),
@@ -256,7 +250,6 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     });
     assert_eq!(asked.lock().remove(0), ("grüner Hund 🐕 ⟦0⟧, ⟦1⟧".to_owned(), "en".to_owned()));
 
-    // That it takes a moment is only said if it does.
     let notices = || -> Vec<String> {
         let messages = session.bridge().notices().into_iter().map(|notice| notice.message);
         messages.filter(|message| message != "Translating your message…").collect()
@@ -272,7 +265,6 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     assert_eq!(std::mem::take(&mut *SENT.lock()), ["so wie es ist"]);
     press_chatbar_button(&session);
     assert_eq!(session.message_listeners(), (vec![PLUGIN.to_owned()], 0));
-    // There is no window here, so Discord cannot be asked to send the translation.
     let released = send("guten Morgen");
     assert!(released.starts_with("The text or the chat changed"), "{released}");
     assert_eq!(asked.lock().pop(), Some(("guten Morgen".to_owned(), "fr".to_owned())));

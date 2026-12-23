@@ -1,9 +1,3 @@
-//! What a player on this PC plays, from the media session that it shares with Windows. That needs
-//! no login and no network.
-//!
-//! Everything runs on a thread of its own, which exists while a plugin follows a player. Windows
-//! can take a while to answer, and Discord never waits for that: plugins read the last known state.
-
 mod display;
 mod mixer;
 mod session;
@@ -19,23 +13,18 @@ use sunrise_gpui::pictures::add_picture;
 use display::{Display, Step};
 use session::{Com, Player, Players};
 
-/// How often to look without being told to. Windows does not report changes of the volume.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
-/// Players may share the cover later than the title.
 const COVER_CHECKS: [Duration; 2] = [Duration::from_millis(1000), Duration::from_millis(3000)];
 
 const TELL_AGAIN: Duration = Duration::from_secs(1);
 const MAX_TIMES_TOLD: u8 = 4;
 
-/// Names of an app in Windows: as a player and as a program.
 struct AppNames {
-    /// In lower case. A name that ends with a star is the start of one.
     session_ids: &'static [&'static str],
     program: &'static str,
     link: &'static str,
 }
 
-/// The installer from spotify.com, and the one from the Microsoft Store.
 const SPOTIFY: AppNames = AppNames {
     session_ids: &["spotify.exe", "spotifyab.spotifymusic_*"],
     program: "spotify.exe",
@@ -59,11 +48,8 @@ impl AppNames {
 }
 
 enum Wake {
-    /// Something about the song, the time or the volume may have changed.
     Look,
-    /// The title or the cover changed.
     Song,
-    /// A player was opened or closed.
     Players,
     Command(MediaApp, MediaCommand),
 }
@@ -75,8 +61,6 @@ struct Watch {
     news: News,
 }
 
-/// Whether the plugin knows what changed last. It can miss that while it is still loading, or if
-/// its code is stopped because the PC is busy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct News {
     times_left: u8,
@@ -107,7 +91,6 @@ struct Hub {
     watches: Vec<Watch>,
     states: Vec<(MediaApp, MediaState)>,
     worker: Option<Sender<Wake>>,
-    /// Which worker is the current one. An older one may still wait for Windows.
     generation: u64,
 }
 
@@ -177,7 +160,6 @@ fn send(hub: &Hub, wake: Wake) {
     }
 }
 
-/// Returns whether a plugin may have to be told again.
 fn publish(generation: u64, app: MediaApp, state: Option<&MediaState>, is_news: bool) -> bool {
     let now = Instant::now();
     let (listeners, is_unheard) = {
@@ -200,19 +182,16 @@ fn publish(generation: u64, app: MediaApp, state: Option<&MediaState>, is_news: 
         (listeners, is_unheard)
     };
     for (plugin_id, watch) in listeners {
-        // Not a click, because plugins may do things with the account while they handle one.
         let news = UiEvent::Input(String::new());
         emit_owned_ui_event(Some(&plugin_id), watch, None, None, news);
     }
     is_unheard
 }
 
-/// What is known about one app.
 struct Followed {
     app: MediaApp,
     player: Option<Player>,
     display: Display,
-    /// Which song the cover belongs to.
     cover_of: Option<[String; 3]>,
     cover: Option<String>,
     cover_checks: Vec<Instant>,
@@ -230,7 +209,6 @@ impl Followed {
         }
     }
 
-    /// Reads everything again. Returns when to look the next time.
     fn look(&mut self, generation: u64, song_changed: bool) -> Option<Duration> {
         let now = Instant::now();
         let reading = self.player.as_ref().and_then(|player| player.read().ok());
@@ -299,7 +277,6 @@ impl Followed {
     }
 }
 
-/// Windows says that everything worked, so whether the player can do it has to be checked.
 fn can_run(shown: &MediaState, command: MediaCommand) -> bool {
     match command {
         MediaCommand::Play | MediaCommand::Pause => shown.can.play,
@@ -312,7 +289,6 @@ fn can_run(shown: &MediaState, command: MediaCommand) -> bool {
     }
 }
 
-/// Whether a newer command makes this one pointless, as while a slider is dragged.
 fn is_outdated(command: &(MediaApp, MediaCommand), newer: &[(MediaApp, MediaCommand)]) -> bool {
     newer.iter().any(|(app, next)| {
         *app == command.0

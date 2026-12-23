@@ -1,8 +1,6 @@
 use super::*;
 use sunrise_abi::{HandlerId, VoiceSource, VolumeLimit};
 
-/// The limit this plugin has raised. It goes back when the plugin's context is gone, so also if
-/// the plugin could not be started or did not clean up.
 struct RaisedLimit {
     bridge: Arc<dyn HostBridge>,
     id: Mutex<Option<u32>>,

@@ -4,7 +4,6 @@ use sunrise_abi::{AccountActions, MarkAllRead, StorageProvider};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_gpui::title_bar_buttons::click_title_bar_button;
 
-/// Every plugin counts its handlers from 1000, so both have the same ones.
 const SOURCE: &str = r#"globalThis.__sunrise_register({
     start(ctx) {
         ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "a", handler_id: 1000 }));
@@ -60,6 +59,5 @@ fn not_knowing_any_server_is_not_the_same_as_nothing_unread() {
     assert!(problem().contains("does not know your servers"), "{}", problem());
     let ready = r#"{ "private_channels": [{ "id": "30", "type": 1 }] }"#;
     session.bridge().shadow_store().ingest_event("READY", ready).unwrap();
-    // There is no Discord in a test.
     assert!(problem().contains("cannot mark everything"), "{}", problem());
 }

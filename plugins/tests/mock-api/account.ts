@@ -24,7 +24,6 @@ export function createMockAccount() {
     raw,
     actions,
     listeners,
-    /** What Discord does when the setting changed, wherever that was. */
     changeShowActivity(on: boolean | null) {
       showsActivity = on;
       for (const listener of listeners.values()) listener(on);

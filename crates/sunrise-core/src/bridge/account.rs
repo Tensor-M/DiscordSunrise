@@ -23,7 +23,6 @@ impl AccountActions for SunriseHostBridge {
     }
 
     fn mark_all_read(&self, request: MarkAllRead) -> Result<(), BridgeError> {
-        // Without this it would look as if there was nothing unread.
         let known = self.shadow_store().stats();
         if known.guilds == 0 && known.channels == 0 {
             return Err(BridgeError::Unavailable(

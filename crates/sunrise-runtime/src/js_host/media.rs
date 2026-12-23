@@ -1,10 +1,8 @@
 use super::*;
 use sunrise_abi::{BridgeError, MediaApp, MediaCommand, RepeatMode};
 
-/// Far above the numbers that plugins give their own handlers.
 static NEXT_WATCH: AtomicU32 = AtomicU32::new(0x4000_0000);
 
-/// The players a plugin follows. They live as long as the plugin's `ctx.media`.
 struct Watches {
     state: Arc<PluginHostState>,
     started: Mutex<Vec<(MediaApp, u32)>>,
@@ -22,7 +20,6 @@ impl Watches {
         })
     }
 
-    /// Without `run`, nobody is told of the news.
     fn start<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -47,7 +44,6 @@ impl Watches {
         Ok(watch)
     }
 
-    /// Reading or controlling a player that the plugin does not follow yet starts that.
     fn ensure(&self, ctx: &Ctx<'_>, app: MediaApp) -> rquickjs::Result<()> {
         if self.started.lock().iter().any(|(known, _)| *known == app) {
             return Ok(());

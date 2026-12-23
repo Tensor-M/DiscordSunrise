@@ -98,7 +98,6 @@ export default definePlugin({
     };
     seedFromStore();
 
-    // The store has everyone by the time this comes.
     const offReady = ctx.gateway.on("READY", seedFromStore);
 
     const offGuildCreate = ctx.gateway.on("GUILD_CREATE", (payload) => {

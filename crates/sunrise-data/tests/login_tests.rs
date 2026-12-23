@@ -1,5 +1,3 @@
-//! READY and READY_SUPPLEMENTAL the way Discord's Windows app gets them, with made-up data.
-
 use serde_json::{Value, json};
 use sunrise_abi::{GatewayEvent, GatewayInterceptOutcome, HydrationLevel, ShadowStoreReader};
 use sunrise_data::{EventPredicate, GatewayPipeline, ShadowStore};
@@ -190,7 +188,6 @@ fn servers_in_the_background_and_calls_in_dms_are_followed() {
     });
     store.ingest_event("CALL_CREATE", &call.to_string()).unwrap();
     assert_eq!(store.get_voice_state(101).unwrap().channel_id, Some(500));
-    // The same person is in another call now, so an old message about the server changes nothing.
     let update = json!({ "guild_id": "200", "removed_voice_states": ["101"] });
     store.ingest_event("PASSIVE_UPDATE_V2", &update.to_string()).unwrap();
     assert!(store.get_voice_state(101).is_some());
@@ -241,7 +238,6 @@ fn an_unknown_layout_is_reported_without_what_was_in_it() {
     assert_eq!(store.current_user_id(), None);
 }
 
-/// The first server of `ready()` the way Discord keeps it: without its id, and its channels apart.
 fn cached_server() -> String {
     let server = &ready()["guilds"][0];
     let mut row = json!({ "member_count": 5, "joined_at_ms": 1, "emojis": [], "stickers": [] });
@@ -255,7 +251,6 @@ fn cached_channel(id: &str, name: &str) -> String {
     json!({ "id": id, "guild_id": "200", "type": 0, "name": name }).to_string()
 }
 
-/// READY if Discord knows the first server already, and only one channel changed since.
 fn ready_with_changes() -> Value {
     let mut ready = ready();
     ready["guilds"][0] = json!({
@@ -310,12 +305,10 @@ fn the_cache_fills_what_ready_leaves_out_whichever_comes_first() {
 #[test]
 fn the_cache_never_brings_anything_back() {
     let store = logged_in();
-    // The server came as a whole, so a channel that was not in it is gone.
     store.ingest_cached_channel(&cached_channel("403", "gone")).unwrap();
     assert!(store.get_channel(403).is_none());
     store.ingest_cached_server("201", &cached_server()).unwrap();
     assert_eq!(store.get_guild(201).unwrap().name, "Second");
-    // Not in READY: the user left.
     store.ingest_cached_server("202", &cached_server()).unwrap();
     assert!(store.get_guild(202).is_none());
 

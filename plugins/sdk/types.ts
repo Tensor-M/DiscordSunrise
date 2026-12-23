@@ -442,7 +442,6 @@ export interface ChannelRecord {
   parent_id: number | string | null;
   nsfw: boolean;
   last_message_id: number | string | null;
-  /** Who else is in this direct message or group. */
   recipient_ids: (number | string)[];
 }
 
@@ -478,12 +477,9 @@ export interface MessageRecord {
   received_at_ms: number | null;
 }
 
-/** The voice call that this Discord is in. Calls on the user's other devices do not count. */
 export interface CurrentCall {
   channel_id: Snowflake;
-  /** `null` in a direct message or a group. */
   guild_id: Snowflake | null;
-  /** When the user joined this channel, like `Date.now()`. */
   since_ms: number;
 }
 
@@ -516,7 +512,6 @@ export interface PresenceRecord {
   desktop_status: string | null;
   mobile_status: string | null;
   web_status: string | null;
-  /** On a console. */
   embedded_status: string | null;
   vr_status: string | null;
   activities: ActivityRecord[];

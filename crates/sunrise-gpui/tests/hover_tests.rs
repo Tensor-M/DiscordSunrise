@@ -21,7 +21,6 @@ fn node(id: u32, widget_type: WidgetType, style: StyleProps, children: &[u32]) -
     }
 }
 
-/// A card with a line that turns into a slider while the pointer is on the card.
 fn draw() -> RetainedNode {
     let only = |show_on_hover| StyleProps {
         show_on_hover: Some(show_on_hover),

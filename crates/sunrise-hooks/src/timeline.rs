@@ -1,5 +1,3 @@
-//! Finds where Discord makes the rows of a chat from the messages of its channel.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rayon::prelude::*;
@@ -9,7 +7,6 @@ use crate::chat_commands::{call_target, decode, single};
 use crate::pe::{PeImage, RuntimeFunction};
 use crate::solver::find_direct_callers_batch;
 
-/// Messages of this type get no row.
 const HIDDEN_TYPE: u8 = 66;
 const ARC_HEADER: usize = 0x10;
 const MAX_ITER_LEN: u32 = 0xA0;
@@ -19,15 +16,12 @@ const CHUNK: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Timeline {
     pub rows: u32,
-    /// Where the two parts of a channel's list of messages start and end.
     pub slices: u32,
     pub drop_message: u32,
     pub channel_off: usize,
-    /// In an `Arc<Message>`, header included.
     pub message_id_off: usize,
 }
 
-/// `type_off` is in a message, `item_id_off` in the `Arc` of a row.
 pub(crate) fn solve_timeline(
     pe: &PeImage,
     type_off: usize,
@@ -42,7 +36,6 @@ pub(crate) fn solve_timeline(
 }
 
 fn functions_that_check_type(pe: &PeImage, type_off: u32) -> FxHashSet<u32> {
-    // cmp byte ptr [message + type_off], HIDDEN_TYPE
     let mut check = type_off.to_le_bytes().to_vec();
     check.push(HIDDEN_TYPE);
     functions_with_bytes(pe, &check, |text, at| {
@@ -50,7 +43,6 @@ fn functions_that_check_type(pe: &PeImage, type_off: u32) -> FxHashSet<u32> {
     })
 }
 
-/// The functions that have `bytes` somewhere in their code, at a place that `is_match` agrees to.
 pub(crate) fn functions_with_bytes(
     pe: &PeImage,
     bytes: &[u8],
@@ -111,8 +103,6 @@ fn match_rows(pe: &PeImage, f: RuntimeFunction, item_id_off: usize) -> Option<Ti
     })
 }
 
-/// `fn(out, ring) { *out = [first.start, first.end, second.start, second.end] }`, for entries of 16
-/// bytes.
 fn splits_ring_buffer(pe: &PeImage, rva: u32) -> bool {
     let Some(f) = pe
         .find_function(rva)
@@ -134,8 +124,6 @@ fn splits_ring_buffer(pe: &PeImage, rva: u32) -> bool {
     scales == 3 && writes_answer
 }
 
-/// How big a message is, from the functions that collect the ones they read. It has its ID at
-/// `id_off`.
 pub(crate) fn solve_message_size(
     pe: &PeImage,
     message_from_json: u32,
@@ -170,14 +158,9 @@ fn is_scaled(instr: &Instruction) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimelineClock {
     pub now: u32,
-    /// In the timeline: `Option<u64>`, when it wants to be updated.
     pub due_off: usize,
 }
 
-/// ```text
-/// let now = client.now();
-/// if force || .. || timeline.due.is_some_and(|due| now >= due) {
-/// ```
 pub(crate) fn solve_timeline_clock(pe: &PeImage, update: u32) -> Option<TimelineClock> {
     let code = decode(pe, pe.find_function(update)?);
     let now = code.iter().find_map(call_target)?;
@@ -200,8 +183,6 @@ pub(crate) fn solve_timeline_clock(pe: &PeImage, update: u32) -> Option<Timeline
     Some(TimelineClock { now, due_off })
 }
 
-/// The method of a chat's list that makes its rows again if something changed, or if its last
-/// argument says so.
 pub(crate) fn solve_timeline_update(pe: &PeImage, rows: u32) -> Option<u32> {
     let rebuild = single(find_callers(pe, &[rows]).into_iter())?;
     let refresh: Vec<u32> = find_callers(pe, &[rebuild]).into_iter().collect();

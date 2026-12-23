@@ -1,6 +1,3 @@
-//! Plugins that took too long to start, for example because Windows was still starting everything
-//! else. They get another chance.
-
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -16,7 +13,6 @@ struct Retry {
 pub(crate) struct SlowPlugins(Mutex<BTreeMap<String, Retry>>);
 
 impl SlowPlugins {
-    /// Plans the next try of a plugin that was too slow again. None if it had all its chances.
     pub fn plan_retry(&self, plugin_id: &str, now: Instant) -> Option<Instant> {
         let mut plugins = self.0.lock();
         let tries = plugins.remove(plugin_id).map_or(0, |retry| retry.tries);
@@ -29,7 +25,6 @@ impl SlowPlugins {
         Some(due)
     }
 
-    /// Call this when the plugin runs, or is not wanted any more.
     pub fn forget(&self, plugin_id: &str) {
         self.0.lock().remove(plugin_id);
     }

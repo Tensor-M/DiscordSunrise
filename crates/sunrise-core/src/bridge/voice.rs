@@ -7,7 +7,6 @@ use sunrise_gpui::voice_volume::{
 
 use super::SunriseHostBridge;
 
-/// Why it did not work.
 fn problem(refused: &str) -> BridgeError {
     if is_voice_volume_ready() {
         BridgeError::InvalidArgument(refused.to_owned())

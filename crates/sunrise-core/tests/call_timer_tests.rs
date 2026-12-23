@@ -1,5 +1,3 @@
-//! The built CallTimer plugin in the real core, from Discord's events to what it draws.
-
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,7 +28,6 @@ fn voice_state(session: &SunriseCoreSession, session_id: &str, channel_id: Optio
     event(session, "VOICE_STATE_UPDATE", state);
 }
 
-/// The clock that the plugin draws across from "Voice Connected".
 fn clock(session: &SunriseCoreSession) -> Option<ClockSpec> {
     let rules = session.bridge().gpui().mutations.list_rules();
     let rule = rules.iter().find(|rule| rule.plugin_id == "call-timer")?;
@@ -92,7 +89,6 @@ fn the_clock_follows_the_call() {
 
     voice_state(&session, "second", Some("8"));
     wait_for(&session, "joining again", |clock| clock.is_some());
-    // It looks at the call once more, a second after the event.
     session.uninstall_marketplace_plugin("call-timer").expect("uninstall");
     assert_eq!(clock(&session), None);
     std::thread::sleep(Duration::from_millis(1200));

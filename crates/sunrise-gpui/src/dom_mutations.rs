@@ -54,8 +54,6 @@ pub enum ElementSelector {
     Suffix(String),
     Contains(String),
     Regex { pattern: String, compiled: Regex },
-    /// `#target` anywhere inside `#parent`, for names that several elements have. Only for nodes
-    /// of Discord's own UI layer, see [`crate::node_tree`].
     Within { parents: Vec<String>, target: String },
 }
 
@@ -106,7 +104,6 @@ impl ElementSelector {
         Self::exact(trimmed)
     }
 
-    /// A name, or `parent #name`.
     pub fn exact(name: &str) -> Self {
         let mut names: Vec<String> = name
             .split_whitespace()
@@ -128,7 +125,6 @@ impl ElementSelector {
             Self::Suffix(suffix) => element_id.ends_with(suffix.as_str()),
             Self::Contains(sub) => element_id.contains(sub.as_str()),
             Self::Regex { compiled, .. } => compiled.is_match(element_id),
-            // The name alone does not tell where the element is.
             Self::Within { .. } => false,
         }
     }
@@ -204,7 +200,6 @@ pub struct GuiMutationRule {
 }
 
 impl GuiMutationOp {
-    /// What the rule adds, and where among the children.
     pub(crate) fn addition(&self) -> Option<(NodeId, &[UiNode], Place)> {
         match self {
             Self::Prepend { root, nodes } => Some((*root, nodes, Place::At(0))),
@@ -225,7 +220,6 @@ impl GuiMutationOp {
         }
     }
 
-    /// Whether a node can do this. The rest needs the element.
     fn works_on_nodes(&self) -> bool {
         match self {
             Self::Hide => true,
@@ -237,14 +231,12 @@ impl GuiMutationOp {
 
 struct IndexedRule {
     rule: Arc<GuiMutationRule>,
-    /// Number of the node that shows what the rule adds.
     host: u32,
     parents: SmallVec<[u32; 2]>,
     style: Option<Arc<StylePatch>>,
     is_measured: bool,
 }
 
-/// What the rules look like to someone who has a name. Sorted, so a lower number goes first.
 #[derive(Default)]
 struct RuleIndex {
     rules: Vec<IndexedRule>,
@@ -265,21 +257,16 @@ impl RuleIndex {
     }
 }
 
-/// Belongs to Discord's UI thread. Nothing here is ever waited for.
 #[derive(Default)]
 struct Drawing {
-    /// Which version of the rules `index` was built from.
     version: u64,
     index: RuleIndex,
-    /// Numbers stay with a rule for as long as it exists.
     hosts: FxHashMap<String, u32>,
     trees: FxHashMap<u32, (Arc<GuiMutationRule>, Arc<HostTree>)>,
     next_host: u32,
     parent_names: FxHashMap<String, u32>,
-    /// The parents that rules ask for, around the node that is being drawn.
     parents: Vec<SmallVec<[u32; 2]>>,
     mutated_divs: FxHashSet<usize>,
-    /// Elements of this frame whose rules already ran when they were still nodes.
     on_node: FxHashSet<Box<str>>,
 }
 
@@ -341,7 +328,6 @@ impl Drawing {
         self.index = index;
     }
 
-    /// Whether the node that is being drawn is inside these parents, the outermost one first.
     fn is_inside(&self, parents: &[u32]) -> bool {
         let mut around = self.parents.iter();
         parents
@@ -355,7 +341,6 @@ pub struct GuiMutationEngine {
     version: AtomicU64,
     has_rules: AtomicBool,
     filter: NameFilter,
-    /// The colours were already looked up for this frame.
     has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
 }
@@ -385,7 +370,6 @@ impl GuiMutationEngine {
         if !has_rules {
             self.filter.clear();
         }
-        // Names of rules that are gone stay in it, which only costs a closer look.
         for rule in rules.values().filter(|rule| rule.enabled) {
             rule.selector.let_through(&self.filter);
         }
@@ -437,7 +421,6 @@ impl GuiMutationEngine {
         &self.filter
     }
 
-    /// The rules as of now, or as of the last frame while someone is changing them.
     fn drawing(&self) -> Option<parking_lot::MutexGuard<'_, Drawing>> {
         let mut drawing = self.drawing.try_lock()?;
         let version = self.version.load(Ordering::Acquire);
@@ -450,7 +433,6 @@ impl GuiMutationEngine {
         Some(drawing)
     }
 
-    /// Looks up the theme's colours, once per frame.
     pub(crate) fn sync_colors(&self) {
         if !self.has_colors.swap(true, Ordering::Relaxed) {
             crate::theme_tokens::sync_live_tokens_if_changed();
@@ -478,7 +460,6 @@ impl GuiMutationEngine {
         drawing.matching(element_id)
     }
 
-    /// The rules for an element that is about to be laid out. Empty the second time in a frame.
     fn take_rules_for_div(
         &self,
         name: &str,
@@ -497,8 +478,6 @@ impl GuiMutationEngine {
         rules
     }
 
-    /// Adds what the rules want for a node with these names. Returns whether rules ask for nodes
-    /// inside this one. Then [`Self::leave_parent`] has to follow.
     pub(crate) fn plan_node(&self, names: &[(&str, bool)], plan: &mut NodePlan) -> bool {
         let Some(mut drawing) = self.drawing() else {
             return false;
@@ -738,7 +717,6 @@ pub(crate) fn mutation_engine() -> Option<&'static GuiMutationEngine> {
     GLOBAL_MUTATION_ENGINE.get().map(Arc::as_ref)
 }
 
-/// Whether plugins draw on Discord's elements right now.
 pub fn are_dom_mutations_active() -> bool {
     DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) || global_decorations().is_active()
 }
@@ -827,8 +805,6 @@ pub fn is_div_layout_core_hook_installed() -> bool {
     !ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire).is_null()
 }
 
-/// An element can also go by a name and a number, like the rows of a list. Rules and decorators
-/// see that as `name-number`. Only for names that one of them may want.
 unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
     const NAME_AND_NUMBER: u8 = 5;
     if unsafe { *elem_ptr } != NAME_AND_NUMBER {
@@ -842,7 +818,6 @@ unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
     Some(format!("{name}-{number}"))
 }
 
-/// Puts on an element what plugins want there. Both layout hooks can see the same element.
 unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *mut c_void) {
     let (Some(engine), Some(materializer), Some(seams)) = (
         mutation_engine(),
@@ -872,7 +847,6 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
     let host = materializer.host().as_ref();
     let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
     if let Some(id) = added {
-        // It starts out empty, so something in it means that it was filled before.
         if !read_div_children(host, div_buf).is_empty() {
             return;
         }

@@ -1,5 +1,3 @@
-//! The hooks on Discord's cache only look, and only after Discord has read a row.
-
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use sunrise_hooks::cached_servers::{

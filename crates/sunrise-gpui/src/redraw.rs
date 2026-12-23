@@ -30,11 +30,8 @@ const MAX_WINDOWS: usize = 256;
 const MAX_VIEW_STACK: usize = 4096;
 const MAX_CONTENT_MASKS: usize = 4096;
 const MAX_VIEWS_PER_SURFACE: usize = 32;
-/// Long enough for the first redraw to be over.
 const SECOND_REDRAW: Duration = Duration::from_millis(50);
-/// How long to wait if Discord is busy when a view is due.
 const WAKE_RETRY: Duration = Duration::from_millis(50);
-/// A wake-up this late got lost, for example with the window that was to run it.
 const WAKE_IS_LOST: Duration = Duration::from_secs(2);
 
 pub type FnWindowRefresh = unsafe extern "C" fn(window: *mut c_void);
@@ -71,7 +68,6 @@ static SURFACE_VIEWS: Mutex<[Vec<HostView>; SURFACE_COUNT]> =
     Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 static SECOND_REDRAW_IS_PLANNED: AtomicBool = AtomicBool::new(false);
-/// Views to re-render later, each at most once.
 static WAKE_UPS: Mutex<Vec<(HostView, Instant)>> = Mutex::new(Vec::new());
 
 pub fn install_window_redraw_from_locators(
@@ -413,8 +409,6 @@ pub fn request_next_frame(window: *mut c_void) -> bool {
     }
 }
 
-/// Like `request_next_frame`, but after `delay`. The view has to ask again each time it renders,
-/// so nothing is left running once it is gone.
 pub fn request_frame_after(window: *mut c_void, delay: Duration) {
     let (Some(view), Some(hwnd)) = (current_view(window), crate::wndproc::subclassed_hwnd()) else {
         return;
@@ -425,7 +419,6 @@ pub fn request_frame_after(window: *mut c_void, delay: Duration) {
     }
 }
 
-/// Notes when to wake `view`. False if that happens earlier anyway.
 fn is_first_wake_up(
     wake_ups: &mut Vec<(HostView, Instant)>,
     view: HostView,
@@ -484,8 +477,6 @@ pub fn record_surface_view(surface: RedrawSurface, window: *mut c_void) {
     views.push(view);
 }
 
-/// Re-renders everything now and once more after that. Discord makes room for the panel at the
-/// bottom left with the height that the panel had in the last frame.
 pub fn redraw_with_new_sizes() {
     crate::settings_shell::invalidate_phoenix_window();
     let Some(hwnd) = crate::wndproc::subclassed_hwnd() else {
@@ -507,13 +498,10 @@ pub fn forget_surface_views(surface: RedrawSurface) {
     SURFACE_VIEWS.lock()[surface as usize].clear();
 }
 
-/// Call while a view is rendering, with the window that view got.
 pub(crate) fn view_being_drawn(window: *mut c_void) -> Option<HostView> {
     current_view(window)
 }
 
-/// Re-renders these views, and once more after that. Discord places the rows of a chat with the
-/// height that they had in the last frame.
 pub(crate) fn redraw_views_with_new_sizes(views: &[HostView]) {
     if views.is_empty() {
         return;
@@ -530,7 +518,6 @@ pub(crate) fn redraw_views_with_new_sizes(views: &[HostView]) {
     }
 }
 
-/// Returns whether any of the views has to be woken for this.
 fn plan_wake_ups(
     wake_ups: &mut Vec<(HostView, Instant)>,
     views: &[HostView],

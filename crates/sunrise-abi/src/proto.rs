@@ -27,8 +27,6 @@ pub struct GatewayEvent {
     pub synthetic: bool,
 }
 
-/// What Discord gets when it logs in. READY holds the user's sessions and keys, so only Sunrise's
-/// store reads these. Plugins learn that they came, but not what is in them.
 pub fn is_login_event(name: &str) -> bool {
     name.eq_ignore_ascii_case("READY") || name.eq_ignore_ascii_case("READY_SUPPLEMENTAL")
 }

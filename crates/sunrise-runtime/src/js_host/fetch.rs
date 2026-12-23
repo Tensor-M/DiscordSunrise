@@ -4,11 +4,9 @@ use rquickjs::Promise;
 
 const MAX_REQUESTS: usize = 8;
 
-/// Gets the answer as JSON, or what went wrong. Can be called from any thread.
 pub type FetchDone = Box<dyn FnOnce(Result<String, String>) + Send>;
 
 pub trait ExternalFetchHandler: Send + Sync {
-    /// Has to return right away, because a plugin is running.
     fn fetch(&self, plugin_id: &str, url: &str, options_json: Option<&str>, done: FetchDone);
 }
 

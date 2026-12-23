@@ -300,13 +300,10 @@ pub(crate) struct ButtonLook {
     pub icon: usize,
     pub tooltip: PhoenixSharedString24,
     pub is_selected: bool,
-    /// Discord's own colors, hover included, if there is none.
     pub color: Option<[u8; 4]>,
-    /// Drawn over the button.
     pub cover: Option<PhoenixAnyElement>,
 }
 
-/// `on_click` is an `Rc<dyn Fn>` that Discord never frees.
 pub(crate) unsafe fn build_button(
     bindings: &Bindings,
     build: FnTitleBarButton,
@@ -446,7 +443,6 @@ fn build_icon_half(
     build_icon_cover(host, &half_icon_path(ICON_PATH, half), color)
 }
 
-/// An icon that fills the button it is put in, the size of Discord's own.
 pub(crate) fn build_icon_cover(
     host: &dyn PhoenixHostOps,
     path: &str,

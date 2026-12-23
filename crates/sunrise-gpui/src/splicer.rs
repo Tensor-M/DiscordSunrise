@@ -437,7 +437,6 @@ pub type FnGpuiImageNew =
 pub type FnGpuiImageIntoAny =
     unsafe extern "C" fn(*mut PhoenixAnyElement, *mut u8) -> *mut PhoenixAnyElement;
 
-/// GPUI's `ImageSource`, as an asset in the program. It never makes Discord download anything.
 #[repr(C)]
 pub struct PhoenixImageSource {
     kind: u64,
@@ -683,7 +682,6 @@ pub trait PhoenixHostOps: Send + Sync {
         let _ = (asset_path, size, hsla);
         None
     }
-    /// A square picture from Sunrise's own ones. None if this Discord has no known way to show it.
     fn gpui_picture_into_any(
         &self,
         path: &str,
@@ -1139,7 +1137,6 @@ impl PhoenixHostOps for LivePhoenixHostOps {
         #[repr(C, align(16))]
         struct ImageBuf([u8; PHOENIX_IMAGE_SIZE]);
         let mut image = ImageBuf([0; PHOENIX_IMAGE_SIZE]);
-        // Discord takes over the path in it.
         let mut source = ManuallyDrop::new(PhoenixImageSource::embedded(path));
         let mut out = PhoenixAnyElement::empty();
         unsafe {

@@ -1,5 +1,3 @@
-//! What plugins hear when the user deletes a message in this Discord.
-
 use serde_json::json;
 use sunrise_abi::{GatewayEvent, PluginManifest, PluginPermission, ShadowStoreReader, StorageProvider};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};

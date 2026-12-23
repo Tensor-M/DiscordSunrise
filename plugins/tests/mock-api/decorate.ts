@@ -1,6 +1,5 @@
 import type { DrawnDecoration, RawDecorate, StyleProps, UiNode } from "@sunrise/sdk";
 
-/** Keeps what plugins draw. `show` stands for a row that comes on screen. */
 export function createMockDecorate(send: (handlerId: number, eventJson: string) => void) {
   const decorators = new Map<number, { prefix: string; beside?: string; drawn: Map<string, DrawnDecoration> }>();
   const ask = (handlerId: number, ids: string[]) => {
@@ -31,20 +30,16 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     });
   return {
     raw,
-    /** Set `canReplaceStatusDots` to `false` for a Discord where that does not work. */
     state,
     get prefixes() {
       return [...decorators.values()].map(({ prefix }) => prefix);
     },
-    /** Where the decorators for this prefix draw. */
     placesOf(prefix: string) {
       return [...decorators.values()].flatMap((it) => (it.prefix === prefix ? [it.beside ?? "end"] : []));
     },
-    /** What is on the element with this name now, one entry per decorator that drew something. */
     show(name: string): UiNode[][] {
       return drawings(name).flatMap(({ root, nodes }) => (root == null ? [] : [nodes ?? []]));
     },
-    /** How plugins changed the element with this name. */
     styles(name: string): StyleProps[] {
       return drawings(name).flatMap(({ style }) => (style ? [style] : []));
     },

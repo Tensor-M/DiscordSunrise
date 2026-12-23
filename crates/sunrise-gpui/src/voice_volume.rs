@@ -1,10 +1,3 @@
-//! Makes people and streams louder than the 200% where Discord's volume sliders end.
-//!
-//! Discord saves a volume and sends it to its media process, and both end at 200%. The media
-//! process also knows a second number for each person, the "source gain", that it multiplies the
-//! volume with. So Discord keeps 200% for somebody who is louder, and with every volume it sends
-//! on, Sunrise sends the rest as source gain. What is above 200% never leaves this PC.
-
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -27,19 +20,12 @@ use crate::wndproc::{
 };
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
-/// Two seconds. A boost that is over must not stay.
 const MAX_RETRIES: u32 = 100;
-/// A plugin has 50 ms for everything it does at once.
 const LONGEST_READ: Duration = Duration::from_millis(40);
 
-/// The volumes that Discord saves for somebody who is louder than 200%. Only these are boosted,
-/// and nothing else comes up with them: 200% on Discord's sliders is 199.53, and other programs
-/// save 200. The two differ because the media process only gets told whose volume it is, not
-/// whether it is that of the stream.
 const SAVED_FOR_PERSON: f32 = 199.9;
 const SAVED_FOR_STREAM: f32 = 199.8;
 const SAVED_TOLERANCE: f32 = 0.02;
-/// Discord saves nothing higher.
 const HIGHEST_SAVED: f32 = 200.0;
 
 type FnGet = unsafe extern "C" fn(client: *const usize, user_id: u64) -> f32;
@@ -55,7 +41,6 @@ type FnQueue = unsafe extern "C" fn(
     commit: u8,
     app: *mut c_void,
 );
-/// Both what sends a volume and what sends a source gain.
 type FnSend = unsafe extern "C" fn(call: *const c_void, user_id: *const u8, len: usize, value: f32);
 type FnAccounts = unsafe extern "C" fn(app: *mut c_void) -> usize;
 type FnFirstAccount = unsafe extern "C" fn(accounts: usize) -> usize;
@@ -89,7 +74,6 @@ struct Bindings {
     drop_sliders: FnDropSliders,
 }
 
-/// One place in Discord. The boost needs all of them.
 pub struct VolumeHook {
     pub rva: &'static str,
     pub id: u32,
@@ -107,11 +91,9 @@ impl VolumeHook {
 type SetSliderMax = Box<dyn Fn(f32) + Send + Sync>;
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
-/// Where Discord's sliders end. Only there if everything else is.
 static SLIDER_MAX: Mutex<Option<SetSliderMax>> = Mutex::new(None);
 static STATE: RwLock<State> = RwLock::new(State::new());
 static CALLS: Mutex<Calls> = Mutex::new(Calls(BTreeMap::new()));
-/// Whether the media process may have a source gain from Sunrise.
 static HAS_BOOSTED: AtomicBool = AtomicBool::new(false);
 static NEXT_LIMIT: AtomicU32 = AtomicU32::new(1);
 
@@ -176,7 +158,6 @@ pub fn volume_hooks() -> [VolumeHook; 6] {
     ]
 }
 
-/// Call this last, once all of `volume_hooks` are in place.
 pub fn set_slider_max(set: impl Fn(f32) + Send + Sync + 'static) {
     *SLIDER_MAX.lock() = Some(Box::new(set));
 }
@@ -236,7 +217,6 @@ fn find_bindings(
     })
 }
 
-/// Discord's volume for a percentage on its sliders. Everything is as loud as it was at 100.
 fn volume_of(percent: f32) -> f32 {
     if percent <= 0.0 {
         return 0.0;
@@ -250,7 +230,6 @@ fn volume_of(percent: f32) -> f32 {
     (gain * 100.0) as f32
 }
 
-/// The other way round.
 fn percent_of(volume: f32) -> f32 {
     if volume <= 0.0 {
         return 0.0;
@@ -315,7 +294,6 @@ impl State {
         }
     }
 
-    /// How loud `source` is if it is louder than Discord allows, in percent.
     fn boost(&self, source: VoiceSource) -> Option<f32> {
         let max = self.limit.as_ref()?.max;
         let boosts = match source {
@@ -329,8 +307,6 @@ impl State {
             .filter(|percent| is_boost(*percent, max))
     }
 
-    /// Takes a volume that Discord is about to save. Returns the one it should save, and whether
-    /// the boosts are different now.
     fn change(&mut self, source: VoiceSource, volume: f32) -> (f32, bool) {
         let Some(max) = self.limit.as_ref().map(|limit| limit.max) else {
             return (volume, false);
@@ -345,7 +321,6 @@ impl State {
         (saved_volume(source), old != Some(percent))
     }
 
-    /// What Discord's sliders should show for a volume that it has saved.
     fn shown(&self, source: VoiceSource, volume: f32) -> f32 {
         match self.boost(source) {
             Some(percent) if is_saved_volume(source, volume) => volume_of(percent),
@@ -353,7 +328,6 @@ impl State {
         }
     }
 
-    /// The source gain that goes with a volume on its way to the media process.
     fn gain(&self, user_id: Snowflake, volume: f32) -> f32 {
         [VoiceSource::Person(user_id), VoiceSource::Stream(user_id)]
             .into_iter()
@@ -369,15 +343,12 @@ fn highest_gain() -> f32 {
     volume_of(HIGHEST_MAX_VOLUME) / (SAVED_FOR_STREAM - SAVED_TOLERANCE)
 }
 
-/// What the media process multiplies the volume of somebody in one call with.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Gains {
-    /// What Discord wants, for example for somebody far away in a room.
     discord: f32,
     boost: f32,
 }
 
-/// By call and person. Only those that are not both 1.
 struct Calls(BTreeMap<(usize, Snowflake), Gains>);
 
 impl Calls {
@@ -471,7 +442,6 @@ pub unsafe extern "C" fn sunrise_set_stream_detour(
     }
 }
 
-/// The event is empty, so that nobody's id gets into a log.
 fn tell_plugin() {
     let listener = STATE
         .read()
@@ -510,9 +480,6 @@ unsafe fn send(
     }
 }
 
-/// Discord sends every volume through here, also when somebody joins, and again to a new call and
-/// after its media process has started again. The volume goes first, so on the way from one volume
-/// to another it is never louder than the louder of the two.
 pub unsafe extern "C" fn sunrise_send_volume_detour(
     call: *const c_void,
     user_id: *const u8,
@@ -534,7 +501,6 @@ pub unsafe extern "C" fn sunrise_send_volume_detour(
     tracing::debug!(volume, gain, "sent a volume");
 }
 
-/// Discord turns people down with this, for example in rooms where they can be far away.
 pub unsafe extern "C" fn sunrise_send_gain_detour(
     call: *const c_void,
     user_id: *const u8,
@@ -584,8 +550,6 @@ fn boosted_sources(boosts: &VoiceBoosts) -> Vec<VoiceSource> {
     people.chain(streams).collect()
 }
 
-/// None if this version of Discord cannot do it, or if the limit makes no sense. `signed_in` is
-/// the account that Discord is used with.
 pub fn raise_limit(
     plugin_id: &str,
     handler_id: HandlerId,
@@ -620,7 +584,6 @@ pub fn raise_limit(
     Some(id)
 }
 
-/// Everybody above 200% goes back to 200%.
 pub fn restore_limit(id: u32, signed_in: Option<Snowflake>) {
     let boosted = {
         let mut state = STATE.write();
@@ -633,9 +596,7 @@ pub fn restore_limit(id: u32, signed_in: Option<Snowflake>) {
     refresh(boosted, signed_in);
 }
 
-/// The account that Discord is used with. Only good until the update it came with is over.
 struct Account {
-    /// What Discord's `Arc` of the client points to.
     client: usize,
     id: [u64; 2],
 }
@@ -669,7 +630,6 @@ unsafe fn find_account(
 }
 
 impl Bindings {
-    /// Discord makes a slider once and then keeps it, with where it ended and what it showed.
     unsafe fn forget_sliders(&self, account: &Account, app: *mut c_void) {
         let [id, generation] = account.id;
         let mut taken = [0usize; 3];
@@ -683,8 +643,6 @@ impl Bindings {
     }
 }
 
-/// Runs `update` with the signed-in account on Discord's UI thread, now or as soon as Discord is
-/// not busy. `update` gets nothing if nobody is signed in.
 fn with_account(
     signed_in: Option<Snowflake>,
     update: impl FnOnce(Bindings, Option<&Account>, *mut c_void) + Send + 'static,
@@ -723,7 +681,6 @@ fn run_or_retry(
     }
 }
 
-/// Discord sends the volume of all `sources` to its calls again, and makes its sliders new.
 fn refresh(sources: Vec<VoiceSource>, signed_in: Option<Snowflake>) {
     with_account(signed_in, move |bindings, account, app| {
         let Some(account) = account else {
@@ -741,8 +698,6 @@ fn refresh(sources: Vec<VoiceSource>, signed_in: Option<Snowflake>) {
     });
 }
 
-/// In percent. None if Discord is busy, if nobody is signed in, or if this version of Discord
-/// cannot do it.
 pub fn volume(source: VoiceSource, signed_in: Option<Snowflake>) -> Option<f32> {
     let (answer, answered) = mpsc::channel();
     let is_asked = with_account(signed_in, move |_, account, _| {
@@ -761,7 +716,6 @@ pub fn volume(source: VoiceSource, signed_in: Option<Snowflake>) -> Option<f32> 
     Some(percent_of(volume).round())
 }
 
-/// False if this version of Discord cannot do it, or if it is louder than allowed right now.
 pub fn set_voice_volume(source: VoiceSource, percent: f32, signed_in: Option<Snowflake>) -> bool {
     let max = STATE
         .read()
@@ -800,7 +754,6 @@ mod tests {
     const ID: Snowflake = 100_000_000_000_000_002;
     const PERSON: VoiceSource = VoiceSource::Person(ID);
     const STREAM: VoiceSource = VoiceSource::Stream(ID);
-    /// Where Discord's own slider ends.
     const SLIDER_200: f32 = 199.526_23;
 
     fn state(max: f32) -> State {
@@ -894,7 +847,6 @@ mod tests {
         assert_eq!(state.boosts.people[&ID], 400.0, "for when the limit goes up again");
     }
 
-    /// The media process: what it multiplies the voice with.
     #[derive(Clone, Copy)]
     struct Engine {
         volume: f32,
@@ -1006,7 +958,6 @@ mod tests {
         }
     }
 
-    /// Discord sends what it has saved.
     fn send_saved(volume: f32) {
         let id = ID.to_string();
         let call = std::ptr::without_provenance(0x5000);
@@ -1018,7 +969,6 @@ mod tests {
         send_saved(*SAVED.lock());
     }
 
-    /// Runs `change` and makes sure that it was never louder on the way than before or after it.
     fn without_a_loud_moment(what: &str, change: impl FnOnce()) -> f32 {
         let before = ENGINE.lock().loudness();
         *LOUDEST.lock() = before;
@@ -1035,7 +985,6 @@ mod tests {
         }
     }
 
-    /// Everything here shares Discord's one media process.
     #[test]
     fn a_boost_from_the_slider_to_the_media_process_and_back() {
         assert_eq!(raise_limit("p", 1, limit(300.0), None), None);
@@ -1066,7 +1015,6 @@ mod tests {
         let back = without_a_loud_moment("unmute", || send_saved(*SAVED.lock()));
         assert!(is_close(back, volume_of(400.0) / 100.0));
 
-        // Joining again, and a media process that has started again.
         *ENGINE.lock() = Engine::NEW;
         let back = without_a_loud_moment("a new call", || send_saved(*SAVED.lock()));
         assert!(is_close(back, volume_of(400.0) / 100.0));

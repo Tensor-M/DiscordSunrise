@@ -1,5 +1,3 @@
-//! The built PlatformIndicators plugin in the real core, from Discord's events to what is drawn.
-
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::path::Path;
@@ -19,7 +17,6 @@ use sunrise_gpui::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, SimulatedPhoenixHostOps,
 };
 
-// JavaScript cannot hold any of these as a number.
 const ME: u64 = 1_300_000_000_000_000_001;
 const MAYA: u64 = 1_300_000_000_000_000_003;
 const CHANNEL: u64 = 1_300_000_000_000_000_005;
@@ -32,9 +29,7 @@ enum Name {
 
 unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
 
-/// Lays out an element with this name, and returns the tooltips of what is added to it.
 fn lay_out(host: &SimulatedPhoenixHostOps, name: &Name) -> Vec<String> {
-    /// GPUI's way to keep text that lives longer than the element.
     unsafe fn write_text(at: *mut u8, text: &str) {
         unsafe {
             at.write(24);
@@ -143,7 +138,6 @@ fn the_icons_follow_the_devices_everywhere() {
         }
     };
     wait_for(&[]);
-    // Everything is on screen and answered. From here on, only news can change it.
     assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
     let friend = json!({
         "user_id": MAYA.to_string(), "status": "idle", "client_status": { "desktop": "idle" }
@@ -163,7 +157,6 @@ fn the_icons_follow_the_devices_everywhere() {
     wait_for(&[]);
     assert!(!global_decorations().is_active());
 
-    // A Discord where the dots on avatars can be replaced.
     AVATAR_HOST.set(host.clone()).ok().unwrap();
     install_gpui_avatar_orig_ptr(discords_avatar as *mut c_void);
     install_native_avatar_orig_ptr(discords_avatar as *mut c_void);
@@ -194,7 +187,6 @@ unsafe extern "C" fn discords_avatar(
     out as *mut c_void
 }
 
-/// Draws the avatar of a direct message with someone who has no picture. Returns the tooltips.
 fn draw_direct_message_avatar(host: &SimulatedPhoenixHostOps) -> Vec<String> {
     const IDLE: u8 = 1;
     let before = host.recorded_tooltips().len();

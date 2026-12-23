@@ -1,6 +1,5 @@
 use super::*;
 
-/// Never the name of a gateway event, so only these listeners get what is sent to it.
 const LOADED_MESSAGES: &str = "@loaded-messages";
 
 pub(super) fn add_to<'js>(
@@ -98,7 +97,6 @@ fn json_array(messages: &[Arc<str>]) -> String {
 }
 
 impl JsHost {
-    /// Tells the plugins about messages that Discord has loaded, as the JSON that Discord got.
     pub fn dispatch_loaded_messages(&self, messages: &[Arc<str>]) {
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = self
             .plugins

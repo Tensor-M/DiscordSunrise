@@ -1,6 +1,5 @@
 import type { RawTimers } from "@sunrise/sdk";
 
-/** Timers that run when a test calls `advance`. */
 export function createMockTimers() {
   let now = 0;
   let nextId = 1;
@@ -10,7 +9,6 @@ export function createMockTimers() {
     timers.set(nextId, { at: now + ms, every, run });
     return nextId++;
   };
-  // The same limits as in js_host/timers.rs.
   const raw: RawTimers = {
     every: (ms, run) => add(Math.max(ms, 250), run, Math.max(ms, 250)),
     after: (ms, run) => add(Math.max(ms, 50), run, null),

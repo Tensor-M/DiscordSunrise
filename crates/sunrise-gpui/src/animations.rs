@@ -355,9 +355,7 @@ pub const LAYER_SLIDE_TIMING: PhoenixTimingSpec =
 /// Select lists and menus.
 pub const MENU_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(100.0, MotionCurve::Ease);
 
-/// How long an icon swings once the pointer gets on it, like Discord's microphone.
 pub const SWING_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(720.0, MotionCurve::Linear);
-/// Measured on the microphone. It tips to the right first.
 const SWING: MotionCurve = MotionCurve::Keyframes(&[
     (0.0, 0.0),
     (0.07, 3.6),
@@ -371,7 +369,6 @@ const SWING: MotionCurve = MotionCurve::Keyframes(&[
     (1.0, 0.0),
 ]);
 
-/// The angle of an icon that has done this much of its swing, 0 to 1.
 pub fn swing_angle_deg(progress: f32) -> f32 {
     SWING.sample(progress)
 }
@@ -534,7 +531,6 @@ struct RenderPassState {
     id: u64,
     reduced: bool,
     live: bool,
-    /// How long until something in it looks different.
     wake: Option<Duration>,
 }
 
@@ -641,14 +637,12 @@ impl MotionTrackEngine {
         self.last_step.get_or_insert_with(Instant::now);
     }
 
-    /// Asks for a frame after `delay`, for something that stands still until then.
     pub(crate) fn wake_after(&mut self, delay: Duration) {
         if let Some(pass) = self.passes.last_mut() {
             pass.wake = Some(pass.wake.map_or(delay, |wake| wake.min(delay)));
         }
     }
 
-    /// The time until the next wake-up that the current pass asked for.
     pub(crate) fn next_wake(&self) -> Option<Duration> {
         self.passes.last()?.wake
     }

@@ -8,7 +8,6 @@ const JOINED = 1_800_000_000_000;
 describe("CallTimer", () => {
   let host: ReturnType<typeof createMockHost>;
 
-  /** What the core does when Discord says where the user is now. */
   const voiceState = (channelId: string | null, sinceMs = JOINED, userId = ME) => {
     host.emitGateway("VOICE_STATE_UPDATE", { user_id: userId, channel_id: channelId });
     if (userId === ME) {

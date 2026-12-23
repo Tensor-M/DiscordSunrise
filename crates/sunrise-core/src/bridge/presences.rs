@@ -7,7 +7,6 @@ use sunrise_gpui::interaction::emit_owned_ui_event;
 
 use super::SunriseHostBridge;
 
-/// After this long, a plugin that did not take what is new is told again.
 const REMIND_AFTER: Duration = Duration::from_secs(5);
 
 struct Watcher {
@@ -17,8 +16,6 @@ struct Watcher {
     told: Option<Instant>,
 }
 
-/// The plugins that want to know about presences. What changes until a plugin gets to it adds up,
-/// so a plugin is asked once and not once per person.
 #[derive(Default)]
 pub(super) struct PresenceWatchers(Mutex<Vec<Watcher>>);
 
@@ -43,7 +40,6 @@ impl PresenceWatchers {
 }
 
 impl SunriseHostBridge {
-    /// Call this after the store took in something from Discord.
     pub(crate) fn tell_changed_presences(&self) {
         let changed = self.shadow_store.take_changed_presences();
         if !changed.is_empty() {

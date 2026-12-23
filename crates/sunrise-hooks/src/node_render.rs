@@ -1,6 +1,3 @@
-//! Finds the two functions that turn a node of Discord's own UI layer into an element, and what is
-//! needed to read a node's names and to give it another child.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,18 +19,15 @@ use crate::solver::{find_direct_callers_batch, lea_sites};
 const RENDER_TEXTS: [&[u8]; 2] = [b"{}/list-nav-watch", b"{}/clamp-next-line"];
 const PLAIN_TEXT: &[u8] = b"mana-heading-named-by-text";
 const NAMED_TEXT: &[u8] = b"user-settings-content-anchor";
-/// `fmt` keeps the length in front of the text and marks where a value goes with 0xC0.
 const LABEL_TEXTS: [&[u8]; 2] = [b"\x0fmessage-author-\xC0", b"\x0fmessage-header-\xC0"];
 const GROUP_TEXTS: [&[u8]; 2] = [b"profile-badges", b"\x0bmember-row-\xC0"];
 
 const STYLED_NAME_TEXT: &[u8] = b"\x13member-styled-name-\xC0";
 const PROFILE_NAME_TEXT: &[u8] = b"\x12profile-card-name-\xC0";
-/// Discord notes down what the name in a message is on the web.
 const INLINE_NAME_TEXT: &[u8] = b"display:inline;margin-inline-end:0.25rem;";
 const STYLE_TEXT: &[u8] = b"internal error: entered unreachable code: a style was just taken";
 const MAX_STYLE_GETTER_LEN: u32 = 0xA0;
 
-/// Both names and labels sit behind the two counts of an `Rc`.
 const RC_HEADER: usize = 0x10;
 const MAX_NODE_SIZE: usize = 0x400;
 const MAX_PART_SIZE: usize = 0x400;
@@ -100,7 +94,6 @@ pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
     }
 }
 
-/// Whether everything is there that drawing on nodes needs.
 pub(crate) fn resolves_node_render(table: &LocatorTable) -> bool {
     [
         RVA_NODE_RENDER,
@@ -125,9 +118,6 @@ pub(crate) fn resolves_node_render(table: &LocatorTable) -> bool {
         .all(|key| table.offset(key).is_some())
 }
 
-/// Styles are shared between nodes until one is written to. What hands out a style to write to
-/// first makes sure that the node has it for itself. Returns the function for that, and where a
-/// node keeps its style.
 fn solve_node_style(pe: &PeImage, texts: &TextUsers) -> Option<(u32, usize)> {
     single(
         texts
@@ -161,13 +151,11 @@ fn solve_node_style(pe: &PeImage, texts: &TextUsers) -> Option<(u32, usize)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Names {
-    /// Makes sure that nobody else has the same node, and returns it to write to.
     own: u32,
     role_off: usize,
     role: usize,
 }
 
-/// The name of a person is made as a new node, and the first thing it gets is its role.
 fn solve_names(pe: &PeImage, texts: &TextUsers, new_node: u32) -> Option<Names> {
     single(texts.functions(STYLED_NAME_TEXT).into_iter().filter_map(|rva| {
         let code = decode(pe, pe.find_function(rva)?);
@@ -199,8 +187,6 @@ fn solve_names(pe: &PeImage, texts: &TextUsers, new_node: u32) -> Option<Names> 
     }))
 }
 
-/// The two functions that build the name in a profile, and where the user's ID is in what they
-/// get first. They write the ID into a name right after they looked it up.
 fn solve_profile_names(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usize)> {
     const MAX_PROFILE_SIZE: usize = 0x1000;
     let mut functions: Vec<u32> = texts.functions(PROFILE_NAME_TEXT).into_iter().collect();
@@ -222,9 +208,6 @@ fn solve_profile_names(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usi
     Some((functions, user_off))
 }
 
-/// The name in a message is in a line that has a layout of its own, one for normal and one for
-/// compact messages. Both lines are put together the same way, and get their layout last. Returns
-/// the tables of both layouts, and where a node keeps the table of its layout.
 fn solve_name_lines(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usize)> {
     let marks_name = single(texts.functions(INLINE_NAME_TEXT).into_iter())?;
     let sites = find_direct_callers_batch(pe, &[marks_name]).remove(&marks_name)?;
@@ -316,7 +299,6 @@ fn solve_node_render(
     })
 }
 
-/// Where the code uses the texts above.
 pub(crate) struct TextUsers {
     sites: FxHashMap<&'static [u8], Vec<(u32, RuntimeFunction)>>,
 }
@@ -366,7 +348,6 @@ impl TextUsers {
         found
     }
 
-    /// The first `count` functions called after each use of `text`.
     fn calls_after(&self, pe: &PeImage, text: &[u8], count: usize) -> FxHashSet<u32> {
         self.sites(text)
             .iter()
@@ -388,8 +369,6 @@ fn calls(pe: &PeImage, rva: u32) -> FxHashSet<u32> {
         .unwrap_or_default()
 }
 
-/// A field that a setter writes: the function that hands out the part of the node it is in, and
-/// where it is in that part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PartField {
     getter: u32,
@@ -417,7 +396,6 @@ fn parts_written(pe: &PeImage, setter: u32) -> Option<Vec<PartField>> {
     Some(fields)
 }
 
-/// Where a node keeps the part that `getter` hands out. The getter first checks if there is one.
 fn part_slot(pe: &PeImage, getter: u32) -> Option<usize> {
     let check = decode(pe, pe.find_function(getter)?)
         .into_iter()
@@ -433,7 +411,6 @@ fn part_slot(pe: &PeImage, getter: u32) -> Option<usize> {
     node_offset(check.memory_displacement64())
 }
 
-/// The list starts with room for one child or with where the others are. The count comes after it.
 fn children_offset(pe: &PeImage, push_child: u32) -> Option<usize> {
     const COUNT: usize = 0x20;
     const LEN: usize = 8;

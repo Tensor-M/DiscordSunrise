@@ -43,9 +43,7 @@ const PLAN_TOO_LONG: i64 = 5;
 const PLAN_BLOCKED: i64 = 6;
 const PLAN_BOT_COMMAND: i64 = 7;
 const PLAN_DISCORD_COMMAND: i64 = 9;
-/// `+:emoji:`, which reacts to the last message.
 const PLAN_REACTION: i64 = 10;
-/// `s/old/new`, which changes the last message.
 const PLAN_CORRECTION: i64 = 11;
 
 /// What `plan` answers. The rest depends on the tag.
@@ -113,8 +111,6 @@ static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut
 static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_SELECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Discord has several numbers for messages: 12, and below 3 if there are files. A number that
-/// nobody knows counts as well, so that a message never gets past the plugins.
 fn is_message(tag: i64) -> bool {
     let is_command = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
     let is_shortcut = matches!(tag, PLAN_REACTION | PLAN_CORRECTION);
@@ -156,20 +152,16 @@ struct Chat {
     cx: ViewContext,
 }
 
-/// A command as it stands in the message box, or a message that plugins want to see first.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TypedCommand {
     pub text: String,
     pub channel_id: u64,
-    /// The message that this is an edit of.
     pub edited: Option<u64>,
-    /// `s/old/new`. Nobody knows here what the last message will be then.
     pub is_correction: bool,
     chat: Option<Chat>,
     run: u64,
 }
 
-/// Without the text, because this ends up in logs.
 impl std::fmt::Debug for TypedCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TypedCommand")
@@ -212,7 +204,6 @@ impl TypedCommand {
         }
     }
 
-    /// Different for everything that is typed, even if it is the same text again.
     pub fn run(&self) -> u64 {
         self.run
     }
@@ -246,12 +237,9 @@ pub trait CommandHost: Send + Sync {
     /// Called on the UI thread. `finish_command` has to follow, from any thread.
     fn run(&self, command: TypedCommand);
     fn commands(&self) -> Vec<CommandDef>;
-    /// Called on the UI thread for every message, so it has to be quick.
     fn wants_messages(&self) -> bool {
         false
     }
-    /// Called on the UI thread with a message that is not sent yet, or an edit that is not saved
-    /// yet. `finish_command` has to follow, from any thread.
     fn check_message(&self, _message: TypedCommand) {}
 }
 
@@ -633,7 +621,6 @@ pub fn submit_count() -> u64 {
     SUBMIT_COUNT.load(Ordering::Relaxed)
 }
 
-/// What Discord wanted to do with what was typed last.
 pub fn last_plan() -> i64 {
     LAST_PLAN.load(Ordering::Relaxed)
 }
@@ -671,15 +658,12 @@ pub(crate) fn wants_messages() -> bool {
     host().is_some_and(|host| host.wants_messages())
 }
 
-/// The text stays where it was typed until `finish_command` is called.
 pub(crate) fn hand_to_plugins(message: TypedCommand) {
     if let Some(host) = host().filter(|_| start_running(&message)) {
         host.check_message(message);
     }
 }
 
-/// False if the same command is running in the same chat already. After `LONGEST_RUN` a new one
-/// takes its place, and what comes of the old one no longer counts.
 fn start_running(command: &TypedCommand) -> bool {
     let mut running = RUNNING.lock();
     running.retain(|(other, started)| {
@@ -1466,8 +1450,6 @@ pub(crate) mod tests {
     use super::*;
     use sunrise_abi::CommandChoice;
 
-    /// What Discord really answers for a message. Read in its code, so keep them apart from what
-    /// the hook believes.
     const PLAN_TEXT: i64 = 12;
     const PLAN_WITH_FILES: i64 = -1;
 
@@ -1964,7 +1946,6 @@ pub(crate) mod tests {
         let ran = plugins.ran.lock().clone();
         assert!(finish(&ran[0], Some("green dog")));
         assert_eq!(sent(), ["green dog"]);
-        // Only a file, so there is nothing to ask about.
         type_in_box("");
         press_enter();
         assert_eq!(sent(), ["green dog", ""]);
@@ -2041,7 +2022,6 @@ pub(crate) mod tests {
         assert_eq!(sent(), ["green dog"]);
         assert_eq!(message_box(), "");
         assert_eq!(plugins.ran.lock().len(), 1, "what plugins sent went to them again");
-        // The same text again, before anyone pressed Enter.
         type_in_box("grüner Hund");
         assert!(!is_running(&ran[0]));
     }
@@ -2074,7 +2054,6 @@ pub(crate) mod tests {
             return;
         };
         RUNNING.lock()[0].1 = long_ago;
-        // Something else does not end it, the same text does.
         type_in_box("other");
         press_enter();
         let ran = plugins.ran.lock().clone();

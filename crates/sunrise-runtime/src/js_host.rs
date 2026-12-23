@@ -56,9 +56,7 @@ pub use outgoing::{MessageVerdict, OnVerdict};
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
     pub third_party_memory_limit_bytes: usize,
-    /// For calls into a running plugin. Discord may wait for them.
     pub watchdog_timeout_ms: u64,
-    /// For loading and starting a plugin. Nothing in Discord waits for that.
     pub load_timeout_ms: u64,
     pub max_stack_size_bytes: usize,
 }
@@ -1992,7 +1990,6 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 st.broker
                     .require(PluginPermission::STORE_READ, "store.currentCall")
                     .map_err(|e| throw_js(&ctx, e))?;
-                // JavaScript would round the ids if they were numbers.
                 Ok(st.bridge.current_call().map(|call| {
                     serde_json::json!({
                         "channel_id": call.channel_id.to_string(),

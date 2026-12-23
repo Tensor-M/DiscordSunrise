@@ -1,5 +1,3 @@
-//! Finds the window of a player.
-
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, TRUE};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -11,7 +9,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-/// The file name of a running program in lower case.
 pub(super) fn program_of(process: u32) -> Option<String> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
@@ -26,8 +23,6 @@ pub(super) fn program_of(process: u32) -> Option<String> {
     Some(path.rsplit('\\').next()?.to_owned())
 }
 
-/// Brings the program to the front. Windows allows that because the user has just clicked in
-/// Discord. If the program has no window, `link` starts it or gets it out of the notification area.
 pub(super) fn open(program: &str, link: &str) {
     unsafe {
         if let Some(window) = main_window(program) {

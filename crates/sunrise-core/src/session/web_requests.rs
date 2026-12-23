@@ -1,11 +1,8 @@
-//! Which servers plugins can reach, and how.
-
 use super::*;
 use sunrise_data::{DataError, FETCH_TIMEOUT, FetchOptions, PluginHttp};
 use sunrise_runtime::{FetchDone, TypedServer};
 
 const TYPED_SERVERS: &str = "_sunrise_typed_servers";
-/// Plugins that also work with a server of the user's own, and the setting it is typed in.
 const SERVER_SETTINGS: [(&str, &str); 1] = [("translate", "server")];
 
 fn default_fetch_hosts(plugin_id: &str) -> &'static [&'static str] {
@@ -21,8 +18,6 @@ fn default_fetch_hosts(plugin_id: &str) -> &'static [&'static str] {
     }
 }
 
-/// Only what someone types on the settings page gets in here. A plugin can change its settings
-/// too, and must not choose its servers that way.
 #[derive(Default)]
 pub(super) struct TypedServers(Mutex<BTreeMap<String, TypedServer>>);
 
@@ -46,7 +41,6 @@ impl TypedServers {
         self.0.lock().entry(plugin_id.to_owned()).or_default().clone()
     }
 
-    /// Call this when someone changed a setting on the settings page.
     pub(super) fn note(&self, storage: &SunriseStorageBundle, plugin_id: &str, key: &str, json: &str) {
         if !SERVER_SETTINGS.contains(&(plugin_id, key)) {
             return;
@@ -132,7 +126,6 @@ impl ExternalFetchHandler for WebRequests {
     }
 }
 
-/// Without the kind of the error, because plugins show this to people.
 fn plain(err: DataError) -> String {
     match err {
         DataError::InvalidArgument(message)

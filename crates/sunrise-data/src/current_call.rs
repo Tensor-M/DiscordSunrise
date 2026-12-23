@@ -1,11 +1,7 @@
-//! The voice call that this Discord is in, and since when.
-
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sunrise_abi::{CurrentCall, VoiceStateRecord};
 
-/// Discord may have to log in again during a call. If it is back in the same channel this soon,
-/// the call never ended for the user.
 const RECONNECT_MS: u64 = 60_000;
 
 pub(crate) fn now_ms() -> u64 {
@@ -16,10 +12,8 @@ pub(crate) fn now_ms() -> u64 {
 
 #[derive(Default)]
 pub(crate) struct CallTracker {
-    /// This Discord's gateway session. Voice states of other devices have another one.
     session_id: Option<String>,
     call: Option<CurrentCall>,
-    /// The call that was going on when Discord logged in again, and when that was.
     interrupted: Option<(CurrentCall, u64)>,
 }
 
@@ -38,7 +32,6 @@ impl CallTracker {
         }
     }
 
-    /// `state` is the user's own, `data` is what it was read from.
     pub fn on_voice_state(&mut self, state: &VoiceStateRecord, data: &Value, now_ms: u64) {
         let is_here = self
             .session_id
@@ -62,7 +55,6 @@ impl CallTracker {
         });
         let since_ms = match interrupted {
             Some((call, _)) => call.since_ms,
-            // Without a login that we saw, the call may be older than this message.
             None if self.session_id.is_none() && self.call.is_none() => data
                 .get("connected_at")
                 .and_then(parse_time_ms)
@@ -77,7 +69,6 @@ impl CallTracker {
     }
 }
 
-/// A number of seconds or milliseconds, or a date in UTC like `2026-01-31T18:05:00.123+00:00`.
 fn parse_time_ms(value: &Value) -> Option<u64> {
     let number = value
         .as_f64()
@@ -97,7 +88,6 @@ fn parse_utc_date_ms(text: &str) -> Option<u64> {
         return None;
     }
     let (month, day) = (number(5, 7)?, number(8, 10)?);
-    // Counted from March, so that a leap day is the last one of its year.
     let year = number(0, 4)? - i64::from(month < 3);
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;

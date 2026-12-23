@@ -63,10 +63,8 @@ pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
 pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
-/// How Discord lays out the first line of a message. Compact messages have a line of their own.
 pub const GLOBAL_NAME_LINE: &str = "name_line";
 pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
-/// The function that drops the picture of a person. By this it can be told from other pictures.
 pub const GLOBAL_PERSON_PICTURE: &str = "person_picture";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
@@ -267,7 +265,6 @@ pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
 pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_NODE_ROLE: &str = "node_role";
 pub const OFF_NODE_RARE_LAYOUT: &str = "node_rare_layout";
-/// Not a place but the role that the name of a person has.
 pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
 pub const OFF_PROFILE_USER: &str = "profile_user";
 pub const OFF_TOAST_KIND: &str = "toast_kind";

@@ -6,7 +6,6 @@ use crate::proto::parse_snowflake_value;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// The servers that the user muted, and until when.
 #[derive(Default)]
 pub(crate) struct ServerMutes {
     until_ms: DashMap<Snowflake, i64>,
@@ -45,12 +44,10 @@ impl ServerMutes {
     }
 }
 
-/// Reads a time like `2030-01-31T12:00:00.000000+00:00`. Discord always sends UTC.
 fn parse_utc_ms(text: &str) -> Option<i64> {
     let number = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
     let (hours, minutes, seconds) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    // Years that start in March have their leap day at the end.
     let year = if month <= 2 { year - 1 } else { year };
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;

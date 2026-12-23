@@ -21,7 +21,6 @@ const HOOKED: [&str; 6] = [
 
 extern "C" fn detour() {}
 
-/// Discord's code, without starting Discord.
 #[test]
 fn discords_own_code_takes_the_hooks_and_reads_the_new_limit() {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {

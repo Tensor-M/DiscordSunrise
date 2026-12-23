@@ -187,7 +187,6 @@ pub struct StyleProps {
     pub max_width: Option<f32>,
     #[serde(default)]
     pub max_height: Option<f32>,
-    /// `hidden`, `scroll`, `clip`, `visible`, or `ellipsis` for a text that stays on one line.
     #[serde(default)]
     pub overflow: Option<String>,
     #[serde(default)]
@@ -196,16 +195,12 @@ pub struct StyleProps {
     pub hover: Option<Box<StyleProps>>,
     #[serde(default)]
     pub focus: Option<Box<StyleProps>>,
-    /// Only there while the pointer is over the closest element around it that has a `hover`
-    /// style, or with `false` only while it is not.
     #[serde(default)]
     pub show_on_hover: Option<bool>,
     #[serde(default)]
     pub motion: Option<MotionPreset>,
-    /// On what a plugin adds: not shown while the element it is added to is narrower than this.
     #[serde(default)]
     pub hide_below: Option<f32>,
-    /// On an icon: how it moves when the pointer gets on the button around it.
     #[serde(default)]
     pub hover_motion: Option<HoverMotion>,
 }
@@ -213,18 +208,14 @@ pub struct StyleProps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HoverMotion {
-    /// Tips to one side, then to the other, and settles.
     Swing,
 }
 
-/// A time that changes by itself: it showed `from_ms` at `at_ms` and moves on from there.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClockSpec {
     pub from_ms: f64,
-    /// Where it stops. It counts down if this is less than `from_ms`.
     #[serde(default)]
     pub to_ms: Option<f64>,
-    /// In milliseconds since 1970.
     pub at_ms: f64,
     pub rate: f64,
     pub running: bool,
@@ -292,9 +283,7 @@ pub enum WidgetType {
         open: bool,
     },
     Markdown(String),
-    /// The time as text, like `3:07`.
     Clock(ClockSpec),
-    /// A bar that is full at `length_ms`. It can be dragged if the node has an `on_change`.
     TimeBar {
         clock: ClockSpec,
         length_ms: f64,
@@ -567,7 +556,6 @@ pub struct ChatbarButtonSpec {
     pub handler_id: HandlerId,
 }
 
-/// A button beside Discord's own in the title bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TitleBarButtonSpec {
     pub button_id: String,
@@ -585,12 +573,10 @@ pub struct TitleBarButtonSpec {
     pub active_svg_asset_path: Option<String>,
     #[serde(default)]
     pub active: bool,
-    /// Draws the icon in the color of warnings.
     #[serde(default)]
     pub danger: bool,
     #[serde(default)]
     pub handler_id: HandlerId,
-    /// Runs when the user clicks anything else in Discord.
     #[serde(default)]
     pub outside_handler_id: Option<HandlerId>,
 }

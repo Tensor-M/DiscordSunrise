@@ -1,6 +1,3 @@
-//! Small pictures that Sunrise has in memory, like the cover of a song. Discord asks for them by
-//! path when it draws them, the same way as for its own icons.
-
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, imageops::FilterType};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -10,8 +7,6 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 const PATH_PREFIX: &str = "sunrise/pictures/";
-/// Sharp at twice the 48 pixels that covers have. Discord keeps every picture it has drawn, so
-/// they are better small.
 const SIDE: u32 = 96;
 const MAX_KEPT: usize = 32;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -22,11 +17,8 @@ struct Picture {
     bytes: Arc<[u8]>,
 }
 
-/// The last ones used, newest first.
 static PICTURES: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
 
-/// Keeps a small square copy of an image file and returns the path to show it with. The same file
-/// always gets the same path.
 pub fn add_picture(file: &[u8]) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     hasher.write(file);
@@ -83,7 +75,6 @@ fn small_square_png(file: &[u8]) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// On Windows 10 Spotify puts the cover on a transparent sheet, with its logo below it.
 fn cut_out_cover(sheet: DynamicImage) -> DynamicImage {
     let (width, height) = sheet.dimensions();
     if !sheet.color().has_alpha() || width != height || width < 8 {
@@ -113,7 +104,6 @@ mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
 
-    /// The tests share the list of pictures.
     static LIST: Mutex<()> = Mutex::new(());
 
     fn file(image: RgbaImage) -> Vec<u8> {

@@ -43,19 +43,14 @@ pub enum UiJob {
     OverlayEvents,
     /// Tells the plugins about a request that an endpoint rule dropped.
     DroppedRequest(RestRequest),
-    /// Hands the messages that Discord has loaded to the plugins.
     LoadedMessages,
-    /// Tells the plugins about a message that Discord is about to remove.
     RemovedMessage {
         channel_id: Snowflake,
         id: Snowflake,
     },
-    /// Whether others see the activity now.
     ShowsActivity(Option<bool>),
     RefreshSnapshot,
-    /// Runs the plugin timers that are due, and hands over what plugins waited for.
     PluginTimers,
-    /// Asks the plugins about a message that Discord has not sent yet.
     CheckMessage(TypedCommand),
     MessageVerdict {
         run: u64,
@@ -66,7 +61,6 @@ pub enum UiJob {
 }
 
 impl UiJob {
-    /// All that is logged about a job. The rest can be what someone typed, even a key.
     fn name(&self) -> &'static str {
         match self {
             Self::SettingsAction(_) => "settings action",
@@ -129,7 +123,6 @@ struct Queue {
     fetches: usize,
     is_busy: bool,
     is_closed: bool,
-    /// When a plugin's timer is due next.
     timers_due: Option<Instant>,
 }
 
@@ -171,7 +164,6 @@ impl UiWorker {
         self.shared.changed.notify_all();
     }
 
-    /// Call the result with the time when a plugin's timer is due.
     pub fn timer_alarm(&self) -> impl Fn(Instant) + Send + Sync + 'static {
         let shared = self.shared.clone();
         move |due| {

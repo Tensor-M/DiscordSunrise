@@ -10,10 +10,8 @@ use crate::proto::parse_snowflake_value;
 use crate::shadow_store::parse_presence;
 
 const MAX_KNOWN: usize = 50_000;
-/// How many stay when there are too many. The ones that did not change for longest go.
 const KEPT: usize = 40_000;
 
-/// Who is online, and on which devices. Nobody who is offline is in here.
 #[derive(Default)]
 pub(crate) struct Presences {
     online: DashMap<Snowflake, Online>,
@@ -73,7 +71,6 @@ impl Presences {
         });
     }
 
-    /// Who came online, left or changed devices since the last time.
     pub fn take_changed(&self) -> Vec<Snowflake> {
         std::mem::take(&mut *self.changed.lock()).into_iter().collect()
     }
@@ -89,7 +86,6 @@ impl Presences {
     }
 }
 
-/// The server a presence came from says nothing about the person.
 fn looks_same(one: &PresenceRecord, other: &PresenceRecord) -> bool {
     one.status == other.status
         && one.desktop_status == other.desktop_status
@@ -104,7 +100,6 @@ fn is_gone(status: &str) -> bool {
     matches!(status, "offline" | "invisible")
 }
 
-/// Someone in an event that is about many people.
 pub(crate) struct Person<'a> {
     pub id: Snowflake,
     pub user: Option<&'a Value>,
@@ -133,12 +128,10 @@ impl<'a> Person<'a> {
     }
 }
 
-/// Discord leaves out the presence of someone in a list who is offline.
 pub(crate) fn people_in<'a>(event: &str, data: &'a Value) -> Vec<Person<'a>> {
     let list = |value: Option<&'a Value>| value.and_then(Value::as_array).into_iter().flatten();
     match event {
         "PRESENCES_REPLACE" => list(Some(data)).filter_map(Person::of_presence).collect(),
-        // Whoever has no presence in here can still be online.
         "GUILD_MEMBERS_CHUNK" => {
             list(data.get("presences")).filter_map(Person::of_presence).collect()
         }
@@ -153,9 +146,7 @@ pub(crate) fn people_in<'a>(event: &str, data: &'a Value) -> Vec<Person<'a>> {
     }
 }
 
-/// The user's own devices, which Discord sends as sessions.
 pub(crate) fn own_presence(user: Snowflake, sessions: &Value) -> Option<PresenceRecord> {
-    /// A device can have several sessions. The one that is used most counts.
     fn rank(status: &str) -> u8 {
         match status {
             "dnd" => 3,

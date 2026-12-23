@@ -1,6 +1,3 @@
-//! Where plugins' settings are saved. What a plugin declares as a secret, like an API key, goes
-//! to the vault. Everything else goes to a file that anyone can read.
-
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use sunrise_abi::{PluginSettingDef, SettingOptionType};
@@ -57,7 +54,6 @@ fn write_secret(
         .set(plugin_id, &vault_key(key), &value.to_string())
 }
 
-/// What was saved for a plugin. Secrets that an older Sunrise wrote to the file move to the vault.
 pub(crate) fn load(
     storage: &SunriseStorageBundle,
     plugin_id: &str,
@@ -93,7 +89,6 @@ pub(crate) fn load(
     file
 }
 
-/// A secret that the vault does not take is not written anywhere else, and the error says so.
 pub(crate) fn save(
     storage: &SunriseStorageBundle,
     plugin_id: &str,
@@ -111,7 +106,6 @@ pub(crate) fn save(
         if !is_secret {
             file.insert(key.clone(), value.clone());
         } else if let Err(err) = write_secret(storage, plugin_id, key, value) {
-            // Better the old one in the file than none at all.
             file.extend(before.get(key).map(|old| (key.clone(), old.clone())));
             outcome = Err(err);
         }
@@ -160,7 +154,6 @@ mod tests {
             .into()
     }
 
-    /// Every file of the settings and the vault, as text.
     fn on_disk(dir: &std::path::Path) -> String {
         ["config", "secrets"]
             .iter()
@@ -171,7 +164,6 @@ mod tests {
             .collect()
     }
 
-    /// The vault cannot replace a folder with its file.
     fn break_vault(storage: &SunriseStorageBundle) {
         let entry = storage.vault.entry_path("p", &vault_key("apiKey")).unwrap();
         std::fs::create_dir_all(entry.join("in the way")).unwrap();
@@ -187,7 +179,6 @@ mod tests {
         let loaded = load(&storage, "p", &defs());
         assert_eq!(Value::from(loaded), json!({ "apiKey": KEY, "language": "de" }));
 
-        // The plugin is off, so nobody knows what its settings are.
         save(&storage, "p", &[], &values(KEY)).unwrap();
         assert!(!on_disk(dir.path()).contains(KEY));
 

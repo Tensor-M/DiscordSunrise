@@ -1,5 +1,3 @@
-//! Requests that plugins send to other services. Discord's own requests do not come through here.
-
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,7 +22,6 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
-/// Set here, so that a request always says what it is and what it carries.
 const OWN_HEADERS: [HeaderName; 7] = [
     header::HOST,
     header::USER_AGENT,
@@ -75,7 +72,6 @@ impl Target {
         })
     }
 
-    /// Where a redirect leads, if that is on the same server.
     fn follow(&self, location: &str) -> Option<Self> {
         if location.starts_with('/') && !location.starts_with("//") {
             let path = location.split('#').next()?.to_owned();
@@ -102,8 +98,6 @@ impl Target {
         }
     }
 
-    /// Without encryption, everyone on the way can read along. So that only goes to this PC and
-    /// to the home network, whatever the name of the server says.
     async fn addresses(&self) -> Result<Vec<SocketAddr>, DataError> {
         let found = tokio::net::lookup_host((self.host.as_str(), self.port))
             .await
@@ -143,7 +137,6 @@ impl PluginHttp {
         })
     }
 
-    /// Redirects are only followed on the same server. Otherwise the reply is the redirect.
     pub async fn send(&self, url: &str, options: &FetchOptions) -> Result<FetchReply, DataError> {
         let mut target = Target::parse(url)?;
         let host = target.host.clone();
@@ -180,8 +173,6 @@ impl PluginHttp {
         options: &FetchOptions,
     ) -> Result<FetchReply, DataError> {
         let failed = |_| DataError::Proxy(format!("the connection to {} broke", target.host));
-        // Windows takes two seconds to notice that nothing listens on an address of this PC, and
-        // `localhost` has two. So both kinds are tried at the same time.
         let (v4, v6): (Vec<_>, Vec<_>) =
             target.addresses().await?.into_iter().partition(SocketAddr::is_ipv4);
         let attempts = [v4, v6].map(|addresses| {
@@ -203,7 +194,6 @@ impl PluginHttp {
             let (sender, connection) = http1::handshake(TokioIo::new(tcp)).await.map_err(failed)?;
             (sender, tokio::spawn(async move { connection.await.is_ok() }))
         };
-        // Also closes the connection if this future is dropped, for example after the time limit.
         let _connection = AbortOnDrop(connection);
 
         let mut request = hyper::Request::builder()
@@ -265,7 +255,6 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Answers with `replies`, one connection each, and returns what it was sent.
     async fn serve(replies: Vec<String>) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

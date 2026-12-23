@@ -1,11 +1,7 @@
-//! Lets plugins wait. What stands after an `await` runs with the call that made it possible, and
-//! promises can be answered from other threads.
-
 use super::timers::TimerAlarm;
 use super::*;
 use rquickjs::Promise;
 
-/// Where a plugin's context keeps how to answer its promises, by id.
 const WAITING: &str = "__sunrise_waiting";
 const SCRIPT: &str = r#"
 globalThis.__sunrise_waiting = Object.create(null);
@@ -26,7 +22,6 @@ globalThis.__sunrise_waiting = Object.create(null);
 
 type Answer = Result<String, String>;
 
-/// Answers for the promises of one plugin, until whoever runs its timers hands them over.
 pub(super) struct PluginPromises {
     answers: Mutex<Vec<(u32, Answer)>>,
     alarm: Arc<TimerAlarm>,
@@ -40,7 +35,6 @@ impl PluginPromises {
         })
     }
 
-    /// A promise that waits for `answer` with the same id.
     pub(super) fn start<'js>(ctx: &Ctx<'js>, id: u32) -> rquickjs::Result<Promise<'js>> {
         let (promise, resolve, reject) = ctx.promise()?;
         let waiting: Object = ctx.globals().get(WAITING)?;
@@ -48,7 +42,6 @@ impl PluginPromises {
         Ok(promise)
     }
 
-    /// Can be called from any thread, also while the plugin runs.
     pub(super) fn answer(&self, id: u32, answer: Answer) {
         self.answers.lock().push((id, answer));
         self.alarm.ring_at(Instant::now());
@@ -75,8 +68,6 @@ pub(super) fn track_rejection<'js>(
     }
 }
 
-/// Runs what waited for something that has happened by now. Call this at the end of every call
-/// into a plugin, before its time limit ends.
 pub(super) fn run_jobs(ctx: &Ctx<'_>, watchdog: &WatchdogState) {
     while !watchdog.should_interrupt() && ctx.execute_pending_job() {}
     if watchdog.is_tripped() {
@@ -124,7 +115,6 @@ impl JsPluginRef {
 }
 
 impl JsHost {
-    /// Plugins that wait for an answer which is there now.
     pub fn plugins_with_answers(&self) -> Vec<String> {
         let plugins = self.plugins.lock();
         let answered = plugins.iter().filter(|(_, plugin)| plugin.host_state.promises.has_answers());

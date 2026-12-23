@@ -171,7 +171,6 @@ impl Builder<'_> {
         }
         apply_style_props(&mut out, node);
         out.show_on_hover = node.style.show_on_hover;
-        // Its gaps count as well, or the parts would come and go on the way across it.
         out.blocks_clicks |= out.style.hover.is_some() && out.has_hover_parts();
         Ok(out)
     }
@@ -435,7 +434,6 @@ impl Builder<'_> {
     }
 }
 
-/// Has the view drawn again when the clock shows something else.
 fn keep_time(clock: &ClockSpec, now_ms: f64) {
     if let Some(delay) = next_clock_change(clock, now_ms) {
         global_motion_engine().lock().wake_after(delay);
@@ -461,16 +459,13 @@ fn time_bar(
             *height = node.style.height.unwrap_or(4.0);
             *color = node.style.fg.clone();
         }
-        // The bar has no id, because with one it would glide to each new second.
         return col().with_style(|s| s.w_full()).child(bar);
     }
     let bar = seek_bar(id, shown_number(id, value), length);
     let bar = thin(bar, node, node.style.height.unwrap_or(4.0));
-    // Only where the user lets go counts, not every step on the way there.
     bar.on_change(move |event| route.send(event))
 }
 
-/// `height` is that of the bar one sees. The part that can be hit is taller.
 fn thin(mut bar: RetainedNode, node: &UiNode, height: f32) -> RetainedNode {
     if let UiContent::ThinSlider {
         height: shown,

@@ -384,7 +384,6 @@ pub enum UiContent {
         color: Option<ColorValue>,
         hover_motion: Option<HoverMotion>,
     },
-    /// One of Sunrise's pictures, see [`crate::pictures`].
     Picture {
         path: String,
         size: f32,
@@ -426,10 +425,8 @@ pub enum UiContent {
         size: f32,
         color: Option<ColorValue>,
     },
-    /// A thin bar that can be dragged and shows its thumb only under the pointer.
     ThinSlider {
         ratio: f32,
-        /// What it says over the thumb during a drag.
         label: String,
         height: f32,
         color: Option<ColorValue>,
@@ -448,8 +445,6 @@ pub struct RetainedNode {
     pub hovered: bool,
     /// Takes clicks without reacting to them, so nothing behind the element does.
     pub blocks_clicks: bool,
-    /// Only drawn while the pointer is over the closest element around it with a hover style, or
-    /// with `false` only while it is not.
     pub show_on_hover: Option<bool>,
     pub handler_id: Option<HandlerId>,
     pub plugin_id: Option<String>,
@@ -1009,7 +1004,6 @@ pub fn text_input(
 
 /// The thumb's centre stops this far from both ends of the track.
 pub(crate) const SLIDER_THUMB_INSET: f32 = 5.0;
-/// Taller than the bar one sees, so that it is easy to hit.
 pub(crate) const THIN_SLIDER_HEIGHT: f32 = 12.0;
 
 /// A slider track. The id covers exactly the part that can be dragged.
@@ -1047,13 +1041,11 @@ pub fn slider(
     }
 }
 
-/// A bar over a stretch of time, `length_ms` long.
 pub fn seek_bar(id: impl Into<String>, value_ms: f32, length_ms: f32) -> RetainedNode {
     let label = format_clock(f64::from(value_ms) / 1000.0);
     thin_slider(slider(id, value_ms, 0.0, length_ms, 1000.0), Some(label))
 }
 
-/// The same slider as a thin bar. `label` replaces the value over the thumb.
 pub fn thin_slider(mut slider: RetainedNode, label: Option<String>) -> RetainedNode {
     if let UiContent::ManaSlider { ratio, value_label } = slider.content {
         slider.content = UiContent::ThinSlider {

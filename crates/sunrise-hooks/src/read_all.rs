@@ -1,5 +1,3 @@
-//! Finds what Discord runs for "Mark Folder As Read" and for marking a list of channels as read.
-
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
@@ -13,12 +11,10 @@ use crate::chat_reply::{PCMPEQB, functions_with_texts, type_sites};
 use crate::pe::PeImage;
 
 const FOLDER_ITEM: &[u8; 16] = b"mark-folder-read";
-/// The names of the tasks behind "Mark As Read" on a category and on the favorites.
 const CHANNEL_TASKS: [&[u8]; 2] = [
     b"libdiscord::ops::read_ack::<impl libdiscord::client::inner::Client>::counting_ack<discord_desktop_channel_list::channel_menu::menu::",
     b"libdiscord::ops::read_ack::<impl libdiscord::client::inner::Client>::counting_ack<discord_desktop_channel_list::channel_menu::favorites_menu::",
 ];
-/// The task may not need more memory than this. The renderer hands it as much.
 const MAX_TASK_SIZE: u64 = 0x1000;
 
 pub(crate) fn add_read_all_locators(pe: &PeImage, table: &mut LocatorTable) {
@@ -53,13 +49,11 @@ fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
     function.map(|f| decode(pe, f)).unwrap_or_default()
 }
 
-/// The folder's menu compares what was picked with its entries, and passes the servers on.
 fn solve_mark_servers(pe: &PeImage) -> Option<u32> {
     single(type_sites(pe, &PCMPEQB, FOLDER_ITEM).into_iter().filter_map(|site| {
         let code = decode(pe, pe.find_function(site)?);
         let picked = &code[code.iter().position(|instr| instr.ip() as u32 == site)?..];
         let call = picked.iter().position(|instr| call_target(instr).is_some())?;
-        // The number of servers and the App. The four arguments before them are in registers.
         let mut on_stack: Vec<u64> = picked[..call]
             .iter()
             .filter(|instr| {
@@ -76,7 +70,6 @@ fn solve_mark_servers(pe: &PeImage) -> Option<u32> {
     }))
 }
 
-/// The menu greys the entry out unless one of the servers has something unread.
 fn solve_servers_unread(pe: &PeImage) -> Option<u32> {
     let [functions] = functions_with_texts(pe, [FOLDER_ITEM]);
     single(functions.into_iter().filter_map(|rva| {
@@ -104,7 +97,6 @@ fn solve_mark_channels(pe: &PeImage) -> Option<(u32, usize)> {
     )
 }
 
-/// Everything that a task calls when it runs.
 fn task_calls(pe: &PeImage, name: &[u8]) -> Option<FxHashSet<u32>> {
     let [functions] = functions_with_texts(pe, [name]);
     let start = single(functions.into_iter())?;
@@ -118,8 +110,6 @@ fn task_calls(pe: &PeImage, name: &[u8]) -> Option<FxHashSet<u32>> {
     Some(code_at(pe, run).iter().filter_map(call_target).collect())
 }
 
-/// The task is the client, the channels and how many there are, then what it needs itself, and its
-/// state. Returns where the state is, but only if the task is always done after one run.
 fn match_mark_channels(code: &[Instruction]) -> Option<usize> {
     let copy_of = |from: Register| {
         code.iter()

@@ -30,7 +30,6 @@ globalThis.__sunrise_register({
 });
 "#;
 
-/// Answers every request, for as long as the test runs.
 fn start_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -86,7 +85,6 @@ fn press(session: &SunriseCoreSession, plugin_id: &str, button: &str) -> String 
     }
 }
 
-/// On the worker, like everything that people do on the settings page.
 fn change(session: &SunriseCoreSession, action: NativeSettingsAction) {
     session.queue_ui_job(UiJob::SettingsAction(action));
     assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
@@ -100,7 +98,6 @@ fn type_server(session: &SunriseCoreSession, plugin_id: &str, url: &str) {
     });
 }
 
-/// The sessions share what `install_global_ui_callbacks` sets up, so there is only one test.
 #[test]
 fn plugins_only_reach_the_server_that_someone_typed() {
     let url = start_server();
@@ -114,7 +111,6 @@ fn plugins_only_reach_the_server_that_someone_typed() {
         type_server(&session, "translate", &url);
         assert_eq!(ask(&session, "translate"), "\"hallo\"");
 
-        // The plugin changes the setting itself. That must not open a way.
         type_server(&session, "translate", &other);
         assert_eq!(ask(&session, "translate"), "\"hallo\"");
         let refused = press(&session, "translate", "askElsewhere");

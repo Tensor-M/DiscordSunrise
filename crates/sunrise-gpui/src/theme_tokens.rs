@@ -29,7 +29,6 @@ static THEME_REDUCED_MOTION_OFFSET: AtomicUsize =
     AtomicUsize::new(DEFAULT_THEME_REDUCED_MOTION_OFFSET);
 static REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static HAS_REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
-/// Every tree asks this at least once per frame, and looking it up takes system calls.
 static KNOWN_REDUCED_MOTION: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 const REDUCED_MOTION_MAX_AGE: Duration = Duration::from_millis(250);
 

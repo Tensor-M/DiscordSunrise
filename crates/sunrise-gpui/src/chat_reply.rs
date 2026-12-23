@@ -96,7 +96,6 @@ thread_local! {
 
 static IS_SKIPPED: Mutex<Option<fn(u64) -> bool>> = Mutex::new(None);
 
-/// Nobody can reply to messages that `is_skipped` is true for.
 pub fn skip_messages(is_skipped: fn(u64) -> bool) {
     *IS_SKIPPED.lock() = Some(is_skipped);
 }

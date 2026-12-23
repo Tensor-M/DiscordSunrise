@@ -1,11 +1,7 @@
-//! Shows plugins the user's messages before Discord sends them.
-
 use super::*;
 
 const LISTENERS: &str = "__sunrise_send_listeners";
 const OUT_OF_REACH: &str = "Sunrise cannot change messages in this version of Discord yet";
-/// A listener answers with the new text, `false` to stop the message, or anything else to leave
-/// it as it is. It can also promise to do so.
 const SCRIPT: &str = r#"
 globalThis.__sunrise_send_listeners = Object.create(null);
 globalThis.__sunrise_check_message = function(listener, message, question) {
@@ -21,20 +17,17 @@ globalThis.__sunrise_check_message = function(listener, message, question) {
 };
 "#;
 
-/// What a plugin wants to happen to a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageVerdict {
     Keep,
     Change(String),
     Stop,
     Fail(String),
-    /// The plugin was turned off before it answered.
     Gone,
 }
 
 pub type OnVerdict = Box<dyn FnOnce(MessageVerdict) + Send>;
 
-/// Always gets one answer, even if the plugin never gives one.
 struct Question(Option<OnVerdict>);
 
 impl Question {
@@ -53,12 +46,10 @@ impl Drop for Question {
     }
 }
 
-/// What one plugin has to do with messages.
 #[derive(Default)]
 pub(super) struct MessageListeners {
     ids: Mutex<Vec<u32>>,
     questions: Mutex<FxHashMap<u32, Question>>,
-    /// Set if messages leave without coming through here.
     are_out_of_reach: Arc<AtomicBool>,
 }
 
@@ -69,7 +60,6 @@ impl MessageListeners {
             ..Self::default()
         }
     }
-    /// A question that was answered already, or that nobody asked, is ignored.
     fn answer(&self, question: u32, verdict: MessageVerdict) {
         let question = self.questions.lock().remove(&question);
         if let Some(question) = question {
@@ -107,19 +97,15 @@ impl JsPluginRef {
 }
 
 impl JsHost {
-    /// Say so if Discord was not built as expected. A plugin that wants to change messages is told
-    /// then, instead of never being asked.
     pub fn set_messages_in_reach(&self, are_in_reach: bool) {
         self.messages_out_of_reach.store(!are_in_reach, Ordering::Release);
     }
 
-    /// Quick enough to ask for every message.
     pub fn wants_messages(&self) -> bool {
         let plugins = self.plugins.lock();
         plugins.values().any(|plugin| !plugin.host_state.outgoing.ids.lock().is_empty())
     }
 
-    /// Plugin and id of each listener, in the order they get a message.
     pub fn message_listeners(&self) -> Vec<(String, u32)> {
         let plugins = self.plugins.lock();
         let mut listeners: Vec<_> = plugins
@@ -133,7 +119,6 @@ impl JsHost {
         listeners
     }
 
-    /// `on_verdict` is called exactly once, from any thread, maybe before this returns.
     pub fn check_message(
         &self,
         plugin_id: &str,

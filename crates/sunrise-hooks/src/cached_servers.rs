@@ -1,9 +1,3 @@
-//! The servers and channels that Discord reads from its own cache.
-//!
-//! Discord keeps them in a database and tells its server which versions it has. After that, READY
-//! only has what changed. The rest is only in the rows of the database, which are JSON like what
-//! comes from the network. This looks at the rows after Discord has read them.
-
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -20,15 +14,12 @@ use crate::solver::{find_direct_callers_batch, lea_sites};
 
 const SERVER_FIELDS: &[u8] = b"struct GuildRecord with ";
 const CHANNEL_FIELDS: &[u8] = b"struct WireChannel with ";
-/// Where the table of a closure has the function that runs for each row.
 const CLOSURE_CALL_OFF: u32 = 32;
 const MAX_ROW_LEN: usize = 32 * 1024 * 1024;
-/// What the first field says after a server's row was fine, and after a channel's row was not.
 const SERVER_OK: i64 = -1;
 const NOT_A_CHANNEL: i64 = 2;
 
 pub enum CachedRow<'a> {
-    /// The id is not in the JSON.
     Server { id: &'a str, json: &'a str },
     Channel { json: &'a str },
 }
@@ -39,7 +30,6 @@ static ON_ROW: RwLock<Option<RowCallback>> = RwLock::new(None);
 static ORIG_SERVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_CHANNEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Runs for each row, on the thread that reads the database.
 pub fn set_cached_row_callback(callback: impl Fn(CachedRow<'_>) + Send + Sync + 'static) {
     *ON_ROW.write() = Some(Arc::new(callback));
 }
@@ -51,12 +41,6 @@ pub(crate) fn add_cached_server_locators(pe: &PeImage, table: &mut LocatorTable)
     }
 }
 
-/// ```text
-/// store.scan(GUILDS, |id, json| { servers.push((id, from_json::<GuildRecord>(json)?)); Ok(()) })?;
-/// store.scan(CHANNELS, |_, json| { state.add(channel_from_json(json)?); Ok(()) })?;
-/// ```
-/// The first closure is found by the name of the struct, the second one because the same function
-/// makes it.
 fn solve(pe: &PeImage) -> Option<(u32, u32)> {
     let [server, channel] = functions_with_strs(pe, [SERVER_FIELDS, CHANNEL_FIELDS])?;
     let callers = find_direct_callers_batch(pe, &[server, channel]);
@@ -86,7 +70,6 @@ fn solve(pe: &PeImage) -> Option<(u32, u32)> {
     Some((server_row, *channel_from_json))
 }
 
-/// The only function that uses a `&&str` which starts with the text, for each of the texts.
 fn functions_with_strs<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> Option<[u32; N]> {
     let rdata_rva = pe.rdata.virtual_address;
     let places: Vec<(usize, u32)> = texts
@@ -114,7 +97,6 @@ fn functions_with_strs<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> Optio
     Some(found)
 }
 
-/// Where in `.rdata` the address of one of `targets` is, and which one it is.
 fn pointers_to(pe: &PeImage, targets: &[u32]) -> Vec<(u32, u32)> {
     let target = |bytes: &[u8]| {
         let rva = pe.va_to_rva(u64::from_le_bytes(bytes.try_into().unwrap()))?;

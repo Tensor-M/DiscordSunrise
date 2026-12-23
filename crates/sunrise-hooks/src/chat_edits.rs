@@ -1,5 +1,3 @@
-//! Finds how Discord saves a message that was edited.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use rustc_hash::FxHashSet;
 
@@ -7,21 +5,16 @@ use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
 use crate::solver::find_direct_callers_batch;
 
-/// The answer for an edit that leaves nothing of the message.
 const EDIT_IS_EMPTY: u64 = 0x8000_0000_0000_0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChatEdits {
     pub save: u32,
-    /// Decides what an edit is: a new text, nothing new, too long.
     pub plan: u32,
-    /// Whether the text still has a field to fill in. Then Enter goes there instead.
     pub has_blank: u32,
-    /// In the chat's state: which message is being edited. Which entity its box is follows.
     pub edit_off: usize,
 }
 
-/// Saving an edit starts like `submit`, with a look for fields that are not filled in.
 pub(crate) fn solve_chat_edits(pe: &PeImage, submit: u32, state_off: usize) -> Option<ChatEdits> {
     let checks: Vec<u32> = decode(pe, pe.find_function(submit)?)
         .windows(4)
@@ -56,12 +49,6 @@ pub(crate) fn solve_chat_edits(pe: &PeImage, submit: u32, state_off: usize) -> O
     }))
 }
 
-/// ```text
-/// call check
-/// nop
-/// test al, al
-/// je   ..
-/// ```
 fn checked_call(code: &[Instruction]) -> Option<u32> {
     let [call, rest @ ..] = code else {
         return None;
@@ -74,13 +61,6 @@ fn checked_call(code: &[Instruction]) -> Option<u32> {
     call_target(call).filter(|_| is_checked)
 }
 
-/// At the start, with the chat in rcx:
-/// ```text
-/// mov  state, [rcx+STATE]
-/// ..
-/// cmp  dword [state+BOX], 0
-/// je   ..
-/// ```
 fn edit_box(code: &[Instruction], state_off: usize) -> Option<usize> {
     let start = &code[..code.len().min(28)];
     let at = start.iter().position(|instr| {
@@ -102,16 +82,6 @@ fn edit_box(code: &[Instruction], state_off: usize) -> Option<usize> {
     })
 }
 
-/// ```text
-/// lea  rcx, [answer]
-/// movdqu [rsp+20h], text
-/// lea  rdx, [store]
-/// mov  r8, channel
-/// mov  r9, [message]
-/// call plan
-/// ..
-/// mov  .., EDIT_IS_EMPTY
-/// ```
 fn plan_call(code: &[Instruction]) -> Option<u32> {
     single(code.iter().enumerate().filter_map(|(at, call)| {
         let plan = call_target(call)?;

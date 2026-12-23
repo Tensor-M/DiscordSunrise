@@ -1,6 +1,3 @@
-//! Discord's own tooltips on what Sunrise draws. They belong to Discord's clickables, so an
-//! element gets an empty one that covers it.
-
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -17,7 +14,6 @@ use crate::splicer::{
 };
 
 const MAX_SIZE: usize = 0x800;
-/// Not one of our click areas, so it must not be named like them.
 const NAME: &str = "snr-tooltip";
 
 type FnNew = unsafe extern "C" fn(
@@ -77,12 +73,10 @@ pub fn install_tooltips_from_locators(
     }
 }
 
-/// Whether an element only shows the tooltip of the one it covers.
 pub(crate) fn is_tooltip(element_id: &str) -> bool {
     element_id == NAME
 }
 
-/// `div` needs a name. The tooltip goes in as a child that takes no room.
 pub(crate) fn add_tooltip(host: &dyn PhoenixHostOps, div: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
     let Some(bindings) = BINDINGS.get() else {
         return;
@@ -103,7 +97,6 @@ fn build(host: &dyn PhoenixHostOps, bindings: &Bindings, text: &str) -> Option<P
     unsafe {
         let mut label = make_counted_shared_string_24(text);
         (bindings.new)(&mut clickable, NAME.as_ptr(), NAME.len(), &mut label);
-        // The Tab key is for buttons that do something.
         clickable.0[bindings.tab_stop_off] = 0;
         let div = clickable.0.as_mut_ptr().add(bindings.div_off);
         patch_div_style_with(
@@ -184,7 +177,6 @@ mod tests {
         let seams = SeamCoordinator::from_locators(&LocatorTable::default());
         register_global_seam_coordinator(std::sync::Arc::new(seams));
         let host = SimulatedPhoenixHostOps::new(64);
-        // The element is not a real one, so nothing is added.
         assert!(build(&host, &bindings, "Stop sharing my activity").is_none());
         assert_eq!(
             *MADE.lock(),

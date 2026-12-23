@@ -40,7 +40,6 @@ interface Device {
   name: string;
   icon: string;
   svg: string;
-  /** For the dot on an avatar. Most of them are 12 pixels wide, and so is this. */
   dotSvg: string;
 }
 
@@ -92,30 +91,24 @@ export const DEVICES: Device[] = [
   },
 ];
 
-/** `dot` is the color that Discord gives the dot on an avatar. */
 const STATUSES: Record<string, { name: string; color: string; dot: string }> = {
   online: { name: "Online", color: "icon-status-online", dot: "#45a366" },
   idle: { name: "Idle", color: "icon-status-idle", dot: "#ffc04e" },
   dnd: { name: "Do Not Disturb", color: "icon-status-dnd", dot: "#da3e44" },
 };
-/** Where several devices are possible, the first of these is shown. */
 const BY_ACTIVITY = ["online", "idle", "dnd"];
 const BY_DEVICE: DeviceField[] = ["desktop_status", "mobile_status", "web_status", "embedded_status", "vr_status"];
 const STREAMING = 1;
-/** Discord's own color for it, which is not in the theme. */
 const STREAMING_COLOR = "#9147ff";
 
 const DIRECT_MESSAGE = 1;
 const ICON_SIZE = 14;
-/** As many as Sunrise remembers drawings for. */
 const MAX_DRAWN = 2048;
 
 interface Place {
   isInChat?: boolean;
   prefix: string;
-  /** Where Discord leaves no room between a name and what comes after it. */
   space: number;
-  /** As high as the line it is in, where Discord does not center it. */
   height?: number;
   beside?: "name";
   userOf(ctx: SunriseClient, id: Snowflake): Snowflake | null;
@@ -170,7 +163,6 @@ function shownDevices(ctx: SunriseClient, userId: Snowflake): ShownDevice[] {
   return presence && !ctx.store.getUser(userId)?.bot ? devicesOf(presence) : [];
 }
 
-/** The device that someone is most likely looking at. */
 function mainDevice(devices: ShownDevice[]): ShownDevice | undefined {
   const rank = ({ status, field }: ShownDevice) =>
     BY_ACTIVITY.indexOf(status) * BY_DEVICE.length + BY_DEVICE.indexOf(field);
@@ -198,13 +190,11 @@ function drawDot(ctx: SunriseClient, icons: Map<string, string>, userId: Snowfla
 
 type Draw = (id: Snowflake) => VNode | null;
 
-/** Draws in one place. `usersChanged` and `becameKnown` say what may look different now. */
 function follow(
   userOf: (id: Snowflake) => Snowflake | null,
   drawFor: (userId: Snowflake) => VNode | null,
   start: (draw: Draw) => Decorator,
 ) {
-  /** Whose icons are on what. `null` if that is not known yet. */
   const drawn = new Map<Snowflake, Snowflake | null>();
   const decorator = start((id) => {
     const userId = userOf(id);
@@ -276,7 +266,6 @@ export default definePlugin({
         const users = new Set(userIds);
         for (const place of places.values()) place.usersChanged(users);
       }),
-      // A chat can be on screen before the store knows who wrote what.
       ctx.messages.onLoaded((messages) => {
         const ids = new Set(messages.map((message) => message.id));
         for (const place of places.values()) place.becameKnown(ids);

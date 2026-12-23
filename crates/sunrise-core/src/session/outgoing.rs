@@ -1,24 +1,15 @@
-//! Asks the plugins about a message before Discord sends it, one after the other.
-//!
-//! The message stays in the message box all the time. It leaves it once, when every plugin has
-//! answered. If anything goes wrong it stays there, and the user is told why.
-
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_runtime::MessageVerdict;
 
-/// A little longer than one web request may take, and shorter than the time after which pressing
-/// Enter starts over.
 const TIME_LIMIT: Duration = Duration::from_secs(12);
 
 struct Run {
     message: TypedCommand,
     content: String,
     listeners: VecDeque<(String, u32)>,
-    /// Who was asked last.
     asked: String,
-    /// How many were asked. Answers to an earlier question no longer count.
     turn: usize,
 }
 
@@ -35,7 +26,6 @@ impl OutgoingMessages {
     }
 }
 
-/// What the notice says about a message that did not leave.
 fn unsent(message: &TypedCommand, why: &str) -> String {
     let why = why.trim_end_matches('.');
     match message.edited {
@@ -45,7 +35,6 @@ fn unsent(message: &TypedCommand, why: &str) -> String {
 }
 
 impl SunriseCoreSession {
-    /// The plugins that see messages before they are sent, and how often one was asked.
     pub fn message_listeners(&self) -> (Vec<String>, u64) {
         let listeners = self.runtime.js_host().message_listeners();
         let plugin_ids = listeners.into_iter().map(|(plugin_id, _)| plugin_id).collect();
@@ -155,7 +144,6 @@ impl SunriseCoreSession {
         }
     }
 
-    /// Without a reason, the plugin itself says why.
     fn keep_message(&self, run: u64, why: Option<&str>) {
         let Some(state) = self.outgoing.runs.lock().remove(&run) else {
             return;
@@ -206,7 +194,6 @@ mod tests {
 
     const CHANNEL: Snowflake = 200;
 
-    /// Without the worker, so that everything has happened when a call returns.
     fn session(dir: &tempfile::TempDir) -> Arc<SunriseCoreSession> {
         SunriseCoreSession::new(SunriseSessionConfig::headless(dir.path())).unwrap()
     }
@@ -261,7 +248,6 @@ mod tests {
         message
     }
 
-    /// Nobody typed these messages, so Discord cannot be asked to send them, and says so.
     const RELEASED: &str = "The text or the chat changed in the meantime. Your message was not \
                             sent and is still in the message box.";
 
@@ -318,7 +304,6 @@ mod tests {
     fn answer_late(session: &SunriseCoreSession, text: &str) {
         let script = format!("globalThis.answer({text:?})");
         session.runtime.js_host().eval_plugin_script("a", &script).unwrap();
-        // The next call runs what waited for the answer.
         let _ = session.runtime.js_host().notify_setting_change("a", "x", "1");
     }
 

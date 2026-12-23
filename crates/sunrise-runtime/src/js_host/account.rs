@@ -4,11 +4,9 @@ use sunrise_abi::{AccountAction, MarkAllRead};
 const ACTIVITY_LISTENERS: &str = "__sunrise_activity_listeners";
 
 thread_local! {
-    /// The plugin that is handling a click on this thread, until it has used that click.
     static CLICKED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Kept while a plugin handles something the user did. A click is good for one account action.
 pub(super) struct ClickPass(());
 
 impl ClickPass {

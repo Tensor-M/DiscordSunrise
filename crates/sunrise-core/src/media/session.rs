@@ -1,5 +1,3 @@
-//! The media sessions of Windows.
-
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 use sunrise_abi::{MediaAbilities, MediaCommand, MediaState, RepeatMode};
@@ -19,14 +17,11 @@ use windows::core::{Interface, Result, RuntimeType};
 
 use super::Wake;
 
-/// A player that hangs must not hang this thread with it.
 const ANSWER_TIME: Duration = Duration::from_secs(3);
 const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
 const TICKS_PER_MS: f64 = 10_000.0;
-/// 1970 in the time of Windows, which counts from 1601.
 const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
-/// Windows needs this on every thread that talks to media sessions.
 pub(super) struct Com(bool);
 
 impl Com {
@@ -77,7 +72,6 @@ impl Players {
         })
     }
 
-    /// Prefers one that plays, in case there are several.
     pub(super) fn find(&self, is_wanted: impl Fn(&str) -> bool) -> Option<Player> {
         let sessions: Vec<Session> = self
             .manager
@@ -141,7 +135,6 @@ impl Player {
         })
     }
 
-    /// None if nothing is loaded. An error means that the player is gone.
     pub(super) fn read(&self) -> Result<Option<MediaState>> {
         let playback = self.session.GetPlaybackInfo()?;
         let status = playback.PlaybackStatus()?;
@@ -170,7 +163,6 @@ impl Player {
             cover: None,
             playing: status == Status::Playing,
             position_ms: to_ms(time.Position()?.Duration.saturating_sub(start)),
-            // A player that never set the time says 1601.
             at_ms: if updated > 0 { to_ms(updated).min(now_ms) } else { now_ms },
             duration_ms: to_ms(time.EndTime()?.Duration.saturating_sub(start)),
             rate: rate.ok().filter(|rate| *rate > 0.0).unwrap_or(1.0),
@@ -206,7 +198,6 @@ impl Player {
         Some(file)
     }
 
-    /// Only for what `MediaState` says the player can do.
     pub(super) fn run(&self, command: MediaCommand) -> Result<()> {
         let session = &self.session;
         let asked = match command {

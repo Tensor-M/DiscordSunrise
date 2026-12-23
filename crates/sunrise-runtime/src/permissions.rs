@@ -7,12 +7,10 @@ use sunrise_abi::{
 
 use crate::error::RuntimeError;
 
-/// The server that someone typed on a plugin's settings page.
 #[derive(Debug, Clone, Default)]
 pub struct TypedServer(Arc<RwLock<Option<String>>>);
 
 impl TypedServer {
-    /// Anything that is not the address of a server takes the permission away.
     pub fn set(&self, url: &str) {
         let is_url = ["https://", "http://"].iter().any(|scheme| url.trim().starts_with(scheme));
         *self.0.write() = normalize_host(url).ok().filter(|_| is_url);

@@ -9,8 +9,6 @@ use super::SunriseHostBridge;
 
 const MAX_TOLD: usize = 256;
 
-/// The deleted messages that plugins have heard of. If the user deletes one, Discord removes it
-/// first and gets the event for it later. Plugins hear of each only once, whatever comes first.
 #[derive(Default)]
 pub struct ToldDeletes {
     ids: Mutex<VecDeque<Snowflake>>,
@@ -18,8 +16,6 @@ pub struct ToldDeletes {
 }
 
 impl ToldDeletes {
-    /// None if the plugins know about this message. If someone is telling them right now, this
-    /// waits until that is done, so that Discord does not go on before.
     pub(super) fn once<T>(&self, id: Snowflake, tell: impl FnOnce() -> T) -> Option<T> {
         let mut ids = self.ids.lock();
         if ids.contains(&id) {
@@ -49,7 +45,6 @@ impl ToldDeletes {
 }
 
 impl SunriseHostBridge {
-    /// Tells the plugins about a message that Discord is about to remove, like the event would.
     pub fn tell_removed_message(&self, channel_id: Snowflake, id: Snowflake) {
         let mut payload = json!({ "id": id.to_string(), "channel_id": channel_id.to_string() });
         let channel = self.shadow_store.get_channel(channel_id);
@@ -65,7 +60,6 @@ impl SunriseHostBridge {
         });
     }
 
-    /// Whether the plugins knew about the deleted message in time.
     pub fn wait_for_told_delete(&self, id: Snowflake, timeout: Duration) -> bool {
         self.told_deletes.wait_for(id, timeout)
     }

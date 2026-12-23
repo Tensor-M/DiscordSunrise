@@ -2278,7 +2278,6 @@ fn e2e_a_shortcut_runs_its_plugin_and_the_first_plugin_keeps_it() {
     use windows::Win32::Foundation::WPARAM;
     use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
 
-    // Tests that load all plugins leave QuickCSS's shortcut behind, and it is the same one.
     sunrise_gpui::keybinds::set_keybinds(Vec::new());
     let tmp = tempfile::tempdir().expect("tempdir");
     let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))

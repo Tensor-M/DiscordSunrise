@@ -347,7 +347,6 @@ impl SunriseHostBridge {
         ctx
     }
 
-    /// Fills the store first, so that plugins find everything there when they hear of the login.
     pub fn read_login_event(&self, name: &str, json: &str) {
         if let Err(err) = self.shadow_store.ingest_event(name, json) {
             tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");

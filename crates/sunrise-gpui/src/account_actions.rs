@@ -1,6 +1,3 @@
-//! Changes something on the account that is signed in, through the functions behind Discord's own
-//! switches. Discord saves it with its own login, which Sunrise never sees.
-
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::time::Duration;
@@ -34,14 +31,11 @@ pub(crate) struct AccountBindings {
 #[derive(Clone, Copy)]
 struct Bindings {
     account: AccountBindings,
-    /// Each action is off by itself if its function was not found.
     share_activity: Option<ShareActivity>,
 }
 
-/// The account that is signed in. Only good until the update it came with is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Account {
-    /// What Discord's `Arc` of the client points to. Discord's functions take their own count.
     pub client: usize,
     pub id: [u64; 2],
 }
@@ -118,9 +112,6 @@ pub(crate) fn account_bindings() -> Option<AccountBindings> {
     BINDINGS.lock().map(|bindings| bindings.account)
 }
 
-/// Runs `action` on Discord's UI thread. False if this version of Discord cannot do it.
-///
-/// Every caller has to make sure that the user asked for it with a click.
 pub fn run_account_action(action: AccountAction) -> bool {
     let can_run = BINDINGS.lock().is_some_and(|bindings| bindings.can_run(action));
     match subclassed_hwnd().filter(|_| can_run) {
@@ -143,7 +134,6 @@ fn run_or_retry(action: AccountAction, retries: u32) {
     }
 }
 
-/// The inner value is None if it is not clear which account it is for. None while Discord is busy.
 pub(crate) fn read_shares_activity() -> Option<Option<bool>> {
     let bindings = *BINDINGS.lock();
     let Some((bindings, share_activity)) = bindings.and_then(|b| Some((b, b.share_activity?)))
@@ -157,9 +147,6 @@ pub(crate) fn read_shares_activity() -> Option<Option<bool>> {
     .then_some(state)
 }
 
-/// Runs `update` with the account that is signed in, Discord's window and its App. There is no
-/// account while nobody is signed in, and while several accounts have a window. False while
-/// Discord is busy with an update of its own.
 pub(crate) fn with_account(
     bindings: AccountBindings,
     update: impl FnOnce(Option<Account>, *mut c_void, *mut c_void),

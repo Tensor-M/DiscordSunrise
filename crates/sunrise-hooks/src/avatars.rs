@@ -1,5 +1,3 @@
-//! Finds the functions that draw avatars with the dot that shows whether someone is online.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
@@ -18,15 +16,11 @@ use crate::solver::find_direct_callers_batch;
 const GPUI_TEXTS: [&[u8]; 2] = [b"{}-status-morph", b"{}-status-pulse"];
 const NODE_TEXTS: [&[u8]; 4] = [b"mh-av-hole", b"mh-av-glyph", b"mh-av-dots", b"mh-av-pulse"];
 const NATIVE_TEXT: &[u8] = b"a non-empty srcset";
-/// The profile next to a direct message.
 const PANEL_TEXTS: [&[u8]; 2] = [b"profile-avatar-face", b"nitro-preview-avatar-spin"];
-/// The profile that opens with a click on someone.
 const PROFILE_TEXT: &[u8] = b"profile-card-avatar-face";
 const GPUI_TYPE_TEXT: &[u8] = b"mana_gpui::components::avatar::Avatar";
 
-/// Stands for the tables that [`picture_tables`] finds. Not a text in Discord.
 pub(crate) const PICTURE_TABLE: &[u8] = b"a table for something that is as large as a person's picture";
-/// What counts the owners is in front of the picture.
 const RC_HEADER: usize = 0x10;
 
 pub(crate) fn texts() -> impl Iterator<Item = &'static [u8]> {
@@ -80,16 +74,12 @@ pub(crate) fn insert_avatars(pe: &PeImage, texts: &TextUsers, table: &mut Locato
     }
 }
 
-/// Discord has all of a profile twice. The function for the whole profile gives the same record to
-/// the one for the avatar and to the one for the lines with the name.
 fn solve_in_profile(pe: &PeImage, texts: &TextUsers, name: u32) -> Option<u32> {
     let callers = |rva: u32| functions_calling(pe, &[rva].into_iter().collect());
     let whole = functions_calling(pe, &callers(name));
     single(texts.functions(PROFILE_TEXT).into_iter().filter(|&avatar| !callers(avatar).is_disjoint(&whole)))
 }
 
-/// Turns an avatar of Discord's UI layer into one of GPUI. A function in between does that, and
-/// one that it calls takes over all that the description says.
 fn solve_native(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     let makes_avatar = texts.functions(GPUI_TYPE_TEXT);
     let callees = |rva: u32| -> FxHashSet<u32> {
@@ -116,8 +106,6 @@ fn solve_native(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     }))
 }
 
-/// Tables of functions for something of that size. The first function drops it, the next three are
-/// size, alignment and what it can do, where the last two are the same.
 pub(crate) fn picture_tables(pe: &PeImage) -> Vec<u32> {
     const SIZE: u64 = (PERSON_PICTURE_SIZE - RC_HEADER) as u64;
     const ALIGN: u64 = 8;
@@ -157,9 +145,6 @@ fn has_number(code: &[Instruction], number: usize) -> bool {
     })
 }
 
-/// A person's picture is made from the ID and what the store knows. Everyone who wants one calls
-/// the same function, and that calls the one that puts all of it on the heap. Returns the function
-/// that drops such a picture. Pictures that move have another table but share it.
 fn solve_person_picture(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     const ID_OFFSET: u64 = (PERSON_PICTURE_USER - RC_HEADER) as u64;
     single(texts.sites(PICTURE_TABLE).iter().filter_map(|&(site, f)| {
@@ -178,8 +163,6 @@ fn solve_person_picture(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     }))
 }
 
-/// Whether someone gets a person's picture and then calls a function that writes it where
-/// [`GPUI_AVATAR`] says, instead of a player.
 fn goes_into_avatars(pe: &PeImage, for_person: &FxHashSet<u32>) -> bool {
     const MAX_SETTER_LEN: u32 = 0xC0;
     let candidates: FxHashSet<u32> = functions_calling(pe, for_person)
@@ -197,7 +180,6 @@ fn goes_into_avatars(pe: &PeImage, for_person: &FxHashSet<u32>) -> bool {
     })
 }
 
-/// A picture is 32 bytes and comes as the third argument, so it is copied in two halves.
 fn writes_picture_at(code: &[Instruction], offset: u64) -> bool {
     const HALF: u64 = 16;
     let is_copy = |instr: &Instruction| instr.mnemonic() == Mnemonic::Movups;
@@ -212,8 +194,6 @@ fn writes_picture_at(code: &[Instruction], offset: u64) -> bool {
         && written.iter().any(|&(base, at)| at == offset && written.contains(&(base, at + HALF)))
 }
 
-/// Makes the large avatar in the profile next to a direct message. It returns the avatar and,
-/// right behind it, whether something about it is new.
 fn solve_in_panel(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     let panel = single(texts.functions_with_all(&PANEL_TEXTS).into_iter())?;
     single(functions_called_by(pe, panel).into_iter().filter(|&rva| {
@@ -240,7 +220,6 @@ fn keeps_third_argument_at(pe: &PeImage, rva: u32, offset: u64) -> bool {
     })
 }
 
-/// Whether the function has instructions for all of these places in something it was given.
 fn uses_all(pe: &PeImage, rva: u32, offsets: &[usize]) -> bool {
     let Some(f) = pe.find_function(rva) else {
         return false;

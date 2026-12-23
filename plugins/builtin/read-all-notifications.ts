@@ -20,7 +20,6 @@ const ICON = "icons/DoubleCheckmark.svg";
 const TOOLTIP = "Mark everything as read";
 const CONFIRM_TOOLTIP = "Click again to mark everything as read";
 const CONFIRM_MS = 3000;
-/** A double click by mistake must not confirm. */
 const DOUBLE_CLICK_MS = 400;
 
 let question: { canConfirm: boolean; stop: () => void } | null = null;

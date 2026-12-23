@@ -5,7 +5,6 @@ use sunrise_abi::{
 
 use super::*;
 
-/// What a plugin registers before it has started.
 #[derive(Default)]
 pub(super) struct Pending(Vec<DecoratorSpec>);
 

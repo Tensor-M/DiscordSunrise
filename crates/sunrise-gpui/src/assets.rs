@@ -436,7 +436,6 @@ unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
     }
 }
 
-/// A copy that Discord frees when it has read it.
 fn owned_cow(bytes: &[u8]) -> Option<[u64; 3]> {
     let copy = global_materializer()?.host().tracking_alloc(bytes.len(), 1);
     if copy.is_null() {

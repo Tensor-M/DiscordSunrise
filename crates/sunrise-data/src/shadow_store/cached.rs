@@ -1,9 +1,3 @@
-//! What Discord reads from its own cache only fills gaps. It is older than anything that came from
-//! the network, so it never replaces something, and never brings back what is gone.
-//!
-//! The rows can come before READY, which says which servers there still are, or long after it. So
-//! they all wait here for the next READY, and fill what is known already as well.
-
 use super::login::{self, server_field};
 use super::*;
 
@@ -11,9 +5,7 @@ use super::*;
 pub(super) struct CachedRows {
     servers: DashMap<Snowflake, GuildRecord>,
     channels: DashMap<Snowflake, ChannelRecord>,
-    /// Servers that came as a whole. The cache has nothing to add to them.
     whole: DashSet<Snowflake>,
-    /// Channels and roles that were deleted.
     deleted: DashSet<Snowflake>,
 }
 
@@ -30,7 +22,6 @@ impl CachedRows {
         self.whole.clear();
     }
 
-    /// What still waits is only of use to servers that come later.
     pub(super) fn login_is_over(&self, come_later: &DashSet<Snowflake>) {
         self.servers.retain(|id, _| come_later.contains(id));
         self.channels
@@ -61,7 +52,6 @@ impl ShadowStore {
         let Some(channel) = parse_channel(&row, None) else {
             return Ok(());
         };
-        // READY has all direct messages.
         let Some(server) = channel.guild_id else {
             return Ok(());
         };
@@ -70,7 +60,6 @@ impl ShadowStore {
         Ok(())
     }
 
-    /// For a server of which only the changes come. They are taken in after this.
     pub(super) fn fill_from_cache(&self, server: Snowflake) {
         let record = self.cached.servers.get(&server).map(|record| record.clone());
         if let Some(record) = record {
@@ -94,7 +83,6 @@ impl ShadowStore {
             }
         }
         if known.name.is_empty() {
-            // What describes the server comes as one.
             known.name = cached.name;
             known.icon = cached.icon;
             known.owner_id = cached.owner_id;

@@ -1,5 +1,3 @@
-//! Lets Sunrise change a number that Discord's code reads.
-
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -13,11 +11,8 @@ struct Number {
     float: AtomicU32,
 }
 
-/// A number of Sunrise's that some of Discord's instructions read instead of their own. They read
-/// their own again once this is dropped.
 pub struct SharedNumber {
     number: *const Number,
-    /// Where each instruction keeps the distance to its number, and the one it had.
     sites: Vec<(usize, i32)>,
 }
 
@@ -25,11 +20,6 @@ unsafe impl Send for SharedNumber {}
 unsafe impl Sync for SharedNumber {}
 
 impl SharedNumber {
-    /// `floats` and `doubles` are where instructions keep the distance to the number they read,
-    /// as their last four bytes. Nothing is changed unless all of them read `now`.
-    ///
-    /// # Safety
-    /// The places have to be in code that is loaded.
     pub unsafe fn install(floats: &[usize], doubles: &[usize], now: f32) -> Result<Self, HooksError> {
         let own_number = |site: usize| {
             let distance = unsafe { std::ptr::read_unaligned(site as *const i32) };
@@ -88,7 +78,6 @@ impl Drop for SharedNumber {
         for &(site, own) in &self.sites {
             let _ = unsafe { write_protected_code(site, &own.to_le_bytes()) };
         }
-        // The page stays. Discord may be in the middle of reading it.
     }
 }
 
@@ -101,7 +90,6 @@ mod tests {
     const DOUBLE_AT: usize = 0x48;
     const DOUBLE_CODE_AT: usize = 0x20;
 
-    /// `movss xmm0, [number]; ret` and `movsd xmm0, [number]; ret`, and where they keep the distance.
     fn code(number: f32) -> (ExecutableSlab, usize, usize) {
         let mut bytes = [0xCC_u8; 0x50];
         let mut load = |at: usize, prefix: u8, target: usize| {

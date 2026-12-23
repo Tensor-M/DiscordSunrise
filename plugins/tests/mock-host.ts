@@ -107,7 +107,6 @@ export interface MockHostState {
   logs: { level: string; message: string }[];
 
   restResponder?: (req: RestRequest) => RestResponse;
-  /** Can also throw, like a request that fails. */
   fetchResponder?: (url: string, options: any) => FetchResponse | Promise<FetchResponse>;
 }
 

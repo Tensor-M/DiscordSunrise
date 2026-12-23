@@ -1,9 +1,3 @@
-//! Keeps deleted messages on screen.
-//!
-//! Discord deletes them as always: nothing of them stays in its state, its cache on the disk or its
-//! unread counts. They are only put back into the list of messages that the rows of a chat are made
-//! from, and only while those rows are being made. So Discord draws them like any other message.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -29,10 +23,8 @@ const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WINDOW: usize = 1 << 16;
 const MAX_KNOWN_TIMELINES: usize = 64;
 const ALARM_MS: u64 = 250;
-/// Rust's `Arc` counts its strong and its weak references in front of the value.
 const ARC_HEADER: usize = 16;
 const ENTRY_SIZE: usize = 16;
-/// The message actions that copy the ID and the link. The others need the server.
 const COPY_ACTIONS: [u8; 2] = [5, 6];
 
 type FnTimelineRows = unsafe extern "C" fn(
@@ -61,7 +53,6 @@ static ORIG_MESSAGE_ACTION: AtomicUsize = AtomicUsize::new(0);
 static LAYOUT: RwLock<Option<Layout>> = RwLock::new(None);
 static KEPT: Mutex<Option<KeptMessages>> = Mutex::new(None);
 static HAS_NOTHING_BETWEEN: RwLock<Option<GapCheck>> = RwLock::new(None);
-/// Grows with every change, so that each open chat can tell whether it has seen the latest one.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 static KNOWN_TIMELINES: Mutex<Option<FxHashMap<usize, Known>>> = Mutex::new(None);
 static ON_SHOWN_CHANGE: RwLock<Option<fn()>> = RwLock::new(None);
@@ -73,9 +64,7 @@ thread_local! {
 
 #[derive(Clone, Copy)]
 struct Layout {
-    /// In the timeline: which channel it shows.
     channel: usize,
-    /// In the `Arc`, header included.
     message_id: usize,
     arc_size: usize,
     drop_message: FnDropMessage,
@@ -83,22 +72,18 @@ struct Layout {
     row: Option<RowLayout>,
 }
 
-/// In the `Arc` of a row.
 #[derive(Clone, Copy)]
 struct RowLayout {
     id: usize,
-    /// Its `Arc<Message>`.
     message: usize,
 }
 
 #[derive(Clone, Copy)]
 struct Clock {
     now: FnNow,
-    /// In the timeline: when Discord wants to update it.
     due: usize,
 }
 
-/// Discord's `Arc<Message>`.
 struct MessageArc {
     message: NonNull<u8>,
     drop_message: FnDropMessage,
@@ -107,7 +92,6 @@ struct MessageArc {
 unsafe impl Send for MessageArc {}
 
 impl MessageArc {
-    /// None if Discord does not read `json` as the message with this `id`.
     fn from_json(layout: Layout, id: Snowflake, json: &str) -> Option<Self> {
         let allocator = global_allocator()?;
         let message = allocator.alloc(layout.arc_size, 8).ok()?;
@@ -126,8 +110,6 @@ impl MessageArc {
         }
     }
 
-    /// The message as Discord last had it, with its reactions and whatever else came after the
-    /// text. `rows` are the rows that the chat had until now.
     unsafe fn from_rows(layout: Layout, rows: &[usize], id: Snowflake) -> Option<Self> {
         let row_layout = layout.row?;
         rows.iter().find_map(|row| unsafe {
@@ -168,14 +150,12 @@ impl Drop for MessageArc {
 struct Kept {
     owner: String,
     json: Arc<str>,
-    /// Made when the message is shown for the first time.
     message: Option<MessageArc>,
 }
 
 #[derive(Default)]
 struct KeptMessages {
     channels: FxHashMap<Snowflake, BTreeMap<Snowflake, Kept>>,
-    /// The channel and the ID of each message, in the order they were deleted.
     order: VecDeque<(Snowflake, Snowflake)>,
     bytes: usize,
 }
@@ -230,8 +210,6 @@ impl KeptMessages {
     }
 }
 
-/// `has_nothing_between(channel, a, b)` says whether no other message that still exists is known
-/// between the messages `a` and `b`.
 pub fn install_kept_messages(
     module_base: usize,
     locators: &LocatorTable,
@@ -243,7 +221,6 @@ pub fn install_kept_messages(
     layout.is_some()
 }
 
-/// `callback` runs when an open chat was updated because a message was kept or forgotten.
 pub fn set_shown_change_callback(callback: fn()) {
     *ON_SHOWN_CHANGE.write() = Some(callback);
 }
@@ -280,8 +257,6 @@ pub fn can_keep_messages() -> bool {
         && ORIG_MESSAGE_SLICES.load(Ordering::Acquire) != 0
 }
 
-/// Shows the message in its channel although Discord does not have it any more. `json` is what
-/// Discord got for it.
 pub fn keep_message(owner: &str, channel_id: Snowflake, id: Snowflake, json: Arc<str>) {
     let kept = Kept {
         owner: owner.to_owned(),
@@ -294,7 +269,6 @@ pub fn keep_message(owner: &str, channel_id: Snowflake, id: Snowflake, json: Arc
     CHANGES.fetch_add(1, Ordering::Release);
 }
 
-/// Lets go of one message, or of all that `owner` keeps. Returns their IDs.
 pub fn forget_kept_messages(owner: &str, id: Option<Snowflake>) -> Vec<Snowflake> {
     let forgotten = KEPT
         .lock()
@@ -313,12 +287,10 @@ pub fn is_message_kept(id: Snowflake) -> bool {
         .is_some_and(|kept| kept.find(id).is_some())
 }
 
-/// The kept messages of a chat while its rows are being made.
 struct Shown {
     channel_id: Snowflake,
     message_id_off: usize,
     messages: Vec<(Snowflake, MessageArc)>,
-    /// What Discord goes through instead of its own list.
     entries: Vec<[usize; 2]>,
 }
 
@@ -396,7 +368,6 @@ pub fn install_message_slices_orig(orig: usize) {
     ORIG_MESSAGE_SLICES.store(orig, Ordering::Release);
 }
 
-/// The first list that making the rows asks for is the one of the channel's messages.
 unsafe extern "C" fn message_slices_detour(
     slices: *mut [usize; 4],
     messages: *const c_void,
@@ -417,8 +388,6 @@ unsafe extern "C" fn message_slices_detour(
 }
 
 impl Shown {
-    /// `slices` is where the two parts of a ring buffer start and end. An entry is an
-    /// `Arc<Message>` and a flag that is set while the server does not know the message.
     unsafe fn add_to(&mut self, slices: [usize; 4]) -> Option<[usize; 4]> {
         let [start, end, more, more_end] = slices;
         let mut window: Vec<[usize; 2]> = Vec::new();
@@ -463,9 +432,6 @@ enum Place {
     Kept(usize),
 }
 
-/// Where the `kept` messages belong in the `window` that Discord shows of a channel. The window has
-/// each message's ID and whether the server knows it. None of Discord's messages is ever moved or
-/// left out. None if there is nothing to add, or if the window is not in the expected order.
 fn place_kept(
     window: &[(Snowflake, bool)],
     kept: &[Snowflake],
@@ -491,7 +457,6 @@ fn place_kept(
         .filter(|(_, id)| is_shown(**id))
         .peekable();
     kept.peek()?;
-    // What is still being sent stays at the end.
     let sent_end = window
         .iter()
         .rposition(|(_, is_sent)| *is_sent)
@@ -517,8 +482,6 @@ pub fn install_timeline_update_orig(orig: usize) {
     ORIG_TIMELINE_UPDATE.store(orig, Ordering::Release);
 }
 
-/// Discord makes the rows of a chat again when one of its messages changed. A message that is now
-/// kept or forgotten counts as well.
 unsafe extern "C" fn timeline_update_detour(
     timeline: *mut c_void,
     client: *const c_void,
@@ -539,25 +502,19 @@ unsafe extern "C" fn timeline_update_detour(
     answer
 }
 
-/// What Sunrise knows about a chat that is open.
 #[derive(Default)]
 struct Known {
     changes: u64,
     alarm: Option<Alarm>,
 }
 
-/// A chat tells Discord when it wants to be updated even if nothing happens. While it shows kept
-/// messages, that is soon, or a message that is forgotten would stay until something happens.
 struct Alarm {
     sunrises: Due,
     discords: Due,
 }
 
-/// Whether there is a time, and which, in milliseconds.
 type Due = [u64; 2];
 
-/// Puts back when Discord itself wants to update the chat. Returns whether a message was kept or
-/// forgotten since the last time.
 unsafe fn before_update(timeline: *mut c_void) -> bool {
     let latest = CHANGES.load(Ordering::Acquire);
     if latest == 0 {
@@ -622,7 +579,6 @@ pub fn install_message_action_orig(orig: usize) {
     ORIG_MESSAGE_ACTION.store(orig, Ordering::Release);
 }
 
-/// The server would refuse a reply to a message that is gone, or a change to it.
 unsafe extern "C" fn message_action_detour(
     chat: *const c_void,
     action: u8,
@@ -641,7 +597,6 @@ unsafe extern "C" fn message_action_detour(
 mod tests {
     use super::*;
 
-    /// The order in which a window is drawn. `live` are all messages that still exist.
     fn drawn(window: &[(u64, bool)], kept: &[u64], live: &[u64]) -> Option<Vec<u64>> {
         let has_nothing_between = |a: u64, b: u64| !live.iter().any(|id| *id > a && *id < b);
         let places = place_kept(window, kept, has_nothing_between)?;
@@ -734,7 +689,6 @@ mod tests {
         unsafe { test_dealloc((*message).as_ptr(), TEST_LAYOUT.arc_size, 8) }
     }
 
-    /// The JSON of a test message is just its ID.
     unsafe extern "C" fn read_test_message(
         message: *mut u8,
         json: *const u8,
@@ -774,7 +728,6 @@ mod tests {
             .collect()
     }
 
-    /// Stands in for the function that makes the rows. Its first list is the channel's messages.
     unsafe extern "C" fn test_rows(
         rows: *mut c_void,
         _timeline: *const u8,
@@ -795,7 +748,6 @@ mod tests {
         77
     }
 
-    /// The client of the test is only its time.
     unsafe extern "C" fn test_now(client: *const c_void) -> u64 {
         unsafe { client.cast::<u64>().read() }
     }
@@ -860,7 +812,6 @@ mod tests {
             .iter()
             .map(|message| [message.message.as_ptr() as usize, 0])
             .collect();
-        // The chat had a row for each of these when message 30 was deleted.
         let last_seen = MessageArc::from_json(TEST_LAYOUT, 30, "30").unwrap();
         let old_rows = [
             [0, 29, last_seen.message.as_ptr() as usize],

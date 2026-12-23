@@ -1,6 +1,3 @@
-//! The hooks on READY and READY_SUPPLEMENTAL only read. Discord gets exactly what it would get
-//! without them.
-
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -63,7 +60,6 @@ fn dispatch(name: &str, json: *const u8, len: usize) {
     assert_eq!(phase, DispatchPhase::AfterOrig);
 }
 
-/// Discord's function for READY. It gives the text to the other function in some cases.
 unsafe extern "C" fn discords_ready(
     out: *mut c_void,
     state: *mut c_void,
@@ -106,7 +102,6 @@ fn login_events_are_read_once_and_discord_always_gets_them() {
     assert_eq!(seen(), [r#"read READY {"user":{}}"#, called, r#"dispatch {"user":{}}"#]);
     PASSES_ON.store(false, Ordering::Relaxed);
 
-    // Without the hook above, READY may come this way. It is still no event for plugins.
     dispatch("READY", ptr, len);
     assert_eq!(seen(), [r#"read READY {"user":{}}"#, r#"dispatch {"user":{}}"#]);
 

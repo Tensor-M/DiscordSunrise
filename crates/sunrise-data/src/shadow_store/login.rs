@@ -1,15 +1,9 @@
-//! What the store takes from READY and READY_SUPPLEMENTAL, and from servers that come later.
-//!
-//! READY also has the user's sessions, keys and email address. Only the fields listed here are
-//! read. Everything else is skipped, and is never kept, not even for a moment.
-
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Map;
 use std::fmt;
 
 use super::*;
 
-/// Decides about a field by its name.
 type IsWanted = fn(&str) -> bool;
 
 fn is_login_field(name: &str) -> bool {
@@ -39,12 +33,10 @@ fn is_user_field(name: &str) -> bool {
     )
 }
 
-/// What the user's own devices show to others. Not the ids of the sessions.
 fn is_session_field(name: &str) -> bool {
     matches!(name, "status" | "client_info" | "activities")
 }
 
-/// Leaves out what makes servers big and is not in the store.
 fn is_server_field(name: &str) -> bool {
     !matches!(
         name,
@@ -52,7 +44,6 @@ fn is_server_field(name: &str) -> bool {
     )
 }
 
-/// Most of what READY consists of is about channels, and most of that is who may do what in them.
 fn is_channel_field(name: &str) -> bool {
     matches!(
         name,
@@ -69,7 +60,6 @@ fn is_channel_field(name: &str) -> bool {
     )
 }
 
-/// An object of which only some fields are read.
 struct Fields(IsWanted);
 
 impl<'de> DeserializeSeed<'de> for Fields {
@@ -114,7 +104,6 @@ impl<'de> Visitor<'de> for Fields {
     }
 }
 
-/// A list of such objects.
 struct List(IsWanted);
 
 impl<'de> DeserializeSeed<'de> for List {
@@ -157,7 +146,6 @@ pub(super) fn read_channel_fields(json: &str) -> Result<Value, DataError> {
     read_fields(json, is_channel_field)
 }
 
-/// The error says only where it is, because serde may repeat a value in it.
 fn read_fields(json: &str, is_wanted: IsWanted) -> Result<Value, DataError> {
     let mut deserializer = serde_json::Deserializer::from_str(json);
     Fields(is_wanted)
@@ -176,8 +164,6 @@ fn id_of(data: &Value) -> Option<Snowflake> {
     data.get("id").and_then(parse_snowflake_value)
 }
 
-/// What describes a server is in `properties` when Discord sends it, and in the server itself in
-/// GUILD_UPDATE.
 pub(super) fn server_field<'a>(server: &'a Value, name: &str) -> Option<&'a Value> {
     let properties = server.get("properties").and_then(|properties| properties.get(name));
     properties.or_else(|| server.get(name))
@@ -204,7 +190,6 @@ pub(super) fn unknown_server(id: Snowflake) -> GuildRecord {
     }
 }
 
-/// The network has a list of roles.
 pub(super) fn roles_of(server: &Value, id: Snowflake) -> BTreeMap<Snowflake, RoleRecord> {
     let roles = match server.get("roles") {
         Some(Value::Array(roles)) => roles.iter().collect(),
@@ -216,8 +201,6 @@ pub(super) fn roles_of(server: &Value, id: Snowflake) -> BTreeMap<Snowflake, Rol
 }
 
 impl ShadowStore {
-    /// Discord also gets READY when it has to log in again. Then the store already knows a lot,
-    /// and what is not in READY any more is gone.
     pub(super) fn handle_ready(&self, data: &Value) {
         if let Some(user) = data.get("user").and_then(parse_user) {
             let before = self.current_user_id.swap(user.id, Ordering::AcqRel);
@@ -266,7 +249,6 @@ impl ShadowStore {
         self.recalculate_hydration();
     }
 
-    /// Both can be in the same server and see different channels there.
     fn forget_other_account(&self) {
         self.guilds.clear();
         self.channels.clear();
@@ -276,14 +258,12 @@ impl ShadowStore {
     }
 
     fn forget_old_servers(&self, data: &Value) {
-        // READY_SUPPLEMENTAL has all of these again.
         self.voice_states.clear();
         self.presences.clear();
         self.unavailable_guilds.clear();
         if !data.get("guilds").is_some_and(Value::is_array) {
             return;
         }
-        // Of these the store keeps the channels, because they do not all come again.
         let mut keeps_channels = HashSet::new();
         let mut listed = HashSet::new();
         for server in list(data, "guilds") {
@@ -315,7 +295,6 @@ impl ShadowStore {
         self.recalculate_hydration();
     }
 
-    /// One list of members for each server, in the same order as the servers.
     fn handle_merged_members(&self, data: &Value) {
         for (server, members) in list(data, "guilds").zip(list(data, "merged_members")) {
             let (Some(id), Some(members)) = (id_of(server), members.as_array()) else {
@@ -357,7 +336,6 @@ impl ShadowStore {
         }
         let entries = read_state.get("entries").unwrap_or(read_state).as_array();
         for entry in entries.into_iter().flatten() {
-            // Entries with a type are not about channels, but about events or the inbox.
             let kind = entry.get("read_state_type").and_then(Value::as_u64);
             if kind.unwrap_or(0) == 0 {
                 if let Some(record) = parse_read_state(entry) {
@@ -367,7 +345,6 @@ impl ShadowStore {
         }
     }
 
-    /// Also for GUILD_CREATE and INITIAL_GUILD.
     pub(super) fn handle_server(&self, id: Snowflake, server: &Value) {
         if has_only_changes(server) {
             self.handle_server_changes(id, server);
@@ -377,7 +354,6 @@ impl ShadowStore {
         }
     }
 
-    /// Discord told the server which version it knows, so only what is new comes.
     fn handle_server_changes(&self, id: Snowflake, server: &Value) {
         let nothing = Value::Null;
         let changes = server.get("partial_updates").unwrap_or(&nothing);
@@ -409,7 +385,6 @@ impl ShadowStore {
         }
     }
 
-    /// What Discord hears from servers that the user is not looking at.
     pub(super) fn handle_passive_update(&self, data: &Value) {
         let Some(server) = data.get("guild_id").and_then(parse_snowflake_value) else {
             return;
@@ -434,7 +409,6 @@ impl ShadowStore {
         }
     }
 
-    /// Calls in direct messages have no server that lists who is in them.
     pub(super) fn handle_call_create(&self, data: &Value) {
         for state in list(data, "voice_states") {
             self.take_voice_state(state, None);
@@ -442,7 +416,6 @@ impl ShadowStore {
     }
 }
 
-/// Takes over the fields that are there and leaves the others as they are.
 pub(super) fn update_server(record: &mut GuildRecord, server: &Value) {
     if let Some(name) = server_field(server, "name").and_then(Value::as_str) {
         record.name = name.to_owned();

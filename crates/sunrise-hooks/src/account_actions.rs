@@ -1,5 +1,3 @@
-//! Finds how Discord's own switches change something on the account that is signed in.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rayon::prelude::*;
@@ -48,7 +46,6 @@ pub(crate) fn add_account_locators(pe: &PeImage, table: &mut LocatorTable) {
     share_activity::add_locators(pe, table);
 }
 
-/// Whether Sunrise can reach the account that is signed in.
 pub(crate) fn has_account(table: &LocatorTable, caps: SunriseCaps) -> bool {
     [
         RVA_ACCOUNTS,
@@ -97,7 +94,6 @@ pub(crate) fn calls(code: &[Instruction]) -> impl Iterator<Item = u32> + '_ {
     code.iter().filter_map(call_target)
 }
 
-/// The base and the offset in `cmp qword [base + offset], 0`.
 fn zero_check(instr: &Instruction) -> Option<(Register, u64)> {
     (instr.mnemonic() == Mnemonic::Cmp
         && instr.op0_kind() == OpKind::Memory
@@ -137,11 +133,8 @@ fn solve_accounts(pe: &PeImage) -> Option<Accounts> {
     })
 }
 
-/// Reads the offsets from the function that takes an account and returns both parts of its id.
 fn solve_account_id(pe: &PeImage) -> Option<(u32, usize, usize)> {
-    // push rsi; sub rsp, 0x20; mov rsi, [rcx + id]; add rcx, client; call generation
     const START: [u8; 8] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x71];
-    // mov rdx, rax; mov rax, rsi; add rsp, 0x20; pop rsi; ret
     const END: [u8; 12] = [
         0x48, 0x89, 0xC2, 0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3,
     ];

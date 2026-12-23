@@ -55,23 +55,13 @@ export interface VNodeStyle {
   maxWidth?: number;
   max_height?: number;
   maxHeight?: number;
-  /** "ellipsis" keeps a text on one line and cuts it where the room ends. */
   overflow?: string;
   cursor?: string;
-  /**
-   * Only there while the pointer is over the closest element around it that has a `hover` style.
-   * With `false` it is only there while the pointer is not.
-   */
   showOnHover?: boolean;
   hover?: VNodeStyle;
   focus?: VNodeStyle;
   motion?: MotionPreset;
-  /**
-   * For the outermost element of `gui.append` and `gui.prepend`: it is hidden while the element it
-   * is added to is narrower than this. The selector has to name one element, without `*`.
-   */
   hideBelow?: number;
-  /** For `ui.icon`: how it moves once when the pointer gets on the button around it. */
   hoverMotion?: HoverMotion;
 }
 
@@ -618,17 +608,11 @@ export interface SpinnerProps {
   className?: string;
 }
 
-/** All times are in milliseconds. */
 export interface ClockProps {
-  /** What it shows now, or showed at `at`. */
   from: number;
-  /** Where it stops. It counts down if this is less than `from`, and has no end without it. */
   to?: number | null;
-  /** Whether the time moves. Default: true. */
   running?: boolean;
-  /** 2 is twice as fast. */
   rate?: number;
-  /** When it showed `from`, as in `Date.now()`. Default: now. */
   at?: number;
   id?: NodeId;
   key?: string;
@@ -639,9 +623,7 @@ export interface ClockProps {
 }
 
 export interface TimeBarProps extends ClockProps {
-  /** The time at which the bar is full. Default: the larger one of `from` and `to`. */
   length?: number;
-  /** Lets the user drag the bar. Gets the time where they let go. */
   onSeek?: HandlerId | ((ms: number) => void);
 }
 
@@ -695,7 +677,6 @@ export interface SliderProps {
   max: number;
   step?: number;
   onChange?: HandlerId | ((event: UiEvent) => void);
-  /** A `height` below 12 makes it a thin bar. */
   style?: VNodeStyle;
   classes?: string[];
   className?: string;
@@ -935,7 +916,6 @@ export const ui = {
       },
     );
   },
-  /** A time like `3:07` that counts by itself. */
   clock(props: ClockProps): VNode {
     return makeNode(
       { Clock: clockSpec(props) },
@@ -949,7 +929,6 @@ export const ui = {
       },
     );
   },
-  /** A bar that fills by itself while the time passes. */
   timeBar(props: TimeBarProps): VNode {
     const clock = clockSpec(props);
     const { onSeek } = props;

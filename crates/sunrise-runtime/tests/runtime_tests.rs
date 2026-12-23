@@ -668,10 +668,8 @@ impl sunrise_abi::PluginNotifier for TestBridge {
 
 struct StubFetcher;
 
-/// Requests to `/held/`, which wait until the test answers them.
 static HELD: Mutex<Vec<FetchDone>> = Mutex::new(Vec::new());
 
-/// Answers from another thread.
 impl ExternalFetchHandler for StubFetcher {
     fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
         if url.contains("/held/") {
@@ -980,7 +978,6 @@ fn a_raised_volume_limit_goes_back_with_its_plugin() {
     runtime.dispatch_ui_event("volume-js", 7, changed).expect("changed boosts");
     assert_eq!(saved("boosts").as_deref(), Some(r#"{"people":{"42":250.0},"streams":{}}"#));
 
-    // The plugin itself never puts it back.
     bridge.volume_calls.lock().clear();
     runtime
         .js_host()
@@ -2790,7 +2787,6 @@ fn load_waiting(runtime: &SunriseRuntime, hosts: &[&str], start: &str) {
         .expect("load");
 }
 
-/// Hands over answers like the session's worker does, until `is_done`.
 fn answer_until(runtime: &SunriseRuntime, is_done: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_done() {
@@ -2868,7 +2864,6 @@ fn a_plugin_that_waits_does_not_hold_up_anything() {
     }
     answer_until(&runtime, || read("answers") == "7");
 
-    // Answers for a plugin that is gone have nowhere to go.
     load_waiting(&runtime, &["example.com"], r#"ctx.fetch("https://example.com/late");"#);
     runtime.unload_plugin("waiting").unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -2943,7 +2938,6 @@ fn plugins_read_loaded_messages_and_hear_about_new_ones() {
 fn everything_is_only_marked_as_read_once_for_a_real_click() {
     let (runtime, bridge) =
         load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
-    // What a click on something else sends.
     runtime.dispatch_ui_event("account-js", 2, UiEvent::Dismiss).expect("dismiss");
     assert!(bridge.read_requests.lock().is_empty());
 

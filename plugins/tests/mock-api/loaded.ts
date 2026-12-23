@@ -27,12 +27,10 @@ export function createMockLoaded() {
   return {
     raw,
     messages,
-    /** The messages that stay on screen although they are deleted. */
     kept,
     get listening() {
       return handlers.size;
     },
-    /** Discord loads `page`. Messages it had already are replaced. */
     load(page: LoadedMessage[]) {
       for (const message of page) {
         const at = messages.findIndex(({ id }) => id === message.id);

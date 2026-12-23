@@ -3,7 +3,6 @@ use serde_json::Value;
 
 const MAX_EXACT: u64 = (1 << 53) - 1;
 
-/// JSON for a plugin. JavaScript would round the larger IDs, so they are text.
 pub(super) fn to_exact_json<T: Serialize>(value: &T) -> serde_json::Result<String> {
     let mut value = serde_json::to_value(value)?;
     keep_exact(&mut value);

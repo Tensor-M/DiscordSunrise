@@ -1,5 +1,3 @@
-//! Finds "Share my activity": how the switch in Discord's activity panel reads and changes it.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rayon::prelude::*;
@@ -19,20 +17,17 @@ const SHARE_SETTING: &[u8] = b"status.show_current_game";
 const SHARE_CLOSURE_SIZE: u64 = 0x20;
 const FUTURE_SIZE: u64 = 0x10;
 const MAX_CALLS_AFTER_SWITCH: usize = 24;
-/// The lock in front of what Discord knows about an account.
 const LOCK_SIZE: usize = 0x10;
 const CHUNK: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShareActivity {
     switch: u32,
-    /// Changes any of the user's settings.
     set_setting: u32,
     read: u32,
     drop: u32,
     is_on: u32,
     settings_off: usize,
-    /// Takes over the settings that Discord's server sends, for whatever reason it does.
     apply: u32,
     loaded_off: usize,
     session_off: usize,
@@ -107,7 +102,6 @@ fn solve(pe: &PeImage) -> Option<ShareActivity> {
     })
 }
 
-/// Before it replaces the settings, it notes that they are no longer Discord's defaults.
 fn solve_apply(pe: &PeImage, settings_off: usize) -> Option<(u32, usize)> {
     let settings = settings_off.checked_sub(LOCK_SIZE)? as u32;
     let functions = functions_with_offset(pe, settings, |before| {
@@ -135,28 +129,25 @@ fn solve_apply(pe: &PeImage, settings_off: usize) -> Option<(u32, usize)> {
     }))
 }
 
-/// Locks what Discord knows about the account of a client, for reading.
 fn reads_account_data(pe: &PeImage, rva: u32) -> bool {
     matches!(
         pe.slice_rva(rva, 15),
         Some([
-            0x48, 0x8B, 0x02, // mov rax, [rdx]
-            0x48, 0x8B, 0x90, _, _, _, _, // mov rdx, [rax + data]
-            0x48, 0x83, 0xC2, 0x10, // add rdx, 0x10
+            0x48, 0x8B, 0x02,
+            0x48, 0x8B, 0x90, _, _, _, _,
+            0x48, 0x83, 0xC2, 0x10,
             0xE9,
         ])
     )
 }
 
-/// Where the status settings and the switch in them are, read from the function that takes the
-/// user's settings and answers whether it is on. It is on unless it was turned off.
 fn setting_field(pe: &PeImage, rva: u32) -> Option<(u32, u32)> {
     let [
-        0x83, 0xB9, g0, g1, g2, g3, 0x02, // cmp dword [rcx + group], 2
-        0x0F, 0x94, 0xC2, // sete dl
-        0x80, 0xB9, f0, f1, f2, f3, 0x00, // cmp byte [rcx + field], 0
-        0x0F, 0x95, 0xC0, // setne al
-        0x08, 0xD0, // or al, dl
+        0x83, 0xB9, g0, g1, g2, g3, 0x02,
+        0x0F, 0x94, 0xC2,
+        0x80, 0xB9, f0, f1, f2, f3, 0x00,
+        0x0F, 0x95, 0xC0,
+        0x08, 0xD0,
         0xC3,
     ] = *pe.slice_rva(rva, 23)?
     else {
@@ -168,7 +159,6 @@ fn setting_field(pe: &PeImage, rva: u32) -> Option<(u32, u32)> {
     ))
 }
 
-/// Discord loads this right before it adds where the account's data is.
 fn settings_offset(before_call: &[Instruction]) -> Option<usize> {
     let [.., load, add] = before_call else {
         return None;
@@ -182,7 +172,6 @@ fn settings_offset(before_call: &[Instruction]) -> Option<usize> {
         .then(|| load.immediate32() as usize)
 }
 
-/// Whether what changes the setting writes the same field.
 fn writes_field(pe: &PeImage, set_setting: u32, (group, field): (u32, u32)) -> bool {
     let is_at = |instr: &Instruction, offset: u32| {
         instr.op0_kind() == OpKind::Memory && instr.memory_displacement64() == u64::from(offset)
@@ -205,7 +194,6 @@ fn writes_field(pe: &PeImage, set_setting: u32, (group, field): (u32, u32)) -> b
         })
 }
 
-/// A trait object starts with how to drop it, its size and its alignment.
 fn vtable_functions<const N: usize>(pe: &PeImage, vtable: u32, size: u64) -> Option<[u32; N]> {
     let word = |at: u32| pe.read_u64_rva(vtable + at * 8);
     let is_vtable = vtable % 8 == 0 && word(1)? == size && word(2)? == 8;
@@ -224,8 +212,6 @@ fn rdata_leas(pe: &PeImage, rva: u32) -> Vec<u32> {
         .collect()
 }
 
-/// What runs when the switch is flipped, and what that calls to change the setting. None unless
-/// the setting has the right name.
 fn solve_switch(pe: &PeImage, popout: &[Instruction]) -> Option<(u32, u32)> {
     let switch = popout.iter().position(|instr| {
         rdata_lea(pe, instr).and_then(|rva| pe.slice_rva(rva, SHARE_SWITCH.len()))
@@ -242,7 +228,6 @@ fn solve_switch(pe: &PeImage, popout: &[Instruction]) -> Option<(u32, u32)> {
     )
 }
 
-/// The closure holds the client, both parts of the account id, and whether the status changes too.
 fn share_switch_setter(pe: &PeImage, rva: u32) -> Option<u32> {
     let code = code_at(pe, rva);
     let reads: Vec<(u64, usize)> = code
@@ -280,15 +265,14 @@ fn share_setter(pe: &PeImage, poll: u32) -> Option<u32> {
     })
 }
 
-/// Discord names a setting with a list of lengths and a list of where the names are.
 fn setting_name(pe: &PeImage, names: u32, setting: u8) -> Option<&[u8]> {
     let [
-        0x0F, 0xB6, 0xC1, // movzx eax, cl
-        0x48, 0x8D, 0x0D, l0, l1, l2, l3, // lea rcx, [lengths]
-        0x0F, 0xB6, 0x14, 0x08, // movzx edx, byte [rax + rcx]
-        0x48, 0x8D, 0x0D, p0, p1, p2, p3, // lea rcx, [places]
-        0x48, 0x63, 0x04, 0x81, // movsxd rax, dword [rcx + rax * 4]
-        0x48, 0x01, 0xC8, // add rax, rcx
+        0x0F, 0xB6, 0xC1,
+        0x48, 0x8D, 0x0D, l0, l1, l2, l3,
+        0x0F, 0xB6, 0x14, 0x08,
+        0x48, 0x8D, 0x0D, p0, p1, p2, p3,
+        0x48, 0x63, 0x04, 0x81,
+        0x48, 0x01, 0xC8,
         0xC3,
     ] = *pe.slice_rva(names, 29)?
     else {
@@ -304,7 +288,6 @@ fn setting_name(pe: &PeImage, names: u32, setting: u8) -> Option<&[u8]> {
     pe.slice_rva(places.wrapping_add(place), len.into())
 }
 
-/// Functions with an instruction that ends in this offset. `is_wanted` gets the bytes before it.
 fn functions_with_offset(
     pe: &PeImage,
     offset: u32,
@@ -329,8 +312,6 @@ fn functions_with_offset(
         .collect()
 }
 
-/// READY brings the settings as well, but does not note it there. So before Discord looks at that
-/// note, it checks whether there is a session, which READY starts.
 fn solve_session(pe: &PeImage, loaded_off: usize) -> Option<usize> {
     let loaded = loaded_off.checked_sub(LOCK_SIZE)? as u32;
     let session = single(

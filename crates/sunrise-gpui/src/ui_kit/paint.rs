@@ -101,10 +101,8 @@ struct Scope {
     disabled: bool,
     /// Something further out changes its look when the pointer is on this element.
     inside_hover_style: bool,
-    /// Whether the pointer is over the closest element around it with a hover style.
     is_under_pointer: bool,
     text_color: Option<Rgba>,
-    /// For icons that move: whether the pointer is on the button around them, and their colour.
     button: Option<(bool, Option<Rgba>)>,
     /// The closest element around it that crops what does not fit.
     clip: Option<Rc<str>>,
@@ -144,7 +142,6 @@ impl Resolver<'_> {
             clip: outer.clip.clone(),
         };
         if node.style.hover.is_some() {
-            // A drag goes on when the pointer leaves the element.
             scope.is_under_pointer = [&self.hovered, &self.dragged]
                 .into_iter()
                 .flatten()
@@ -239,7 +236,6 @@ impl Resolver<'_> {
         {
             let (is_over, button_color) = scope.button.unwrap_or_default();
             *path = resolve_rotated_svg_asset(path, self.swing(&node.id, is_over));
-            // Discord's icons change their colour at once, only the background fades.
             *color = color.take().or(button_color.map(solid));
         }
         if let UiContent::Svg { color, .. } = &mut node.content {
@@ -258,7 +254,6 @@ impl Resolver<'_> {
         node
     }
 
-    /// Once each time the pointer gets on the button. The icon is upright as soon as it leaves.
     fn swing(&self, id: &str, is_over: bool) -> i16 {
         if !is_over {
             return 0;
@@ -857,7 +852,6 @@ impl Resolver<'_> {
     }
 }
 
-/// `heights` are those of the whole control and of the rail in its middle.
 fn slider_rail(
     heights: (f32, f32),
     ratio: f32,
@@ -880,7 +874,6 @@ fn slider_rail(
         }))
 }
 
-/// The rail is as wide as the element, but the thumb's centre stays inside it.
 fn slider_thumb(control_h: f32, thumb_d: f32, ratio: f32, bubble: Option<String>) -> RetainedNode {
     let on_thumb = |mut s: UiStyle| {
         s.taffy.position = Some(PositionValue::Absolute);

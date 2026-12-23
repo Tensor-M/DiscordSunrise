@@ -10,7 +10,6 @@ const MESSAGE = "400000000000000009";
 describe("PlatformIndicators", () => {
   let host: ReturnType<typeof createMockHost>;
 
-  /** Which icon in which color, and the tooltips. */
   const icons = (element: string) => {
     const [nodes = []] = host.decorate.show(element);
     const shown = (nodes as UiNode[]).flatMap((node) => {
@@ -110,7 +109,6 @@ describe("PlatformIndicators", () => {
     expect(host.decorate.placesOf("member-row-")).toEqual(["name"]);
     expect(host.decorate.placesOf("message-header-")).toEqual(["name"]);
     expect(host.decorate.placesOf("profile-card-")).toEqual(["name"]);
-    // This box has nothing but the name in it.
     expect(host.decorate.placesOf("dm-name-box-")).toEqual(["end"]);
   });
 

@@ -54,7 +54,6 @@ pub struct ChannelRecord {
     pub parent_id: Option<Snowflake>,
     pub nsfw: bool,
     pub last_message_id: Option<Snowflake>,
-    /// Who else is in this direct message or group.
     #[serde(default)]
     pub recipient_ids: Vec<Snowflake>,
 }
@@ -108,12 +107,10 @@ pub struct VoiceStateRecord {
     pub self_video: bool,
 }
 
-/// The voice call that this Discord is in. Calls on the user's other devices do not count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentCall {
     pub channel_id: Snowflake,
     pub guild_id: Option<Snowflake>,
-    /// When the user joined this channel, in Unix milliseconds.
     pub since_ms: u64,
 }
 
@@ -135,7 +132,6 @@ pub struct PresenceRecord {
     pub desktop_status: Option<String>,
     pub mobile_status: Option<String>,
     pub web_status: Option<String>,
-    /// On a console.
     #[serde(default)]
     pub embedded_status: Option<String>,
     #[serde(default)]
@@ -196,7 +192,6 @@ pub trait ShadowStoreReader: Send + Sync {
         None
     }
 
-    /// Everyone who is online.
     fn list_presences(&self) -> Vec<PresenceRecord> {
         Vec::new()
     }

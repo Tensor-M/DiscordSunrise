@@ -42,7 +42,6 @@ export const settings = definePluginSettings({
 
 interface Version {
   text: string;
-  /** When it was replaced. */
   until: string;
 }
 
@@ -54,7 +53,6 @@ const BLOCKED = 2;
 
 const idsIn = (text: string): string[] => text.match(/\d{17,20}/g) ?? [];
 
-/** Returns whether it is ignored now. */
 function toggleIgnored(id: string, name: string): boolean {
   const entries = settings.store.ignored.split(",").map((entry) => entry.trim()).filter(Boolean);
   const others = entries.filter((entry) => !idsIn(entry).includes(id));
@@ -64,15 +62,12 @@ function toggleIgnored(id: string, name: string): boolean {
   return isNew;
 }
 
-/** Reads once who and what is left out, for all messages of an event. */
 function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: string) => boolean {
   const me = ctx.store.currentUserId();
-  // Discord tells who the user is together with who they blocked. Without that, any message could be from either.
   if (me === null) {
     ctx.log("warn", "left out a message, because Discord has not said yet who the user is");
     return () => true;
   }
-  // The store has its IDs as numbers, which are not exact.
   const blocked = new Set(
     ctx.store
       .getRelationships()
@@ -89,13 +84,11 @@ function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: strin
     if (ignored.length === 0) return false;
     if (ignored.includes(message.channel_id) || (guildId !== undefined && ignored.includes(guildId))) return true;
     const channel = ctx.store.getChannel(message.channel_id);
-    // It could be in an ignored server.
     if (!channel) return guildId === undefined;
     return channel.parent_id !== null && ignoredNumbers.includes(Number(channel.parent_id));
   };
 }
 
-/** Mentions and emoji by name instead of by ID. Spoilers stay hidden. */
 function readable(ctx: SunriseClient, text: string): string {
   const shown = text
     .replace(/\|\|[^]+?\|\|/g, "(spoiler)")
@@ -111,7 +104,6 @@ function readable(ctx: SunriseClient, text: string): string {
   return shown.trim() || "(no text)";
 }
 
-/** `14:02`, with the date if that was not today. */
 function formatTime(timestamp: string): string {
   const at = new Date(timestamp);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -120,7 +112,6 @@ function formatTime(timestamp: string): string {
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${time}`;
 }
 
-/** Up to version 1.0.0, messages were saved to the disk. */
 function removeSavedMessages(ctx: SunriseClient): () => void {
   const stop = ctx.timers.every(250, () => {
     const keys = ctx.storage.listKeys("ml:");
@@ -141,7 +132,6 @@ export default definePlugin({
   settings,
 
   start(ctx) {
-    /** The names of the files of each deleted message. */
     const deleted = new Map<string, string[]>();
     const edited = new Map<string, Version[]>();
     let textLength = 0;
@@ -174,7 +164,6 @@ export default definePlugin({
       edited.delete(id);
     };
 
-    /** The newest version comes first. */
     const setVersions = (id: string, versions: Version[]) => {
       forgetVersions(id);
       edited.set(id, versions.slice(0, MAX_VERSIONS));
@@ -205,7 +194,6 @@ export default definePlugin({
     const stops = [
       removeSavedMessages(ctx),
 
-      // Discord deletes the messages as always. They are only shown on.
       ctx.gateway.on("MESSAGE_DELETE", (event) => keep([String(event.id)], event.guild_id)),
       ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => keep(event.ids.map(String), event.guild_id)),
 
@@ -217,7 +205,6 @@ export default definePlugin({
         setVersions(before.id, [version, ...(edited.get(before.id) ?? [])]);
       }),
 
-      // What was edited while Discord was not connected.
       ctx.messages.onLoaded((messages) => {
         if (!settings.store.logEdits) return;
         const isIgnored = readRules(ctx);

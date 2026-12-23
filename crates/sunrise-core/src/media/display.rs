@@ -1,32 +1,22 @@
-//! Turns what a player reports into what plugins show. Players report a new song in pieces and
-//! take a moment to do what they are told, and none of that should make the display jump.
-
 use std::time::{Duration, Instant};
 use sunrise_abi::{MediaCommand, MediaState};
 
-/// The time a player reports may be this far from the expected one without anyone hearing of it.
 const TIME_TOLERANCE_MS: f64 = 1000.0;
-/// Spotify fades out before it says that it is paused.
 const COMMAND_TIME: Duration = Duration::from_millis(800);
-/// The time of a new song comes up to a quarter of a second before its title.
 const TITLE_DELAY: Duration = Duration::from_millis(300);
-/// Between two songs there may be none for a moment, or even no player.
 const GAP_BETWEEN_SONGS: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     Same,
     Changed,
-    /// Something is not complete yet. Look again after this time.
     Wait(Duration),
 }
 
 #[derive(Default)]
 pub(super) struct Display {
     shown: Option<MediaState>,
-    /// The player was told to do what is shown, and has this long to do so.
     commanded_until: Option<Instant>,
-    /// Plugins have not heard yet what `expect` changed.
     is_untold: bool,
     waiting_since: Option<Instant>,
 }
@@ -36,7 +26,6 @@ impl Display {
         self.shown.as_ref()
     }
 
-    /// Shows what a command does before the player has done it.
     pub(super) fn expect(&mut self, command: MediaCommand, now: Instant, now_ms: f64) {
         let Some(shown) = &mut self.shown else { return };
         let mut position = shown.position_at(now_ms);
@@ -54,7 +43,6 @@ impl Display {
         self.is_untold = true;
     }
 
-    /// How long the player still has for the last command.
     pub(super) fn command_time_left(&self, now: Instant) -> Option<Duration> {
         self.commanded_until?.checked_duration_since(now)
     }
@@ -145,7 +133,6 @@ mod tests {
     use super::*;
     use sunrise_abi::MediaAbilities;
 
-    /// A display and a clock that only moves when it is told to.
     struct Scene {
         display: Display,
         start: Instant,
@@ -175,7 +162,6 @@ mod tests {
             self.display.expect(command, now, self.now_ms());
         }
 
-        /// The song as the player reports it at this moment.
         fn song(&self, title: &str, position_ms: f64) -> MediaState {
             MediaState {
                 title: title.to_owned(),

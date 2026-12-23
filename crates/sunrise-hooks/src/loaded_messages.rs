@@ -1,6 +1,3 @@
-//! Sees the messages that Discord reads from JSON: pages of a channel's history, its own cache and
-//! the gateway. It only looks. Discord gets the message that it read itself.
-
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +19,6 @@ use crate::timeline::{
 };
 
 const READING_FAILED: &[u8] = b"bot message didn't parse";
-/// What the first field of the answer is if the JSON was not a message.
 const NOT_A_MESSAGE: u32 = 2;
 const MAX_READER_LEN: u32 = 0x80;
 const MAX_ARGS: usize = 8;
@@ -35,7 +31,6 @@ type LoadedMessageCallback = Arc<dyn Fn(&str) + Send + Sync>;
 static ORIG_MESSAGE_FROM_JSON: AtomicUsize = AtomicUsize::new(0);
 static ON_LOADED_MESSAGE: RwLock<Option<LoadedMessageCallback>> = RwLock::new(None);
 
-/// Runs for every message Discord reads, on the thread that reads it.
 pub fn set_loaded_message_callback(callback: impl Fn(&str) + Send + Sync + 'static) {
     *ON_LOADED_MESSAGE.write() = Some(Arc::new(callback));
 }
@@ -48,8 +43,6 @@ pub fn install_message_from_json_orig(orig: usize) {
     ORIG_MESSAGE_FROM_JSON.store(orig, Ordering::Release);
 }
 
-/// Reads `json` into `message`, which needs room for one of Discord's messages. False if it is not a
-/// message. Then there is nothing in `message` that has to be dropped.
 pub(crate) unsafe fn read_message(message: *mut u8, json: &str) -> bool {
     let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
     if orig == 0 {
@@ -125,12 +118,6 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
     }
 }
 
-/// ```text
-/// match Message::from_json(json) {
-///     Err(err) => log("bot message didn't parse"),
-///     ..
-/// }
-/// ```
 fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
     let [functions] = functions_with_texts(pe, [READING_FAILED]);
     let readers = functions.iter().filter_map(|&rva| {
@@ -144,7 +131,6 @@ fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
     single(readers).filter(|_| functions.len() >= 2)
 }
 
-/// The function that `code[at]` calls, if its answer is compared with `NOT_A_MESSAGE` next.
 fn checked_call(code: &[Instruction], at: usize) -> Option<u32> {
     let called = call_target(&code[at])?;
     let answer = code[at.saturating_sub(MAX_ARGS)..at].iter().rev().find(|instr| {

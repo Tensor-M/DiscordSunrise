@@ -6,7 +6,6 @@ export interface MediaCommand {
   value?: number;
 }
 
-/** One player. `report` is what the real one does when something changes. */
 export function createMockMedia() {
   let nextId = 1;
   let state: MediaState | null = null;
@@ -27,7 +26,6 @@ export function createMockMedia() {
   return {
     raw,
     commands,
-    /** The watches whose news a plugin has dealt with, one entry for each time. */
     heard,
     get watching() {
       return watches.size;

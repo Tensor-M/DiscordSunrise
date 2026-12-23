@@ -1630,7 +1630,6 @@ impl ActiveHooksBundle {
         clear_active(boot_state);
     }
 
-    /// Lets deleted messages stay on screen.
     fn keep_messages(
         &mut self,
         session: &Arc<SunriseCoreSession>,
@@ -1751,7 +1750,6 @@ fn install_tracked_detour(
     }
 }
 
-/// Without the first two or the pictures, dots would only be replaced in some places. Then none is.
 fn install_avatar_hooks(
     module_base: usize,
     locators: &LocatorTable,
@@ -1824,7 +1822,6 @@ fn install_avatar_hooks(
     hooks().unwrap_or_default()
 }
 
-/// All of them or none. Only then Discord's volume sliders can go further than 200%.
 fn install_volume_hooks(
     module_base: usize,
     locators: &LocatorTable,

@@ -1,28 +1,18 @@
-//! Stops plugin code that takes too long.
-//!
-//! The limit is for the time that the thread really worked. On a busy PC the thread often has to
-//! wait for its turn, for example while Windows starts, and that is not the plugin's fault. But
-//! Discord may be waiting meanwhile, so there is a limit on the clock as well.
-
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// A call can take this many times its limit on the clock.
 const MAX_CLOCK_TIME: u32 = 5;
 
 #[derive(Clone, Copy)]
 struct Clocks {
-    /// The time since some fixed moment.
     now: fn() -> Duration,
-    /// How long the current thread worked so far.
     worked: fn() -> Duration,
 }
 
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Before this the code cannot have worked for too long.
     check_from: Duration,
     worked_until: Duration,
     now_until: Duration,
@@ -53,8 +43,6 @@ impl WatchdogState {
         }
     }
 
-    /// Call this with the plugin's context locked, on the thread that runs the code. A thread that
-    /// still waits for the lock must not change how much time the running code has left.
     pub(super) fn arm(&self, timeout_ms: u64) -> Deadline<'_> {
         self.tripped.store(false, Ordering::Release);
         let limit = Duration::from_millis(timeout_ms.max(1));
@@ -87,7 +75,6 @@ impl WatchdogState {
     }
 }
 
-/// Ends the time limit when dropped.
 #[must_use]
 pub(super) struct Deadline<'a>(&'a WatchdogState);
 
@@ -114,7 +101,6 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Windows counts this in steps of up to 16 ms. If it does not answer, only the clock counts.
 fn thread_work_time() -> Duration {
     let [mut created, mut exited, mut kernel, mut user] = [0u64; 4];
     let is_known = unsafe {

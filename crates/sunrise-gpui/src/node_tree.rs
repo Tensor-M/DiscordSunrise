@@ -1,10 +1,3 @@
-//! Nodes of Discord's own UI layer, which sits on top of GPUI.
-//!
-//! Discord describes most of its interface as a tree of nodes and turns each node into an element
-//! while it draws. Most names, like `account-row` or `message-row-<id>`, are only on the node and
-//! are gone afterwards. Sunrise looks at a node right before that happens. What it adds is another
-//! node with a name of its own, which `div_layout_core` fills once Discord made an element of it.
-
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -38,16 +31,13 @@ use crate::splicer::{
 const MIN_VALID_USER_PTR: usize = 0x10000;
 const MAX_VALID_USER_PTR: usize = 0x7FFF_FFFE_FFFF;
 
-/// What a node goes by is text, text with a number, or nothing.
 const KEY_TEXT: u32 = 0;
 const KEY_NONE: u32 = 2;
 const KEY_TEXT_OFFSET: usize = 8;
 
-/// The counts of an `Rc` and of an `Arc<str>`.
 const COUNTS_SIZE: usize = 0x10;
 const MAX_NAME_LEN: usize = 256;
 
-/// Children are 32 bytes each: what they are and up to 24 bytes of content.
 const CHILD_SIZE: usize = 0x20;
 const CHILD_NODE: u32 = 0;
 const CHILD_LEN_OFFSET: usize = 8;
@@ -57,11 +47,8 @@ const MAX_CHILDREN: usize = 1 << 16;
 type Node = *mut c_void;
 type FnNodeNew = unsafe extern "C" fn() -> Node;
 type FnNodeSetText = unsafe extern "C" fn(node: Node, text: *const u8, len: usize) -> Node;
-/// Gives a node a style that it does not share with others. Takes where the node keeps it.
 type FnNodeOwnStyle = unsafe extern "C" fn(slot: *mut usize) -> *mut c_void;
-/// Makes sure that nobody else has the same node. Takes where its parent keeps it.
 type FnNodeOwn = unsafe extern "C" fn(slot: *mut usize) -> *mut u8;
-/// Builds the name block of a profile. The user's ID is in the first argument.
 pub type FnProfileName = unsafe extern "C" fn(
     profile: *const u8,
     app: *mut c_void,
@@ -70,7 +57,6 @@ pub type FnProfileName = unsafe extern "C" fn(
 ) -> Node;
 type FnNodePushChild = unsafe extern "C" fn(node: *mut u8, child: *const NodeChild);
 
-/// Turns a node into an element. `flag` and the ones after `node` are Discord's own.
 pub type FnNodeRender = unsafe extern "C" fn(
     out: *mut PhoenixAnyElement,
     node: *mut u8,
@@ -82,7 +68,6 @@ pub type FnNodeRender = unsafe extern "C" fn(
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement;
 
-/// The same for a node without anything special about it.
 pub type FnNodeRenderPlain = unsafe extern "C" fn(
     out: *mut PhoenixAnyElement,
     node: *mut u8,
@@ -123,13 +108,11 @@ struct NodeBindings {
     names: Option<NameBindings>,
 }
 
-/// What finding the name of a person inside a node takes.
 #[derive(Clone, Copy)]
 struct NameBindings {
     own: FnNodeOwn,
     role_offset: usize,
     role: u8,
-    /// Where a node keeps its layout, and the two layouts for the first line of a message.
     text_lines: Option<(usize, [usize; 2])>,
 }
 
@@ -139,16 +122,11 @@ static ORIG_RENDER_PLAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 static ORIG_PROFILE_NAME: [AtomicPtr<c_void>; 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; 2];
 static PROFILE_USER_OFFSET: AtomicUsize = AtomicUsize::new(0);
-/// The name blocks of profiles that Discord built last, and whose they are. They have no name of
-/// their own that says so.
 static HAS_PROFILE_NAMES: AtomicBool = AtomicBool::new(false);
 static PROFILE_NAMES: Mutex<[(usize, u64); 4]> = Mutex::new([(0, 0); 4]);
-/// A node did not look like one. Nothing is drawn on nodes from then on.
 static IS_BROKEN: AtomicBool = AtomicBool::new(false);
-/// The node that is being turned into an element. One renderer can hand it on to the other.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static VISITS: AtomicU64 = AtomicU64::new(0);
-/// Reading the clock takes longer than most visits, so only some are timed.
 const TIMED_VISITS: u64 = 64;
 static TIMED_NANOS: AtomicU64 = AtomicU64::new(0);
 
@@ -231,7 +209,6 @@ pub fn install_node_render_plain_orig_ptr(orig: *mut c_void) {
     ORIG_RENDER_PLAIN.store(orig, Ordering::Release);
 }
 
-/// Discord has this function twice, for two kinds of profile.
 pub fn profile_name_hook_targets() -> [*const c_void; 2] {
     [
         sunrise_profile_name_detour::<0> as *const c_void,
@@ -243,7 +220,6 @@ pub fn install_profile_name_orig_ptr(which: usize, orig: *mut c_void) {
     ORIG_PROFILE_NAME[which].store(orig, Ordering::Release);
 }
 
-/// Whose profile it is, or 0.
 pub(crate) unsafe fn user_of_profile(profile: *const u8) -> u64 {
     let offset = PROFILE_USER_OFFSET.load(Ordering::Acquire);
     if offset != 0 && is_plausible_ptr(profile as usize) {
@@ -263,7 +239,6 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     if orig.is_null() {
         return std::ptr::null_mut();
     }
-    // Discord takes the profile apart, so this has to be read before.
     let user = unsafe { user_of_profile(profile) };
     let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
     let node = unsafe { orig(profile, app, tag, badges) };
@@ -276,13 +251,11 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     node
 }
 
-/// Most of the time no profile is open, so this has to be quick.
 fn is_profile_name(node: usize) -> bool {
     HAS_PROFILE_NAMES.load(Ordering::Relaxed)
         && PROFILE_NAMES.lock().iter().any(|(at, _)| *at == node)
 }
 
-/// The name of a node that only its address gives away.
 #[inline(never)]
 fn profile_name(node: usize) -> Option<String> {
     let mut known = PROFILE_NAMES.lock();
@@ -293,14 +266,12 @@ fn profile_name(node: usize) -> Option<String> {
     Some(name)
 }
 
-/// Nodes only live for one frame. After that, something else can be at the same place.
 pub(crate) fn on_frame_end() {
     if HAS_PROFILE_NAMES.swap(false, Ordering::Relaxed) {
         *PROFILE_NAMES.lock() = [(0, 0); 4];
     }
 }
 
-/// Whether Sunrise can draw on nodes in this Discord.
 pub fn can_draw_on_nodes() -> bool {
     BINDINGS.get().is_some()
         && !IS_BROKEN.load(Ordering::Relaxed)
@@ -311,8 +282,6 @@ pub fn trust_nodes_again_for_tests() {
     IS_BROKEN.store(false, Ordering::Release);
 }
 
-/// Which names somebody asked for, by how they start. Discord names thousands of nodes per frame,
-/// and nearly all of them stop here. It can say yes too often, never no by mistake.
 #[derive(Default)]
 pub(crate) struct NameFilter([AtomicU64; 4]);
 
@@ -327,7 +296,6 @@ impl NameFilter {
         ((hash >> 6) as usize, 1 << (hash & 63))
     }
 
-    /// Lets this name through, or every name that starts like this.
     pub fn add(&self, start: &str, is_whole_name: bool) {
         if !is_whole_name && start.len() < Self::START {
             for word in &self.0 {
@@ -351,20 +319,16 @@ impl NameFilter {
     }
 }
 
-/// How many nodes Discord drew while a plugin had something to add somewhere, and how many
-/// nanoseconds that took for one of them.
 pub fn node_cost() -> (u64, u64) {
     let visits = VISITS.load(Ordering::Relaxed);
     let timed = visits / TIMED_VISITS;
     (visits, TIMED_NANOS.load(Ordering::Relaxed) / timed.max(1))
 }
 
-/// Whether the look of a node can be changed. The look of an element always can.
 pub(crate) fn can_style_nodes() -> bool {
     BINDINGS.get().is_some_and(|bindings| bindings.style.is_some())
 }
 
-/// A change to how an element looks.
 #[derive(Debug, PartialEq)]
 pub(crate) struct StylePatch {
     taffy: TaffyPatch,
@@ -374,7 +338,6 @@ pub(crate) struct StylePatch {
 impl StylePatch {
     pub fn new(style: &StyleProps) -> Self {
         let (mut taffy, visual) = style_props_to_patches(style, &WidgetType::Box);
-        // Only hiding may change this.
         taffy.display = None;
         Self { taffy, visual }
     }
@@ -390,18 +353,13 @@ impl StylePatch {
     }
 }
 
-/// Where Sunrise puts something among the children of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
     End,
-    /// Before the child with this number.
     At(usize),
-    /// Right after the name of the person this is about, which can be further inside. Nowhere if
-    /// it cannot be in the same line.
     AfterName,
 }
 
-/// What to do with one node.
 #[derive(Default)]
 pub(crate) struct NodePlan {
     pub hosts: SmallVec<[(HostId, Place); 4]>,
@@ -409,14 +367,11 @@ pub(crate) struct NodePlan {
     pub is_hidden: bool,
 }
 
-/// The name of a node that Sunrise adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum HostId {
     Rule(u32),
-    /// Shows how wide the node is that a rule adds to.
     Ruler(u32),
     Decoration(u32),
-    /// A decoration on the dot of an avatar.
     Dot { host: u32, size: DotSize },
 }
 
@@ -430,7 +385,6 @@ impl HostId {
     const RULER: u8 = b'w';
     const DECORATION: u8 = b'd';
     const DOT: u8 = b's';
-    /// More than there are sizes of avatars.
     const DOT_SIZES: u32 = 16;
 
     pub fn name(self) -> HostName {
@@ -493,7 +447,6 @@ fn is_plausible_ptr(addr: usize) -> bool {
     (MIN_VALID_USER_PTR..=MAX_VALID_USER_PTR).contains(&addr) && addr % 8 == 0
 }
 
-/// Text the way GPUI keeps it: in place if it is short, else borrowed or counted.
 pub(crate) unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
     let tag: u8 = unsafe { read_at(at, 0) };
     let (start, len) = match tag {
@@ -517,7 +470,6 @@ pub(crate) unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
         .then(|| unsafe { std::slice::from_raw_parts(start as *const u8, len) })
 }
 
-/// A node that looks like one.
 #[derive(Clone, Copy)]
 struct NodeRef<'a> {
     at: usize,
@@ -553,8 +505,6 @@ impl<'a> NodeRef<'a> {
         }
     }
 
-    /// The names of a node that somebody may have asked for, and whether its element will have
-    /// that name too.
     unsafe fn wanted_names(self) -> SmallVec<[(&'a str, bool); 4]> {
         let mut names = SmallVec::new();
         let rules = mutation_engine().filter(|engine| engine.has_rules());
@@ -586,7 +536,6 @@ impl<'a> NodeRef<'a> {
         names
     }
 
-    /// Where the children start, and how many there are.
     unsafe fn children(self) -> Option<(usize, usize)> {
         let list = self.at + self.layout.children;
         let capacity: usize = unsafe { read_at(list, CHILD_CAPACITY_OFFSET) };
@@ -599,7 +548,6 @@ impl<'a> NodeRef<'a> {
             .then_some((start, len))
     }
 
-    /// Discord sometimes draws a copy of a node, with everything that is in it.
     unsafe fn has_host(self, name: &[u8]) -> bool {
         let Some((start, len)) = (unsafe { self.children() }) else {
             return false;
@@ -625,8 +573,6 @@ impl<'a> NodeRef<'a> {
                 Some((parent, index)) => unsafe {
                     parent.add_host(bindings, id, Place::At(index));
                 },
-                // At the end of a row it is at least in the same line. In a column it would get a
-                // line of its own.
                 None if unsafe { self.is_row(bindings) } => unsafe {
                     self.add_host(bindings, id, Place::End);
                 },
@@ -643,7 +589,6 @@ impl<'a> NodeRef<'a> {
             if !is_plausible_ptr(host as usize) {
                 return;
             }
-            // Only a node with a key of its own gets its ID onto the element.
             (bindings.set_key)(host, name.as_ptr(), name.len());
             (bindings.set_name)(host, name.as_ptr(), name.len());
             let child = NodeChild {
@@ -666,7 +611,6 @@ impl<'a> NodeRef<'a> {
     }
 }
 
-/// Puts something of Sunrise at the end of a node that Discord has just made.
 pub(crate) unsafe fn add_to_node(node: *mut c_void, id: HostId) {
     let Some(bindings) = BINDINGS.get() else {
         return;
@@ -679,19 +623,14 @@ pub(crate) unsafe fn add_to_node(node: *mut c_void, id: HostId) {
 
 const MAX_NAME_DEPTH: usize = 12;
 const MAX_SEARCHED_NODES: usize = 256;
-/// What the name in a message and in a profile go by. Elsewhere it is known by its role.
 const AUTHOR_LABEL: &[u8] = b"message-author-";
 const PROFILE_NAME_KEY: &[u8] = b"profile-name";
-/// The name is the second thing in the first line of a message. All that comes after it flows
-/// behind the name, like text.
 const AFTER_NAME_IN_TEXT: usize = 2;
-/// Followed by the user's ID.
 pub(crate) const PROFILE_PREFIX: &str = "profile-card-";
 
 type NamePath = SmallVec<[usize; MAX_NAME_DEPTH]>;
 
 impl<'a> NodeRef<'a> {
-    /// Where the parent keeps the node that is its child with this number.
     unsafe fn child_slot(self, index: usize) -> Option<usize> {
         let (start, len) = unsafe { self.children() }?;
         let child = start + index * CHILD_SIZE;
@@ -720,7 +659,6 @@ impl<'a> NodeRef<'a> {
         }
     }
 
-    /// Whether this is the first line of a message.
     unsafe fn is_text_line(self, names: &NameBindings) -> bool {
         let Some((offset, layouts)) = names.text_lines else {
             return false;
@@ -761,9 +699,7 @@ impl<'a> NodeRef<'a> {
         false
     }
 
-    /// Whether the children are next to each other.
     unsafe fn is_row(self, bindings: &NodeBindings) -> bool {
-        // As `StyleRefinementPatcher` writes them.
         const FLEX: u8 = 1;
         const COLUMN: u8 = 1;
         let Some((style_slot, _)) = bindings.style else {
@@ -783,7 +719,6 @@ impl<'a> NodeRef<'a> {
         field("display") == Some(FLEX) && field("flex_direction") != Some(COLUMN)
     }
 
-    /// The line with the name in it, and which place in that line comes after the name.
     #[inline(never)]
     unsafe fn after_name(self, bindings: &NodeBindings) -> Option<(Self, usize)> {
         let names = bindings.names.as_ref()?;
@@ -809,7 +744,6 @@ impl<'a> NodeRef<'a> {
         let (depth, place) = line?;
         let mut parent = self;
         for &index in &path[..depth] {
-            // Discord can keep a row and draw copies of it. What is added must stay in the copy.
             let own = unsafe { (names.own)(parent.child_slot(index)? as *mut usize) };
             parent = unsafe { Self::check(own, self.layout) }?;
         }
@@ -818,7 +752,6 @@ impl<'a> NodeRef<'a> {
 }
 
 impl NodeRef<'_> {
-    /// Discord made the node for this frame, so nothing has to be undone later.
     #[inline(never)]
     unsafe fn change_style(self, bindings: &NodeBindings, styles: &[Arc<StylePatch>]) {
         let Some((slot, own_style)) = bindings.style else {
@@ -870,13 +803,11 @@ struct Visit {
     is_hidden: bool,
 }
 
-/// None if there is nothing to do for this node.
 #[inline]
 unsafe fn enter_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
     if !are_dom_mutations_active() || IS_BROKEN.load(Ordering::Relaxed) {
         return None;
     }
-    // Only the UI thread counts, so this does not have to be one step.
     let visits = VISITS.load(Ordering::Relaxed) + 1;
     VISITS.store(visits, Ordering::Relaxed);
     if visits % TIMED_VISITS != 0 {
@@ -902,7 +833,6 @@ unsafe fn visit_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
     unsafe { visit_named_node(this, bindings, window) }
 }
 
-/// Nodes are drawn inside each other, so what this needs must not stay on the stack.
 #[inline(never)]
 unsafe fn visit_named_node(
     this: NodeRef<'_>,
@@ -945,7 +875,6 @@ fn leave_node(visit: &Visit) {
     }
 }
 
-/// An element that takes no room.
 #[inline(never)]
 fn hidden_element() -> Option<PhoenixAnyElement> {
     let materializer = global_materializer()?;
@@ -972,8 +901,6 @@ fn hidden_element() -> Option<PhoenixAnyElement> {
     element.is_valid().then_some(element)
 }
 
-/// The box Sunrise's node became. What a plugin draws goes in here, as wide as the place allows.
-/// Discord stretches the box to the height of a row, so the content goes in the middle of it.
 pub(crate) fn style_host_div(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
@@ -999,7 +926,6 @@ unsafe fn render_node(
     let Some(visit) = (unsafe { enter_node(node, window) }) else {
         return render();
     };
-    // Discord lets go of the node itself, whether it was drawn or not.
     let hidden = visit.is_hidden.then(hidden_element).flatten();
     let result = match hidden {
         Some(element) => {

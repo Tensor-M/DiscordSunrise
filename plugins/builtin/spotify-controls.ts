@@ -21,11 +21,9 @@ export const settings = definePluginSettings({
   },
 });
 
-/** The card at the bottom left with your name, and in a call the voice panel. */
 const PLACE = "#user-panels";
 const COVER_SIZE = 48;
 const BUTTON_PADDING = 4;
-/** Lets the icon of the outermost button end where the texts do, and not its hover background. */
 const LINED_UP = {
   left: { top: 0, right: 0, bottom: 0, left: -BUTTON_PADDING },
   right: { top: 0, right: -BUTTON_PADDING, bottom: 0, left: 0 },

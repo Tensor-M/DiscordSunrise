@@ -1,9 +1,3 @@
-//! What Discord gets when it logs in: READY and READY_SUPPLEMENTAL.
-//!
-//! Discord parses both ahead of time, so they do not go through the function that all other events
-//! go through. Each has a function of its own that still gets the text as well. This only reads
-//! it. READY holds the user's sessions and keys, so plugins never get what is in it.
-
 use memchr::memmem;
 use rustc_hash::FxHashSet;
 use std::cell::Cell;
@@ -49,7 +43,6 @@ fn function_with_text_that_calls(pe: &PeImage, text: &[u8], callee: u32) -> Opti
     }))
 }
 
-/// Both functions look the same: what they return, Discord's state, the text, and what was parsed.
 pub type FnLogin = unsafe extern "C" fn(
     out: *mut c_void,
     state: *mut c_void,
@@ -62,8 +55,6 @@ static ORIG_READY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_READY_SUPPLEMENTAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 thread_local! {
-    /// Set while Discord handles a login event that was read already. It may still give it to the
-    /// function for all other events then.
     static WAS_READ: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -83,7 +74,6 @@ pub fn install_ready_supplemental_orig_ptr(orig: usize) {
     ORIG_READY_SUPPLEMENTAL.store(orig as *mut c_void, Ordering::Release);
 }
 
-/// Gives a login event to Sunrise's store, unless that happened already.
 pub(crate) fn read_login_event(name: &str, json: &str) {
     if !WAS_READ.get() {
         if let Some(interceptor) = gateway_interceptor() {

@@ -1,16 +1,10 @@
 import type { HandlerId, PresenceRecord, Snowflake, UiEvent } from "../types.ts";
 import { allocateHandlerId } from "../ui.ts";
 
-/** Presences change in bursts. One turn for each burst is enough. */
 const COLLECT_MS = 100;
 
 export interface PresencesClient {
-  /** Everyone who is online, or those of `userIds` who are. */
   listPresences(userIds?: Snowflake[]): PresenceRecord[];
-  /**
-   * Runs `run` with the IDs of everyone who came online, left, or changed devices or activities.
-   * The store is up to date by then: `getPresence` is `null` for someone who left.
-   */
   onPresences(run: (userIds: Snowflake[]) => void): () => void;
 }
 

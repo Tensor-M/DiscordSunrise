@@ -91,10 +91,6 @@ function parseJsonOrNull<T>(raw: string | null | undefined): T | null {
 }
 
 export interface GatewayClient {
-  /**
-   * Runs for every event Discord gets. `READY` and `READY_SUPPLEMENTAL` come with an empty payload,
-   * because they hold the user's sessions and keys. What plugins need of them is in `ctx.store` by then.
-   */
   on(
     eventName: string,
     handler: (payload: any, event: GatewayEvent) => GatewayInterceptOutcome | Record<string, any> | void | null,
@@ -129,7 +125,6 @@ export interface StoreClient extends PresencesClient {
   getMember(guildId: Snowflake | number, userId: Snowflake | number): MemberRecord | null;
   getMessage(id: Snowflake | number): MessageRecord | null;
   getVoiceState(userId: Snowflake | number): VoiceStateRecord | null;
-  /** Already up to date in `ctx.timers.after`, but not yet inside a gateway listener. */
   currentCall(): CurrentCall | null;
   getPresence(userId: Snowflake | number): PresenceRecord | null;
   getRelationships(): RelationshipRecord[];
@@ -316,7 +311,6 @@ export interface FetchOptions {
 
 export interface FetchResponse {
   status: number;
-  /** Names are in lower case. */
   headers: Record<string, string>;
   body: string;
 }
@@ -325,10 +319,6 @@ export interface SunriseClient {
   readonly pluginId: string;
   capabilities(): string[];
   log(level: LogLevel, message: string): void;
-  /**
-   * Sends a request to another service. Rejects if there is no answer within 10 seconds, or if the
-   * plugin is not allowed to reach the server. Redirects to another server are not followed.
-   */
   fetch(url: string, options?: FetchOptions): Promise<FetchResponse>;
   account: AccountClient;
   gateway: GatewayClient;
@@ -453,7 +443,6 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
       after: (ms, run) => void resolveHost().timers.after(ms, run),
     }),
-    // The core answers with `undefined` if it does not know.
     currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),

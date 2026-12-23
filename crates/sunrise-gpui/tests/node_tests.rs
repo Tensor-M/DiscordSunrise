@@ -1,5 +1,3 @@
-//! Drawing on the nodes of Discord's own UI layer, with stand-ins for Discord's functions.
-
 use parking_lot::{Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -53,7 +51,6 @@ const PLUGIN: &str = "test-plugin";
 
 type Child = [u64; 4];
 
-/// A node behind the counts of its `Rc`, like Discord's `new` returns it.
 fn new_node() -> *mut u64 {
     let node = Box::leak(Box::new([0u64; WORDS])).as_mut_ptr();
     unsafe {
@@ -153,7 +150,6 @@ unsafe fn children_of(node: *mut u8) -> Vec<Child> {
     }
 }
 
-/// 640 bytes like GPUI's, behind the counts of an `Rc`.
 fn new_style(owners: u64) -> *mut u8 {
     let style = Box::leak(Box::new([0u64; HEADER + 80]));
     style[0] = owners;
@@ -161,14 +157,12 @@ fn new_style(owners: u64) -> *mut u8 {
     style.as_mut_ptr() as *mut u8
 }
 
-/// Discord's copy on write.
 unsafe extern "C" fn mock_own_style(slot: *mut usize) -> *mut c_void {
     let own = new_style(1);
     unsafe { slot.write(own as usize) };
     own as *mut c_void
 }
 
-/// Discord's copy on write for nodes. Children are shared between the copies.
 unsafe extern "C" fn mock_own_node(slot: *mut usize) -> *mut u8 {
     unsafe {
         let shared = slot.read() as *mut u64;
@@ -188,7 +182,6 @@ unsafe extern "C" fn mock_own_node(slot: *mut usize) -> *mut u8 {
     }
 }
 
-/// Whether somebody wrote into this style.
 unsafe fn is_changed(style: *const u8) -> bool {
     let content = unsafe { std::slice::from_raw_parts(style.add(16), 640) };
     content.iter().any(|byte| *byte != 0)
@@ -225,7 +218,6 @@ fn node(named: Named<'_>) -> *mut u64 {
     node
 }
 
-/// The ID on a node that is short enough to be in place, like the ones Sunrise gives.
 fn short_id(node: *mut u64) -> Option<String> {
     let rare = unsafe { *word(inner(node), RARE) } as *const u8;
     if rare.is_null() {
@@ -235,7 +227,6 @@ fn short_id(node: *mut u64) -> Option<String> {
     (len < 24).then(|| unsafe { text_arg(rare.add(ID + 1), len) }.to_owned())
 }
 
-/// The children of a node: numbers for its own, names for the ones Sunrise added.
 fn shown(node: *mut u8) -> Vec<String> {
     unsafe { children_of(node) }
         .into_iter()
@@ -249,7 +240,6 @@ fn shown(node: *mut u8) -> Vec<String> {
 }
 
 static DRAWN: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
-/// Nodes that are drawn while the outer one is.
 static INSIDE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static QUESTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -267,7 +257,6 @@ unsafe extern "C" fn mock_render(
     for node in inside {
         draw(node as *mut u64);
     }
-    // Discord hands plain nodes on to the other renderer.
     unsafe { sunrise_node_render_plain_detour(out, node, limits, path, scope, window, app) }
 }
 
@@ -358,7 +347,6 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
     (guard, discord)
 }
 
-/// Draws a node like Discord does, and returns its children at that moment.
 fn draw(node: *mut u64) -> Option<Vec<String>> {
     let before = DRAWN.lock().len();
     let mut out = PhoenixAnyElement::empty();
@@ -396,7 +384,6 @@ fn append(text: &str) -> GuiMutationOp {
     }
 }
 
-/// How many children the element with this name has after layout.
 fn lay_out(discord: &Discord, name: &str) -> usize {
     lay_out_as(discord, name, None)
 }
@@ -426,7 +413,6 @@ fn lay_out_as(discord: &Discord, name: &str, number: Option<u64>) -> usize {
         let start = drawable.as_mut_ptr() as *mut u8;
         std::ptr::copy_nonoverlapping(div.as_ptr(), start.add(0x88), PHOENIX_DIV_SIZE);
         sunrise_div_request_layout_detour(start, null, null);
-        // Discord has two places Sunrise listens at, and an element can pass both.
         sunrise_div_request_layout_detour(start, null, null);
         std::ptr::copy_nonoverlapping(start.add(0x88), div.as_mut_ptr(), PHOENIX_DIV_SIZE);
     }
@@ -436,7 +422,6 @@ fn lay_out_as(discord: &Discord, name: &str, number: Option<u64>) -> usize {
     children
 }
 
-/// Which number the host of this row has.
 fn host_of(row: &str) -> String {
     draw(node(Named { group: Some(row), ..Default::default() })).unwrap().pop().unwrap()
 }
@@ -528,11 +513,9 @@ fn an_element_that_was_a_node_gets_its_addition_once() {
     let named = || Named { key: Some(ACCOUNT), id: Some(ACCOUNT), ..Default::default() };
     assert_eq!(draw(node(named())).unwrap().len(), 1);
     assert_eq!(lay_out(discord, ACCOUNT), 0);
-    // An element that never was a node still gets it.
     next_frame(discord);
     assert_eq!(lay_out(discord, ACCOUNT), 1);
 
-    // Discord can draw a copy of a node that was drawn before.
     let twice = node(named());
     assert_eq!(draw(twice).unwrap(), draw(twice).unwrap());
 }
@@ -613,7 +596,6 @@ fn a_decorated_element_can_be_a_node_or_not() {
     assert_eq!(lay_out(discord, &name), 0);
 }
 
-/// The bar with buttons on a message: Discord gives it a key, and its ID only as a label.
 #[test]
 fn a_button_goes_behind_the_ones_in_the_bar_of_a_message() {
     let (_guard, discord) = discord();
@@ -755,7 +737,6 @@ fn with_children(node: *mut u64, children: &[*mut u64]) -> *mut u64 {
     node
 }
 
-/// A node that puts its children next to each other.
 fn line(children: &[*mut u64]) -> *mut u64 {
     let line = with_children(node(Named::default()), children);
     let style = new_style(1);
@@ -773,7 +754,6 @@ fn person() -> *mut u64 {
     name
 }
 
-/// Where Sunrise's node is among the children, if there is one.
 fn host_in(node: *mut u64) -> Option<usize> {
     let hosts = unsafe { children_of(inner(node)) };
     hosts.iter().position(|&[kind, node, ..]| {
@@ -781,7 +761,6 @@ fn host_in(node: *mut u64) -> Option<usize> {
     })
 }
 
-/// Has the plugin's answer ready before the row is drawn.
 fn known(prefix: &str, id: Snowflake) {
     decorate_at(prefix, DecorationPlace::Name);
     let name = format!("{prefix}{id}");
@@ -808,7 +787,6 @@ fn a_drawing_can_go_right_after_the_name() {
     assert_eq!(host_in(names), Some(1));
     assert_eq!(host_in(shown), None);
 
-    // Without a line around the name, or without a name, the end of a row has to do.
     for without in [node(Named::default()), with_children(node(Named::default()), &[person()])] {
         let column = row(without);
         draw(column);
@@ -820,7 +798,6 @@ fn a_drawing_can_go_right_after_the_name() {
     }
 }
 
-/// The first line of a message: something that is always there, the name, and what follows.
 fn text_line(layout: &'static u64, children: &[*mut u64]) -> *mut u64 {
     let line = with_children(node(Named::default()), children);
     unsafe {
@@ -909,7 +886,6 @@ fn messages_and_profiles_have_their_name_elsewhere() {
         draw(shown);
         assert_eq!(host_in(shown), Some(1));
 
-        // Something else can be at the same place in the next frame.
         let other = block();
         *BUILT.lock() = other as usize;
         unsafe { build(profile, null, null, null) };
@@ -943,8 +919,6 @@ fn a_node_that_looks_wrong_turns_drawing_off() {
     assert!(!can_draw_on_nodes());
 }
 
-/// `cargo test --workspace --test node_tests cost -- --ignored --nocapture`
-/// What Discord says about an avatar. The colors are only in front of the ones in its own UI layer.
 struct Avatar {
     words: Box<[u64; 64]>,
     layout: AvatarLayout,
@@ -1005,7 +979,6 @@ impl Avatar {
     }
 }
 
-/// How the dot looked when Discord drew the avatar, and whether it can draw one directly.
 static DOT_SEEN: Mutex<Option<(u8, u32)>> = Mutex::new(None);
 static IS_NATIVE: Mutex<bool> = Mutex::new(true);
 const SEEN: (u8, u32) = (0, 0);
@@ -1069,7 +1042,6 @@ impl Discord {
         self.host.clear_recorded_svgs();
     }
 
-    /// How the dot looked, and what plugins put on it.
     fn avatar(&self, avatar: &mut Avatar) -> ((u8, u32), Vec<String>) {
         let null = std::ptr::null_mut();
         let mut out = PhoenixAnyElement::empty();
@@ -1091,14 +1063,10 @@ impl Discord {
 const PERSON: Snowflake = 200_000_000_000_000_002;
 const PICTURE: &str = "https://cdn.example/avatars/200000000000000002/abc.webp?size=80";
 const NO_PICTURE: &str = "https://cdn.example/embed/avatars/2.png";
-/// GPUI gets a picture that knows whom it shows, and no address.
 const PERSON_PICTURE: &str = "person:";
-/// Something in GPUI that shows a picture, also one that moves.
 const PLAYER: &str = "player:";
-/// Where the function is that drops the picture of a person. Nobody calls it here.
 const DROP_PICTURE: usize = 0x7_0000;
 const PICTURE_TABLE_SIZE: u64 = PERSON_PICTURE_SIZE as u64 - 0x10;
-/// Pictures that move have a table of their own.
 static PICTURE_TABLES: [[u64; 3]; 2] = [
     [DROP_PICTURE as u64, PICTURE_TABLE_SIZE, 8],
     [DROP_PICTURE as u64, PICTURE_TABLE_SIZE, 8],

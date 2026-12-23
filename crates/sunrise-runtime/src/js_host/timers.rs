@@ -4,21 +4,17 @@ const SHORTEST_INTERVAL: Duration = Duration::from_millis(250);
 const SHORTEST_DELAY: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_millis(i32::MAX as u64);
 const MAX_TIMERS: usize = 32;
-/// Not too few, because a busy PC can make a good timer slow for a while.
 const MAX_TIMEOUTS: u8 = 10;
-/// Where a plugin's context keeps the functions of its timers, by timer id.
 const CALLBACKS: &str = "__sunrise_timers";
 
 struct Timer {
     id: u32,
     due: Instant,
     every: Option<Duration>,
-    /// How many times in a row its function took too long.
     timeouts: u8,
     is_failing: bool,
 }
 
-/// Tells whoever runs the timers when the next one is due.
 #[derive(Default)]
 pub(super) struct TimerAlarm(RwLock<Option<Arc<dyn Fn(Instant) + Send + Sync>>>);
 
@@ -31,7 +27,6 @@ impl TimerAlarm {
     }
 }
 
-/// The timers of one plugin.
 pub(super) struct PluginTimers {
     timers: Mutex<Vec<Timer>>,
     alarm: Arc<TimerAlarm>,
@@ -80,8 +75,6 @@ impl PluginTimers {
         self.timers.lock().iter().map(|timer| timer.due).min()
     }
 
-    /// Whether the timer still exists, and if so, whether it repeats. One that does not is over
-    /// with this turn.
     fn take_turn(&self, id: u32) -> Option<bool> {
         let mut timers = self.timers.lock();
         let at = timers.iter().position(|timer| timer.id == id)?;
@@ -92,8 +85,6 @@ impl PluginTimers {
         Some(repeats)
     }
 
-    /// Plans the next turn, without the ones that were missed. Returns what went wrong, but only
-    /// once if it goes wrong every time.
     fn finish_turn(&self, id: u32, outcome: Result<(), RuntimeError>, now: Instant) -> Option<String> {
         let timed_out = matches!(outcome, Err(RuntimeError::Timeout { .. }));
         let problem = outcome.err().map(|err| err.to_string());
@@ -122,7 +113,6 @@ impl JsPluginRef {
         };
         self.context.with(|ctx| {
             let _deadline = self.watchdog.arm(self.timeout_ms);
-            // Only now nothing else can stop the plugin or this timer.
             let Some(repeats) = timers.take_turn(id) else {
                 return Ok(());
             };
@@ -144,7 +134,6 @@ impl JsPluginRef {
 }
 
 impl JsHost {
-    /// `alarm` gets the time when the next timer is due. It may be called from any thread.
     pub fn set_timer_alarm(&self, alarm: impl Fn(Instant) + Send + Sync + 'static) {
         *self.timer_alarm.0.write() = Some(Arc::new(alarm));
         self.ring_timer_alarm();
@@ -164,7 +153,6 @@ impl JsHost {
             .min()
     }
 
-    /// Plugin and id of each timer that is due at `now`.
     pub fn due_timers(&self, now: Instant) -> Vec<(String, u32)> {
         let mut due = Vec::new();
         for (plugin_id, plugin) in self.plugins.lock().iter() {

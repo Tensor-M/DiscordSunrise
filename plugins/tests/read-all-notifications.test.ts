@@ -7,7 +7,6 @@ type Host = ReturnType<typeof createMockHost>;
 const button = (host: Host) => host.titleBar.buttons.get("read-all")!;
 const click = (host: Host) => host.fireUiEvent(button(host).handler_id, "Click");
 
-/** Both clicks, with the pause that tells them from a double click. */
 function confirm(host: Host) {
   click(host);
   host.timers.advance(400);

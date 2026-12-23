@@ -1,5 +1,3 @@
-//! Finds how GPUI makes an element that shows a picture.
-
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rustc_hash::FxHashSet;
@@ -8,17 +6,13 @@ use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::PeImage;
 use crate::solver::lea_sites;
 
-/// Discord's image component says this. It makes pictures as well as the text for a broken one.
 const IMAGE_COMPONENT: &[u8] = b"Image failed to load.";
-/// In what loads pictures. The byte in front is the length of this part of the message.
 const IMAGE_LOADER: &[u8] = b"\x1dEmbedded resource not found: ";
 
 const INTERACTIVITY_SIZE: u64 = 0x4F8;
 const IMAGE_SIZE: u64 = 0x568;
 const DRAWABLE_IMAGE_SIZE: u64 = 0x5F8;
-/// The kind of source that the assets in the program are.
 const EMBEDDED: u64 = 2;
-/// How a string starts that is not stored in place.
 const LONG_STRING: u64 = 0x19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +51,6 @@ pub(crate) fn solve_image_element(pe: &PeImage) -> Option<ImageElement> {
         new: single(calls.iter().copied().filter(|&rva| {
             code_of(rva).is_some_and(|code| is_image_new(&code))
         }))?,
-        // Every crate that needs it has its own copy.
         into_any: calls
             .iter()
             .copied()
@@ -66,7 +59,6 @@ pub(crate) fn solve_image_element(pe: &PeImage) -> Option<ImageElement> {
     })
 }
 
-/// Whether source number 2 is a string, as it is for an embedded asset.
 fn takes_embedded(code: &[Instruction]) -> bool {
     let target = code.windows(2).find_map(|pair| {
         let is_test = pair[0].mnemonic() == Mnemonic::Cmp
@@ -93,7 +85,6 @@ fn copies(code: &[Instruction], size: u64) -> bool {
     })
 }
 
-/// It puts the source behind the interactivity and sets how the picture fits.
 fn is_image_new(code: &[Instruction]) -> bool {
     let stores = |offset: u64, mnemonic: Mnemonic| {
         code.iter().any(|instr| {
@@ -123,7 +114,6 @@ fn is_image_new(code: &[Instruction]) -> bool {
         && sets(INTERACTIVITY_SIZE + 0x48, 0)
 }
 
-/// It moves the image into the list of elements and returns that with the vtable for images.
 fn is_image_into_any(pe: &PeImage, code: &[Instruction]) -> bool {
     copies(code, IMAGE_SIZE)
         && code.iter().filter_map(|instr| rdata_lea(pe, instr)).any(|at| {

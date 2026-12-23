@@ -1,6 +1,5 @@
 import type { OutgoingMessage, RawOutgoing } from "@sunrise/sdk";
 
-/** Messages that go through the plugin when a test calls `send`. */
 export function createMockOutgoing() {
   let nextId = 1;
   const listeners = new Map<number, Parameters<RawOutgoing["onSend"]>[0]>();
@@ -16,7 +15,6 @@ export function createMockOutgoing() {
     get listening() {
       return listeners.size;
     },
-    /** What Discord would send, or `null` if the text stays in the message box. */
     async send(content: string, more: Partial<OutgoingMessage> = {}): Promise<string | null> {
       for (const listener of [...listeners.values()]) {
         const message = { channelId: "200", guildId: null, editedId: null, ...more, content };

@@ -1,5 +1,3 @@
-//! The volume of one program in the Windows mixer.
-
 use windows::Win32::Media::Audio::{
     AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
     IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender,
@@ -9,7 +7,6 @@ use windows::core::{Interface, Result};
 
 use super::window::program_of;
 
-/// 0 if it is muted, None if the program has made no sound yet.
 pub(super) fn volume(program: &str) -> Option<f32> {
     let sessions = sessions_of(program).unwrap_or_default();
     let session = sessions.first()?;
@@ -33,7 +30,6 @@ pub(super) fn set_volume(program: &str, volume: f32) {
     }
 }
 
-/// On every output, because a program can use another one than the default.
 fn sessions_of(program: &str) -> Result<Vec<ISimpleAudioVolume>> {
     let mut found = Vec::new();
     unsafe {

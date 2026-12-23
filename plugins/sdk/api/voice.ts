@@ -1,34 +1,23 @@
 import { allocateHandlerId } from "../ui.ts";
 
-/** Everybody who is louder than Discord allows, by user id, in percent. */
 export interface VoiceBoosts {
   people: Record<string, number>;
   streams: Record<string, number>;
 }
 
 export interface VolumeOptions {
-  /** The person's stream instead of the person. */
   stream?: boolean;
 }
 
 export interface VolumeLimitOptions {
-  /** Where the sliders end, from 200 to 400 percent. */
   max: number;
-  /** The boosts that `onChange` got the last time. */
   saved?: VoiceBoosts | null;
-  /** Gets all boosts whenever they change, so that you can store them. */
   onChange?(boosts: VoiceBoosts): void;
 }
 
 export interface VoiceClient {
-  /** In percent, as Discord's volume slider shows it. `null` while Discord is busy or nobody is signed in. */
   getVolume(userId: string, options?: VolumeOptions): number | null;
-  /** The same as moving Discord's slider. It ends at 200, or where `raiseLimit` has put it. */
   setVolume(userId: string, percent: number, options?: VolumeOptions): void;
-  /**
-   * Lets Discord's volume sliders go past 200%. The part above 200% stays on this PC.
-   * The returned function puts the limit and everybody above it back to 200%.
-   */
   raiseLimit(options: VolumeLimitOptions): () => void;
 }
 

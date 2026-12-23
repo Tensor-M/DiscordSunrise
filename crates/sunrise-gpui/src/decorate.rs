@@ -1,13 +1,3 @@
-//! What plugins draw on every element of a kind, like all member rows or all messages.
-//!
-//! Discord draws many rows per frame, so nothing here waits for a plugin. A row gets what is known
-//! about its ID. If that is nothing yet, the ID is noted, the plugin is asked in the background,
-//! and the view with the row is drawn again once the answer is there. Until a newer answer comes, a
-//! row keeps what it had.
-//!
-//! `state` belongs to Discord's UI thread. Everyone else leaves a [`Change`], which the UI thread
-//! picks up when it is free.
-
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -42,33 +32,22 @@ use crate::ui_kit::{
     RetainedNode, VnodeContext, materialize_retained_node, vnode_to_retained,
 };
 
-/// Names of the nodes Sunrise adds start like this. Not with `sunrise-`, because that would make
-/// them something to click on.
 pub(crate) const HOST_PREFIX: &str = "snr-";
-/// Discord can keep a row for a while and draw it again. What it had in it must not turn into
-/// something of another row by then.
 const MIN_RESTING_HOSTS: usize = 8192;
 
-/// Per decorator. Enough for every row that was on screen for a while.
 const MAX_ENTRIES: usize = 2048;
 const KEPT_ENTRIES: usize = 1536;
 const MAX_IDS_PER_REQUEST: usize = 64;
 const MAX_VIEWS_PER_ENTRY: usize = 4;
-/// A plugin that failed is asked again after this long.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
-/// IDs from Discord have at least this many digits. Shorter numbers in a name only count things.
 const MIN_ID_DIGITS: usize = 15;
 const MAX_SHARED_TREES: usize = 1024;
 
-/// What goes into one place, and who drew it.
 pub(crate) struct HostTree {
     plugin_id: Arc<str>,
     root: NodeId,
     nodes: Vec<UiNode>,
-    /// The tree ready to be drawn, if nothing in it reacts to the pointer. Then it looks the same
-    /// in every place.
     still: Option<RetainedNode>,
-    /// The same tree for places that say how large its icons are.
     sizes: Mutex<SmallVec<[(u32, Arc<HostTree>); 2]>>,
 }
 
@@ -84,7 +63,6 @@ impl HostTree {
         }
     }
 
-    /// This tree with icons of that width, except for those that have one of their own.
     fn at_icon_width(&self, width: f32) -> Arc<Self> {
         let mut sizes = self.sizes.lock();
         if let Some((_, tree)) = sizes.iter().find(|(known, _)| *known == width.to_bits()) {
@@ -102,7 +80,6 @@ impl HostTree {
     }
 }
 
-/// What a plugin answered for one ID.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Look {
     pub tree: Option<Arc<HostTree>>,
@@ -154,7 +131,6 @@ fn still_tree(root: NodeId, nodes: &[UiNode]) -> Option<RetainedNode> {
     Some(tree)
 }
 
-/// An ID is only good for following the pointer. Discord's tooltips do that too.
 fn drop_ids(node: &mut RetainedNode) {
     if node.tooltip.is_none() {
         node.id.clear();
@@ -184,9 +160,7 @@ enum Change {
 struct Entry {
     host: u32,
     look: Look,
-    /// Goes up when the plugin says that something changed.
     wanted: u32,
-    /// What the plugin was asked for last, and when.
     asked: u32,
     asked_at: Option<Instant>,
     views: SmallVec<[HostView; 1]>,
@@ -205,28 +179,21 @@ impl Entry {
 struct Decorator {
     spec: DecoratorSpec,
     entries: FxHashMap<Snowflake, Entry>,
-    /// IDs the plugin has to be asked for.
     questions: Vec<Snowflake>,
 }
 
 #[derive(Default)]
 struct State {
     decorators: Vec<Decorator>,
-    /// Which entry a node of Sunrise belongs to.
     hosts: FxHashMap<u32, (usize, Snowflake)>,
     next_host: u32,
-    /// Numbers nobody has anymore, oldest first.
     resting_hosts: VecDeque<u32>,
     frame: u64,
-    /// Views in which something changed.
     outdated: Vec<HostView>,
-    /// Elements of this frame that were decorated when they were still nodes.
     on_node: FxHashSet<Box<str>>,
-    /// Elements of this frame that were decorated as elements.
     divs: FxHashSet<usize>,
 }
 
-/// Plugins answer with the same few trees for many rows, so each is kept once.
 #[derive(Default)]
 struct TreePool(FxHashMap<String, Weak<HostTree>>);
 
@@ -235,7 +202,6 @@ type OwnUser = Box<dyn Fn() -> Option<Snowflake> + Send + Sync>;
 #[derive(Default)]
 pub struct Decorations {
     is_active: AtomicBool,
-    /// Whether someone draws on the dots of avatars.
     wants_dots: AtomicBool,
     own_user: Mutex<Option<OwnUser>>,
     filter: NameFilter,
@@ -254,8 +220,6 @@ pub fn global_decorations() -> &'static Decorations {
     DECORATIONS.get_or_init(Decorations::default)
 }
 
-/// The ID in what follows the prefix of a name. If there are several, the last one: messages have
-/// their channel in front.
 fn id_in(rest: &str) -> Option<Snowflake> {
     let mut found = None;
     for part in rest.split('-') {
@@ -278,14 +242,11 @@ impl Decorations {
         &self.filter
     }
 
-    /// How often something a plugin drew was put on an element, and how many nanoseconds that
-    /// took for one of them.
     pub fn cost(&self) -> (u64, u64) {
         let drawn = self.drawn.load(Ordering::Relaxed);
         (drawn, self.drawn_nanos.load(Ordering::Relaxed) / drawn.max(1))
     }
 
-    /// Whom an avatar shows that only says that it is the user's own.
     pub fn set_own_user(&self, own_user: impl Fn() -> Option<Snowflake> + Send + Sync + 'static) {
         *self.own_user.lock() = Some(Box::new(own_user));
     }
@@ -294,8 +255,6 @@ impl Decorations {
         self.wants_dots.load(Ordering::Relaxed)
     }
 
-    /// For each decorator: what it is for, how many names of that kind were on screen, and on how
-    /// many of them the plugin draws something. Tells apart why something is not there.
     pub fn overview(&self) -> Vec<(String, String, usize, usize)> {
         let state = self.state.lock();
         let decorators = state.decorators.iter().map(|decorator| {
@@ -362,7 +321,6 @@ impl Decorations {
         self.post_flush();
     }
 
-    /// Has the UI thread run [`Self::flush`] once it is done with what it is doing.
     fn post_flush(&self) {
         if self.is_flush_posted.swap(true, Ordering::AcqRel) {
             return;
@@ -379,8 +337,6 @@ impl Decorations {
         }
     }
 
-    /// Takes in what changed, asks the plugins what is missing, and has Discord draw again where
-    /// something is new. Runs on the UI thread, between frames.
     pub fn flush(&self) {
         let (questions, outdated) = {
             let mut state = self.state.lock();
@@ -388,7 +344,6 @@ impl Decorations {
             (state.take_questions(), std::mem::take(&mut state.outdated))
         };
         for (plugin_id, handler_id, ids) in questions {
-            // As text, because JavaScript would round the IDs.
             let ids: Vec<String> = ids.iter().map(Snowflake::to_string).collect();
             let event = UiEvent::Submit(serde_json::json!(ids).to_string());
             emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, event);
@@ -400,7 +355,6 @@ impl Decorations {
         if !self.has_changes.load(Ordering::Acquire) {
             return;
         }
-        // If someone is adding a change right now, the next frame is soon enough.
         let Some(mut changes) = self.changes.try_lock() else {
             return;
         };
@@ -472,8 +426,6 @@ impl Decorations {
         }
     }
 
-    /// What to draw on an element that never was a node, or whose node had another name. Empty the
-    /// second time in a frame.
     pub(crate) fn plan_div(
         &self,
         name: &str,
@@ -514,7 +466,6 @@ impl Decorations {
         found
     }
 
-    /// What to draw on the dot of this person's avatar.
     pub(crate) fn plan_dot(
         &self,
         person: Person,
@@ -577,8 +528,6 @@ impl State {
             .find(|decorator| decorator.is(plugin_id, handler_id))
     }
 
-    /// The row with this ID is being drawn. Returns what is known about it, and the number of the
-    /// node to add if there is something to put in it.
     fn see(
         &mut self,
         index: usize,
@@ -690,7 +639,6 @@ impl State {
                             }
                         }
                     }
-                    // The rows that are still on screen ask for themselves.
                     None => {
                         for entry in decorator.entries.values_mut() {
                             entry.wanted = entry.wanted.wrapping_add(1);
@@ -764,7 +712,6 @@ impl State {
 }
 
 impl Decorator {
-    /// Returns the hosts of the entries that are gone.
     fn forget_oldest(&mut self) -> Vec<u32> {
         let mut seen: Vec<u64> = self.entries.values().map(|entry| entry.last_seen).collect();
         let kept_from = seen.len() - KEPT_ENTRIES;
@@ -800,7 +747,6 @@ impl TreePool {
     }
 }
 
-/// Fills the box that a node of Sunrise became.
 pub(crate) fn fill_host_div(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
@@ -842,7 +788,6 @@ fn materialize_tree(
         return materialize_retained_node(host, patcher, tokens, still, window, app).ok();
     }
     let nodes: FxHashMap<NodeId, &UiNode> = tree.nodes.iter().map(|node| (node.id, node)).collect();
-    // The same tree can be on many rows, so its own numbers are not enough to tell them apart.
     let prefix = match id {
         HostId::Rule(number) | HostId::Ruler(number) => format!("sunrise-vnode-r{number}"),
         HostId::Decoration(number) => format!("sunrise-vnode-d{number}"),

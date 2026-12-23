@@ -1,6 +1,3 @@
-//! Marks servers and DMs as read, the way Discord's own "Mark As Read" on a folder and on a
-//! category does it. Discord picks what is unread and sends it in groups of 100, one by one.
-
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::time::Duration;
@@ -19,7 +16,6 @@ const RESULT_WORDS: usize = 32;
 const TASK_DONE: u8 = 1;
 const RESULT_OK: u32 = u32::MAX;
 
-/// The client is a reference to Discord's `Arc`. Whoever keeps it takes a count of its own.
 type FnServersUnread =
     unsafe extern "C" fn(client: *const usize, servers: *const u64, len: usize) -> u8;
 type FnMarkServersRead = unsafe extern "C" fn(
@@ -40,14 +36,12 @@ struct Bindings {
     state_off: usize,
 }
 
-/// What may be marked as read. Discord leaves out what is read already.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadTargets {
     pub servers: Vec<u64>,
     pub dms: Vec<u64>,
 }
 
-/// How many Discord is marking. It does not say later whether its server took it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Marked {
     pub servers: usize,
@@ -57,7 +51,6 @@ pub struct Marked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadMode {
     Mark,
-    /// Only counts. DMs are the ones that would be handed to Discord.
     Count,
 }
 
@@ -98,10 +91,6 @@ pub fn install_read_all_from_locators(
     is_found
 }
 
-/// False if this version of Discord cannot do it. Otherwise `done` hears on the UI thread what
-/// came of it, and gets nothing if Discord was busy or it is not clear which account this is for.
-///
-/// It cannot be undone, so every caller has to make sure that the user asked for it with a click.
 pub fn mark_read(
     targets: ReadTargets,
     mode: ReadMode,
@@ -165,8 +154,6 @@ unsafe fn run(
     }
 }
 
-/// Runs the task that Discord would run in the background. It is over after one run. Returns how
-/// many of the channels were unread.
 unsafe fn mark_channels(bindings: Bindings, client: *const usize, channels: &[u64]) -> usize {
     if channels.is_empty() {
         return 0;
@@ -180,7 +167,6 @@ unsafe fn mark_channels(bindings: Bindings, client: *const usize, channels: &[u6
     let state = unsafe { *task.as_ptr().cast::<u8>().add(bindings.state_off) };
     if state != TASK_DONE || result[0] as u32 != RESULT_OK {
         tracing::warn!(state, "Discord did not finish marking the DMs as read");
-        // What it holds on to cannot be freed from here.
         std::mem::forget(task);
         return 0;
     }

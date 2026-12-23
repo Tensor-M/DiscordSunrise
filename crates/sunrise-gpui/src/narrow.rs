@@ -1,7 +1,3 @@
-//! Hides what a plugin added while the element around it is too narrow. How wide that is only
-//! shows after layout, so this goes by the last frame. What is hidden has no influence on it, so
-//! it cannot go back and forth.
-
 use std::ffi::c_void;
 
 use parking_lot::Mutex;
@@ -15,9 +11,7 @@ use crate::splicer::{
 };
 use crate::wndproc::{post_ui_thread_task, subclassed_hwnd};
 
-/// A child without height that is as wide as the element it is in.
 const RULER_PREFIX: &str = "sunrise-ruler-";
-/// What is hidden comes back a little later than it went, for a hand that is not steady.
 const SLACK: f32 = 8.0;
 
 struct Room {
@@ -41,7 +35,6 @@ impl Room {
         }
     }
 
-    /// Hidden until it is known how much room there is. Returns whether that changed.
     fn update(&mut self, needed: f32, width: Option<f32>) -> bool {
         let was_too_narrow = self.is_hidden && self.width.is_some();
         let slack = if was_too_narrow { SLACK } else { 0.0 };
@@ -64,8 +57,6 @@ fn with_room<T>(rule_id: &str, window: usize, run: impl FnOnce(&mut Room) -> T) 
     run(&mut rooms[at])
 }
 
-/// How wide the element has to be for what the rule adds. Only for rules that name one element,
-/// because the others can be on several with different widths.
 pub(crate) fn needed_width(rule: &GuiMutationRule) -> Option<f32> {
     let names_one = matches!(
         rule.selector,
@@ -86,7 +77,6 @@ pub(crate) fn is_too_narrow(rule: &GuiMutationRule, window: *mut c_void) -> bool
     })
 }
 
-/// Call with a box that is in the element. It takes no room there.
 pub(crate) fn fill_ruler(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
@@ -123,7 +113,6 @@ fn lay_flat(
     patch_div_style_with(host, div, patcher, tokens, &taffy, &VisualStylePatch::default(), None);
 }
 
-/// Call with every element that has a place. Returns whether it was one of the rulers.
 pub(crate) fn measure(element_id: &str, width: f32, window: *mut c_void) -> bool {
     let Some(rule_id) = element_id.strip_prefix(RULER_PREFIX) else {
         return false;
@@ -188,7 +177,6 @@ mod tests {
         assert!(!hidden_at(308.0));
         assert!(!hidden_at(300.0));
         assert!(hidden_at(200.0));
-        // Another window has a width of its own.
         assert!(is_too_narrow(&rule, 0x2000 as *mut c_void));
         assert!(!hidden_at(400.0));
         assert!(is_too_narrow(&rule, 0x2000 as *mut c_void));

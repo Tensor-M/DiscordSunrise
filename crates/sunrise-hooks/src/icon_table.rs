@@ -9,7 +9,6 @@ const ICON_SIZE: u32 = 80;
 const ICON_VARIANTS: u32 = 0x10;
 const VARIANT_PATH: u32 = 0x18;
 
-/// Where Discord keeps the pointer to its list of icons. Its title bar button looks one up there.
 pub(crate) fn solve_icon_table(pe: &PeImage, title_bar_button: u32) -> Option<u32> {
     let code = decode(pe, pe.find_function(title_bar_button)?);
     code.windows(3)

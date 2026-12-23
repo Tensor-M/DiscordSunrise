@@ -1,6 +1,5 @@
 import type { PresenceRecord, RawPresences } from "@sunrise/sdk";
 
-/** Who is online in a test. `set` stands for something that Discord sent. */
 export function createMockPresences(
   online: Map<string, PresenceRecord>,
   send: (handlerId: number, eventJson: string) => void,
@@ -24,7 +23,6 @@ export function createMockPresences(
     get watchers() {
       return watchers.size;
     },
-    /** `null` for someone who went offline. */
     set(userId: string, presence: Partial<PresenceRecord> | null) {
       if (presence === null) online.delete(userId);
       else {

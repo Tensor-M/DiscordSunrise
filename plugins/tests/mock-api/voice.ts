@@ -31,12 +31,10 @@ export function createMockVoice() {
   const mock = {
     raw,
     volumes,
-    /** As if this version of Discord did not have what is needed. */
     isUnsupported: false,
     get limit() {
       return limit;
     },
-    /** As if the user had moved a slider past 200%, or back. */
     changeBoosts(boosts: VoiceBoosts) {
       if (limit) limit.saved = boosts;
       onChange?.();

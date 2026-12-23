@@ -2,20 +2,16 @@ import type { HandlerId, TitleBarButtonSpec, UiEvent } from "../types.ts";
 
 export interface TitleBarButtonOptions {
   id: string;
-  /** One of Discord's icons ("icons/Inbox.svg") or your own from `registerSvgIcon`. */
   icon: string | number;
   activeIcon?: string | number | null;
   active?: boolean;
-  /** Draws the icon in red. */
   danger?: boolean;
   tooltip: string;
   onClick?: HandlerId | ((event: UiEvent) => void);
-  /** Runs when the user clicks anything else in Discord. */
   onClickOutside?: (() => void) | null;
 }
 
 export interface TitleBarClient {
-  /** Puts a button on the left of Discord's own in the title bar. */
   mountTitleBarButton(opts: TitleBarButtonOptions): () => void;
   updateTitleBarButton(opts: Partial<TitleBarButtonOptions> & { id: string }): void;
   unmountTitleBarButton(buttonId: string): void;

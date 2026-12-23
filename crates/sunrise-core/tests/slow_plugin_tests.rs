@@ -1,6 +1,3 @@
-//! Plugins that are too slow to start. "Too slow" is an endless loop here, so that it does not
-//! matter how busy the PC is.
-
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +8,6 @@ use sunrise_gpui::drawer::DrawerCommand;
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
 const RETRY_AFTER: Duration = Duration::from_secs(11);
 
-/// Hangs while "hang" is stored, at most as often as it says.
 const SOURCE: &str = r#"globalThis.__sunrise_register({
     start(ctx) {
         const left = Number(ctx.storage.get("hang") || 0);
@@ -58,7 +54,6 @@ impl Setup {
         });
     }
 
-    /// Whether the plugin runs. The settings page has to say the same.
     fn is_running(&self) -> bool {
         let is_loaded = !self.session.runtime().js_host().loaded_plugin_ids().is_empty();
         let drawer = self.session.bridge().gpui().drawer.lock();

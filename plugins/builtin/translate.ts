@@ -115,11 +115,9 @@ export const settings = definePluginSettings({
 
 export interface Translation {
   text: string;
-  /** As the service calls the language. `null` if it does not say. */
   from: string | null;
 }
 
-/** Text that no service may touch, or a link, a mention or a piece of code would break. */
 const KEPT = new RegExp(
   [
     /^@silent(?=\s)/,
@@ -141,7 +139,6 @@ export function hasWords(text: string): boolean {
   return LETTER.test(text.replace(KEPT, ""));
 }
 
-/** Puts back what was kept, or returns `null` if a mark got lost, moved into a word, or doubled. */
 function putBack(text: string, kept: string[]): string | null {
   const found: number[] = [];
   const whole = text.replace(/⟦\s*(\d+)\s*⟧/g, (_mark, index) => {
@@ -154,10 +151,8 @@ function putBack(text: string, kept: string[]): string | null {
 
 const baseLanguage = (code: string) => code.toLowerCase().split(/[-_]/)[0].replace(/^(nb|nn)$/, "no").replace(/^iw$/, "he");
 
-/** Whether text in the language `from` can stay as it is. */
 export function isLanguage(from: string | null, to: string): boolean {
   if (!from || baseLanguage(from) !== baseLanguage(to)) return false;
-  // Simplified and traditional Chinese are written differently.
   return baseLanguage(to) !== "zh" || !/-/.test(from) || from.toLowerCase() === to.toLowerCase();
 }
 
@@ -245,7 +240,6 @@ const askService: Record<ServiceId, Ask> = {
       { q: [text], target: to, format: "text" },
       { "X-goog-api-key": needKey(name) },
     );
-    // Google calls a wrong key a bad request.
     if (response.status === 400 && response.body.includes("API key")) refuse(name, 403);
     if (!isOk(response)) refuse(name, response.status);
     type Answer = { data?: { translations?: { translatedText?: string; detectedSourceLanguage?: string }[] } };
@@ -285,11 +279,9 @@ const askService: Record<ServiceId, Ask> = {
 
 const currentService = () => (settings.store.service in SERVICES ? settings.store.service : "google") as ServiceId;
 
-/** Translates `text`, and leaves mentions, links, emojis and code in it alone. */
 async function translateText(ctx: SunriseClient, text: string, to: string): Promise<Translation> {
   const service = currentService();
   const ask = async (part: string) => {
-    // Half of an emoji cannot be sent.
     const answer = await askService[service](ctx, part.replace(/\p{Surrogate}/gu, ""), to);
     if (!answer.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
     return answer;
@@ -313,7 +305,6 @@ async function translateText(ctx: SunriseClient, text: string, to: string): Prom
   return { text: result, from: answer.from };
 }
 
-/** Remembers translations while Discord is open. They are never saved. */
 export function createTranslator(ctx: SunriseClient) {
   const known = new Map<string, Promise<Translation>>();
   return (text: string, to: string): Promise<Translation> => {
@@ -328,13 +319,11 @@ export function createTranslator(ctx: SunriseClient) {
 }
 
 const BUTTON_ID = "translate-writing";
-/** Kept in the plugin's storage. */
 const WRITING = "writing";
 
 const LANGUAGE_SHAPE =
   "M11 2a1 1 0 1 0-2 0v1H3a1 1 0 0 0 0 2h9.94a8.04 8.04 0 0 1-2.76 5.11l-.14.12-.2-.16a7.9 7.9 0 0 1-2.38-3.4 1 1 0 1 0-1.88.67 9.9 9.9 0 0 0 2.92 4.21l-3.15 2.69a1 1 0 0 0 1.3 1.52l3.4-2.91 1.31 1.08a1 1 0 1 0 1.28-1.53l-1.04-.87c1.9-1.68 3.1-4.02 3.35-6.53H17a1 1 0 1 0 0-2h-6V2ZM22.77 22H20.5l-.99-2.77H14.3L13.3 22h-2.27l4.72-12.42h2.3L22.77 22ZM16.9 11.87l-1.92 5.43h3.85l-1.93-5.43Z";
 const OFF_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="#000" fill-rule="evenodd" clip-rule="evenodd" d="${LANGUAGE_SHAPE}"/></svg>`;
-/** The same shape cut out of a square. */
 const ON_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><g transform="translate(3.8 3.8) scale(.68)"><path fill="#000" fill-rule="evenodd" clip-rule="evenodd" d="M-2.7 3.2a5.9 5.9 0 0 1 5.9-5.9h17.6a5.9 5.9 0 0 1 5.9 5.9v17.6a5.9 5.9 0 0 1-5.9 5.9H3.2a5.9 5.9 0 0 1-5.9-5.9V3.2Z${LANGUAGE_SHAPE}"/></g></svg>`;
 
 const SHORT_BREAK = 60_000;
@@ -354,11 +343,9 @@ type State =
   | { kind: "done"; text: string; from: string | null; service: string; source: string }
   | { kind: "same"; from: string }
   | { kind: "failed"; why: string }
-  /** Nothing to show, and nothing to translate by itself. */
   | { kind: "hidden" };
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
-
 
 const note = (text: string, fg = "text-muted"): VNode => ui.text(text, { style: { fg, font_size: 12 } });
 
@@ -396,7 +383,6 @@ export default definePlugin({
     const translate = createTranslator(ctx);
     const states = new Map<string, State>();
     const waiting: string[] = [];
-    /** What was in a chat before Discord started. The store only knows what came in since then. */
     const older = new Map<string, Message>();
     let isRunning = true;
     let isReady = false;
@@ -406,7 +392,6 @@ export default definePlugin({
     let breakUntil = 0;
     let offSend: (() => void) | null = null;
     let isButtonShown = false;
-
 
     const show = (id: string, state: State) => {
       states.delete(id);
@@ -433,7 +418,6 @@ export default definePlugin({
         }
         state = { kind: "failed", why: reason(err) };
       }
-      // It was hidden or changed in the meantime, or the plugin was turned off.
       if (isRunning && states.get(id) === loading) show(id, state);
     };
 
@@ -471,7 +455,6 @@ export default definePlugin({
       isBusy = true;
       try {
         while (isRunning && settings.store.auto && waiting.length > 0) {
-          // What came on screen last is what the user is looking at.
           const id = waiting.pop()!;
           const message = states.has(id) ? null : findMessage(id);
           if (message) await translateMessage(id, message.content, true);
@@ -538,7 +521,6 @@ export default definePlugin({
 
     const translations = ctx.gui.decorate("message-content-", draw);
 
-    // The bar with Discord's buttons that comes up when the mouse is on a message.
     const barButtons = ctx.gui.decorate("msg-bar-", (id) => {
       const message = findMessage(id);
       if (message && !hasWords(message.content)) return null;
@@ -561,7 +543,6 @@ export default definePlugin({
 
     const offLoaded = ctx.messages.onLoaded((messages) => {
       remember(messages);
-      // They can be on screen already.
       if (settings.store.auto) translations.refresh(messages.map(({ id }) => id));
     });
 
@@ -654,8 +635,6 @@ export default definePlugin({
       },
     );
 
-    // Plugins start with the settings they come with, and get the saved ones one by one right after
-    // that. Until all are here, it is not clear which service the user has chosen, so messages wait.
     if (ctx.storage.get<boolean>(WRITING) === true) listen();
     ctx.timers.after(SETTLE, () => {
       isReady = true;

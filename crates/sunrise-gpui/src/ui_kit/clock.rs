@@ -1,10 +1,6 @@
-//! Times that change by themselves. What a clock shows follows from its [`ClockSpec`] and the
-//! current time, so the plugin only has to speak up when the clock stops or jumps.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sunrise_abi::ClockSpec;
 
-/// Timers have whole milliseconds, and one that fires too early would show the old second again.
 const PAST_THE_SECOND: Duration = Duration::from_millis(1);
 
 pub fn unix_ms() -> f64 {
@@ -13,7 +9,6 @@ pub fn unix_ms() -> f64 {
         .map_or(0.0, |since| since.as_secs_f64() * 1000.0)
 }
 
-/// The time on the clock, in milliseconds.
 pub fn clock_value(clock: &ClockSpec, now_ms: f64) -> f64 {
     let passed = if clock.running {
         (now_ms - clock.at_ms).max(0.0) * clock.rate.max(0.0)
@@ -32,7 +27,6 @@ pub fn clock_text(clock: &ClockSpec, now_ms: f64) -> String {
     format_clock(shown_seconds(clock, clock_value(clock, now_ms)))
 }
 
-/// `3:07`, or `1:02:45` from an hour on.
 pub fn format_clock(seconds: f64) -> String {
     let seconds = seconds.max(0.0) as u64;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -43,7 +37,6 @@ pub fn format_clock(seconds: f64) -> String {
     }
 }
 
-/// How long until the clock shows another second or gets to its end. None if it stands still.
 pub fn next_clock_change(clock: &ClockSpec, now_ms: f64) -> Option<Duration> {
     if !clock.running {
         return None;
@@ -68,7 +61,6 @@ fn counts_down(clock: &ClockSpec) -> bool {
     clock.to_ms.is_some_and(|to| to < clock.from_ms)
 }
 
-/// A countdown shows a second until it is over, so that it says 0:00 only at the end.
 fn shown_seconds(clock: &ClockSpec, value_ms: f64) -> f64 {
     if counts_down(clock) {
         (value_ms / 1000.0).ceil()

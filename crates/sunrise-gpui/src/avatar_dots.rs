@@ -1,13 +1,3 @@
-//! What plugins draw where an avatar has the dot that shows whether someone is online.
-//!
-//! Discord still draws the avatar and the ring that is cut out around the dot. Only the dot itself
-//! becomes transparent, and what the plugin draws goes on top of it. Whatever else Discord shows
-//! there stays: who is offline, who is typing, and its own signs for phones and VR headsets.
-//!
-//! Avatars come from three functions. Two return a finished element, so the avatar gets a box
-//! around it that holds both. The third returns a node of Discord's own UI layer. It only runs if
-//! Discord cannot draw such an avatar directly.
-
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -32,22 +22,15 @@ use crate::splicer::{
     patch_div_style_with, push_child_into_phoenix_div,
 };
 
-/// The name of the dot on an avatar, followed by the ID of the person, or of the direct message if
-/// Discord only knows that.
 pub(crate) const DOT_PREFIX: &str = "avatar-status-";
 
 const MIN_ID_DIGITS: usize = 15;
-/// Avatars that always show the user.
 const OWN_AVATARS: [&[u8]; 2] = [b"user-panel-avatar", b"account-popout-avatar"];
-/// The avatar in the profile that opens with a click on someone.
 const PROFILE_AVATAR: &[u8] = b"profile-card-avatar-face";
-/// Other numbers in the name of an avatar are not IDs.
 const DIRECT_MESSAGE_AVATAR: &[u8] = b"dm-avatar";
 
-/// Kinds of element IDs in GPUI.
 const NAMED: u8 = 2;
 const NAMED_AND_NUMBERED: u8 = 5;
-/// What counts the owners is in front of a picture.
 const RC_HEADER: usize = 0x10;
 
 const ONLINE: u8 = 0;
@@ -55,8 +38,6 @@ const IDLE: u8 = 1;
 const DO_NOT_DISTURB: u8 = 2;
 const STREAMING: u8 = 4;
 
-/// For each of Discord's avatar sizes: how wide the dot is, how wide the ring around it is, and
-/// how far both are away from the corner.
 const DOTS: [(f32, f32, f32); 13] = [
     (6.0, 2.0, 0.0),
     (6.0, 2.0, 0.0),
@@ -85,7 +66,6 @@ impl DotSize {
         self.0
     }
 
-    /// A bit larger than the dot, so that shapes can be told apart.
     pub fn width(self) -> f32 {
         let (dot, _, _) = DOTS[usize::from(self.0)];
         dot + 2.0
@@ -111,8 +91,6 @@ pub(crate) enum Person {
     Own,
 }
 
-/// Addresses look like `…/avatars/<user>/<picture>` or `…/users/<user>/avatars/<picture>`.
-/// Everyone without a picture has one of a few that say nothing about them.
 fn person_in_address(address: &str) -> Option<Snowflake> {
     let parts: Vec<&str> = address.split('/').collect();
     parts.windows(2).enumerate().find_map(|(at, pair)| {
@@ -125,7 +103,6 @@ fn person_in_address(address: &str) -> Option<Snowflake> {
     })
 }
 
-/// People without a picture get one of a few, at `…/embed/avatars/<number>.png`.
 fn number_of_default_picture(address: &str) -> Option<u64> {
     let (_, file) = address.split_once("/embed/avatars/")?;
     file.split_once('.')?.0.parse().ok()
@@ -149,13 +126,11 @@ fn is_plausible(address: usize) -> bool {
     address >= MIN_VALID_USER_PTR && address % 8 == 0
 }
 
-/// Whom a picture shows that GPUI still has to load, or has loaded that way.
 unsafe fn person_to_load(at: usize) -> Option<Snowflake> {
     let [kind, picture, table]: [usize; 3] = unsafe { read_at(at, 0) };
     if kind != PICTURE_TO_LOAD || !is_plausible(picture) || !is_plausible(table) {
         return None;
     }
-    // What a table of functions starts with: the one that drops it, and how large it is.
     let [drop_picture, size]: [usize; 2] = unsafe { read_at(table, 0) };
     let is_person = drop_picture == DROP_PERSON_PICTURE.load(Ordering::Relaxed)
         && size == PERSON_PICTURE_SIZE - RC_HEADER;
@@ -186,7 +161,6 @@ enum Kind {
     Gpui,
 }
 
-/// The description of an avatar that Discord is about to draw.
 #[derive(Clone, Copy)]
 struct Avatar {
     at: usize,
@@ -214,7 +188,6 @@ impl Avatar {
         }
     }
 
-    /// The dot, if it is one that a plugin may replace.
     unsafe fn dot(self) -> Option<DotSize> {
         let layout = self.layout();
         let byte = |offset: usize| unsafe { read_at::<u8>(self.at, offset) };
@@ -228,7 +201,6 @@ impl Avatar {
         DotSize::new(byte(layout.size))
     }
 
-    /// Whom the picture shows.
     unsafe fn person_in_picture(self) -> Option<Snowflake> {
         let at = self.at + self.layout().picture;
         match self.kind {
@@ -243,7 +215,6 @@ impl Avatar {
         }
     }
 
-    /// What Discord calls this avatar, without the number that some have.
     unsafe fn name(self) -> Option<&'static [u8]> {
         let at = self.at + self.layout().name;
         match self.kind {
@@ -260,8 +231,6 @@ impl Avatar {
         }
     }
 
-    /// Discord built this profile just before. Its avatar does not say whose it is, but the
-    /// picture that Discord picks for people without one depends on the ID.
     unsafe fn person_in_profile(self) -> Option<Person> {
         if !matches!(self.kind, Kind::Node) {
             return None;
@@ -293,7 +262,6 @@ impl Avatar {
         person_in_name(std::str::from_utf8(name).ok()?).map(Person::Id)
     }
 
-    /// Gives the dot a color that cannot be seen. Returns what was there.
     unsafe fn hide_dot(self) -> (u8, u32) {
         let layout = self.layout();
         unsafe {
@@ -316,15 +284,11 @@ impl Avatar {
     }
 }
 
-/// How far avatars get in one of the functions.
 #[derive(Default)]
 struct Count {
     avatars: AtomicU64,
-    /// Those with a dot that a plugin may replace.
     dots: AtomicU64,
-    /// Those of them where Sunrise knows whom they show.
     people: AtomicU64,
-    /// Those of them where a plugin draws something.
     drawn: AtomicU64,
 }
 
@@ -333,7 +297,6 @@ static COUNTS: [(&str, Count); 3] = [
     ("avatar_native", Count::new()),
     ("avatar_as_node", Count::new()),
 ];
-/// What Discord calls the avatars where nobody knows whom they show, and how often they came.
 static STRANGERS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 const MAX_STRANGERS: usize = 32;
 
@@ -348,7 +311,6 @@ impl Count {
     }
 }
 
-/// For the status of Sunrise. Only counts while a plugin replaces dots.
 pub struct AvatarCounts {
     pub function: &'static str,
     pub avatars: u64,
@@ -369,7 +331,6 @@ pub fn avatar_counts() -> Vec<AvatarCounts> {
     counts.collect()
 }
 
-/// The names of avatars with a dot whose person is unknown. IDs in them are left out.
 pub fn avatars_of_strangers() -> BTreeMap<String, u64> {
     STRANGERS.lock().clone()
 }
@@ -390,7 +351,6 @@ fn count_stranger(name: Option<&[u8]>) {
     }
 }
 
-/// What a plugin draws on a dot.
 struct Cover {
     id: HostId,
     tree: Arc<HostTree>,
@@ -448,7 +408,6 @@ fn with_styles<T>(run: impl FnOnce(&dyn PhoenixHostOps, Styles<'_>) -> T) -> Opt
     Some(run(materializer.host().as_ref(), (&patcher, &tokens)))
 }
 
-/// Puts both into one box. If that fails, the avatar stays alone.
 fn put_on(avatar: PhoenixAnyElement, cover: PhoenixAnyElement) -> PhoenixAnyElement {
     let both = with_styles(|host, (patcher, tokens)| {
         let mut around = [0; PHOENIX_DIV_SIZE];
@@ -481,7 +440,6 @@ pub type FnAvatar = unsafe extern "C" fn(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void;
-/// Everything after the person is only handed on.
 pub type FnPanelAvatar = unsafe extern "C" fn(
     out: *mut u8,
     person: Snowflake,
@@ -513,17 +471,11 @@ static ORIG_GPUI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_NODE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_IN_PANEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-/// Discord's function that drops the picture of a person.
 static DROP_PERSON_PICTURE: AtomicUsize = AtomicUsize::new(0);
-/// The players in the profiles next to a direct message, and whom they show. Only for the same
-/// frame, because later something else can be at the same place.
 static IN_PANEL: Mutex<SmallVec<[(usize, Snowflake); 2]>> = Mutex::new(SmallVec::new_const());
 static ORIG_IN_PROFILE: [AtomicPtr<c_void>; 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; 2];
-/// Whose profiles Discord built last, newest first.
 static PROFILES: Mutex<[Snowflake; 4]> = Mutex::new([0; 4]);
-/// The function for nodes does not get the window. The native one that Discord tries first does.
-/// Only for the same frame, because the window can be gone after that.
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub(crate) fn on_frame_end() {
@@ -563,7 +515,6 @@ pub fn install_panel_avatar_orig_ptr(orig: *mut c_void) {
     ORIG_IN_PANEL.store(orig, Ordering::Release);
 }
 
-/// Discord has this function twice, for two kinds of profile.
 pub fn profile_avatar_hook_targets() -> [*const c_void; 2] {
     [
         sunrise_profile_avatar_detour::<0> as *const c_void,
@@ -579,12 +530,10 @@ pub fn install_person_picture(drop_picture: usize) {
     DROP_PERSON_PICTURE.store(drop_picture, Ordering::Release);
 }
 
-/// Whether plugins can draw on dots in this Discord.
 pub fn can_replace_dots() -> bool {
     !ORIG_GPUI.load(Ordering::Acquire).is_null() && !ORIG_NATIVE.load(Ordering::Acquire).is_null()
 }
 
-/// Draws an avatar of GPUI. Discord hands over the description, so nobody reads it afterwards.
 pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
     out: *mut PhoenixAnyElement,
     avatar: *mut u8,
@@ -609,7 +558,6 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
     }
 }
 
-/// Turns an avatar of Discord's own UI layer into an element, if Discord can.
 pub unsafe extern "C" fn sunrise_native_avatar_detour(
     out: *mut PhoenixAnyElement,
     component: *mut u8,
@@ -618,7 +566,6 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
 ) -> *mut c_void {
     let orig = ORIG_NATIVE.load(Ordering::Acquire);
     if orig.is_null() {
-        // Nothing in here is how Discord says that it cannot.
         unsafe { (out as *mut usize).write(0) };
         return out as *mut c_void;
     }
@@ -632,7 +579,6 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
     unsafe {
         let before = described.hide_dot();
         let result = orig(out, component, window, app);
-        // Discord keeps the description if it could not use it.
         described.restore_dot(before);
         if (out as *const usize).read() == 0 {
             with_styles(|host, _| host.release_any_element(cover));
@@ -643,7 +589,6 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
     }
 }
 
-/// Builds the nodes of an avatar of Discord's own UI layer.
 pub unsafe extern "C" fn sunrise_node_avatar_detour(
     avatar: *mut u8,
     colors: *mut u8,
@@ -673,8 +618,6 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
     }
 }
 
-/// Makes the avatar for the profile next to a direct message. It has a player with an address, and
-/// that says nothing about people without a picture of their own.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn sunrise_panel_avatar_detour(
     out: *mut u8,
@@ -706,7 +649,6 @@ pub unsafe extern "C" fn sunrise_panel_avatar_detour(
     result
 }
 
-/// Makes the node with the avatar in a profile that opens with a click on someone.
 pub unsafe extern "C" fn sunrise_profile_avatar_detour<const WHICH: usize>(
     profile: *const u8,
     a2: usize,

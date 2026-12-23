@@ -222,8 +222,6 @@ pub fn validate_sandbox_launch_contract(
     Ok(())
 }
 
-/// Discord may keep its local cache only if everything else that keeps the sandbox apart from the
-/// user's Discord is in place, also what the DLL does.
 pub fn validate_sandbox_launch_with_store(
     args: &[String],
     env: &BTreeMap<String, String>,

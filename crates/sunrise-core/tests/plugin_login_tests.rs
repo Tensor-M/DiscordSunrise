@@ -1,5 +1,3 @@
-//! What a plugin that listens to everything sees when Discord logs in.
-
 use serde_json::json;
 use sunrise_abi::{GatewayEvent, PluginManifest, PluginPermission, StorageProvider};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
@@ -43,7 +41,6 @@ fn a_plugin_finds_the_store_filled_but_never_gets_the_users_keys() {
     });
     let seen = || session.bridge().kv_get("nosy", "seen").unwrap().unwrap();
 
-    // The way of the hook, and the way of all other events.
     session.bridge().read_login_event("READY", &ready.to_string());
     assert_eq!(seen(), "READY {} 100 1\n");
     session.process_gateway_event(&GatewayEvent {

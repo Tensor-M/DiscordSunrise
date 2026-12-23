@@ -153,7 +153,6 @@ pub struct SunriseSessionConfig {
     pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
     pub rest_transport: Option<Arc<dyn RestTransport>>,
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
-    /// Whether plugins can reach other servers, if there is no `external_fetch`.
     pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
     pub enable_loopback_proxy: bool,
@@ -201,7 +200,6 @@ const LOADING_CATALOG: &str = "Loading the list of plugins.";
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// How long Discord may take longer to close so that the last changes get saved.
 const LOADED_MESSAGES_PER_CALL: usize = 50;
-/// How long Discord waits with removing a message until the plugins know.
 const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -239,7 +237,6 @@ pub struct SunriseCoreSession {
     outgoing: OutgoingMessages,
     slow_plugins: SlowPlugins,
 }
-
 
 impl SunriseCoreSession {
     pub fn new(config: SunriseSessionConfig) -> Result<Arc<Self>, CoreError> {
@@ -1969,15 +1966,12 @@ impl SunriseCoreSession {
         }
     }
 
-    /// Call it with every message that Discord reads.
     pub fn take_loaded_message(&self, json: &str) {
         if self.bridge.queue_loaded_message(json) {
             self.queue_ui_job(UiJob::LoadedMessages);
         }
     }
 
-    /// Call it right before Discord removes a message. If the plugins are busy, it does not wait
-    /// long for them.
     pub fn tell_removed_message(&self, channel_id: Snowflake, id: Snowflake) {
         self.queue_ui_job(UiJob::RemovedMessage { channel_id, id });
         self.bridge.wait_for_told_delete(id, TELL_REMOVED_TIMEOUT);
@@ -2372,7 +2366,6 @@ impl SunriseCoreSession {
         let _ = self.bridge.gpui().sync_post_command_state(false);
     }
 
-    /// A plugin that is too slow gets another chance later.
     fn start_js_plugin(
         &self,
         manifest: PluginManifest,
@@ -2406,7 +2399,6 @@ impl SunriseCoreSession {
             if self.reload_plugin_from_source(&plugin_id) {
                 tracing::info!(plugin = %plugin_id, "the plugin started after all");
             } else if self.slow_plugins.due_at(&plugin_id) == was_due_at {
-                // It did not even come to a try, for example because its file is gone.
                 self.slow_plugins.forget(&plugin_id);
             }
             self.sync_native_settings_snapshot();
@@ -2624,7 +2616,6 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
     }
     perms
 }
-
 
 /// What a setting without a default starts as.
 fn empty_setting_json(option_type: SettingOptionType, min: Option<f64>) -> String {
