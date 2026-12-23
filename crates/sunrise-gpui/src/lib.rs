@@ -25,6 +25,7 @@ pub mod slots;
 pub mod splicer;
 pub mod theme_tokens;
 pub mod title_bar;
+pub mod title_bar_buttons;
 pub mod toast;
 pub mod ui_kit;
 pub mod underlay;
@@ -201,6 +202,7 @@ impl GpuiSubsystem {
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
         crate::toast::install_toasts_from_locators(module_base, &locators, wrap);
         crate::title_bar::install_title_bar_from_locators(module_base, &locators, wrap);
+        crate::title_bar_buttons::install_icon_table_from_locators(module_base, &locators);
         crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
     }

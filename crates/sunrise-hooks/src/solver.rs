@@ -28,7 +28,7 @@ use sunrise_abi::{
     RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
-    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -930,6 +930,9 @@ pub fn resolve_binary_with_report(
             (OFF_TITLE_BAR_UPDATE_ICON, title_bar.update_icon),
         ] {
             table.struct_offsets.insert(key.to_owned(), off);
+        }
+        if let Some(icons) = crate::icon_table::solve_icon_table(&pe, title_bar.button) {
+            table.rvas.insert(RVA_ICON_TABLE.to_owned(), icons as u64);
         }
     }
 

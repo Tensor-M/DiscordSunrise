@@ -87,7 +87,7 @@ use sunrise_hooks::{
     ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer, update::get_update_source,
+    set_gateway_interceptor, set_http_poll_observer,
 };
 
 use crate::error::CoreError;
@@ -1203,7 +1203,6 @@ impl ActiveHooksBundle {
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
-            && get_update_source().is_some()
             && !is_hook_quarantined(quarantined, "title_bar")
             && !is_hook_quarantined(quarantined, "title_bar_button")
         {

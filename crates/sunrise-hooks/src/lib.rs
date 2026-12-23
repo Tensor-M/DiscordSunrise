@@ -6,6 +6,7 @@ pub mod detour;
 pub mod error;
 pub mod gateway;
 pub mod iat;
+mod icon_table;
 pub mod manifest;
 pub mod update;
 pub mod net;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
+    TitleBarButtonSpec,
 };
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
@@ -72,6 +73,7 @@ struct TestBridge {
     gui_rules: Mutex<Vec<GuiMutationRule>>,
     svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
+    title_bar_buttons: Mutex<Vec<TitleBarButtonSpec>>,
     context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
     settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
@@ -104,6 +106,7 @@ impl Default for TestBridge {
             gui_rules: Mutex::new(Vec::new()),
             svg_assets: Mutex::new(BTreeMap::new()),
             chatbar_buttons: Mutex::new(Vec::new()),
+            title_bar_buttons: Mutex::new(Vec::new()),
             context_menu_items: Mutex::new(Vec::new()),
             settings_sections: Mutex::new(Vec::new()),
             settings_schemas: Mutex::new(BTreeMap::new()),
@@ -306,6 +309,21 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
     }
     fn clear_plugin_chatbar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.chatbar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn upsert_title_bar_button(&self, button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != button.plugin_id || b.button_id != button.button_id);
+        buttons.push(button);
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != plugin_id || b.button_id != button_id);
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.title_bar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
         Ok(())
     }
     fn add_context_menu_item(&self, item: ContextMenuItemSpec) -> Result<(), BridgeError> {
@@ -2016,4 +2034,44 @@ fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
     assert_eq!(read("first", "sent").as_deref(), Some("yes"));
     assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
     assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}
+
+#[test]
+fn title_bar_buttons_belong_to_the_plugin_that_put_them_there() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+const button = (id, extra) => JSON.stringify({ button_id: id, plugin_id: "someone-else", tooltip: id, ...extra });
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.gui.addTitleBarButton(button("a", { handler_id: 5 }));
+        ctx.gui.addTitleBarButton(button("b", { handler_id: 6, outside_handler_id: 7, danger: true }));
+        ctx.gui.addTitleBarButton(button("c", {}));
+        ctx.gui.removeTitleBarButton("c");
+        ctx.slots.onEvent(5, () => ctx.gui.removeTitleBarButton("a"));
+        ctx.slots.onEvent(6, () => ctx.gui.clearAll());
+    }
+});
+"##;
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load");
+    let shown = || {
+        let buttons = bridge.title_bar_buttons.lock();
+        buttons.iter().map(|b| b.button_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["a", "b"]);
+    let last = bridge.title_bar_buttons.lock()[1].clone();
+    assert_eq!(last.plugin_id, "bar-plug");
+    assert_eq!((last.handler_id, last.outside_handler_id, last.danger), (6, Some(7), true));
+
+    runtime.dispatch_ui_event("bar-plug", 5, UiEvent::Click).expect("click a");
+    assert_eq!(shown(), ["b"]);
+    runtime.dispatch_ui_event("bar-plug", 6, UiEvent::Click).expect("click b");
+    assert!(shown().is_empty());
+
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load again");
+    runtime.unload_plugin("bar-plug").expect("unload");
+    assert!(shown().is_empty());
 }

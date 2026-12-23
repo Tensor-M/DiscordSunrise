@@ -117,6 +117,7 @@ pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
 pub const RVA_TITLE_BAR_BUTTON: &str = "title_bar_button";
 pub const RVA_TITLE_BAR_UPDATE_STATE: &str = "title_bar_update_state";
+pub const RVA_ICON_TABLE: &str = "icon_table";
 pub const RVA_CLICKABLE_OCCLUDE: &str = "clickable_occlude";
 pub const RVA_CLICKABLE_INTO_ANY: &str = "clickable_into_any";
 pub const RVA_CLICKABLE_PUSH_CHILD: &str = "clickable_push_child";
@@ -269,6 +270,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON,
     RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_ICON_TABLE,
     RVA_CLICKABLE_OCCLUDE,
     RVA_CLICKABLE_INTO_ANY,
     RVA_CLICKABLE_PUSH_CHILD,
