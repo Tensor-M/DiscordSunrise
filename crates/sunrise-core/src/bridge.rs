@@ -1,6 +1,7 @@
 mod account;
 mod decorate;
 mod loaded;
+mod removed;
 mod media;
 mod presences;
 mod voice;
@@ -110,6 +111,7 @@ impl SunriseBridgeConfig {
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
     loaded: loaded::LoadedMessageQueue,
+    told_deletes: removed::ToldDeletes,
     presence_watchers: presences::PresenceWatchers,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
     fast_meta: Arc<FastMetaStore>,
@@ -165,6 +167,7 @@ impl SunriseHostBridge {
         Ok(Self {
             shadow_store,
             loaded: loaded::LoadedMessageQueue::default(),
+            told_deletes: removed::ToldDeletes::default(),
             presence_watchers: presences::PresenceWatchers::default(),
             meta_json: DashMap::new(),
             fast_meta,
@@ -380,6 +383,21 @@ impl SunriseHostBridge {
         if event.name.starts_with("MESSAGE_") {
             self.store_loaded_messages();
         }
+        if event.name == "MESSAGE_DELETE" {
+            let deleted = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
+            let id = deleted.and_then(|deleted| deleted["id"].as_str()?.parse().ok());
+            if let Some(id) = id {
+                let answer = self.told_deletes.once(id, || self.tell_plugins(event));
+                return answer.unwrap_or_else(|| (GatewayInterceptOutcome::Pass, Some(event.clone())));
+            }
+        }
+        self.tell_plugins(event)
+    }
+
+    fn tell_plugins(
+        &self,
+        event: &GatewayEvent,
+    ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
         let (outcome, effective) = self.gateway_pipeline.process_inbound(event);
         match &effective {
             Some(ev) => {

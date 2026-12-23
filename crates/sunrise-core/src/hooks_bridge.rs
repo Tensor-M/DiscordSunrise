@@ -1682,6 +1682,21 @@ impl ActiveHooksBundle {
             });
             self.kept_message_detours.extend(detour);
         }
+        let remove = locators
+            .rva(sunrise_abi::RVA_REMOVE_MESSAGE)
+            .filter(|_| !is_hook_quarantined(quarantined, "remove_message"))
+            .and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    sunrise_hooks::remove_message_hook_target(),
+                    102,
+                    "remove_message",
+                    boot_state,
+                    sunrise_hooks::install_remove_message_orig,
+                )
+            });
+        self.kept_message_detours.extend(remove);
         sunrise_gpui::chat_reply::skip_messages(sunrise_hooks::is_message_kept);
         sunrise_hooks::set_shown_change_callback(sunrise_gpui::redraw::redraw_with_new_sizes);
     }

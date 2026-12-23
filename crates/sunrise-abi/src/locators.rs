@@ -153,6 +153,7 @@ pub const RVA_MESSAGE_SLICES: &str = "message_slices";
 pub const RVA_TIMELINE_ROWS: &str = "timeline_rows";
 pub const RVA_TIMELINE_UPDATE: &str = "timeline_update";
 pub const RVA_CLIENT_NOW: &str = "client_now";
+pub const RVA_REMOVE_MESSAGE: &str = "remove_message";
 pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
@@ -406,6 +407,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TIMELINE_ROWS,
     RVA_TIMELINE_UPDATE,
     RVA_CLIENT_NOW,
+    RVA_REMOVE_MESSAGE,
     RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
