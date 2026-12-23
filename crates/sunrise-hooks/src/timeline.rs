@@ -28,9 +28,17 @@ pub(crate) struct Timeline {
 }
 
 /// `type_off` is in a message, `item_id_off` in the `Arc` of a row.
-pub(crate) fn solve_timeline(pe: &PeImage, type_off: usize, item_id_off: usize) -> Option<Timeline> {
+pub(crate) fn solve_timeline(
+    pe: &PeImage,
+    type_off: usize,
+    item_id_off: usize,
+) -> Option<Timeline> {
     let functions = functions_that_check_type(pe, (type_off + ARC_HEADER) as u32);
-    single(functions.into_iter().filter_map(|rva| match_rows(pe, pe.find_function(rva)?, item_id_off)))
+    single(
+        functions
+            .into_iter()
+            .filter_map(|rva| match_rows(pe, pe.find_function(rva)?, item_id_off)),
+    )
 }
 
 fn functions_that_check_type(pe: &PeImage, type_off: u32) -> FxHashSet<u32> {
@@ -94,7 +102,10 @@ fn match_rows(pe: &PeImage, f: RuntimeFunction, item_id_off: usize) -> Option<Ti
 /// `fn(out, ring) { *out = [first.start, first.end, second.start, second.end] }`, for entries of 16
 /// bytes.
 fn splits_ring_buffer(pe: &PeImage, rva: u32) -> bool {
-    let Some(f) = pe.find_function(rva).filter(|f| f.begin_rva == rva && f.len() <= MAX_ITER_LEN) else {
+    let Some(f) = pe
+        .find_function(rva)
+        .filter(|f| f.begin_rva == rva && f.len() <= MAX_ITER_LEN)
+    else {
         return false;
     };
     let code = decode(pe, f);
@@ -113,7 +124,11 @@ fn splits_ring_buffer(pe: &PeImage, rva: u32) -> bool {
 
 /// How big a message is, from the functions that collect the ones they read. It has its ID at
 /// `id_off`.
-pub(crate) fn solve_message_size(pe: &PeImage, message_from_json: u32, id_off: usize) -> Option<usize> {
+pub(crate) fn solve_message_size(
+    pe: &PeImage,
+    message_from_json: u32,
+    id_off: usize,
+) -> Option<usize> {
     let callers: FxHashSet<u32> = find_callers(pe, &[message_from_json]);
     single(callers.into_iter().filter_map(|rva| {
         let code = decode(pe, pe.find_function(rva)?);
@@ -125,8 +140,13 @@ pub(crate) fn solve_message_size(pe: &PeImage, message_from_json: u32, id_off: u
                     && instr.immediate(1) == size
             })
         };
-        let sizes = code.iter().filter(|instr| is_scaled(instr)).map(|instr| instr.immediate(2));
-        single(sizes.filter(|&size| size > id_off as u64 && size < MAX_MESSAGE_SIZE && copied(size)))
+        let sizes = code
+            .iter()
+            .filter(|instr| is_scaled(instr))
+            .map(|instr| instr.immediate(2));
+        single(
+            sizes.filter(|&size| size > id_off as u64 && size < MAX_MESSAGE_SIZE && copied(size)),
+        )
     }))
     .map(|size| size as usize)
 }
@@ -140,33 +160,44 @@ fn is_scaled(instr: &Instruction) -> bool {
 pub(crate) fn solve_timeline_update(pe: &PeImage, rows: u32) -> Option<u32> {
     let rebuild = single(find_callers(pe, &[rows]).into_iter())?;
     let refresh: Vec<u32> = find_callers(pe, &[rebuild]).into_iter().collect();
-    single(find_callers(pe, &refresh).into_iter().filter(|&rva| takes_flag(pe, rva) && is_method(pe, rva)))
+    single(
+        find_callers(pe, &refresh)
+            .into_iter()
+            .filter(|&rva| takes_flag(pe, rva) && is_method(pe, rva)),
+    )
 }
 
 fn takes_flag(pe: &PeImage, rva: u32) -> bool {
-    pe.find_function(rva).filter(|f| f.begin_rva == rva).is_some_and(|f| {
-        let code = decode(pe, f);
-        let Some(kept) = code.iter().take(24).find(|instr| {
-            instr.mnemonic() == Mnemonic::Mov
-                && instr.op0_kind() == OpKind::Register
-                && instr.op1_kind() == OpKind::Register
-                && instr.op1_register() == Register::R8D
-        }) else {
-            return false;
-        };
-        code.iter().take(48).any(|instr| {
-            instr.mnemonic() == Mnemonic::Test
-                && instr.op0_register().size() == 1
-                && instr.op0_register().full_register32() == kept.op0_register()
+    pe.find_function(rva)
+        .filter(|f| f.begin_rva == rva)
+        .is_some_and(|f| {
+            let code = decode(pe, f);
+            let Some(kept) = code.iter().take(24).find(|instr| {
+                instr.mnemonic() == Mnemonic::Mov
+                    && instr.op0_kind() == OpKind::Register
+                    && instr.op1_kind() == OpKind::Register
+                    && instr.op1_register() == Register::R8D
+            }) else {
+                return false;
+            };
+            code.iter().take(48).any(|instr| {
+                instr.mnemonic() == Mnemonic::Test
+                    && instr.op0_register().size() == 1
+                    && instr.op0_register().full_register32() == kept.op0_register()
+            })
         })
-    })
 }
 
 fn is_method(pe: &PeImage, rva: u32) -> bool {
     let method = (pe.image_base + u64::from(rva)).to_le_bytes();
-    pe.rdata_bytes().par_chunks_exact(8).any(|word| word == method)
+    pe.rdata_bytes()
+        .par_chunks_exact(8)
+        .any(|word| word == method)
 }
 
 fn find_callers(pe: &PeImage, targets: &[u32]) -> FxHashSet<u32> {
-    find_direct_callers_batch(pe, targets).into_values().flatten().collect()
+    find_direct_callers_batch(pe, targets)
+        .into_values()
+        .flatten()
+        .collect()
 }

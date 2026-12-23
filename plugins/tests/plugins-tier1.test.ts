@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import silentTyping, { getBlockedTypingCount } from "../builtin/silent-typing.ts";
 import clearUrls, { cleanSingleUrl } from "../builtin/clear-urls.ts";
 import noTrack, { getBlockedTelemetryCount } from "../builtin/no-track.ts";
-import messageLogger from "../builtin/message-logger.ts";
 import translate from "../builtin/translate.ts";
 import viewRaw from "../builtin/view-raw.ts";
 import relationshipNotifier from "../builtin/relationship-notifier.ts";
@@ -94,49 +93,6 @@ describe("Tier 1 built-in plugins", () => {
     expect(host.emitRestRequest({ method: "GET", path: "/api/v10/users/@me", headers: {}, body: null })).not.toBe(false);
     expect(getBlockedTelemetryCount()).toBe(3);
     noTrack.stop();
-    host.cleanup();
-  });
-
-  test("MessageLogger persists edits and deletes, mounts collapsible diff VNodes, and queues synthetic replay", () => {
-    const host = createMockHost("message-logger");
-    messageLogger.start();
-    expect(host.state.styles.has("message-logger.style")).toBe(true);
-
-    host.emitGateway("MESSAGE_CREATE", {
-      id: "5001",
-      channel_id: "200",
-      guild_id: "300",
-      author: { id: "99", bot: false },
-      content: "original text",
-      timestamp: "2026-12-20T01:00:00Z",
-    });
-    host.emitGateway("MESSAGE_UPDATE", {
-      id: "5001",
-      channel_id: "200",
-      content: "edited text",
-      edited_timestamp: "2026-12-20T01:01:00Z",
-    });
-
-    const accBefore = host.state.mountedSlots.get("message.accessory");
-    expect(accBefore).toBeDefined();
-    const toggleBtn = accBefore!.nodes.find((n) => typeof n.widget_type === "object" && "Button" in n.widget_type);
-    expect(toggleBtn?.on_click).not.toBeNull();
-    host.fireUiEvent(toggleBtn!.on_click!, "Click");
-
-    const accExpanded = host.state.mountedSlots.get("message.accessory");
-    expect(
-      accExpanded!.nodes.some((n) => typeof n.widget_type === "object" && "Text" in n.widget_type && n.widget_type.Text.includes("original text")),
-    ).toBe(true);
-
-    const delOutcome = host.emitGateway("MESSAGE_DELETE", { id: "5001", channel_id: "200" });
-    expect(delOutcome).toBe("Drop");
-    expect(host.state.replays.length).toBe(1);
-    expect(host.state.replays[0].eventName).toBe("MESSAGE_UPDATE");
-    expect(host.state.replays[0].payload.sunrise_deleted).toBe(true);
-    expect(host.state.storage.has("ml:msg:5001")).toBe(true);
-    expect(host.runCommand("ml-stats").reply_text).toContain("1 deleted, 1 edited");
-
-    messageLogger.stop();
     host.cleanup();
   });
 

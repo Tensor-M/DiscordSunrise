@@ -21,5 +21,6 @@ pub trait LoadedMessages: Send + Sync {
     }
 
     /// Stops showing one message that the plugin has kept, or all of them, and lets go of the text.
+    /// With an ID, the earlier versions of that message are gone too, also if it still exists.
     fn forget_messages(&self, _plugin_id: &str, _id: Option<Snowflake>) {}
 }

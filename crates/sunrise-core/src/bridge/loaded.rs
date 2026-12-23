@@ -104,6 +104,9 @@ impl LoadedMessages for SunriseHostBridge {
     }
 
     fn forget_messages(&self, plugin_id: &str, id: Option<Snowflake>) {
+        if let Some(id) = id {
+            self.shadow_store.forget_edits(id);
+        }
         for id in forget_kept_messages(plugin_id, id) {
             self.shadow_store.forget_message(id);
         }

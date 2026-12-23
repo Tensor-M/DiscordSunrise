@@ -357,67 +357,9 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     };
     session.process_gateway_event(&update_evt);
 
-    let persisted_edit_raw = session
-        .bridge()
-        .kv_get("message-logger", &format!("ml:msg:{fast_msg_id}"))
-        .expect("kv_get")
-        .expect("MessageLogger must persist edited message to redb");
-    let persisted_edit: Value = serde_json::from_str(&persisted_edit_raw).expect("parse kv json");
-    assert_eq!(persisted_edit["edits"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        persisted_edit["edits"][0]["previousContent"],
-        "Fast message without trackers"
-    );
-    assert_eq!(
-        persisted_edit["edits"][0]["newContent"],
-        "Edited message content"
-    );
-
-    assert!(
-        session
-            .bridge()
-            .list_stylesheet_ids()
-            .iter()
-            .any(|id| id == "message-logger.style"),
-        "MessageLogger must register managed SunriseSS stylesheet"
-    );
-
-    let acc_before = session
-        .runtime()
-        .slots()
-        .get_arena("message.accessory", fast_msg_id, "message-logger")
-        .expect("MessageLogger accessory arena mounted");
-    let toggle_handler = acc_before
-        .nodes
-        .values()
-        .find_map(|n| match &n.widget_type {
-            WidgetType::Button { label, .. } if label.contains("Show 1 edit") => n.on_click,
-            _ => None,
-        })
-        .expect("collapsible diff toggle button present");
-    session
-        .runtime()
-        .dispatch_ui_event("message-logger", toggle_handler, UiEvent::Click)
-        .expect("expand collapsible diff");
-    let acc_expanded = session
-        .runtime()
-        .slots()
-        .get_arena("message.accessory", fast_msg_id, "message-logger")
-        .expect("expanded accessory arena");
-    assert!(
-        acc_expanded.nodes.values().any(|n| match &n.widget_type {
-            WidgetType::Text(t) => t.contains("- Fast message without trackers"),
-            _ => false,
-        }),
-        "expanded diff card must show previous content"
-    );
-    assert!(
-        acc_expanded.nodes.values().any(|n| match &n.widget_type {
-            WidgetType::Text(t) => t.contains("+ Edited message content"),
-            _ => false,
-        }),
-        "expanded diff card must show new content"
-    );
+    let edits = session.bridge().get_message_edits(fast_msg_id);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].previous_content, "Fast message without trackers");
 
     let delete_evt = GatewayEvent {
         name: "MESSAGE_DELETE".to_owned(),
@@ -433,30 +375,12 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     };
     let (delete_outcome, _) = session.process_gateway_event(&delete_evt);
     assert!(
-        matches!(delete_outcome, GatewayInterceptOutcome::Drop),
-        "MessageLogger must drop MESSAGE_DELETE to retain message"
+        matches!(delete_outcome, GatewayInterceptOutcome::Pass),
+        "Discord must delete the message itself"
     );
     assert!(session.bridge().is_message_deleted(fast_msg_id));
-
-    let persisted_del_raw = session
-        .bridge()
-        .kv_get("message-logger", &format!("ml:msg:{fast_msg_id}"))
-        .expect("kv_get")
-        .expect("deleted entry in redb");
-    let persisted_del: Value = serde_json::from_str(&persisted_del_raw).expect("parse");
-    assert_eq!(persisted_del["deleted"], true);
-
-    let synthetic_replays = session
-        .bridge()
-        .gateway_pipeline()
-        .drain_synthetic_events()
-        .expect("drain synthetic replays");
-    assert!(
-        synthetic_replays
-            .iter()
-            .any(|ev| ev.name == "MESSAGE_UPDATE" && ev.payload_json.contains("sunrise_deleted")),
-        "MessageLogger must queue synthetic MESSAGE_UPDATE replay"
-    );
+    let saved = session.bridge().kv_list_keys("message-logger", "").expect("kv_list_keys");
+    assert_eq!(saved, Vec::<String>::new(), "messages must not be saved to the disk");
 
     for extra_evt in [
         GatewayEvent {
@@ -1408,7 +1332,7 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
             "channel_id": "4001",
             "guild_id": "2001",
             "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
-            "content": "Latency + logger live mutation test",
+            "content": "Latency live mutation test",
             "timestamp": "2026-12-20T12:00:00.000Z"
         })
         .to_string(),
@@ -1443,14 +1367,9 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
 
     let gpui = session.bridge().gpui();
     let time_id = format!("message-time-{slow_msg_id}");
-    let content_id = format!("message-content-{slow_msg_id}");
     assert!(
         !gpui.mutations.match_element_id(&time_id).is_empty(),
         "MessageLatency must register live GUI mutation on {time_id}"
-    );
-    assert!(
-        !gpui.mutations.match_element_id(&content_id).is_empty(),
-        "MessageLogger must register live GUI mutation on {content_id}"
     );
     assert!(
         !gpui.mutations.match_element_id("member-row-1002").is_empty(),

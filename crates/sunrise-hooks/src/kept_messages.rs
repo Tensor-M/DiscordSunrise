@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use sunrise_abi::{
-    LocatorTable, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_TIMELINE_CHANNEL, RVA_MESSAGE_DROP, Snowflake,
+    LocatorTable, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_TIMELINE_CHANNEL, RVA_MESSAGE_DROP,
+    Snowflake,
 };
 
 use crate::allocator::global_allocator;
@@ -29,6 +30,8 @@ const MAX_KNOWN_TIMELINES: usize = 64;
 /// Rust's `Arc` counts its strong and its weak references in front of the value.
 const ARC_HEADER: usize = 16;
 const ENTRY_SIZE: usize = 16;
+/// The message actions that copy the ID and the link. The others need the server.
+const COPY_ACTIONS: [u8; 2] = [5, 6];
 
 type FnTimelineRows = unsafe extern "C" fn(
     rows: *mut c_void,
@@ -39,7 +42,8 @@ type FnTimelineRows = unsafe extern "C" fn(
     old_len: usize,
     changed: usize,
 ) -> usize;
-type FnMessageSlices = unsafe extern "C" fn(slices: *mut [usize; 4], messages: *const c_void) -> usize;
+type FnMessageSlices =
+    unsafe extern "C" fn(slices: *mut [usize; 4], messages: *const c_void) -> usize;
 type FnTimelineUpdate =
     unsafe extern "C" fn(timeline: *mut c_void, client: *const c_void, force: u8) -> usize;
 type FnMessageAction =
@@ -141,7 +145,10 @@ impl KeptMessages {
     fn insert(&mut self, channel_id: Snowflake, id: Snowflake, kept: Kept) {
         self.remove(channel_id, id);
         self.bytes += kept.json.len();
-        self.channels.entry(channel_id).or_default().insert(id, kept);
+        self.channels
+            .entry(channel_id)
+            .or_default()
+            .insert(id, kept);
         self.order.push_back((channel_id, id));
         while self.order.len() > MAX_KEPT_MESSAGES || self.bytes > MAX_KEPT_BYTES {
             let Some(&(channel_id, id)) = self.order.front() else {
@@ -223,13 +230,19 @@ pub fn keep_message(owner: &str, channel_id: Snowflake, id: Snowflake, json: Arc
         json,
         message: None,
     };
-    KEPT.lock().get_or_insert_default().insert(channel_id, id, kept);
+    KEPT.lock()
+        .get_or_insert_default()
+        .insert(channel_id, id, kept);
     CHANGES.fetch_add(1, Ordering::Release);
 }
 
 /// Lets go of one message, or of all that `owner` keeps. Returns their IDs.
 pub fn forget_kept_messages(owner: &str, id: Option<Snowflake>) -> Vec<Snowflake> {
-    let forgotten = KEPT.lock().as_mut().map(|kept| kept.forget(owner, id)).unwrap_or_default();
+    let forgotten = KEPT
+        .lock()
+        .as_mut()
+        .map(|kept| kept.forget(owner, id))
+        .unwrap_or_default();
     if !forgotten.is_empty() {
         CHANGES.fetch_add(1, Ordering::Release);
     }
@@ -237,7 +250,9 @@ pub fn forget_kept_messages(owner: &str, id: Option<Snowflake>) -> Vec<Snowflake
 }
 
 pub fn is_message_kept(id: Snowflake) -> bool {
-    KEPT.lock().as_ref().is_some_and(|kept| kept.find(id).is_some())
+    KEPT.lock()
+        .as_ref()
+        .is_some_and(|kept| kept.find(id).is_some())
 }
 
 /// The kept messages of a chat while its rows are being made.
@@ -315,7 +330,10 @@ pub fn install_message_slices_orig(orig: usize) {
 }
 
 /// The first list that making the rows asks for is the one of the channel's messages.
-unsafe extern "C" fn message_slices_detour(slices: *mut [usize; 4], messages: *const c_void) -> usize {
+unsafe extern "C" fn message_slices_detour(
+    slices: *mut [usize; 4],
+    messages: *const c_void,
+) -> usize {
     let orig: FnMessageSlices =
         unsafe { std::mem::transmute(ORIG_MESSAGE_SLICES.load(Ordering::Acquire)) };
     let answer = unsafe { orig(slices, messages) };
@@ -343,7 +361,8 @@ impl Shown {
                 return None;
             }
             window.extend(
-                (0..size / ENTRY_SIZE).map(|at| unsafe { (start as *const [usize; 2]).add(at).read() }),
+                (0..size / ENTRY_SIZE)
+                    .map(|at| unsafe { (start as *const [usize; 2]).add(at).read() }),
             );
         }
         let ids: Vec<(Snowflake, bool)> = window
@@ -355,7 +374,9 @@ impl Shown {
             .collect();
         let kept: Vec<Snowflake> = self.messages.iter().map(|(id, _)| *id).collect();
         let has_nothing_between = HAS_NOTHING_BETWEEN.read().clone()?;
-        let places = place_kept(&ids, &kept, |a, b| has_nothing_between(self.channel_id, a, b))?;
+        let places = place_kept(&ids, &kept, |a, b| {
+            has_nothing_between(self.channel_id, a, b)
+        })?;
         self.entries = places
             .into_iter()
             .map(|place| match place {
@@ -383,8 +404,11 @@ fn place_kept(
     kept: &[Snowflake],
     has_nothing_between: impl Fn(Snowflake, Snowflake) -> bool,
 ) -> Option<Vec<Place>> {
-    let sent: Vec<Snowflake> =
-        window.iter().filter(|(_, is_sent)| *is_sent).map(|(id, _)| *id).collect();
+    let sent: Vec<Snowflake> = window
+        .iter()
+        .filter(|(_, is_sent)| *is_sent)
+        .map(|(id, _)| *id)
+        .collect();
     if !sent.is_sorted() || !kept.is_sorted() {
         return None;
     }
@@ -394,10 +418,17 @@ fn place_kept(
         (Some(_), Some(_)) => sent.binary_search(&id).is_err(),
         _ => has_nothing_between(0, Snowflake::MAX),
     };
-    let mut kept = kept.iter().enumerate().filter(|(_, id)| is_shown(**id)).peekable();
+    let mut kept = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| is_shown(**id))
+        .peekable();
     kept.peek()?;
     // What is still being sent stays at the end.
-    let sent_end = window.iter().rposition(|(_, is_sent)| *is_sent).map_or(0, |at| at + 1);
+    let sent_end = window
+        .iter()
+        .rposition(|(_, is_sent)| *is_sent)
+        .map_or(0, |at| at + 1);
     let mut places = Vec::with_capacity(window.len() + 8);
     for (at, &(id, is_sent)) in window.iter().enumerate() {
         while let Some((kept_at, _)) =
@@ -453,14 +484,14 @@ pub fn install_message_action_orig(orig: usize) {
     ORIG_MESSAGE_ACTION.store(orig, Ordering::Release);
 }
 
-/// The server would refuse a reply or a reaction to a message that is gone.
+/// The server would refuse a reply to a message that is gone, or a change to it.
 unsafe extern "C" fn message_action_detour(
     chat: *const c_void,
     action: u8,
     message_id: u64,
     no_ping: u8,
 ) -> usize {
-    if is_message_kept(message_id) {
+    if !COPY_ACTIONS.contains(&action) && is_message_kept(message_id) {
         return 0;
     }
     let orig: FnMessageAction =
@@ -490,8 +521,14 @@ mod tests {
     #[test]
     fn kept_messages_go_where_they_were() {
         let live = [10, 20, 30];
-        assert_eq!(drawn(&sent(&live), &[15, 25], &live), Some(vec![10, 15, 20, 25, 30]));
-        assert_eq!(drawn(&sent(&live), &[5, 35, 36], &live), Some(vec![5, 10, 20, 30, 35, 36]));
+        assert_eq!(
+            drawn(&sent(&live), &[15, 25], &live),
+            Some(vec![10, 15, 20, 25, 30])
+        );
+        assert_eq!(
+            drawn(&sent(&live), &[5, 35, 36], &live),
+            Some(vec![5, 10, 20, 30, 35, 36])
+        );
         assert_eq!(drawn(&[], &[5, 6], &[]), Some(vec![5, 6]));
     }
 
@@ -499,7 +536,10 @@ mod tests {
     fn kept_messages_outside_of_the_loaded_part_are_not_drawn() {
         let live = [10, 20, 30, 40, 50];
         let window = sent(&[30, 40]);
-        assert_eq!(drawn(&window, &[15, 35, 45, 55], &live), Some(vec![30, 35, 40, 45]));
+        assert_eq!(
+            drawn(&window, &[15, 35, 45, 55], &live),
+            Some(vec![30, 35, 40, 45])
+        );
         assert_eq!(drawn(&window, &[5, 55], &live), None);
         assert_eq!(drawn(&[], &[5], &live), None);
     }
@@ -507,7 +547,10 @@ mod tests {
     #[test]
     fn messages_that_are_being_sent_stay_last() {
         let window = [(10, true), (20, true), (7, false), (8, false)];
-        assert_eq!(drawn(&window, &[15, 25], &[10, 20]), Some(vec![10, 15, 20, 25, 7, 8]));
+        assert_eq!(
+            drawn(&window, &[15, 25], &[10, 20]),
+            Some(vec![10, 15, 20, 25, 7, 8])
+        );
         assert_eq!(drawn(&[(7, false)], &[15], &[]), Some(vec![15, 7]));
         let between = [(10, true), (7, false), (20, true)];
         assert_eq!(drawn(&between, &[15], &[10, 20]), Some(vec![10, 7, 15, 20]));
@@ -536,7 +579,12 @@ mod tests {
 
     unsafe extern "C" fn test_dealloc(ptr: *mut u8, size: usize, align: usize) {
         LIVE_MESSAGES.fetch_sub(1, Ordering::SeqCst);
-        unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, align).unwrap()) }
+        unsafe {
+            std::alloc::dealloc(
+                ptr,
+                std::alloc::Layout::from_size_align(size, align).unwrap(),
+            )
+        }
     }
 
     unsafe extern "C" fn drop_test_message(message: *mut NonNull<u8>) {
@@ -544,7 +592,11 @@ mod tests {
     }
 
     /// The JSON of a test message is just its ID.
-    unsafe extern "C" fn read_test_message(message: *mut u8, json: *const u8, len: usize) -> *mut u8 {
+    unsafe extern "C" fn read_test_message(
+        message: *mut u8,
+        json: *const u8,
+        len: usize,
+    ) -> *mut u8 {
         let json = unsafe { std::str::from_utf8(std::slice::from_raw_parts(json, len)) }.unwrap();
         unsafe {
             match json.parse::<u64>() {
@@ -591,45 +643,68 @@ mod tests {
     ) -> usize {
         unsafe {
             *rows.cast::<Vec<u64>>() = read_ids(messages);
-            assert_eq!(read_ids(messages), [10, 20], "only the first list is changed");
+            assert_eq!(
+                read_ids(messages),
+                [10, 20],
+                "only the first list is changed"
+            );
         }
         77
     }
 
     static FORCED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-    unsafe extern "C" fn test_update(_timeline: *mut c_void, _client: *const c_void, force: u8) -> usize {
+    unsafe extern "C" fn test_update(
+        _timeline: *mut c_void,
+        _client: *const c_void,
+        force: u8,
+    ) -> usize {
         FORCED.lock().push(force);
         0
     }
 
-    static ACTIONS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static ACTIONS: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
 
-    unsafe extern "C" fn test_action(_chat: *const c_void, _action: u8, id: u64, _no_ping: u8) -> usize {
-        ACTIONS.lock().push(id);
+    unsafe extern "C" fn test_action(
+        _chat: *const c_void,
+        action: u8,
+        id: u64,
+        _no_ping: u8,
+    ) -> usize {
+        ACTIONS.lock().push((action, id));
         0
     }
 
     #[test]
     fn discord_draws_kept_messages_and_nothing_is_left_of_forgotten_ones() {
         let allocator = unsafe {
-            crate::allocator::TrackingAllocatorBridge::from_raw_fns(test_alloc, test_dealloc, &LIVE_BYTES)
+            crate::allocator::TrackingAllocatorBridge::from_raw_fns(
+                test_alloc,
+                test_dealloc,
+                &LIVE_BYTES,
+            )
         };
         crate::allocator::register_global_allocator(allocator.unwrap());
-        crate::loaded_messages::install_message_from_json_orig(read_test_message as *const () as usize);
+        crate::loaded_messages::install_message_from_json_orig(
+            read_test_message as *const () as usize,
+        );
         install_timeline_rows_orig(test_rows as *const () as usize);
         install_message_slices_orig(test_slices as *const () as usize);
         install_timeline_update_orig(test_update as *const () as usize);
         install_message_action_orig(test_action as *const () as usize);
         assert!(!can_keep_messages());
         *LAYOUT.write() = Some(TEST_LAYOUT);
-        *HAS_NOTHING_BETWEEN.write() = Some(Arc::new(|_, a, b| !(a < 10 && b > 10 || a < 20 && b > 20)));
+        *HAS_NOTHING_BETWEEN.write() =
+            Some(Arc::new(|_, a, b| !(a < 10 && b > 10 || a < 20 && b > 20)));
         assert!(can_keep_messages());
 
-        let discords: Vec<MessageArc> =
-            ["10", "20"].map(|id| MessageArc::from_json(TEST_LAYOUT, id.parse().unwrap(), id).unwrap()).into();
-        let window: Vec<[usize; 2]> =
-            discords.iter().map(|message| [message.message.as_ptr() as usize, 0]).collect();
+        let discords: Vec<MessageArc> = ["10", "20"]
+            .map(|id| MessageArc::from_json(TEST_LAYOUT, id.parse().unwrap(), id).unwrap())
+            .into();
+        let window: Vec<[usize; 2]> = discords
+            .iter()
+            .map(|message| [message.message.as_ptr() as usize, 0])
+            .collect();
         let drawn_in = |channel: u64| {
             let timeline = [0, channel];
             let mut rows: Vec<u64> = Vec::new();
@@ -647,7 +722,8 @@ mod tests {
             assert_eq!(answer, 77);
             rows
         };
-        let update = || unsafe { timeline_update_detour(0x1000 as *mut c_void, std::ptr::null(), 0) };
+        let update =
+            || unsafe { timeline_update_detour(0x1000 as *mut c_void, std::ptr::null(), 0) };
 
         update();
         assert_eq!(drawn_in(400), [10, 20]);
@@ -663,10 +739,11 @@ mod tests {
         assert_eq!(drawn_in(401), [10, 20]);
         assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 4);
 
-        for id in [15, 20] {
-            unsafe { message_action_detour(std::ptr::null(), 0, id, 0) };
+        let reply = 0;
+        for (action, id) in [(reply, 15), (reply, 20), (COPY_ACTIONS[0], 15)] {
+            unsafe { message_action_detour(std::ptr::null(), action, id, 0) };
         }
-        assert_eq!(*ACTIONS.lock(), [20], "nothing can be done with a message that is gone");
+        assert_eq!(*ACTIONS.lock(), [(reply, 20), (COPY_ACTIONS[0], 15)]);
 
         assert_eq!(forget_kept_messages("logger", Some(15)), [15]);
         update();
@@ -675,7 +752,11 @@ mod tests {
         assert_eq!(forget_kept_messages("logger", None).len(), 3);
         assert_eq!(drawn_in(400), [10, 20]);
         assert_eq!(*FORCED.lock(), [0, 1, 0, 1]);
-        assert!(discords.iter().all(|message| message.strong_count().load(Ordering::SeqCst) == 1));
+        assert!(
+            discords
+                .iter()
+                .all(|message| message.strong_count().load(Ordering::SeqCst) == 1)
+        );
         drop(discords);
         assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 0);
     }

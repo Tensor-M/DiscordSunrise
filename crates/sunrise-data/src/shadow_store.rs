@@ -388,6 +388,10 @@ impl ShadowStore {
     /// Lets go of a message's text and of its earlier versions.
     pub fn forget_message(&self, message_id: Snowflake) {
         self.messages.write().unlink(message_id);
+        self.forget_edits(message_id);
+    }
+
+    pub fn forget_edits(&self, message_id: Snowflake) {
         self.message_edits.write().remove(&message_id);
         self.edit_order.write().retain(|id| *id != message_id);
     }
