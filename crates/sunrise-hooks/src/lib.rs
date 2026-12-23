@@ -61,6 +61,7 @@ pub use kept_messages::{
     can_keep_messages, forget_kept_messages, install_kept_messages, install_message_action_orig,
     install_message_slices_orig, install_timeline_rows_orig, install_timeline_update_orig,
     is_message_kept, keep_message, message_action_hook_target, message_slices_hook_target,
+    set_shown_change_callback,
     timeline_rows_hook_target, timeline_update_hook_target,
 };
 pub use loaded_messages::{

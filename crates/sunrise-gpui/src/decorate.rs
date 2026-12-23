@@ -28,7 +28,9 @@ use crate::native_settings::invalidate_phoenix_window;
 use crate::node_tree::{
     HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, style_host_div,
 };
-use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
+use crate::redraw::{
+    HostView, RedrawSurface, record_surface_view, redraw_views_with_new_sizes, view_being_drawn,
+};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, push_child_into_phoenix_div,
@@ -339,7 +341,7 @@ impl Decorations {
             let event = UiEvent::Submit(serde_json::json!(ids).to_string());
             emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, event);
         }
-        redraw_views(&outdated);
+        redraw_views_with_new_sizes(&outdated);
     }
 
     fn apply_changes(&self, state: &mut State) {

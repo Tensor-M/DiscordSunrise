@@ -1635,6 +1635,7 @@ impl ActiveHooksBundle {
             self.kept_message_detours.extend(detour);
         }
         sunrise_gpui::chat_reply::skip_messages(sunrise_hooks::is_message_kept);
+        sunrise_hooks::set_shown_change_callback(sunrise_gpui::redraw::redraw_with_new_sizes);
     }
 
     pub fn upgrade_telemetry_choke_points(

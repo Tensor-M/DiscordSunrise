@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 21;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 22;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -145,6 +145,7 @@ pub const RVA_MESSAGE_DROP: &str = "message_drop";
 pub const RVA_MESSAGE_SLICES: &str = "message_slices";
 pub const RVA_TIMELINE_ROWS: &str = "timeline_rows";
 pub const RVA_TIMELINE_UPDATE: &str = "timeline_update";
+pub const RVA_CLIENT_NOW: &str = "client_now";
 pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
@@ -230,6 +231,7 @@ pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_MESSAGE_ID: &str = "message_id";
 pub const OFF_MESSAGE_SIZE: &str = "message_size";
 pub const OFF_TIMELINE_CHANNEL: &str = "timeline_channel";
+pub const OFF_TIMELINE_DUE: &str = "timeline_due";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
@@ -382,6 +384,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MESSAGE_SLICES,
     RVA_TIMELINE_ROWS,
     RVA_TIMELINE_UPDATE,
+    RVA_CLIENT_NOW,
     RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
@@ -482,6 +485,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MESSAGE_ID,
     OFF_MESSAGE_SIZE,
     OFF_TIMELINE_CHANNEL,
+    OFF_TIMELINE_DUE,
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,

@@ -9,13 +9,15 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use parking_lot::RwLock;
 use sunrise_abi::{
     LocatorTable, OFF_ITEM_ID, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_MESSAGE_TYPE, OFF_TIMELINE_CHANNEL,
-    RVA_MESSAGE_DROP, RVA_MESSAGE_FROM_JSON, RVA_MESSAGE_SLICES, RVA_TIMELINE_ROWS, RVA_TIMELINE_UPDATE,
+    OFF_TIMELINE_DUE, RVA_CLIENT_NOW, RVA_MESSAGE_DROP, RVA_MESSAGE_FROM_JSON, RVA_MESSAGE_SLICES, RVA_TIMELINE_ROWS, RVA_TIMELINE_UPDATE,
 };
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
-use crate::timeline::{solve_message_size, solve_timeline, solve_timeline_update};
+use crate::timeline::{
+    solve_message_size, solve_timeline, solve_timeline_clock, solve_timeline_update,
+};
 
 const READING_FAILED: &[u8] = b"bot message didn't parse";
 /// What the first field of the answer is if the JSON was not a message.
@@ -95,11 +97,14 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
     let Some(message_size) = solve_message_size(pe, message_from_json, timeline.message_id_off) else {
         return;
     };
+    let update = solve_timeline_update(pe, timeline.rows);
+    let clock = update.and_then(|update| solve_timeline_clock(pe, update));
     for (key, rva) in [
         (RVA_TIMELINE_ROWS, Some(timeline.rows)),
         (RVA_MESSAGE_SLICES, Some(timeline.slices)),
         (RVA_MESSAGE_DROP, Some(timeline.drop_message)),
-        (RVA_TIMELINE_UPDATE, solve_timeline_update(pe, timeline.rows)),
+        (RVA_TIMELINE_UPDATE, update),
+        (RVA_CLIENT_NOW, clock.map(|clock| clock.now)),
     ] {
         if let Some(rva) = rva {
             table.rvas.insert(key.to_owned(), rva.into());
@@ -111,6 +116,9 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
         (OFF_MESSAGE_SIZE, message_size),
     ] {
         table.struct_offsets.insert(key.to_owned(), off);
+    }
+    if let Some(clock) = clock {
+        table.struct_offsets.insert(OFF_TIMELINE_DUE.to_owned(), clock.due_off);
     }
 }
 

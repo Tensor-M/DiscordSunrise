@@ -41,7 +41,7 @@ use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
-    is_holding_messages, is_slash_commands_hook_installed, submit_count,
+    TypedCommand, is_holding_messages, is_slash_commands_hook_installed, submit_count,
 };
 use sunrise_gpui::title_bar_buttons::{title_bar_buttons, title_bar_clicks};
 use sunrise_gpui::wndproc::{
@@ -75,6 +75,7 @@ use windows::core::PCWSTR;
 
 use crate::hooks_bridge::BootStateHandle;
 use crate::session::SunriseCoreSession;
+use crate::ui_worker::UiJob;
 
 pub const QA_CONTROL_PIPE_NAME: &str = r"\\.\pipe\sunrise-qa-control";
 
@@ -313,6 +314,7 @@ pub fn dispatch_qa_command(
             QaResponse::ok(build_slash_commands_status(session))
         }
         "slash-commands" => QaResponse::ok(build_slash_commands_status(session)),
+        "run-command" => handle_run_command(session, &req),
         "count-unread" => handle_count_unread(session),
         "toggle-drawer" => handle_toggle_drawer(session, req.open),
         "toggle-picker" => handle_toggle_picker(session, req.active),
@@ -843,6 +845,26 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
     QaResponse::ok(json!({
         "silent_typing": should_drop_endpoint("POST", "/channels/0/typing"),
         "typing_suppressed_count": suppressed_endpoint_count()
+    }))
+}
+
+/// Runs a plugin's command as if it was typed in the channel with this ID. Nothing is ever sent to
+/// the channel.
+fn handle_run_command(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
+    let text = req.query.as_deref().unwrap_or_default();
+    let Some(command) = session.runtime().find_command(text) else {
+        return QaResponse::err("run-command needs a plugin's command as query, like /ml-clear");
+    };
+    let channel_id = req.id.as_deref().and_then(|id| id.parse().ok()).unwrap_or_default();
+    let seen = session.bridge().notices().len();
+    session.queue_ui_job(UiJob::RunCommand(TypedCommand::new(text, channel_id)));
+    if !session.wait_for_ui_jobs(UI_JOB_TIMEOUT) {
+        return QaResponse::err("the command is not done yet");
+    }
+    let notices = session.bridge().notices().into_iter().skip(seen);
+    QaResponse::ok(json!({
+        "command": command.name,
+        "notices": notices.map(|notice| notice.message).collect::<Vec<_>>()
     }))
 }
 

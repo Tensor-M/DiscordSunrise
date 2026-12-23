@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use sunrise_abi::{
-    LocatorTable, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_TIMELINE_CHANNEL, RVA_MESSAGE_DROP,
-    Snowflake,
+    LocatorTable, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_TIMELINE_CHANNEL, OFF_TIMELINE_DUE,
+    RVA_CLIENT_NOW, RVA_MESSAGE_DROP, Snowflake,
 };
 
 use crate::allocator::global_allocator;
@@ -27,6 +27,7 @@ const MAX_KEPT_MESSAGES: usize = 1_000;
 const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WINDOW: usize = 1 << 16;
 const MAX_KNOWN_TIMELINES: usize = 64;
+const ALARM_MS: u64 = 250;
 /// Rust's `Arc` counts its strong and its weak references in front of the value.
 const ARC_HEADER: usize = 16;
 const ENTRY_SIZE: usize = 16;
@@ -48,6 +49,7 @@ type FnTimelineUpdate =
     unsafe extern "C" fn(timeline: *mut c_void, client: *const c_void, force: u8) -> usize;
 type FnMessageAction =
     unsafe extern "C" fn(chat: *const c_void, action: u8, message_id: u64, no_ping: u8) -> usize;
+type FnNow = unsafe extern "C" fn(client: *const c_void) -> u64;
 type FnDropMessage = unsafe extern "C" fn(message: *mut NonNull<u8>);
 type GapCheck = Arc<dyn Fn(Snowflake, Snowflake, Snowflake) -> bool + Send + Sync>;
 
@@ -60,7 +62,8 @@ static KEPT: Mutex<Option<KeptMessages>> = Mutex::new(None);
 static HAS_NOTHING_BETWEEN: RwLock<Option<GapCheck>> = RwLock::new(None);
 /// Grows with every change, so that each open chat can tell whether it has seen the latest one.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
-static SEEN_CHANGES: Mutex<Option<FxHashMap<usize, u64>>> = Mutex::new(None);
+static KNOWN_TIMELINES: Mutex<Option<FxHashMap<usize, Known>>> = Mutex::new(None);
+static ON_SHOWN_CHANGE: RwLock<Option<fn()>> = RwLock::new(None);
 
 thread_local! {
     static IS_WAITING: Cell<bool> = const { Cell::new(false) };
@@ -75,6 +78,14 @@ struct Layout {
     message_id: usize,
     arc_size: usize,
     drop_message: FnDropMessage,
+    clock: Option<Clock>,
+}
+
+#[derive(Clone, Copy)]
+struct Clock {
+    now: FnNow,
+    /// In the timeline: when Discord wants to update it.
+    due: usize,
 }
 
 /// Discord's `Arc<Message>`.
@@ -204,6 +215,20 @@ pub fn install_kept_messages(
     layout.is_some()
 }
 
+/// `callback` runs when an open chat was updated because a message was kept or forgotten.
+pub fn set_shown_change_callback(callback: fn()) {
+    *ON_SHOWN_CHANGE.write() = Some(callback);
+}
+
+fn find_clock(module_base: usize, locators: &LocatorTable) -> Option<Clock> {
+    let now = locators.rva(RVA_CLIENT_NOW).filter(|rva| *rva > 0)?;
+    let now = make_cfg_call_thunk(module_base.wrapping_add(now as usize)).ok()?;
+    Some(Clock {
+        now: unsafe { std::mem::transmute::<usize, FnNow>(now) },
+        due: locators.offset(OFF_TIMELINE_DUE)?,
+    })
+}
+
 fn find_layout(module_base: usize, locators: &LocatorTable) -> Option<Layout> {
     let drop_message = locators.rva(RVA_MESSAGE_DROP).filter(|rva| *rva > 0)?;
     let drop_message = make_cfg_call_thunk(module_base.wrapping_add(drop_message as usize)).ok()?;
@@ -212,6 +237,7 @@ fn find_layout(module_base: usize, locators: &LocatorTable) -> Option<Layout> {
         message_id: locators.offset(OFF_MESSAGE_ID)?,
         arc_size: ARC_HEADER + locators.offset(OFF_MESSAGE_SIZE)?,
         drop_message: unsafe { std::mem::transmute::<usize, FnDropMessage>(drop_message) },
+        clock: find_clock(module_base, locators),
     };
     (layout.message_id >= ARC_HEADER && layout.message_id + 8 <= layout.arc_size).then_some(layout)
 }
@@ -459,21 +485,92 @@ unsafe extern "C" fn timeline_update_detour(
 ) -> usize {
     let orig: FnTimelineUpdate =
         unsafe { std::mem::transmute(ORIG_TIMELINE_UPDATE.load(Ordering::Acquire)) };
-    let force = force != 0 || has_unseen_change(timeline as usize);
-    unsafe { orig(timeline, client, u8::from(force)) }
+    let is_changed =
+        catch_unwind(AssertUnwindSafe(|| unsafe { before_update(timeline) })).unwrap_or(false);
+    let answer = unsafe { orig(timeline, client, u8::from(force != 0 || is_changed)) };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { set_alarm(timeline, client) };
+        let on_change = is_changed.then(|| *ON_SHOWN_CHANGE.read()).flatten();
+        if let Some(on_change) = on_change {
+            on_change();
+        }
+    }));
+    answer
 }
 
-fn has_unseen_change(timeline: usize) -> bool {
+/// What Sunrise knows about a chat that is open.
+#[derive(Default)]
+struct Known {
+    changes: u64,
+    alarm: Option<Alarm>,
+}
+
+/// A chat tells Discord when it wants to be updated even if nothing happens. While it shows kept
+/// messages, that is soon, or a message that is forgotten would stay until something happens.
+struct Alarm {
+    sunrises: Due,
+    discords: Due,
+}
+
+/// Whether there is a time, and which, in milliseconds.
+type Due = [u64; 2];
+
+/// Puts back when Discord itself wants to update the chat. Returns whether a message was kept or
+/// forgotten since the last time.
+unsafe fn before_update(timeline: *mut c_void) -> bool {
     let latest = CHANGES.load(Ordering::Acquire);
     if latest == 0 {
         return false;
     }
-    let mut seen = SEEN_CHANGES.lock();
-    let seen = seen.get_or_insert_default();
-    if seen.len() >= MAX_KNOWN_TIMELINES && !seen.contains_key(&timeline) {
-        seen.clear();
+    let mut known = KNOWN_TIMELINES.lock();
+    let known = known.get_or_insert_default();
+    let timeline = timeline as usize;
+    if known.len() >= MAX_KNOWN_TIMELINES && !known.contains_key(&timeline) {
+        known.clear();
     }
-    seen.insert(timeline, latest) != Some(latest)
+    let known = known.entry(timeline).or_default();
+    let clock = LAYOUT.read().and_then(|layout| layout.clock);
+    if let Some((alarm, clock)) = known.alarm.take().zip(clock) {
+        let due = (timeline + clock.due) as *mut Due;
+        unsafe {
+            if due.read() == alarm.sunrises {
+                due.write(alarm.discords);
+            }
+        }
+    }
+    std::mem::replace(&mut known.changes, latest) != latest
+}
+
+unsafe fn set_alarm(timeline: *mut c_void, client: *const c_void) {
+    let Some((layout, clock)) = LAYOUT
+        .read()
+        .and_then(|layout| Some((layout, layout.clock?)))
+    else {
+        return;
+    };
+    let timeline = timeline as usize;
+    let channel_id = || unsafe { ((timeline + layout.channel) as *const u64).read() };
+    let has_kept = KEPT
+        .lock()
+        .as_ref()
+        .is_some_and(|kept| !kept.channels.is_empty() && kept.channels.contains_key(&channel_id()));
+    if !has_kept {
+        return;
+    }
+    let due = (timeline + clock.due) as *mut Due;
+    let discords = unsafe { due.read() };
+    let sunrises = [1, unsafe { (clock.now)(client) } + ALARM_MS];
+    if discords[0] == 1 && discords[1] <= sunrises[1] {
+        return;
+    }
+    if let Some(known) = KNOWN_TIMELINES
+        .lock()
+        .as_mut()
+        .and_then(|known| known.get_mut(&timeline))
+    {
+        known.alarm = Some(Alarm { sunrises, discords });
+        unsafe { due.write(sunrises) };
+    }
 }
 
 pub fn message_action_hook_target() -> usize {
@@ -568,6 +665,10 @@ mod tests {
         message_id: ARC_HEADER + 24,
         arc_size: 64,
         drop_message: drop_test_message,
+        clock: Some(Clock {
+            now: test_now,
+            due: 16,
+        }),
     };
     static LIVE_MESSAGES: AtomicUsize = AtomicUsize::new(0);
     static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -652,14 +753,26 @@ mod tests {
         77
     }
 
-    static FORCED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    /// The client of the test is only its time.
+    unsafe extern "C" fn test_now(client: *const c_void) -> u64 {
+        unsafe { client.cast::<u64>().read() }
+    }
+
+    static UPDATES: Mutex<Vec<(u8, Due)>> = Mutex::new(Vec::new());
+    static SHOWN_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn test_update(
-        _timeline: *mut c_void,
+        timeline: *mut c_void,
         _client: *const c_void,
         force: u8,
     ) -> usize {
-        FORCED.lock().push(force);
+        let due = unsafe {
+            timeline
+                .byte_add(TEST_LAYOUT.clock.unwrap().due)
+                .cast::<Due>()
+                .read()
+        };
+        UPDATES.lock().push((force, due));
         0
     }
 
@@ -722,17 +835,27 @@ mod tests {
             assert_eq!(answer, 77);
             rows
         };
-        let update =
-            || unsafe { timeline_update_detour(0x1000 as *mut c_void, std::ptr::null(), 0) };
+        set_shown_change_callback(|| {
+            SHOWN_CHANGES.fetch_add(1, Ordering::SeqCst);
+        });
+        let discords_due = [1, 100_000];
+        let mut open_chat = [0, 400, discords_due[0], discords_due[1]];
+        let mut now = 5_000u64;
+        let mut update = || {
+            now += ALARM_MS;
+            let client = &raw const now;
+            unsafe { timeline_update_detour(open_chat.as_mut_ptr().cast(), client.cast(), 0) };
+            (open_chat[2] == 1).then(|| open_chat[3] - now)
+        };
 
-        update();
+        assert_eq!(update(), Some(94_750));
         assert_eq!(drawn_in(400), [10, 20]);
         keep_message("logger", 400, 15, "15".into());
         keep_message("logger", 400, 25, "25".into());
         keep_message("logger", 400, 16, "not a message".into());
         keep_message("logger", 400, 17, "18".into());
-        update();
-        update();
+        assert_eq!(update(), Some(ALARM_MS), "the chat is updated again soon");
+        assert_eq!(update(), Some(ALARM_MS));
         for _ in 0..3 {
             assert_eq!(drawn_in(400), [10, 15, 20, 25]);
         }
@@ -746,12 +869,19 @@ mod tests {
         assert_eq!(*ACTIONS.lock(), [(reply, 20), (COPY_ACTIONS[0], 15)]);
 
         assert_eq!(forget_kept_messages("logger", Some(15)), [15]);
-        update();
+        assert_eq!(update(), Some(ALARM_MS));
         assert_eq!(drawn_in(400), [10, 20, 25]);
         assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 3);
         assert_eq!(forget_kept_messages("logger", None).len(), 3);
         assert_eq!(drawn_in(400), [10, 20]);
-        assert_eq!(*FORCED.lock(), [0, 1, 0, 1]);
+        assert_eq!(update(), Some(93_750), "Discord has its own time back");
+        let updates = [0, 1, 0, 1, 1].map(|force| (force, discords_due));
+        assert_eq!(
+            *UPDATES.lock(),
+            updates,
+            "Discord never sees the time that Sunrise set"
+        );
+        assert_eq!(SHOWN_CHANGES.load(Ordering::SeqCst), 3);
         assert!(
             discords
                 .iter()
