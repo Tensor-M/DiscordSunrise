@@ -9,6 +9,7 @@ use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
+use crate::narrow::{fill_ruler, is_too_narrow, needed_width};
 use crate::node_tree::{
     HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, shared_text,
 };
@@ -204,7 +205,7 @@ pub struct GuiMutationRule {
 
 impl GuiMutationOp {
     /// What the rule adds, and where among the children.
-    fn addition(&self) -> Option<(NodeId, &[UiNode], Place)> {
+    pub(crate) fn addition(&self) -> Option<(NodeId, &[UiNode], Place)> {
         match self {
             Self::Prepend { root, nodes } => Some((*root, nodes, Place::At(0))),
             Self::Append { root, nodes } => Some((*root, nodes, Place::End)),
@@ -240,6 +241,7 @@ struct IndexedRule {
     host: u32,
     parents: SmallVec<[u32; 2]>,
     style: Option<Arc<StylePatch>>,
+    is_measured: bool,
 }
 
 /// What the rules look like to someone who has a name. Sorted, so a lower number goes first.
@@ -333,6 +335,7 @@ impl Drawing {
                 host,
                 parents,
                 style,
+                is_measured: needed_width(rule).is_some(),
             });
         }
         self.index = index;
@@ -509,6 +512,7 @@ impl GuiMutationEngine {
                     host,
                     parents,
                     style,
+                    is_measured,
                 } = &drawing.index.rules[at];
                 if !rule.op.works_on_nodes() || !drawing.is_inside(parents) {
                     continue;
@@ -518,8 +522,10 @@ impl GuiMutationEngine {
                 }
                 match rule.op.addition() {
                     Some((_, _, place)) => {
+                        let ruler = (HostId::Ruler(*host), Place::End);
                         let host = (HostId::Rule(*host), place);
                         if !plan.hosts.contains(&host) {
+                            plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
                             DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
@@ -548,8 +554,8 @@ impl GuiMutationEngine {
         }
     }
 
-    fn tree(&self, host: u32) -> Option<Arc<HostTree>> {
-        self.drawing()?.trees.get(&host).map(|(_, tree)| tree.clone())
+    fn tree(&self, host: u32) -> Option<(Arc<GuiMutationRule>, Arc<HostTree>)> {
+        self.drawing()?.trees.get(&host).cloned()
     }
 
     pub fn apply_rules_to_div(
@@ -611,6 +617,18 @@ fn apply_rules(
     let mut applied = 0usize;
 
     for rule in rules {
+        if needed_width(rule).is_some() {
+            let mut place = [0; PHOENIX_DIV_SIZE];
+            host.gpui_div_new(&mut place);
+            fill_ruler(host, &mut place, patcher, tokens, &rule.rule_id, window);
+            let place = host.gpui_div_into_any(&mut place);
+            if push_child_into_phoenix_div(host, div_buf, place).is_err() {
+                host.release_any_element(place);
+            }
+            if is_too_narrow(rule, window) {
+                continue;
+            }
+        }
         let materialize = |nodes: &[UiNode], root: NodeId| {
             let owner = Some(rule.plugin_id.as_str());
             materializer.materialize_tree_live(host, nodes, root, owner, tokens, window, app)
@@ -858,7 +876,15 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
             return;
         }
         let tree = match id {
-            HostId::Rule(number) => engine.tree(number),
+            HostId::Rule(number) => engine.tree(number).and_then(|(rule, tree)| {
+                (!is_too_narrow(&rule, window)).then_some(tree)
+            }),
+            HostId::Ruler(number) => {
+                if let Some((rule, _)) = engine.tree(number) {
+                    fill_ruler(host, div_buf, &patcher, &tokens, &rule.rule_id, window);
+                }
+                None
+            }
             HostId::Decoration(number) => decorations.tree(number),
         };
         let started = Instant::now();

@@ -29,9 +29,9 @@ describe("GameActivityToggle", () => {
   test("sits with mute, deafen and the settings", () => {
     expect(host.state.guiRules.get(BUTTON)).toMatchObject({
       mode: "append",
-      selector: "#account-row #buttons",
+      selector: "#account-row",
     });
-    expect(drawn().button.style).toMatchObject({ width: 32, height: 32, radius: 8 });
+    expect(drawn().button.style).toMatchObject({ width: 32, height: 32, radius: 8, hide_below: 320 });
   });
 
   test("shows the state and follows it, wherever it was changed", () => {
