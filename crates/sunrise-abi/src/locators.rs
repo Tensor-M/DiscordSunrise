@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 15;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 16;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -128,6 +128,11 @@ pub const RVA_CHAT_PLAN: &str = "chat_plan";
 pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
 pub const RVA_CHAT_ENTER: &str = "chat_enter";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
+pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
+pub const RVA_MESSAGE_ACTION: &str = "message_action";
+pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
+pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -146,6 +151,14 @@ pub const OFF_CHAT_BOX: &str = "chat_box";
 pub const OFF_CHAT_BOX_TEXT: &str = "chat_box_text";
 pub const OFF_CHAT_ENTER_PICKS: &str = "chat_enter_picks";
 pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
+pub const OFF_CHAT_ITEMS: &str = "chat_items";
+pub const OFF_CHAT_STATE: &str = "chat_state";
+pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_ITEM_ID: &str = "item_id";
+pub const OFF_ITEM_LIST: &str = "item_list";
+pub const OFF_ITEM_MESSAGE: &str = "item_message";
+pub const OFF_MESSAGE_FLAGS: &str = "message_flags";
+pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -264,6 +277,11 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_PLAN_DROP,
     RVA_CHAT_ENTER,
     RVA_COMMAND_LIST,
+    RVA_CHAT_EDIT_LAST,
+    RVA_EDIT_LAST_ACTION,
+    RVA_MESSAGE_ACTION,
+    RVA_REPLY_CANCEL,
+    RVA_WINDOW_DISPATCH_ACTION,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -296,6 +314,14 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_BOX_TEXT,
     OFF_CHAT_ENTER_PICKS,
     OFF_CHAT_LIST_ROW,
+    OFF_CHAT_ITEMS,
+    OFF_CHAT_STATE,
+    OFF_CHAT_STATE_REPLY,
+    OFF_ITEM_ID,
+    OFF_ITEM_LIST,
+    OFF_ITEM_MESSAGE,
+    OFF_MESSAGE_FLAGS,
+    OFF_MESSAGE_TYPE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

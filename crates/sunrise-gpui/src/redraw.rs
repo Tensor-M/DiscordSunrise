@@ -119,7 +119,7 @@ fn is_plausible_ptr(addr: usize) -> bool {
     (MIN_VALID_USER_PTR..=MAX_VALID_USER_PTR).contains(&addr) && addr % 8 == 0
 }
 
-unsafe fn read_at<T: Copy>(base: usize, offset: usize) -> T {
+pub(crate) unsafe fn read_at<T: Copy>(base: usize, offset: usize) -> T {
     unsafe { std::ptr::read_unaligned((base + offset) as *const T) }
 }
 

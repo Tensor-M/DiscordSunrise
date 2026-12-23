@@ -1,0 +1,266 @@
+use parking_lot::Mutex;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::Duration;
+use sunrise_abi::{
+    LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_ITEMS, OFF_CHAT_STATE, OFF_CHAT_STATE_REPLY,
+    OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS, OFF_MESSAGE_TYPE,
+    RVA_APP_ENTITY, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION, RVA_REPLY_CANCEL,
+    RVA_WINDOW_DISPATCH_ACTION, ReplyMove, ReplyTo,
+};
+
+use crate::redraw::{AppUpdateBindings, read_at, with_app_update};
+use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_RETRIES: u32 = 10;
+const MAX_ITEMS: usize = 1 << 16;
+const ARC_HEADER: usize = 0x10;
+const EMPTY_BOX: usize = 1;
+const REPLY_ACTION: u8 = 0;
+const ONLY_YOU_CAN_SEE_THIS: u8 = 0x40;
+const REPLYABLE_TYPES: [u8; 10] = [0, 7, 19, 20, 23, 24, 25, 45, 46, 69];
+
+pub type FnEditLast = unsafe extern "C" fn(
+    listener: *mut c_void,
+    chat: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+);
+type FnDispatchAction =
+    unsafe extern "C" fn(window: *mut c_void, action: usize, vtable: usize, app: *mut c_void);
+type FnMessageAction =
+    unsafe extern "C" fn(chat: *const [*mut c_void; 3], action: u8, message_id: u64, no_ping: u8);
+type FnCancelReply = unsafe extern "C" fn(chat: *mut c_void, cx: *mut c_void);
+type FnAppEntity =
+    unsafe extern "C" fn(entities: *mut c_void, index: u32, generation: u32) -> *mut c_void;
+
+#[derive(Clone, Copy)]
+struct Bindings {
+    app: AppUpdateBindings,
+    entity: FnAppEntity,
+    dispatch_action: FnDispatchAction,
+    message_action: FnMessageAction,
+    cancel_reply: FnCancelReply,
+    edit_last_action: usize,
+    entities_off: usize,
+    items_off: usize,
+    list_off: usize,
+    id_off: usize,
+    message_off: usize,
+    state_off: usize,
+    reply_off: usize,
+    type_off: usize,
+    flags_off: usize,
+}
+
+static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
+static ORIG_EDIT_LAST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    static MOVING: Cell<Option<ReplyMove>> = const { Cell::new(None) };
+}
+
+pub fn edit_last_hook_target() -> *const c_void {
+    sunrise_edit_last_detour as *const c_void
+}
+
+pub fn install_edit_last_orig_ptr(orig: *mut c_void) {
+    ORIG_EDIT_LAST.store(orig, Ordering::Release);
+}
+
+pub fn is_chat_reply_hook_installed() -> bool {
+    BINDINGS.lock().is_some() && !ORIG_EDIT_LAST.load(Ordering::Acquire).is_null()
+}
+
+pub fn install_chat_reply_from_locators(
+    module_base: usize,
+    locators: &LocatorTable,
+    wrap: impl Fn(usize) -> usize,
+) -> bool {
+    let bindings = find_bindings(module_base, locators, wrap);
+    let is_found = bindings.is_some();
+    *BINDINGS.lock() = bindings;
+    is_found
+}
+
+fn find_bindings(
+    module_base: usize,
+    locators: &LocatorTable,
+    wrap: impl Fn(usize) -> usize,
+) -> Option<Bindings> {
+    let address = |key: &str| {
+        locators
+            .rva(key)
+            .filter(|rva| *rva > 0)
+            .map(|rva| module_base.saturating_add(rva as usize))
+    };
+    let function = |key: &str| address(key).map(&wrap);
+    let entity = function(RVA_APP_ENTITY)?;
+    let dispatch_action = function(RVA_WINDOW_DISPATCH_ACTION)?;
+    let message_action = function(RVA_MESSAGE_ACTION)?;
+    let cancel_reply = function(RVA_REPLY_CANCEL)?;
+    Some(Bindings {
+        app: AppUpdateBindings::from_locators(module_base, locators, &wrap)?,
+        entity: unsafe { std::mem::transmute::<usize, FnAppEntity>(entity) },
+        dispatch_action: unsafe { std::mem::transmute::<usize, FnDispatchAction>(dispatch_action) },
+        message_action: unsafe { std::mem::transmute::<usize, FnMessageAction>(message_action) },
+        cancel_reply: unsafe { std::mem::transmute::<usize, FnCancelReply>(cancel_reply) },
+        edit_last_action: address(RVA_EDIT_LAST_ACTION)?,
+        entities_off: locators.offset(OFF_APP_ENTITIES)?,
+        items_off: locators.offset(OFF_CHAT_ITEMS)?,
+        list_off: locators.offset(OFF_ITEM_LIST)?,
+        id_off: locators.offset(OFF_ITEM_ID)?,
+        message_off: locators.offset(OFF_ITEM_MESSAGE)?,
+        state_off: locators.offset(OFF_CHAT_STATE)?,
+        reply_off: locators.offset(OFF_CHAT_STATE_REPLY)?,
+        type_off: locators.offset(OFF_MESSAGE_TYPE)?,
+        flags_off: locators.offset(OFF_MESSAGE_FLAGS)?,
+    })
+}
+
+pub fn move_reply(reply: ReplyMove) -> bool {
+    match subclassed_hwnd().filter(|_| is_chat_reply_hook_installed()) {
+        Some(hwnd) => post_ui_thread_task(hwnd, move |_| move_or_retry(reply, MAX_RETRIES)),
+        None => false,
+    }
+}
+
+fn move_or_retry(reply: ReplyMove, retries: u32) {
+    let bindings = *BINDINGS.lock();
+    let Some(bindings) = bindings else {
+        return;
+    };
+    let is_done = with_app_update(bindings.app, |window, app| {
+        MOVING.set(Some(reply));
+        unsafe {
+            (bindings.dispatch_action)(window, EMPTY_BOX, bindings.edit_last_action, app);
+        }
+    });
+    MOVING.set(None);
+    if let Some(hwnd) = subclassed_hwnd().filter(|_| !is_done && retries > 0) {
+        post_ui_thread_task_after(hwnd, RETRY_INTERVAL, move |_| {
+            move_or_retry(reply, retries - 1)
+        });
+    }
+}
+
+pub unsafe extern "C" fn sunrise_edit_last_detour(
+    listener: *mut c_void,
+    chat: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) {
+    let bindings = *BINDINGS.lock();
+    if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
+        return unsafe { move_reply_in(bindings, reply, chat, window, cx) };
+    }
+    let orig = ORIG_EDIT_LAST.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let orig: FnEditLast = unsafe { std::mem::transmute(orig) };
+        unsafe { orig(listener, chat, window, cx) };
+    }
+}
+
+unsafe fn move_reply_in(
+    bindings: Bindings,
+    reply: ReplyMove,
+    chat: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) {
+    unsafe {
+        let app: *mut c_void = read_at(cx as usize, 0);
+        let messages = replyable_messages(bindings, chat as usize, app as usize);
+        let current = current_reply(bindings, chat as usize);
+        match next_reply(&messages, current, reply.to) {
+            NextReply::Message(id) => (bindings.message_action)(
+                &[chat, window, cx],
+                REPLY_ACTION,
+                id,
+                u8::from(!reply.ping),
+            ),
+            NextReply::Cancel => (bindings.cancel_reply)(chat, cx),
+            NextReply::Stay => {}
+        }
+    }
+}
+
+unsafe fn replyable_messages(bindings: Bindings, chat: usize, app: usize) -> Vec<u64> {
+    unsafe {
+        let [index, generation]: [u32; 2] = read_at(chat, bindings.items_off);
+        if index == 0 {
+            return Vec::new();
+        }
+        let entities = (app + bindings.entities_off) as *mut c_void;
+        let list = (bindings.entity)(entities, index, generation) as usize;
+        if list == 0 {
+            return Vec::new();
+        }
+        let items: usize = read_at(list, bindings.list_off);
+        let len: usize = read_at(list, bindings.list_off + 8);
+        if items == 0 || len > MAX_ITEMS {
+            return Vec::new();
+        }
+        (0..len)
+            .filter_map(|at| {
+                let item: usize = read_at(items, at * 8);
+                let message: usize = read_at(item, bindings.message_off);
+                let message_type: u8 = read_at(message + ARC_HEADER, bindings.type_off);
+                let flags: u8 = read_at(message + ARC_HEADER, bindings.flags_off);
+                (REPLYABLE_TYPES.contains(&message_type) && flags & ONLY_YOU_CAN_SEE_THIS == 0)
+                    .then(|| read_at(item, bindings.id_off))
+            })
+            .collect()
+    }
+}
+
+unsafe fn current_reply(bindings: Bindings, chat: usize) -> Option<u64> {
+    unsafe {
+        let state: usize = read_at(chat, bindings.state_off);
+        let [is_set, id]: [u64; 2] = read_at(state, bindings.reply_off);
+        (is_set == 1).then_some(id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextReply {
+    Message(u64),
+    Cancel,
+    Stay,
+}
+
+fn next_reply(messages: &[u64], current: Option<u64>, to: ReplyTo) -> NextReply {
+    let messages = messages.iter().copied();
+    let (next, at_the_end) = match (to, current) {
+        (ReplyTo::Older, None) => (messages.max(), NextReply::Stay),
+        (ReplyTo::Older, Some(current)) => {
+            (messages.filter(|id| *id < current).max(), NextReply::Stay)
+        }
+        (ReplyTo::Newer, None) => (None, NextReply::Stay),
+        (ReplyTo::Newer, Some(current)) => {
+            (messages.filter(|id| *id > current).min(), NextReply::Cancel)
+        }
+    };
+    next.map_or(at_the_end, NextReply::Message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_move_through_the_messages_and_end_below_the_newest() {
+        let messages = [30, 10, 20];
+        let next = |current, to| next_reply(&messages, current, to);
+        assert_eq!(next(None, ReplyTo::Older), NextReply::Message(30));
+        assert_eq!(next(Some(30), ReplyTo::Older), NextReply::Message(20));
+        assert_eq!(next(Some(25), ReplyTo::Older), NextReply::Message(20));
+        assert_eq!(next(Some(10), ReplyTo::Older), NextReply::Stay);
+        assert_eq!(next(Some(10), ReplyTo::Newer), NextReply::Message(20));
+        assert_eq!(next(Some(30), ReplyTo::Newer), NextReply::Cancel);
+        assert_eq!(next(None, ReplyTo::Newer), NextReply::Stay);
+        assert_eq!(next_reply(&[], None, ReplyTo::Older), NextReply::Stay);
+    }
+}

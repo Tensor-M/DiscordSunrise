@@ -10,7 +10,7 @@ pub mod ui;
 pub mod watchdog;
 
 pub use bridge::{
-    ActionKeybindRegistry, BridgeError, HostBridge, MetaStore, NoticeLevel, NoticeRequest,
+    ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher,
     SettingOptionType, SettingSelectChoice, SlotCommitSink, StorageProvider, StylesheetRegistry,
     SyntheticGatewayInjector,
@@ -33,7 +33,10 @@ pub use locators::{
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
-    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
+    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
+    OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
+    OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION,
+    RVA_REPLY_CANCEL, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
@@ -70,7 +73,8 @@ pub use locators::{
 pub use proto::{
     CommandDef, CommandInvocation, CommandOption, CommandOptionType, CommandResult, DispatchPhase,
     EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod,
-    KeybindDef, RestRequest, RestResponse, SyntheticReplayRequest, is_sensitive_header,
+    KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
+    is_sensitive_header,
     matches_endpoint_path_pattern, normalize_endpoint_path,
 };
 pub use sandbox::{

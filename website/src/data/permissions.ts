@@ -12,5 +12,6 @@ export const PERMISSION_MEANINGS: Record<string, string> = {
   COMMANDS: "Add slash commands",
   KEYBINDS: "Add keyboard shortcuts",
   LOCAL_IPC: "Set your activity through Discord on your PC",
+  MESSAGE_BOX: "Choose which message you reply to",
   EXTERNAL_FETCH: "Contact a website other than Discord",
 };

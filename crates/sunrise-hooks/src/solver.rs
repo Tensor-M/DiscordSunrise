@@ -17,7 +17,10 @@ use sunrise_abi::{
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
-    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
+    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
+    OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
+    OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION,
+    RVA_REPLY_CANCEL, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
@@ -52,6 +55,7 @@ use sunrise_abi::{
 };
 
 use crate::chat_commands::{find_command_table, solve_chat_submit, solve_command_list};
+use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::pe::{PeImage, RuntimeFunction};
@@ -949,6 +953,29 @@ pub fn resolve_binary_with_report(
             ] {
                 table.struct_offsets.insert(key.to_owned(), off);
             }
+            if let Some(reply) = solve_chat_reply(&pe, chat.entity) {
+                for (key, rva) in [
+                    (RVA_WINDOW_DISPATCH_ACTION, reply.dispatch_action),
+                    (RVA_EDIT_LAST_ACTION, reply.edit_last_action),
+                    (RVA_CHAT_EDIT_LAST, reply.edit_last),
+                    (RVA_MESSAGE_ACTION, reply.message_action),
+                    (RVA_REPLY_CANCEL, reply.cancel),
+                ] {
+                    table.rvas.insert(key.to_owned(), rva as u64);
+                }
+                for (key, off) in [
+                    (OFF_CHAT_ITEMS, reply.items.items_off),
+                    (OFF_ITEM_LIST, reply.items.list_off),
+                    (OFF_ITEM_ID, reply.items.id_off),
+                    (OFF_ITEM_MESSAGE, reply.items.message_off),
+                    (OFF_CHAT_STATE, reply.state_off),
+                    (OFF_CHAT_STATE_REPLY, reply.reply_off),
+                    (OFF_MESSAGE_TYPE, reply.type_off),
+                    (OFF_MESSAGE_FLAGS, reply.flags_off),
+                ] {
+                    table.struct_offsets.insert(key.to_owned(), off);
+                }
+            }
         }
     }
 
@@ -1333,6 +1360,36 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
             caps |= SunriseCaps::COMMAND_LIST;
         }
     }
+    if [
+        RVA_WINDOW_DISPATCH_ACTION,
+        RVA_EDIT_LAST_ACTION,
+        RVA_CHAT_EDIT_LAST,
+        RVA_MESSAGE_ACTION,
+        RVA_REPLY_CANCEL,
+        RVA_APP_ENTITY,
+        RVA_APP_FINISH_UPDATE,
+        RVA_APP_BORROW_DROP,
+    ]
+    .iter()
+    .all(|key| table.rva(key).is_some())
+        && [
+            OFF_APP_ENTITIES,
+            OFF_APP_PENDING_UPDATES,
+            OFF_CHAT_ITEMS,
+            OFF_ITEM_LIST,
+            OFF_ITEM_ID,
+            OFF_ITEM_MESSAGE,
+            OFF_CHAT_STATE,
+            OFF_CHAT_STATE_REPLY,
+            OFF_MESSAGE_TYPE,
+            OFF_MESSAGE_FLAGS,
+        ]
+        .iter()
+        .all(|key| table.offset(key).is_some())
+        && caps.contains(SunriseCaps::INVALIDATOR_PACING)
+    {
+        caps |= SunriseCaps::CHAT_REPLY;
+    }
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
@@ -1580,6 +1637,13 @@ pub(crate) fn find_direct_callers_batch(pe: &PeImage, targets: &[u32]) -> FxHash
 
 /// Where `lea reg, [rip+target]` takes the address of something in `.rdata`.
 pub(crate) fn rdata_lea_sites(pe: &PeImage, target_rdata_rva: u32) -> Vec<u32> {
+    lea_sites(pe, |target| target == target_rdata_rva)
+        .into_iter()
+        .map(|(site, _)| site)
+        .collect()
+}
+
+pub(crate) fn lea_sites(pe: &PeImage, is_wanted: impl Fn(u32) -> bool + Sync) -> Vec<(u32, u32)> {
     let text = pe.text_bytes();
     let text_va = pe.text.virtual_address;
     let chunk_size = 4 * 1024 * 1024;
@@ -1612,8 +1676,8 @@ pub(crate) fn rdata_lea_sites(pe: &PeImage, target_rdata_rva: u32) -> Vec<u32> {
                 ]);
                 let site_rva = text_va + (start + pos - 1) as u32;
                 let tgt = (site_rva + 7).wrapping_add(disp as u32);
-                if tgt == target_rdata_rva {
-                    local.push(site_rva);
+                if is_wanted(tgt) {
+                    local.push((site_rva, tgt));
                 }
             }
             local

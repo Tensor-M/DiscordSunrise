@@ -8,7 +8,8 @@ use sunrise_abi::{
     ActionKeybindRegistry, BridgeError, ChannelRecord, ChatbarButtonSpec, CommandDef,
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
     GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector, GuildRecord,
-    KeybindDef, LocatorTable, MemberRecord, MessageEdit, MessageRecord, MetaStore, ModalSpec,
+    KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
+    ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
@@ -28,6 +29,7 @@ use sunrise_gpui::dom_mutations::{
     GuiMutationRule as GpuiGuiMutationRule,
 };
 use sunrise_gpui::interaction::register_handler_owner;
+use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::slots::MapTemplateContext;
@@ -942,6 +944,17 @@ impl ActionKeybindRegistry for SunriseHostBridge {
 
     fn list_commands(&self) -> Vec<CommandDef> {
         self.commands.read().values().cloned().collect()
+    }
+}
+
+impl MessageBox for SunriseHostBridge {
+    fn move_reply(&self, reply: ReplyMove) -> Result<(), BridgeError> {
+        if move_reply(reply) {
+            return Ok(());
+        }
+        Err(BridgeError::Unavailable(
+            "replies cannot be started in this version of Discord".to_owned(),
+        ))
     }
 }
 
