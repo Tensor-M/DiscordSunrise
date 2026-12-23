@@ -17,6 +17,7 @@ pub mod markdown;
 pub mod native_settings;
 pub mod node_tree;
 pub mod picker;
+pub mod pictures;
 pub mod prepaint;
 pub mod read_all;
 pub mod redraw;

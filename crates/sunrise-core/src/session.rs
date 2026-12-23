@@ -2508,7 +2508,6 @@ fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
             "api-free.deepl.com".to_owned(),
             "libretranslate.com".to_owned(),
         ],
-        "spotify-controls" => vec!["api.spotify.com".to_owned()],
         _ => Vec::new(),
     }
 }

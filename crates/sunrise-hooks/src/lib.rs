@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod iat;
 mod icon_table;
 mod loaded_messages;
+mod image_element;
 pub mod manifest;
 pub mod update;
 pub mod net;

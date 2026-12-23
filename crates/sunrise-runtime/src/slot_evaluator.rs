@@ -171,6 +171,9 @@ pub fn merge_style_props(dst: &mut StyleProps, patch: &StyleProps) {
     if patch.max_height.is_some() {
         dst.max_height = patch.max_height;
     }
+    if patch.show_on_hover.is_some() {
+        dst.show_on_hover = patch.show_on_hover;
+    }
     if patch.overflow.is_some() {
         dst.overflow = patch.overflow.clone();
     }
