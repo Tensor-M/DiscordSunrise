@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import gameActivity, { settings } from "../builtin/game-activity.ts";
+import gameActivity from "../builtin/game-activity.ts";
 import { createMockHost } from "./mock-host.ts";
 
 const BUTTON = "game-activity-toggle";
@@ -9,7 +9,6 @@ describe("GameActivityToggle", () => {
 
   beforeEach(() => {
     host = createMockHost("game-activity", gameActivity.permissions);
-    settings.set("position", "message-box");
     gameActivity.start();
   });
 
@@ -18,17 +17,34 @@ describe("GameActivityToggle", () => {
     host.cleanup();
   });
 
-  const button = () => host.state.chatbarButtons.get(BUTTON);
-  const click = () => host.fireUiEvent(button().handler_id);
+  const drawn = () => {
+    const nodes: any[] = host.state.guiRules.get(BUTTON)!.payload;
+    return {
+      button: nodes.find((node) => node.on_click !== null),
+      icon: nodes.find((node) => node.widget_type.Icon)!.widget_type.Icon as string,
+    };
+  };
+  const click = () => host.fireUiEvent(drawn().button.on_click);
+
+  test("sits with mute, deafen and the settings", () => {
+    expect(host.state.guiRules.get(BUTTON)).toMatchObject({
+      mode: "append",
+      selector: "#account-row #buttons",
+    });
+    expect(drawn().button.style).toMatchObject({ width: 32, height: 32, radius: 8 });
+  });
 
   test("shows the state and follows it, wherever it was changed", () => {
-    expect(button().tooltip).toContain("not available");
+    expect(drawn().button.tooltip).toContain("not available");
     host.account.changeShowActivity(true);
-    expect(button()).toMatchObject({ active: false, tooltip: "Stop sharing my activity" });
+    const shown = drawn();
+    expect(shown.button.tooltip).toBe("Stop sharing my activity");
     host.account.changeShowActivity(false);
-    expect(button()).toMatchObject({ active: true, tooltip: "Share my activity" });
-    expect(host.state.svgAssets.has(button().svg_asset_path)).toBe(true);
-    expect(host.state.svgAssets.has(button().active_svg_asset_path)).toBe(true);
+    const hidden = drawn();
+    expect(hidden.button.tooltip).toBe("Share my activity");
+    expect(hidden.icon).not.toBe(shown.icon);
+    expect(hidden.button.style.fg).not.toEqual(shown.button.style.fg);
+    for (const { icon } of [shown, hidden]) expect(host.state.svgAssets.has(icon)).toBe(true);
     expect(host.account.actions).toEqual([]);
   });
 
@@ -37,7 +53,7 @@ describe("GameActivityToggle", () => {
     click();
     click();
     expect(host.account.actions).toEqual([{ showActivity: false }]);
-    expect(button().active).toBe(false);
+    expect(drawn().button.tooltip).toBe("Stop sharing my activity");
     host.account.changeShowActivity(false);
     click();
     expect(host.account.actions).toEqual([{ showActivity: false }, { showActivity: true }]);
@@ -51,7 +67,7 @@ describe("GameActivityToggle", () => {
     click();
     host.timers.advance(60_000);
     expect(host.state.notices.length).toBe(1);
-    expect(button().active).toBe(false);
+    expect(drawn().button.tooltip).toBe("Stop sharing my activity");
     click();
     expect(host.account.actions.length).toBe(2);
   });
@@ -65,30 +81,12 @@ describe("GameActivityToggle", () => {
     expect(host.state.notices.length).toBe(2);
   });
 
-  test("moves next to mute and deafen and back", () => {
-    host.account.changeShowActivity(false);
-    gameActivity.onSettingChange?.("position", "user-panel");
-    expect(host.state.chatbarButtons.size).toBe(0);
-    const drawn = () => host.state.guiRules.get(BUTTON)!.payload.find((node: any) => node.on_click !== null);
-    expect(host.state.guiRules.get(BUTTON)).toMatchObject({ mode: "prepend", selector: "#buttons" });
-    expect(drawn().tooltip).toBe("Share my activity");
-    host.fireUiEvent(drawn().on_click);
-    expect(host.account.actions).toEqual([{ showActivity: true }]);
-
-    host.account.changeShowActivity(true);
-    expect(drawn().tooltip).toBe("Stop sharing my activity");
-    gameActivity.onSettingChange?.("position", "message-box");
-    expect(host.state.guiRules.size).toBe(0);
-    expect(button().tooltip).toBe("Stop sharing my activity");
-  });
-
   test("leaves nothing behind when it is turned off", () => {
     host.account.changeShowActivity(true);
     click();
     gameActivity.stop();
-    expect(host.state.chatbarButtons.size + host.state.guiRules.size).toBe(0);
-    expect(host.account.listeners.size + host.timers.running).toBe(0);
+    expect(host.state.guiRules.size + host.account.listeners.size + host.timers.running).toBe(0);
     host.account.changeShowActivity(false);
-    expect(host.state.chatbarButtons.size).toBe(0);
+    expect(host.state.guiRules.size).toBe(0);
   });
 });
