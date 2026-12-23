@@ -155,6 +155,39 @@ fn is_scaled(instr: &Instruction) -> bool {
     instr.mnemonic() == Mnemonic::Imul && instr.op2_kind() == OpKind::Immediate32to64
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelineClock {
+    pub now: u32,
+    /// In the timeline: `Option<u64>`, when it wants to be updated.
+    pub due_off: usize,
+}
+
+/// ```text
+/// let now = client.now();
+/// if force || .. || timeline.due.is_some_and(|due| now >= due) {
+/// ```
+pub(crate) fn solve_timeline_clock(pe: &PeImage, update: u32) -> Option<TimelineClock> {
+    let code = decode(pe, pe.find_function(update)?);
+    let now = code.iter().find_map(call_target)?;
+    let due_off = single(code.windows(3).filter_map(|instrs| {
+        let [has_due, _, is_due] = instrs else {
+            return None;
+        };
+        let reads = |instr: &Instruction, side: u32| {
+            instr.mnemonic() == Mnemonic::Cmp && instr.op_kind(side) == OpKind::Memory
+        };
+        let due_off = has_due.memory_displacement64();
+        (reads(has_due, 0)
+            && has_due.memory_size().size() == 4
+            && has_due.immediate(1) == 1
+            && reads(is_due, 1)
+            && is_due.memory_base() == has_due.memory_base()
+            && is_due.memory_displacement64() == due_off + 8)
+            .then_some(due_off as usize)
+    }))?;
+    Some(TimelineClock { now, due_off })
+}
+
 /// The method of a chat's list that makes its rows again if something changed, or if its last
 /// argument says so.
 pub(crate) fn solve_timeline_update(pe: &PeImage, rows: u32) -> Option<u32> {

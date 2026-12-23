@@ -19,6 +19,7 @@ pub const BLOCKED_TELEMETRY_HOSTS: &[&str] = &[
 
 pub const BLOCKED_TELEMETRY_PATH_PREFIXES: &[&str] = &[
     "/science",
+    "/beaker",
     "/track",
     "/metrics",
     "/telemetry",
@@ -306,7 +307,10 @@ fn categorize_host(host: &str) -> BlockedCategory {
 }
 
 fn categorize_path(path: &str) -> BlockedCategory {
-    if path.starts_with("/science") || path.starts_with("/track") {
+    if ["/science", "/beaker", "/track"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
         BlockedCategory::Science
     } else if path.starts_with("/metrics") {
         BlockedCategory::Metrics

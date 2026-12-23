@@ -87,8 +87,13 @@ fn lifecycle_settings_and_json_contract() {
     let UiOp::ReplaceTree { root, .. } = op;
     assert_eq!(root, Some(10));
 
-    let cmd = on_command("highlight", "```bash\necho hi\n```");
+    let cmd = on_command("highlight", r#"{"code":"```bash\necho hi\n```"}"#);
     assert!(cmd.ok);
     assert!(cmd.reply_text.unwrap_or_default().contains("Bash"));
+    let cmd = on_command("highlight", r#"{"code":"let x = 1;","language":"rust"}"#);
+    assert_eq!(cmd.reply_text.as_deref(), Some("highlighted 1 block(s) (Rust: 10 chars)"));
+    assert!(!on_command("highlight", r#"{"code":"let x = 1;"}"#).ok);
+    assert!(!on_command("highlight", "").ok);
+    assert!(!on_command("other", "{}").ok);
     on_stop();
 }

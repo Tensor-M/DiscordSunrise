@@ -197,6 +197,11 @@ impl PermissionBroker {
         self
     }
 
+    pub fn with_plugin_id(mut self, plugin_id: impl Into<String>) -> Self {
+        self.plugin_id = plugin_id.into();
+        self
+    }
+
     pub fn with_rest_write(mut self, allowed: bool) -> Self {
         self.rest_write_allowed = allowed;
         if allowed {

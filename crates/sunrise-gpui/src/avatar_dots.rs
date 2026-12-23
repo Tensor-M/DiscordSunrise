@@ -327,8 +327,13 @@ static ORIG_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_NODE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// Where Discord has the functions for the picture of a person.
 static PERSON_PICTURE: AtomicUsize = AtomicUsize::new(0);
-/// The function for nodes does not get the window, but it only runs after the native one.
+/// The function for nodes does not get the window. The native one that Discord tries first does.
+/// Only for the same frame, because the window can be gone after that.
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+pub(crate) fn on_frame_end() {
+    WINDOW.store(std::ptr::null_mut(), Ordering::Relaxed);
+}
 
 pub fn gpui_avatar_hook_target() -> *const c_void {
     sunrise_gpui_avatar_detour as *const c_void

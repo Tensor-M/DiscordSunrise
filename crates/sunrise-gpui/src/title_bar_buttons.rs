@@ -393,6 +393,7 @@ mod tests {
         assert!(title_bar_clicks()[1] > calls);
         assert!(std::ptr::eq(CLICKED.load(Ordering::Acquire), target));
         clear_title_bar_buttons("listener");
+        assert!(!click_title_bar_button("listener", "a"));
     }
 
     #[test]
@@ -426,6 +427,5 @@ mod tests {
         assert_eq!(mine(), [button("own-2")]);
         remove_title_bar_button("own-2", "a");
         assert_eq!(mine(), []);
-        assert!(!click_title_bar_button("own-2", "a"));
     }
 }

@@ -611,6 +611,33 @@ fn a_decorated_element_can_be_a_node_or_not() {
     assert_eq!(lay_out(discord, &name), 0);
 }
 
+/// The bar with buttons on a message: Discord gives it a key, and its ID only as a label.
+#[test]
+fn a_button_goes_behind_the_ones_in_the_bar_of_a_message() {
+    let (_guard, discord) = discord();
+    const MESSAGE: Snowflake = 200_000_000_000_000_002;
+    let name = format!("msg-bar-{MESSAGE}");
+    let bar = || {
+        let named = Named {
+            key: Some("hover-bar-frame"),
+            label: Some(&name),
+            children: 4,
+            ..Default::default()
+        };
+        draw(node(named)).unwrap()
+    };
+    decorate("msg-bar-");
+    assert_eq!(bar(), ["0", "1", "2", "3"]);
+    assert_eq!(questions(), [format!("[\"{MESSAGE}\"]")]);
+    let overview = |drawn| [(PLUGIN.to_owned(), "msg-bar-".to_owned(), 1, drawn)];
+    assert_eq!(global_decorations().overview(), overview(0));
+    answer(MESSAGE, Some("translate"));
+    assert_eq!(global_decorations().overview(), overview(1));
+    let buttons = bar();
+    assert_eq!(buttons[..4], ["0", "1", "2", "3"]);
+    assert_eq!(lay_out(discord, &buttons[4]), 1);
+}
+
 #[test]
 fn old_rows_are_forgotten() {
     let (_guard, _) = discord();

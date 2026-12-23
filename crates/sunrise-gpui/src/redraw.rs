@@ -512,11 +512,33 @@ pub(crate) fn view_being_drawn(window: *mut c_void) -> Option<HostView> {
     current_view(window)
 }
 
-/// Re-renders these views on the next frame, or everything if that is not possible.
-pub(crate) fn redraw_views(views: &[HostView]) {
-    if !views.is_empty() && !notify_views_now(views) {
-        crate::settings_shell::invalidate_phoenix_window();
+/// Re-renders these views, and once more after that. Discord places the rows of a chat with the
+/// height that they had in the last frame.
+pub(crate) fn redraw_views_with_new_sizes(views: &[HostView]) {
+    if views.is_empty() {
+        return;
     }
+    if !notify_views_now(views) {
+        return redraw_with_new_sizes();
+    }
+    let Some(hwnd) = crate::wndproc::subclassed_hwnd() else {
+        return;
+    };
+    let now = Instant::now();
+    if plan_wake_ups(&mut WAKE_UPS.lock(), views, now, now + SECOND_REDRAW) {
+        crate::wndproc::post_ui_thread_task_after(hwnd, SECOND_REDRAW, |_| wake_due_views());
+    }
+}
+
+/// Returns whether any of the views has to be woken for this.
+fn plan_wake_ups(
+    wake_ups: &mut Vec<(HostView, Instant)>,
+    views: &[HostView],
+    now: Instant,
+    due: Instant,
+) -> bool {
+    let new = views.iter().filter(|view| is_first_wake_up(wake_ups, **view, now, due));
+    new.count() > 0
 }
 
 fn notify_surface_now(surface: RedrawSurface) -> bool {
@@ -600,6 +622,23 @@ mod tests {
         assert_eq!(wake_ups, vec![(view(1), after(300)), (view(2), after(950))]);
         assert!(is_first_wake_up(&mut wake_ups, view(1), after(9_000), after(9_500)));
         assert_eq!(wake_ups, vec![(view(1), after(9_500))]);
+    }
+
+    #[test]
+    fn views_are_drawn_a_second_time_together() {
+        let view = |index| HostView {
+            window: 0x10000,
+            index,
+            generation: 1,
+        };
+        let now = Instant::now();
+        let due = now + SECOND_REDRAW;
+        let mut wake_ups = Vec::new();
+        assert!(plan_wake_ups(&mut wake_ups, &[view(1), view(2)], now, due));
+        assert_eq!(wake_ups, vec![(view(1), due), (view(2), due)]);
+        let later = due + Duration::from_millis(10);
+        assert!(!plan_wake_ups(&mut wake_ups, &[view(1), view(2)], now, later));
+        assert!(plan_wake_ups(&mut wake_ups, &[view(2), view(3)], now, later));
     }
 
     #[test]

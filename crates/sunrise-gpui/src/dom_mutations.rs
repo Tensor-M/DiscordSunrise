@@ -460,6 +460,7 @@ impl GuiMutationEngine {
     pub fn on_frame_end(&self) {
         self.has_colors.store(false, Ordering::Relaxed);
         crate::node_tree::on_frame_end();
+        crate::avatar_dots::on_frame_end();
         if let Some(mut drawing) = self.drawing.try_lock() {
             drawing.mutated_divs.clear();
             drawing.on_node.clear();

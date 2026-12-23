@@ -219,6 +219,7 @@ pub struct NativePluginRow {
     pub description: String,
     pub category: String,
     pub enabled: bool,
+    pub asks_for: Vec<String>,
     pub settings: Vec<NativePluginSettingItem>,
 }
 
