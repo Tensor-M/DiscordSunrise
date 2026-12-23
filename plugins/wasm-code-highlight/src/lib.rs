@@ -2,6 +2,7 @@ pub mod json;
 pub mod lexer;
 pub mod render;
 
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub use json::{spans_to_json, transform_payload_json, ui_op_to_json};
@@ -116,21 +117,67 @@ pub fn highlight_markdown(markdown: &str) -> Vec<(FencedBlock, UiOp)> {
         .collect()
 }
 
+pub fn commands_json() -> String {
+    let languages = [
+        Language::Rust,
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::Json,
+        Language::Python,
+        Language::Css,
+        Language::Bash,
+    ];
+    let choices = languages.map(|language| {
+        let name = language.display_name();
+        json!({ "name": name, "value": name.to_ascii_lowercase() })
+    });
+    json!([{
+        "name": "highlight",
+        "description": "Highlight code",
+        "options": [
+            {
+                "name": "code",
+                "description": "Code, or text with code blocks",
+                "option_type": "String",
+                "required": true,
+            },
+            {
+                "name": "language",
+                "description": "Language of code outside a code block",
+                "option_type": "String",
+                "required": false,
+                "choices": choices,
+            },
+        ],
+    }])
+    .to_string()
+}
+
 pub fn on_command(command_name: &str, args_json: &str) -> CommandResult {
+    let failed = |message: String| CommandResult {
+        ok: false,
+        reply_text: Some(message),
+        send_content: None,
+    };
     if command_name != "highlight" {
-        return CommandResult {
-            ok: false,
-            reply_text: Some(format!("unknown command: {command_name}")),
-            send_content: None,
-        };
+        return failed(format!("unknown command: {command_name}"));
     }
-    let blocks = extract_fenced_blocks(args_json);
+    let args: Value = match serde_json::from_str(args_json) {
+        Ok(args) => args,
+        Err(err) => return failed(format!("bad options: {err}")),
+    };
+    let code = args["code"].as_str().unwrap_or_default();
+    let mut blocks = extract_fenced_blocks(code);
     if blocks.is_empty() {
-        return CommandResult {
-            ok: true,
-            reply_text: Some("no fenced code blocks found".to_owned()),
-            send_content: None,
+        let Some(language) = args["language"].as_str() else {
+            return failed("Choose a language or use a code block".to_owned());
         };
+        blocks.push(FencedBlock {
+            language: language.to_owned(),
+            code: code.to_owned(),
+            start_byte: 0,
+            end_byte: code.len(),
+        });
     }
     let summary = blocks
         .iter()
@@ -215,6 +262,36 @@ pub unsafe extern "C" fn sunrise_on_setting_change(
     let key = std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len)).unwrap_or("");
     let val = std::str::from_utf8(std::slice::from_raw_parts(val_ptr, val_len)).unwrap_or("");
     if on_setting_change(key, val).is_ok() { 0 } else { 1 }
+}
+
+#[no_mangle]
+pub extern "C" fn sunrise_commands() -> u64 {
+    pack_string(commands_json())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sunrise_on_command(
+    name_ptr: *const u8,
+    name_len: usize,
+    args_ptr: *const u8,
+    args_len: usize,
+    _channel_id: u64,
+    _guild_id: u64,
+) -> u64 {
+    if name_ptr.is_null() || args_ptr.is_null() {
+        return 0;
+    }
+    let name = std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len)).unwrap_or("");
+    let args = std::str::from_utf8(std::slice::from_raw_parts(args_ptr, args_len)).unwrap_or("");
+    let result = on_command(name, args);
+    pack_string(
+        json!({
+            "ok": result.ok,
+            "reply_text": result.reply_text,
+            "send_content": result.send_content,
+        })
+        .to_string(),
+    )
 }
 
 fn pack_string(value: String) -> u64 {

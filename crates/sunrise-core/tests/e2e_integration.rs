@@ -26,7 +26,6 @@ use sunrise_data::{
     ZstdStreamDecompressor,
 };
 use sunrise_gpui::dcomp::ClipRectF;
-use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_hooks::{
@@ -142,7 +141,7 @@ fn build_full_session(
         wasm_path.display()
     );
     let wasm_id = session
-        .load_wasm_plugin("code-highlight", &["ui:slots"], &wasm_path)
+        .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load code-highlight wasm plugin");
     assert_eq!(wasm_id, "code-highlight");
     session
@@ -611,6 +610,7 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
 
     let blocked_paths = [
         (HttpMethod::Post, Some("discord.com"), "/api/v9/science", 204u16),
+        (HttpMethod::Post, Some("discord.com"), "/api/v9/beaker", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/metrics/v2", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/api/v9/metrics/v2", 204u16),
         (HttpMethod::Post, Some("discord.com"), "/sentry/events", 200u16),
@@ -712,13 +712,16 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
     ));
 
     let stats = session.bridge().telemetry_blocker().stats();
-    assert!(stats.total >= 9);
+    assert!(stats.total >= 10);
     assert!(transport.requests.lock().is_empty());
 
-    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: false });
-    assert!(session.bridge().telemetry_blocker().is_enabled());
-    session.apply_drawer_command(&DrawerCommand::ToggleTelemetryShield { enabled: true });
-    assert!(session.bridge().telemetry_blocker().is_enabled());
+    session.refresh_drawer_diagnostics(sunrise_abi::BootPhase::Healthy, 0);
+    let diagnostics = session.bridge().gpui().drawer.lock().diagnostics.clone();
+    assert_eq!(diagnostics.blocked_crash_reports, stats.crash_reports + stats.sentry);
+    assert_eq!(
+        diagnostics.blocked_telemetry_requests,
+        stats.total - stats.crash_reports - stats.sentry
+    );
 }
 
 #[test]
@@ -1181,7 +1184,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     let chokes = sunrise_hooks::TelemetryChokePoints {
         sentry_hook_minidump: Some(0x11ce_9390),
         live_minidump_writer: Some(0x11ce_ab0e),
-        metrics_v2_submit: Some(0x0c58_5ff0),
+        science: Some(sunrise_hooks::AnalyticsSend {
+            poll: 0x0d32_db40,
+            state_off: 0x588,
+        }),
+        ..Default::default()
     };
     sunrise_core::save_cached_telemetry_chokes(&choke_path, "blake3-abc", &chokes);
     assert_eq!(
@@ -1190,6 +1197,12 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     );
     assert_eq!(
         sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-other"),
+        None
+    );
+    let from_old_version = r#"{"sampled_blake3":"blake3-abc","chokes":{"sentry_hook_minidump":1,"live_minidump_writer":2,"metrics_v2_submit":3}}"#;
+    std::fs::write(&choke_path, from_old_version).expect("write old choke cache");
+    assert_eq!(
+        sunrise_core::load_cached_telemetry_chokes(&choke_path, "blake3-abc"),
         None
     );
 
@@ -1798,7 +1811,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     assert!(synced_defs.iter().any(|d| d.key == "customView" && d.option_type == SettingOptionType::Custom));
     assert!(session.bridge().plugin_settings_schemas("owner-a").is_some());
 
-    let desc_json = br#"{"id":"c","name":"C","version":"1","description":"u"}"#;
+    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
     let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
         out.push(id);
         out.push(payload.len() as u8);
@@ -1850,7 +1863,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     let wasm_path = tmp.path().join("core_ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
     session
-        .load_wasm_plugin("core-ui", &["ui:slots"], &wasm_path)
+        .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load core wasm in session");
 
     let ev = UiEvent::Submit("s3cr3t".to_owned());
@@ -2377,7 +2390,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         repo_root().join(
             "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
         ),
-        wasm_dir.join("code-highlight.wasm"),
+        wasm_dir.join("my_copy.wasm"),
     )
     .expect("built wasm plugin");
     let session = build_default_session(tmp.path(), None, false, None);
@@ -2390,18 +2403,146 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         let ids = session.runtime().wasm_host().loaded_plugin_ids();
         ids.contains(&"code-highlight".to_owned())
     };
+    let configs = &session.bridge().storage().configs;
+    configs.set("code-highlight", r#"{"palette":"gruvbox"}"#).expect("save");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
     assert!(is_running());
+    let host = session.runtime().wasm_host();
+    let paint = || host.transform_code_block("code-highlight", "rust", "let x = 1;").expect("paint");
+    let saved = paint();
+    host.on_setting_change("code-highlight", "palette", "\"midnight\"").expect("setting");
+    assert_ne!(saved, paint(), "it did not get its saved settings");
+    host.on_setting_change("code-highlight", "palette", "\"gruvbox\"").expect("setting");
+    assert_eq!(saved, paint());
+    let run = || session.execute_command("/highlight code:x language:CSS", Some(4001), None).expect("run");
+    assert!(run().expect("a result").ok);
     session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {
         plugin_id: "code-highlight".to_owned(),
         next_enabled: false,
     });
     assert!(!is_running());
+    assert!(run().is_none(), "a disabled plugin kept its command");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load again");
     assert!(!is_running(), "a disabled plugin came back");
+    assert!(run().is_none());
     let drawer = session.bridge().gpui().drawer.lock();
     let entry = drawer.plugins.iter().find(|p| p.manifest.id == "code-highlight");
     assert!(!entry.expect("still listed").enabled);
+}
+
+fn build_echo_plugin(edit: impl Fn(&str) -> String) -> Vec<u8> {
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(repo_root().join("wit/sunrise-plugin.wit")).expect("wit");
+    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
+    let source = edit(include_str!("../../sunrise-runtime/tests/command_plugin.wat"));
+    let mut module = wat::parse_str(source).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+fn has_text(node: &sunrise_gpui::ui_kit::RetainedNode, text: &str) -> bool {
+    matches!(&node.content, sunrise_gpui::ui_kit::UiContent::Text(shown) if shown.contains(text))
+        || node.children.iter().any(|child| has_text(child, text))
+}
+
+#[test]
+fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::{
+        SunriseSettingsTab, build_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, set_active_settings_tab,
+    };
+
+    let asks_for_nothing = build_echo_plugin(|source| {
+        source.replace(r#""\58\01\00\00\01\00\00\00""#, r#""\58\01\00\00\00\00\00\00""#)
+    });
+    let sends = build_echo_plugin(str::to_owned);
+    let asks_for = |scope: &str| {
+        build_echo_plugin(|source| {
+            let len = format!(r"\48\01\00\00\{:02x}\00\00\00", scope.len());
+            source.replace("rest:send", scope).replace(r"\48\01\00\00\09\00\00\00", &len)
+        })
+    };
+    let writes = asks_for("rest:write");
+    let has_typo = asks_for("rest:sent");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wasm_dir = tmp.path().join("wasm");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    let transport = Arc::new(RecordingRestTransport::default());
+    let start = || {
+        let session = build_default_session(tmp.path(), Some(transport.clone()), false, None);
+        session.install_global_ui_callbacks();
+        reset_settings_ui_state_for_tests();
+        set_active_settings_tab(SunriseSettingsTab::Plugins);
+        session
+    };
+    let load = |session: &SunriseCoreSession, plugin: &[u8]| {
+        std::fs::write(wasm_dir.join("echo.wasm"), plugin).unwrap();
+        session.load_wasm_plugins_from_dir(&wasm_dir).expect("load")
+    };
+    let click = |session: &SunriseCoreSession| {
+        assert!(dispatch_native_settings_hit("sunrise-plugin-toggle-echo"));
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    };
+    let shows = |text: &str| has_text(&build_settings_page(), text);
+    let has_sent = |session: &SunriseCoreSession| {
+        transport.requests.lock().clear();
+        let result = session.execute_command("/echo times:Twice", Some(15), Some(1)).expect("run");
+        let requests = transport.requests.lock();
+        assert!(requests.iter().all(|request| request.path == "/users/@me"));
+        result.map(|_| requests.len())
+    };
+    let notices = |session: &SunriseCoreSession| {
+        let notices = session.bridge().notices();
+        notices.iter().filter(|notice| notice.plugin_id == "echo").count()
+    };
+    let public = "Load public things from Discord";
+    let write = "Send requests to Discord without your login";
+
+    let session = start();
+    load(&session, &asks_for_nothing);
+    assert_eq!(has_sent(&session), Some(0), "it did not ask");
+    assert!(!shows(public));
+
+    assert_eq!(load(&session, &sends), ["echo"]);
+    assert_eq!(has_sent(&session), None, "nobody allowed it");
+    assert!(shows(public) && !shows(write));
+    assert!(shows("echo"), "it has no name, so its id has to do");
+    assert_eq!(notices(&session), 1);
+    load(&session, &sends);
+    assert_eq!(notices(&session), 1, "once is enough");
+    session.queue_drawer_command(sunrise_gpui::drawer::DrawerCommand::TogglePlugin {
+        plugin_id: "echo".to_owned(),
+        enabled: true,
+    });
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    assert_eq!(has_sent(&session), None, "the drawer does not say what it asks for");
+
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1));
+    assert!(!shows(public));
+    click(&session);
+    assert_eq!(has_sent(&session), None);
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1), "it was allowed before");
+    drop(session);
+
+    let session = start();
+    load(&session, &sends);
+    assert_eq!(has_sent(&session), Some(1), "it was allowed before the restart");
+    load(&session, &writes);
+    assert_eq!(has_sent(&session), None, "it asks for more now");
+    assert!(shows(write) && !shows(public));
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1));
+
+    assert!(load(&session, &has_typo).is_empty());
+    load(&session, &sends);
+    assert_eq!(has_sent(&session), None, "whoever puts it back has to allow it again");
 }
 
 #[test]

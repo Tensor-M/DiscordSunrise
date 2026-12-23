@@ -21,7 +21,7 @@ use sunrise_data::{
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
     MarketplaceConfig, MarketplacePackage, MarketplaceSource, RestHookOutcome,
     RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
-    version_satisfies,
+    validate_plugin_id, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
@@ -47,8 +47,9 @@ use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::wndproc::register_before_exit_callback;
 use sunrise_hooks::{report_dropped_request, set_dropped_request_callback, should_drop_endpoint};
 use sunrise_hooks::telemetry_guard::{
-    blocked_telemetry_count, is_telemetry_guard_enabled,
+    blocked_analytics_count, blocked_telemetry_count, is_telemetry_guard_enabled,
 };
+use sunrise_hooks::unblocked_analytics;
 use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
@@ -193,6 +194,7 @@ impl SunriseSessionConfig {
 }
 
 const CONFIG_DISABLED_PLUGINS: &str = "_sunrise_disabled_plugins";
+const CONFIG_ALLOWED_PERMISSIONS: &str = "_sunrise_allowed_permissions";
 const CONFIG_ENABLED_THEMES: &str = "_sunrise_enabled_themes";
 const LOADING_CATALOG: &str = "Loading the list of plugins.";
 /// Opening the Marketplace looks for new plugins if the last look is longer ago.
@@ -207,6 +209,7 @@ struct LoadedPluginSource {
     manifest: PluginManifest,
     is_wasm: bool,
     wasm_scopes: Vec<String>,
+    asks_for: Vec<String>,
 }
 
 pub struct SunriseCoreSession {
@@ -535,6 +538,7 @@ impl SunriseCoreSession {
                     manifest: manifest.clone(),
                     is_wasm: false,
                     wasm_scopes: Vec::new(),
+                    asks_for: Vec::new(),
                 },
             );
             let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
@@ -663,6 +667,7 @@ impl SunriseCoreSession {
                 manifest: manifest.clone(),
                 is_wasm: false,
                 wasm_scopes: Vec::new(),
+                asks_for: Vec::new(),
             },
         );
         {
@@ -856,6 +861,7 @@ impl SunriseCoreSession {
                     manifest: manifest.clone(),
                     is_wasm: false,
                     wasm_scopes: Vec::new(),
+                    asks_for: Vec::new(),
                 },
             );
 
@@ -1166,18 +1172,52 @@ impl SunriseCoreSession {
         Some((defs, values))
     }
 
-    pub fn load_wasm_plugin(
+    pub fn load_wasm_plugin(&self, scopes: &[&str], wasm_path: &Path) -> Result<String, CoreError> {
+        self.load_wasm_plugin_unless_disabled(scopes, wasm_path, &[])
+    }
+
+    fn load_wasm_plugin_unless_disabled(
         &self,
-        plugin_id: &str,
         scopes: &[&str],
         wasm_path: &Path,
+        disabled: &[String],
     ) -> Result<String, CoreError> {
         let bytes = std::fs::read(wasm_path)?;
-        let broker = PermissionBroker::from_scopes(plugin_id, scopes)?;
-        let info = self
-            .runtime
-            .wasm_host()
-            .load_wasm_plugin_bytes(plugin_id, broker.clone(), &bytes)?;
+        let host = self.runtime.wasm_host();
+        let mut info = host.describe_wasm_plugin(&bytes)?;
+        validate_plugin_id(&info.id)?;
+        if info.name.trim().is_empty() {
+            info.name.clone_from(&info.id);
+        }
+        let wanted: Vec<&str> = info.permissions.iter().map(String::as_str).collect();
+        let wanted = PermissionBroker::from_scopes(&info.id, &wanted)?.capabilities();
+        let mut allowed = PermissionBroker::from_scopes(&info.id, scopes)?.capabilities();
+        allowed.extend(self.load_allowed_permissions().remove(&info.id).unwrap_or_default());
+        let asks_for: Vec<String> =
+            wanted.iter().filter(|scope| !allowed.contains(scope)).cloned().collect();
+        let all_scopes: Vec<&str> =
+            scopes.iter().copied().chain(wanted.iter().map(String::as_str)).collect();
+        let broker = PermissionBroker::from_scopes(&info.id, &all_scopes)?;
+        let is_disabled = disabled.contains(&info.id);
+        let enabled = !is_disabled && asks_for.is_empty();
+        if enabled {
+            host.load_wasm_plugin_bytes(broker.clone(), &bytes)?;
+        } else {
+            let _ = host.unload_plugin(&info.id);
+        }
+        if !is_disabled && !asks_for.is_empty() {
+            self.save_plugin_disabled(&info.id, true);
+            let message = format!(
+                "{} needs permissions. Allow them in Sunrise's settings.",
+                info.name
+            );
+            self.bridge.show_notice(NoticeRequest {
+                plugin_id: info.id.clone(),
+                level: NoticeLevel::Info,
+                duration_ms: reading_time_ms(&message),
+                message,
+            });
+        }
         let manifest = PluginManifest {
             id: info.id.clone(),
             name: info.name.clone(),
@@ -1187,7 +1227,7 @@ impl SunriseCoreSession {
             entry: wasm_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{plugin_id}.wasm")),
+                .unwrap_or_else(|| format!("{}.wasm", info.id)),
             builtin: true,
             is_wasm: true,
             permissions: broker.permissions(),
@@ -1200,11 +1240,12 @@ impl SunriseCoreSession {
                 manifest: manifest.clone(),
                 is_wasm: true,
                 wasm_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                asks_for,
             },
         );
-        let settings_defs = self
-            .bridge
-            .plugin_settings_schemas(&info.id)
+        let settings_defs = Some(&info.id)
+            .filter(|_| enabled)
+            .and_then(|id| self.bridge.plugin_settings_schemas(id))
             .unwrap_or_default();
         let mut settings_values = BTreeMap::new();
         for def in &settings_defs {
@@ -1212,7 +1253,11 @@ impl SunriseCoreSession {
                 settings_values.insert(def.key.clone(), v);
             }
         }
-        for (k, v) in plugin_settings::load(self.bridge.storage(), &info.id, &settings_defs) {
+        let saved = match enabled {
+            true => plugin_settings::load(self.bridge.storage(), &info.id, &settings_defs),
+            false => Default::default(),
+        };
+        for (k, v) in saved {
             if let Ok(v_json) = serde_json::to_string(&v) {
                 let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
             }
@@ -1224,12 +1269,16 @@ impl SunriseCoreSession {
             drawer.plugins.retain(|p| p.manifest.id != manifest.id);
             drawer.plugins.push(DrawerPluginEntry {
                 manifest: manifest.clone(),
-                enabled: true,
+                enabled,
                 settings_defs,
                 settings_values,
             });
         }
-        self.loaded_manifests.write().push(manifest);
+        {
+            let mut list = self.loaded_manifests.write();
+            list.retain(|m| m.id != manifest.id);
+            list.push(manifest);
+        }
         self.sync_native_settings_snapshot();
         Ok(info.id)
     }
@@ -1243,28 +1292,20 @@ impl SunriseCoreSession {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("wasm") {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("wasm-plugin");
-                let plugin_id = stem
-                    .trim_start_matches("sunrise_wasm_")
-                    .replace('_', "-");
-                if let Ok(id) = self.load_wasm_plugin(&plugin_id, &["ui:slots"], &path) {
-                    // Only a loaded plugin can say what its id is.
-                    if disabled.contains(&id) {
-                        let _ = self.runtime.unload_plugin(&id);
-                        let mut drawer = self.bridge.gpui().drawer.lock();
-                        for plugin in drawer.plugins.iter_mut().filter(|p| p.manifest.id == id) {
-                            plugin.enabled = false;
-                        }
-                        drop(drawer);
-                        self.sync_native_settings_snapshot();
-                    }
-                    loaded.push(id);
+            if path.extension().and_then(|s| s.to_str()) != Some("wasm") {
+                continue;
+            }
+            match self.load_wasm_plugin_unless_disabled(&["ui:slots", "commands"], &path, &disabled) {
+                Ok(id) => loaded.push(id),
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to load wasm plugin");
                 }
             }
+        }
+        let mut allowed = self.load_allowed_permissions();
+        if allowed.keys().any(|id| !loaded.contains(id)) {
+            allowed.retain(|id, _| loaded.contains(id));
+            self.save_allowed_permissions(&allowed);
         }
         Ok(loaded)
     }
@@ -1489,6 +1530,8 @@ impl SunriseCoreSession {
     pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
         let locators = self.bridge.gpui().locators.read().clone();
         let tel_stats = self.bridge.telemetry_blocker().stats();
+        let crash_reports = tel_stats.crash_reports + tel_stats.sentry;
+        let analytics_blocks = blocked_analytics_count();
         let guard_blocks = blocked_telemetry_count();
         let slots = self.bridge.gpui().slots.slot_diagnostics();
         let mut drawer = self.bridge.gpui().drawer.lock();
@@ -1501,8 +1544,11 @@ impl SunriseCoreSession {
             allocator_live_bytes: live_bytes,
             build_version: self.build_version.clone(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
-            blocked_telemetry_requests: tel_stats.total,
-            blocked_crash_reports: tel_stats.crash_reports + tel_stats.sentry + guard_blocks,
+            unblocked_analytics: unblocked_analytics(),
+            blocked_telemetry_requests: (tel_stats.total + analytics_blocks)
+                .saturating_sub(crash_reports),
+            blocked_crash_reports: (crash_reports + guard_blocks)
+                .saturating_sub(analytics_blocks),
         };
     }
 
@@ -1607,6 +1653,7 @@ impl SunriseCoreSession {
                         description: p.manifest.description.clone(),
                         category: cat,
                         enabled: p.enabled,
+                        asks_for: self.permissions_to_allow(&p.manifest.id),
                         settings,
                     }
                 })
@@ -1714,6 +1761,12 @@ impl SunriseCoreSession {
                 plugin_id,
                 next_enabled,
             } => {
+                let asked = self.permissions_to_allow(plugin_id);
+                if *next_enabled && !asked.is_empty() {
+                    let mut allowed = self.load_allowed_permissions();
+                    allowed.entry(plugin_id.clone()).or_default().extend(asked);
+                    self.save_allowed_permissions(&allowed);
+                }
                 self.apply_drawer_command(&DrawerCommand::TogglePlugin {
                     plugin_id: plugin_id.clone(),
                     enabled: *next_enabled,
@@ -2262,6 +2315,35 @@ impl SunriseCoreSession {
         }
     }
 
+    fn save_plugin_disabled(&self, plugin_id: &str, is_disabled: bool) {
+        let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
+        disabled.retain(|id| id != plugin_id);
+        if is_disabled {
+            disabled.push(plugin_id.to_owned());
+        }
+        self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
+    }
+
+    fn load_allowed_permissions(&self) -> BTreeMap<String, Vec<String>> {
+        let saved = self.bridge.storage().configs.get(CONFIG_ALLOWED_PERMISSIONS);
+        saved
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_allowed_permissions(&self, allowed: &BTreeMap<String, Vec<String>>) {
+        if let Ok(raw) = serde_json::to_string(allowed) {
+            let _ = self.bridge.storage().configs.set(CONFIG_ALLOWED_PERMISSIONS, &raw);
+        }
+    }
+
+    fn permissions_to_allow(&self, plugin_id: &str) -> Vec<String> {
+        let sources = self.plugin_sources.read();
+        sources.get(plugin_id).map(|source| source.asks_for.clone()).unwrap_or_default()
+    }
+
     fn sync_input_router_flags(&self) {
         let _ = self.bridge.gpui().sync_post_command_state(false);
     }
@@ -2314,7 +2396,8 @@ impl SunriseCoreSession {
         };
         if src.is_wasm {
             let scope_refs: Vec<&str> = src.wasm_scopes.iter().map(String::as_str).collect();
-            return self.load_wasm_plugin(plugin_id, &scope_refs, &src.path).is_ok();
+            return self.load_wasm_plugin(&scope_refs, &src.path).is_ok()
+                && self.permissions_to_allow(plugin_id).is_empty();
         }
         let Ok(code) = std::fs::read_to_string(&src.path) else {
             return false;
@@ -2388,7 +2471,6 @@ impl SunriseCoreSession {
 
     pub fn apply_drawer_command(&self, cmd: &DrawerCommand) {
         match cmd {
-            DrawerCommand::ToggleTelemetryShield { .. } => {}
             DrawerCommand::ApplyQuickCss { css } => {
                 let sheet = compile_stylesheet_with_options(
                     css,
@@ -2470,12 +2552,8 @@ impl SunriseCoreSession {
                         entry.enabled = false;
                     }
                 }
-                let mut disabled_ids = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
-                disabled_ids.retain(|id| id != plugin_id);
-                if !is_running && !self.slow_plugins.is_waiting(plugin_id) {
-                    disabled_ids.push(plugin_id.clone());
-                }
-                self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled_ids);
+                let is_waiting = self.slow_plugins.is_waiting(plugin_id);
+                self.save_plugin_disabled(plugin_id, !is_running && !is_waiting);
             }
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);

@@ -50,8 +50,8 @@ use sunrise_gpui::wndproc::{
     request_overlay_redraw, subclassed_hwnd,
 };
 use sunrise_hooks::{
-    is_typing_drop_fast_path_active, list_endpoint_rules, should_drop_endpoint,
-    suppressed_endpoint_count,
+    blocked_analytics_count, is_typing_drop_fast_path_active, list_endpoint_rules,
+    should_drop_endpoint, suppressed_endpoint_count, unblocked_analytics,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE,
@@ -504,6 +504,8 @@ fn build_status_response(
     data.insert("last_spliced_chatbar_angle_deg".to_owned(), json!(last_spliced_chatbar_angle_deg()));
     data.insert("typing_suppressed_count".to_owned(), json!(suppressed_endpoint_count()));
     data.insert("suppressed_endpoint_count".to_owned(), json!(suppressed_endpoint_count()));
+    data.insert("blocked_analytics".to_owned(), json!(blocked_analytics_count()));
+    data.insert("unblocked_analytics".to_owned(), json!(unblocked_analytics()));
     data.insert("asset_intercept_hits".to_owned(), json!(asset_intercept_hits()));
     data.insert("prepaint_hits".to_owned(), json!(prepaint_recorded_hits()));
     data.insert("stateful_div_paint_hook".to_owned(), json!(is_stateful_div_paint_hook_installed()));

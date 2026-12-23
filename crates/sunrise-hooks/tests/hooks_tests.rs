@@ -456,8 +456,11 @@ fn real_phoenix_binary_solver_full_verification() {
 
     assert_eq!(cold.telemetry_choke_points.sentry_hook_minidump, Some(0x11ce9390));
     assert_eq!(cold.telemetry_choke_points.live_minidump_writer, Some(0x11ceab0e));
-    assert_eq!(cold.telemetry_choke_points.metrics_v2_submit, Some(0x0c585ff0));
-    assert_eq!(cold.telemetry_choke_points.as_rva_list().len(), 3);
+    let send = |poll, state_off| Some(AnalyticsSend { poll, state_off });
+    assert_eq!(cold.telemetry_choke_points.science, send(0x0d32db40, 0x588));
+    assert_eq!(cold.telemetry_choke_points.client_telemetry, send(0x0d320210, 0x2d0));
+    assert_eq!(cold.telemetry_choke_points.metrics, send(0x0c585ff0, 0x338));
+    assert_eq!(cold.telemetry_choke_points.as_rva_list().len(), 5);
 
     let warm = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
         .expect("warm cache load");
@@ -1157,6 +1160,7 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
     assert!(is_blocked_telemetry_url("https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/"));
     assert!(is_blocked_telemetry_url("https://o64374.ingest.sentry.io/api/4505053715759104/minidump/?sentry_key=abc"));
     assert!(is_blocked_telemetry_url("/api/v9/metrics/v2"));
+    assert!(is_blocked_telemetry_url("https://discord.com/api/v9/beaker"));
     assert!(is_blocked_telemetry_url("/sentry/events"));
     assert!(is_blocked_telemetry_url("/api/v9/error-reporting"));
     assert!(is_blocked_telemetry_request("POST", "/api/v9/guilds/1234/analytics/overview", &[]));
@@ -1235,6 +1239,78 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
     assert_eq!(names, vec!["sunrise::OpenPicker", "sunrise::ToggleDrawer"]);
 
     let _unused: BTreeMap<String, usize> = BTreeMap::new();
+}
+
+#[test]
+fn analytics_are_answered_as_sent_before_they_start() {
+    const STATE_OFF: usize = 0x10;
+    const NOT_STARTED: u8 = 0;
+    const WAITING: u8 = 3;
+    const ANSWERS_7_AND_SETS_STATE_1: &[u8] = &[
+        0x48, 0xC7, 0x01, 0x07, 0x00, 0x00, 0x00, 0xC6, 0x42, 0x10, 0x01, 0x48, 0x89, 0xC8, 0xC3,
+    ];
+    const WAITS_AND_SETS_STATE_3: &[u8] = &[
+        0xC6, 0x41, 0x10, 0x03, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
+    ];
+    let send = ExecutableSlab::allocate(ANSWERS_7_AND_SETS_STATE_1).expect("send stub");
+    let client_send = ExecutableSlab::allocate(ANSWERS_7_AND_SETS_STATE_1).expect("client stub");
+    let send_metrics = ExecutableSlab::allocate(WAITS_AND_SETS_STATE_3).expect("metrics stub");
+    type Send = unsafe extern "C" fn(*mut u64, *mut u8, *mut u8) -> *mut u64;
+    type SendMetrics = unsafe extern "C" fn(*mut u8, *mut u8) -> u8;
+    let science_fn: Send = unsafe { std::mem::transmute(send.address()) };
+    let client_fn: Send = unsafe { std::mem::transmute(client_send.address()) };
+    let metrics_fn: SendMetrics = unsafe { std::mem::transmute(send_metrics.address()) };
+    let at = |slab: &ExecutableSlab| {
+        Some(AnalyticsSend {
+            poll: slab.address() as u64,
+            state_off: STATE_OFF,
+        })
+    };
+    let call = |send: Send, state: u8| {
+        let mut out = [5u64; 3];
+        let mut future = [0u8; 24];
+        future[STATE_OFF] = state;
+        let ret = unsafe { send(out.as_mut_ptr(), future.as_mut_ptr(), std::ptr::null_mut()) };
+        assert_eq!(ret, out.as_mut_ptr());
+        (out, future[STATE_OFF])
+    };
+    let call_metrics = |state: u8| {
+        let mut future = [0u8; 24];
+        future[STATE_OFF] = state;
+        let is_waiting = unsafe { metrics_fn(future.as_mut_ptr(), std::ptr::null_mut()) };
+        (is_waiting, future[STATE_OFF])
+    };
+
+    let block = unsafe { AnalyticsBlock::install(0, at(&send), None, at(&send_metrics)) };
+    assert_eq!(block.len(), 2);
+    assert_eq!(unblocked_analytics(), ["POST /beaker"]);
+    drop(block);
+    let block =
+        unsafe { AnalyticsBlock::install(0, at(&send), at(&client_send), at(&send_metrics)) };
+    assert_eq!(block.len(), 3);
+    assert!(unblocked_analytics().is_empty());
+
+    let before = blocked_analytics_count();
+    assert_eq!(
+        call(science_fn, NOT_STARTED),
+        ([u64::MAX, u64::MAX, 5], NOT_STARTED)
+    );
+    assert_eq!(call(client_fn, NOT_STARTED), ([u64::MAX, 5, 5], NOT_STARTED));
+    assert_eq!(call_metrics(NOT_STARTED), (0, NOT_STARTED));
+    assert_eq!(blocked_analytics_count(), before + 3);
+    for request in ["POST /science", "POST /beaker", "POST /metrics/v2"] {
+        assert!(blocked_telemetry_records().iter().any(|r| r.target == request));
+    }
+
+    assert_eq!(call(science_fn, WAITING), ([7, 5, 5], 1));
+    assert_eq!(call(client_fn, WAITING), ([7, 5, 5], 1));
+    assert_eq!(call_metrics(WAITING), (1, WAITING));
+    assert_eq!(blocked_analytics_count(), before + 3);
+
+    drop(block);
+    assert_eq!(call(science_fn, NOT_STARTED), ([7, 5, 5], 1));
+    assert_eq!(call_metrics(NOT_STARTED), (1, WAITING));
+    assert_eq!(unblocked_analytics().len(), 3);
 }
 
 #[test]

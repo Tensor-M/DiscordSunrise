@@ -513,6 +513,7 @@ interface types {
         name: string,
         version: string,
         description: string,
+        permissions: list<string>,
     }
 }
 

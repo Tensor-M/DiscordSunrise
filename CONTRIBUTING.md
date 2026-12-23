@@ -67,6 +67,8 @@ $env:SUNRISE_MARKETPLACE_DIR = "$PWD\..\marketplace"
 ..\target\release\sunrise-launcher.exe launch
 ```
 
+A plugin can also be a `.wasm` file with the interface in [`wit/sunrise-plugin.wit`](wit/sunrise-plugin.wit). The Marketplace does not have those yet, so put it in `%LOCALAPPDATA%\DiscordSunrise\plugins\wasm` and restart Discord. It can add buttons and commands right away. For anything else, `describe` returns the `permissions` it needs, for example `["rest:send", "network:example.com"]`. Sunrise then shows them under **Plugins** and does not start the plugin until someone turns it on. If a new version asks for more, it has to be turned on again. The names are in [`permissions.rs`](crates/sunrise-runtime/src/permissions.rs), and `sunrise.log` says if one is wrong.
+
 Install the plugin in the Marketplace. After you change it, run `bun run check` again and restart Discord the same way. The plugin then has an **Update** button.
 
 ## 3. Open a pull request
