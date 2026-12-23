@@ -3,6 +3,174 @@
   "registry_name": "Sunrise Official Catalog",
   "plugins": [
     {
+      "id": "call-timer",
+      "name": "CallTimer",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows how long you have been in a voice call.",
+      "readme_markdown": "# CallTimer\n\nShows how long you have been in a call, in the voice panel at the bottom left.\n\n## Features\n- Works in servers, direct messages and groups.\n- Starts again when you move to another channel.\n- Counts on if Discord loses the connection for a moment.\n- `/calltimer` tells you the time too.\n\n> Can also show how long the call was when you leave. This is off at first.\n\n```text\n/calltimer -> You have been in the call for 1:02:05.\n```",
+      "category": "Utility",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "VOICE_STATE_UPDATE"
+      ],
+      "sha256": "fa40c124f7e5069e22c2b3199d2297e736566be7089707b360bbdd0a79450c33",
+      "source_path": "plugins/builtin/call-timer.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/call-timer/fa40c124f7e5069e.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "game-activity",
+      "name": "GameActivityToggle",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows or hides what you are playing with one click.",
+      "readme_markdown": "# GameActivityToggle\n\nShow or hide what you are playing with one click.\n\n## Features\n- A button next to mute, deafen and the settings turns **Share my activity** on or off, the same switch as in Discord's settings.\n- The icon shows whether others see your activity, also after you change it in Discord's settings or on another device.\n- The button hides while the panel is too narrow for your name.\n\n> The setting belongs to your account, so it changes on all your devices. While you are invisible, Discord hides your activity anyway. The button works while one account is open.\n\n```text\nController           -> others see what you play\nRed and crossed out  -> nobody sees it\n```",
+      "category": "Privacy",
+      "permissions": [
+        "ACCOUNT_ACTIONS",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [],
+      "sha256": "2d7f436bd75c50780bba513c2516af4e0d983543b61bb0b54c8a7eab56fb18b9",
+      "source_path": "plugins/builtin/game-activity.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/game-activity/2d7f436bd75c5078.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "message-logger",
+      "name": "MessageLogger",
+      "version": "1.1.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Keeps deleted messages in the chat and shows what edited ones said before.",
+      "readme_markdown": "# MessageLogger\n\nDeleted messages stay in the chat with a red background. Edited messages show what they said before.\n\n## Features\n- Works for messages that were deleted one by one or many at once.\n- Finds edits that were made while Discord was not connected.\n- Leaves out your own messages, bots, and servers or channels you choose.\n- `/ml-ignore` in a channel ignores it, or its whole server.\n- `/ml-clear` removes everything that was kept.\n\n> Everything is only in memory. It is gone when you close Discord or turn the plugin off.\n\n```text\n/ml-ignore\n/ml-ignore what:server\n/ml-clear\n```",
+      "category": "Privacy",
+      "permissions": [
+        "GATEWAY_LISTEN",
+        "GATEWAY_MUTATE",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STORAGE_KV",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_UPDATE",
+        "MESSAGE_DELETE",
+        "MESSAGE_DELETE_BULK"
+      ],
+      "sha256": "bf0d951667556bdbcdc0fd482d8a6b0c29968f6b173b9fb810e3f667f5f408b1",
+      "source_path": "plugins/builtin/message-logger.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/message-logger/bf0d951667556bdb.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "platform-indicators",
+      "name": "PlatformIndicators",
+      "version": "2.1.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows whether people are on their computer, phone, browser, console or VR headset.",
+      "readme_markdown": "# PlatformIndicators\n\nShows which devices people are on: computer, browser, phone, console or VR headset.\n\n## Features\n- A small device takes the place of the status dot on avatars, in the color of the status.\n- In chat, where avatars have no dot, the devices are next to the name.\n- Purple while someone streams.\n- Point at a device to read it, like `Phone: Idle`. If someone uses several, the avatar shows the most active one and names all.\n- You can have the devices next to all names instead, or in both places.\n\n> People who are offline and bots keep the dot from Discord.\n\n```text\nmaya  [phone: red]  Do Not Disturb\n```",
+      "category": "Appearance",
+      "permissions": [
+        "STORE_READ",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [],
+      "sha256": "aa3702c33411d8bf382bd76d6d619084f45a7c058bcd9b84a301ec780422cff2",
+      "source_path": "plugins/builtin/platform-indicators.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/platform-indicators/aa3702c33411d8bf.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "quick-reply",
+      "name": "QuickReply",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Reply to messages with Ctrl+Up and Ctrl+Down.",
+      "readme_markdown": "# QuickReply\n\nReply to messages without the mouse.\n\n## Features\n- `Ctrl+Up` replies to the newest message. Press it again to move to the one above.\n- `Ctrl+Down` moves back down. On the newest message it cancels the reply.\n- Skips messages that cannot be replied to.\n- Turn off **Ping the author** in the settings to start replies without a mention.\n\n> The chat scrolls to the message you picked, and your cursor stays in the message box.\n\n```text\nCtrl+Up, Ctrl+Up -> reply to the second newest message\n```",
+      "category": "Chat",
+      "permissions": [
+        "KEYBINDS",
+        "MESSAGE_BOX"
+      ],
+      "subscribed_events": [],
+      "sha256": "93f83ad59ba64cc69a639756928852928bb93199be54fb4c016da269b0278dd6",
+      "source_path": "plugins/builtin/quick-reply.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/quick-reply/93f83ad59ba64cc6.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "read-all-notifications",
+      "name": "ReadAllNotificationsButton",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Adds a button to the title bar that marks every server and DM as read.",
+      "readme_markdown": "# ReadAllNotificationsButton\n\nAdds a button to the title bar that marks every server and DM as read.\n\n## Features\n- Clears all unread servers, DMs and group DMs at once.\n- Asks for a second click first. The button turns red until then.\n- Can leave out DMs, or servers that you muted.\n- Discord does the work itself, the same as with `Mark As Read` in its own menus.\n\n> This cannot be undone.\n\n```text\nMarking 12 servers and 3 DMs as read\n```",
+      "category": "Utility",
+      "permissions": [
+        "ACCOUNT_ACTIONS",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [],
+      "sha256": "d3fb806aee57883cf9e14ebf7b2426c94e8e4f9f0afcc89ef551cf09b2ebc1b9",
+      "source_path": "plugins/builtin/read-all-notifications.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/read-all-notifications/d3fb806aee57883c.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
       "id": "silent-typing",
       "name": "SilentTyping",
       "version": "1.0.1",
@@ -22,12 +190,97 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "03505ee82fc976840269897affbb506bc79d41ba33148b73483de41791b6c0c3",
+      "sha256": "974abd5eab1ad23b22786e7924d65b95edd25323d77ef4d6a35ae8f69d9370fc",
       "source_path": "plugins/builtin/silent-typing.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/silent-typing/03505ee82fc97684.js",
+      "bundle_path_or_url": "packages/silent-typing/974abd5eab1ad23b.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
+    },
+    {
+      "id": "spotify-controls",
+      "name": "SpotifyControls",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Shows what Spotify plays above your name, with buttons to control it.",
+      "readme_markdown": "# SpotifyControls\n\nShows what Spotify plays right above your name, and controls it.\n\n## Features\n- Cover, title, artist, and a bar that you can drag to another part of the song.\n- Previous, play or pause, and next.\n- Move the pointer over it for shuffle, repeat, mute and Spotify's own volume.\n- Click the cover or the title to open Spotify.\n- Goes away when Spotify is closed.\n\n> Works with the Spotify app on this PC. It needs no login.\n\n```text\nSong title                  |<  ||  >|\nArtist\n1:12 ========--------------------- 3:05\n```",
+      "category": "Utility",
+      "permissions": [
+        "MEDIA_CONTROL",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [],
+      "sha256": "8cb889d59ef9cd47bf86d121c2e41e9c0951621a3df6db5f3c15e55f192170a1",
+      "source_path": "plugins/builtin/spotify-controls.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/spotify-controls/8cb889d59ef9cd47.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "translate",
+      "name": "Translate",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
+      "readme_markdown": "# Translate\n\nTranslates messages, and what you write before it is sent. The text goes to the service that you choose, which is Google at first.\n\n## Features\n- Point at a message and click the language symbol. The translation shows under the message.\n- Translates every message you see by itself, if you turn that on.\n- A button in the chat bar translates your own messages and edits before Discord sends them. If that fails, nothing is sent and your text stays where it is.\n- `/translate` shows a translation that only you can see.\n- Leaves mentions, links, emojis and code alone. Slash commands are sent as you write them.\n- Works with Google without a key. Google Cloud, DeepL and a LibreTranslate server of your own work too.\n\n> Google, or the service that you choose, gets the text of everything that you translate.\n\n```text\n/translate Guten Morgen\n```",
+      "category": "Utility",
+      "permissions": [
+        "EXTERNAL_FETCH",
+        "MESSAGE_SEND",
+        "GATEWAY_LISTEN",
+        "STORE_READ",
+        "UI_SLOTS",
+        "STORAGE_KV",
+        "COMMANDS"
+      ],
+      "subscribed_events": [
+        "MESSAGE_UPDATE"
+      ],
+      "sha256": "95ffd37e6e42eaccfee81ec09a67c804f6cac459bd12de3189604bf1d1b37de6",
+      "source_path": "plugins/builtin/translate.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/translate/95ffd37e6e42eacc.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
+    },
+    {
+      "id": "volume-booster",
+      "name": "VolumeBooster",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Make quiet people and streams louder than Discord's 200%.",
+      "readme_markdown": "# VolumeBooster\n\nMake quiet people and streams louder than Discord's 200%.\n\n## Features\n- Discord's own volume sliders go up to 300%. That is as much louder than 200% as 200% is than 100%.\n- Works for people and for streams, in the menu and in the slider over a stream.\n- Remembers who you made louder. It comes back with the next call.\n- Choose in the settings how far the sliders go, up to 400%.\n\n> The part above 200% stays on this PC. If you turn the plugin off, everybody above 200% goes back to 200%.\n\n```text\nRight-click somebody in a call -> User Volume -> 300%\n```",
+      "category": "Utility",
+      "permissions": [
+        "VOICE_VOLUME",
+        "STORAGE_KV"
+      ],
+      "subscribed_events": [],
+      "sha256": "b6c3aab824b5cdd8cdb104aa1707089382c6949ded4447916650ff00b9f133e5",
+      "source_path": "plugins/builtin/volume-booster.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/volume-booster/b6c3aab824b5cdd8.js",
+      "assets": [],
+      "min_sunrise_version": "0.2.0"
     }
   ]
 }
