@@ -900,6 +900,21 @@ fn cost() {
         time(&format!("on, {what}"), &mut || render(node));
     }
     let name = shown(inner(nodes[2].1)).pop().unwrap();
+    global_decorations().remove(PLUGIN, 7);
+    global_decorations().flush();
+    next_frame(discord);
+    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
+    known("member-row-", 100_000_000_000_000_001);
+    let plain = |count| -> Vec<*mut u64> { (0..count).map(|_| node(Named::default())).collect() };
+    let avatar = with_children(node(Named::default()), &plain(3));
+    let names = line(&[person(), node(Named::default())]);
+    let column = with_children(node(Named::default()), &[names, line(&plain(2))]);
+    let row = with_children(
+        node(Named { group: Some("member-row-100000000000000001"), ..Default::default() }),
+        &[avatar, column],
+    );
+    time("on, member row, beside the name", &mut || render(row));
+    assert_eq!(host_in(names), Some(1));
     let time_layout = |what: &str, name: &str| {
         let started = Instant::now();
         for _ in 0..20_000 {
