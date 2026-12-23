@@ -21,6 +21,7 @@ const PERMISSIONS = new Set([
   "COMMANDS",
   "KEYBINDS",
   "LOCAL_IPC",
+  "MESSAGE_BOX",
 ]);
 // Windows cannot make files with the last names, whatever comes after them.
 const RESERVED_IDS = /^(code-highlight|con|prn|aux|nul|com\d|lpt\d)$/;

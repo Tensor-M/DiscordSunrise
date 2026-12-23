@@ -28,6 +28,8 @@ import type {
   RawSunriseHost,
   ReadStateRecord,
   RelationshipRecord,
+  ReplyMove,
+  ReplyTo,
   RestRequest,
   RestResponse,
   RpcActivityInput,
@@ -192,6 +194,10 @@ export interface KeybindsClient {
   unregisterAll(): void;
 }
 
+export interface ChatClient {
+  moveReply(to: ReplyTo, options?: { ping?: boolean }): void;
+}
+
 export interface RpcClient {
   setActivity(activity: RpcActivityInput | ActivityRecord): void;
   clearActivity(): void;
@@ -303,6 +309,7 @@ export interface SunriseClient {
   secrets: SecretsClient;
   commands: CommandsClient;
   keybinds: KeybindsClient;
+  chat: ChatClient;
   rpc: RpcClient;
   notices: NoticesClient;
   registerSettingsSchema?(defs: PluginSettingDef[]): void;
@@ -849,6 +856,13 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
   };
 
+  const chat: ChatClient = {
+    moveReply(to, options) {
+      const reply: ReplyMove = { to, ping: options?.ping ?? true };
+      resolveHost().chat.moveReply(JSON.stringify(reply));
+    },
+  };
+
   const rpc: RpcClient = {
     setActivity: (activity) => resolveHost().rpc.setActivity(JSON.stringify(activity)),
     clearActivity: () => resolveHost().rpc.clearActivity(),
@@ -884,6 +898,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     secrets,
     commands,
     keybinds,
+    chat,
     rpc,
     notices,
     registerSettingsSchema(defs) {

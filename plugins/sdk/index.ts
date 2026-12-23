@@ -74,6 +74,7 @@ export {
   hasRawHost,
   setSunriseHost,
   type ChatbarButtonOptions,
+  type ChatClient,
   type CommandsClient,
   type ContextMenuItemOptions,
   type EndpointRuleOptions,

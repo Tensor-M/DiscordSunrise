@@ -18,6 +18,7 @@ import pronounDb from "./pronoun-db.ts";
 import readAllNotifications from "./read-all-notifications.ts";
 import spotifyControls from "./spotify-controls.ts";
 import quickCss from "./quick-css.ts";
+import quickReply from "./quick-reply.ts";
 import sendTimestamps from "./send-timestamps.ts";
 import textReplace from "./text-replace.ts";
 import customRpc from "./custom-rpc.ts";
@@ -42,6 +43,7 @@ export const builtinPlugins: SunrisePlugin<any>[] = [
   readAllNotifications,
   spotifyControls,
   quickCss,
+  quickReply,
   sendTimestamps,
   textReplace,
   customRpc,
@@ -67,6 +69,7 @@ export {
   readAllNotifications,
   spotifyControls,
   quickCss,
+  quickReply,
   sendTimestamps,
   textReplace,
   customRpc,
