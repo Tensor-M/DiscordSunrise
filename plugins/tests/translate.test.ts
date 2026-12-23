@@ -1,0 +1,402 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { UiNode } from "@sunrise/sdk";
+import translate, { hasWords, isLanguage, languageName, settings } from "../builtin/translate.ts";
+import { createMockHost } from "./mock-host.ts";
+
+type Host = ReturnType<typeof createMockHost>;
+
+const ME = "100000000000000001";
+const FRIEND = "100000000000000002";
+const HELLO = "300000000000000001";
+const OWN = "300000000000000002";
+const LINK_ONLY = "300000000000000003";
+
+let host: Host;
+
+function addMessage(id: string, content: string, author = FRIEND) {
+  host.state.messages.set(id, {
+    id,
+    channel_id: "200",
+    guild_id: "300",
+    author_id: author,
+    content,
+    timestamp: "2026-12-20T00:00:00Z",
+    edited_timestamp: null,
+    message_type: 0,
+    referenced_message_id: null,
+    attachments_json: "[]",
+    embeds_json: "[]",
+    deleted: false,
+    received_at_ms: 1,
+  });
+}
+
+const json = (value: unknown, status = 200) => ({ status, headers: {}, body: JSON.stringify(value) });
+const sentText = (body: string) => decodeURIComponent(body.replace(/^q=/, ""));
+
+/** Google, but it only knows how to shout. */
+function answerLikeGoogle(from = "de") {
+  host.state.fetchResponder = (_url, { body }) =>
+    json({ sentences: [{ trans: sentText(body).toUpperCase() }], src: from });
+}
+
+function start(values: Record<string, unknown> = {}, isAllowed = true) {
+  host = createMockHost("translate");
+  host.state.currentUserId = ME;
+  settings.reset();
+  settings.load(values);
+  if (isAllowed) host.state.storage.set("allowed", JSON.stringify([settings.store.service]));
+  addMessage(HELLO, "hallo welt");
+  addMessage(OWN, "mein text", ME);
+  addMessage(LINK_ONLY, "https://example.com/abc :wave:");
+  answerLikeGoogle();
+  translate.start();
+}
+
+afterEach(() => {
+  translate.stop();
+  host.cleanup();
+});
+
+const settle = () => Bun.sleep(2);
+const change = (key: string, value: unknown) => translate.onSettingChange?.(key, value);
+
+function texts(nodes: UiNode[]): string[] {
+  return nodes.flatMap(({ widget_type: type }) => {
+    if (typeof type !== "object") return [];
+    if ("Text" in type) return [type.Text];
+    if ("Button" in type) return [type.Button.label];
+    return "Markdown" in type ? [(type as { Markdown: string }).Markdown] : [];
+  });
+}
+
+const below = (id: string) => texts(host.decorate.show(`message-content-${id}`).flat());
+
+function click(name: string, label?: string) {
+  const nodes = host.decorate.show(name).flat();
+  const node = nodes.find((node) => node.on_click != null && (!label || texts([node]).includes(label)));
+  if (!node) throw new Error(`nothing to click on ${name}: ${texts(nodes)}`);
+  host.fireUiEvent(node.on_click!, "Click");
+}
+
+const pressBar = (id: string) => click(`msg-bar-${id}`);
+const pressChatbar = () => host.fireUiEvent(host.state.chatbarButtons.get("translate-writing").handler_id, "Click");
+const lastNotice = () => host.state.notices.at(-1)?.message ?? "";
+
+describe("reading", () => {
+  test("one click translates a message, another one hides it", async () => {
+    start();
+    host.decorate.show(`message-content-${HELLO}`);
+    expect(below(HELLO)).toEqual([]);
+    pressBar(HELLO);
+    expect(below(HELLO)).toEqual(["Translating…"]);
+    await settle();
+    expect(below(HELLO)).toEqual(["HALLO WELT", "Translated from German by Google", "Hide"]);
+    const { url, options } = host.state.fetchCalls[0];
+    expect(url).toStartWith("https://translate.googleapis.com/translate_a/single?");
+    expect(url).toContain("tl=en");
+    expect(url).not.toContain("hallo");
+    expect(sentText(options.body)).toBe("hallo welt");
+
+    pressBar(HELLO);
+    expect(below(HELLO)).toEqual([]);
+    pressBar(HELLO);
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+    expect(host.state.fetchCalls.length).toBe(1);
+  });
+
+  test("nothing is sent before the user knows who gets it", async () => {
+    start({}, false);
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
+    expect(below(HELLO)[0]).toBe("Google gets the text of the messages that you translate.");
+    click(`message-content-${HELLO}`, "Cancel");
+    expect(below(HELLO)).toEqual([]);
+    expect(host.state.fetchCalls).toEqual([]);
+
+    pressBar(HELLO);
+    click(`message-content-${HELLO}`, "Translate");
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+    // Another service is somebody else.
+    change("service", "libretranslate");
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    expect(below(HELLO)[0]).toBe("Your LibreTranslate server gets the text of the messages that you translate.");
+  });
+
+  test("a refusal is explained and not repeated", async () => {
+    start();
+    host.state.fetchResponder = () => ({ status: 429, headers: {}, body: "<html>" });
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
+    expect(below(HELLO)[0]).toStartWith("Google refuses to translate without a key right now.");
+    expect(below(HELLO)[0]).toContain("another service in Translate's settings");
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    answerLikeGoogle();
+    click(`message-content-${HELLO}`, "Try again");
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+  });
+
+  test("a text in the right language and one without words are left alone", async () => {
+    start();
+    answerLikeGoogle("en-GB");
+    for (const id of [HELLO, LINK_ONLY]) {
+      host.decorate.show(`message-content-${id}`);
+      pressBar(id);
+      await settle();
+    }
+    expect(below(HELLO)).toEqual(["This is already in English.", "Hide"]);
+    expect(below(LINK_ONLY)).toEqual([]);
+    expect(host.state.fetchCalls.length).toBe(1);
+  });
+
+  test("an edited message loses its old translation", async () => {
+    start();
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
+    host.emitGateway("MESSAGE_UPDATE", { id: HELLO, embeds: [] });
+    host.emitGateway("MESSAGE_UPDATE", { id: HELLO, content: "hallo welt" });
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+    host.emitGateway("MESSAGE_UPDATE", { id: HELLO, content: "tschüss" });
+    expect(below(HELLO)).toEqual([]);
+  });
+
+  test("names stand where the message has mentions", async () => {
+    start();
+    host.state.users.set("55", {
+      id: "55",
+      username: "madeup",
+      discriminator: "0",
+      global_name: "Made Up",
+      avatar: null,
+      bot: false,
+      public_flags: 0,
+    });
+    addMessage(HELLO, "hallo <@55> und <@56>, siehe <#7> <:fox:88>");
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO @Made Up UND @someone, SIEHE #channel :fox:");
+  });
+});
+
+describe("reading automatically", () => {
+  test("is off at first, and then leaves the user's own messages alone", async () => {
+    start();
+    for (const id of [HELLO, OWN, LINK_ONLY]) host.decorate.show(`message-content-${id}`);
+    await settle();
+    expect(host.state.fetchCalls).toEqual([]);
+
+    change("auto", true);
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+    expect(below(OWN)).toEqual([]);
+    expect(host.state.fetchCalls.length).toBe(1);
+    click(`message-content-${HELLO}`, "Hide");
+    await settle();
+    expect(below(HELLO)).toEqual([]);
+  });
+
+  test("says who gets the messages before it starts", async () => {
+    start({}, false);
+    change("auto", true);
+    expect(lastNotice()).toBe("Every message you see now goes to Google, except your own.");
+    expect(host.state.fetchCalls).toEqual([]);
+  });
+
+  test("takes a break when something goes wrong", async () => {
+    start({ auto: true });
+    host.state.fetchResponder = () => {
+      throw new Error("translate.googleapis.com cannot be reached");
+    };
+    for (let i = 0; i < 20; i++) {
+      addMessage(`${400000000000000000n + BigInt(i)}`, `text ${"abcdefghijklmnopqrst"[i]}`);
+      host.decorate.show(`message-content-${400000000000000000n + BigInt(i)}`);
+    }
+    await settle();
+    expect(host.state.fetchCalls.length).toBe(1);
+    expect(host.state.notices.length).toBe(1);
+    expect(lastNotice()).toContain("cannot be reached");
+  });
+});
+
+describe("writing", () => {
+  test("is off at first, and only starts after the user was told", async () => {
+    start({ writeLanguage: "de" }, false);
+    expect(host.outgoing.listening).toBe(0);
+    const button = () => host.state.chatbarButtons.get("translate-writing");
+    expect(button().active).toBe(false);
+    pressChatbar();
+    expect(lastNotice()).toContain("will go to Google");
+    expect(host.outgoing.listening).toBe(0);
+    pressChatbar();
+    expect(button().active).toBe(true);
+    expect(button().tooltip).toBe("Translate what you write into German: on");
+    answerLikeGoogle("en");
+    expect(await host.outgoing.send("good morning <@55>")).toBe("GOOD MORNING <@55>");
+    pressChatbar();
+    expect(host.outgoing.listening).toBe(0);
+    expect(button().active).toBe(false);
+  });
+
+  test("a message that cannot be translated is not sent", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    host.state.fetchResponder = () => json({}, 500);
+    expect(await host.outgoing.send("good morning")).toBeNull();
+    host.state.fetchResponder = () => json({ sentences: [], src: "en" });
+    expect(await host.outgoing.send("good night")).toBeNull();
+  });
+
+  test("a slow translation is announced", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    let answer: (value: ReturnType<typeof json>) => void = () => {};
+    host.state.fetchResponder = () => new Promise((resolve) => (answer = resolve));
+    const sent = host.outgoing.send("good morning");
+    await settle();
+    expect(lastNotice()).not.toContain("Translating");
+    host.timers.advance(1500);
+    expect(lastNotice()).toBe("Translating your message…");
+    answer(json({ sentences: [{ trans: "guten morgen" }], src: "en" }));
+    expect(await sent).toBe("guten morgen");
+    expect(host.timers.running).toBe(0);
+  });
+
+  test("what needs no translation is sent as it is", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    answerLikeGoogle("de");
+    expect(await host.outgoing.send("guten morgen")).toBe("guten morgen");
+    host.state.fetchCalls.length = 0;
+    expect(await host.outgoing.send("https://example.com :wave:")).toBe("https://example.com :wave:");
+    expect(host.state.fetchCalls).toEqual([]);
+  });
+
+  test("stays on after a restart until the button is taken away", () => {
+    start();
+    pressChatbar();
+    translate.stop();
+    expect(host.outgoing.listening).toBe(0);
+    expect(host.state.chatbarButtons.size).toBe(0);
+    translate.start();
+    expect(host.outgoing.listening).toBe(1);
+    change("button", false);
+    expect(host.outgoing.listening).toBe(0);
+    expect(host.state.chatbarButtons.size).toBe(0);
+  });
+});
+
+describe("what a service must not touch", () => {
+  const kept = "@silent hi <@!55> `let x` <a:fox:88> </play:99> <t:1700000000:R> https://example.com/a_b, @everyone #general :+1: :fox:";
+
+  test("comes back unchanged", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    answerLikeGoogle("en");
+    expect(await host.outgoing.send(kept)).toBe(kept.replace(" hi ", " HI "));
+    const sent = sentText(host.state.fetchCalls[0].options.body);
+    for (const part of ["55", "let x", "example.com", "everyone", "general", "@silent"]) expect(sent).not.toContain(part);
+  });
+
+  test("survives a service that loses the marks", async () => {
+    start({ writeLanguage: "de" });
+    pressChatbar();
+    host.state.fetchResponder = (_url, { body }) =>
+      json({ sentences: [{ trans: sentText(body).toUpperCase().replace(/⟦\d+⟧/g, "") }], src: "en" });
+    expect(await host.outgoing.send("look at https://example.com/a and <@55> please")).toBe(
+      "LOOK AT https://example.com/a AND <@55> PLEASE",
+    );
+    expect(await host.outgoing.send("a <@1> b <@2> c <@3> d <@4> e <@5> f <@6> g")).toBeNull();
+  });
+});
+
+describe("services", () => {
+  const translateOnce = async (values: Record<string, unknown>, answer: unknown, status = 200) => {
+    start(values);
+    host.state.fetchResponder = () => json(answer, status);
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
+    const shown = below(HELLO);
+    const call = host.state.fetchCalls.at(-1);
+    return { shown, url: call?.url, headers: call?.options.headers, body: call && call.options.body };
+  };
+
+  test("DeepL", async () => {
+    const answer = { translations: [{ text: "hello world", detected_source_language: "DE" }] };
+    const free = await translateOnce({ service: "deepl", key: " made-up:fx " }, answer);
+    expect(free.shown).toEqual(["hello world", "Translated from German by DeepL", "Hide"]);
+    expect(free.url).toBe("https://api-free.deepl.com/v2/translate");
+    expect(free.headers.Authorization).toBe("DeepL-Auth-Key made-up:fx");
+    expect(JSON.parse(free.body)).toEqual({ text: ["hallo welt"], target_lang: "EN-US" });
+    translate.stop();
+    const pro = await translateOnce({ service: "deepl", key: "made-up" }, {}, 456);
+    expect(pro.url).toBe("https://api.deepl.com/v2/translate");
+    expect(pro.shown[0]).toStartWith("You have used up what DeepL translates");
+    translate.stop();
+    const wrong = await translateOnce({ service: "deepl", key: "made-up" }, {}, 403);
+    expect(wrong.shown[0]).toBe("DeepL does not accept the API key. Check it in Translate's settings.");
+    translate.stop();
+    const none = await translateOnce({ service: "deepl" }, answer);
+    expect(none.shown[0]).toBe("DeepL needs an API key. Enter it in Translate's settings.");
+    expect(none.url).toBeUndefined();
+  });
+
+  test("Google Cloud", async () => {
+    const answer = { data: { translations: [{ translatedText: "hello world", detectedSourceLanguage: "de" }] } };
+    const good = await translateOnce({ service: "google-cloud", key: "made-up" }, answer);
+    expect(good.shown[0]).toBe("hello world");
+    expect(good.url).toBe("https://translation.googleapis.com/language/translate/v2");
+    expect(good.headers["X-goog-api-key"]).toBe("made-up");
+    translate.stop();
+    const error = { error: { message: "API key not valid. Please pass a valid API key." } };
+    const wrong = await translateOnce({ service: "google-cloud", key: "made-up" }, error, 400);
+    expect(wrong.shown[0]).toStartWith("Google Cloud does not accept the API key");
+  });
+
+  test("LibreTranslate", async () => {
+    const answer = { translatedText: "hello world", detectedLanguage: { language: "de" } };
+    const server = "http://localhost:5000/translate/";
+    const good = await translateOnce({ service: "libretranslate", server, language: "zh-TW" }, answer);
+    expect(good.shown).toEqual(["hello world", "Translated from German by LibreTranslate", "Hide"]);
+    expect(good.url).toBe("http://localhost:5000/translate");
+    expect(JSON.parse(good.body)).toEqual({ q: "hallo welt", source: "auto", target: "zt", format: "text" });
+    translate.stop();
+    const keyed = await translateOnce({ service: "libretranslate", server, key: "k" }, answer);
+    expect(JSON.parse(keyed.body).api_key).toBe("k");
+    translate.stop();
+    const none = await translateOnce({ service: "libretranslate" }, answer);
+    expect(none.shown[0]).toBe("Enter the address of your LibreTranslate server in Translate's settings.");
+  });
+});
+
+test("languages and words", () => {
+  start();
+  expect(isLanguage("EN", "en")).toBe(true);
+  expect(isLanguage("pt", "pt-BR")).toBe(true);
+  expect(isLanguage("nb", "no")).toBe(true);
+  expect(isLanguage("zh-CN", "zh-TW")).toBe(false);
+  expect(isLanguage(null, "en")).toBe(false);
+  expect(["PT", "zh-CN", "iw", "xx"].map(languageName)).toEqual(["Portuguese", "Chinese (simplified)", "Hebrew", "XX"]);
+  expect(["", "🙂 123 !?", "<@55> `code`", "ok"].map(hasWords)).toEqual([false, false, false, true]);
+});
+
+test("everything disappears with the plugin", async () => {
+  start();
+  host.decorate.show(`message-content-${HELLO}`);
+  pressBar(HELLO);
+  translate.stop();
+  await settle();
+  expect(host.decorate.prefixes).toEqual([]);
+  expect(host.state.chatbarButtons.size).toBe(0);
+  expect(host.state.gatewayHandlers).toEqual([]);
+  expect(host.state.commands.size).toBe(0);
+});

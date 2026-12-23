@@ -13,6 +13,7 @@ import {
   type CommandDef,
   type CommandInvocation,
   type CommandResult,
+  type FetchResponse,
   type GatewayEvent,
   type GuildRecord,
   type KeybindDef,
@@ -106,7 +107,8 @@ export interface MockHostState {
   logs: { level: string; message: string }[];
 
   restResponder?: (req: RestRequest) => RestResponse;
-  fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
+  /** Can also throw, like a request that fails. */
+  fetchResponder?: (url: string, options: any) => FetchResponse | Promise<FetchResponse>;
 }
 
 const ALL_PERMISSIONS = [
@@ -276,11 +278,11 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         return JSON.stringify(resp);
       },
     },
-    fetch(url, optionsJson) {
+    async fetch(url, optionsJson) {
       const options = optionsJson ? JSON.parse(optionsJson) : undefined;
       state.fetchCalls.push({ url, options });
       const resp = state.fetchResponder
-        ? state.fetchResponder(url, options)
+        ? await state.fetchResponder(url, options)
         : { status: 200, headers: {}, body: "{}" };
       return JSON.stringify(resp);
     },

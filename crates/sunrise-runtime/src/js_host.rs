@@ -1,10 +1,12 @@
 mod account;
 mod decorate;
 mod exact_json;
+mod fetch;
 mod loaded;
 mod media;
 mod outgoing;
 mod presences;
+mod promises;
 mod timers;
 mod title_bar;
 mod voice;
@@ -48,9 +50,8 @@ pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
 pub const DEFAULT_LOAD_TIMEOUT_MS: u64 = 2000;
 pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
 
-pub trait ExternalFetchHandler: Send + Sync {
-    fn fetch(&self, plugin_id: &str, url: &str, options_json: Option<&str>) -> Result<String, RuntimeError>;
-}
+pub use fetch::{ExternalFetchHandler, FetchDone};
+pub use outgoing::{MessageVerdict, OnVerdict};
 
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
@@ -195,6 +196,8 @@ struct PluginHostState {
     registered_styles: Mutex<Vec<String>>,
     next_listener_id: AtomicU32,
     timers: timers::PluginTimers,
+    promises: Arc<promises::PluginPromises>,
+    outgoing: outgoing::MessageListeners,
 }
 
 impl PluginHostState {
@@ -208,6 +211,7 @@ impl PluginHostState {
         external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
         staging: bool,
         timers: timers::PluginTimers,
+        promises: Arc<promises::PluginPromises>,
     ) -> Self {
         Self {
             plugin_id,
@@ -225,6 +229,8 @@ impl PluginHostState {
             registered_styles: Mutex::new(Vec::new()),
             next_listener_id: AtomicU32::new(1),
             timers,
+            promises,
+            outgoing: outgoing::MessageListeners::default(),
         }
     }
 
@@ -465,42 +471,54 @@ impl JsPluginRef {
         let Some(_running) = RunningContext::enter(&self.context) else {
             return Ok(None);
         };
-        self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
+        self.context.with(|ctx| {
             let _deadline = self.watchdog.arm(self.timeout_ms);
-            let globals = ctx.globals();
-            let dispatch: Function = globals
-                .get("__sunrise_dispatch")
-                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-            let val: Value = match arg2 {
-                Some(a2) => dispatch
-                    .call((event_tag, arg1, a2))
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-                None => dispatch
-                    .call((event_tag, arg1))
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-            };
-            if val.is_undefined() || val.is_null() {
-                Ok(None)
-            } else if let Some(s) = val.as_string() {
-                let text = s
-                    .to_string()
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-                Ok(Some(text))
-            } else if let Some(b) = val.as_bool() {
-                Ok(Some(if b { "true" } else { "false" }.to_owned()))
-            } else {
-                let json = ctx
-                    .json_stringify(val)
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-                match json {
-                    Some(s) => Ok(Some(
-                        s.to_string()
-                            .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-                    )),
-                    None => Ok(None),
-                }
-            }
+            let result = self.dispatch_in(&ctx, event_tag, arg1, arg2);
+            promises::run_jobs(&ctx, &self.watchdog);
+            result
         })
+    }
+
+    fn dispatch_in(
+        &self,
+        ctx: &Ctx<'_>,
+        event_tag: &str,
+        arg1: &str,
+        arg2: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let globals = ctx.globals();
+        let dispatch: Function = globals
+            .get("__sunrise_dispatch")
+            .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+        let val: Value = match arg2 {
+            Some(a2) => dispatch
+                .call((event_tag, arg1, a2))
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+            None => dispatch
+                .call((event_tag, arg1))
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+        };
+        if val.is_undefined() || val.is_null() {
+            Ok(None)
+        } else if let Some(s) = val.as_string() {
+            let text = s
+                .to_string()
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+            Ok(Some(text))
+        } else if let Some(b) = val.as_bool() {
+            Ok(Some(if b { "true" } else { "false" }.to_owned()))
+        } else {
+            let json = ctx
+                .json_stringify(val)
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+            match json {
+                Some(s) => Ok(Some(
+                    s.to_string()
+                        .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+                )),
+                None => Ok(None),
+            }
+        }
     }
 }
 
@@ -535,6 +553,7 @@ impl LoadedJsPlugin {
 
     fn retire(self) {
         self.invoke_stop();
+        self.host_state.outgoing.clear();
         self.host_state.cleanup_bridge_registrations();
         *self.plugin_ref_slot.lock() = None;
     }
@@ -1133,6 +1152,7 @@ export const jsxDEV = jsx;
             let wd = WatchdogState::default();
             let wd_clone = wd.clone();
             rt.set_interrupt_handler(Some(Box::new(move || wd_clone.should_interrupt())));
+            rt.set_host_promise_rejection_tracker(Some(Box::new(promises::track_rejection)));
             let ctx = Context::full(&rt).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
             (Some(rt), ctx, wd, mem_limit)
         };
@@ -1147,6 +1167,7 @@ export const jsxDEV = jsx;
             self.external_fetch.clone(),
             true,
             timers::PluginTimers::new(self.timer_alarm.clone()),
+            promises::PluginPromises::new(self.timer_alarm.clone()),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -1198,6 +1219,7 @@ export const jsxDEV = jsx;
             start_fn
                 .call::<_, ()>(())
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+            promises::run_jobs(&ctx, &watchdog);
             Ok(())
         })?;
 
@@ -1540,33 +1562,9 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
 
-    {
-        let st = state.clone();
-        let f = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, url: String, options: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<String> {
-                let opts = opt_null_string(options)?;
-                st.broker
-                    .check_network_url(&url)
-                    .map_err(|e| throw_js(&ctx, e))?;
-                match &st.external_fetch {
-                    Some(handler) => handler
-                        .fetch(&st.plugin_id, &url, opts.as_deref())
-                        .map_err(|e| throw_js(&ctx, e)),
-                    None => Err(throw_js(
-                        &ctx,
-                        RuntimeError::Plugin {
-                            plugin_id: st.plugin_id.clone(),
-                            message: "external fetch transport unavailable".to_owned(),
-                        },
-                    )),
-                }
-            },
-        )
+    promises::prepare(ctx)
+        .and_then(|()| fetch::add_to(ctx, &host, state.clone()))
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
-        host.set("fetch", f)
-            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
-    }
 
     let gateway = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     {

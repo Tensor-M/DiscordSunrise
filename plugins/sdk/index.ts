@@ -84,6 +84,8 @@ export {
   type CommandsClient,
   type ContextMenuItemOptions,
   type EndpointRuleOptions,
+  type FetchOptions,
+  type FetchResponse,
   type GatewayClient,
   type GuiClient,
   type KeybindsClient,

@@ -5,8 +5,7 @@ use thiserror::Error;
 
 use crate::css::CompiledStylesheet;
 use crate::plugin_api::{
-    AccountActions, LoadedMessages, MediaControl, OutgoingMessages, PresenceFeed, RowDecorator,
-    VoiceVolume,
+    AccountActions, LoadedMessages, MediaControl, PresenceFeed, RowDecorator, VoiceVolume,
 };
 use crate::proto::{
     CommandDef, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
@@ -295,7 +294,6 @@ pub trait HostBridge:
     + RowDecorator
     + LoadedMessages
     + MediaControl
-    + OutgoingMessages
     + PresenceFeed
     + VoiceVolume
     + SyntheticGatewayInjector
@@ -318,7 +316,6 @@ impl<T> HostBridge for T where
         + RowDecorator
         + LoadedMessages
         + MediaControl
-        + OutgoingMessages
         + PresenceFeed
         + VoiceVolume
         + SyntheticGatewayInjector

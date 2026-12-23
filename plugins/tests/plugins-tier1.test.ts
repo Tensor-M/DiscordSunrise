@@ -3,7 +3,6 @@ import silentTyping, { getBlockedTypingCount } from "../builtin/silent-typing.ts
 import clearUrls, { cleanSingleUrl } from "../builtin/clear-urls.ts";
 import noTrack, { getBlockedTelemetryCount } from "../builtin/no-track.ts";
 import messageLogger from "../builtin/message-logger.ts";
-import translate from "../builtin/translate.ts";
 import viewRaw from "../builtin/view-raw.ts";
 import relationshipNotifier from "../builtin/relationship-notifier.ts";
 import { createMockHost } from "./mock-host.ts";
@@ -137,45 +136,6 @@ describe("Tier 1 built-in plugins", () => {
     expect(host.runCommand("ml-stats").reply_text).toContain("1 deleted, 1 edited");
 
     messageLogger.stop();
-    host.cleanup();
-  });
-
-  test("Translate uses secret vault API key, caches results, and mounts message.accessory card", () => {
-    const host = createMockHost("translate");
-    host.state.messages.set("7001", {
-      id: "7001",
-      channel_id: "200",
-      guild_id: "300",
-      author_id: "99",
-      content: "bonjour monde",
-      timestamp: "2026-12-20T00:00:00Z",
-      edited_timestamp: null,
-      message_type: 0,
-      referenced_message_id: null,
-      attachments_json: "[]",
-      embeds_json: "[]",
-      deleted: false,
-      received_at_ms: 1,
-    });
-    host.state.fetchResponder = () => ({
-      status: 200,
-      headers: {},
-      body: JSON.stringify({ translatedText: "hello world", detectedLanguage: { language: "fr" } }),
-    });
-    translate.start();
-    translate.onSettingChange?.("apiKey", "vault-secret-123");
-    expect(host.state.secrets.get("translate.apiKey")).toBe("vault-secret-123");
-
-    const res = host.runCommand("translate", { message_id: "7001", target: "en" });
-    expect(res.ok).toBe(true);
-    expect(res.reply_text).toBe("hello world");
-    expect(host.state.mountedSlots.has("message.accessory")).toBe(true);
-    expect(host.state.fetchCalls.length).toBe(1);
-
-    const cached = host.runCommand("translate", { message_id: "7001", target: "en" });
-    expect(cached.reply_text).toBe("hello world");
-    expect(host.state.fetchCalls.length).toBe(1);
-    translate.stop();
     host.cleanup();
   });
 
