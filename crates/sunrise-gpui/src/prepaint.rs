@@ -217,8 +217,8 @@ static FRAME_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// When the next render that we asked to have later is due.
 static FULL_RENDER_DUE: Mutex<Option<Instant>> = Mutex::new(None);
-/// Set until the render we asked for starts to paint.
-static FULL_RENDER_AWAITED: AtomicBool = AtomicBool::new(false);
+/// Set until the render we wait for starts to paint.
+static RENDER_AWAITED: AtomicBool = AtomicBool::new(false);
 static PREPAINT_STORE: OnceLock<RwLock<PrepaintFrameStore>> = OnceLock::new();
 static PLUGIN_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn(HandlerId) + Send + Sync>>> =
     Mutex::new(None);
@@ -505,16 +505,18 @@ fn start_full_render() -> bool {
     let painted = guard.take_painted();
     guard.age_hitboxes(&painted);
     guard.full_render_sent = Some(Instant::now());
-    FULL_RENDER_AWAITED.store(true, Ordering::Relaxed);
+    await_render();
     true
+}
+
+pub(crate) fn await_render() {
+    RENDER_AWAITED.store(true, Ordering::Relaxed);
 }
 
 /// Usually a commit tells us that a frame is complete, but Phoenix only commits when one of its
 /// layers changes. That can be a second away.
 fn finish_awaited_render_after_paint() {
-    if !FULL_RENDER_AWAITED.load(Ordering::Relaxed)
-        || !FULL_RENDER_AWAITED.swap(false, Ordering::Relaxed)
-    {
+    if !RENDER_AWAITED.load(Ordering::Relaxed) || !RENDER_AWAITED.swap(false, Ordering::Relaxed) {
         return;
     }
     if let Some(hwnd) = crate::wndproc::subclassed_hwnd() {

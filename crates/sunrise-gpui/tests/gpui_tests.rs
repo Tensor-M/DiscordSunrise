@@ -6632,6 +6632,113 @@ fn the_page_is_closed_once_discord_renders_everything_without_its_settings() {
 }
 
 #[test]
+fn a_closed_menu_no_longer_takes_the_clicks_on_the_page() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_gpui::native_settings::{
+        deactivate_sunrise_settings_page, populate_sunrise_native_page_div_with_host,
+        reset_settings_ui_state_for_tests,
+    };
+    use sunrise_gpui::prepaint::{
+        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
+        clear_committed_hitboxes, hit_test_native_clickable, sunrise_stateful_div_paint_detour,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+    use sunrise_gpui::wndproc::{subclass_phoenix_window, unsubclass_phoenix_window};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+        PeekMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::w;
+
+    fn paint(id: &'static str, [x, y, width, height]: [f32; 4]) {
+        let mut interactivity = [0u8; 0x450];
+        interactivity[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
+        interactivity[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
+        interactivity[0x3C8 + 16..0x3C8 + 24]
+            .copy_from_slice(&(id.as_ptr() as usize).to_le_bytes());
+        interactivity[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&id.len().to_le_bytes());
+        let mut drawable = [0u8; 0x110];
+        drawable[0] = DRAWABLE_DIV_STATE_READY;
+        for (i, side) in [x, y, width, height].iter().enumerate() {
+            let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
+            drawable[off..off + 4].copy_from_slice(&side.to_le_bytes());
+        }
+        drawable[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
+            .copy_from_slice(&(interactivity.as_ptr() as usize).to_le_bytes());
+        let mut out = [0u8; 0x200];
+        unsafe {
+            sunrise_stateful_div_paint_detour(
+                out.as_mut_ptr(),
+                drawable.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+    open_settings_page_for_tests();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Discord"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("window");
+    subclass_phoenix_window(hwnd).expect("subclass");
+
+    let host = SimulatedPhoenixHostOps::default();
+    let draw_page = |has_menu: bool| {
+        let mut page = [0u8; PHOENIX_DIV_SIZE];
+        host.gpui_div_new(&mut page);
+        assert!(unsafe {
+            populate_sunrise_native_page_div_with_host(
+                &host,
+                &mut page,
+                0x100000 as *mut c_void,
+                0x200000 as *mut c_void,
+            )
+        });
+        paint("sunrise-market-gear-quick-reply", [900.0, 500.0, 32.0, 32.0]);
+        if has_menu {
+            paint("sunrise-dropdown-scrim", [300.0, 100.0, 900.0, 600.0]);
+        }
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&msg) };
+        }
+        host.release_any_element(host.gpui_div_into_any(&mut page));
+    };
+
+    draw_page(true);
+    draw_page(true);
+    let with_menu = hit_test_native_clickable(916.0, 516.0);
+    draw_page(false);
+    let after_menu = hit_test_native_clickable(916.0, 516.0);
+
+    unsubclass_phoenix_window();
+    unsafe { DestroyWindow(hwnd) }.expect("destroy window");
+    clear_committed_hitboxes();
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+
+    assert_eq!(with_menu.as_deref(), Some("sunrise-dropdown-scrim"));
+    assert_eq!(after_menu.as_deref(), Some("sunrise-market-gear-quick-reply"));
+}
+
+#[test]
 fn escape_outside_the_settings_page_leaves_plugin_slots_alone() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::interaction::{is_disabled, layer_for_element};
