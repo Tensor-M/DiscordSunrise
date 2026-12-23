@@ -11,6 +11,7 @@ use sunrise_abi::{
 use crate::allocator::global_allocator;
 use crate::detour::{InlineDetour, make_cfg_call_thunk};
 use crate::error::HooksError;
+use crate::gateway_login::{is_login_event, read_login_event};
 
 pub const GW_THUNK_CAPACITY: usize = 512;
 pub const SKIPPED_DISPATCH_SRET: [u64; 4] = [(-2i64) as u64, 0, 8, 0];
@@ -79,6 +80,9 @@ pub type GwRegistryBuilderFn = unsafe extern "C" fn(slot_ptr_ptr: *mut *mut *mut
 
 pub trait GatewayInterceptor: Send + Sync {
     fn intercept(&self, event: &GatewayEvent) -> GatewayInterceptOutcome;
+
+    /// Gets READY and READY_SUPPLEMENTAL. They must not get to plugins, see `gateway_login`.
+    fn read_login(&self, _name: &str, _json: &str) {}
 }
 
 static GW_INTERCEPTOR: RwLock<Option<Arc<dyn GatewayInterceptor>>> = RwLock::new(None);
@@ -110,6 +114,10 @@ fn try_recv_synthetic() -> Option<SyntheticReplayRequest> {
     let guard = SYNTHETIC_CHANNEL.read();
     let (_, rx) = guard.as_ref()?;
     rx.try_recv().ok()
+}
+
+pub(crate) fn gateway_interceptor() -> Option<Arc<dyn GatewayInterceptor>> {
+    GW_INTERCEPTOR.read().clone()
 }
 
 pub fn set_gateway_interceptor(interceptor: Option<Arc<dyn GatewayInterceptor>>) {
@@ -241,7 +249,9 @@ pub unsafe fn dispatch_single_with_fns(
                 std::str::from_utf8(json_bytes),
             ) {
                 let interceptor = GW_INTERCEPTOR.read().clone();
-                if let Some(cb) = interceptor {
+                if is_login_event(name) {
+                    read_login_event(name, json);
+                } else if let Some(cb) = interceptor {
                     let event = GatewayEvent {
                         name: name.to_owned(),
                         domain_id: lk.domain_id,
@@ -549,6 +559,13 @@ pub unsafe fn dispatch_thunk_slot(
                         .get(slot)
                         .cloned()
                         .unwrap_or_default();
+                    if is_login_event(&event_name) {
+                        read_login_event(&event_name, json);
+                        set_phase(phase, DispatchPhase::InOrig);
+                        unsafe { orig(out_ret, state, payload, events_vec) };
+                        set_phase(phase, DispatchPhase::AfterOrig);
+                        return;
+                    }
                     let event = GatewayEvent {
                         name: event_name,
                         domain_id: GW_DOMAIN_IDS[slot].load(Ordering::Acquire),

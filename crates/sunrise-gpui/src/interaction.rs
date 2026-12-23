@@ -1034,6 +1034,11 @@ pub fn is_slider_dragging() -> bool {
     store().read().active_slider.is_some()
 }
 
+pub(crate) fn dragged_slider_id() -> Option<String> {
+    let guard = store().read();
+    Some(guard.active_slider.as_ref()?.element_id.clone())
+}
+
 pub fn is_slider_dragged(element_id: &str) -> bool {
     store()
         .read()

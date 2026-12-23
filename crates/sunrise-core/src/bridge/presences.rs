@@ -44,7 +44,7 @@ impl PresenceWatchers {
 
 impl SunriseHostBridge {
     /// Call this after the store took in something from Discord.
-    pub(super) fn tell_changed_presences(&self) {
+    pub(crate) fn tell_changed_presences(&self) {
         let changed = self.shadow_store.take_changed_presences();
         if !changed.is_empty() {
             self.presence_watchers.tell(&changed);

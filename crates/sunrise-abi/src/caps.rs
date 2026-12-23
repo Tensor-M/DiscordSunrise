@@ -47,6 +47,8 @@ bitflags! {
         const MARK_READ           = 1 << 46;
         const LOADED_MESSAGES     = 1 << 48;
         const NODE_RENDER         = 1 << 49;
+        const VOICE_VOLUME        = 1 << 47;
+        const GATEWAY_LOGIN       = 1 << 50;
     }
 }
 
@@ -101,6 +103,8 @@ impl SunriseCaps {
             | Self::MARK_READ
             | Self::LOADED_MESSAGES
             | Self::NODE_RENDER
+            | Self::VOICE_VOLUME
+            | Self::GATEWAY_LOGIN
     }
 
     pub fn all_verified() -> Self {

@@ -1,4 +1,6 @@
-use sunrise_abi::{AccountAction, AccountActions, BridgeError, MarkAllRead, UiEvent};
+use sunrise_abi::{
+    AccountAction, AccountActions, BridgeError, MarkAllRead, ShadowStoreReader, UiEvent,
+};
 use sunrise_gpui::account_actions::run_account_action;
 use sunrise_gpui::interaction::emit_owned_ui_event;
 use sunrise_gpui::read_all::{Marked, ReadMode, ReadTargets, mark_read};
@@ -21,6 +23,13 @@ impl AccountActions for SunriseHostBridge {
     }
 
     fn mark_all_read(&self, request: MarkAllRead) -> Result<(), BridgeError> {
+        // Without this it would look as if there was nothing unread.
+        let known = self.shadow_store().stats();
+        if known.guilds == 0 && known.channels == 0 {
+            return Err(BridgeError::Unavailable(
+                "Sunrise does not know your servers and DMs yet".to_owned(),
+            ));
+        }
         let targets = self.read_targets(request.dms, request.muted_servers);
         let is_running = mark_read(targets, ReadMode::Mark, move |marked| {
             let event = UiEvent::Input(marked_json(marked));

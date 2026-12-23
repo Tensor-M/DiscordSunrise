@@ -98,15 +98,16 @@ fn the_icons_follow_the_devices_everywhere() {
         event("PRESENCE_UPDATE", json!({ "user": user, "status": status, "client_status": devices }));
     };
     let maya = json!({ "id": MAYA.to_string(), "username": "maya" });
-    event(
+    session.read_login_event(
         "READY",
-        json!({
+        &json!({
             "user": { "id": ME.to_string(), "username": "someone" },
             "users": [maya],
             "private_channels": [
                 { "id": CHANNEL.to_string(), "type": 1, "recipient_ids": [MAYA.to_string()] },
             ],
-        }),
+        })
+        .to_string(),
     );
     event(
         "MESSAGE_CREATE",
@@ -136,6 +137,15 @@ fn the_icons_follow_the_devices_everywhere() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
+    wait_for(&[]);
+    // Everything is on screen and answered. From here on, only news can change it.
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    let friend = json!({
+        "user_id": MAYA.to_string(), "status": "idle", "client_status": { "desktop": "idle" }
+    });
+    let friends = json!({ "guilds": [], "merged_presences": { "friends": [friend], "guilds": [] } });
+    session.read_login_event("READY_SUPPLEMENTAL", &friends.to_string());
+    wait_for(&["Desktop: Idle"]);
     presence("online", json!({ "desktop": "online", "mobile": "idle" }));
     wait_for(&["Desktop: Online", "Phone: Idle"]);
     presence("dnd", json!({ "embedded": "dnd" }));

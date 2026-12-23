@@ -1410,6 +1410,7 @@ globalThis.__sunrise_start_plugin = function() {
         timers: __sunrise_host.timers,
         voice: __sunrise_host.voice,
         rpc: __sunrise_host.rpc,
+        media: __sunrise_host.media,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
         fetch: __sunrise_host.fetch,

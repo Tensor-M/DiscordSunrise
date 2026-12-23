@@ -432,7 +432,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
       after: (ms, run) => void resolveHost().timers.after(ms, run),
     }),
-    currentUserId: () => resolveHost().store.currentUserId(),
+    // The core answers with `undefined` if it does not know.
+    currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),
     getChannel: (id) => parseJsonOrNull<ChannelRecord>(resolveHost().store.getChannel(toSnowflake(id))),
@@ -833,7 +834,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const secrets: SecretsClient = {
-    get: (key) => resolveHost().secrets.get(key),
+    get: (key) => resolveHost().secrets.get(key) ?? null,
     set: (key, value) => resolveHost().secrets.set(key, value),
     delete: (key) => resolveHost().secrets.delete(key),
   };

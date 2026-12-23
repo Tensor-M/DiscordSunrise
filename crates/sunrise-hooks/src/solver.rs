@@ -39,6 +39,7 @@ use sunrise_abi::{
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
@@ -62,9 +63,12 @@ use crate::chat_commands::{
     solve_command_selected_event,
 };
 use crate::account_actions;
+use crate::gateway_login::add_login_locators;
 use crate::read_all;
+use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
 use crate::loaded_messages::solve_message_from_json;
+use crate::image_element::solve_image_element;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::node_render::{insert_node_render, resolves_node_render};
@@ -1027,9 +1031,19 @@ pub fn resolve_binary_with_report(
 
     account_actions::add_account_locators(&pe, &mut table);
     read_all::add_read_all_locators(&pe, &mut table);
+    voice_volume::add_volume_locators(&pe, &mut table);
 
     insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
+
+    if let Some(image) = solve_image_element(&pe) {
+        for (key, rva) in [
+            (RVA_GPUI_IMAGE_NEW, image.new),
+            (RVA_GPUI_IMAGE_INTO_ANY, image.into_any),
+        ] {
+            table.rvas.insert(key.to_owned(), rva.into());
+        }
+    }
 
     if let Some(theme_upd) = mana_theme_update {
         if let Some(rva) = solve_gpui_app_refresh_windows(&pe, theme_upd) {
@@ -1099,6 +1113,7 @@ pub fn resolve_binary_with_report(
             }
         }
     }
+    add_login_locators(&pe, &mut table);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage5_start = Instant::now();
@@ -1451,10 +1466,16 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
     caps |= account_actions::resolved_caps(table, caps);
+    if table.rva(sunrise_abi::RVA_GATEWAY_READY).is_some()
+        && caps.contains(SunriseCaps::GATEWAY_DISPATCH)
+    {
+        caps |= SunriseCaps::GATEWAY_LOGIN;
+    }
     caps |= read_all::resolved_caps(table, caps);
     if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::NODE_RENDER;
     }
+    caps |= voice_volume::resolved_caps(table, caps);
     caps
 }
 
