@@ -1,0 +1,94 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-height: 3.25rem;
+  padding: 0.5rem 1.6rem;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--button-fill);
+  color: var(--button-text);
+  font: 700 1.125rem/1.2 var(--font-display);
+  text-decoration: none;
+  transition: background-color 160ms, scale 160ms var(--ease-out);
+}
+
+.button:hover {
+  background: color-mix(in oklab, var(--button-fill) 86%, var(--button-text));
+}
+
+.button:active {
+  scale: 0.97;
+}
+
+.button.is-outlined {
+  border-color: currentColor;
+  background: transparent;
+  color: inherit;
+}
+
+.button.is-outlined:hover {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.chip {
+  min-height: 2.5rem;
+  padding: 0.3rem 1.1rem;
+  border: 2px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  font-weight: 500;
+  transition: background-color 160ms, border-color 160ms;
+}
+
+.chip:hover {
+  border-color: currentColor;
+}
+
+.chip[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--button-fill);
+  color: var(--button-text);
+}
+
+/* Their text has the color of the page, so a focus ring in it would not show. */
+.button:not(.is-outlined):focus-visible,
+.chip[aria-pressed="true"]:focus-visible {
+  outline-color: var(--button-fill);
+}
+
+/* A switch is a checkbox: the box is the track and ::before is the thumb. */
+.switch {
+  --switch-height: 1.5rem;
+  --switch-inset: 3px;
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: calc(var(--switch-height) * 5 / 3);
+  height: var(--switch-height);
+  border-radius: 999px;
+  background: var(--switch-off, #8a86a3);
+  cursor: pointer;
+  transition: background-color 200ms ease-out;
+}
+
+.switch::before {
+  content: "";
+  position: absolute;
+  top: var(--switch-inset);
+  left: var(--switch-inset);
+  width: calc(var(--switch-height) - 2 * var(--switch-inset));
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--switch-thumb, #fff);
+  transition: translate 300ms var(--ease-out), background-color 300ms;
+}
+
+.switch:checked {
+  background: var(--switch-on, var(--night));
+}
+
+.switch:checked::before {
+  translate: calc(var(--switch-height) * 2 / 3) 0;
+}

@@ -1,0 +1,179 @@
+---
+import Icon from "../../components/Icon.astro";
+import PageHeading from "../../components/PageHeading.astro";
+import { allPlugins, CATEGORIES } from "../../data/catalog.ts";
+import Page from "../../layouts/Page.astro";
+---
+
+<Page
+  title="Plugins for Sunrise"
+  description={`All ${allPlugins.length} plugins for Sunrise, what they do and what they are allowed to do.`}
+>
+  <PageHeading title="Plugins" />
+  <div class="page-width content" id="plugin-list">
+    <form role="search">
+      <label class="search">
+        <Icon name="search" size={1.375} />
+        <span class="visually-hidden">Search plugins</span>
+        <input type="search" name="q" placeholder="Search plugins" autocomplete="off" />
+      </label>
+      <div class="categories" role="group" aria-label="Category">
+        {["All", ...CATEGORIES].map((category) => (
+          <button class="chip" type="button" data-category={category} aria-pressed={category === "All" ? "true" : "false"}>
+            {category}
+          </button>
+        ))}
+      </div>
+    </form>
+
+    <ul>
+      {allPlugins.map((plugin) => (
+        <li data-category={plugin.category}>
+          <h2><a href={`/plugins/${plugin.id}`}>{plugin.name}</a></h2>
+          <p>{plugin.summary}</p>
+          <p class="details">{plugin.category}{plugin.isPreinstalled && ", comes with Sunrise"}</p>
+        </li>
+      ))}
+    </ul>
+
+    <div class="nothing-found" hidden>
+      <h2>No plugin found</h2>
+      <p>Is it missing? You can <a href="/make-a-plugin">make it</a>.</p>
+      <button class="button" type="button" data-action="show-all">Show all plugins</button>
+    </div>
+    <p class="visually-hidden" role="status"></p>
+  </div>
+</Page>
+
+<script>
+  const root = document.querySelector<HTMLElement>("#plugin-list")!;
+  const input = root.querySelector<HTMLInputElement>("[type=search]")!;
+  const items = [...root.querySelectorAll<HTMLElement>("li[data-category]")];
+  const chips = [...root.querySelectorAll<HTMLElement>("button[data-category]")];
+  let category = "All";
+
+  function render() {
+    const query = input.value.trim().toLowerCase();
+    for (const item of items) {
+      const fits = category === "All" || item.dataset.category === category;
+      item.hidden = !fits || !item.textContent!.toLowerCase().includes(query);
+    }
+    for (const chip of chips) chip.setAttribute("aria-pressed", String(chip.dataset.category === category));
+    const count = items.filter((item) => !item.hidden).length;
+    root.querySelector<HTMLElement>(".nothing-found")!.hidden = count > 0;
+    root.querySelector("[role=status]")!.textContent = `${count} plugins`;
+  }
+
+  input.addEventListener("input", render);
+  root.querySelector("form")!.addEventListener("submit", (event) => event.preventDefault());
+  root.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("button");
+    if (!button) return;
+    if (button.dataset.action === "show-all") {
+      input.value = "";
+      category = "All";
+    } else {
+      category = button.dataset.category!;
+    }
+    render();
+  });
+
+  input.value = new URLSearchParams(location.search).get("q") ?? input.value;
+  if (input.value) render();
+</script>
+
+<style>
+  .content {
+    padding-block: 2.5rem var(--section-space);
+  }
+
+  form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 1.5rem;
+  }
+
+  .search {
+    position: relative;
+    flex: 1 1 18rem;
+  }
+
+  .search :global(svg) {
+    position: absolute;
+    top: 1rem;
+    left: 1.25rem;
+    pointer-events: none;
+  }
+
+  .search input {
+    width: 100%;
+    height: 3.375rem;
+    padding: 0 1.25rem 0 3.25rem;
+    border: 2px solid var(--text);
+    border-radius: 999px;
+    background: transparent;
+    font-size: 1.125rem;
+  }
+
+  .search input::placeholder {
+    color: var(--text-soft);
+    opacity: 1;
+  }
+
+  .categories {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr));
+    column-gap: clamp(2rem, 5vw, 4.5rem);
+    margin-top: 2rem;
+    list-style: none;
+  }
+
+  li {
+    position: relative;
+    padding-block: 1.75rem;
+    border-bottom: 2px solid var(--line);
+  }
+
+  li h2 {
+    font-size: 1.625rem;
+    letter-spacing: -0.01em;
+  }
+
+  li a {
+    text-decoration-color: transparent;
+  }
+
+  li:hover a {
+    text-decoration-color: var(--link-line);
+  }
+
+  li a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  li p {
+    margin-top: 0.4rem;
+  }
+
+  .details {
+    color: var(--text-soft);
+    font-size: 0.9375rem;
+  }
+
+  .nothing-found {
+    padding-block: 4rem;
+  }
+
+  .nothing-found > * + * {
+    margin-top: 1rem;
+  }
+</style>

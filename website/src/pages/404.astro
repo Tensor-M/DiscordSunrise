@@ -1,0 +1,21 @@
+---
+import PageHeading from "../components/PageHeading.astro";
+import Page from "../layouts/Page.astro";
+---
+
+<Page title="Page not found" description="This page does not exist.">
+  <PageHeading title="This page does not exist" />
+  <div class="page-width content">
+    <a class="button" href="/plugins">Look through the plugins</a>
+    <a class="button is-outlined" href="/">Go to the home page</a>
+  </div>
+</Page>
+
+<style>
+  .content {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    padding-block: 3rem 8rem;
+  }
+</style>

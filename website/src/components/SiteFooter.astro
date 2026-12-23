@@ -1,0 +1,52 @@
+---
+import { NAV_LINKS, REPOSITORY_URL } from "../site.ts";
+import SunriseMark from "./SunriseMark.astro";
+---
+
+<footer>
+  <div class="page-width">
+    <a class="home-link" href="/" aria-label="Sunrise, home"><SunriseMark size={2.75} /></a>
+    <nav aria-label="Pages in the footer">
+      {NAV_LINKS.map(({ href, label }) => <a href={href}>{label}</a>)}
+      <a href={REPOSITORY_URL}>GitHub</a>
+      <a href={`${REPOSITORY_URL}/issues/new?template=plugin-report.yml`}>Report a plugin</a>
+    </nav>
+    <p>Discord is a trademark of Discord Inc. Sunrise is not affiliated with Discord or endorsed by it.</p>
+  </div>
+</footer>
+
+<style>
+  footer {
+    background: var(--night-deep);
+    color: var(--moonlight);
+  }
+
+  .page-width {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 1.5rem 2.5rem;
+    padding-block: 3rem;
+  }
+
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.75rem;
+  }
+
+  nav a {
+    padding-block: 0.4rem;
+    text-decoration-color: transparent;
+  }
+
+  nav a:hover {
+    text-decoration-color: var(--sun);
+  }
+
+  p {
+    grid-column: 1 / -1;
+    color: #aaa4c1;
+    font-size: 0.9375rem;
+  }
+</style>

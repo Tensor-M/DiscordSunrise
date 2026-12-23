@@ -1,0 +1,76 @@
+---
+/** Every plugin's name as one big paragraph. The one you point at says below what it does. */
+import { marketplacePlugins } from "../data/catalog.ts";
+---
+
+<div class="plugin-names">
+  <ul>
+    {marketplacePlugins.map((plugin) => (
+      <li><a href={`/plugins/${plugin.id}`} data-summary={plugin.summary}>{plugin.name}</a></li>
+    ))}
+  </ul>
+  <p aria-hidden="true"></p>
+</div>
+
+<script>
+  const root = document.querySelector<HTMLElement>(".plugin-names")!;
+  const line = root.querySelector("p")!;
+  const show = (event: Event) => {
+    const link = (event.target as HTMLElement).closest<HTMLElement>("[data-summary]");
+    if (link) line.textContent = `${link.textContent}: ${link.dataset.summary}`;
+  };
+  root.addEventListener("pointerover", show);
+  root.addEventListener("focusin", show);
+</script>
+
+<style>
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.1em 0.7em;
+    list-style: none;
+    font: 800 clamp(1.5rem, 0.9rem + 2.5vw, 3.25rem) / 1.2 var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  a {
+    text-decoration-color: transparent;
+    text-decoration-thickness: 0.12em;
+    text-underline-offset: 0.12em;
+    transition: opacity 160ms;
+  }
+
+  a:hover,
+  a:focus-visible {
+    text-decoration-color: currentColor;
+    text-decoration-thickness: 0.12em;
+  }
+
+  ul:has(a:hover) a:not(:hover) {
+    opacity: 0.5;
+  }
+
+  .plugin-names {
+    position: relative;
+  }
+
+  /* In the space under the section, so that nothing is held free for it. */
+  p {
+    position: absolute;
+    top: 100%;
+    margin-top: 1.25rem;
+    font-size: 1.25rem;
+    opacity: 0;
+    transition: opacity 160ms;
+  }
+
+  .plugin-names:has(a:hover, a:focus-visible) p {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    p {
+      display: none;
+    }
+  }
+</style>

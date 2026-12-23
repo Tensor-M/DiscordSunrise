@@ -1,0 +1,42 @@
+:root {
+  /* From the logo: its plate, its gradient, and the steps between the two. */
+  --night-deep: #14141c;
+  --night: #1c1b28;
+  --indigo: #2a2348;
+  --violet: #4a2963;
+  --plum: #87305f;
+  --coral: #ff5260;
+  --orange: #ff7a3d;
+  --amber: #ffa947;
+  --sun: #ffd466;
+  --morning: #cbe6f7;
+  --daylight: #eef6fc;
+  --moonlight: #f3f0fa;
+
+  color-scheme: light dark;
+  --page: light-dark(var(--daylight), var(--night));
+  --text: light-dark(var(--night), var(--moonlight));
+  --text-soft: light-dark(#4b4964, #bcb6d3);
+  --line: light-dark(#1c1b2829, #f3f0fa29);
+  --tint: light-dark(#1c1b280f, #f3f0fa12);
+  --link-line: light-dark(var(--orange), var(--sun));
+  --button-fill: light-dark(var(--night), var(--sun));
+  --button-text: light-dark(var(--moonlight), var(--night));
+
+  --font-display: "Gabarito Variable", "Segoe UI", sans-serif;
+  --font-text: "Onest Variable", "Segoe UI", sans-serif;
+  --font-code: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  --size-title: clamp(2.75rem, 1.4rem + 5.2vw, 5.75rem);
+  --size-heading: clamp(2rem, 1.35rem + 2.6vw, 3.25rem);
+  --size-subheading: 1.375rem;
+
+  --page-width: 77.5rem;
+  --reading-width: 44rem;
+  /* A heading on the left, what it is about on the right. */
+  --heading-columns: minmax(15rem, 1fr) minmax(0, var(--reading-width));
+  --page-margin: clamp(1.25rem, 5vw, 4rem);
+  --section-space: clamp(4.5rem, 9vw, 8rem);
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}

@@ -1,0 +1,321 @@
+---
+import ChatPreview from "../components/ChatPreview.astro";
+import MarketplaceWindow from "../components/MarketplaceWindow.astro";
+import PluginNames from "../components/PluginNames.astro";
+import SunriseSky from "../components/SunriseSky.astro";
+import { marketplacePlugins } from "../data/catalog.ts";
+import Page from "../layouts/Page.astro";
+import { highlightCode } from "../lib/markdown.ts";
+import { firstCodeBlock, readRepoFile } from "../lib/repo-docs.ts";
+import { DOWNLOAD_URL } from "../site.ts";
+
+const examplePlugin = firstCodeBlock(readRepoFile("CONTRIBUTING.md"), "ts");
+
+const FACTS = [
+  {
+    title: "Discord's files stay as they are",
+    text: "Sunrise starts Discord and loads itself into it. Uninstall Sunrise and you have plain Discord again.",
+  },
+  {
+    title: "Plugins never get your login",
+    text: "Sunrise keeps your token to itself. What a plugin sends goes out without it.",
+  },
+  {
+    title: "Discord's tracking is blocked",
+    text: "Analytics, metrics and crash reports are stopped on your PC from the first start.",
+  },
+  {
+    title: "Permissions are listed up front",
+    text: "Every plugin says what it can read, change and send before you install it.",
+  },
+  {
+    title: "A person reads every plugin",
+    text: "Plugins get into the Marketplace through pull requests, and someone reads the code first.",
+  },
+  {
+    title: "Discord updates don't lock you out",
+    text: "If a new version breaks a part of Sunrise, that part turns itself off and Discord still opens.",
+  },
+];
+---
+
+<Page
+  title="Sunrise, a mod for Discord Phoenix"
+  description="Sunrise adds a plugin Marketplace to the settings of Discord Phoenix on Windows. Your Discord files stay as they are."
+>
+  <div class="home">
+    <section class="hero">
+      <SunriseSky />
+      <div class="page-width">
+        <div class="hero-copy">
+          <h1>Plugins for the new Discord</h1>
+          <p>
+            Sunrise adds a Marketplace to Discord's settings. Press Install and the plugin runs, right
+            inside the app. For Discord Phoenix on Windows.
+          </p>
+          <div class="actions">
+            <a class="button" href={DOWNLOAD_URL ?? "/install"}>Install Sunrise</a>
+            <a class="button is-outlined" href="/plugins">See all {marketplacePlugins.length} plugins</a>
+          </div>
+        </div>
+        <label class="sunrise-switch">
+          <span>Sunrise</span>
+          <input class="switch" type="checkbox" role="switch" checked id="sunrise-switch" />
+        </label>
+        <MarketplaceWindow />
+      </div>
+    </section>
+
+    <section class="band-section is-amber">
+      <div class="page-width">
+        <h2>Four plugins, running on this page</h2>
+        <ChatPreview />
+      </div>
+    </section>
+
+    <section class="band-section is-sun">
+      <div class="page-width">
+        <h2>Everything in the Marketplace</h2>
+        <PluginNames />
+      </div>
+    </section>
+
+    <section class="band-section is-morning">
+      <div class="page-width">
+        <h2>What Sunrise does on your PC</h2>
+        <dl class="facts">
+          {FACTS.map(({ title, text }) => (
+            <div>
+              <dt>{title}</dt>
+              <dd>{text}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
+
+    <section class="band-section is-daylight">
+      <div class="page-width make-a-plugin">
+        <div>
+          <h2>Make your own in TypeScript</h2>
+          <p>
+            This one adds a button to the chat bar. Put yours in a folder, run the check and open a pull
+            request. Once it is merged, everyone has it in the Marketplace within a few minutes.
+          </p>
+          <a class="button" href="/make-a-plugin">Read the plugin guide</a>
+        </div>
+        <Fragment set:html={highlightCode(examplePlugin, "ts")} />
+      </div>
+    </section>
+  </div>
+</Page>
+
+<script>
+  const input = document.querySelector<HTMLInputElement>("#sunrise-switch")!;
+  const apply = () => (document.documentElement.dataset.sunrise = input.checked ? "on" : "off");
+  input.addEventListener("change", apply);
+  // The browser can remember the switch when someone comes back to this page.
+  if (!input.checked) apply();
+</script>
+
+<style>
+  .home {
+    --dawn-time: 900ms;
+    color: var(--night);
+  }
+
+  .hero {
+    --window-height: 37rem;
+    /* How much of the window is above the horizon. */
+    --window-rise: 9.5rem;
+    --section-bottom: 5rem;
+    --sun-scale: min(0.0625rem, 0.0695vw);
+    --sun-x: calc(50% + min(31vw, 28.5rem));
+
+    position: relative;
+    isolation: isolate;
+    overflow: clip;
+    padding-block: 9.5rem var(--section-bottom);
+    background: var(--amber);
+    color: var(--moonlight);
+    transition: background-color var(--dawn-time);
+  }
+
+  .hero :global(.sky) {
+    inset: 0 0 calc(var(--section-bottom) + var(--window-height) - var(--window-rise));
+  }
+
+  .hero > .page-width {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: end;
+    gap: 2.5rem;
+  }
+
+  .hero > .page-width > :global(.window) {
+    grid-column: 1 / -1;
+  }
+
+  .hero-copy {
+    max-width: 38rem;
+  }
+
+  .hero-copy p {
+    max-width: 33rem;
+    margin-top: 1.4rem;
+    font-size: 1.1875rem;
+  }
+
+  .actions {
+    --button-fill: var(--sun);
+    --button-text: var(--night);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1.9rem;
+  }
+
+  /* On the sun itself, just above the window. */
+  .sunrise-switch {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    margin-bottom: 0.1rem;
+    padding: 0.55rem 0.6rem 0.55rem 1.4rem;
+    border-radius: 999px;
+    background: var(--night);
+    font: 800 1.375rem/1 var(--font-display);
+  }
+
+  .sunrise-switch .switch {
+    --switch-height: 2.75rem;
+    --switch-inset: 5px;
+    --switch-on: var(--plum);
+    --switch-off: #46435c;
+  }
+
+  .sunrise-switch .switch::before {
+    background: #cfcade;
+  }
+
+  .sunrise-switch .switch:checked::before {
+    background: var(--sun);
+  }
+
+  .band-section {
+    /* No hairline between two sections when the browser rounds their heights. */
+    margin-top: -1px;
+    padding-block: var(--section-space);
+    transition: background-color var(--dawn-time), color var(--dawn-time);
+  }
+
+  .band-section h2 {
+    max-width: 26ch;
+    margin-bottom: clamp(2rem, 4vw, 3.5rem);
+  }
+
+  .is-amber {
+    padding-top: 1.5rem;
+    background: var(--amber);
+  }
+
+  .is-sun {
+    background: var(--sun);
+  }
+
+  .is-morning {
+    background: var(--morning);
+  }
+
+  .is-daylight {
+    background: var(--daylight);
+  }
+
+  /* Before sunrise the bands are the last colors of the night. */
+  :global([data-sunrise="off"]) .hero,
+  :global([data-sunrise="off"]) .is-amber {
+    background: #242139;
+  }
+
+  :global([data-sunrise="off"]) .band-section {
+    color: var(--moonlight);
+  }
+
+  :global([data-sunrise="off"]) .is-sun {
+    background: #201e31;
+  }
+
+  :global([data-sunrise="off"]) .is-morning {
+    background: var(--night);
+  }
+
+  :global([data-sunrise="off"]) .is-daylight {
+    background: #181822;
+  }
+
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+    gap: 2.5rem clamp(2rem, 5vw, 4.5rem);
+  }
+
+  dt {
+    margin-bottom: 0.5rem;
+    font: 700 1.5rem/1.2 var(--font-display);
+    text-wrap: balance;
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  .make-a-plugin {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
+    gap: 2.5rem clamp(2rem, 6vw, 5.5rem);
+    align-items: center;
+  }
+
+  .make-a-plugin h2 {
+    margin-bottom: 1.4rem;
+  }
+
+  .make-a-plugin .button {
+    --button-fill: var(--night);
+    --button-text: var(--moonlight);
+    margin-top: 1.75rem;
+  }
+
+  :global([data-sunrise="off"]) .make-a-plugin .button {
+    --button-fill: var(--sun);
+    --button-text: var(--night);
+  }
+
+  @media (max-width: 60rem) {
+    .make-a-plugin {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 44rem) {
+    .hero {
+      --window-height: 34rem;
+      --window-rise: 5rem;
+      --section-bottom: 3.5rem;
+      --sun-scale: 0.42px;
+      --sun-x: 72%;
+      padding-top: 11rem;
+    }
+
+    .hero > .page-width {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2rem;
+    }
+
+    .sunrise-switch {
+      justify-self: end;
+      margin-top: 1rem;
+    }
+  }
+</style>

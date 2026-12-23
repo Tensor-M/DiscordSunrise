@@ -1,0 +1,25 @@
+/* Code is on night at any time of day. The variables are the ones lib/markdown.ts asks Shiki for. */
+.shiki {
+  --code-foreground: #e9e4f5;
+  --code-background: var(--night-deep);
+  --code-token-constant: #ffb56b;
+  --code-token-string: #ffd466;
+  --code-token-string-expression: #ffd466;
+  --code-token-comment: #9891b3;
+  --code-token-keyword: #ff8a93;
+  --code-token-parameter: #e9e4f5;
+  --code-token-function: #a9d8f5;
+  --code-token-punctuation: #b3acca;
+  --code-token-link: #a9d8f5;
+
+  overflow-x: auto;
+  padding: 1.25rem 1.5rem;
+  border-radius: 1rem;
+  font: 400 0.9rem/1.65 var(--font-code);
+  tab-size: 2;
+  scrollbar-color: #6d6788 transparent;
+}
+
+.shiki code {
+  font: inherit;
+}

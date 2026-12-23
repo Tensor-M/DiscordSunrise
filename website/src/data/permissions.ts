@@ -1,0 +1,16 @@
+export const PERMISSION_MEANINGS: Record<string, string> = {
+  STORE_READ: "Read the servers, channels, people and messages Discord has loaded",
+  GATEWAY_LISTEN: "Notice what happens in Discord, such as new messages",
+  GATEWAY_MUTATE: "Change what arrives before Discord shows it",
+  GATEWAY_REPLAY: "Show something again, such as a deleted message",
+  REST_SEND: "Send requests to Discord, without your login",
+  REST_INTERCEPT: "Change or stop what Discord sends, such as your messages",
+  UI_SLOTS: "Add buttons and labels to Discord",
+  STYLESHEETS: "Add CSS",
+  STORAGE_KV: "Save its data on your PC",
+  STORAGE_SECRETS: "Save keys for other services, encrypted by Windows",
+  COMMANDS: "Add slash commands",
+  KEYBINDS: "Add keyboard shortcuts",
+  LOCAL_IPC: "Set your activity through Discord on your PC",
+  EXTERNAL_FETCH: "Contact a website other than Discord",
+};

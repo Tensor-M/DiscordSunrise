@@ -1,0 +1,59 @@
+---
+/** The top of every page but the home page: its title on a small sunrise. */
+import SunriseSky from "./SunriseSky.astro";
+
+interface Props {
+  title: string;
+}
+---
+
+<div class="page-heading">
+  <SunriseSky />
+  <div class="page-width">
+    <slot name="above" />
+    <h1>{Astro.props.title}</h1>
+    <slot />
+  </div>
+</div>
+
+<style>
+  .page-heading {
+    /* Small enough that the menu stays on the dark bands. */
+    --sun-scale: 0.0225rem;
+    --sun-x: calc(50% + min(40vw, var(--page-width) / 2));
+
+    position: relative;
+    isolation: isolate;
+    padding-block: 9rem 3rem;
+    color: var(--moonlight);
+  }
+
+  .page-heading :global(.sky) {
+    inset: 0;
+  }
+
+  h1 {
+    max-width: 13ch;
+    font-size: clamp(2.5rem, 1.6rem + 3.6vw, 4.5rem);
+    overflow-wrap: break-word;
+  }
+
+  .page-heading :global(p) {
+    max-width: 34rem;
+    margin-top: 1rem;
+    font-size: 1.1875rem;
+  }
+
+  @media (max-width: 44rem) {
+    .page-heading {
+      --sun-scale: 0.2px;
+      --sun-x: 91%;
+      padding-block: 10.5rem 2.5rem;
+    }
+
+    .page-heading :global(p) {
+      max-width: 72%;
+      font-size: 1.0625rem;
+    }
+  }
+</style>

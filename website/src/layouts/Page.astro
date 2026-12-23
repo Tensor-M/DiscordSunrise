@@ -1,0 +1,44 @@
+---
+import "@fontsource-variable/gabarito";
+import "@fontsource-variable/onest";
+import "../styles/base.css";
+import SiteFooter from "../components/SiteFooter.astro";
+import SiteHeader from "../components/SiteHeader.astro";
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const previewImage = Astro.site && new URL("/link-preview.png", Astro.site);
+const address = Astro.site && new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#1c1b28" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    {address && <link rel="canonical" href={address} />}
+    {address && <meta property="og:url" content={address} />}
+    {previewImage && <meta property="og:image" content={previewImage} />}
+    {previewImage && <meta name="twitter:card" content="summary_large_image" />}
+    <slot name="head" />
+  </head>
+  <body>
+    <a class="skip-link" href="#content">Skip to the content</a>
+    <SiteHeader />
+    <main id="content" tabindex="-1">
+      <slot />
+    </main>
+    <SiteFooter />
+  </body>
+</html>

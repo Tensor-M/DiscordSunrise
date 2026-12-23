@@ -1,0 +1,161 @@
+@import "./tokens.css";
+@import "./code.css";
+@import "./controls.css";
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+* {
+  margin: 0;
+}
+
+html {
+  background: var(--page);
+  scrollbar-color: var(--text-soft) transparent;
+  text-size-adjust: 100%;
+}
+
+/* All sizes are in rem, so this is the size of the whole site. Phones and tablets keep the full one. */
+@media (min-width: 60rem) {
+  html {
+    font-size: 90%;
+  }
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100svh;
+  color: var(--text);
+  font: 400 1.0625rem/1.6 var(--font-text);
+  accent-color: var(--orange);
+  caret-color: var(--orange);
+}
+
+main {
+  flex: 1;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  font-weight: 800;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: var(--size-title);
+  line-height: 0.98;
+  letter-spacing: -0.025em;
+}
+
+h2 {
+  font-size: var(--size-heading);
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+}
+
+h3 {
+  font-size: var(--size-subheading);
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+  text-decoration: underline 2px var(--link-line);
+  text-underline-offset: 0.22em;
+}
+
+a:hover {
+  text-decoration-thickness: 3px;
+}
+
+ul,
+ol {
+  padding: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+select,
+summary,
+label:has(input) {
+  cursor: pointer;
+}
+
+svg {
+  display: block;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 3px;
+}
+
+::selection {
+  background: var(--sun);
+  color: var(--night);
+}
+
+.page-width {
+  width: 100%;
+  max-width: calc(var(--page-width) + 2 * var(--page-margin));
+  margin-inline: auto;
+  padding-inline: var(--page-margin);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  z-index: 10;
+  top: 0.75rem;
+  left: 0.75rem;
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  background: var(--sun);
+  color: var(--night);
+  translate: 0 -200%;
+}
+
+.skip-link:focus {
+  translate: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+}

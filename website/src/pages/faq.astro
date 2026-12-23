@@ -1,0 +1,91 @@
+---
+import PageHeading from "../components/PageHeading.astro";
+import Page from "../layouts/Page.astro";
+import { renderMarkdown } from "../lib/markdown.ts";
+import { REPOSITORY_URL } from "../site.ts";
+
+/** Questions and their answers in Markdown. */
+const QUESTIONS: [question: string, answer: string][] = [
+  [
+    "Can I get banned for using Sunrise?",
+    "Discord's terms do not allow client mods, so yes, it can limit or close your account. Don't use Sunrise on an account you can't lose.",
+  ],
+  [
+    "Does it work with my Discord?",
+    "Sunrise is made for Discord Phoenix, Discord's native app, on Windows. It does not work with the older Discord app, in a browser, or on macOS and Linux.",
+  ],
+  [
+    "Can I use my Vencord or BetterDiscord plugins?",
+    "Not as they are. Those plugins change Discord's web page, and Discord Phoenix is not one. A plugin has to be rewritten for Sunrise. If you know Vencord, [plugins/vencord-compat](plugins/vencord-compat) has many of its functions under the same names.",
+  ],
+  [
+    "Does Sunrise have themes?",
+    "Not really yet. It loads `.css` files from its themes folder, but they don't change Discord's own colors or layout so far.",
+  ],
+  [
+    "Does Sunrise unlock Nitro?",
+    "No. Sunrise does not get around anything that Discord sells.",
+  ],
+  [
+    "What does Sunrise send about me?",
+    "Nothing. It downloads the list of plugins and the plugins you install from GitHub. Some plugins contact another service to do their job, such as Translate, and they list that as a permission.",
+  ],
+  [
+    "Discord updated and something is missing. What now?",
+    "Sunrise turns off a part of itself if it does not work with the new version, and says so on its page in Discord's settings. It comes back once Sunrise is updated.",
+  ],
+  [
+    "Discord does not open anymore. How do I fix it?",
+    "If Sunrise keeps crashing it, Sunrise pauses and Discord opens without it. You can also [open Discord without Sunrise](/install#safe-mode) yourself, or [uninstall Sunrise](/install#uninstall).",
+  ],
+  [
+    "How do I report a plugin?",
+    `Choose Report Plugin in the plugin's menu in the Marketplace, or [open an issue](${REPOSITORY_URL}/issues/new?template=plugin-report.yml).`,
+  ],
+];
+---
+
+<Page
+  title="Questions about Sunrise"
+  description="Answers about bans, themes, Vencord plugins, privacy and Discord updates."
+>
+  <PageHeading title="Questions" />
+  <div class="page-width content">
+    {QUESTIONS.map(([question, answer]) => (
+      <section>
+        <h2>{question}</h2>
+        <div set:html={renderMarkdown(answer)} />
+      </section>
+    ))}
+  </div>
+</Page>
+
+<style>
+  .content {
+    padding-block: 1.5rem var(--section-space);
+  }
+
+  section {
+    display: grid;
+    grid-template-columns: var(--heading-columns);
+    gap: 0.75rem 3rem;
+    padding-block: 2.25rem;
+    border-bottom: 2px solid var(--line);
+  }
+
+  h2 {
+    font-size: 1.625rem;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+  }
+
+  section :global(code) {
+    font: 400 0.9em var(--font-code);
+  }
+
+  @media (max-width: 52rem) {
+    section {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

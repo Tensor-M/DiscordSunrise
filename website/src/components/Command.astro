@@ -1,0 +1,90 @@
+---
+/** Commands with a button that copies them. */
+import { highlightCode } from "../lib/markdown.ts";
+import Icon from "./Icon.astro";
+
+interface Props {
+  code: string;
+}
+
+const code = Astro.props.code.trim();
+---
+
+<div class="command" data-command={code}>
+  <Fragment set:html={highlightCode(code, "powershell")} />
+  <button type="button" aria-label="Copy">
+    <span class="copy"><Icon name="copy" size={1.125} /></span>
+    <span class="copied"><Icon name="check" size={1.125} /></span>
+  </button>
+  <span class="visually-hidden" role="status"></span>
+</div>
+
+<script>
+  const COPIED_SHOWN_MS = 1600;
+
+  document.addEventListener("click", async (event) => {
+    const command = (event.target as HTMLElement).closest(".command button")?.closest<HTMLElement>(".command");
+    if (!command) return;
+    const status = command.querySelector("[role=status]")!;
+    try {
+      await navigator.clipboard.writeText(command.dataset.command!);
+      status.textContent = "Copied";
+      command.classList.add("is-copied");
+    } catch {
+      getSelection()?.selectAllChildren(command.querySelector("code")!);
+      status.textContent = "Selected. Press Ctrl+C to copy.";
+    }
+    setTimeout(() => {
+      command.classList.remove("is-copied");
+      status.textContent = "";
+    }, COPIED_SHOWN_MS);
+  });
+</script>
+
+<style>
+  .command {
+    position: relative;
+  }
+
+  /* A long command wraps, so that the button never covers it. */
+  .command :global(.shiki) {
+    padding-right: 4rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  button {
+    position: absolute;
+    top: 0.6rem;
+    right: 0.6rem;
+    display: grid;
+    width: 2.5rem;
+    height: 2.5rem;
+    border: 0;
+    border-radius: 0.6rem;
+    background: #2b2a3d;
+    color: var(--moonlight);
+  }
+
+  button:hover {
+    background: #3b3953;
+  }
+
+  button > span {
+    grid-area: 1 / 1;
+    place-self: center;
+    transition: opacity 160ms, scale 260ms var(--ease-out);
+  }
+
+  .copied,
+  .is-copied .copy {
+    opacity: 0;
+    scale: 0.6;
+  }
+
+  .is-copied .copied {
+    color: var(--sun);
+    opacity: 1;
+    scale: 1;
+  }
+</style>

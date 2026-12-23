@@ -1,0 +1,51 @@
+/* Text that comes from Markdown files. */
+.prose {
+  max-width: var(--reading-width);
+}
+
+.prose > * + * {
+  margin-top: 1.1rem;
+}
+
+.prose :is(h2, h3) {
+  scroll-margin-top: 2rem;
+}
+
+.prose h2 {
+  margin-top: 3.25rem;
+  font-size: 2rem;
+}
+
+.prose h2:first-child {
+  margin-top: 0;
+}
+
+.prose h3 {
+  margin-top: 2.25rem;
+}
+
+.prose :is(ul, ol) {
+  padding-left: 1.4rem;
+}
+
+.prose li + li {
+  margin-top: 0.45rem;
+}
+
+.prose li::marker {
+  color: var(--text-soft);
+}
+
+.prose :not(pre) > code {
+  padding: 0.12em 0.4em;
+  border-radius: 0.4em;
+  background: var(--tint);
+  font: 400 0.88em/1.4 var(--font-code);
+  overflow-wrap: anywhere;
+}
+
+.prose blockquote {
+  padding: 1rem 1.25rem;
+  border-radius: 1rem;
+  background: var(--tint);
+}

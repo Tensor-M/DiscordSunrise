@@ -1,0 +1,194 @@
+---
+import Command from "../components/Command.astro";
+import PageHeading from "../components/PageHeading.astro";
+import Page from "../layouts/Page.astro";
+import { firstCodeBlock, readRepoFile, sectionOf } from "../lib/repo-docs.ts";
+import { DOWNLOAD_URL, REPOSITORY_URL } from "../site.ts";
+
+const readme = readRepoFile("README.md");
+const buildCommands = firstCodeBlock(sectionOf(readme, "Build"), "powershell");
+const openCommand = ".\\target\\release\\sunrise.exe";
+const safeModeCommand = '& "$env:LOCALAPPDATA\\DiscordSunrise\\sunrise.exe" launch --safe-mode';
+---
+
+<Page
+  title="Install Sunrise"
+  description="How to install Sunrise for Discord Phoenix on Windows and uninstall it again."
+>
+  <PageHeading title="Install Sunrise">
+    {DOWNLOAD_URL
+      ? <a class="button" href={DOWNLOAD_URL}>Download for Windows</a>
+      : <p>There is no download yet. For now you build Sunrise from its source.</p>}
+  </PageHeading>
+
+  <div class="page-width content">
+    <p class="warning">
+      <strong>Sunrise is in early development</strong>, so expect bugs.{" "}
+      <strong>Discord does not allow client mods.</strong> It can limit or close accounts that use one, so
+      don't use Sunrise on an account you can't lose.
+    </p>
+
+    <section class="row">
+      <h2>What you need</h2>
+      <ul>
+        <li>Windows with <strong>Discord Phoenix</strong>, Discord's native app. The older Discord app does not work.</li>
+        {!DOWNLOAD_URL && (
+          <Fragment>
+            <li><a href="https://rustup.rs">Rust</a> with its MSVC toolchain</li>
+            <li><a href="https://bun.sh">Bun</a></li>
+            <li><a href="https://git-scm.com/downloads/win">Git</a></li>
+          </Fragment>
+        )}
+      </ul>
+    </section>
+
+    <section>
+      <h2>{DOWNLOAD_URL ? "After the download" : "Build and install it"}</h2>
+      <ol>
+        {!DOWNLOAD_URL && (
+          <Fragment>
+            <li>
+              <h3>Get the source</h3>
+              <Command code={`git clone ${REPOSITORY_URL}.git\ncd DiscordSunrise`} />
+            </li>
+            <li>
+              <h3>Build it in PowerShell</h3>
+              <Command code={buildCommands} />
+            </li>
+          </Fragment>
+        )}
+        <li>
+          <h3>Open Sunrise</h3>
+          {!DOWNLOAD_URL && <Command code={openCommand} />}
+        </li>
+        <li>
+          <h3>Press Install</h3>
+          <p>
+            Discord's usual shortcuts now open it with Sunrise. The plugins are in Discord's settings,
+            in Sunrise's Marketplace.
+          </p>
+        </li>
+      </ol>
+    </section>
+
+    {DOWNLOAD_URL && (
+      <section class="row" id="update">
+        <h2>Update Sunrise</h2>
+        <p>
+          An orange button shows up at the top of Discord when there is an update. Press it to restart
+          Discord with the new version. If Discord has an update too, the button is half green and
+          updates both.
+        </p>
+      </section>
+    )}
+
+    <section class="row" id="safe-mode">
+      <h2>If Discord has a problem</h2>
+      <div>
+        <p>
+          If Sunrise keeps crashing Discord, Sunrise pauses and Discord opens without it. To turn it back
+          on, open Discord Sunrise from the Start menu and press Try again.
+        </p>
+        <p>To open Discord without Sunrise once, close it and run this in PowerShell:</p>
+        <Command code={safeModeCommand} />
+      </div>
+    </section>
+
+    <section class="row" id="uninstall">
+      <h2>Uninstall Sunrise</h2>
+      <p>
+        Open Discord Sunrise from the Start menu and press Uninstall, or uninstall it in Windows'
+        Installed apps. Your plugins, themes and settings stay unless you tick{" "}
+        <strong>Delete plugins, themes and settings</strong>.
+      </p>
+    </section>
+  </div>
+</Page>
+
+<style>
+  .button {
+    margin-top: 1rem;
+  }
+
+  .content {
+    padding-block: 3.5rem var(--section-space);
+  }
+
+  .warning {
+    margin-bottom: 1rem;
+    padding: 1.25rem 1.5rem;
+    border-radius: 1rem;
+    background: var(--sun);
+    color: var(--night);
+  }
+
+  section {
+    padding-block: 2.75rem;
+  }
+
+  section + section {
+    border-top: 2px solid var(--line);
+  }
+
+  .row,
+  ol li {
+    display: grid;
+    grid-template-columns: var(--heading-columns);
+    gap: 1rem 3rem;
+  }
+
+  h2 {
+    font-size: 2rem;
+  }
+
+  ul {
+    padding-left: 1.4rem;
+  }
+
+  ul li + li {
+    margin-top: 0.4rem;
+  }
+
+  ol {
+    display: grid;
+    gap: 1.5rem;
+    margin-top: 1.75rem;
+    list-style: none;
+    counter-reset: step;
+  }
+
+  ol li {
+    counter-increment: step;
+  }
+
+  h3 {
+    display: grid;
+    grid-template-columns: 2.75rem 1fr;
+    gap: 1rem;
+    align-items: center;
+    align-self: start;
+  }
+
+  h3::before {
+    content: counter(step);
+    display: grid;
+    place-items: center;
+    height: 2.75rem;
+    border-radius: 50%;
+    background: var(--button-fill);
+    color: var(--button-text);
+    font: 800 1.25rem/1 var(--font-display);
+  }
+
+  div > p + p,
+  div > :global(* + .command) {
+    margin-top: 1rem;
+  }
+
+  @media (max-width: 60rem) {
+    .row,
+    ol li {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

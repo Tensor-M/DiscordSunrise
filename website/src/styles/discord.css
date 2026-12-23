@@ -1,0 +1,55 @@
+/*
+ * Lookalikes of Discord's window for the demos. The colors are Discord's Darker theme, as in
+ * NATIVE_TOKENS in crates/sunrise-gpui/src/theme_tokens.rs.
+ */
+.discord {
+  --d-base: #1a1a1e;
+  --d-low: #202024;
+  --d-lowest: #121214;
+  --d-subtle: #97979f1f;
+  --d-normal: #97979f29;
+  --d-strong: #97979f33;
+  --d-text: #efeff1;
+  --d-text-strong: #fbfbfb;
+  --d-text-subtle: #abacb2;
+  --d-link: #6aa9f4;
+  --d-brand: #5865f2;
+  --d-brand-hover: #4452bb;
+  --switch-on: var(--d-brand);
+  --switch-off: #55565e;
+
+  color-scheme: dark;
+  background: var(--d-base);
+  color: var(--d-text);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  scrollbar-color: #55565e transparent;
+}
+
+.discord :focus-visible {
+  outline: 2px solid #8b96ff;
+  outline-offset: 2px;
+}
+
+.discord .d-button {
+  min-height: 2rem;
+  padding: 0.25rem 0.9rem;
+  border: 1px solid #ffffff14;
+  border-radius: 0.5rem;
+  background: var(--d-brand);
+  color: #fff;
+  font-weight: 500;
+}
+
+.discord .d-button:hover {
+  background: var(--d-brand-hover);
+}
+
+.discord .d-button.is-secondary {
+  background: var(--d-subtle);
+  color: var(--d-text-strong);
+}
+
+.discord .d-button.is-secondary:hover {
+  background: var(--d-normal);
+}
