@@ -10,6 +10,7 @@ pub mod iat;
 mod icon_table;
 mod kept_messages;
 mod loaded_messages;
+mod image_element;
 pub mod manifest;
 pub mod update;
 pub mod net;
@@ -18,11 +19,13 @@ pub mod pe;
 mod read_all;
 pub mod sandbox_shield;
 mod share_activity;
+mod shared_number;
 pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
 mod timeline;
 pub mod veh;
+mod voice_volume;
 
 pub use actions::{
     ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
@@ -79,6 +82,7 @@ pub use sandbox_shield::{
     format_guid_folder_name, is_readonly_system_known_folder, resolve_sandbox_known_folder,
     sandbox_guard_events, sandbox_profile_dir, should_block_hkcu_registry,
 };
+pub use shared_number::SharedNumber;
 pub use solver::{
     ResolveReport, StageTimingsMs, TelemetryChokePoints, resolve_binary,
     resolve_binary_with_report, resolve_telemetry_choke_points,

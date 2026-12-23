@@ -17,6 +17,7 @@ pub mod markdown;
 pub mod native_settings;
 pub mod node_tree;
 pub mod picker;
+pub mod pictures;
 pub mod prepaint;
 pub mod read_all;
 pub mod redraw;
@@ -34,6 +35,7 @@ pub mod title_bar_buttons;
 pub mod toast;
 pub mod ui_kit;
 pub mod underlay;
+pub mod voice_volume;
 pub mod webview_studio;
 pub mod wndproc;
 
@@ -213,6 +215,7 @@ impl GpuiSubsystem {
         crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
         crate::read_all::install_read_all_from_locators(module_base, &locators, wrap);
         crate::node_tree::install_nodes_from_locators(module_base, &locators, wrap);
+        crate::voice_volume::install_voice_volume_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

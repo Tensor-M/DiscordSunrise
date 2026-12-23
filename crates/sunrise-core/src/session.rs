@@ -957,9 +957,12 @@ impl SunriseCoreSession {
     /// Sends an event to a plugin. It can change its own settings meanwhile, like the SilentTyping
     /// button does, and that is saved like a change on the settings page. Returns whether it did.
     fn send_event_to_plugin(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) -> bool {
-        let (_, has_changed) = self.saving_plugin_settings(plugin_id, || {
+        let (result, has_changed) = self.saving_plugin_settings(plugin_id, || {
             self.runtime.dispatch_ui_event(plugin_id, handler_id, event)
         });
+        if let Err(err) = result {
+            tracing::warn!(plugin_id, handler_id, error = %err, "a plugin could not handle an event");
+        }
         has_changed
     }
 
@@ -2505,7 +2508,6 @@ fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
             "api-free.deepl.com".to_owned(),
             "libretranslate.com".to_owned(),
         ],
-        "spotify-controls" => vec!["api.spotify.com".to_owned()],
         _ => Vec::new(),
     }
 }

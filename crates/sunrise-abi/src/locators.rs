@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 17;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 19;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -58,6 +58,7 @@ pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
+pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -132,6 +133,8 @@ pub const RVA_CHAT_OPTIONS: &str = "chat_options";
 pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
 pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_GPUI_IMAGE_NEW: &str = "gpui_image_new";
+pub const RVA_GPUI_IMAGE_INTO_ANY: &str = "gpui_image_into_any";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
@@ -161,6 +164,7 @@ pub const RVA_SHARES_ACTIVITY: &str = "shares_activity";
 pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
 pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
 pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
+pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
 pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
 pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
@@ -169,6 +173,24 @@ pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
 pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
+pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
+pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
+pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
+pub const RVA_VOLUME_SET_PERSON: &str = "volume_set_person";
+pub const RVA_VOLUME_SET_STREAM: &str = "volume_set_stream";
+pub const RVA_VOLUME_APPLY_PERSON: &str = "volume_apply_person";
+pub const RVA_VOLUME_APPLY_STREAM: &str = "volume_apply_stream";
+pub const RVA_VOLUME_QUEUE: &str = "volume_queue";
+pub const RVA_VOLUME_SEND: &str = "volume_send";
+pub const RVA_VOLUME_SEND_GAIN: &str = "volume_send_gain";
+pub const RVA_VOLUME_SLIDERS: &str = "volume_sliders";
+pub const RVA_VOLUME_SLIDERS_TAKE: &str = "volume_sliders_take";
+pub const RVA_VOLUME_SLIDERS_DROP: &str = "volume_sliders_drop";
+pub const RVA_VOLUME_MAX_MENU: &str = "volume_max_menu";
+pub const RVA_VOLUME_MAX_PERCENT: &str = "volume_max_percent";
+pub const RVA_VOLUME_MAX_DRAG: &str = "volume_max_drag";
+pub const RVA_VOLUME_MAX_KEYS: &str = "volume_max_keys";
+pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -203,6 +225,7 @@ pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_USER_SETTINGS: &str = "user_settings";
+pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -333,6 +356,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_SHOW_WRONG_OPTION,
     RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
+    RVA_GPUI_IMAGE_NEW,
+    RVA_GPUI_IMAGE_INTO_ANY,
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
@@ -362,6 +387,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_USER_SETTINGS_READ,
     RVA_USER_SETTINGS_DROP,
     RVA_SET_USER_SETTING,
+    RVA_APPLY_USER_SETTINGS,
     RVA_SERVERS_UNREAD,
     RVA_MARK_SERVERS_READ,
     RVA_MARK_CHANNELS_READ,
@@ -370,12 +396,31 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
     RVA_NODE_OWN_STYLE,
+    RVA_ACCOUNT_BY_ID,
+    RVA_VOLUME_GET_PERSON,
+    RVA_VOLUME_GET_STREAM,
+    RVA_VOLUME_SET_PERSON,
+    RVA_VOLUME_SET_STREAM,
+    RVA_VOLUME_APPLY_PERSON,
+    RVA_VOLUME_APPLY_STREAM,
+    RVA_VOLUME_QUEUE,
+    RVA_VOLUME_SEND,
+    RVA_VOLUME_SEND_GAIN,
+    RVA_VOLUME_SLIDERS,
+    RVA_VOLUME_SLIDERS_TAKE,
+    RVA_VOLUME_SLIDERS_DROP,
+    RVA_VOLUME_MAX_MENU,
+    RVA_VOLUME_MAX_PERCENT,
+    RVA_VOLUME_MAX_DRAG,
+    RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_FILL,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
     GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_VOLUME_SLIDERS,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
@@ -418,6 +463,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
     OFF_USER_SETTINGS,
+    OFF_USER_SETTINGS_LOADED,
     OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,

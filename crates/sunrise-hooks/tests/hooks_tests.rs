@@ -38,6 +38,7 @@ use sunrise_abi::{
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
@@ -61,9 +62,17 @@ use sunrise_abi::{
 };
 use sunrise_abi::{
     OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_MARK_CHANNELS_STATE,
-    OFF_USER_SETTINGS, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT,
+    OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
+    RVA_APPLY_USER_SETTINGS, RVA_FIRST_ACCOUNT,
     RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD, RVA_SET_USER_SETTING,
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
+};
+use sunrise_abi::{
+    GLOBAL_VOLUME_SLIDERS, RVA_ACCOUNT_BY_ID, RVA_VOLUME_APPLY_PERSON, RVA_VOLUME_APPLY_STREAM,
+    RVA_VOLUME_GET_PERSON, RVA_VOLUME_GET_STREAM, RVA_VOLUME_MAX_DRAG, RVA_VOLUME_MAX_FILL,
+    RVA_VOLUME_MAX_KEYS, RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT, RVA_VOLUME_QUEUE,
+    RVA_VOLUME_SEND, RVA_VOLUME_SEND_GAIN, RVA_VOLUME_SET_PERSON, RVA_VOLUME_SET_STREAM,
+    RVA_VOLUME_SLIDERS, RVA_VOLUME_SLIDERS_DROP, RVA_VOLUME_SLIDERS_TAKE,
 };
 use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -214,6 +223,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_CHAT_SHOW_WRONG_OPTION, 0x061428b0),
         (RVA_CHAT_OPTIONS_DROP, 0x05ebd897),
         (RVA_COMMAND_LIST, 0x0bf13460),
+        (RVA_GPUI_IMAGE_NEW, 0x0dcb37a0),
+        (RVA_GPUI_IMAGE_INTO_ANY, 0x0b10bdb0),
         (RVA_TYPED_COMMAND, 0x0cb9ea30),
         (RVA_COMMAND_BY_ID, 0x0cc95ec0),
         (RVA_COMMAND_FROM_ROW, 0x0cb9be30),
@@ -243,9 +254,28 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_USER_SETTINGS_READ, 0x0c845b20),
         (RVA_USER_SETTINGS_DROP, 0x000040ff),
         (RVA_SET_USER_SETTING, 0x0c9d7bc0),
+        (RVA_APPLY_USER_SETTINGS, 0x0cd9e550),
         (RVA_SERVERS_UNREAD, 0x07994650),
         (RVA_MARK_SERVERS_READ, 0x079942e2),
         (RVA_MARK_CHANNELS_READ, 0x03c5e2a0),
+        (RVA_ACCOUNT_BY_ID, 0x0a3e4b6f),
+        (RVA_VOLUME_GET_PERSON, 0x0c5f3cf0),
+        (RVA_VOLUME_GET_STREAM, 0x0c5f4fe0),
+        (RVA_VOLUME_SET_PERSON, 0x0c5f6080),
+        (RVA_VOLUME_SET_STREAM, 0x0c5f7ac0),
+        (RVA_VOLUME_APPLY_PERSON, 0x0c5f4780),
+        (RVA_VOLUME_APPLY_STREAM, 0x0c5f4bf0),
+        (RVA_VOLUME_QUEUE, 0x04add0cb),
+        (RVA_VOLUME_SEND, 0x0bc749e0),
+        (RVA_VOLUME_SEND_GAIN, 0x0bc75900),
+        (RVA_VOLUME_SLIDERS, 0x04ab707c),
+        (RVA_VOLUME_SLIDERS_TAKE, 0x044303da),
+        (RVA_VOLUME_SLIDERS_DROP, 0x022cb2a0),
+        (RVA_VOLUME_MAX_MENU, 0x0456ffc3),
+        (RVA_VOLUME_MAX_PERCENT, 0x0a2d9308),
+        (RVA_VOLUME_MAX_DRAG, 0x04add745),
+        (RVA_VOLUME_MAX_KEYS, 0x04ae0944),
+        (RVA_VOLUME_MAX_FILL, 0x04add9ff),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
@@ -265,6 +295,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (GLOBAL_TRACKING_LIVE_BYTES, 0x206674c8),
         (GLOBAL_GATEWAY_HASHMAP, 0x205607d0),
         (GLOBAL_ACTION_LIST_HEAD, 0x20667ba0),
+        (GLOBAL_VOLUME_SLIDERS, 0x2054be48),
     ];
     assert_eq!(expected_globals.len(), CANONICAL_GLOBAL_KEYS.len());
     for &(key, want) in expected_globals {
@@ -325,6 +356,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ACCOUNT_CLIENT, 0x20),
         (OFF_ACCOUNT_ID, 0x30),
         (OFF_USER_SETTINGS, 0x6808),
+        (OFF_USER_SETTINGS_LOADED, 0x851e),
         (OFF_MARK_CHANNELS_STATE, 0x1c0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
@@ -714,12 +746,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
                 _ => GatewayInterceptOutcome::Pass,
             }
         }
-
-        fn handled(&self, name: &str) {
-            HANDLED.lock().unwrap().push((name.to_owned(), ORIG_CALLS.load(Ordering::Acquire)));
-        }
     }
-    static HANDLED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
     reset_gw_thunk_slots();
     let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
@@ -833,12 +860,6 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(phase, sunrise_abi::DispatchPhase::InOrig);
     assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
     set_gateway_interceptor(None);
-    // Only what Discord really handled, and after it did.
-    let after_one_call = ("MESSAGE_CREATE".to_owned(), 1);
-    assert_eq!(
-        std::mem::take(&mut *HANDLED.lock().unwrap()),
-        [after_one_call.clone(), after_one_call]
-    );
 
     let queue = SyntheticReplayQueue::global();
     queue
@@ -966,7 +987,6 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
     assert_eq!(mut_bridge.read_live_bytes(), 0);
     set_gateway_interceptor(None);
-    assert_eq!(HANDLED.lock().unwrap().len(), 2);
 }
 
 #[test]

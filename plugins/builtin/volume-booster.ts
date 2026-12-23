@@ -1,0 +1,59 @@
+import {
+  OptionType,
+  definePlugin,
+  definePluginSettings,
+  type SunriseClient,
+  type VoiceBoosts,
+} from "@sunrise/sdk";
+
+const BOOSTS_KEY = "boosts";
+
+export const settings = definePluginSettings({
+  max: {
+    type: OptionType.SLIDER,
+    title: "Highest volume (%)",
+    description: "How far the volume sliders of people and streams go. Discord stops at 200.",
+    default: 300,
+    min: 250,
+    max: 400,
+    step: 50,
+  },
+});
+
+let restoreLimit: (() => void) | null = null;
+
+function raiseLimit(ctx: SunriseClient): void {
+  try {
+    restoreLimit = ctx.voice.raiseLimit({
+      max: settings.store.max,
+      saved: ctx.storage.get<VoiceBoosts>(BOOSTS_KEY),
+      onChange: (boosts) => ctx.storage.set(BOOSTS_KEY, boosts),
+    });
+  } catch {
+    ctx.notices.error("VolumeBooster cannot go above 200% in this version of Discord");
+  }
+}
+
+export default definePlugin({
+  id: "volume-booster",
+  name: "VolumeBooster",
+  version: "1.0.0",
+  description: "Make quiet people and streams louder than Discord's 200%.",
+  authors: ["Sunrise"],
+  permissions: ["VOICE_VOLUME", "STORAGE_KV"],
+  subscribedEvents: [],
+  settings,
+
+  start(ctx) {
+    raiseLimit(ctx);
+    return () => {
+      restoreLimit?.();
+      restoreLimit = null;
+    };
+  },
+
+  onSettingChange(key, value, ctx) {
+    settings.set("max", Number(value));
+    raiseLimit(ctx);
+  },
+});

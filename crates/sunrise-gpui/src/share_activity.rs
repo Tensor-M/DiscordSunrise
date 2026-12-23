@@ -5,21 +5,24 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use sunrise_abi::{
-    LocatorTable, OFF_USER_SETTINGS, RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY,
-    RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
+    LocatorTable, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_SHARE_ACTIVITY,
+    RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 
 use crate::account_actions::{Account, read_shares_activity};
+use crate::redraw::read_at;
 use crate::title_bar::SourceLocation;
 use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
 
 /// Discord still holds the lock on the settings when it says that they changed.
 const SETTLE_TIME: Duration = Duration::from_millis(50);
-const RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_RETRIES: u32 = 20;
-const SEARCH_INTERVAL: Duration = Duration::from_secs(1);
+/// While Discord is busy or still starting.
+const RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_RETRIES: u32 = 120;
+/// Settings from Discord's server, not the ones for apps or recently used things.
+const PRELOADED_SETTINGS: u8 = 1;
 
 const UNKNOWN: u8 = 0;
 const OFF: u8 = 1;
@@ -42,6 +45,16 @@ pub type FnSetUserSetting = unsafe extern "C" fn(
     error: *mut c_void,
     make_error: *mut c_void,
 ) -> *mut c_void;
+pub type FnApplyUserSettings = unsafe extern "C" fn(
+    data: *mut c_void,
+    kind: u8,
+    text: *const u8,
+    len: usize,
+    is_partial: usize,
+    events: *mut c_void,
+    flag: usize,
+    checks_version: usize,
+) -> *mut c_void;
 
 /// What Discord's own switch remembers.
 #[repr(C)]
@@ -61,6 +74,7 @@ pub(crate) struct ShareActivity {
     drop: FnDrop,
     is_on: FnIsOn,
     settings_off: usize,
+    loaded_off: usize,
 }
 
 type ChangeCallback = Arc<dyn Fn(Option<bool>) + Send + Sync>;
@@ -73,9 +87,9 @@ static LOCATION: SourceLocation = SourceLocation {
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static IS_WANTED: AtomicBool = AtomicBool::new(false);
 static IS_QUEUED: AtomicBool = AtomicBool::new(false);
-static LAST_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
 static ON_CHANGE: Mutex<Option<ChangeCallback>> = Mutex::new(None);
 static ORIG_SET_USER_SETTING: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_APPLY_USER_SETTINGS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 impl ShareActivity {
     pub(crate) fn find(
@@ -87,6 +101,7 @@ impl ShareActivity {
         let drop = function(RVA_USER_SETTINGS_DROP)?;
         let is_on = function(RVA_SHARES_ACTIVITY)?;
         let settings_off = locators.offset(OFF_USER_SETTINGS)?;
+        let loaded_off = locators.offset(OFF_USER_SETTINGS_LOADED)?;
         Some(unsafe {
             Self {
                 switch: std::mem::transmute::<usize, FnSwitch>(switch),
@@ -94,17 +109,20 @@ impl ShareActivity {
                 drop: std::mem::transmute::<usize, FnDrop>(drop),
                 is_on: std::mem::transmute::<usize, FnIsOn>(is_on),
                 settings_off,
+                loaded_off,
             }
         })
     }
 
-    pub(crate) unsafe fn is_on(&self, account: Account) -> bool {
+    /// None until Discord has the user's settings. It has its defaults before that.
+    pub(crate) unsafe fn is_on(&self, account: Account) -> Option<bool> {
         let mut data = AccountData([0; 8]);
         unsafe {
             (self.read)(&mut data, &account.client, &LOCATION);
-            let is_on = (self.is_on)(data.0[0] + self.settings_off);
+            let is_loaded = read_at::<u8>(data.0[0], self.loaded_off) != 0;
+            let is_on = is_loaded.then(|| (self.is_on)(data.0[0] + self.settings_off) != 0);
             (self.drop)(&mut data);
-            is_on != 0
+            is_on
         }
     }
 
@@ -115,7 +133,7 @@ impl ShareActivity {
         window: *mut c_void,
         app: *mut c_void,
     ) {
-        if unsafe { self.is_on(account) } == on {
+        if unsafe { self.is_on(account) } != Some(!on) {
             return;
         }
         let switch = Switch {
@@ -176,32 +194,13 @@ fn queue_read(delay: Duration, retries: u32) {
 fn read_or_retry(retries: u32) {
     // What changes from here on needs another read.
     IS_QUEUED.store(false, Ordering::Release);
-    match read_shares_activity() {
-        Some(state) => remember(state),
-        None if retries > 0 => queue_read(RETRY_INTERVAL, retries - 1),
-        None => {}
+    let state = read_shares_activity();
+    if let Some(state) = state {
+        remember(state);
     }
-}
-
-/// Call after Discord has handled a gateway event.
-pub fn gateway_event_handled(name: &str) {
-    if !IS_WANTED.load(Ordering::Acquire) {
-        return;
+    if state.flatten().is_none() && retries > 0 {
+        queue_read(RETRY_INTERVAL, retries - 1);
     }
-    let may_have_changed = matches!(name, "READY" | "USER_SETTINGS_PROTO_UPDATE");
-    if may_have_changed || (STATE.load(Ordering::Acquire) == UNKNOWN && is_search_due()) {
-        refresh_shows_activity();
-    }
-}
-
-/// There is no event for when the account and its window are there.
-fn is_search_due() -> bool {
-    let mut last = LAST_SEARCH.lock();
-    let is_due = last.is_none_or(|last| last.elapsed() >= SEARCH_INTERVAL);
-    if is_due {
-        *last = Some(Instant::now());
-    }
-    is_due
 }
 
 pub fn set_user_setting_hook_target() -> *const c_void {
@@ -230,18 +229,52 @@ pub unsafe extern "C" fn sunrise_set_user_setting_detour(
     returned
 }
 
+pub fn apply_user_settings_hook_target() -> *const c_void {
+    sunrise_apply_user_settings_detour as *const c_void
+}
+
+pub fn install_apply_user_settings_orig_ptr(orig: *mut c_void) {
+    ORIG_APPLY_USER_SETTINGS.store(orig, Ordering::Release);
+}
+
+/// Runs for the settings that Discord's server sends: after signing in, when they were changed on
+/// another device and as the answer to a change.
+pub unsafe extern "C" fn sunrise_apply_user_settings_detour(
+    data: *mut c_void,
+    kind: u8,
+    text: *const u8,
+    len: usize,
+    is_partial: usize,
+    events: *mut c_void,
+    flag: usize,
+    checks_version: usize,
+) -> *mut c_void {
+    let orig = ORIG_APPLY_USER_SETTINGS.load(Ordering::Acquire);
+    if orig.is_null() {
+        return std::ptr::null_mut();
+    }
+    let orig: FnApplyUserSettings = unsafe { std::mem::transmute(orig) };
+    let returned =
+        unsafe { orig(data, kind, text, len, is_partial, events, flag, checks_version) };
+    if kind == PRELOADED_SETTINGS {
+        refresh_shows_activity();
+    }
+    returned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SETTINGS_OFF: usize = 8;
+    const LOADED_OFF: usize = 16;
     const ACCOUNT: Account = Account {
         client: 0x5000,
         id: [42, 7],
     };
 
-    /// The first number is Discord's lock, the second whether the setting is on.
-    static DATA: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+    /// Discord's lock, whether the setting is on, and whether the settings are loaded.
+    static DATA: Mutex<[u64; 3]> = Mutex::new([0; 3]);
     static SWITCHED: Mutex<Vec<([u64; 3], u8, u8)>> = Mutex::new(Vec::new());
     static TEST: Mutex<()> = Mutex::new(());
 
@@ -282,24 +315,65 @@ mod tests {
             drop: drop_lock,
             is_on,
             settings_off: SETTINGS_OFF,
+            loaded_off: LOADED_OFF,
         }
     }
 
     #[test]
     fn the_switch_is_only_used_for_a_change_and_leaves_the_status_alone() {
         let _guard = TEST.lock();
-        *DATA.lock() = [0, 1];
+        *DATA.lock() = [0, 1, 1];
         SWITCHED.lock().clear();
         let null = std::ptr::null_mut();
         for on in [true, false, false, true] {
             unsafe { share().set(on, ACCOUNT, null, null) };
-            assert_eq!(unsafe { share().is_on(ACCOUNT) }, on);
+            assert_eq!(unsafe { share().is_on(ACCOUNT) }, Some(on));
         }
         assert_eq!(
             *SWITCHED.lock(),
             [([0x5000, 42, 7], 0, 0), ([0x5000, 42, 7], 0, 1)]
         );
         assert_eq!(DATA.lock()[0], 0, "a lock was kept");
+    }
+
+    #[test]
+    fn discords_defaults_are_not_the_users_choice() {
+        let _guard = TEST.lock();
+        *DATA.lock() = [0, 1, 0];
+        SWITCHED.lock().clear();
+        let null = std::ptr::null_mut();
+        assert_eq!(unsafe { share().is_on(ACCOUNT) }, None);
+        for on in [true, false] {
+            unsafe { share().set(on, ACCOUNT, null, null) };
+        }
+        assert!(SWITCHED.lock().is_empty());
+        assert_eq!(DATA.lock()[0], 0, "a lock was kept");
+    }
+
+    #[test]
+    fn settings_from_the_server_reach_discord_unchanged() {
+        unsafe extern "C" fn orig(
+            data: *mut c_void,
+            kind: u8,
+            text: *const u8,
+            len: usize,
+            is_partial: usize,
+            events: *mut c_void,
+            flag: usize,
+            checks_version: usize,
+        ) -> *mut c_void {
+            let given = [data as usize, kind.into(), text as usize, len, is_partial];
+            assert_eq!(given, [1, 2, 3, 4, 5]);
+            assert_eq!([events as usize, flag, checks_version], [6, 7, 8]);
+            9 as *mut c_void
+        }
+        install_apply_user_settings_orig_ptr(orig as *mut c_void);
+        let returned = unsafe {
+            let (data, text) = (1 as *mut c_void, 3 as *const u8);
+            sunrise_apply_user_settings_detour(data, 2, text, 4, 5, 6 as *mut c_void, 7, 8)
+        };
+        assert_eq!(returned as usize, 9);
+        install_apply_user_settings_orig_ptr(std::ptr::null_mut());
     }
 
     #[test]
