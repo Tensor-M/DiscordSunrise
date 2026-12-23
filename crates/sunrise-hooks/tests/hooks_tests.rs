@@ -55,6 +55,10 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
     SyntheticGatewayInjector, SyntheticReplayRequest,
 };
+use sunrise_abi::{
+    OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
+    RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
+};
 use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::core::GUID;
@@ -206,6 +210,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_EDIT_SAVE, 0x0619cf84),
         (RVA_EDIT_PLAN, 0x0c9b0740),
         (RVA_EDIT_HAS_BLANK, 0x0a1318c0),
+        (RVA_ACCOUNTS, 0x0a350b9c),
+        (RVA_FIRST_ACCOUNT, 0x0a406d59),
+        (RVA_ACCOUNT_GENERATION, 0x0c943660),
+        (RVA_SHARE_ACTIVITY, 0x04a1fa20),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
@@ -271,6 +279,9 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ITEM_MESSAGE, 0x7f0),
         (OFF_MESSAGE_FLAGS, 0x210),
         (OFF_MESSAGE_TYPE, 0x2ab),
+        (OFF_ACCOUNT_COUNT, 0xc8),
+        (OFF_ACCOUNT_CLIENT, 0x20),
+        (OFF_ACCOUNT_ID, 0x30),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
         (OFF_CLICKABLE_SIZE, 0x2d8),

@@ -8,10 +8,12 @@
 //! Hover, press, focus and value changes animate on their own as long as the element has an id
 //! and the render runs inside a `MotionPass`.
 
+mod clock;
 mod paint;
 pub(crate) mod select;
 mod vnode;
 
+pub use clock::{clock_text, clock_value, format_clock, next_clock_change, unix_ms};
 pub use paint::{materialize_retained_node, resolve_node_tree};
 pub use select::{Select, SelectOption};
 pub use vnode::{VnodeContext, materialize_vnode_tree, vnode_to_retained};
@@ -416,6 +418,14 @@ pub enum UiContent {
     },
     Spinner {
         size: f32,
+        color: Option<ColorValue>,
+    },
+    /// A thin bar that can be dragged and shows its thumb only under the pointer.
+    SeekBar {
+        ratio: f32,
+        /// What it says over the thumb during a drag.
+        label: String,
+        height: f32,
         color: Option<ColorValue>,
     },
 }
@@ -972,6 +982,8 @@ pub fn text_input(
 
 /// The thumb's centre stops this far from both ends of the track.
 pub(crate) const SLIDER_THUMB_INSET: f32 = 5.0;
+/// Taller than the bar one sees, so that it is easy to hit.
+pub(crate) const SEEK_BAR_HEIGHT: f32 = 12.0;
 
 /// A slider track. The id covers exactly the part that can be dragged.
 pub fn slider(
@@ -1002,6 +1014,32 @@ pub fn slider(
             max,
             step,
             value,
+            numeric_only: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A bar over a stretch of time, `length_ms` long.
+pub fn seek_bar(id: impl Into<String>, value_ms: f32, length_ms: f32) -> RetainedNode {
+    RetainedNode {
+        id: id.into(),
+        style: UiStyle::default()
+            .w_full()
+            .h(SEEK_BAR_HEIGHT)
+            .flex_shrink(0.0)
+            .cursor_pointer(),
+        content: UiContent::SeekBar {
+            ratio: (value_ms / length_ms).clamp(0.0, 1.0),
+            label: format_clock(f64::from(value_ms) / 1000.0),
+            height: 4.0,
+            color: None,
+        },
+        slider: Some(SliderDragSpec {
+            min: 0.0,
+            max: length_ms,
+            step: 1000.0,
+            value: value_ms,
             numeric_only: false,
         }),
         ..Default::default()
@@ -1476,6 +1514,9 @@ pub fn render_retained_node_in_egui(
         UiContent::ProgressBar { ratio, indeterminate, .. } => {
             let val = if *indeterminate { 0.5 } else { ratio.unwrap_or(0.0).clamp(0.0, 1.0) };
             ui.add(egui::ProgressBar::new(val));
+        }
+        UiContent::SeekBar { ratio, .. } => {
+            ui.add(egui::ProgressBar::new(*ratio));
         }
         UiContent::Spinner { .. } => {
             ui.spinner();

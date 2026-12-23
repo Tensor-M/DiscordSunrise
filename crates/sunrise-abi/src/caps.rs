@@ -44,6 +44,7 @@ bitflags! {
         const TITLE_BAR_UPDATE    = 1 << 41;
         const CHAT_REPLY          = 1 << 42;
         const CHAT_EDITS          = 1 << 44;
+        const SHOW_ACTIVITY       = 1 << 45;
     }
 }
 
@@ -95,6 +96,7 @@ impl SunriseCaps {
             | Self::TITLE_BAR_UPDATE
             | Self::CHAT_REPLY
             | Self::CHAT_EDITS
+            | Self::SHOW_ACTIVITY
     }
 
     pub fn all_verified() -> Self {

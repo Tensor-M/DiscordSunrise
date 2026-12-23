@@ -13,8 +13,8 @@ use sunrise_abi::{
 };
 
 use super::{
-    InputView, RetainedNode, SLIDER_THUMB_INSET, SwitchStyleMode, UiContent, UiStyle, icon_svg,
-    row, text,
+    InputView, RetainedNode, SEEK_BAR_HEIGHT, SLIDER_THUMB_INSET, SwitchStyleMode, UiContent,
+    UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
     FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWITCH_TIMING,
@@ -190,6 +190,12 @@ impl Resolver<'_> {
                 color,
             } => self.build_progress(&mut node, ratio, indeterminate, width, height, color),
             UiContent::Spinner { size, color } => self.build_spinner(&mut node, size, color),
+            UiContent::SeekBar {
+                ratio,
+                label,
+                height,
+                color,
+            } => self.build_seek_bar(&mut node, ratio, label, height, color, pointer),
             other => node.content = other,
         }
 
@@ -260,6 +266,7 @@ impl Resolver<'_> {
                 | UiContent::ManaCheckbox { .. }
                 | UiContent::ManaRadio { .. }
                 | UiContent::ManaSlider { .. }
+                | UiContent::SeekBar { .. }
         );
         if scope.inside_hover_style || is_control {
             mark_pointer_sensitive(&node.id);
@@ -275,6 +282,7 @@ impl Resolver<'_> {
                     | UiContent::ManaCheckbox { .. }
                     | UiContent::ManaRadio { .. }
                     | UiContent::ManaSlider { .. }
+                    | UiContent::SeekBar { .. }
             );
         if !reacts || scope.disabled {
             return Pointer::default();
@@ -593,95 +601,47 @@ impl Resolver<'_> {
         let ratio = ratio.clamp(0.0, 1.0);
         let rail_h = 4.0 + 2.0 * grow;
         let thumb_d = 16.0 + 4.0 * grow;
-        let rail = row()
-            .with_style(|s| {
-                s.absolute(
-                    Some((SLIDER_HEIGHT - rail_h) * 0.5),
-                    Some(0.0),
-                    None,
-                    Some(0.0),
-                )
-                .h(rail_h)
-                .radius(4.0)
-                .overflow_hidden()
-                .bg(mana("slider_track_background"))
-            })
-            .child(RetainedNode::default().with_style(|mut s| {
-                s = s
-                    .h(rail_h)
-                    .flex_shrink(0.0)
-                    .radius(4.0)
-                    .bg(mana("slider_indicator_background"));
-                s.taffy.width = Some(LengthValue::Percent(ratio * 100.0));
-                s
-            }));
-        // The rail is as wide as the element, but the thumb's centre stays inside it.
-        let on_thumb = |mut s: UiStyle| {
-            s.taffy.position = Some(PositionValue::Absolute);
-            s.taffy.inset = Some([
-                Some(LengthValue::Px(0.0)),
-                None,
-                None,
-                Some(LengthValue::Percent(ratio * 100.0)),
-            ]);
-            s
-        };
-        let thumb = RetainedNode::default().with_style(|s| {
-            let mut s = on_thumb(s)
-                .size(thumb_d, thumb_d)
-                .margin(Edges {
-                    top: (SLIDER_HEIGHT - thumb_d) * 0.5,
-                    left: thumb_d * -0.5,
-                    ..Default::default()
-                })
-                .radius(thumb_d * 0.5)
-                .bg(ColorValue::Rgba(255, 255, 255, 255))
-                .border(1.0, ColorValue::Token("border_normal".to_owned()));
-            s.visual.box_shadow = Some(vec![ShadowSpec {
-                offset_x: 0.0,
-                offset_y: 1.0,
-                blur_radius: 4.0,
-                spread_radius: 0.0,
-                color: Some(ColorValue::Rgba(0, 0, 0, 36)),
-            }]);
-            s
-        });
-        let bubble = value_label.filter(|_| is_dragged).map(|label| {
-            row()
-                .with_style(|s| {
-                    on_thumb(s)
-                        .w(0.0)
-                        .h(0.0)
-                        .justify(JustifyValue::Center)
-                        .align(AlignValue::End)
-                })
-                .child(text(label).with_style(|s| {
-                    s.flex_shrink(0.0)
-                        .margin(Edges {
-                            bottom: 2.0,
-                            ..Default::default()
-                        })
-                        .pad(Edges::symmetric(7.0, 11.0))
-                        .radius(8.0)
-                        .bg(ColorValue::Token("background_surface_highest".to_owned()))
-                        .border(1.0, ColorValue::Token("border_subtle".to_owned()))
-                        .font_weight(500)
-                        .nowrap()
-                }))
-        });
-        let thumb_layer = RetainedNode::default()
-            .with_style(|s| {
-                s.absolute(
-                    Some(0.0),
-                    Some(SLIDER_THUMB_INSET),
-                    Some(0.0),
-                    Some(SLIDER_THUMB_INSET),
-                )
-            })
-            .child(thumb)
-            .child_opt(bubble);
+        let rail = slider_rail(
+            (SLIDER_HEIGHT, rail_h),
+            ratio,
+            mana("slider_track_background"),
+            mana("slider_indicator_background"),
+        );
+        let bubble = value_label.filter(|_| is_dragged);
         node.style.taffy.position = Some(PositionValue::Relative);
-        node.children = vec![rail, thumb_layer];
+        node.children = vec![rail, slider_thumb(SLIDER_HEIGHT, thumb_d, ratio, bubble)];
+    }
+
+    fn build_seek_bar(
+        &self,
+        node: &mut RetainedNode,
+        ratio: f32,
+        label: String,
+        height: f32,
+        color: Option<ColorValue>,
+        pointer: Pointer,
+    ) {
+        let is_dragged = crate::interaction::is_slider_dragged(&node.id);
+        let grow = drive(
+            "slide",
+            &node.id,
+            pointer.is_over || is_dragged,
+            SLIDER_GROW_TIMING,
+        );
+        let rail = slider_rail(
+            (SEEK_BAR_HEIGHT, height),
+            ratio,
+            mana("progressbar_track_background"),
+            color.unwrap_or_else(|| mana("progressbar_indicator_background")),
+        );
+        let bubble = is_dragged.then_some(label);
+        node.style.taffy.position = Some(PositionValue::Relative);
+        node.children = vec![rail];
+        if grow > 0.0 {
+            let thumb_d = SEEK_BAR_HEIGHT * grow;
+            node.children
+                .push(slider_thumb(SEEK_BAR_HEIGHT, thumb_d, ratio, bubble));
+        }
     }
 
     fn build_text_input(&self, node: &mut RetainedNode, view: InputView) {
@@ -850,6 +810,97 @@ impl Resolver<'_> {
             })
             .collect();
     }
+}
+
+/// `heights` are those of the whole control and of the rail in its middle.
+fn slider_rail(
+    heights: (f32, f32),
+    ratio: f32,
+    track: ColorValue,
+    fill: ColorValue,
+) -> RetainedNode {
+    let (control_h, rail_h) = heights;
+    row()
+        .with_style(|s| {
+            s.absolute(Some((control_h - rail_h) * 0.5), Some(0.0), None, Some(0.0))
+                .h(rail_h)
+                .radius(4.0)
+                .overflow_hidden()
+                .bg(track)
+        })
+        .child(RetainedNode::default().with_style(|mut s| {
+            s = s.h(rail_h).flex_shrink(0.0).radius(4.0).bg(fill);
+            s.taffy.width = Some(LengthValue::Percent(ratio * 100.0));
+            s
+        }))
+}
+
+/// The rail is as wide as the element, but the thumb's centre stays inside it.
+fn slider_thumb(control_h: f32, thumb_d: f32, ratio: f32, bubble: Option<String>) -> RetainedNode {
+    let on_thumb = |mut s: UiStyle| {
+        s.taffy.position = Some(PositionValue::Absolute);
+        s.taffy.inset = Some([
+            Some(LengthValue::Px(0.0)),
+            None,
+            None,
+            Some(LengthValue::Percent(ratio * 100.0)),
+        ]);
+        s
+    };
+    let thumb = RetainedNode::default().with_style(|s| {
+        let mut s = on_thumb(s)
+            .size(thumb_d, thumb_d)
+            .margin(Edges {
+                top: (control_h - thumb_d) * 0.5,
+                left: thumb_d * -0.5,
+                ..Default::default()
+            })
+            .radius(thumb_d * 0.5)
+            .bg(ColorValue::Rgba(255, 255, 255, 255))
+            .border(1.0, ColorValue::Token("border_normal".to_owned()));
+        s.visual.box_shadow = Some(vec![ShadowSpec {
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur_radius: 4.0,
+            spread_radius: 0.0,
+            color: Some(ColorValue::Rgba(0, 0, 0, 36)),
+        }]);
+        s
+    });
+    let bubble = bubble.map(|label| {
+        row()
+            .with_style(|s| {
+                on_thumb(s)
+                    .w(0.0)
+                    .h(0.0)
+                    .justify(JustifyValue::Center)
+                    .align(AlignValue::End)
+            })
+            .child(text(label).with_style(|s| {
+                s.flex_shrink(0.0)
+                    .margin(Edges {
+                        bottom: 2.0,
+                        ..Default::default()
+                    })
+                    .pad(Edges::symmetric(7.0, 11.0))
+                    .radius(8.0)
+                    .bg(ColorValue::Token("background_surface_highest".to_owned()))
+                    .border(1.0, ColorValue::Token("border_subtle".to_owned()))
+                    .font_weight(500)
+                    .nowrap()
+            }))
+    });
+    RetainedNode::default()
+        .with_style(|s| {
+            s.absolute(
+                Some(0.0),
+                Some(SLIDER_THUMB_INSET),
+                Some(0.0),
+                Some(SLIDER_THUMB_INSET),
+            )
+        })
+        .child(thumb)
+        .child_opt(bubble)
 }
 
 /// Only elements with an id are measured, so only they can crop what is clickable.

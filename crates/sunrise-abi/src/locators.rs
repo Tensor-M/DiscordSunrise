@@ -139,6 +139,10 @@ pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 pub const RVA_EDIT_SAVE: &str = "edit_save";
 pub const RVA_EDIT_PLAN: &str = "edit_plan";
 pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
+pub const RVA_ACCOUNTS: &str = "accounts";
+pub const RVA_FIRST_ACCOUNT: &str = "first_account";
+pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
+pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -166,6 +170,9 @@ pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
 pub const OFF_MESSAGE_FLAGS: &str = "message_flags";
 pub const OFF_MESSAGE_TYPE: &str = "message_type";
+pub const OFF_ACCOUNT_COUNT: &str = "account_count";
+pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
+pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -295,6 +302,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_EDIT_SAVE,
     RVA_EDIT_PLAN,
     RVA_EDIT_HAS_BLANK,
+    RVA_ACCOUNTS,
+    RVA_FIRST_ACCOUNT,
+    RVA_ACCOUNT_GENERATION,
+    RVA_SHARE_ACTIVITY,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -336,6 +347,9 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ITEM_MESSAGE,
     OFF_MESSAGE_FLAGS,
     OFF_MESSAGE_TYPE,
+    OFF_ACCOUNT_COUNT,
+    OFF_ACCOUNT_CLIENT,
+    OFF_ACCOUNT_ID,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

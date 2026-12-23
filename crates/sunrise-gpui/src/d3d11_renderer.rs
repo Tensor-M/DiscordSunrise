@@ -2,7 +2,7 @@ use egui::{ClippedPrimitive, Color32, Context, Pos2, Rect, TextureId, TexturesDe
 use epaint::{ImageData, ImageDelta, Primitive};
 use rustc_hash::FxHashMap;
 use std::ffi::CString;
-use sunrise_abi::{ColorValue, FlexDir, HandlerId, NodeId, UiEvent, UiNode, WidgetType};
+use sunrise_abi::{ClockSpec, ColorValue, FlexDir, HandlerId, NodeId, UiEvent, UiNode, WidgetType};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -28,6 +28,7 @@ use windows::core::{PCSTR, s};
 
 use crate::dcomp::{ClipRectF, create_premultiplied_swapchain_desc};
 use crate::error::GpuiError;
+use crate::ui_kit::{clock_text, clock_value, next_clock_change, unix_ms};
 
 pub const OVERLAY_VS_HLSL: &str = r#"
 cbuffer ScreenConstants : register(b0) {
@@ -798,6 +799,12 @@ pub fn color_value_to_egui(value: &ColorValue, fallback: Color32) -> Color32 {
     }
 }
 
+fn repaint_with_clock(ui: &egui::Ui, clock: &ClockSpec) {
+    if let Some(delay) = next_clock_change(clock, unix_ms()) {
+        ui.ctx().request_repaint_after(delay);
+    }
+}
+
 pub fn render_ui_node_tree(
     ui: &mut egui::Ui,
     nodes: &FxHashMap<NodeId, &UiNode>,
@@ -1101,6 +1108,15 @@ pub fn render_ui_node_tree(
         }
         WidgetType::Spinner { .. } => {
             ui.spinner();
+        }
+        WidgetType::Clock(clock) => {
+            ui.label(egui::RichText::new(clock_text(clock, unix_ms())).color(fg));
+            repaint_with_clock(ui, clock);
+        }
+        WidgetType::TimeBar { clock, length_ms } => {
+            let ratio = clock_value(clock, unix_ms()) / length_ms.max(1.0);
+            ui.add(egui::ProgressBar::new(ratio as f32));
+            repaint_with_clock(ui, clock);
         }
         WidgetType::Tabs { active, items } => {
             ui.horizontal_wrapped(|ui| {
