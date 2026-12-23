@@ -18,6 +18,8 @@ use sunrise_abi::{
 };
 use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
+use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
+use sunrise_gpui::slash_commands::is_slash_commands_hook_installed;
 use sunrise_gpui::splicer::{
     LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps, TierAComponentFns,
 };
@@ -383,6 +385,8 @@ fn run_entrypoint_bootstrap() {
             &session,
         );
     }
+    let reaches_messages = is_slash_commands_hook_installed() && is_chat_edits_hook_installed();
+    session.runtime().js_host().set_messages_in_reach(reaches_messages);
 
     tracing::info!(
         rva_count = locators.rvas.len(),
@@ -409,6 +413,7 @@ fn run_entrypoint_bootstrap() {
         command_options = hooks.command_option_detours.len(),
         title_bar = hooks.title_bar_detours.len(),
         volume = hooks.volume_detours.len(),
+        reaches_messages,
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
         gateway_login = hooks.gateway_login_detours.len(),
