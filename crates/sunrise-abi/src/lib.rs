@@ -24,6 +24,10 @@ pub use css::{
     SymbolId, SymbolInterner, TaffyPatch, ThemeImportDiagnostic, ThemeMetadata, TransitionSpec,
     VisualStylePatch, WallpaperSpec,
 };
+pub use locators::{
+    OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
+    RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
+};
 pub use plugin_api::*;
 pub use locators::{
     BuildFingerprint, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS, CANONICAL_RVA_KEYS,

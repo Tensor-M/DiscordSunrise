@@ -1,3 +1,4 @@
+mod account_actions;
 pub mod actions;
 pub mod allocator;
 mod chat_commands;
