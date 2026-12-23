@@ -598,6 +598,12 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const gui: GuiClient = {
+    ...createDecorate({
+      raw: () => resolveHost().gui!,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+      logError: (message) => resolveHost().log("error", message),
+    }),
     prepend(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("prepend", ruleId);
