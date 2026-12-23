@@ -8,6 +8,7 @@
 //! `state` belongs to Discord's UI thread. Everyone else leaves a [`Change`], which the UI thread
 //! picks up when it is free.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +19,7 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sunrise_abi::{
-    Decoration, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
 };
 
 use crate::animations::MotionPass;
@@ -39,6 +40,9 @@ use crate::ui_kit::{
 /// Names of the nodes Sunrise adds start like this. Not with `sunrise-`, because that would make
 /// them something to click on.
 pub(crate) const HOST_PREFIX: &str = "snr-";
+/// Discord can keep a row for a while and draw it again. What it had in it must not turn into
+/// something of another row by then.
+const MIN_RESTING_HOSTS: usize = 8192;
 
 /// Per decorator. Enough for every row that was on screen for a while.
 const MAX_ENTRIES: usize = 2048;
@@ -186,9 +190,8 @@ struct State {
     /// Which entry a node of Sunrise belongs to.
     hosts: FxHashMap<u32, (usize, Snowflake)>,
     next_host: u32,
-    /// Numbers nobody has anymore. The ones from this frame can still be on elements.
-    free_hosts: Vec<u32>,
-    freed_hosts: Vec<u32>,
+    /// Numbers nobody has anymore, oldest first.
+    resting_hosts: VecDeque<u32>,
     frame: u64,
     /// Views in which something changed.
     outdated: Vec<HostView>,
@@ -365,8 +368,6 @@ impl Decorations {
     pub fn on_frame_end(&self) {
         if let Some(mut state) = self.state.try_lock() {
             state.frame += 1;
-            let freed = std::mem::take(&mut state.freed_hosts);
-            state.free_hosts.extend(freed);
             state.on_node.clear();
             state.divs.clear();
         }
@@ -398,7 +399,11 @@ impl Decorations {
                 let Some((host, look)) = seen else {
                     continue;
                 };
-                let host = (HostId::Decoration(host), Place::End);
+                let place = match state.decorators[index].spec.place {
+                    DecorationPlace::End => Place::End,
+                    DecorationPlace::Name => Place::AfterName,
+                };
+                let host = (HostId::Decoration(host), place);
                 if look.tree.is_some() && !plan.hosts.contains(&host) {
                     plan.hosts.push(host);
                 }
@@ -498,10 +503,15 @@ impl State {
             if decorator.entries.len() >= MAX_ENTRIES {
                 for host in decorator.forget_oldest() {
                     self.hosts.remove(&host);
-                    self.freed_hosts.push(host);
+                    self.resting_hosts.push_back(host);
                 }
             }
-            let host = self.free_hosts.pop().unwrap_or_else(|| {
+            let host = if self.resting_hosts.len() > MIN_RESTING_HOSTS {
+                self.resting_hosts.pop_front()
+            } else {
+                None
+            };
+            let host = host.unwrap_or_else(|| {
                 self.next_host += 1;
                 self.next_host
             });
@@ -636,7 +646,7 @@ impl State {
             })
             .collect();
         let freed = had.into_keys().filter(|host| !self.hosts.contains_key(host));
-        self.freed_hosts.extend(freed);
+        self.resting_hosts.extend(freed);
         self.mark_outdated(outdated);
     }
 

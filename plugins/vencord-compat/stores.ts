@@ -188,6 +188,8 @@ export const PresenceStore = {
     if (p.desktop_status) out.desktop = p.desktop_status;
     if (p.mobile_status) out.mobile = p.mobile_status;
     if (p.web_status) out.web = p.web_status;
+    if (p.embedded_status) out.embedded = p.embedded_status;
+    if (p.vr_status) out.vr = p.vr_status;
     return out;
   },
   getActivities(userId: Snowflake | number) {
