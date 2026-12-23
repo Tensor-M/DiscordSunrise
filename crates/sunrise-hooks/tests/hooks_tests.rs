@@ -59,6 +59,7 @@ use sunrise_abi::{
     OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
+    GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER, OFF_NODE_RARE_LAYOUT,
     OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES, OFF_PROFILE_USER, RVA_NODE_OWN, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     SyntheticGatewayInjector, SyntheticReplayRequest,
@@ -307,6 +308,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (GLOBAL_GATEWAY_HASHMAP, 0x205607d0),
         (GLOBAL_ACTION_LIST_HEAD, 0x20667ba0),
         (GLOBAL_VOLUME_SLIDERS, 0x2054be48),
+        (GLOBAL_NAME_LINE, 0x148fd9f8),
+        (GLOBAL_NAME_LINE_OTHER, 0x148fda28),
     ];
     assert_eq!(expected_globals.len(), CANONICAL_GLOBAL_KEYS.len());
     for &(key, want) in expected_globals {
@@ -329,6 +332,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_NODE_RARE_ID, 0x198),
         (OFF_NODE_STYLE, 0x68),
         (OFF_NODE_ROLE, 0xFB),
+        (OFF_NODE_RARE_LAYOUT, 0x210),
         (OFF_NODE_ROLE_OF_NAMES, 4),
         (OFF_PROFILE_USER, 0x258),
         (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),

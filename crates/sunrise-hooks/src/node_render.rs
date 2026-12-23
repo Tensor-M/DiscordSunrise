@@ -4,8 +4,9 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use sunrise_abi::{
-    LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE,
+    GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER, LocatorTable, OFF_NODE_RARE_LAYOUT, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE,
     OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES, OFF_NODE_STYLE,
     OFF_PROFILE_USER, RVA_DIV_LAYOUT_CORE, RVA_NODE_OWN, RVA_NODE_OWN_STYLE, RVA_NODE_PUSH_CHILD,
     RVA_PROFILE_NAME, RVA_PROFILE_NAME_OTHER,
@@ -13,9 +14,9 @@ use sunrise_abi::{
     RVA_SETTINGS_SECTION_APPEND,
 };
 
-use crate::chat_commands::{call_target, decode, single};
+use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::lea_sites;
+use crate::solver::{find_direct_callers_batch, lea_sites};
 
 const RENDER_TEXTS: [&[u8]; 2] = [b"{}/list-nav-watch", b"{}/clamp-next-line"];
 const PLAIN_TEXT: &[u8] = b"mana-heading-named-by-text";
@@ -26,6 +27,8 @@ const GROUP_TEXTS: [&[u8]; 2] = [b"profile-badges", b"\x0bmember-row-\xC0"];
 
 const STYLED_NAME_TEXT: &[u8] = b"\x13member-styled-name-\xC0";
 const PROFILE_NAME_TEXT: &[u8] = b"\x12profile-card-name-\xC0";
+/// Discord notes down what the name in a message is on the web.
+const INLINE_NAME_TEXT: &[u8] = b"display:inline;margin-inline-end:0.25rem;";
 const STYLE_TEXT: &[u8] = b"internal error: entered unreachable code: a style was just taken";
 const MAX_STYLE_GETTER_LEN: u32 = 0xA0;
 
@@ -65,6 +68,11 @@ pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
         table.rvas.insert(RVA_PROFILE_NAME.to_owned(), one.into());
         table.rvas.insert(RVA_PROFILE_NAME_OTHER.to_owned(), other.into());
         table.struct_offsets.insert(OFF_PROFILE_USER.to_owned(), user_off);
+    }
+    if let Some(([one, other], layout_off)) = solve_name_lines(pe, &texts) {
+        table.globals.insert(GLOBAL_NAME_LINE.to_owned(), one.into());
+        table.globals.insert(GLOBAL_NAME_LINE_OTHER.to_owned(), other.into());
+        table.struct_offsets.insert(OFF_NODE_RARE_LAYOUT.to_owned(), layout_off + RC_HEADER);
     }
     let append = table.rva(RVA_SETTINGS_SECTION_APPEND).map(|rva| rva as u32);
     let Some(found) = append.and_then(|append| solve_node_render(pe, &texts, append)) else {
@@ -212,6 +220,35 @@ fn solve_profile_names(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usi
     Some((functions, user_off))
 }
 
+/// The name in a message is in a line that has a layout of its own, one for normal and one for
+/// compact messages. Both lines are put together the same way, and get their layout last. Returns
+/// the tables of both layouts, and where a node keeps the table of its layout.
+fn solve_name_lines(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usize)> {
+    let marks_name = single(texts.functions(INLINE_NAME_TEXT).into_iter())?;
+    let sites = find_direct_callers_batch(pe, &[marks_name]).remove(&marks_name)?;
+    let lines: BTreeSet<u32> =
+        sites.iter().filter_map(|&site| Some(pe.find_function(site)?.begin_rva)).collect();
+    let layouts: Vec<(u32, usize)> = lines
+        .iter()
+        .map(|&line| {
+            let set_layout = decode(pe, pe.find_function(line)?).iter().filter_map(call_target).last()?;
+            let code = decode(pe, pe.find_function(set_layout)?);
+            let table = single(code.iter().filter_map(|instr| rdata_lea(pe, instr)))?;
+            let stored = code.windows(2).find(|pair| {
+                rdata_lea(pe, &pair[0]).is_some()
+                    && pair[1].mnemonic() == Mnemonic::Mov
+                    && pair[1].op0_kind() == OpKind::Memory
+                    && pair[1].op1_register() == pair[0].op0_register()
+                    && !matches!(pair[1].memory_base(), Register::RSP | Register::RBP)
+            })?;
+            let off = usize::try_from(stored[1].memory_displacement64()).ok()?;
+            (off < MAX_PART_SIZE).then_some((table, off))
+        })
+        .collect::<Option<_>>()?;
+    let [(one, off), (other, other_off)] = layouts.try_into().ok()?;
+    (one != other && off == other_off).then_some(([one, other], off))
+}
+
 fn solve_node_render(
     pe: &PeImage,
     texts: &TextUsers,
@@ -287,6 +324,7 @@ impl TextUsers {
         let wanted: Vec<&'static [u8]> = RENDER_TEXTS
             .into_iter()
             .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT, STYLED_NAME_TEXT, PROFILE_NAME_TEXT])
+            .chain([INLINE_NAME_TEXT])
             .chain(LABEL_TEXTS)
             .chain(GROUP_TEXTS)
             .collect();

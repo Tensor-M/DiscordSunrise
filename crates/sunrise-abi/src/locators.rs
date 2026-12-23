@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 21;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 22;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -61,6 +61,9 @@ pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
 pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
+/// How Discord lays out the first line of a message. Compact messages have a line of their own.
+pub const GLOBAL_NAME_LINE: &str = "name_line";
+pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -245,6 +248,7 @@ pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
 pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_NODE_ROLE: &str = "node_role";
+pub const OFF_NODE_RARE_LAYOUT: &str = "node_rare_layout";
 /// Not a place but the role that the name of a person has.
 pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
 pub const OFF_PROFILE_USER: &str = "profile_user";
@@ -443,6 +447,8 @@ pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_VOLUME_SLIDERS,
+    GLOBAL_NAME_LINE,
+    GLOBAL_NAME_LINE_OTHER,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
@@ -497,6 +503,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE_ID,
     OFF_NODE_STYLE,
     OFF_NODE_ROLE,
+    OFF_NODE_RARE_LAYOUT,
     OFF_NODE_ROLE_OF_NAMES,
     OFF_PROFILE_USER,
     OFF_TOAST_KIND,

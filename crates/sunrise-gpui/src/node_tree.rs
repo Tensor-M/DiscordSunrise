@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 use sunrise_abi::{
     DisplayValue, FlexDir, JustifyValue, LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME,
+    GLOBAL_NAME_LINE, GLOBAL_NAME_LINE_OTHER, OFF_NODE_RARE_LAYOUT,
     OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES,
     OFF_NODE_STYLE, OFF_PROFILE_USER, RVA_NODE_OWN, RVA_NODE_OWN_STYLE,
     RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, StyleProps,
@@ -127,6 +128,8 @@ struct NameBindings {
     own: FnNodeOwn,
     role_offset: usize,
     role: u8,
+    /// Where a node keeps its layout, and the two layouts for the first line of a message.
+    text_lines: Option<(usize, [usize; 2])>,
 }
 
 static BINDINGS: OnceLock<NodeBindings> = OnceLock::new();
@@ -182,6 +185,13 @@ pub fn install_nodes_from_locators(
                         own: std::mem::transmute::<usize, FnNodeOwn>(own),
                         role_offset,
                         role: role as u8,
+                        text_lines: locators
+                            .offset(OFF_NODE_RARE_LAYOUT)
+                            .zip(locators.global(GLOBAL_NAME_LINE))
+                            .zip(locators.global(GLOBAL_NAME_LINE_OTHER))
+                            .map(|((offset, one), other)| {
+                                (offset, [one, other].map(|rva| module_base + rva as usize))
+                            }),
                     }),
                 style: locators
                     .offset(OFF_NODE_STYLE)
@@ -380,7 +390,8 @@ pub(crate) enum Place {
     End,
     /// Before the child with this number.
     At(usize),
-    /// Right after the name of the person this is about, which can be further inside.
+    /// Right after the name of the person this is about, which can be further inside. Nowhere if
+    /// it cannot be in the same line.
     AfterName,
 }
 
@@ -590,7 +601,12 @@ impl<'a> NodeRef<'a> {
                 Some((parent, index)) => unsafe {
                     parent.add_host(bindings, id, Place::At(index));
                 },
-                None => unsafe { self.add_host(bindings, id, Place::End) },
+                // At the end of a row it is at least in the same line. In a column it would get a
+                // line of its own.
+                None if unsafe { self.is_row(bindings) } => unsafe {
+                    self.add_host(bindings, id, Place::End);
+                },
+                None => {}
             };
         }
         let name = id.name();
@@ -631,6 +647,9 @@ const MAX_SEARCHED_NODES: usize = 256;
 /// What the name in a message and in a profile go by. Elsewhere it is known by its role.
 const AUTHOR_LABEL: &[u8] = b"message-author-";
 const PROFILE_NAME_KEY: &[u8] = b"profile-name";
+/// The name is the second thing in the first line of a message. All that comes after it flows
+/// behind the name, like text.
+const AFTER_NAME_IN_TEXT: usize = 2;
 /// Followed by the user's ID.
 pub(crate) const PROFILE_PREFIX: &str = "profile-card-";
 
@@ -666,6 +685,23 @@ impl<'a> NodeRef<'a> {
         }
     }
 
+    /// Whether this is the first line of a message.
+    unsafe fn is_text_line(self, names: &NameBindings) -> bool {
+        let Some((offset, layouts)) = names.text_lines else {
+            return false;
+        };
+        unsafe {
+            let rare = self.part(self.layout.rare);
+            if rare == 0 {
+                return false;
+            }
+            let [state, layout]: [usize; 2] = read_at(rare, offset - size_of::<usize>());
+            state != 0
+                && layouts.contains(&layout)
+                && self.children().is_some_and(|(_, len)| len >= AFTER_NAME_IN_TEXT)
+        }
+    }
+
     unsafe fn find_name(self, names: &NameBindings, path: &mut NamePath, left: &mut usize) -> bool {
         let count = unsafe { self.children() }.map_or(0, |(_, len)| len);
         for index in 0..count {
@@ -678,7 +714,8 @@ impl<'a> NodeRef<'a> {
             *left = rest;
             path.push(index);
             let is_found = unsafe {
-                child.is_name(names)
+                child.is_text_line(names)
+                    || child.is_name(names)
                     || (path.len() < MAX_NAME_DEPTH && child.find_name(names, path, left))
             };
             if is_found {
@@ -690,10 +727,13 @@ impl<'a> NodeRef<'a> {
     }
 
     /// Whether the children are next to each other.
-    unsafe fn is_row(self, style_slot: usize) -> bool {
+    unsafe fn is_row(self, bindings: &NodeBindings) -> bool {
         // As `StyleRefinementPatcher` writes them.
         const FLEX: u8 = 1;
         const COLUMN: u8 = 1;
+        let Some((style_slot, _)) = bindings.style else {
+            return false;
+        };
         let style: usize = unsafe { read_at(self.at, style_slot) };
         let Some(seams) = global_seam_coordinator().filter(|_| is_plausible_ptr(style)) else {
             return false;
@@ -712,7 +752,9 @@ impl<'a> NodeRef<'a> {
     #[inline(never)]
     unsafe fn after_name(self, bindings: &NodeBindings) -> Option<(Self, usize)> {
         let names = bindings.names.as_ref()?;
-        let (style_slot, _) = bindings.style?;
+        if unsafe { self.is_text_line(names) } {
+            return Some((self, AFTER_NAME_IN_TEXT));
+        }
         let mut path = NamePath::new();
         let mut left = MAX_SEARCHED_NODES;
         if !unsafe { self.find_name(names, &mut path, &mut left) } {
@@ -721,19 +763,22 @@ impl<'a> NodeRef<'a> {
         let mut around = self;
         let mut line = None;
         for (depth, &index) in path.iter().enumerate() {
-            if unsafe { around.is_row(style_slot) } {
-                line = Some(depth);
+            if unsafe { around.is_row(bindings) } {
+                line = Some((depth, index + 1));
             }
             around = unsafe { around.child(index) }?;
         }
-        let line = line?;
+        if unsafe { around.is_text_line(names) } {
+            line = Some((path.len(), AFTER_NAME_IN_TEXT));
+        }
+        let (depth, place) = line?;
         let mut parent = self;
-        for &index in &path[..line] {
+        for &index in &path[..depth] {
             // Discord can keep a row and draw copies of it. What is added must stay in the copy.
             let own = unsafe { (names.own)(parent.child_slot(index)? as *mut usize) };
             parent = unsafe { Self::check(own, self.layout) }?;
         }
-        Some((parent, path[line] + 1))
+        Some((parent, place))
     }
 }
 
