@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
+    TitleBarButtonSpec,
 };
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
@@ -64,6 +65,7 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -73,6 +75,7 @@ struct TestBridge {
     gui_rules: Mutex<Vec<GuiMutationRule>>,
     svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
+    title_bar_buttons: Mutex<Vec<TitleBarButtonSpec>>,
     context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
     settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
@@ -97,6 +100,7 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            read_requests: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -106,6 +110,7 @@ impl Default for TestBridge {
             gui_rules: Mutex::new(Vec::new()),
             svg_assets: Mutex::new(BTreeMap::new()),
             chatbar_buttons: Mutex::new(Vec::new()),
+            title_bar_buttons: Mutex::new(Vec::new()),
             context_menu_items: Mutex::new(Vec::new()),
             settings_sections: Mutex::new(Vec::new()),
             settings_schemas: Mutex::new(BTreeMap::new()),
@@ -310,6 +315,21 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
         self.chatbar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
         Ok(())
     }
+    fn upsert_title_bar_button(&self, button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != button.plugin_id || b.button_id != button.button_id);
+        buttons.push(button);
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != plugin_id || b.button_id != button_id);
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.title_bar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
     fn add_context_menu_item(&self, item: ContextMenuItemSpec) -> Result<(), BridgeError> {
         self.context_menu_items.lock().push(item);
         Ok(())
@@ -507,6 +527,10 @@ impl sunrise_abi::AccountActions for TestBridge {
         self.account_actions.lock().push(action);
         Ok(())
     }
+    fn mark_all_read(&self, request: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> {
+        self.read_requests.lock().push(request);
+        Ok(())
+    }
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {}
@@ -607,6 +631,16 @@ export default {
         ctx.slots.onEvent(1, () => {
             change("first", false);
             change("second", true);
+        });
+        ctx.slots.onEvent(2, () => {
+            for (const where of ["read", "read again"]) {
+                try {
+                    ctx.host.account.markAllRead(true, false, 9);
+                    ctx.storage.set(where, "done");
+                } catch (error) {
+                    ctx.storage.set(where, String(error));
+                }
+            }
         });
         ctx.gateway.on("MESSAGE_CREATE", () => change("message", true));
     }
@@ -2245,4 +2279,68 @@ fn a_typed_server_can_be_reached_until_it_changes() {
         assert_eq!(server.host(), None, "{not_a_server}");
         assert!(!may_reach("http://localhost/"));
     }
+}
+
+#[test]
+fn everything_is_only_marked_as_read_once_for_a_real_click() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    // What a click on something else sends.
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Dismiss).expect("dismiss");
+    assert!(bridge.read_requests.lock().is_empty());
+
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    let expected = sunrise_abi::MarkAllRead {
+        plugin_id: "account-js".to_owned(),
+        dms: true,
+        muted_servers: false,
+        handler_id: 9,
+    };
+    assert_eq!(*bridge.read_requests.lock(), [expected]);
+    let again = ("account-js".to_owned(), "read again".to_owned());
+    assert!(bridge.kv.lock()[&again].contains("once for each click"));
+
+    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    assert!(bridge.read_requests.lock().is_empty());
+}
+
+#[test]
+fn title_bar_buttons_belong_to_the_plugin_that_put_them_there() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+const button = (id, extra) => JSON.stringify({ button_id: id, plugin_id: "someone-else", tooltip: id, ...extra });
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.gui.addTitleBarButton(button("a", { handler_id: 5 }));
+        ctx.gui.addTitleBarButton(button("b", { handler_id: 6, outside_handler_id: 7, danger: true }));
+        ctx.gui.addTitleBarButton(button("c", {}));
+        ctx.gui.removeTitleBarButton("c");
+        ctx.slots.onEvent(5, () => ctx.gui.removeTitleBarButton("a"));
+        ctx.slots.onEvent(6, () => ctx.gui.clearAll());
+    }
+});
+"##;
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load");
+    let shown = || {
+        let buttons = bridge.title_bar_buttons.lock();
+        buttons.iter().map(|b| b.button_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["a", "b"]);
+    let last = bridge.title_bar_buttons.lock()[1].clone();
+    assert_eq!(last.plugin_id, "bar-plug");
+    assert_eq!((last.handler_id, last.outside_handler_id, last.danger), (6, Some(7), true));
+
+    runtime.dispatch_ui_event("bar-plug", 5, UiEvent::Click).expect("click a");
+    assert_eq!(shown(), ["b"]);
+    runtime.dispatch_ui_event("bar-plug", 6, UiEvent::Click).expect("click b");
+    assert!(shown().is_empty());
+
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load again");
+    runtime.unload_plugin("bar-plug").expect("unload");
+    assert!(shown().is_empty());
 }

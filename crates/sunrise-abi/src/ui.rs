@@ -549,6 +549,34 @@ pub struct ChatbarButtonSpec {
     pub handler_id: HandlerId,
 }
 
+/// A button beside Discord's own in the title bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleBarButtonSpec {
+    pub button_id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub tooltip: String,
+    #[serde(default)]
+    pub icon_id: u16,
+    #[serde(default)]
+    pub active_icon_id: Option<u16>,
+    #[serde(default)]
+    pub svg_asset_path: Option<String>,
+    #[serde(default)]
+    pub active_svg_asset_path: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    /// Draws the icon in the color of warnings.
+    #[serde(default)]
+    pub danger: bool,
+    #[serde(default)]
+    pub handler_id: HandlerId,
+    /// Runs when the user clicks anything else in Discord.
+    #[serde(default)]
+    pub outside_handler_id: Option<HandlerId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
     pub item_id: String,

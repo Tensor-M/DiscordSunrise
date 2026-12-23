@@ -30,7 +30,7 @@ use sunrise_abi::{
     RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
-    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -62,6 +62,7 @@ use crate::chat_commands::{
 };
 use crate::chat_edits::solve_chat_edits;
 use crate::account_actions;
+use crate::read_all;
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
@@ -936,6 +937,9 @@ pub fn resolve_binary_with_report(
         ] {
             table.struct_offsets.insert(key.to_owned(), off);
         }
+        if let Some(icons) = crate::icon_table::solve_icon_table(&pe, title_bar.button) {
+            table.rvas.insert(RVA_ICON_TABLE.to_owned(), icons as u64);
+        }
     }
 
     if let Some(commands) = find_command_table(&pe) {
@@ -1015,6 +1019,7 @@ pub fn resolve_binary_with_report(
     }
 
     account_actions::add_account_locators(&pe, &mut table);
+    read_all::add_read_all_locators(&pe, &mut table);
 
     insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -1448,6 +1453,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
     caps |= account_actions::resolved_caps(table, caps);
+    caps |= read_all::resolved_caps(table, caps);
     if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::NODE_RENDER;
     }

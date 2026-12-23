@@ -117,6 +117,7 @@ pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
 pub const RVA_TITLE_BAR_BUTTON: &str = "title_bar_button";
 pub const RVA_TITLE_BAR_UPDATE_STATE: &str = "title_bar_update_state";
+pub const RVA_ICON_TABLE: &str = "icon_table";
 pub const RVA_CLICKABLE_OCCLUDE: &str = "clickable_occlude";
 pub const RVA_CLICKABLE_INTO_ANY: &str = "clickable_into_any";
 pub const RVA_CLICKABLE_PUSH_CHILD: &str = "clickable_push_child";
@@ -150,6 +151,9 @@ pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
 pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
+pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
+pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
 pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
@@ -185,6 +189,7 @@ pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
+pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
 pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
@@ -298,6 +303,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON,
     RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_ICON_TABLE,
     RVA_CLICKABLE_OCCLUDE,
     RVA_CLICKABLE_INTO_ANY,
     RVA_CLICKABLE_PUSH_CHILD,
@@ -331,6 +337,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
     RVA_SHARE_ACTIVITY,
+    RVA_SERVERS_UNREAD,
+    RVA_MARK_SERVERS_READ,
+    RVA_MARK_CHANNELS_READ,
     RVA_NODE_RENDER,
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
@@ -380,6 +389,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
+    OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
     OFF_NODE_LABELS_NAME,

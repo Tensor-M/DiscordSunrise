@@ -20,7 +20,7 @@ use sunrise_abi::{
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
-    SyntheticReplayRequest, TemplateDef, TypingRecord, UiNode, UiOp, UserRecord,
+    SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord,
 };
 use sunrise_data::{
@@ -41,6 +41,7 @@ use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::slots::MapTemplateContext;
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
+use sunrise_gpui::title_bar_buttons;
 use sunrise_hooks::{
     ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
@@ -709,6 +710,25 @@ impl SlotCommitSink for SunriseHostBridge {
         if self.gpui.chatbar.unregister_plugin_buttons(plugin_id) > 0 {
             invalidate_phoenix_window();
         }
+        Ok(())
+    }
+
+    fn upsert_title_bar_button(&self, spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        register_handler_owner(spec.handler_id, &spec.plugin_id);
+        if let Some(outside) = spec.outside_handler_id {
+            register_handler_owner(outside, &spec.plugin_id);
+        }
+        title_bar_buttons::upsert_title_bar_button(spec);
+        Ok(())
+    }
+
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        title_bar_buttons::remove_title_bar_button(plugin_id, button_id);
+        Ok(())
+    }
+
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        title_bar_buttons::clear_title_bar_buttons(plugin_id);
         Ok(())
     }
 

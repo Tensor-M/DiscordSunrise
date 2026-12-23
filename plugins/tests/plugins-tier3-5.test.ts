@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { DISCORD_EPOCH } from "@sunrise/sdk";
 import messageLatency from "../builtin/message-latency.ts";
 import pronounDb, { formatPronounSets } from "../builtin/pronoun-db.ts";
-import readAllNotifications from "../builtin/read-all-notifications.ts";
 import spotifyControls from "../builtin/spotify-controls.ts";
 import quickCss from "../builtin/quick-css.ts";
 import quickReply, { settings as quickReplySettings } from "../builtin/quick-reply.ts";
@@ -61,21 +60,6 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     await Bun.sleep(1);
     expect(pronounsOf("902")).toBeUndefined();
     pronounDb.stop();
-    host.cleanup();
-  });
-
-  test("ReadAllNotificationsButton mounts server_list.item and fires token-blind ack POSTs", () => {
-    const host = createMockHost("read-all-notifications");
-    host.state.readStates.set("200", { channel_id: "200", last_message_id: "999", mention_count: 3 });
-    readAllNotifications.start();
-    host.emitGateway("READY", { read_state: [{ id: "200" }] });
-    const btn = host.state.mountedSlots.get("server_list.item")?.nodes[0];
-    expect(btn?.on_click).not.toBeNull();
-    host.fireUiEvent(btn!.on_click!, "Click");
-    expect(host.state.sentRest.length).toBe(1);
-    expect(host.state.sentRest[0].path).toBe("/channels/200/messages/999/ack");
-    expect(host.state.sentRest[0].headers.Authorization).toBeUndefined();
-    readAllNotifications.stop();
     host.cleanup();
   });
 

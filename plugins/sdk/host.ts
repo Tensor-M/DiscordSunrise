@@ -4,6 +4,7 @@ import { createLoaded, type LoadedClient } from "./api/loaded.ts";
 import { createMedia, type MediaClient } from "./api/media.ts";
 import { createOutgoing, type OutgoingClient } from "./api/outgoing.ts";
 import { createTimers, type TimersClient } from "./api/timers.ts";
+import { createTitleBar, type TitleBarClient } from "./api/title-bar.ts";
 import { createVoice, type VoiceClient } from "./api/voice.ts";
 import type {
   ActivityRecord,
@@ -279,7 +280,7 @@ export interface OpenModalOptions {
   onClose?: HandlerId | ((event: UiEvent) => void);
 }
 
-export interface GuiClient extends DecorateClient {
+export interface GuiClient extends DecorateClient, TitleBarClient {
   prepend(selector: string, tree: VNode, ruleId?: string): () => void;
   append(selector: string, tree: VNode, ruleId?: string): () => void;
   replaceChildren(selector: string, tree: VNode, ruleId?: string): () => void;
@@ -563,7 +564,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   const applyIconRef = (
     icon: string | number | null | undefined,
     isActiveSlot: boolean,
-    target: ChatbarButtonSpec,
+    target: Pick<
+      ChatbarButtonSpec,
+      "icon_id" | "active_icon_id" | "svg_asset_path" | "active_svg_asset_path"
+    >,
   ) => {
     if (icon === undefined) return;
     if (icon === null) {
@@ -615,6 +619,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const gui: GuiClient = {
+    ...createTitleBar(() => resolveHost().gui, {
+      pluginId: pluginIdOf,
+      bindClick: (onClick) => bindClick(resolveHost(), onClick),
+      setIcon: applyIconRef,
+    }),
     ...createDecorate({
       raw: () => resolveHost().gui!,
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
@@ -936,7 +945,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
-    account: createAccount(() => resolveHost().account),
+    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
     media: createMedia(() => resolveHost().media),
     messages: {
       ...createOutgoing(() => resolveHost().messages),

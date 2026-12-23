@@ -14,7 +14,7 @@ use crate::proto::{
 use crate::store::{ShadowStoreReader, Snowflake};
 use crate::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, ModalSpec, PluginSettingsSectionSpec,
-    SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef,
+    SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef, TitleBarButtonSpec,
 };
 
 #[derive(Debug, Error)]
@@ -178,6 +178,15 @@ pub trait SlotCommitSink: Send + Sync {
         Ok(())
     }
     fn clear_plugin_chatbar_buttons(&self, _plugin_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn upsert_title_bar_button(&self, _button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, _plugin_id: &str, _button_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, _plugin_id: &str) -> Result<(), BridgeError> {
         Ok(())
     }
     fn add_context_menu_item(&self, _item: ContextMenuItemSpec) -> Result<(), BridgeError> {
