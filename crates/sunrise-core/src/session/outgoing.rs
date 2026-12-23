@@ -155,7 +155,7 @@ impl SunriseCoreSession {
             return;
         };
         let session = self.outgoing.session.get().cloned().unwrap_or_default();
-        let notice = unsent(&state.message, "The text changed in the meantime");
+        let notice = unsent(&state.message, "The text or the chat changed in the meantime");
         finish_command(&state.message, AfterCommand::Send(state.content), move || {
             if let Some(session) = session.upgrade() {
                 session.show_unsent(&state.asked, notice);
@@ -242,8 +242,8 @@ mod tests {
     }
 
     /// Nobody typed these messages, so Discord cannot be asked to send them, and says so.
-    const RELEASED: &str = "The text changed in the meantime. Your message was not sent and is \
-                            still in the message box.";
+    const RELEASED: &str = "The text or the chat changed in the meantime. Your message was not \
+                            sent and is still in the message box.";
 
     #[test]
     fn plugins_change_a_message_one_after_the_other() {
