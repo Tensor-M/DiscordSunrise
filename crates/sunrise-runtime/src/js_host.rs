@@ -1070,6 +1070,7 @@ export const jsxDEV = jsx;
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
+        let _click = account::ClickPass::new(plugin_id, event);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
