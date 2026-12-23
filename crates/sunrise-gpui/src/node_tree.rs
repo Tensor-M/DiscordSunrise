@@ -243,6 +243,16 @@ pub fn install_profile_name_orig_ptr(which: usize, orig: *mut c_void) {
     ORIG_PROFILE_NAME[which].store(orig, Ordering::Release);
 }
 
+/// Whose profile it is, or 0.
+pub(crate) unsafe fn user_of_profile(profile: *const u8) -> u64 {
+    let offset = PROFILE_USER_OFFSET.load(Ordering::Acquire);
+    if offset != 0 && is_plausible_ptr(profile as usize) {
+        unsafe { read_at(profile as usize, offset) }
+    } else {
+        0
+    }
+}
+
 pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     profile: *const u8,
     app: *mut c_void,
@@ -253,13 +263,8 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     if orig.is_null() {
         return std::ptr::null_mut();
     }
-    let offset = PROFILE_USER_OFFSET.load(Ordering::Acquire);
     // Discord takes the profile apart, so this has to be read before.
-    let user: u64 = if offset != 0 && is_plausible_ptr(profile as usize) {
-        unsafe { read_at(profile as usize, offset) }
-    } else {
-        0
-    };
+    let user = unsafe { user_of_profile(profile) };
     let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
     let node = unsafe { orig(profile, app, tag, badges) };
     if user != 0 && !node.is_null() {

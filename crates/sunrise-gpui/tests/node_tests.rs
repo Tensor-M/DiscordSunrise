@@ -7,9 +7,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use sunrise_abi::*;
 use sunrise_gpui::avatar_dots::{
-    can_replace_dots, install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr,
-    install_node_avatar_orig_ptr, install_person_picture, sunrise_gpui_avatar_detour, sunrise_native_avatar_detour,
-    sunrise_node_avatar_detour,
+    AvatarCounts, avatar_counts, avatars_of_strangers, can_replace_dots,
+    install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr, install_node_avatar_orig_ptr,
+    install_panel_avatar_orig_ptr, install_person_picture, install_profile_avatar_orig_ptr,
+    sunrise_gpui_avatar_detour, sunrise_native_avatar_detour, sunrise_node_avatar_detour,
+    sunrise_panel_avatar_detour, sunrise_profile_avatar_detour,
 };
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
@@ -959,18 +961,21 @@ impl Avatar {
         unsafe {
             if !is_gpui {
                 write_text(avatar.at(layout.picture), picture);
+            } else if let Some(shown) = picture.strip_prefix(PLAYER) {
+                word(avatar.at(0), GPUI_AVATAR_PLAYER).write(player(shown) as u64);
             } else if let Some(person) = picture.strip_prefix(PERSON_PICTURE) {
-                let loader = Box::leak(Box::new([0_u64; PERSON_PICTURE_SIZE / 8]));
-                loader[PERSON_PICTURE_USER / 8] = person.parse().unwrap();
-                let table = &raw const PICTURE_TABLE as u64;
-                let picture = [PICTURE_TO_LOAD as u64, loader.as_ptr() as u64, table];
-                (avatar.at(layout.picture) as *mut [u64; 3]).write(picture);
+                (avatar.at(layout.picture) as *mut [u64; 3]).write(person_picture(person));
             }
             match (is_gpui, name.strip_prefix("dm-avatar-")) {
                 (true, Some(number)) => {
                     avatar.at(layout.name).write(5);
                     word(avatar.at(layout.name), 8).write(number.parse().unwrap());
                     write_text(avatar.at(layout.name + 16), "dm-avatar");
+                }
+                (true, None) if name == "user-panel-avatar" => {
+                    avatar.at(layout.name).write(0xFF);
+                    avatar.at(GPUI_AVATAR_OTHER_NAME).write(2);
+                    write_text(avatar.at(GPUI_AVATAR_OTHER_NAME + 8), name);
                 }
                 (true, None) => {
                     avatar.at(layout.name).write(2);
@@ -1058,7 +1063,7 @@ impl Discord {
         install_gpui_avatar_orig_ptr(mock_gpui_avatar as *mut c_void);
         install_native_avatar_orig_ptr(mock_native_avatar as *mut c_void);
         install_node_avatar_orig_ptr(mock_node_avatar as *mut c_void);
-        install_person_picture(&raw const PICTURE_TABLE as usize);
+        install_person_picture(DROP_PICTURE);
         *IS_NATIVE.lock() = true;
         self.host.clear_recorded_texts();
         self.host.clear_recorded_svgs();
@@ -1088,7 +1093,46 @@ const PICTURE: &str = "https://cdn.example/avatars/200000000000000002/abc.webp?s
 const NO_PICTURE: &str = "https://cdn.example/embed/avatars/2.png";
 /// GPUI gets a picture that knows whom it shows, and no address.
 const PERSON_PICTURE: &str = "person:";
-static PICTURE_TABLE: [u64; 6] = [0; 6];
+/// Something in GPUI that shows a picture, also one that moves.
+const PLAYER: &str = "player:";
+/// Where the function is that drops the picture of a person. Nobody calls it here.
+const DROP_PICTURE: usize = 0x7_0000;
+const PICTURE_TABLE_SIZE: u64 = PERSON_PICTURE_SIZE as u64 - 0x10;
+/// Pictures that move have a table of their own.
+static PICTURE_TABLES: [[u64; 3]; 2] = [
+    [DROP_PICTURE as u64, PICTURE_TABLE_SIZE, 8],
+    [DROP_PICTURE as u64, PICTURE_TABLE_SIZE, 8],
+];
+static OTHER_TABLES: [[u64; 3]; 2] = [
+    [DROP_PICTURE as u64 + 8, PICTURE_TABLE_SIZE, 8],
+    [DROP_PICTURE as u64, PICTURE_TABLE_SIZE + 8, 8],
+];
+
+fn person_picture(person: &str) -> [u64; 3] {
+    let (table, person) = match person.split_once('/') {
+        Some(("moving", person)) => (&PICTURE_TABLES[1], person),
+        Some(("other", person)) => (&OTHER_TABLES[0], person),
+        Some((_, person)) => (&OTHER_TABLES[1], person),
+        None => (&PICTURE_TABLES[0], person),
+    };
+    let loader = Box::leak(Box::new([0_u64; PERSON_PICTURE_SIZE / 8]));
+    loader[PERSON_PICTURE_USER / 8] = person.parse().unwrap();
+    [PICTURE_TO_LOAD as u64, loader.as_ptr() as u64, table as *const _ as u64]
+}
+
+fn player(shown: &str) -> *mut u64 {
+    let player = Box::leak(Box::new([0_u64; 17])).as_mut_ptr();
+    let content = unsafe { player.add(PLAYER_CONTENT / 8) };
+    unsafe {
+        if let Some(person) = shown.strip_prefix(PERSON_PICTURE) {
+            (content as *mut [u64; 3]).write(person_picture(person));
+        } else {
+            content.write(PLAYER_HAS_ADDRESS as u64);
+            write_text(content.add(1) as *mut u8, shown);
+        }
+    }
+    player
+}
 
 fn picture_for(layout: AvatarLayout) -> String {
     if layout == GPUI_AVATAR { format!("{PERSON_PICTURE}{PERSON}") } else { PICTURE.to_owned() }
@@ -1160,9 +1204,155 @@ fn people_without_a_picture_are_known_by_the_name_of_their_avatar() {
     let member = asked(NODE_AVATAR, "member-avatar-200000000000000002");
     assert_eq!(member, [format!("[\"{PERSON}\"]")]);
     assert_eq!(asked(GPUI_AVATAR, "dm-avatar-300000000000000003"), ["[\"300000000000000003\"]"]);
-    assert_eq!(asked(NODE_AVATAR, "user-panel-avatar"), ["[\"100000000000000001\"]"]);
+    for layout in [NODE_AVATAR, GPUI_AVATAR] {
+        assert_eq!(asked(layout, "user-panel-avatar"), ["[\"100000000000000001\"]"]);
+    }
     assert!(asked(NODE_AVATAR, "dm-header-avatar").is_empty());
     assert!(asked(GPUI_AVATAR, "friend-avatar").is_empty());
+}
+
+#[test]
+fn people_are_known_by_every_kind_of_picture() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    decorate("avatar-status-");
+    let asked = |picture: &str| {
+        global_decorations().refresh(PLUGIN, 7, None);
+        discord.avatar(&mut Avatar::new(GPUI_AVATAR, picture, "friend-avatar"));
+        questions()
+    };
+    for known in [
+        format!("{PERSON_PICTURE}{PERSON}"),
+        format!("{PERSON_PICTURE}moving/{PERSON}"),
+        format!("{PLAYER}{PICTURE}"),
+        format!("{PLAYER}{PERSON_PICTURE}{PERSON}"),
+    ] {
+        assert_eq!(asked(&known), [format!("[\"{PERSON}\"]")], "{known}");
+    }
+    for unknown in [
+        format!("{PERSON_PICTURE}other/{PERSON}"),
+        format!("{PERSON_PICTURE}larger/{PERSON}"),
+        format!("{PLAYER}{NO_PICTURE}"),
+    ] {
+        assert!(asked(&unknown).is_empty(), "{unknown}");
+    }
+}
+
+static PANEL_PLAYER: Mutex<usize> = Mutex::new(0);
+
+unsafe extern "C" fn mock_panel_avatar(
+    out: *mut u8,
+    _: Snowflake,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    last: usize,
+) -> *mut c_void {
+    assert_eq!(last, 13, "Discord gets everything that it handed over");
+    unsafe { word(out, GPUI_AVATAR_PLAYER).write(*PANEL_PLAYER.lock() as u64) };
+    out as *mut c_void
+}
+
+#[test]
+fn the_profile_next_to_a_direct_message_knows_people_without_a_picture() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    install_panel_avatar_orig_ptr(mock_panel_avatar as *mut c_void);
+    decorate("avatar-status-");
+    *PANEL_PLAYER.lock() = player(NO_PICTURE) as usize;
+    let mut avatar = Avatar::new(GPUI_AVATAR, "", "profile-avatar-face");
+    unsafe {
+        let out = avatar.at(0);
+        sunrise_panel_avatar_detour(out, PERSON, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+    }
+    discord.avatar(&mut avatar);
+    assert_eq!(questions(), [format!("[\"{PERSON}\"]")]);
+
+    discord.engine.on_frame_end();
+    global_decorations().refresh(PLUGIN, 7, None);
+    discord.avatar(&mut avatar);
+    assert!(questions().is_empty(), "something else can be there after the frame");
+}
+
+unsafe extern "C" fn mock_profile_avatar(
+    _: *const u8,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    last: usize,
+) -> *mut c_void {
+    assert_eq!(last, 7, "Discord gets everything that it handed over");
+    std::ptr::null_mut()
+}
+
+#[test]
+fn an_opened_profile_knows_people_without_a_picture() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    install_profile_avatar_orig_ptr(0, mock_profile_avatar as *mut c_void);
+    install_profile_avatar_orig_ptr(1, mock_profile_avatar as *mut c_void);
+    decorate("avatar-status-");
+    let open = |person: Snowflake| {
+        let mut profile = [0_u64; PROFILE_USER / 8 + 1];
+        profile[PROFILE_USER / 8] = person;
+        let at = profile.as_ptr() as *const u8;
+        unsafe {
+            sunrise_profile_avatar_detour::<0>(at, 2, 3, 4, 5, 6, 7);
+            sunrise_profile_avatar_detour::<1>(at, 2, 3, 4, 5, 6, 7);
+        }
+    };
+    let asked = |picture: u64| {
+        global_decorations().refresh(PLUGIN, 7, None);
+        let address = format!("https://cdn.example/embed/avatars/{picture}.png");
+        discord.avatar(&mut Avatar::new(NODE_AVATAR, &address, "profile-card-avatar-face"));
+        questions()
+    };
+    let picture_of = |person: Snowflake| (person >> 22) % 6;
+    let other = PERSON + (1 << 22);
+    let third = PERSON + (2 << 22);
+    open(PERSON);
+    open(other);
+    assert_eq!(asked(picture_of(other)), [format!("[\"{other}\"]")]);
+    assert_eq!(asked(picture_of(PERSON)), [format!("[\"{PERSON}\"]")]);
+    assert!(asked(picture_of(third)).is_empty(), "nobody with this picture was opened");
+}
+
+#[test]
+fn the_status_says_how_far_avatars_get() {
+    let (_guard, discord) = discord();
+    discord.draws_avatars();
+    let counts = || {
+        let AvatarCounts { function, avatars, dots, people, drawn } = avatar_counts().remove(0);
+        assert_eq!(function, "avatar_gpui");
+        [avatars, dots, people, drawn]
+    };
+    let before = counts();
+    let new = || {
+        let now = counts();
+        [0, 1, 2, 3].map(|at| now[at] - before[at])
+    };
+    let avatar = |picture: &str| Avatar::new(GPUI_AVATAR, picture, "some-avatar-300000000000003");
+    discord.avatar(&mut avatar(""));
+    assert_eq!(new(), [0; 4], "nothing is counted as long as no plugin replaces dots");
+    decorate("avatar-status-");
+    discord.avatar(&mut avatar(&picture_for(GPUI_AVATAR)).set(GPUI_AVATAR.status, OFFLINE));
+    assert_eq!(new(), [1, 0, 0, 0]);
+    discord.avatar(&mut Avatar::new(GPUI_AVATAR, "", "stranger-1234-avatar"));
+    assert_eq!(new(), [2, 1, 0, 0]);
+    assert_eq!(avatars_of_strangers().get("stranger-#-avatar"), Some(&1));
+    discord.avatar(&mut avatar(&picture_for(GPUI_AVATAR)));
+    answer(PERSON, Some("online"));
+    discord.avatar(&mut avatar(&picture_for(GPUI_AVATAR)));
+    assert_eq!(new(), [4, 3, 2, 1]);
 }
 
 #[test]

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use sunrise_abi::BootPhase;
+use sunrise_gpui::avatar_dots::{avatar_counts, avatars_of_strangers, can_replace_dots};
 use sunrise_gpui::animations::request_animation_frame_pace;
 use sunrise_gpui::assets::asset_intercept_hits;
 use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
@@ -490,6 +491,26 @@ fn build_status_response(
             "drawings": drawings,
             "ns_per_drawing": ns_per_drawing,
             "decorators": decorators,
+        }),
+    );
+    let counts: Vec<Value> = avatar_counts()
+        .into_iter()
+        .map(|count| {
+            json!({
+                "function": count.function,
+                "avatars": count.avatars,
+                "with_a_dot": count.dots,
+                "person_known": count.people,
+                "drawn": count.drawn,
+            })
+        })
+        .collect();
+    data.insert(
+        "avatar_dots".to_owned(),
+        json!({
+            "can_replace": can_replace_dots(),
+            "counts": counts,
+            "person_unknown": avatars_of_strangers(),
         }),
     );
     data.insert("chatbar_splices".to_owned(), json!(chatbar_splice_count()));

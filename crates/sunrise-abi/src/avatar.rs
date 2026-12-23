@@ -32,9 +32,9 @@ pub const NODE_AVATAR: AvatarLayout = AvatarLayout {
     dot_color: 0x80,
 };
 
-/// Avatars in GPUI.
+/// Avatars in GPUI. The picture is not an address here but a [`PICTURE_TO_LOAD`].
 pub const GPUI_AVATAR: AvatarLayout = AvatarLayout {
-    picture: 0x20,
+    picture: 0x00,
     name: 0x70,
     size: 0x17B,
     status: 0x17A,
@@ -44,6 +44,15 @@ pub const GPUI_AVATAR: AvatarLayout = AvatarLayout {
     has_dot_color: 0x68,
     dot_color: 0x6C,
 };
+
+pub const GPUI_AVATAR_SIZE: usize = 0x180;
+/// Some avatars have their name here instead.
+pub const GPUI_AVATAR_OTHER_NAME: usize = 0x98;
+/// Instead of a picture, an avatar in GPUI can have a player that also shows animated ones.
+pub const GPUI_AVATAR_PLAYER: usize = 0x108;
+/// What the player shows: either the address of a picture, or a picture like the ones above.
+pub const PLAYER_CONTENT: usize = 0x10;
+pub const PLAYER_HAS_ADDRESS: usize = 5;
 
 /// The picture of a person that still has to be loaded: how GPUI marks it, how large it is, and
 /// where the ID of the person is in it.
