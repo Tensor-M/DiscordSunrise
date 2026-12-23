@@ -472,6 +472,13 @@ fn build_status_response(
     data.insert("gpui_app_refresh_count".to_owned(), json!(gpui_app_refresh_count()));
     let ((nodes, ns_per_node), (drawings, ns_per_drawing)) =
         (node_cost(), global_decorations().cost());
+    let decorators: Vec<Value> = global_decorations()
+        .overview()
+        .into_iter()
+        .map(|(plugin_id, prefix, seen, drawn)| {
+            json!({ "plugin_id": plugin_id, "prefix": prefix, "seen": seen, "drawn": drawn })
+        })
+        .collect();
     data.insert(
         "drawing_on_nodes".to_owned(),
         json!({
@@ -480,6 +487,7 @@ fn build_status_response(
             "ns_per_node": ns_per_node,
             "drawings": drawings,
             "ns_per_drawing": ns_per_drawing,
+            "decorators": decorators,
         }),
     );
     data.insert("chatbar_splices".to_owned(), json!(chatbar_splice_count()));

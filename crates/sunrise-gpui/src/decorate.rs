@@ -255,6 +255,18 @@ impl Decorations {
         (drawn, self.drawn_nanos.load(Ordering::Relaxed) / drawn.max(1))
     }
 
+    /// For each decorator: what it is for, how many names of that kind were on screen, and on how
+    /// many of them the plugin draws something. Tells apart why something is not there.
+    pub fn overview(&self) -> Vec<(String, String, usize, usize)> {
+        let state = self.state.lock();
+        let decorators = state.decorators.iter().map(|decorator| {
+            let DecoratorSpec { plugin_id, prefix, .. } = &decorator.spec;
+            let drawn = decorator.entries.values().filter(|entry| !entry.look.is_empty());
+            (plugin_id.clone(), prefix.clone(), decorator.entries.len(), drawn.count())
+        });
+        decorators.collect()
+    }
+
     pub fn add(&self, decorator: DecoratorSpec) {
         self.filter.add(&decorator.prefix, false);
         self.is_active.store(true, Ordering::Release);
