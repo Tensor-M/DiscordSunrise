@@ -1871,7 +1871,21 @@ impl SunriseCoreSession {
                 }
             }
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
+            UiJob::PluginTimers => self.run_plugin_timers(),
         }
+    }
+
+    fn run_plugin_timers(&self) {
+        let host = self.runtime.js_host();
+        for (plugin_id, timer_id) in host.due_timers(Instant::now()) {
+            let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
+                host.run_timer(&plugin_id, timer_id);
+            });
+            if has_changed {
+                self.refresh_plugin_settings_shown(&plugin_id);
+            }
+        }
+        host.ring_timer_alarm();
     }
 
     /// Does `job` in the background, or right away if there is no UI to keep responsive.
@@ -2063,6 +2077,9 @@ impl SunriseCoreSession {
                     tracing::warn!(error = %err, "UI work will run on the UI thread");
                 }
             }
+        }
+        if let Some(worker) = self.ui_worker.get() {
+            self.runtime.js_host().set_timer_alarm(worker.timer_alarm());
         }
         let weak = Arc::downgrade(self);
         register_native_settings_action_callback(move |action| {
