@@ -24,6 +24,7 @@ use crate::storage::{atomic_write_file, validate_segment};
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
 pub const INSTALLED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ADDRESSES: usize = 5;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_SUNRISE_VERSION: &str = "0.1.0";
 /// The catalog that GitHub Actions builds from the plugins on the main branch.
@@ -269,12 +270,30 @@ struct Catalog {
     source: MarketplaceSource,
 }
 
+enum Reply {
+    Body(Vec<u8>),
+    Moved(String),
+}
+
 struct ParsedUrl {
     scheme: String,
     host: String,
     port: u16,
     path_and_query: String,
     is_https: bool,
+}
+
+pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(MarketplaceClient::http_get_bytes(
+        url.to_owned(),
+        default_tls_config()?,
+        max_bytes,
+        timeout,
+        true,
+    ))
 }
 
 pub struct MarketplaceClient {
@@ -722,12 +741,29 @@ impl MarketplaceClient {
     }
 
     async fn http_get_bytes(
-        url: String,
+        mut url: String,
         tls_config: Arc<rustls::ClientConfig>,
         max_bytes: usize,
         timeout_dur: Duration,
         allow_loopback_http: bool,
     ) -> Result<Vec<u8>, DataError> {
+        for _ in 0..MAX_ADDRESSES {
+            let tls = tls_config.clone();
+            match Self::http_get_once(url, tls, max_bytes, timeout_dur, allow_loopback_http).await? {
+                Reply::Body(bytes) => return Ok(bytes),
+                Reply::Moved(next) => url = next,
+            }
+        }
+        Err(DataError::Proxy(format!("too many redirects, last to {url}")))
+    }
+
+    async fn http_get_once(
+        url: String,
+        tls_config: Arc<rustls::ClientConfig>,
+        max_bytes: usize,
+        timeout_dur: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<Reply, DataError> {
         let parsed = parse_remote_url(&url, allow_loopback_http)?;
         let fetch_fut = async move {
             let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
@@ -783,6 +819,21 @@ impl MarketplaceClient {
                 .map_err(|err| DataError::Proxy(err.to_string()))?;
 
             let status = resp.status();
+            let moved_to = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|location| location.to_str().ok());
+            if let Some(location) = moved_to.filter(|_| status.is_redirection()) {
+                conn_handle.abort();
+                let next = match location.strip_prefix('/') {
+                    Some(path) => {
+                        let (scheme, host, port) = (parsed.scheme, parsed.host, parsed.port);
+                        format!("{scheme}://{host}:{port}/{path}")
+                    }
+                    None => location.to_owned(),
+                };
+                return Ok(Reply::Moved(next));
+            }
             if !status.is_success() {
                 conn_handle.abort();
                 return Err(DataError::Proxy(format!(
@@ -822,7 +873,7 @@ impl MarketplaceClient {
                 }
             }
             conn_handle.abort();
-            Ok(out)
+            Ok(Reply::Body(out))
         };
 
         tokio::time::timeout(timeout_dur, fetch_fut)

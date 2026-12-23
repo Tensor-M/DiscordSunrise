@@ -8,6 +8,7 @@ members = [
     "crates/sunrise-data",
     "crates/sunrise-runtime",
     "crates/sunrise-launcher",
+    "crates/sunrise-app",
     "crates/sunrise-core",
 ]
 
@@ -23,6 +24,7 @@ sunrise-gpui = { path = "crates/sunrise-gpui" }
 sunrise-css = { path = "crates/sunrise-css" }
 sunrise-data = { path = "crates/sunrise-data" }
 sunrise-runtime = { path = "crates/sunrise-runtime" }
+sunrise-launcher = { path = "crates/sunrise-launcher" }
 
 bitflags = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -91,6 +93,10 @@ windows = { version = "0.58", features = [
 ] }
 windows-core = "0.58"
 webview2-com = "0.33"
+winresource = "0.1"
+
+gpui = { version = "0.3", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "0.3", default-features = false }
 
 egui = { version = "0.30", default-features = false, features = ["default_fonts"] }
 epaint = "0.30"

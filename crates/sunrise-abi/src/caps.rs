@@ -41,6 +41,7 @@ bitflags! {
         const MANA_ICON           = 1 << 38;
         const CHAT_COMMANDS       = 1 << 39;
         const COMMAND_LIST        = 1 << 40;
+        const TITLE_BAR_UPDATE    = 1 << 41;
     }
 }
 
@@ -89,6 +90,7 @@ impl SunriseCaps {
             | Self::MANA_ICON
             | Self::CHAT_COMMANDS
             | Self::COMMAND_LIST
+            | Self::TITLE_BAR_UPDATE
     }
 
     pub fn all_verified() -> Self {

@@ -1,9 +1,17 @@
 pub mod cli;
+pub mod commands;
+pub mod discord;
 pub mod error;
 pub mod injector;
 pub mod job;
+pub mod launch;
+pub mod links;
 pub mod phoenix_locator;
 pub mod privacy;
+pub mod registry;
 pub mod sandbox;
+pub mod setup;
+pub mod shortcut;
+pub mod updates;
 pub mod verify;
 pub mod watchdog;

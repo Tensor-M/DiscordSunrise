@@ -22,7 +22,7 @@ static LEYLINE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 use crate::error::GpuiError;
 use crate::seams::{
     INTERACTIVITY_STYLE_PTR_OFFSET, MAX_STYLE_REFINEMENT_SIZE, ManaThemeTokens,
-    STYLE_REFINEMENT_SIZE, StyleExtraPatch, StyleRefinementPatcher,
+    STYLE_REFINEMENT_SIZE, StyleExtraPatch, StyleRefinementPatcher, encode_gpui_length,
 };
 use crate::settings_shell::{
     PhoenixSharedString24, intern_static_str, make_element_id_name_40,
@@ -656,10 +656,10 @@ pub trait PhoenixHostOps: Send + Sync {
     fn gpui_svg_into_any(
         &self,
         asset_path: &str,
-        size_px: f32,
+        size: LengthValue,
         hsla: [f32; 4],
     ) -> Option<PhoenixAnyElement> {
-        let _ = (asset_path, size_px, hsla);
+        let _ = (asset_path, size, hsla);
         None
     }
     /// Sets the shadows of a new div that has none yet.
@@ -1053,7 +1053,7 @@ impl PhoenixHostOps for LivePhoenixHostOps {
     fn gpui_svg_into_any(
         &self,
         asset_path: &str,
-        size_px: f32,
+        size: LengthValue,
         hsla: [f32; 4],
     ) -> Option<PhoenixAnyElement> {
         let (Some(svg_new), Some(svg_into_any)) = (
@@ -1075,7 +1075,7 @@ impl PhoenixHostOps for LivePhoenixHostOps {
             );
             let style_ptr = *(buf.0.as_ptr().add(SVG_STYLE_PTR_OFFSET) as *const *mut u8);
             if (style_ptr as usize) >= 0x10000 {
-                let len_bits = (size_px.to_bits() as u64) << 32;
+                let len_bits = encode_gpui_length(size);
                 *(style_ptr.add(STYLE_WIDTH_OFFSET) as *mut u64) = len_bits;
                 *(style_ptr.add(STYLE_HEIGHT_OFFSET) as *mut u64) = len_bits;
                 style_set_margin(style_ptr, 0.0, 0.0, 0.0, 0.0);
@@ -1286,7 +1286,7 @@ pub struct SimulatedPhoenixHostOps {
     div_children_offset: usize,
     simulate_tier_a: AtomicBool,
     released_count: AtomicUsize,
-    recorded_svgs: RwLock<Vec<(String, f32, [f32; 4])>>,
+    recorded_svgs: RwLock<Vec<(String, LengthValue, [f32; 4])>>,
     recorded_mana_icons: RwLock<Vec<(String, u16, f32, bool)>>,
     recorded_texts: RwLock<Vec<String>>,
     recorded_ids: RwLock<Vec<String>>,
@@ -1349,7 +1349,7 @@ impl SimulatedPhoenixHostOps {
         self.div_vtable_sentinel.load(Ordering::Relaxed)
     }
 
-    pub fn recorded_svgs(&self) -> Vec<(String, f32, [f32; 4])> {
+    pub fn recorded_svgs(&self) -> Vec<(String, LengthValue, [f32; 4])> {
         self.recorded_svgs.read().clone()
     }
 
@@ -1477,12 +1477,12 @@ impl PhoenixHostOps for SimulatedPhoenixHostOps {
     fn gpui_svg_into_any(
         &self,
         asset_path: &str,
-        size_px: f32,
+        size: LengthValue,
         hsla: [f32; 4],
     ) -> Option<PhoenixAnyElement> {
         self.recorded_svgs
             .write()
-            .push((asset_path.to_owned(), size_px, hsla));
+            .push((asset_path.to_owned(), size, hsla));
         let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
         self.gpui_div_new(&mut div_buf);
         Some(self.gpui_div_into_any(&mut div_buf))

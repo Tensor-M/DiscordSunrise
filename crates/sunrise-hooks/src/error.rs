@@ -14,6 +14,8 @@ pub enum HooksError {
     Cache(String),
     #[error("manifest verification failed: {0}")]
     ManifestVerification(String),
+    #[error("update failed: {0}")]
+    Update(String),
     #[error("anchor resolution failed: {0}")]
     Resolver(String),
     #[error("style recovery failed: {0}")]

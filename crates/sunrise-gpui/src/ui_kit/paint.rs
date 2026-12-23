@@ -1013,7 +1013,7 @@ impl Emitter<'_> {
                     .unwrap_or(self.tokens.interactive_hover);
                 if let Some(svg) = self
                     .host
-                    .gpui_svg_into_any(path, *size, srgba_to_hsla(rgba))
+                    .gpui_svg_into_any(path, LengthValue::Px(*size), srgba_to_hsla(rgba))
                 {
                     div.push_child(svg)?;
                 }

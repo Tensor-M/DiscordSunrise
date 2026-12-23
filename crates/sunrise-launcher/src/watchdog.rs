@@ -31,6 +31,8 @@ pub struct QuarantineStore {
     pub consecutive_failures: u32,
     pub last_stage: BootStage,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub made_for: String,
 }
 
 impl Default for QuarantineStore {
@@ -40,8 +42,26 @@ impl Default for QuarantineStore {
             consecutive_failures: 0,
             last_stage: BootStage::NormalBoot,
             updated_at_ms: 0,
+            made_for: String::new(),
         }
     }
+}
+
+pub fn changed_ms(path: &Path) -> u64 {
+    path.metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn build_key(exe: &Path, dll: Option<&Path>) -> String {
+    let stamp = |path: &Path| {
+        let size = path.metadata().map(|meta| meta.len()).unwrap_or(0);
+        format!("{size}-{}", changed_ms(path))
+    };
+    format!("{}/{}", stamp(exe), dll.map(stamp).unwrap_or_default())
 }
 
 impl QuarantineStore {
@@ -239,6 +259,15 @@ pub struct LaunchOutcome {
     pub quarantined_hooks: Vec<String>,
 }
 
+pub fn find_late_crash(boot_state_path: &Path) -> Option<String> {
+    let state = BootState::from_bytes(&std::fs::read(boot_state_path).ok()?)?;
+    let hook = state.fault_hook_str();
+    if state.boot_phase() != BootPhase::Crashed || hook.is_empty() {
+        return None;
+    }
+    Some(hook.to_owned())
+}
+
 pub fn run_watched_launch(
     base_req: &SpawnRequest,
     boot_state_path: &Path,
@@ -246,6 +275,17 @@ pub fn run_watched_launch(
     config: &WatchdogConfig,
 ) -> Result<LaunchOutcome, LauncherError> {
     let mut store = QuarantineStore::load(quarantine_path);
+    let made_for = build_key(&base_req.exe_path, base_req.dll_path.as_deref());
+    if store.made_for != made_for {
+        store = QuarantineStore {
+            made_for,
+            ..Default::default()
+        };
+    } else if let Some(hook) = find_late_crash(boot_state_path) {
+        tracing::warn!(%hook, "turning off a feature that crashed last time");
+        store.record_quarantine(&hook);
+        let _ = store.save_atomic(quarantine_path);
+    }
     let mut stage = if config.force_safe_mode || is_shift_key_down() {
         BootStage::VanillaFallback
     } else {

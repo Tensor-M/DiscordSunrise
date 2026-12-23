@@ -22,6 +22,9 @@ use sunrise_abi::{
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
+    RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
+    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -156,6 +159,8 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"leyline::tooltip_view::Tooltip",
     b"mana_gpui::components::icon::IconArt",
     b"TOAST_IMAGE_SAVED",
+    b"title-bar-update-bounce",
+    b"UPDATE_DOWNLOADED",
 ];
 
 const TAG_STR_BASE: u16 = 0;
@@ -213,6 +218,8 @@ const STR_VE_SPINNER: u16 = TAG_STR_BASE + 48;
 const STR_VE_TOOLTIP: u16 = TAG_STR_BASE + 49;
 const STR_VE_MANA_ICON: u16 = TAG_STR_BASE + 50;
 const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 51;
+const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 52;
+const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -898,6 +905,27 @@ pub fn resolve_binary_with_report(
         }
     }
 
+    if let Some(title_bar) = solve_title_bar(&pe, &xrefs_by_tag) {
+        for (key, rva) in [
+            (RVA_TITLE_BAR, title_bar.render),
+            (RVA_TITLE_BAR_BUTTON, title_bar.button),
+            (RVA_TITLE_BAR_UPDATE_STATE, title_bar.update_state),
+            (RVA_CLICKABLE_OCCLUDE, title_bar.occlude),
+            (RVA_CLICKABLE_INTO_ANY, title_bar.into_any),
+            (RVA_CLICKABLE_PUSH_CHILD, title_bar.push_child),
+        ] {
+            table.rvas.insert(key.to_owned(), rva as u64);
+        }
+        for (key, off) in [
+            (OFF_CLICKABLE_SIZE, title_bar.clickable_size),
+            (OFF_CLICKABLE_ON_CLICK, title_bar.on_click_off),
+            (OFF_CLICKABLE_NO_DRAG, title_bar.no_drag_off),
+            (OFF_TITLE_BAR_UPDATE_ICON, title_bar.update_icon),
+        ] {
+            table.struct_offsets.insert(key.to_owned(), off);
+        }
+    }
+
     if let Some(commands) = find_command_table(&pe) {
         if let Some(rva) = solve_command_list(&pe, commands) {
             table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
@@ -1304,6 +1332,9 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         if table.rva(RVA_COMMAND_LIST).is_some() {
             caps |= SunriseCaps::COMMAND_LIST;
         }
+    }
+    if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+        caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
     caps
 }
@@ -4441,6 +4472,196 @@ fn solve_window_content_mask(text: &[u8]) -> Option<usize> {
         }
     }
     found
+}
+
+const CLICKABLE_TYPE: &[u8] = b"mana_gpui::components::clickable::Clickable";
+const MAX_CLICKABLE_SIZE: usize = 0x800;
+
+struct TitleBarLocators {
+    render: u32,
+    button: u32,
+    update_state: u32,
+    occlude: u32,
+    into_any: u32,
+    push_child: u32,
+    clickable_size: usize,
+    on_click_off: usize,
+    no_drag_off: usize,
+    update_icon: usize,
+}
+
+fn solve_title_bar(
+    pe: &PeImage,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+) -> Option<TitleBarLocators> {
+    let render = funcs_for_tag(pe, xrefs, STR_UPDATE_BOUNCE);
+    let &[render] = render.as_slice() else {
+        return None;
+    };
+    let f = pe.find_function(render)?;
+    let site_in = |tag: u16| {
+        let sites = xrefs.get(&tag)?.iter().map(|xref| xref.site_rva);
+        sites.filter(|site| (f.begin_rva..f.end_rva).contains(site)).min()
+    };
+    let update_state = solve_update_state(pe, f, site_in(STR_UPDATE_BOUNCE)?)?;
+    let ready = read_ready_button(pe, f, site_in(STR_UPDATE_DOWNLOADED)?)?;
+    let &[button, occlude, _, .., on_click, into_any] = ready.calls.as_slice() else {
+        return None;
+    };
+    if !fn_rdata_starts_with(pe, pe.find_function(into_any)?, CLICKABLE_TYPE) {
+        return None;
+    }
+    let size = ready.clickable_size;
+    let on_click_off = stored_pointer_pair(pe, on_click, size)?;
+    let push_child = solve_clickable_push_child(pe, button, size)?;
+    (ready.no_drag_off < size).then_some(TitleBarLocators {
+        render,
+        button,
+        update_state,
+        occlude,
+        into_any,
+        push_child,
+        clickable_size: size,
+        on_click_off,
+        no_drag_off: ready.no_drag_off,
+        update_icon: ready.icon,
+    })
+}
+
+fn solve_update_state(pe: &PeImage, f: RuntimeFunction, before: u32) -> Option<u32> {
+    let code = pe.slice_rva(f.begin_rva, (before - f.begin_rva) as usize)?;
+    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
+    let mut called = None;
+    let mut since_call = 0;
+    let mut found = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        since_call += 1;
+        if instr.mnemonic() == Mnemonic::Call && instr.op0_kind() == OpKind::NearBranch64 {
+            called = Some(instr.near_branch64() as u32);
+            since_call = 0;
+        } else if instr.mnemonic() == Mnemonic::Cmp
+            && instr.op0_register() == Register::AL
+            && instr.op1_kind() == OpKind::Immediate8
+            && instr.immediate(1) == 0xFF
+            && since_call <= 3
+        {
+            found = called;
+        }
+    }
+    found
+}
+
+const BUTTON_ARGS_ON_STACK: &[u64] = &[0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x58, 0x60, 0x70];
+const BUTTON_FIXED_ARGS: &[(u64, u32)] = &[(0x38, 1), (0x48, 0), (0x60, 2)];
+
+struct ReadyButton {
+    calls: Vec<u32>,
+    icon: usize,
+    clickable_size: usize,
+    no_drag_off: usize,
+}
+
+fn read_ready_button(pe: &PeImage, f: RuntimeFunction, from: u32) -> Option<ReadyButton> {
+    let code = pe.slice_rva(from, (f.end_rva - from) as usize)?;
+    let mut dec = Decoder::with_ip(64, code, from as u64, DecoderOptions::NONE);
+    let mut calls = Vec::new();
+    let mut args = Vec::new();
+    let mut fixed_args = Vec::new();
+    let mut icon = None;
+    let mut clickable_size = None;
+    let mut no_drag_off = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        match instr.mnemonic() {
+            Mnemonic::Jmp => break,
+            Mnemonic::Call if icon.is_some() => calls.push(instr.near_branch64() as u32),
+            Mnemonic::Mov if instr.memory_base() == Register::RSP && calls.is_empty() => {
+                args.push(instr.memory_displacement64());
+                if instr.op1_kind() == OpKind::Immediate32 {
+                    fixed_args.push((instr.memory_displacement64(), instr.immediate32()));
+                }
+            }
+            Mnemonic::Mov if instr.op0_kind() == OpKind::Register => match instr.op0_register() {
+                Register::R9W => icon = Some(instr.immediate(1) as usize),
+                Register::R8D if calls.len() == 2 => {
+                    clickable_size = Some(instr.immediate(1) as usize);
+                }
+                _ => {}
+            },
+            Mnemonic::Mov
+                if calls.len() == 2
+                    && instr.op1_kind() == OpKind::Register
+                    && instr.op1_register().is_gpr8()
+                    && !matches!(instr.memory_base(), Register::RBP | Register::RSP) =>
+            {
+                no_drag_off = Some(instr.memory_displacement64() as usize);
+            }
+            _ => {}
+        }
+    }
+    args.sort_unstable();
+    fixed_args.sort_unstable();
+    if args != BUTTON_ARGS_ON_STACK || fixed_args != BUTTON_FIXED_ARGS {
+        return None;
+    }
+    Some(ReadyButton {
+        calls,
+        icon: icon?,
+        clickable_size: clickable_size
+            .filter(|size| (0x100..=MAX_CLICKABLE_SIZE).contains(size))?,
+        no_drag_off: no_drag_off?,
+    })
+}
+
+fn stored_pointer_pair(pe: &PeImage, rva: u32, size: usize) -> Option<usize> {
+    let code = pe.function_bytes(pe.find_function(rva)?)?;
+    let mut dec = Decoder::with_ip(64, code, rva as u64, DecoderOptions::NONE);
+    let mut stored = Vec::new();
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Memory
+            && instr.op1_kind() == OpKind::Register
+            && instr.op1_register().is_gpr64()
+            && !matches!(instr.memory_base(), Register::RBP | Register::RSP)
+        {
+            stored.push(instr.memory_displacement64() as usize);
+        }
+    }
+    let mut pairs = stored.windows(2).filter(|pair| pair[1] == pair[0] + 8);
+    let off = pairs.next()?[0];
+    (pairs.next().is_none() && off + 16 <= size).then_some(off)
+}
+
+fn solve_clickable_push_child(pe: &PeImage, button: u32, size: usize) -> Option<u32> {
+    let helpers = direct_callees(pe, pe.find_function(button)?);
+    let mut found: Vec<u32> = helpers
+        .iter()
+        .filter_map(|&rva| pe.find_function(rva))
+        .flat_map(|f| direct_callees(pe, f))
+        .chain(helpers.iter().copied())
+        .filter_map(|rva| child_push_in(pe, rva, size))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    let &[push_child] = found.as_slice() else {
+        return None;
+    };
+    Some(push_child)
+}
+
+fn child_push_in(pe: &PeImage, rva: u32, size: usize) -> Option<u32> {
+    let f = pe
+        .find_function(rva)
+        .filter(|f| f.begin_rva == rva && f.len() <= 0x80)?;
+    let copies_clickable = [&[0x41, 0xB8][..], &(size as u32).to_le_bytes()].concat();
+    memmem::find(pe.function_bytes(f)?, &copies_clickable)?;
+    let &[_, push, _] = direct_callees_ordered(pe, f).as_slice() else {
+        return None;
+    };
+    let code = pe.slice_rva(push, 8)?;
+    (code[..3] == [0x48, 0x81, 0xC1] && code[7] == 0xE9).then_some(push)
 }
 
 const TOAST_SIZE: usize = 0x80;

@@ -54,7 +54,7 @@ pub const COMPOSER_HOVER_TEETER_DURATION_SECS: f32 = 0.40;
 pub const COMPOSER_CLICK_TEETER_DURATION_SECS: f32 = 0.34;
 
 const MAX_CHATBAR_RC_SLOTS: usize = 32;
-const RC_PINNED_SENTINEL: usize = 0x4000_0000;
+pub(crate) const RC_PINNED_SENTINEL: usize = 0x4000_0000;
 
 pub type FnIconButtonClick4 =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void);
@@ -865,7 +865,11 @@ unsafe fn build_native_icon_chatbar_button(
     let elem_id = format!("sunrise-chatbar-{}", btn.id);
     let icon_inner_id = format!("sunrise-chatbar-icon-{}", btn.id);
     let icon_elem = host
-        .gpui_svg_into_any(&asset_path, visual.icon_size_px, srgba_to_hsla(visual.icon_rgba))
+        .gpui_svg_into_any(
+            &asset_path,
+            LengthValue::Px(visual.icon_size_px),
+            srgba_to_hsla(visual.icon_rgba),
+        )
         .or_else(|| {
             if icon_id != 0 {
                 host.mana_icon_into_any(&icon_inner_id, icon_id, visual.icon_size_px, visual.hovered, app)

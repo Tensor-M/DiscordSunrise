@@ -75,6 +75,9 @@ const CRASH_REPORTER_ENV_PREFIXES: &[&str] = &[
     "discord_desktop_errmon_crash_file=",
 ];
 
+const MAX_ENV_ENTRY_LEN: usize = 32_767;
+const RESTART_EXE_VAR: &str = "GPUI_RESTART_EXECUTABLE";
+const RESTART_ARGS_VAR: &str = "GPUI_RESTART_ARGUMENTS";
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -101,7 +104,7 @@ pub unsafe fn parse_windows_env_block(env: *const c_void, is_unicode: bool) -> V
                 break;
             }
             let mut len = 0usize;
-            while len < 4096 && total + len < 65_536 {
+            while len < MAX_ENV_ENTRY_LEN && total + len < 65_536 {
                 if unsafe { *cursor.add(len) } == 0 {
                     break;
                 }
@@ -121,7 +124,7 @@ pub unsafe fn parse_windows_env_block(env: *const c_void, is_unicode: bool) -> V
                 break;
             }
             let mut len = 0usize;
-            while len < 4096 && total + len < 65_536 {
+            while len < MAX_ENV_ENTRY_LEN && total + len < 65_536 {
                 if unsafe { *cursor.add(len) } == 0 {
                     break;
                 }
@@ -202,20 +205,43 @@ pub fn classify_process_launch_with_env(
     }
 
     let forwarded_args = extract_trailing_args(cmd);
-    let bounced_cmd = if forwarded_args.is_empty() {
-        format!("\"{}\" launch --exe \"{}\"", launcher.display(), target_exe)
-    } else {
-        format!(
-            "\"{}\" launch --exe \"{}\" -- {}",
-            launcher.display(),
-            target_exe,
-            forwarded_args
-        )
-    };
+    let mut bounced_cmd = format!("\"{}\" launch", launcher.display());
+    if lower_exe.contains("\\phoenix-") {
+        bounced_cmd.push_str(&format!(" --exe \"{target_exe}\""));
+    }
+    if !forwarded_args.is_empty() {
+        bounced_cmd.push_str(&format!(" -- {forwarded_args}"));
+    }
     ProcessLaunchDecision::BounceThroughLauncher {
         launcher_exe: launcher.to_path_buf(),
         command_line: bounced_cmd,
     }
+}
+
+pub fn restart_through_launcher(env_entries: &[String], launcher: &Path) -> Option<Vec<String>> {
+    let value_of = |name: &str| {
+        env_entries.iter().find_map(|entry| {
+            let (key, value) = entry.split_once('=')?;
+            key.eq_ignore_ascii_case(name).then_some(value)
+        })
+    };
+    let target = value_of(RESTART_EXE_VAR)?.to_ascii_lowercase();
+    if !target.ends_with("\\discord.exe") {
+        return None;
+    }
+    let args = value_of(RESTART_ARGS_VAR).unwrap_or_default();
+    let mut entries: Vec<String> = env_entries
+        .iter()
+        .filter(|entry| {
+            let key = entry.split_once('=').map(|(key, _)| key).unwrap_or_default();
+            !key.eq_ignore_ascii_case(RESTART_EXE_VAR) && !key.eq_ignore_ascii_case(RESTART_ARGS_VAR)
+        })
+        .cloned()
+        .collect();
+    entries.push(format!("{RESTART_ARGS_VAR}={}", format!("launch -- {args}").trim_end()));
+    entries.push(format!("{RESTART_EXE_VAR}={}", launcher.display()));
+    entries.sort_by_key(|entry| entry.to_ascii_uppercase());
+    Some(entries)
 }
 
 fn extract_target_executable(app: &str, cmd: &str) -> String {
@@ -291,6 +317,33 @@ unsafe extern "system" fn hook_create_process_w(
     };
     let launcher = LAUNCHER_PATH.lock().clone();
     let block_crash = BLOCK_CRASH_HANDLERS_FLAG.load(Ordering::Acquire);
+
+    let restart_env = launcher
+        .as_deref()
+        .and_then(|launcher| restart_through_launcher(&env_entries, launcher));
+    if let Some(entries) = restart_env {
+        tracing::info!("Discord is restarting through Sunrise");
+        let mut block: Vec<u16> = Vec::new();
+        for entry in &entries {
+            block.extend(entry.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        return unsafe {
+            orig(
+                application_name,
+                command_line,
+                process_attributes,
+                thread_attributes,
+                inherit_handles,
+                creation_flags | CREATE_UNICODE_ENVIRONMENT_FLAG,
+                block.as_ptr().cast(),
+                current_directory,
+                startup_info,
+                process_information,
+            )
+        };
+    }
 
     let mut decision = classify_process_launch_with_env(
         app_str.as_deref(),

@@ -26,6 +26,17 @@ pub enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    Restart,
+    PublicKey {
+        key: PathBuf,
+    },
+    SignUpdate {
+        app: PathBuf,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
     VerifyBinary {
         exe_path: PathBuf,
         #[arg(long)]

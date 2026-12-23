@@ -34,6 +34,7 @@ use crate::hooks_bridge::{
 };
 use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer};
 use crate::session::{SunriseCoreSession, SunriseSessionConfig};
+use crate::updates::watch_for_updates;
 
 const DLL_PROCESS_DETACH: u32 = 0;
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -403,6 +404,7 @@ fn run_entrypoint_bootstrap() {
         composer_apps = hooks.composer_apps_detour.is_some(),
         chat_commands = hooks.chat_command_detours.len(),
         command_list = hooks.command_list_detour.is_some(),
+        title_bar = hooks.title_bar_detours.len(),
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
         http_polls = hooks.http_polls.is_some(),
@@ -420,6 +422,8 @@ fn run_entrypoint_bootstrap() {
     if let Some(ref bs) = boot_state {
         bs.set_phase(BootPhase::RuntimeBoot);
     }
+
+    watch_for_updates(session.bridge().clone(), data_dir.clone());
 
     let bg_session = session.clone();
     let bg_boot = boot_state.clone();

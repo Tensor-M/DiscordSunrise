@@ -6,6 +6,7 @@ pub mod error;
 pub mod gateway;
 pub mod iat;
 pub mod manifest;
+pub mod update;
 pub mod net;
 pub mod pe;
 pub mod sandbox_shield;
@@ -17,7 +18,8 @@ pub mod veh;
 pub use actions::{
     ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
     ProcessLaunchHook, classify_process_launch, classify_process_launch_with_env,
-    has_crash_reporter_env, parse_windows_env_block, prepend_action_node, walk_action_list,
+    has_crash_reporter_env, parse_windows_env_block, prepend_action_node, restart_through_launcher,
+    walk_action_list,
 };
 pub use allocator::{
     TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,

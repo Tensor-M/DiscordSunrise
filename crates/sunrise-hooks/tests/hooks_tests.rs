@@ -21,6 +21,9 @@ use sunrise_abi::{
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
+    RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
+    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -173,6 +176,12 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_MANA_ICON, 0x0b2cbe00),
         (RVA_TOAST_NEW, 0x0da7084d),
         (RVA_TOAST_SHOW_FOR, 0x0b05f520),
+        (RVA_TITLE_BAR, 0x0e044766),
+        (RVA_TITLE_BAR_BUTTON, 0x0e03f1cc),
+        (RVA_TITLE_BAR_UPDATE_STATE, 0x09b858b5),
+        (RVA_CLICKABLE_OCCLUDE, 0x093f642f),
+        (RVA_CLICKABLE_INTO_ANY, 0x0b4981d0),
+        (RVA_CLICKABLE_PUSH_CHILD, 0x0b1cc970),
         (RVA_APP_FINISH_UPDATE, 0x0b9214a0),
         (RVA_APP_BORROW_DROP, 0x001ef756),
         (RVA_APP_ENTITY, 0x0b8ed1a0),
@@ -239,6 +248,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_CHAT_LIST_ROW, 0xa28),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
+        (OFF_CLICKABLE_SIZE, 0x2d8),
+        (OFF_CLICKABLE_ON_CLICK, 0x268),
+        (OFF_CLICKABLE_NO_DRAG, 0x2d4),
+        (OFF_TITLE_BAR_UPDATE_ICON, 166),
         (OFF_MANA_PALETTE_SIZE, 3012),
         (OFF_MANA_SWITCH_DESC_SIZE, 48),
         (OFF_MANA_CHECKBOX_DESC_SIZE, 48),
@@ -865,6 +878,40 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
 }
 
 #[test]
+fn restart_after_update_goes_through_launcher() {
+    let launcher = Path::new(r"C:\Sunrise\sunrise.exe");
+    let long_path = format!("Path={}", r"C:\Tools;".repeat(900));
+    let env = vec![
+        "GPUI_RESTART_ARGUMENTS=\"--start-inactive\"".to_owned(),
+        r"GPUI_RESTART_EXECUTABLE=C:\Users\User\AppData\Local\Discord\Discord.exe".to_owned(),
+        "GPUI_RESTART_PID=42".to_owned(),
+        long_path.clone(),
+    ];
+    let mut block: Vec<u16> = Vec::new();
+    for entry in &env {
+        block.extend(entry.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    let read = unsafe { parse_windows_env_block(block.as_ptr().cast(), true) };
+    assert_eq!(read, env);
+
+    assert_eq!(
+        restart_through_launcher(&read, launcher).unwrap(),
+        [
+            "GPUI_RESTART_ARGUMENTS=launch -- \"--start-inactive\"".to_owned(),
+            r"GPUI_RESTART_EXECUTABLE=C:\Sunrise\sunrise.exe".to_owned(),
+            "GPUI_RESTART_PID=42".to_owned(),
+            long_path,
+        ]
+    );
+
+    let other_app = [r"GPUI_RESTART_EXECUTABLE=C:\Zed\Zed.exe".to_owned()];
+    assert!(restart_through_launcher(&other_app, launcher).is_none());
+    assert!(restart_through_launcher(&["Path=C:".to_owned()], launcher).is_none());
+}
+
+#[test]
 fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
     let fake_ca_der = b"SUNRISE-EPHEMERAL-CA-DER-BYTES";
     let mut hasher = Sha256::new();
@@ -953,6 +1000,18 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
         ),
         ProcessLaunchDecision::PassThrough
     );
+
+    match classify_process_launch(
+        Some(r"C:\Users\User\AppData\Local\Discord\Discord.exe"),
+        None,
+        Some(launcher),
+        true,
+    ) {
+        ProcessLaunchDecision::BounceThroughLauncher { command_line, .. } => {
+            assert_eq!(command_line, r#""C:\Sunrise\sunrise-launcher.exe" launch"#);
+        }
+        other => panic!("expected BounceThroughLauncher, got {other:?}"),
+    }
 
     assert!(is_blocked_telemetry_url("https://discord.com/api/v9/science"));
     assert!(is_blocked_telemetry_url("https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/"));
@@ -1193,4 +1252,39 @@ fn http_typing_poll_endpoint_rule_detour_zero_leak() {
     assert!(!is_typing_drop_fast_path_active());
     assert!(list_endpoint_rules().is_empty());
     drop(hook);
+}
+
+#[test]
+fn only_signed_newer_updates_are_used() {
+    use sunrise_hooks::update::*;
+
+    let signing = SigningKey::from_bytes(&[7; 32]);
+    let key = signing.verifying_key().to_bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let update = sign_update("0.2.0", "https://getsunrise.dev/sunrise.exe", b"app", &signing);
+    let json = serde_json::to_vec(&update).unwrap();
+    assert_eq!(read_update(&json, &key).unwrap(), update);
+    assert!(read_update(&json, &SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes()).is_err());
+    for changed in [
+        Update { version: "0.3.0".to_owned(), ..update.clone() },
+        Update { url: "https://other.dev/sunrise.exe".to_owned(), ..update.clone() },
+        Update { hash: blake3::hash(b"other").to_hex().to_string(), ..update.clone() },
+    ] {
+        assert!(read_update(&serde_json::to_vec(&changed).unwrap(), &key).is_err());
+    }
+
+    assert!(save_update(dir.path(), &update, b"other").is_err());
+    assert_eq!(get_saved_update(dir.path(), &key, "0.1.0"), None);
+    save_update(dir.path(), &update, b"app").unwrap();
+    assert_eq!(get_saved_update(dir.path(), &key, "0.1.0"), Some(update.clone()));
+    assert_eq!(get_saved_update(dir.path(), &key, "0.2.0"), None);
+    let app = get_saved_app(dir.path(), &update).unwrap();
+    std::fs::write(app, b"changed").unwrap();
+    assert_eq!(get_saved_app(dir.path(), &update), None);
+    delete_saved_update(dir.path());
+    assert_eq!(get_saved_update(dir.path(), &key, "0.1.0"), None);
+
+    assert!(is_newer("0.10.0", "0.9.9"));
+    assert!(!is_newer("0.1.0", "0.1.0"));
+    assert!(!is_newer("newest", "0.1.0"));
 }

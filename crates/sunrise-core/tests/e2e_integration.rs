@@ -534,6 +534,7 @@ fn e2e_loads_all_22_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
             .and_then(|v| v.channel_id),
         Some(4002)
     );
+    assert!(sunrise_core::updates::is_in_call(session.bridge()));
     assert_eq!(
         session
             .bridge()

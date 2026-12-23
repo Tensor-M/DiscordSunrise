@@ -5,6 +5,7 @@ pub mod hooks_bridge;
 pub mod qa_pipe;
 pub mod session;
 pub mod ui_worker;
+pub mod updates;
 
 pub use bootstrap::{
     DllMain, LiveCoreRuntime, active_session, resolve_sunrise_data_dir, sunrise_entrypoint_hook,

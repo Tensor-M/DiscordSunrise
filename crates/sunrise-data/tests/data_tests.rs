@@ -1498,3 +1498,34 @@ async fn loopback_proxy_blocks_telemetry_and_crash_reports_by_default() {
     proxy.shutdown().await;
     upstream_task.abort();
 }
+
+#[test]
+fn download_follows_redirects_and_stops_at_the_limit() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 2048];
+            let len = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..len]).into_owned();
+            let reply = match request.split(' ').nth(1).unwrap() {
+                "/app" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+                "/old" => "HTTP/1.1 302 Found\r\nLocation: /app\r\nContent-Length: 0\r\n\r\n",
+                "/loop" => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+                _ => "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/app\r\nContent-Length: 0\r\n\r\n",
+            };
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let get = |path: &str, limit| {
+        sunrise_data::download(&format!("{address}{path}"), limit, Duration::from_secs(5))
+    };
+    assert_eq!(get("/app", 4).unwrap(), b"done");
+    assert_eq!(get("/old", 4).unwrap(), b"done");
+    assert!(get("/app", 3).is_err());
+    assert!(get("/loop", 4).is_err());
+    assert!(get("/away", 4).is_err());
+}

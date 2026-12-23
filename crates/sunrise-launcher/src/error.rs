@@ -22,6 +22,8 @@ pub enum LauncherError {
     Win32 { api: &'static str, code: u32 },
     #[error("invalid argument: {0}")]
     InvalidArg(String),
+    #[error("update error: {0}")]
+    Update(#[from] sunrise_hooks::HooksError),
     #[error("timed out: {0}")]
     Timeout(String),
 }

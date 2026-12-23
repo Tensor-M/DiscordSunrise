@@ -269,6 +269,16 @@ pub fn wrap_svg_with_center_rotation(svg_bytes: &[u8], angle_deg: i16) -> Option
 }
 
 fn wrap_svg_around_center(svg_bytes: &[u8], transform: &str) -> Option<Vec<u8>> {
+    wrap_svg(svg_bytes, |cx, cy| {
+        format!(
+            "<g transform=\"translate({cx:.2} {cy:.2}) {transform} translate({nx:.2} {ny:.2})\">",
+            nx = -cx,
+            ny = -cy,
+        )
+    })
+}
+
+fn wrap_svg(svg_bytes: &[u8], group: impl Fn(f32, f32) -> String) -> Option<Vec<u8>> {
     let src = std::str::from_utf8(svg_bytes).ok()?;
     let svg_open_idx = src.find("<svg")?;
     let open_end_rel = src[svg_open_idx..].find('>')?;
@@ -281,11 +291,7 @@ fn wrap_svg_around_center(svg_bytes: &[u8], transform: &str) -> Option<Vec<u8>> 
     let (cx, cy) = parse_svg_viewbox_center(open_tag);
     let mut out = String::with_capacity(src.len() + 112);
     out.push_str(&src[..=open_end]);
-    out.push_str(&format!(
-        "<g transform=\"translate({cx:.2} {cy:.2}) {transform} translate({nx:.2} {ny:.2})\">",
-        nx = -cx,
-        ny = -cy,
-    ));
+    out.push_str(&group(cx, cy));
     out.push_str(&src[open_end + 1..close_idx]);
     out.push_str("</g>");
     out.push_str(&src[close_idx..]);
@@ -318,7 +324,19 @@ pub fn resolve_rotated_svg_asset(base_path: &str, angle_deg: i16) -> String {
 }
 
 const FLIP_STEPS: u8 = 16;
-static FLIPPED_ICONS: Mutex<Vec<(String, &'static [u8])>> = Mutex::new(Vec::new());
+static EDITED_ICONS: Mutex<Vec<(String, &'static [u8])>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconHalf {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconEdit {
+    Flip(u8),
+    Half(IconHalf),
+}
 
 /// The path of an icon while it turns over from top to bottom, with `flip` going from 0 to 1.
 pub fn flipped_icon_path(path: &str, flip: f32) -> String {
@@ -328,9 +346,44 @@ pub fn flipped_icon_path(path: &str, flip: f32) -> String {
     }
 }
 
-fn split_flipped_path(path: &str) -> Option<(&str, u8)> {
-    let (base, step) = path.split_once("#flip=")?;
-    Some((base, step.parse().ok().filter(|step| *step <= FLIP_STEPS)?))
+pub fn half_icon_path(path: &str, half: IconHalf) -> String {
+    match half {
+        IconHalf::Left => format!("{path}#half=left"),
+        IconHalf::Right => format!("{path}#half=right"),
+    }
+}
+
+fn split_edited_path(path: &str) -> Option<(&str, IconEdit)> {
+    let (base, edit) = path.split_once('#')?;
+    let edit = match edit {
+        "half=left" => IconEdit::Half(IconHalf::Left),
+        "half=right" => IconEdit::Half(IconHalf::Right),
+        _ => {
+            let step = edit.strip_prefix("flip=")?.parse().ok();
+            IconEdit::Flip(step.filter(|step| *step <= FLIP_STEPS)?)
+        }
+    };
+    Some((base, edit))
+}
+
+fn edit_icon(svg_bytes: &[u8], edit: IconEdit) -> Option<Vec<u8>> {
+    match edit {
+        IconEdit::Flip(step) => flip_icon(svg_bytes, step),
+        IconEdit::Half(half) => cut_icon(svg_bytes, half),
+    }
+}
+
+fn cut_icon(svg_bytes: &[u8], half: IconHalf) -> Option<Vec<u8>> {
+    wrap_svg(svg_bytes, |cx, cy| {
+        let x = match half {
+            IconHalf::Left => 0.0,
+            IconHalf::Right => cx,
+        };
+        let height = cy * 2.0;
+        format!(
+            "<clipPath id=\"half\"><rect x=\"{x:.2}\" width=\"{cx:.2}\" height=\"{height:.2}\"/></clipPath><g clip-path=\"url(#half)\">"
+        )
+    })
 }
 
 fn flip_icon(svg_bytes: &[u8], step: u8) -> Option<Vec<u8>> {
@@ -359,23 +412,23 @@ pub unsafe fn verify_composite_asset_load_prologue(module_base: usize) -> bool {
     bytes == PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE
 }
 
-fn flipped_icon(path: &str) -> Option<&'static [u8]> {
-    let icons = FLIPPED_ICONS.lock();
+fn edited_icon(path: &str) -> Option<&'static [u8]> {
+    let icons = EDITED_ICONS.lock();
     let (_, bytes) = icons.iter().find(|(known, _)| known == path)?;
     Some(bytes)
 }
 
-/// Turns the icon that Discord just loaded and keeps it for the next time. This never frees the
-/// icon itself, but there are only a few steps for each of the few icons that turn over.
-unsafe fn flip_loaded_icon(loaded: &mut [u64; 3], path: &str, step: u8) {
+/// Changes the icon that Discord just loaded and keeps it for the next time. This never frees the
+/// icon itself, but there are only a few changes for each of the few icons that need one.
+unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
     let [tag, ptr, len] = *loaded;
     if tag == COW_OPTION_NONE_TAG {
         return;
     }
     let original = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    if let Some(bytes) = flip_icon(original, step) {
+    if let Some(bytes) = edit_icon(original, edit) {
         let bytes: &'static [u8] = bytes.leak();
-        FLIPPED_ICONS.lock().push((path.to_owned(), bytes));
+        EDITED_ICONS.lock().push((path.to_owned(), bytes));
         *loaded = borrowed_cow(bytes);
     }
 }
@@ -394,7 +447,7 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     path_ptr: *const u8,
     path_len: usize,
 ) -> *mut [u64; 3] {
-    let mut flipped = None;
+    let mut edited = None;
     if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
         && !out.is_null()
         && (path_ptr as usize) >= MIN_VALID_USER_PTR
@@ -403,12 +456,12 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     {
         let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
         if let Ok(path_str) = std::str::from_utf8(raw) {
-            flipped = split_flipped_path(path_str).map(|(base, step)| (path_str, base, step));
+            edited = split_edited_path(path_str).map(|(base, edit)| (path_str, base, edit));
             let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
                 Some(SUNRISE_ICON_SVG_BYTES)
             } else if path_str.starts_with("sunrise/") || path_str.starts_with("icons/") {
                 let custom = registry().try_read().and_then(|g| g.lookup(path_str));
-                custom.or_else(|| flipped.and_then(|(path, ..)| flipped_icon(path)))
+                custom.or_else(|| edited.and_then(|(path, ..)| edited_icon(path)))
             } else {
                 None
             };
@@ -422,10 +475,10 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
     if !orig_raw.is_null() {
         let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
-        if let Some((path, base, step)) = flipped {
+        if let Some((path, base, edit)) = edited {
             unsafe {
                 orig(out, self_ptr, base.as_ptr(), base.len());
-                flip_loaded_icon(&mut *out, path, step);
+                edit_loaded_icon(&mut *out, path, edit);
             }
             return out;
         }
@@ -439,4 +492,33 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_paths_keep_their_edit() {
+        let path = "icons/Download.svg";
+        for half in [IconHalf::Left, IconHalf::Right] {
+            let edited = half_icon_path(path, half);
+            assert_eq!(split_edited_path(&edited), Some((path, IconEdit::Half(half))));
+        }
+        assert_eq!(
+            split_edited_path(&flipped_icon_path(path, 0.5)),
+            Some((path, IconEdit::Flip(8)))
+        );
+        assert_eq!(split_edited_path("icons/Download.svg#rot=5"), None);
+        assert_eq!(split_edited_path(path), None);
+    }
+
+    #[test]
+    fn halves_split_an_icon_in_the_middle() {
+        let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+        let cut = |half| String::from_utf8(cut_icon(icon, half).unwrap()).unwrap();
+        assert!(cut(IconHalf::Left).contains(r#"<rect x="0.00" width="12.00" height="24.00"/>"#));
+        assert!(cut(IconHalf::Right).contains(r#"<rect x="12.00" width="12.00" height="24.00"/>"#));
+        assert!(cut(IconHalf::Left).ends_with("</g></svg>"));
+    }
 }

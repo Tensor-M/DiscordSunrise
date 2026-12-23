@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 14;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 15;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -114,6 +114,12 @@ pub const RVA_LEY_TOOLTIP: &str = "ley_tooltip";
 pub const RVA_MANA_ICON: &str = "mana_icon";
 pub const RVA_TOAST_NEW: &str = "toast_new";
 pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
+pub const RVA_TITLE_BAR: &str = "title_bar";
+pub const RVA_TITLE_BAR_BUTTON: &str = "title_bar_button";
+pub const RVA_TITLE_BAR_UPDATE_STATE: &str = "title_bar_update_state";
+pub const RVA_CLICKABLE_OCCLUDE: &str = "clickable_occlude";
+pub const RVA_CLICKABLE_INTO_ANY: &str = "clickable_into_any";
+pub const RVA_CLICKABLE_PUSH_CHILD: &str = "clickable_push_child";
 pub const RVA_APP_FINISH_UPDATE: &str = "app_finish_update";
 pub const RVA_APP_BORROW_DROP: &str = "app_borrow_drop";
 pub const RVA_APP_ENTITY: &str = "app_entity";
@@ -142,6 +148,10 @@ pub const OFF_CHAT_ENTER_PICKS: &str = "chat_enter_picks";
 pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
+pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
+pub const OFF_CLICKABLE_ON_CLICK: &str = "clickable_on_click";
+pub const OFF_CLICKABLE_NO_DRAG: &str = "clickable_no_drag";
+pub const OFF_TITLE_BAR_UPDATE_ICON: &str = "title_bar_update_icon";
 pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
 pub const OFF_MANA_SWITCH_DESC_SIZE: &str = "mana_switch_desc_size";
 pub const OFF_MANA_CHECKBOX_DESC_SIZE: &str = "mana_checkbox_desc_size";
@@ -240,6 +250,12 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_ICON,
     RVA_TOAST_NEW,
     RVA_TOAST_SHOW_FOR,
+    RVA_TITLE_BAR,
+    RVA_TITLE_BAR_BUTTON,
+    RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_CLICKABLE_OCCLUDE,
+    RVA_CLICKABLE_INTO_ANY,
+    RVA_CLICKABLE_PUSH_CHILD,
     RVA_APP_FINISH_UPDATE,
     RVA_APP_BORROW_DROP,
     RVA_APP_ENTITY,
@@ -282,6 +298,10 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_LIST_ROW,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
+    OFF_CLICKABLE_SIZE,
+    OFF_CLICKABLE_ON_CLICK,
+    OFF_CLICKABLE_NO_DRAG,
+    OFF_TITLE_BAR_UPDATE_ICON,
     OFF_MANA_PALETTE_SIZE,
     OFF_MANA_SWITCH_DESC_SIZE,
     OFF_MANA_CHECKBOX_DESC_SIZE,

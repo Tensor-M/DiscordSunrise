@@ -21,6 +21,7 @@ use sunrise_abi::{
     RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
+    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
@@ -70,6 +71,10 @@ use sunrise_gpui::slash_commands::{
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
+use sunrise_gpui::title_bar::{
+    install_title_bar_button_orig_ptr, install_title_bar_orig_ptr, title_bar_button_hook_target,
+    title_bar_hook_target,
+};
 use sunrise_gpui::wndproc::{
     install_peek_message_orig_ptr, peek_message_w_hook_target, register_overlay_render_callback,
     subclass_phoenix_window,
@@ -80,7 +85,7 @@ use sunrise_hooks::{
     ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer,
+    set_gateway_interceptor, set_http_poll_observer, update::get_update_source,
 };
 
 use crate::error::CoreError;
@@ -365,6 +370,7 @@ pub struct ActiveHooksBundle {
     pub composer_apps_detour: Option<InlineDetour>,
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
+    pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
     pub seam1_detours: Vec<InlineDetour>,
     pub cert_pin: Option<CertVerifyPinHook>,
@@ -398,6 +404,7 @@ impl Default for ActiveHooksBundle {
             composer_apps_detour: None,
             chat_command_detours: Vec::new(),
             command_list_detour: None,
+            title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
             seam1_detours: Vec::new(),
             cert_pin: None,
@@ -1144,6 +1151,37 @@ impl ActiveHooksBundle {
                     );
                 }
             }
+        }
+
+        if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
+            && get_update_source().is_some()
+            && !is_hook_quarantined(quarantined, "title_bar")
+            && !is_hook_quarantined(quarantined, "title_bar_button")
+        {
+            let button = locators.rva(RVA_TITLE_BAR_BUTTON).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    title_bar_button_hook_target() as usize,
+                    52,
+                    "title_bar_button",
+                    boot_state,
+                    |tramp| install_title_bar_button_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let title_bar = locators.rva(RVA_TITLE_BAR).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    title_bar_hook_target() as usize,
+                    53,
+                    "title_bar",
+                    boot_state,
+                    |tramp| install_title_bar_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.title_bar_detours
+                .extend([button, title_bar].into_iter().flatten());
         }
 
         if caps.contains(SunriseCaps::GATEWAY_DISPATCH)
