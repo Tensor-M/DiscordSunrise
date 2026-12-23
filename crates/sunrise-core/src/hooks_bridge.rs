@@ -27,7 +27,7 @@ use sunrise_abi::{
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_NATIVE, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
@@ -40,7 +40,9 @@ use sunrise_gpui::assets::{
 };
 use sunrise_gpui::avatar_dots::{
     gpui_avatar_hook_target, install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr,
-    install_node_avatar_orig_ptr, install_person_picture, native_avatar_hook_target, node_avatar_hook_target,
+    install_node_avatar_orig_ptr, install_panel_avatar_orig_ptr, install_person_picture,
+    install_profile_avatar_orig_ptr, native_avatar_hook_target, node_avatar_hook_target,
+    panel_avatar_hook_target, profile_avatar_hook_targets,
 };
 use sunrise_gpui::chatbar::{
     composer_apps_hook_target, composer_gift_hook_target, install_composer_apps_orig_ptr,
@@ -1401,12 +1403,8 @@ impl ActiveHooksBundle {
                     )
                 });
             }
-            if !is_hook_quarantined(quarantined, "avatar_gpui")
-                && !is_hook_quarantined(quarantined, "avatar_native")
-                && !is_hook_quarantined(quarantined, "avatar_as_node")
-            {
-                self.avatar_detours = install_avatar_hooks(module_base, locators, boot_state);
-            }
+            self.avatar_detours =
+                install_avatar_hooks(module_base, locators, quarantined, boot_state);
         }
 
         if caps.contains(SunriseCaps::VOICE_VOLUME)
@@ -1742,9 +1740,13 @@ fn install_tracked_detour(
 fn install_avatar_hooks(
     module_base: usize,
     locators: &LocatorTable,
+    quarantined: &[String],
     boot_state: Option<&Arc<BootStateHandle>>,
 ) -> Vec<InlineDetour> {
     let install = |key: &str, target: *const c_void, id: u32, set_orig: fn(*mut c_void)| {
+        if is_hook_quarantined(quarantined, key) {
+            return None;
+        }
         install_tracked_detour(
             module_base,
             locators.rva(key)?,
@@ -1783,7 +1785,26 @@ fn install_avatar_hooks(
             122,
             install_node_avatar_orig_ptr,
         );
-        Some([Some(gpui), Some(native), as_node].into_iter().flatten().collect())
+        let in_panel = install(
+            RVA_AVATAR_IN_PANEL,
+            panel_avatar_hook_target(),
+            123,
+            install_panel_avatar_orig_ptr,
+        );
+        let in_profile = install(
+            RVA_PROFILE_AVATAR,
+            profile_avatar_hook_targets()[0],
+            124,
+            |orig| install_profile_avatar_orig_ptr(0, orig),
+        );
+        let in_other_profile = install(
+            RVA_PROFILE_AVATAR_OTHER,
+            profile_avatar_hook_targets()[1],
+            125,
+            |orig| install_profile_avatar_orig_ptr(1, orig),
+        );
+        let optional = [as_node, in_panel, in_profile, in_other_profile];
+        Some([gpui, native].into_iter().chain(optional.into_iter().flatten()).collect())
     };
     hooks().unwrap_or_default()
 }

@@ -8,19 +8,23 @@
 //! around it that holds both. The third returns a node of Discord's own UI layer. It only runs if
 //! Discord cannot draw such an avatar directly.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use parking_lot::Mutex;
+use smallvec::SmallVec;
 use sunrise_abi::{
     AVATAR_COLORS_DOT, AVATAR_COLORS_HAS_DOT, AVATAR_COLORS_SIZE, AvatarLayout, DisplayValue,
-    GPUI_AVATAR, LengthValue, NODE_AVATAR, PERSON_PICTURE_USER, PICTURE_TO_LOAD, PositionValue,
+    GPUI_AVATAR, GPUI_AVATAR_OTHER_NAME, GPUI_AVATAR_PLAYER, LengthValue, NODE_AVATAR, PERSON_PICTURE_SIZE,
+    PERSON_PICTURE_USER, PICTURE_TO_LOAD, PLAYER_CONTENT, PLAYER_HAS_ADDRESS, PositionValue,
     Snowflake, TaffyPatch, VisualStylePatch,
 };
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
 use crate::dom_mutations::mutation_engine;
-use crate::node_tree::{HostId, add_to_node, shared_text};
+use crate::node_tree::{HostId, add_to_node, shared_text, user_of_profile};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
 use crate::theme_tokens::MIN_VALID_USER_PTR;
 use crate::splicer::{
@@ -35,8 +39,16 @@ pub(crate) const DOT_PREFIX: &str = "avatar-status-";
 const MIN_ID_DIGITS: usize = 15;
 /// Avatars that always show the user.
 const OWN_AVATARS: [&[u8]; 2] = [b"user-panel-avatar", b"account-popout-avatar"];
+/// The avatar in the profile that opens with a click on someone.
+const PROFILE_AVATAR: &[u8] = b"profile-card-avatar-face";
 /// Other numbers in the name of an avatar are not IDs.
 const DIRECT_MESSAGE_AVATAR: &[u8] = b"dm-avatar";
+
+/// Kinds of element IDs in GPUI.
+const NAMED: u8 = 2;
+const NAMED_AND_NUMBERED: u8 = 5;
+/// What counts the owners is in front of a picture.
+const RC_HEADER: usize = 0x10;
 
 const ONLINE: u8 = 0;
 const IDLE: u8 = 1;
@@ -114,6 +126,17 @@ fn person_in_address(address: &str) -> Option<Snowflake> {
     })
 }
 
+/// People without a picture get one of a few, at `…/embed/avatars/<number>.png`.
+fn number_of_default_picture(address: &str) -> Option<u64> {
+    let (_, file) = address.split_once("/embed/avatars/")?;
+    file.split_once('.')?.0.parse().ok()
+}
+
+fn default_picture_of(person: Snowflake) -> u64 {
+    const DEFAULT_PICTURES: u64 = 6;
+    (person >> 22) % DEFAULT_PICTURES
+}
+
 fn person_in_name(name: &str) -> Option<Snowflake> {
     name.rsplit('-').find_map(long_number)
 }
@@ -121,6 +144,41 @@ fn person_in_name(name: &str) -> Option<Snowflake> {
 fn long_number(text: &str) -> Option<Snowflake> {
     let is_id = text.len() >= MIN_ID_DIGITS && text.bytes().all(|c| c.is_ascii_digit());
     is_id.then(|| text.parse().ok()).flatten()
+}
+
+fn is_plausible(address: usize) -> bool {
+    address >= MIN_VALID_USER_PTR && address % 8 == 0
+}
+
+/// Whom a picture shows that GPUI still has to load, or has loaded that way.
+unsafe fn person_to_load(at: usize) -> Option<Snowflake> {
+    let [kind, picture, table]: [usize; 3] = unsafe { read_at(at, 0) };
+    if kind != PICTURE_TO_LOAD || !is_plausible(picture) || !is_plausible(table) {
+        return None;
+    }
+    // What a table of functions starts with: the one that drops it, and how large it is.
+    let [drop_picture, size]: [usize; 2] = unsafe { read_at(table, 0) };
+    let is_person = drop_picture == DROP_PERSON_PICTURE.load(Ordering::Relaxed)
+        && size == PERSON_PICTURE_SIZE - RC_HEADER;
+    is_person.then(|| unsafe { read_at(picture, PERSON_PICTURE_USER) })
+}
+
+unsafe fn person_in_player(player: usize) -> Option<Snowflake> {
+    if !is_plausible(player) {
+        return None;
+    }
+    let content = player + PLAYER_CONTENT;
+    let person = if unsafe { read_at::<usize>(content, 0) } == PLAYER_HAS_ADDRESS {
+        let address = unsafe { shared_text(content + 8) };
+        address.and_then(|text| person_in_address(std::str::from_utf8(text).ok()?))
+    } else {
+        unsafe { person_to_load(content) }
+    };
+    let in_panel = || {
+        let shown = IN_PANEL.lock();
+        shown.iter().find(|(known, _)| *known == player).map(|&(_, person)| person)
+    };
+    person.or_else(in_panel)
 }
 
 #[derive(Clone, Copy)]
@@ -179,38 +237,59 @@ impl Avatar {
                 let address = unsafe { shared_text(at) }?;
                 person_in_address(std::str::from_utf8(address).ok()?)
             }
-            Kind::Gpui => {
-                let [kind, picture, table]: [usize; 3] = unsafe { read_at(at, 0) };
-                let is_person = kind == PICTURE_TO_LOAD
-                    && table != 0
-                    && table == PERSON_PICTURE.load(Ordering::Relaxed)
-                    && picture >= MIN_VALID_USER_PTR;
-                is_person.then(|| unsafe { read_at(picture, PERSON_PICTURE_USER) })
-            }
+            Kind::Gpui => unsafe {
+                let player: usize = read_at(self.at, GPUI_AVATAR_PLAYER);
+                if player == 0 { person_to_load(at) } else { person_in_player(player) }
+            },
         }
     }
 
-    unsafe fn person(self) -> Option<Person> {
-        const NAMED: u8 = 2;
-        const NAMED_AND_NUMBERED: u8 = 5;
-        if let Some(id) = unsafe { self.person_in_picture() } {
-            return Some(Person::Id(id));
-        }
+    /// What Discord calls this avatar, without the number that some have.
+    unsafe fn name(self) -> Option<&'static [u8]> {
         let at = self.at + self.layout().name;
-        let name = match self.kind {
+        match self.kind {
             Kind::Node => unsafe { shared_text(at) },
             Kind::Gpui => match unsafe { read_at::<u8>(at, 0) } {
                 NAMED => unsafe { shared_text(at + 8) },
-                NAMED_AND_NUMBERED => {
-                    let name = unsafe { shared_text(at + 16) };
-                    return (name == Some(DIRECT_MESSAGE_AVATAR))
-                        .then(|| Person::Id(unsafe { read_at(at, 8) }));
+                NAMED_AND_NUMBERED => unsafe { shared_text(at + 16) },
+                _ => {
+                    let other = self.at + GPUI_AVATAR_OTHER_NAME;
+                    let is_named = unsafe { read_at::<u8>(other, 0) } == NAMED;
+                    is_named.then(|| unsafe { shared_text(other + 8) }).flatten()
                 }
-                _ => None,
             },
-        }?;
+        }
+    }
+
+    /// Discord built this profile just before. Its avatar does not say whose it is, but the
+    /// picture that Discord picks for people without one depends on the ID.
+    unsafe fn person_in_profile(self) -> Option<Person> {
+        if !matches!(self.kind, Kind::Node) {
+            return None;
+        }
+        let address = unsafe { shared_text(self.at + self.layout().picture) }?;
+        let number = number_of_default_picture(std::str::from_utf8(address).ok()?)?;
+        let profiles = PROFILES.lock();
+        let person = profiles.iter().copied().find(|&id| id != 0 && default_picture_of(id) == number);
+        person.map(Person::Id)
+    }
+
+    unsafe fn person(self) -> Option<Person> {
+        if let Some(id) = unsafe { self.person_in_picture() } {
+            return Some(Person::Id(id));
+        }
+        let name = unsafe { self.name() }?;
+        if name == DIRECT_MESSAGE_AVATAR {
+            let at = self.at + self.layout().name;
+            let is_numbered = matches!(self.kind, Kind::Gpui)
+                && unsafe { read_at::<u8>(at, 0) } == NAMED_AND_NUMBERED;
+            return is_numbered.then(|| Person::Id(unsafe { read_at(at, 8) }));
+        }
         if OWN_AVATARS.contains(&name) {
             return Some(Person::Own);
+        }
+        if name == PROFILE_AVATAR {
+            return unsafe { self.person_in_profile() };
         }
         person_in_name(std::str::from_utf8(name).ok()?).map(Person::Id)
     }
@@ -238,6 +317,80 @@ impl Avatar {
     }
 }
 
+/// How far avatars get in one of the functions.
+#[derive(Default)]
+struct Count {
+    avatars: AtomicU64,
+    /// Those with a dot that a plugin may replace.
+    dots: AtomicU64,
+    /// Those of them where Sunrise knows whom they show.
+    people: AtomicU64,
+    /// Those of them where a plugin draws something.
+    drawn: AtomicU64,
+}
+
+static COUNTS: [(&str, Count); 3] = [
+    ("avatar_gpui", Count::new()),
+    ("avatar_native", Count::new()),
+    ("avatar_as_node", Count::new()),
+];
+/// What Discord calls the avatars where nobody knows whom they show, and how often they came.
+static STRANGERS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+const MAX_STRANGERS: usize = 32;
+
+impl Count {
+    const fn new() -> Self {
+        Self {
+            avatars: AtomicU64::new(0),
+            dots: AtomicU64::new(0),
+            people: AtomicU64::new(0),
+            drawn: AtomicU64::new(0),
+        }
+    }
+}
+
+/// For the status of Sunrise. Only counts while a plugin replaces dots.
+pub struct AvatarCounts {
+    pub function: &'static str,
+    pub avatars: u64,
+    pub dots: u64,
+    pub people: u64,
+    pub drawn: u64,
+}
+
+pub fn avatar_counts() -> Vec<AvatarCounts> {
+    let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+    let counts = COUNTS.iter().map(|(function, count)| AvatarCounts {
+        function,
+        avatars: read(&count.avatars),
+        dots: read(&count.dots),
+        people: read(&count.people),
+        drawn: read(&count.drawn),
+    });
+    counts.collect()
+}
+
+/// The names of avatars with a dot whose person is unknown. IDs in them are left out.
+pub fn avatars_of_strangers() -> BTreeMap<String, u64> {
+    STRANGERS.lock().clone()
+}
+
+fn count_stranger(name: Option<&[u8]>) {
+    let name = name.map_or("(no name)".into(), String::from_utf8_lossy);
+    let mut without_ids = String::new();
+    for c in name.chars() {
+        if !c.is_ascii_digit() {
+            without_ids.push(c);
+        } else if !without_ids.ends_with('#') {
+            without_ids.push('#');
+        }
+    }
+    let mut strangers = STRANGERS.lock();
+    if strangers.len() < MAX_STRANGERS || strangers.contains_key(&without_ids) {
+        *strangers.entry(without_ids).or_default() += 1;
+    }
+}
+
 /// What a plugin draws on a dot.
 struct Cover {
     id: HostId,
@@ -245,14 +398,24 @@ struct Cover {
 }
 
 impl Cover {
-    unsafe fn find(avatar: Option<Avatar>, window: *mut c_void) -> Option<Self> {
+    unsafe fn find(avatar: Option<Avatar>, via: usize, window: *mut c_void) -> Option<Self> {
         let decorations = global_decorations();
         if !decorations.wants_dots() {
             return None;
         }
+        let (_, count) = &COUNTS[via];
+        let add = |count: &AtomicU64| count.fetch_add(1, Ordering::Relaxed);
         let avatar = avatar?;
-        let (size, person) = unsafe { (avatar.dot()?, avatar.person()?) };
+        add(&count.avatars);
+        let size = unsafe { avatar.dot() }?;
+        add(&count.dots);
+        let Some(person) = (unsafe { avatar.person() }) else {
+            count_stranger(unsafe { avatar.name() });
+            return None;
+        };
+        add(&count.people);
         let (host, tree) = decorations.plan_dot(person, window)?;
+        add(&count.drawn);
         Some(Self {
             id: HostId::Dot { host, size },
             tree,
@@ -319,20 +482,54 @@ pub type FnAvatar = unsafe extern "C" fn(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void;
+/// Everything after the person is only handed on.
+pub type FnPanelAvatar = unsafe extern "C" fn(
+    out: *mut u8,
+    person: Snowflake,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> *mut c_void;
+pub type FnProfileAvatar = unsafe extern "C" fn(
+    profile: *const u8,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> *mut c_void;
 pub type FnNodeAvatar =
     unsafe extern "C" fn(avatar: *mut u8, colors: *mut u8, rest: usize) -> *mut c_void;
 
 static ORIG_GPUI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_NODE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-/// Where Discord has the functions for the picture of a person.
-static PERSON_PICTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_IN_PANEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Discord's function that drops the picture of a person.
+static DROP_PERSON_PICTURE: AtomicUsize = AtomicUsize::new(0);
+/// The players in the profiles next to a direct message, and whom they show. Only for the same
+/// frame, because later something else can be at the same place.
+static IN_PANEL: Mutex<SmallVec<[(usize, Snowflake); 2]>> = Mutex::new(SmallVec::new_const());
+static ORIG_IN_PROFILE: [AtomicPtr<c_void>; 2] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 2];
+/// Whose profiles Discord built last, newest first.
+static PROFILES: Mutex<[Snowflake; 4]> = Mutex::new([0; 4]);
 /// The function for nodes does not get the window. The native one that Discord tries first does.
 /// Only for the same frame, because the window can be gone after that.
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub(crate) fn on_frame_end() {
     WINDOW.store(std::ptr::null_mut(), Ordering::Relaxed);
+    IN_PANEL.lock().clear();
 }
 
 pub fn gpui_avatar_hook_target() -> *const c_void {
@@ -359,8 +556,28 @@ pub fn install_node_avatar_orig_ptr(orig: *mut c_void) {
     ORIG_NODE.store(orig, Ordering::Release);
 }
 
-pub fn install_person_picture(table: usize) {
-    PERSON_PICTURE.store(table, Ordering::Release);
+pub fn panel_avatar_hook_target() -> *const c_void {
+    sunrise_panel_avatar_detour as *const c_void
+}
+
+pub fn install_panel_avatar_orig_ptr(orig: *mut c_void) {
+    ORIG_IN_PANEL.store(orig, Ordering::Release);
+}
+
+/// Discord has this function twice, for two kinds of profile.
+pub fn profile_avatar_hook_targets() -> [*const c_void; 2] {
+    [
+        sunrise_profile_avatar_detour::<0> as *const c_void,
+        sunrise_profile_avatar_detour::<1> as *const c_void,
+    ]
+}
+
+pub fn install_profile_avatar_orig_ptr(which: usize, orig: *mut c_void) {
+    ORIG_IN_PROFILE[which].store(orig, Ordering::Release);
+}
+
+pub fn install_person_picture(drop_picture: usize) {
+    DROP_PERSON_PICTURE.store(drop_picture, Ordering::Release);
 }
 
 /// Whether plugins can draw on dots in this Discord.
@@ -381,7 +598,7 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
     }
     let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
     let described = Avatar::new(avatar, Kind::Gpui);
-    let cover = unsafe { Cover::find(described, window) }.and_then(|it| it.draw(window, app));
+    let cover = unsafe { Cover::find(described, 0, window) }.and_then(|it| it.draw(window, app));
     let (Some(described), Some(cover)) = (described, cover) else {
         return unsafe { orig(out, avatar, window, app) };
     };
@@ -409,7 +626,7 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
     let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
     WINDOW.store(window, Ordering::Relaxed);
     let described = Avatar::new(component.wrapping_add(AVATAR_COLORS_SIZE), Kind::Node);
-    let cover = unsafe { Cover::find(described, window) }.and_then(|it| it.draw(window, app));
+    let cover = unsafe { Cover::find(described, 1, window) }.and_then(|it| it.draw(window, app));
     let (Some(described), Some(cover)) = (described, cover) else {
         return unsafe { orig(out, component, window, app) };
     };
@@ -440,7 +657,7 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
     let orig: FnNodeAvatar = unsafe { std::mem::transmute(orig) };
     let described = Avatar::new(avatar, Kind::Node);
     let colors_at = colors as usize;
-    let cover = unsafe { Cover::find(described, WINDOW.load(Ordering::Relaxed)) }.filter(|_| {
+    let cover = unsafe { Cover::find(described, 2, WINDOW.load(Ordering::Relaxed)) }.filter(|_| {
         colors_at >= MIN_VALID_USER_PTR
             && unsafe { read_at::<u8>(colors_at, AVATAR_COLORS_HAS_DOT) } != 0
     });
@@ -455,6 +672,64 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
         add_to_node(node, cover.id);
         node
     }
+}
+
+/// Makes the avatar for the profile next to a direct message. It has a player with an address, and
+/// that says nothing about people without a picture of their own.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sunrise_panel_avatar_detour(
+    out: *mut u8,
+    person: Snowflake,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    a11: usize,
+    a12: usize,
+    a13: usize,
+) -> *mut c_void {
+    let orig = ORIG_IN_PANEL.load(Ordering::Acquire);
+    if orig.is_null() {
+        return out as *mut c_void;
+    }
+    let orig: FnPanelAvatar = unsafe { std::mem::transmute(orig) };
+    let result = unsafe { orig(out, person, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
+    if global_decorations().wants_dots() && is_plausible(out as usize) {
+        let player: usize = unsafe { read_at(out as usize, GPUI_AVATAR_PLAYER) };
+        if player != 0 {
+            IN_PANEL.lock().push((player, person));
+        }
+    }
+    result
+}
+
+/// Makes the node with the avatar in a profile that opens with a click on someone.
+pub unsafe extern "C" fn sunrise_profile_avatar_detour<const WHICH: usize>(
+    profile: *const u8,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+) -> *mut c_void {
+    let orig = ORIG_IN_PROFILE[WHICH].load(Ordering::Acquire);
+    if orig.is_null() {
+        return std::ptr::null_mut();
+    }
+    let person = unsafe { user_of_profile(profile) };
+    if person != 0 {
+        let mut profiles = PROFILES.lock();
+        let known = profiles.iter().position(|&id| id == person).unwrap_or(profiles.len() - 1);
+        profiles[..=known].rotate_right(1);
+        profiles[0] = person;
+    }
+    let orig: FnProfileAvatar = unsafe { std::mem::transmute(orig) };
+    unsafe { orig(profile, a2, a3, a4, a5, a6, a7) }
 }
 
 #[cfg(test)]
@@ -478,6 +753,20 @@ mod tests {
         ] {
             assert_eq!(person_in_address(address), person, "{address}");
         }
+    }
+
+    #[test]
+    fn pictures_for_people_without_one_have_a_number() {
+        for (address, number) in [
+            ("https://cdn.example/embed/avatars/3.png", Some(3)),
+            ("https://cdn.example/embed/avatars/3.png?size=80", Some(3)),
+            ("https://cdn.example/avatars/200000000000000002/3.webp", None),
+            ("https://cdn.example/embed/avatars/", None),
+        ] {
+            assert_eq!(number_of_default_picture(address), number, "{address}");
+        }
+        assert_eq!(default_picture_of(0), 0);
+        assert_eq!(default_picture_of(7 << 22), 1);
     }
 
     #[test]
