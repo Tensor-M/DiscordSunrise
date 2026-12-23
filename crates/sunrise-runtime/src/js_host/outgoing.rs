@@ -3,6 +3,7 @@
 use super::*;
 
 const LISTENERS: &str = "__sunrise_send_listeners";
+const OUT_OF_REACH: &str = "Sunrise cannot change messages in this version of Discord yet";
 /// A listener answers with the new text, `false` to stop the message, or anything else to leave
 /// it as it is. It can also promise to do so.
 const SCRIPT: &str = r#"
@@ -57,9 +58,17 @@ impl Drop for Question {
 pub(super) struct MessageListeners {
     ids: Mutex<Vec<u32>>,
     questions: Mutex<FxHashMap<u32, Question>>,
+    /// Set if messages leave without coming through here.
+    are_out_of_reach: Arc<AtomicBool>,
 }
 
 impl MessageListeners {
+    pub(super) fn new(are_out_of_reach: Arc<AtomicBool>) -> Self {
+        Self {
+            are_out_of_reach,
+            ..Self::default()
+        }
+    }
     /// A question that was answered already, or that nobody asked, is ignored.
     fn answer(&self, question: u32, verdict: MessageVerdict) {
         let question = self.questions.lock().remove(&question);
@@ -98,6 +107,12 @@ impl JsPluginRef {
 }
 
 impl JsHost {
+    /// Say so if Discord was not built as expected. A plugin that wants to change messages is told
+    /// then, instead of never being asked.
+    pub fn set_messages_in_reach(&self, are_in_reach: bool) {
+        self.messages_out_of_reach.store(!are_in_reach, Ordering::Release);
+    }
+
     /// Quick enough to ask for every message.
     pub fn wants_messages(&self) -> bool {
         let plugins = self.plugins.lock();
@@ -165,6 +180,9 @@ fn add_functions<'js>(
             st.broker
                 .require(PluginPermission::MESSAGE_SEND, "messages.onSend")
                 .map_err(|e| throw_js(&ctx, e))?;
+            if st.outgoing.are_out_of_reach.load(Ordering::Acquire) {
+                return Err(Exception::throw_message(&ctx, OUT_OF_REACH));
+            }
             let id = st.alloc_listener_id();
             let listeners: Object = ctx.globals().get(LISTENERS)?;
             listeners.set(id.to_string(), listener)?;

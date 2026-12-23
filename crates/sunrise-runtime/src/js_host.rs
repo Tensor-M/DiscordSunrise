@@ -212,6 +212,7 @@ impl PluginHostState {
         staging: bool,
         timers: timers::PluginTimers,
         promises: Arc<promises::PluginPromises>,
+        outgoing: outgoing::MessageListeners,
     ) -> Self {
         Self {
             plugin_id,
@@ -230,7 +231,7 @@ impl PluginHostState {
             next_listener_id: AtomicU32::new(1),
             timers,
             promises,
-            outgoing: outgoing::MessageListeners::default(),
+            outgoing,
         }
     }
 
@@ -590,6 +591,7 @@ pub struct JsHost {
     virtual_modules: VirtualModuleStore,
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
     timer_alarm: Arc<timers::TimerAlarm>,
+    messages_out_of_reach: Arc<AtomicBool>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -710,6 +712,7 @@ export const jsxDEV = jsx;
             virtual_modules,
             plugins: Mutex::new(FxHashMap::default()),
             timer_alarm: Arc::default(),
+            messages_out_of_reach: Arc::default(),
         })
     }
 
@@ -1169,6 +1172,7 @@ export const jsxDEV = jsx;
             true,
             timers::PluginTimers::new(self.timer_alarm.clone()),
             promises::PluginPromises::new(self.timer_alarm.clone()),
+            outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
