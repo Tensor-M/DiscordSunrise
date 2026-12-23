@@ -140,6 +140,14 @@ export interface StyleProps {
   motion?: MotionPreset;
 }
 
+export interface ClockSpec {
+  from_ms: number;
+  to_ms: number | null;
+  at_ms: number;
+  rate: number;
+  running: boolean;
+}
+
 export type WidgetType =
   | "Box"
   | "Row"
@@ -164,7 +172,9 @@ export type WidgetType =
   | { Spinner: { size?: number | null } }
   | { Tabs: { active: string; items: TabItemSpec[] } }
   | { Card: { title?: string | null; subtitle?: string | null; collapsible?: boolean; open?: boolean } }
-  | { Markdown: string };
+  | { Markdown: string }
+  | { Clock: ClockSpec }
+  | { TimeBar: { clock: ClockSpec; length_ms: number } };
 
 export interface UiNode {
   id: NodeId;
