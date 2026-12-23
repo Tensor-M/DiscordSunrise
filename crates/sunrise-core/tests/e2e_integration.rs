@@ -2486,8 +2486,17 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         let ids = session.runtime().wasm_host().loaded_plugin_ids();
         ids.contains(&"code-highlight".to_owned())
     };
+    let configs = &session.bridge().storage().configs;
+    configs.set("code-highlight", r#"{"palette":"gruvbox"}"#).expect("save");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
     assert!(is_running());
+    let host = session.runtime().wasm_host();
+    let paint = || host.transform_code_block("code-highlight", "rust", "let x = 1;").expect("paint");
+    let saved = paint();
+    host.on_setting_change("code-highlight", "palette", "\"midnight\"").expect("setting");
+    assert_ne!(saved, paint(), "it did not get its saved settings");
+    host.on_setting_change("code-highlight", "palette", "\"gruvbox\"").expect("setting");
+    assert_eq!(saved, paint());
     let run = || session.execute_command("/highlight code:x language:CSS", Some(4001), None).expect("run");
     assert!(run().expect("a result").ok);
     session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {

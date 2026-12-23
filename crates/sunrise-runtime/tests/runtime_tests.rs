@@ -881,11 +881,13 @@ fn commands_of_component_plugins_run() {
     assert!(!run(None, None).expect("run").expect("a result").ok);
     assert!(matches!(runtime.execute_command("/echo", None, None), Err(RuntimeError::Command(_))));
 
-    for (channel_id, cause) in [(13, "unreachable"), (14, "interrupt")] {
+    for (channel_id, cause) in [(13, "unreachable"), (14, "took too long")] {
         load(&["commands"]).expect("load again");
         assert_eq!(bridge.commands.lock().len(), 1);
         let err = run(Some(channel_id), None).expect_err("it stops");
         assert!(matches!(&err, RuntimeError::Wasm(text) if text.contains(cause)), "{err}");
+        let err = run(Some(10), None).expect_err("it crashed").to_string();
+        assert!(err.contains("off and on"), "{err}");
     }
 
     runtime.unload_plugin("echo").expect("unload");
@@ -919,7 +921,7 @@ fn waiting_for_a_request_does_not_stop_a_wasm_plugin() {
     for (channel_id, limit_ms) in [(16, 1000), (17, 3000)] {
         let started = Instant::now();
         let err = run(channel_id).expect_err("it never ends").to_string();
-        assert!(err.contains("interrupt"), "{err}");
+        assert!(err.contains("took too long"), "{err}");
         assert!(started.elapsed().as_millis() < limit_ms, "{channel_id}");
         load();
     }
