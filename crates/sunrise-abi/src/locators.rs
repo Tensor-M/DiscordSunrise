@@ -160,6 +160,7 @@ pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
+pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
 pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
 pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
 pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
@@ -215,6 +216,7 @@ pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
 pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
+pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -364,6 +366,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
+    RVA_NODE_OWN_STYLE,
     RVA_ACCOUNT_BY_ID,
     RVA_VOLUME_GET_PERSON,
     RVA_VOLUME_GET_STREAM,
@@ -434,6 +437,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE,
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
+    OFF_NODE_STYLE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,
