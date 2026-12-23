@@ -4,6 +4,7 @@ import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
 import { createMockOutgoing } from "./mock-api/outgoing.ts";
 import { createMockTimers } from "./mock-api/timers.ts";
+import { createMockTitleBar } from "./mock-api/title-bar.ts";
 import { createMockVoice } from "./mock-api/voice.ts";
 import {
   setSunriseHost,
@@ -181,6 +182,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   const media = createMockMedia();
   const outgoing = createMockOutgoing();
   const timers = createMockTimers();
+  const titleBar = createMockTitleBar();
   const voice = createMockVoice();
   const state: MockHostState = {
     currentUserId: "100000000000000001",
@@ -415,6 +417,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     },
     gui: {
       ...decorate.raw,
+      ...titleBar.raw,
       prepend(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "prepend", payload: JSON.parse(nodesJson) });
       },
@@ -469,6 +472,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       clearAll() {
         state.guiRules.clear();
         state.chatbarButtons.clear();
+        titleBar.buttons.clear();
         state.contextMenuItems = [];
         state.settingsSections = [];
       },
@@ -522,6 +526,13 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     commands: {
       register(commandDefJson, handler) {
         const def = JSON.parse(commandDefJson) as CommandDef;
+        for (const { name, option_type, choices = [] } of def.options) {
+          const type = { String: "string", Integer: "number", Number: "number" }[option_type as string];
+          const isInteger = option_type === "Integer";
+          if (choices.length > 25 || choices.some(({ value }) => typeof value !== type || (isInteger && !Number.isInteger(value)))) {
+            throw new Error(`the choices of option '${name}' do not fit`);
+          }
+        }
         state.commands.set(def.name, { def, fn: handler });
       },
       unregisterAll() {
@@ -574,6 +585,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     media,
     outgoing,
     timers,
+    titleBar,
     voice,
     emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
       const event: GatewayEvent = {

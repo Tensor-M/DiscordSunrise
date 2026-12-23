@@ -19,6 +19,9 @@ const guiFacade: GuiClient = {
   mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
   updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
   unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
   addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
@@ -106,6 +109,7 @@ export type * from "./api/loaded.ts";
 export type * from "./api/media.ts";
 export type * from "./api/outgoing.ts";
 export type * from "./api/timers.ts";
+export type * from "./api/title-bar.ts";
 export type * from "./api/voice.ts";
 export {
   definePlugin,
