@@ -34,6 +34,7 @@ import {
   type UiNode,
   type UserRecord,
   type VoiceStateRecord,
+  type CurrentCall,
 } from "@sunrise/sdk";
 
 export interface MountedSlot {
@@ -67,6 +68,7 @@ export interface MockHostState {
   messageEdits: Map<string, MessageEdit[]>;
   deletedMessages: Set<string>;
   voiceStates: Map<string, VoiceStateRecord>;
+  currentCall: CurrentCall | null;
   presences: Map<string, PresenceRecord>;
   relationships: RelationshipRecord[];
   readStates: Map<string, ReadStateRecord>;
@@ -175,7 +177,7 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
 export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
   const account = createMockAccount();
-  const decorate = createMockDecorate();
+  const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const loaded = createMockLoaded();
   const media = createMockMedia();
   const outgoing = createMockOutgoing();
@@ -192,6 +194,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     messageEdits: new Map(),
     deletedMessages: new Set(),
     voiceStates: new Map(),
+    currentCall: null,
     presences: new Map(),
     relationships: [],
     readStates: new Map(),
@@ -301,6 +304,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         const r = state.messages.get(id);
         return r ? JSON.stringify(r) : null;
       },
+      currentCall: () => state.currentCall && JSON.stringify(state.currentCall),
       getVoiceState: (userId) => {
         const r = state.voiceStates.get(userId);
         return r ? JSON.stringify(r) : null;

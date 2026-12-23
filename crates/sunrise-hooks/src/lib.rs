@@ -11,6 +11,7 @@ mod icon_table;
 pub mod manifest;
 pub mod update;
 pub mod net;
+mod node_render;
 pub mod pe;
 mod read_all;
 pub mod sandbox_shield;

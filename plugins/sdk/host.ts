@@ -54,6 +54,7 @@ import type {
   UiEvent,
   UserRecord,
   VoiceStateRecord,
+  CurrentCall,
 } from "./types.ts";
 import { toSnowflake } from "./types.ts";
 import { allocateHandlerId, flattenTree, normalizeStyle, type VNode, type VNodeStyle } from "./ui.ts";
@@ -123,6 +124,8 @@ export interface StoreClient {
   getMember(guildId: Snowflake | number, userId: Snowflake | number): MemberRecord | null;
   getMessage(id: Snowflake | number): MessageRecord | null;
   getVoiceState(userId: Snowflake | number): VoiceStateRecord | null;
+  /** Already up to date in `ctx.timers.after`, but not yet inside a gateway listener. */
+  currentCall(): CurrentCall | null;
   getPresence(userId: Snowflake | number): PresenceRecord | null;
   getRelationships(): RelationshipRecord[];
   isMessageDeleted(id: Snowflake | number): boolean;
@@ -430,6 +433,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     getMember: (guildId, userId) =>
       parseJsonOrNull<MemberRecord>(resolveHost().store.getMember(toSnowflake(guildId), toSnowflake(userId))),
     getMessage: (id) => parseJsonOrNull<MessageRecord>(resolveHost().store.getMessage(toSnowflake(id))),
+    currentCall: () => parseJsonOrNull<CurrentCall>(resolveHost().store.currentCall()),
     getVoiceState: (userId) => parseJsonOrNull<VoiceStateRecord>(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull<PresenceRecord>(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull<RelationshipRecord[]>(resolveHost().store.getRelationships()) ?? [],
@@ -602,6 +606,12 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       pluginId: pluginIdOf,
       bindClick: (onClick) => bindClick(resolveHost(), onClick),
       setIcon: applyIconRef,
+    }),
+    ...createDecorate({
+      raw: () => resolveHost().gui!,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+      logError: (message) => resolveHost().log("error", message),
     }),
     prepend(selector, tree, ruleId) {
       const host = resolveHost();

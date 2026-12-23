@@ -173,6 +173,7 @@ struct PendingHostMutations {
     clear_keybinds: bool,
     gui_rules: Vec<GuiMutationRule>,
     removed_gui_rules: Vec<String>,
+    decorators: decorate::Pending,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
@@ -203,6 +204,7 @@ impl Default for PendingHostMutations {
             clear_keybinds: false,
             gui_rules: Vec::new(),
             removed_gui_rules: Vec::new(),
+            decorators: decorate::Pending::default(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
@@ -375,6 +377,7 @@ impl PluginHostState {
         for rule in mutations.gui_rules {
             self.bridge.upsert_gui_mutation(rule)?;
         }
+        mutations.decorators.commit(&*self.bridge)?;
         for (asset_path, bytes) in mutations.svg_assets {
             self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
         }
@@ -2007,6 +2010,28 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map(|v| serde_json::to_string(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "currentCall",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.currentCall")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                // JavaScript would round the ids if they were numbers.
+                Ok(st.bridge.current_call().map(|call| {
+                    serde_json::json!({
+                        "channel_id": call.channel_id.to_string(),
+                        "guild_id": call.guild_id.map(|id| id.to_string()),
+                        "since_ms": call.since_ms,
+                    })
+                    .to_string()
+                }))
             })
             .map_err(make_err)?,
         )
