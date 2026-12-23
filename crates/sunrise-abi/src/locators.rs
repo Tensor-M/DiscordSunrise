@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 17;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 18;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -105,6 +105,7 @@ pub const RVA_MANA_PALETTE_GET_TOKEN: &str = "mana_palette_get_token";
 pub const RVA_ANY_ELEMENT_DROP: &str = "any_element_drop";
 pub const RVA_WINDOW_REFRESH: &str = "window_refresh";
 pub const RVA_WINDOW_NOTIFY_NEXT_FRAME: &str = "window_notify_next_frame";
+pub const RVA_DIV_SET_LABEL: &str = "div_set_label";
 pub const RVA_DIV_SET_TOOLTIP: &str = "div_set_tooltip";
 pub const RVA_MANA_CHECKBOX: &str = "mana_checkbox";
 pub const RVA_MANA_RADIO: &str = "mana_radio";
@@ -151,7 +152,7 @@ pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
 pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
-pub const OFF_INTERACTIVITY_TOOLTIP: &str = "interactivity_tooltip";
+pub const OFF_INTERACTIVITY_HITBOX: &str = "interactivity_hitbox";
 pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
 pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
 pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
@@ -176,6 +177,7 @@ pub const OFF_MESSAGE_FLAGS: &str = "message_flags";
 pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
+pub const OFF_TOOLTIP_OPTIONS_SIZE: &str = "tooltip_options_size";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
 pub const OFF_CLICKABLE_ON_CLICK: &str = "clickable_on_click";
 pub const OFF_CLICKABLE_NO_DRAG: &str = "clickable_no_drag";
@@ -269,6 +271,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_ANY_ELEMENT_DROP,
     RVA_WINDOW_REFRESH,
     RVA_WINDOW_NOTIFY_NEXT_FRAME,
+    RVA_DIV_SET_LABEL,
     RVA_DIV_SET_TOOLTIP,
     RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO,
@@ -329,7 +332,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_STYLE_SIZE,
     OFF_INTERACTIVITY_STYLE_PTR,
     OFF_INTERACTIVITY_ELEMENT_ID,
-    OFF_INTERACTIVITY_TOOLTIP,
+    OFF_INTERACTIVITY_HITBOX,
     OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY,
     OFF_WINDOW_INVALIDATOR,
@@ -354,6 +357,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MESSAGE_TYPE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
+    OFF_TOOLTIP_OPTIONS_SIZE,
     OFF_CLICKABLE_SIZE,
     OFF_CLICKABLE_ON_CLICK,
     OFF_CLICKABLE_NO_DRAG,

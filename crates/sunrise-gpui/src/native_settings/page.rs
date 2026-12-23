@@ -100,6 +100,7 @@ pub(super) fn render_native_page_into_div(
 ) -> bool {
     let _ = sync_live_tokens_if_changed();
     record_surface_view(RedrawSurface::SettingsPage, window);
+    crate::prepaint::await_render();
     let pass = MotionPass::begin(MOTION_SURFACE, window);
 
     let page = build_settings_page();
