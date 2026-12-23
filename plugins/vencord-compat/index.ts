@@ -53,5 +53,6 @@ export {
   type PreEditListener,
   type PreSendListener,
   type VencordCommand,
+  type VencordCommandChoice,
   type VencordCommandOption,
 } from "./apis.ts";

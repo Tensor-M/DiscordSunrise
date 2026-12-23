@@ -4,6 +4,7 @@ mod loaded;
 mod media;
 mod outgoing;
 mod timers;
+mod title_bar;
 mod voice;
 
 use parking_lot::{Mutex, RwLock};
@@ -176,6 +177,7 @@ struct PendingHostMutations {
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
+    title_bar_changes: Vec<title_bar::TitleBarChange>,
     context_menu_items: Vec<ContextMenuItemSpec>,
     settings_sections: Vec<PluginSettingsSectionSpec>,
     settings_schemas: Option<Vec<PluginSettingDef>>,
@@ -206,6 +208,7 @@ impl Default for PendingHostMutations {
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
+            title_bar_changes: Vec::new(),
             context_menu_items: Vec::new(),
             settings_sections: Vec::new(),
             settings_schemas: None,
@@ -363,6 +366,7 @@ impl PluginHostState {
         if mutations.clear_gui {
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
             let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
             let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
@@ -382,6 +386,9 @@ impl PluginHostState {
         }
         for button in mutations.chatbar_buttons {
             self.bridge.upsert_chatbar_button(button)?;
+        }
+        for change in mutations.title_bar_changes {
+            change.apply(&*self.bridge, &self.plugin_id)?;
         }
         for item in mutations.context_menu_items {
             self.bridge.add_context_menu_item(item)?;
@@ -416,6 +423,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
@@ -1764,6 +1772,7 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
     decorate::add_to(ctx, &gui, state.clone())?;
+    title_bar::add_to(ctx, &gui, state.clone())?;
     host.set("gui", gui)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
@@ -3251,6 +3260,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_title_bar_buttons(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_modals(&st.plugin_id);

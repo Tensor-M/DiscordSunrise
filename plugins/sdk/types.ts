@@ -1,5 +1,6 @@
 import type { RawAccount } from "./api/account.ts";
 import type { RawDecorate } from "./api/decorate.ts";
+import type { RawTitleBar } from "./api/title-bar.ts";
 import type { RawLoaded } from "./api/loaded.ts";
 import type { RawMedia } from "./api/media.ts";
 import type { RawOutgoing } from "./api/outgoing.ts";
@@ -328,11 +329,19 @@ export type CommandOptionType =
   | "Role"
   | "Number";
 
+/** `name` is what people pick, `value` is what the command gets. */
+export interface CommandChoice {
+  name: string;
+  value: string | number;
+}
+
 export interface CommandOption {
   name: string;
   description: string;
   option_type: CommandOptionType;
   required: boolean;
+  /** Up to 25, for `String`, `Integer` and `Number`. Nothing else is accepted then. */
+  choices?: CommandChoice[];
 }
 
 export interface CommandDef {
@@ -578,6 +587,20 @@ export interface ChatbarButtonSpec {
   handler_id: HandlerId;
 }
 
+export interface TitleBarButtonSpec {
+  button_id: string;
+  plugin_id: string;
+  tooltip: string;
+  icon_id: number;
+  active_icon_id: number | null;
+  svg_asset_path: string | null;
+  active_svg_asset_path?: string | null;
+  active: boolean;
+  danger: boolean;
+  handler_id: HandlerId;
+  outside_handler_id: HandlerId | null;
+}
+
 export interface EndpointRuleSpec {
   rule_id: string;
   plugin_id: string;
@@ -656,7 +679,7 @@ export interface RawSunriseHost {
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
   };
-  gui?: RawDecorate & {
+  gui?: RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;
     append(ruleId: string, selector: string, nodesJson: string): void;
     replaceChildren(ruleId: string, selector: string, nodesJson: string): void;
