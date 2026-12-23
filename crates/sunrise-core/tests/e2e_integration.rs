@@ -2597,6 +2597,7 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
 
 #[test]
 fn e2e_a_message_that_discord_reads_reaches_the_store_and_the_plugins() {
+    let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let session =
         SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("create session");
@@ -2636,4 +2637,69 @@ fn e2e_a_message_that_discord_reads_reaches_the_store_and_the_plugins() {
     assert_eq!(session.bridge().get_message(70).expect("stored").content, "from before the start");
     let loaded = session.bridge().kv_get("history", "loaded").expect("kv_get").expect("plugin was called");
     assert_eq!(serde_json::from_str::<Value>(&loaded).expect("json"), json!([message]));
+}
+
+#[test]
+fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use sunrise_gpui::native_settings::NativeSettingsAction;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source = r#"
+        const store = { apiKey: "", language: "en" };
+        globalThis.__sunrise_register({
+            settings: {
+                def: { apiKey: { type: 10, default: "" }, language: { type: 1, default: "en" } },
+                store,
+            },
+            start() {},
+            onSettingChange(key, value) { store[key] = value; }
+        });
+    "#;
+    let start = || {
+        let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+            .expect("headless core session");
+        let manifest = sunrise_abi::PluginManifest {
+            id: "keyed".to_owned(),
+            name: "Keyed".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Has a key".to_owned(),
+            authors: vec!["Sunrise".to_owned()],
+            entry: "keyed.js".to_owned(),
+            builtin: false,
+            is_wasm: false,
+            permissions: sunrise_abi::PluginPermission::empty(),
+            subscribed_events: Vec::new(),
+        };
+        let broker = sunrise_runtime::PermissionBroker::from_scopes("keyed", &[]).unwrap();
+        session
+            .runtime()
+            .load_js_plugin_with_broker(manifest, broker, source, "keyed.js")
+            .expect("load keyed");
+        session
+    };
+    let in_plugin = |session: &SunriseCoreSession| {
+        session
+            .runtime()
+            .js_host()
+            .eval_plugin_script("keyed", "__sunrise_plugin.settings.store.apiKey")
+            .unwrap()
+    };
+    let file = || std::fs::read_to_string(tmp.path().join("config/keyed.json")).unwrap();
+
+    let session = start();
+    for (key, value) in [("apiKey", "made-up-key-1234"), ("language", "de")] {
+        session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+            plugin_id: "keyed".to_owned(),
+            key: key.to_owned(),
+            value_json: json!(value).to_string(),
+        });
+    }
+    assert_eq!(in_plugin(&session), "made-up-key-1234");
+    assert_eq!(file(), r#"{"language":"de"}"#);
+    drop(session);
+
+    let session = start();
+    assert_eq!(in_plugin(&session), "", "nothing was read yet");
+    session.sync_plugin_settings_from_js("keyed");
+    assert_eq!(in_plugin(&session), "made-up-key-1234");
 }

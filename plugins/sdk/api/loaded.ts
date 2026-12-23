@@ -2,7 +2,7 @@
 export interface LoadedMessage {
   id: string;
   channel_id: string;
-  /** Missing in direct messages. */
+  /** Missing in direct messages, but also if Sunrise does not know the channel. */
   guild_id?: string;
   author: { id: string; username: string; global_name?: string | null; avatar?: string | null; bot?: boolean };
   content: string;

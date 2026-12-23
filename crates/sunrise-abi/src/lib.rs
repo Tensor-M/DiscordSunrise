@@ -24,6 +24,10 @@ pub use css::{
     SymbolId, SymbolInterner, TaffyPatch, ThemeImportDiagnostic, ThemeMetadata, TransitionSpec,
     VisualStylePatch, WallpaperSpec,
 };
+pub use locators::{
+    OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
+    RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
+};
 pub use plugin_api::*;
 pub use locators::RVA_MESSAGE_FROM_JSON;
 pub use locators::{
@@ -38,6 +42,9 @@ pub use locators::{
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
+    OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
+    OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
+    RVA_NODE_SET_NAME,
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
@@ -88,14 +95,15 @@ pub use sandbox::{
 };
 pub use shortcut::{Shortcut, ShortcutError};
 pub use store::{
-    ActivityRecord, ChannelRecord, GuildRecord, HydrationLevel, MemberRecord, MessageEdit,
+    ActivityRecord, ChannelRecord, CurrentCall, GuildRecord, HydrationLevel, MemberRecord,
+    MessageEdit,
     MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,
     ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord, VoiceStateRecord,
 };
 pub use ui::{
-    BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ColorValue, ContextMenuItemSpec,
-    Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule, GuiSelector, HandlerId,
-    IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
+    BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ClockSpec, ColorValue,
+    ContextMenuItemSpec, Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule,
+    GuiSelector, HandlerId, IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
     PluginSettingsSectionSpec, SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU,
     SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR, SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR,
     SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME,

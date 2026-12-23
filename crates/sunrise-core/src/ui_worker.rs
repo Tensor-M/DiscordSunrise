@@ -45,6 +45,8 @@ pub enum UiJob {
     /// Hands the messages that Discord has loaded to the plugins.
     LoadedMessages,
     RefreshSnapshot,
+    /// Runs the plugin timers that are due.
+    PluginTimers,
 }
 
 impl UiJob {
@@ -88,6 +90,8 @@ struct Queue {
     fetches: usize,
     is_busy: bool,
     is_closed: bool,
+    /// When a plugin's timer is due next.
+    timers_due: Option<Instant>,
 }
 
 impl Queue {
@@ -126,6 +130,16 @@ impl UiWorker {
             _ => queue.jobs.push_back(job),
         }
         self.shared.changed.notify_all();
+    }
+
+    /// Call the result with the time when a plugin's timer is due.
+    pub fn timer_alarm(&self) -> impl Fn(Instant) + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move |due| {
+            let mut queue = shared.queue.lock();
+            queue.timers_due = Some(queue.timers_due.map_or(due, |earlier| earlier.min(due)));
+            shared.changed.notify_all();
+        }
     }
 
     /// Returns false if the jobs took longer than `timeout`.
@@ -212,7 +226,17 @@ fn next_job(shared: &Shared) -> Option<UiJob> {
             queue.is_busy = true;
             return Some(job);
         }
-        shared.changed.wait(&mut queue);
+        match queue.timers_due {
+            Some(due) if due <= Instant::now() => {
+                queue.timers_due = None;
+                queue.is_busy = true;
+                return Some(UiJob::PluginTimers);
+            }
+            Some(due) => {
+                shared.changed.wait_until(&mut queue, due);
+            }
+            None => shared.changed.wait(&mut queue),
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use sunrise_abi::{
     LocatorTable, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY,
     OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_INVALIDATOR, OFF_WINDOW_VIEW_STACK_LEN,
@@ -29,6 +30,10 @@ const MAX_WINDOWS: usize = 256;
 const MAX_VIEW_STACK: usize = 4096;
 const MAX_CONTENT_MASKS: usize = 4096;
 const MAX_VIEWS_PER_SURFACE: usize = 32;
+/// How long to wait if Discord is busy when a view is due.
+const WAKE_RETRY: Duration = Duration::from_millis(50);
+/// A wake-up this late got lost, for example with the window that was to run it.
+const WAKE_IS_LOST: Duration = Duration::from_secs(2);
 
 pub type FnWindowRefresh = unsafe extern "C" fn(window: *mut c_void);
 pub type FnWindowNotifyNextFrame =
@@ -54,7 +59,7 @@ pub enum RedrawSurface {
 const SURFACE_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HostView {
+pub(crate) struct HostView {
     window: usize,
     index: u32,
     generation: u32,
@@ -62,6 +67,9 @@ struct HostView {
 
 static SURFACE_VIEWS: Mutex<[Vec<HostView>; SURFACE_COUNT]> =
     Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+/// Views to re-render later, each at most once.
+static WAKE_UPS: Mutex<Vec<(HostView, Instant)>> = Mutex::new(Vec::new());
 
 pub fn install_window_redraw_from_locators(
     module_base: usize,
@@ -402,6 +410,59 @@ pub fn request_next_frame(window: *mut c_void) -> bool {
     }
 }
 
+/// Like `request_next_frame`, but after `delay`. The view has to ask again each time it renders,
+/// so nothing is left running once it is gone.
+pub fn request_frame_after(window: *mut c_void, delay: Duration) {
+    let (Some(view), Some(hwnd)) = (current_view(window), crate::wndproc::subclassed_hwnd()) else {
+        return;
+    };
+    let now = Instant::now();
+    if is_first_wake_up(&mut WAKE_UPS.lock(), view, now, now + delay) {
+        crate::wndproc::post_ui_thread_task_after(hwnd, delay, |_| wake_due_views());
+    }
+}
+
+/// Notes when to wake `view`. False if that happens earlier anyway.
+fn is_first_wake_up(
+    wake_ups: &mut Vec<(HostView, Instant)>,
+    view: HostView,
+    now: Instant,
+    due: Instant,
+) -> bool {
+    wake_ups.retain(|(_, at)| *at + WAKE_IS_LOST > now);
+    match wake_ups.iter_mut().find(|(known, _)| *known == view) {
+        Some((_, at)) if *at <= due => return false,
+        Some((_, at)) => *at = due,
+        None => wake_ups.push((view, due)),
+    }
+    true
+}
+
+fn wake_due_views() {
+    let now = Instant::now();
+    let is_waiting = {
+        let mut wake_ups = WAKE_UPS.lock();
+        wake_ups.retain(|(_, at)| *at + WAKE_IS_LOST > now);
+        !wake_ups.is_empty()
+    };
+    let open = live_windows();
+    if open.is_empty() && is_waiting {
+        if let Some(hwnd) = crate::wndproc::subclassed_hwnd() {
+            crate::wndproc::post_ui_thread_task_after(hwnd, WAKE_RETRY, |_| wake_due_views());
+        }
+        return;
+    }
+    let due: Vec<_> = WAKE_UPS
+        .lock()
+        .extract_if(.., |(_, at)| *at <= now)
+        .collect();
+    for (view, _) in due {
+        if open.contains(&view.window) {
+            notify_on_next_frame(view);
+        }
+    }
+}
+
 /// Call while a view is rendering. Remembers it as a host of `surface`, so input handlers can
 /// re-render just that view later.
 pub fn record_surface_view(surface: RedrawSurface, window: *mut c_void) {
@@ -424,12 +485,28 @@ pub fn forget_surface_views(surface: RedrawSurface) {
     SURFACE_VIEWS.lock()[surface as usize].clear();
 }
 
-fn notify_surface_now(surface: RedrawSurface) -> bool {
-    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
-        return false;
+/// Call while a view is rendering, with the window that view got.
+pub(crate) fn view_being_drawn(window: *mut c_void) -> Option<HostView> {
+    current_view(window)
+}
+
+/// Re-renders these views on the next frame, or everything if that is not possible.
+pub(crate) fn redraw_views(views: &[HostView]) {
+    if !views.is_empty() && !notify_views_now(views) {
+        crate::settings_shell::invalidate_phoenix_window();
     }
+}
+
+fn notify_surface_now(surface: RedrawSurface) -> bool {
     let views = SURFACE_VIEWS.lock()[surface as usize].clone();
-    if views.is_empty() {
+    notify_views_now(&views)
+}
+
+fn notify_views_now(views: &[HostView]) -> bool {
+    if views.is_empty()
+        || !is_window_redraw_installed()
+        || !crate::wndproc::is_on_ui_thread()
+    {
         return false;
     }
     let open = live_windows();
@@ -439,7 +516,7 @@ fn notify_surface_now(surface: RedrawSurface) -> bool {
     let mut notified = false;
     for view in views {
         if open.contains(&view.window) {
-            notify_on_next_frame(view);
+            notify_on_next_frame(*view);
             notified = true;
         }
     }
@@ -482,6 +559,25 @@ mod tests {
             fake_window.as_mut_ptr() as *mut c_void,
         );
         assert!(!notify_surface_now(RedrawSurface::SettingsPage));
+    }
+
+    #[test]
+    fn a_view_is_only_woken_once_for_the_next_change() {
+        let view = |index| HostView {
+            window: 0x10000,
+            index,
+            generation: 1,
+        };
+        let now = Instant::now();
+        let after = |ms| now + Duration::from_millis(ms);
+        let mut wake_ups = Vec::new();
+        assert!(is_first_wake_up(&mut wake_ups, view(1), now, after(900)));
+        assert!(!is_first_wake_up(&mut wake_ups, view(1), now, after(900)));
+        assert!(is_first_wake_up(&mut wake_ups, view(2), now, after(950)));
+        assert!(is_first_wake_up(&mut wake_ups, view(1), now, after(300)), "earlier than planned");
+        assert_eq!(wake_ups, vec![(view(1), after(300)), (view(2), after(950))]);
+        assert!(is_first_wake_up(&mut wake_ups, view(1), after(9_000), after(9_500)));
+        assert_eq!(wake_ups, vec![(view(1), after(9_500))]);
     }
 
     #[test]
