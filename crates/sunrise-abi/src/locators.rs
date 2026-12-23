@@ -154,6 +154,9 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
+pub const RVA_EDIT_SAVE: &str = "edit_save";
+pub const RVA_EDIT_PLAN: &str = "edit_plan";
+pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
 pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
@@ -211,6 +214,7 @@ pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
@@ -372,6 +376,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
+    RVA_EDIT_SAVE,
+    RVA_EDIT_PLAN,
+    RVA_EDIT_HAS_BLANK,
     RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
@@ -444,6 +451,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,
     OFF_ITEM_MESSAGE,

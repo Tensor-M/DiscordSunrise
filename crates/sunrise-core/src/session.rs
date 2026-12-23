@@ -20,7 +20,8 @@ use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
     MarketplaceConfig, MarketplacePackage, MarketplaceSource, RestHookOutcome,
-    RestResponseHookOutcome, RestTransport, UpstreamOverride, version_satisfies,
+    RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
+    version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
@@ -53,11 +54,16 @@ use sunrise_runtime::{
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
 
+mod outgoing;
+mod web_requests;
+
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::slow_plugins::SlowPlugins;
 use crate::ui_worker::{UiJob, UiWorker};
+use outgoing::OutgoingMessages;
+use web_requests::{TypedServers, WebRequests};
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistManifestEntry {
@@ -116,6 +122,18 @@ impl CommandHost for SessionCommands {
             .map(|session| session.runtime.list_commands())
             .unwrap_or_default()
     }
+
+    fn wants_messages(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|session| session.runtime.js_host().wants_messages())
+    }
+
+    fn check_message(&self, message: TypedCommand) {
+        if let Some(session) = self.0.upgrade() {
+            session.queue_ui_job(UiJob::CheckMessage(message));
+        }
+    }
 }
 
 fn reading_time_ms(text: &str) -> u32 {
@@ -134,6 +152,8 @@ pub struct SunriseSessionConfig {
     pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
     pub rest_transport: Option<Arc<dyn RestTransport>>,
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    /// Whether plugins can reach other servers, if there is no `external_fetch`.
+    pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
     pub enable_loopback_proxy: bool,
     pub upstream_override: Option<UpstreamOverride>,
@@ -159,6 +179,7 @@ impl SunriseSessionConfig {
             host_ops: None,
             rest_transport: None,
             external_fetch: None,
+            web_requests: false,
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
             enable_loopback_proxy: false,
             upstream_override: None,
@@ -209,34 +230,11 @@ pub struct SunriseCoreSession {
     boot_stage: BootStage,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
+    typed_servers: TypedServers,
+    outgoing: OutgoingMessages,
     slow_plugins: SlowPlugins,
 }
 
-struct DefaultExternalFetchHandler {
-    telemetry_blocker: Arc<sunrise_data::TelemetryBlocker>,
-}
-
-impl ExternalFetchHandler for DefaultExternalFetchHandler {
-    fn fetch(
-        &self,
-        _plugin_id: &str,
-        url: &str,
-        _options_json: Option<&str>,
-    ) -> Result<String, sunrise_runtime::RuntimeError> {
-        let host = url
-            .trim()
-            .strip_prefix("https://")
-            .or_else(|| url.trim().strip_prefix("http://"))
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|hp| hp.split(':').next());
-        if let Some(h) = host {
-            if self.telemetry_blocker.check_connect_host(h).is_some() {
-                return Ok(r#"{"status":403,"headers":{"x-sunrise-blocked":"telemetry"},"body":""}"#.to_owned());
-            }
-        }
-        Ok(r#"{"status":503,"headers":{},"body":""}"#.to_owned())
-    }
-}
 
 impl SunriseCoreSession {
     pub fn new(config: SunriseSessionConfig) -> Result<Arc<Self>, CoreError> {
@@ -286,9 +284,11 @@ impl SunriseCoreSession {
         };
         let external_fetch: Option<Arc<dyn ExternalFetchHandler>> =
             Some(config.external_fetch.unwrap_or_else(|| {
-                Arc::new(DefaultExternalFetchHandler {
-                    telemetry_blocker: bridge.telemetry_blocker().clone(),
-                })
+                Arc::new(WebRequests::new(
+                    config.web_requests,
+                    tokio_rt.handle().clone(),
+                    bridge.telemetry_blocker().clone(),
+                ))
             }));
         let runtime = Arc::new(SunriseRuntime::new(
             runtime_cfg,
@@ -400,6 +400,7 @@ impl SunriseCoreSession {
         let _ = marketplace.load_saved_index();
         let marketplace_status = describe_catalog(&marketplace, false);
 
+        let typed_servers = TypedServers::load(bridge.storage());
         let session = Arc::new(Self {
             data_dir: config.data_dir,
             bridge,
@@ -419,8 +420,11 @@ impl SunriseCoreSession {
             boot_stage: config.boot_stage,
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
+            typed_servers,
+            outgoing: OutgoingMessages::default(),
             slow_plugins: SlowPlugins::default(),
         });
+        session.outgoing.set_session(Arc::downgrade(&session));
 
         if let Some(dist_dir) = config.plugins_dist_dir {
             if dist_dir.join("manifest.json").is_file() {
@@ -542,7 +546,7 @@ impl SunriseCoreSession {
                     broker = broker.with_rest_write(true);
                 }
                 if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                    match self.allow_servers(broker, &manifest.id) {
                         Ok(b) => broker = b,
                         Err(err) => {
                             tracing::warn!(plugin = %manifest.id, error = %err, "marketplace plugin allowlist failed");
@@ -630,7 +634,7 @@ impl SunriseCoreSession {
             broker = broker.with_rest_write(true);
         }
         if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            broker = broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id))?;
+            broker = self.allow_servers(broker, &manifest.id)?;
         }
         let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         // A new version does not turn a plugin on that was turned off.
@@ -864,7 +868,7 @@ impl SunriseCoreSession {
                     broker = broker.with_rest_write(true);
                 }
                 if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                    match self.allow_servers(broker, &manifest.id) {
                         Ok(b) => broker = b,
                         Err(err) => {
                             tracing::warn!(plugin = %entry.id, error = %err, "failed to configure fetch allowlist");
@@ -1795,6 +1799,7 @@ impl SunriseCoreSession {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(default_json) {
                         self.bridge.sync_plugin_setting(plugin_id, key, val);
                     }
+                    self.typed_servers.note(self.bridge.storage(), plugin_id, key, default_json);
                     let _ = self
                         .runtime
                         .js_host()
@@ -1902,6 +1907,11 @@ impl SunriseCoreSession {
             UiJob::ShowsActivity(state) => self.runtime.js_host().notify_shows_activity(*state),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
             UiJob::PluginTimers => self.run_plugin_timers(),
+            UiJob::CheckMessage(message) => self.check_message(message),
+            UiJob::MessageVerdict { run, turn, verdict } => {
+                self.take_verdict(*run, *turn, verdict);
+            }
+            UiJob::MessageTimeout(run) => self.end_message_time(*run),
         }
     }
 
@@ -1923,6 +1933,14 @@ impl SunriseCoreSession {
         for (plugin_id, timer_id) in host.due_timers(Instant::now()) {
             let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
                 host.run_timer(&plugin_id, timer_id);
+            });
+            if has_changed {
+                self.refresh_plugin_settings_shown(&plugin_id);
+            }
+        }
+        for plugin_id in host.plugins_with_answers() {
+            let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
+                host.answer_promises(&plugin_id);
             });
             if has_changed {
                 self.refresh_plugin_settings_shown(&plugin_id);
@@ -2323,7 +2341,7 @@ impl SunriseCoreSession {
             broker = broker.with_rest_write(true);
         }
         if src.manifest.permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            let Ok(b) = broker.with_allowed_hosts(default_builtin_fetch_hosts(plugin_id)) else {
+            let Ok(b) = self.allow_servers(broker, plugin_id) else {
                 return false;
             };
             broker = b;
@@ -2417,6 +2435,7 @@ impl SunriseCoreSession {
             } => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(value_json) {
                     self.bridge.sync_plugin_setting(plugin_id, key, val);
+                    self.typed_servers.note(self.bridge.storage(), plugin_id, key, value_json);
                     self.save_plugin_settings(plugin_id);
                 }
                 let _ = self
@@ -2508,17 +2527,6 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
     perms
 }
 
-fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
-    match plugin_id {
-        "pronoun-db" => vec!["pronoundb.org".to_owned()],
-        "translate" => vec![
-            "translate.googleapis.com".to_owned(),
-            "api-free.deepl.com".to_owned(),
-            "libretranslate.com".to_owned(),
-        ],
-        _ => Vec::new(),
-    }
-}
 
 /// What a setting without a default starts as.
 fn empty_setting_json(option_type: SettingOptionType, min: Option<f64>) -> String {

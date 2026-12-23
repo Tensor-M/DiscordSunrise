@@ -16,6 +16,7 @@ use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
 use sunrise_gpui::native_settings::{NativeSettingsAction, invalidate_phoenix_window};
 use sunrise_gpui::slash_commands::TypedCommand;
+use sunrise_runtime::MessageVerdict;
 
 use crate::session::SunriseCoreSession;
 
@@ -47,11 +48,41 @@ pub enum UiJob {
     /// Whether others see the activity now.
     ShowsActivity(Option<bool>),
     RefreshSnapshot,
-    /// Runs the plugin timers that are due.
+    /// Runs the plugin timers that are due, and hands over what plugins waited for.
     PluginTimers,
+    /// Asks the plugins about a message that Discord has not sent yet.
+    CheckMessage(TypedCommand),
+    MessageVerdict {
+        run: u64,
+        turn: usize,
+        verdict: MessageVerdict,
+    },
+    MessageTimeout(u64),
 }
 
 impl UiJob {
+    /// All that is logged about a job. The rest can be what someone typed, even a key.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SettingsAction(_) => "settings action",
+            Self::InstallPackage { .. } => "install",
+            Self::DrawerCommand(_) => "drawer command",
+            Self::ChatbarClick { .. } => "chat bar click",
+            Self::PluginClick(_) => "plugin click",
+            Self::RunCommand(_) => "slash command",
+            Self::PluginEvent(_) => "plugin event",
+            Self::OverlayEvents => "overlay events",
+            Self::DroppedRequest(_) => "dropped request",
+            Self::LoadedMessages => "loaded messages",
+            Self::ShowsActivity(_) => "activity",
+            Self::RefreshSnapshot => "refresh",
+            Self::PluginTimers => "plugin timers",
+            Self::CheckMessage(_) => "message",
+            Self::MessageVerdict { .. } => "message verdict",
+            Self::MessageTimeout(_) => "message timeout",
+        }
+    }
+
     /// Whether doing `self` right after `previous` makes `previous` pointless. Typing into a
     /// setting would otherwise save every letter.
     fn replaces(&self, previous: &Self) -> bool {
@@ -193,7 +224,7 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| session.run_ui_job(&job)));
         if outcome.is_err() {
-            tracing::error!(?job, "a Sunrise UI job panicked");
+            tracing::error!(job = job.name(), "a Sunrise UI job panicked");
         }
         drop(session);
         finish_job(shared, started);

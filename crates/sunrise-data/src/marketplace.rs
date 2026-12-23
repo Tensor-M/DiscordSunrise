@@ -310,7 +310,7 @@ pub struct MarketplaceClient {
     catalog: RwLock<Option<Catalog>>,
 }
 
-fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
+pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]

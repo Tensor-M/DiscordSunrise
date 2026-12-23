@@ -334,6 +334,7 @@ fn run_entrypoint_bootstrap() {
         host_ops,
         rest_transport: None,
         external_fetch: None,
+        web_requests: true,
         rpc: None,
         enable_loopback_proxy: enable_proxy,
         upstream_override: None,

@@ -2,7 +2,6 @@ mod account;
 mod decorate;
 mod loaded;
 mod media;
-mod outgoing;
 mod voice;
 
 use dashmap::DashMap;
