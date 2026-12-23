@@ -810,6 +810,90 @@ fn wasm_plugins_can_declare_choices() {
 }
 
 #[test]
+fn commands_of_core_wasm_plugins_run() {
+    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm");
+    let bytes = std::fs::read(&wasm_path).expect("built wasm plugin");
+    let (runtime, bridge, _frames) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("code-highlight", scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes("code-highlight", broker, &bytes).expect("load");
+    };
+    load(&["ui:slots"]);
+    assert!(runtime.find_command("/highlight").is_none(), "it has no permission");
+    assert!(bridge.logs.lock().iter().any(|(_, level, text)| level == "warn" && text.contains("COMMANDS")));
+
+    load(&["ui:slots", "commands"]);
+    let def = runtime.find_command("/highlight").expect("highlight");
+    assert_eq!(def.plugin_id, "code-highlight");
+    assert_eq!(bridge.commands.lock().as_slice(), std::slice::from_ref(&def));
+    let choices: Vec<_> = def.options[1].choices.iter().map(|choice| choice.name.as_str()).collect();
+    assert_eq!(choices, ["Rust", "JavaScript", "TypeScript", "JSON", "Python", "CSS", "Bash"]);
+
+    let run = |text: &str| runtime.execute_command(text, Some(10), None).map(|result| result.expect("a result"));
+    for (text, ok, reply) in [
+        ("/highlight code:let x = 1; language:Rust", true, "highlighted 1 block(s) (Rust: 10 chars)"),
+        ("/highlight language:bash code:echo \"hé\"", true, "highlighted 1 block(s) (Bash: 10 chars)"),
+        ("/highlight code:```py\nx = 1\n```", true, "highlighted 1 block(s) (Python: 5 chars)"),
+        ("/highlight code:let x = 1;", false, "Choose a language or use a code block"),
+    ] {
+        let result = run(text).expect(text);
+        assert_eq!((result.ok, result.reply_text.as_deref()), (ok, Some(reply)), "{text}");
+    }
+    assert!(matches!(run("/highlight code:x language:Cobol"), Err(RuntimeError::Command(_))));
+
+    runtime.unload_plugin("code-highlight").expect("unload");
+    assert!(runtime.find_command("/highlight").is_none());
+    assert!(bridge.commands.lock().is_empty());
+    assert!(runtime.execute_command("/highlight code:x", None, None).expect("no error").is_none());
+}
+
+fn build_command_component() -> Vec<u8> {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(wit).expect("wit");
+    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
+    let mut module = wat::parse_str(include_str!("command_plugin.wat")).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+#[test]
+fn commands_of_component_plugins_run() {
+    let bytes = build_command_component();
+    let (runtime, bridge, _frames) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("echo", scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes("echo", broker, &bytes)
+    };
+    let err = load(&["ui:slots"]).err().expect("it has no permission").to_string();
+    assert!(err.contains("missing permission"), "{err}");
+    assert!(runtime.list_commands().is_empty());
+
+    load(&["commands"]).expect("load");
+    let run = |channel_id, guild_id| runtime.execute_command("/echo times:Twice", channel_id, guild_id);
+    let result = run(Some(10), Some(1)).expect("run").expect("a result");
+    assert!(result.ok);
+    assert_eq!(result.reply_text.as_deref(), Some("echo"));
+    assert_eq!(result.send_content.as_deref(), Some(r#"{"times":2}"#));
+    assert!(!run(None, None).expect("run").expect("a result").ok);
+    assert!(matches!(runtime.execute_command("/echo", None, None), Err(RuntimeError::Command(_))));
+
+    for (channel_id, cause) in [(13, "unreachable"), (14, "interrupt")] {
+        load(&["commands"]).expect("load again");
+        assert_eq!(bridge.commands.lock().len(), 1);
+        let err = run(Some(channel_id), None).expect_err("it stops");
+        assert!(matches!(&err, RuntimeError::Wasm(text) if text.contains(cause)), "{err}");
+    }
+
+    runtime.unload_plugin("echo").expect("unload");
+    assert!(runtime.find_command("/echo").is_none());
+    assert!(bridge.commands.lock().is_empty());
+}
+
+#[test]
 fn choices_reach_a_command_as_their_values() {
     let (runtime, _bridge, _frames) = make_runtime();
     let load = |id: &str, options: &str| {

@@ -1230,7 +1230,7 @@ impl SunriseCoreSession {
                 let plugin_id = stem
                     .trim_start_matches("sunrise_wasm_")
                     .replace('_', "-");
-                if let Ok(id) = self.load_wasm_plugin(&plugin_id, &["ui:slots"], &path) {
+                if let Ok(id) = self.load_wasm_plugin(&plugin_id, &["ui:slots", "commands"], &path) {
                     // Only a loaded plugin can say what its id is.
                     if disabled.contains(&id) {
                         let _ = self.runtime.unload_plugin(&id);

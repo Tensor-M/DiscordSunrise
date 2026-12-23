@@ -41,3 +41,6 @@ oxc_transformer = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+wat = "~1.244"
+wit-component = "0.244"
+wit-parser = "0.244"
