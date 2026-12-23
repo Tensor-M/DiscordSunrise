@@ -138,6 +138,7 @@ export interface StyleProps {
   max_height?: number;
   overflow?: string;
   cursor?: string;
+  show_on_hover?: boolean;
   hover?: StyleProps;
   focus?: StyleProps;
   motion?: MotionPreset;
@@ -644,7 +645,7 @@ export interface RawSunriseHost {
     onResponse(handler: (reqJson: string, respJson: string) => string | null | undefined): number;
     send(method: string, path: string, headersJson?: string, body?: string | null): string;
   };
-  fetch(url: string, optionsJson?: string): string;
+  fetch(url: string, optionsJson?: string): Promise<string>;
   store: {
     currentUserId(): string | null;
     getUser(id: string): string | null;

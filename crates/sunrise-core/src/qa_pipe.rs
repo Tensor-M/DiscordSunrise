@@ -43,7 +43,7 @@ use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
     is_holding_messages, is_slash_commands_hook_installed, submit_count,
 };
-use sunrise_gpui::title_bar_buttons::title_bar_buttons;
+use sunrise_gpui::title_bar_buttons::{title_bar_buttons, title_bar_clicks};
 use sunrise_gpui::wndproc::{
     is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
     request_overlay_redraw, subclassed_hwnd,
@@ -493,6 +493,9 @@ fn build_status_response(
     data.insert("marketplace_status".to_owned(), json!(session.marketplace_status()));
     data.insert("chatbar_buttons".to_owned(), json!(chatbar_buttons));
     data.insert("title_bar_buttons".to_owned(), json!(title_bar_buttons()));
+    let [mouse_downs, listener_calls, sent] = title_bar_clicks();
+    let clicks = json!({ "mouse_downs": mouse_downs, "listener_calls": listener_calls, "sent": sent });
+    data.insert("title_bar_clicks".to_owned(), clicks);
     QaResponse::ok(Value::Object(data))
 }
 

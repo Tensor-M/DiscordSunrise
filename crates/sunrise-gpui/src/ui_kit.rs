@@ -384,6 +384,11 @@ pub enum UiContent {
         color: Option<ColorValue>,
         hover_motion: Option<HoverMotion>,
     },
+    /// One of Sunrise's pictures, see [`crate::pictures`].
+    Picture {
+        path: String,
+        size: f32,
+    },
     ManaIcon {
         icon_id: u16,
         size: f32,
@@ -422,7 +427,7 @@ pub enum UiContent {
         color: Option<ColorValue>,
     },
     /// A thin bar that can be dragged and shows its thumb only under the pointer.
-    SeekBar {
+    ThinSlider {
         ratio: f32,
         /// What it says over the thumb during a drag.
         label: String,
@@ -443,6 +448,9 @@ pub struct RetainedNode {
     pub hovered: bool,
     /// Takes clicks without reacting to them, so nothing behind the element does.
     pub blocks_clicks: bool,
+    /// Only drawn while the pointer is over the closest element around it with a hover style, or
+    /// with `false` only while it is not.
+    pub show_on_hover: Option<bool>,
     pub handler_id: Option<HandlerId>,
     pub plugin_id: Option<String>,
     pub surface_id: Option<String>,
@@ -535,6 +543,12 @@ impl RetainedNode {
             || self.focus_input.is_some()
     }
 
+    fn has_hover_parts(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| child.show_on_hover.is_some() || child.has_hover_parts())
+    }
+
     pub fn contains_id(&self, id: &str) -> bool {
         self.id == id || self.children.iter().any(|c| c.contains_id(id))
     }
@@ -577,6 +591,17 @@ pub fn text(content: impl Into<String>) -> RetainedNode {
         style: UiStyle::default()
             .text_md()
             .fg(ColorToken::TextPrimary.to_color_value()),
+        ..Default::default()
+    }
+}
+
+pub fn picture(path: impl Into<String>, size_px: f32) -> RetainedNode {
+    RetainedNode {
+        content: UiContent::Picture {
+            path: path.into(),
+            size: size_px,
+        },
+        style: UiStyle::default().size(size_px, size_px).flex_shrink(0.0),
         ..Default::default()
     }
 }
@@ -985,7 +1010,7 @@ pub fn text_input(
 /// The thumb's centre stops this far from both ends of the track.
 pub(crate) const SLIDER_THUMB_INSET: f32 = 5.0;
 /// Taller than the bar one sees, so that it is easy to hit.
-pub(crate) const SEEK_BAR_HEIGHT: f32 = 12.0;
+pub(crate) const THIN_SLIDER_HEIGHT: f32 = 12.0;
 
 /// A slider track. The id covers exactly the part that can be dragged.
 pub fn slider(
@@ -1024,28 +1049,22 @@ pub fn slider(
 
 /// A bar over a stretch of time, `length_ms` long.
 pub fn seek_bar(id: impl Into<String>, value_ms: f32, length_ms: f32) -> RetainedNode {
-    RetainedNode {
-        id: id.into(),
-        style: UiStyle::default()
-            .w_full()
-            .h(SEEK_BAR_HEIGHT)
-            .flex_shrink(0.0)
-            .cursor_pointer(),
-        content: UiContent::SeekBar {
-            ratio: (value_ms / length_ms).clamp(0.0, 1.0),
-            label: format_clock(f64::from(value_ms) / 1000.0),
+    let label = format_clock(f64::from(value_ms) / 1000.0);
+    thin_slider(slider(id, value_ms, 0.0, length_ms, 1000.0), Some(label))
+}
+
+/// The same slider as a thin bar. `label` replaces the value over the thumb.
+pub fn thin_slider(mut slider: RetainedNode, label: Option<String>) -> RetainedNode {
+    if let UiContent::ManaSlider { ratio, value_label } = slider.content {
+        slider.content = UiContent::ThinSlider {
+            ratio,
+            label: label.or(value_label).unwrap_or_default(),
             height: 4.0,
             color: None,
-        },
-        slider: Some(SliderDragSpec {
-            min: 0.0,
-            max: length_ms,
-            step: 1000.0,
-            value: value_ms,
-            numeric_only: false,
-        }),
-        ..Default::default()
+        };
     }
+    slider.style = slider.style.h(THIN_SLIDER_HEIGHT).min_size(Some(24.0), None);
+    slider
 }
 
 /// Shows as many decimals as the step needs.
@@ -1517,7 +1536,7 @@ pub fn render_retained_node_in_egui(
             let val = if *indeterminate { 0.5 } else { ratio.unwrap_or(0.0).clamp(0.0, 1.0) };
             ui.add(egui::ProgressBar::new(val));
         }
-        UiContent::SeekBar { ratio, .. } => {
+        UiContent::ThinSlider { ratio, .. } => {
             ui.add(egui::ProgressBar::new(*ratio));
         }
         UiContent::Spinner { .. } => {

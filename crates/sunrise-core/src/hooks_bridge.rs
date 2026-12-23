@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sunrise_abi::{
+    DISCORD_MAX_VOLUME, RVA_VOLUME_MAX_DRAG, RVA_VOLUME_MAX_FILL, RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
+};
+use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
@@ -23,6 +27,7 @@ use sunrise_abi::{
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
+    RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
@@ -65,6 +70,10 @@ use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
+use sunrise_gpui::chat_edits::{
+    install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
+    save_edit_hook_target, set_chat_edits_hooked,
+};
 use sunrise_gpui::chat_reply::{
     edit_last_hook_target, escape_channels_hook_target, install_edit_last_orig_ptr,
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
@@ -77,6 +86,7 @@ use sunrise_gpui::node_tree::{
     install_node_render_orig_ptr, install_node_render_plain_orig_ptr, node_render_hook_target,
     node_render_plain_hook_target,
 };
+use sunrise_gpui::voice_volume::{set_slider_max, volume_hooks};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
     command_by_id_hook_target, command_list_hook_target, command_selected_hook_target,
@@ -97,7 +107,7 @@ use sunrise_gpui::wndproc::{
 use sunrise_hooks::{
     ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
-    ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
+    ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
     set_gateway_interceptor, set_http_poll_observer,
@@ -366,12 +376,17 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
+
+    fn read_login(&self, name: &str, json: &str) {
+        self.session.read_login_event(name, json);
+    }
 }
 
 pub struct ActiveHooksBundle {
     pub http_polls: Option<HttpPollHooks>,
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
+    pub gateway_login_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
     pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
@@ -390,6 +405,8 @@ pub struct ActiveHooksBundle {
     pub loaded_message_detour: Option<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
     pub user_setting_detours: Vec<InlineDetour>,
+    pub volume_detours: Vec<InlineDetour>,
+    pub chat_edit_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -412,6 +429,7 @@ impl Default for ActiveHooksBundle {
             http_polls: None,
             http_typing_poll: None,
             gateway_single: None,
+            gateway_login_detours: Vec::new(),
             gateway_fallback: None,
             leyline_menu_detour: None,
             asset_source_detour: None,
@@ -430,6 +448,8 @@ impl Default for ActiveHooksBundle {
             loaded_message_detour: None,
             chat_reply_detours: Vec::new(),
             user_setting_detours: Vec::new(),
+            volume_detours: Vec::new(),
+            chat_edit_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1339,6 +1359,44 @@ impl ActiveHooksBundle {
             });
         }
 
+        if caps.contains(SunriseCaps::VOICE_VOLUME)
+            && !volume_hooks()
+                .iter()
+                .any(|hook| is_hook_quarantined(quarantined, hook.name))
+        {
+            self.volume_detours = install_volume_hooks(module_base, locators, boot_state);
+        }
+
+        if caps.contains(SunriseCaps::CHAT_EDITS)
+            && !is_hook_quarantined(quarantined, "plan_edit")
+            && !is_hook_quarantined(quarantined, "save_edit")
+        {
+            let plan = locators.rva(RVA_EDIT_PLAN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    plan_edit_hook_target() as usize,
+                    58,
+                    "plan_edit",
+                    boot_state,
+                    |tramp| install_plan_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let save = locators.rva(RVA_EDIT_SAVE).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    save_edit_hook_target() as usize,
+                    81,
+                    "save_edit",
+                    boot_state,
+                    |tramp| install_save_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            set_chat_edits_hooked(plan.is_some() && save.is_some());
+            self.chat_edit_detours.extend([plan, save].into_iter().flatten());
+        }
+
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
             && !is_hook_quarantined(quarantined, "title_bar")
             && !is_hook_quarantined(quarantined, "title_bar_button")
@@ -1406,6 +1464,38 @@ impl ActiveHooksBundle {
                     }
                 }
             }
+        }
+
+        if caps.contains(SunriseCaps::GATEWAY_LOGIN)
+            && !is_hook_quarantined(quarantined, "gateway_login")
+        {
+            use sunrise_hooks::gateway_login as login;
+            let mut install = |key: &str, id: u32, target: usize, set_orig: fn(usize)| {
+                let detour = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        target,
+                        id,
+                        "gateway_login",
+                        boot_state,
+                        set_orig,
+                    )
+                });
+                self.gateway_login_detours.extend(detour);
+            };
+            install(
+                sunrise_abi::RVA_GATEWAY_READY,
+                87,
+                login::ready_hook_target(),
+                login::install_ready_orig_ptr,
+            );
+            install(
+                sunrise_abi::RVA_GATEWAY_READY_SUPPLEMENTAL,
+                88,
+                login::ready_supplemental_hook_target(),
+                login::install_ready_supplemental_orig_ptr,
+            );
         }
 
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)
@@ -1511,6 +1601,53 @@ fn install_tracked_detour(
         Some(detour)
     } else {
         None
+    }
+}
+
+/// All of them or none. Only then Discord's volume sliders can go further than 200%.
+fn install_volume_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: Option<Vec<_>> = volume_hooks()
+        .iter()
+        .map(|hook| {
+            install_tracked_detour(
+                module_base,
+                locators.rva(hook.rva)?,
+                hook.detour as usize,
+                hook.id,
+                hook.name,
+                boot_state,
+                |tramp| hook.set_orig(tramp as *mut c_void),
+            )
+        })
+        .collect();
+    let places = |keys: &[&str]| -> Option<Vec<usize>> {
+        keys.iter()
+            .map(|key| Some(module_base.wrapping_add(locators.rva(key)? as usize)))
+            .collect()
+    };
+    let floats = places(&[
+        RVA_VOLUME_MAX_MENU,
+        RVA_VOLUME_MAX_DRAG,
+        RVA_VOLUME_MAX_KEYS,
+        RVA_VOLUME_MAX_FILL,
+    ]);
+    let doubles = places(&[RVA_VOLUME_MAX_PERCENT]);
+    let (Some(hooks), Some(floats), Some(doubles)) = (hooks, floats, doubles) else {
+        return Vec::new();
+    };
+    match unsafe { SharedNumber::install(&floats, &doubles, DISCORD_MAX_VOLUME) } {
+        Ok(max) => {
+            set_slider_max(move |percent| max.set(percent));
+            hooks
+        }
+        Err(error) => {
+            tracing::warn!(%error, "volume sliders keep their 200%");
+            Vec::new()
+        }
     }
 }
 

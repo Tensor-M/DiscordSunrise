@@ -10,6 +10,8 @@ pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
 pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
 
 pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
+pub const RVA_GATEWAY_READY: &str = "gateway_ready";
+pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
@@ -58,6 +60,7 @@ pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
+pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -132,6 +135,8 @@ pub const RVA_CHAT_OPTIONS: &str = "chat_options";
 pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
 pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_GPUI_IMAGE_NEW: &str = "gpui_image_new";
+pub const RVA_GPUI_IMAGE_INTO_ANY: &str = "gpui_image_into_any";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
@@ -149,6 +154,9 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
+pub const RVA_EDIT_SAVE: &str = "edit_save";
+pub const RVA_EDIT_PLAN: &str = "edit_plan";
+pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
 pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
@@ -169,6 +177,24 @@ pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
 pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
+pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
+pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
+pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
+pub const RVA_VOLUME_SET_PERSON: &str = "volume_set_person";
+pub const RVA_VOLUME_SET_STREAM: &str = "volume_set_stream";
+pub const RVA_VOLUME_APPLY_PERSON: &str = "volume_apply_person";
+pub const RVA_VOLUME_APPLY_STREAM: &str = "volume_apply_stream";
+pub const RVA_VOLUME_QUEUE: &str = "volume_queue";
+pub const RVA_VOLUME_SEND: &str = "volume_send";
+pub const RVA_VOLUME_SEND_GAIN: &str = "volume_send_gain";
+pub const RVA_VOLUME_SLIDERS: &str = "volume_sliders";
+pub const RVA_VOLUME_SLIDERS_TAKE: &str = "volume_sliders_take";
+pub const RVA_VOLUME_SLIDERS_DROP: &str = "volume_sliders_drop";
+pub const RVA_VOLUME_MAX_MENU: &str = "volume_max_menu";
+pub const RVA_VOLUME_MAX_PERCENT: &str = "volume_max_percent";
+pub const RVA_VOLUME_MAX_DRAG: &str = "volume_max_drag";
+pub const RVA_VOLUME_MAX_KEYS: &str = "volume_max_keys";
+pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -191,6 +217,7 @@ pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
@@ -227,6 +254,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC,
     RVA_GATEWAY_DISPATCH_SINGLE,
+    RVA_GATEWAY_READY,
+    RVA_GATEWAY_READY_SUPPLEMENTAL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_HTTP_CLIENT_POLL,
@@ -332,6 +361,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_SHOW_WRONG_OPTION,
     RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
+    RVA_GPUI_IMAGE_NEW,
+    RVA_GPUI_IMAGE_INTO_ANY,
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
@@ -349,6 +380,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
+    RVA_EDIT_SAVE,
+    RVA_EDIT_PLAN,
+    RVA_EDIT_HAS_BLANK,
     RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
@@ -369,12 +403,31 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
     RVA_NODE_OWN_STYLE,
+    RVA_ACCOUNT_BY_ID,
+    RVA_VOLUME_GET_PERSON,
+    RVA_VOLUME_GET_STREAM,
+    RVA_VOLUME_SET_PERSON,
+    RVA_VOLUME_SET_STREAM,
+    RVA_VOLUME_APPLY_PERSON,
+    RVA_VOLUME_APPLY_STREAM,
+    RVA_VOLUME_QUEUE,
+    RVA_VOLUME_SEND,
+    RVA_VOLUME_SEND_GAIN,
+    RVA_VOLUME_SLIDERS,
+    RVA_VOLUME_SLIDERS_TAKE,
+    RVA_VOLUME_SLIDERS_DROP,
+    RVA_VOLUME_MAX_MENU,
+    RVA_VOLUME_MAX_PERCENT,
+    RVA_VOLUME_MAX_DRAG,
+    RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_FILL,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
     GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_VOLUME_SLIDERS,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
@@ -405,6 +458,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,
     OFF_ITEM_MESSAGE,

@@ -13,10 +13,10 @@ use sunrise_abi::{
 };
 
 use super::{
-    MONOSPACE_FONT, RetainedNode, Select, SelectOption, SwitchStyleMode, UiContent, UiStyle, badge,
-    button, card, checkbox, clock_text, clock_value, code_block, col, divider, field_label,
-    fill_col, icon_svg, inherited_text, next_clock_change, progress_bar, radio, row, seek_bar,
-    slider, spinner, switch, tabs, text_input, unix_ms,
+    MONOSPACE_FONT, RetainedNode, Select, SelectOption, SwitchStyleMode, THIN_SLIDER_HEIGHT,
+    UiContent, UiStyle, badge, button, card, checkbox, clock_text, clock_value, code_block, col, divider, field_label,
+    fill_col, icon_svg, inherited_text, next_clock_change, picture, progress_bar, radio, row,
+    seek_bar, slider, spinner, switch, tabs, text_input, thin_slider, unix_ms,
 };
 use crate::animations::{MotionPass, global_motion_engine};
 use crate::error::GpuiError;
@@ -25,6 +25,7 @@ use crate::interaction::{
     get_local_bind_number, get_local_bind_string, open_select_overlay_id, set_open_select_overlay,
     set_pending_value, shown_bool, shown_number, shown_text,
 };
+use crate::pictures::is_picture_path;
 use crate::redraw::{RedrawSurface, record_surface_view};
 use crate::seams::StyleRefinementPatcher;
 use crate::splicer::{PhoenixAnyElement, PhoenixHostOps, style_props_to_patches};
@@ -169,6 +170,9 @@ impl Builder<'_> {
             out.tooltip = Some(tip.clone());
         }
         apply_style_props(&mut out, node);
+        out.show_on_hover = node.style.show_on_hover;
+        // Its gaps count as well, or the parts would come and go on the way across it.
+        out.blocks_clicks |= out.style.hover.is_some() && out.has_hover_parts();
         Ok(out)
     }
 
@@ -267,6 +271,9 @@ impl Builder<'_> {
             } => {
                 let current = shown_number(id, bound_number(node, *value));
                 let mut track = slider(id, current, *min, *max, *step);
+                if let Some(height) = node.style.height.filter(|height| *height < THIN_SLIDER_HEIGHT) {
+                    track = thin(thin_slider(track, None), node, height);
+                }
                 track.bind = node.bind.clone();
                 track.handler_id = route.handler;
                 track
@@ -348,7 +355,11 @@ impl Builder<'_> {
             ),
             WidgetType::Image { url, width, .. } => {
                 let size = node.style.width.or(*width).unwrap_or(24.0);
-                icon_svg(id, url, size, None)
+                if is_picture_path(url) {
+                    picture(url, size)
+                } else {
+                    icon_svg(id, url, size, None)
+                }
             }
             WidgetType::Markdown(source) => col()
                 .with_style(|s| s.w_full().gap(8.0))
@@ -453,13 +464,24 @@ fn time_bar(
         // The bar has no id, because with one it would glide to each new second.
         return col().with_style(|s| s.w_full()).child(bar);
     }
-    let mut bar = seek_bar(id, shown_number(id, value), length);
-    if let UiContent::SeekBar { height, color, .. } = &mut bar.content {
-        *height = node.style.height.unwrap_or(*height);
-        *color = node.style.fg.clone();
-    }
+    let bar = seek_bar(id, shown_number(id, value), length);
+    let bar = thin(bar, node, node.style.height.unwrap_or(4.0));
     // Only where the user lets go counts, not every step on the way there.
     bar.on_change(move |event| route.send(event))
+}
+
+/// `height` is that of the bar one sees. The part that can be hit is taller.
+fn thin(mut bar: RetainedNode, node: &UiNode, height: f32) -> RetainedNode {
+    if let UiContent::ThinSlider {
+        height: shown,
+        color,
+        ..
+    } = &mut bar.content
+    {
+        *shown = height;
+        *color = node.style.fg.clone();
+    }
+    bar
 }
 
 fn send_toggle(route: &EventRoute, was_on: bool) {
@@ -568,7 +590,9 @@ fn apply_style_props(out: &mut RetainedNode, node: &UiNode) {
         taffy.width = None;
         taffy.height = None;
     }
-    if let WidgetType::Progress { .. } | WidgetType::TimeBar { .. } = &node.widget_type {
+    let is_bar = matches!(out.content, UiContent::ThinSlider { .. })
+        || matches!(node.widget_type, WidgetType::Progress { .. } | WidgetType::TimeBar { .. });
+    if is_bar {
         taffy.height = None;
         visual.text_color = None;
     }
@@ -611,6 +635,7 @@ fn apply_style_props(out: &mut RetainedNode, node: &UiNode) {
     if props.cursor.as_deref() == Some("pointer") {
         over = over.cursor_pointer();
     }
+    style.extra.truncate |= props.overflow.as_deref() == Some("ellipsis");
     if props.font_size.is_some() && over.visual.line_height.is_none() {
         over.visual.line_height = props.font_size.map(|px| (px * 1.3).round());
     }

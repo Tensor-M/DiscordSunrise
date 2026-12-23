@@ -55,8 +55,14 @@ export interface VNodeStyle {
   maxWidth?: number;
   max_height?: number;
   maxHeight?: number;
+  /** "ellipsis" keeps a text on one line and cuts it where the room ends. */
   overflow?: string;
   cursor?: string;
+  /**
+   * Only there while the pointer is over the closest element around it that has a `hover` style.
+   * With `false` it is only there while the pointer is not.
+   */
+  showOnHover?: boolean;
   hover?: VNodeStyle;
   focus?: VNodeStyle;
   motion?: MotionPreset;
@@ -244,6 +250,7 @@ export function normalizeStyle(input?: VNodeStyle): StyleProps {
   if (mxh !== undefined) out.max_height = mxh;
   if (input.overflow !== undefined) out.overflow = input.overflow;
   if (input.cursor !== undefined) out.cursor = input.cursor;
+  if (input.showOnHover !== undefined) out.show_on_hover = input.showOnHover;
   if (input.hover !== undefined) out.hover = normalizeStyle(input.hover);
   if (input.focus !== undefined) out.focus = normalizeStyle(input.focus);
   if (input.motion !== undefined) out.motion = input.motion;
@@ -635,7 +642,7 @@ export interface TimeBarProps extends ClockProps {
   /** The time at which the bar is full. Default: the larger one of `from` and `to`. */
   length?: number;
   /** Lets the user drag the bar. Gets the time where they let go. */
-  onSeek?: (ms: number) => void;
+  onSeek?: HandlerId | ((ms: number) => void);
 }
 
 export interface MarkdownProps {
@@ -688,6 +695,7 @@ export interface SliderProps {
   max: number;
   step?: number;
   onChange?: HandlerId | ((event: UiEvent) => void);
+  /** A `height` below 12 makes it a thin bar. */
   style?: VNodeStyle;
   classes?: string[];
   className?: string;
@@ -953,10 +961,11 @@ export const ui = {
         tooltip: props.tooltip,
         style: props.style,
         onChange:
-          onSeek &&
-          ((event) => {
-            if (typeof event === "object" && "Slider" in event) onSeek(event.Slider);
-          }),
+          typeof onSeek === "function"
+            ? (event) => {
+                if (typeof event === "object" && "Slider" in event) onSeek(event.Slider);
+              }
+            : onSeek,
         classes: ["sunrise-time-bar", ...(props.classes ?? [])],
         className: props.className,
       },

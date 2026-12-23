@@ -303,11 +303,28 @@ export interface GuiClient extends DecorateClient, TitleBarClient {
   clearAll(): void;
 }
 
+export interface FetchOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface FetchResponse {
+  status: number;
+  /** Names are in lower case. */
+  headers: Record<string, string>;
+  body: string;
+}
+
 export interface SunriseClient {
   readonly pluginId: string;
   capabilities(): string[];
   log(level: LogLevel, message: string): void;
-  fetch(url: string, options?: { method?: string; headers?: Record<string, string>; body?: string }): { status: number; headers: Record<string, string>; body: string } | null;
+  /**
+   * Sends a request to another service. Rejects if there is no answer within 10 seconds, or if the
+   * plugin is not allowed to reach the server. Redirects to another server are not followed.
+   */
+  fetch(url: string, options?: FetchOptions): Promise<FetchResponse>;
   account: AccountClient;
   gateway: GatewayClient;
   media: MediaClient;
@@ -426,7 +443,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const store: StoreClient = {
-    currentUserId: () => resolveHost().store.currentUserId(),
+    // The core answers with `undefined` if it does not know.
+    currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),
     getChannel: (id) => parseJsonOrNull<ChannelRecord>(resolveHost().store.getChannel(toSnowflake(id))),
@@ -827,7 +845,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const secrets: SecretsClient = {
-    get: (key) => resolveHost().secrets.get(key),
+    get: (key) => resolveHost().secrets.get(key) ?? null,
     set: (key, value) => resolveHost().secrets.set(key, value),
     delete: (key) => resolveHost().secrets.delete(key),
   };
@@ -913,10 +931,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
-    fetch: (url, options) => {
-      const raw = resolveHost().fetch(url, options ? JSON.stringify(options) : undefined);
-      return parseJsonOrNull<{ status: number; headers: Record<string, string>; body: string }>(raw);
-    },
+    fetch: async (url, options) =>
+      JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)) as FetchResponse,
     gateway,
     rest,
     net,

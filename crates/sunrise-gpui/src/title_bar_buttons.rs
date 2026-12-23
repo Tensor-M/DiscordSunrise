@@ -4,14 +4,13 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use sunrise_abi::{HandlerId, LocatorTable, RVA_ICON_TABLE, TitleBarButtonSpec, UiEvent};
 
 use crate::chatbar::RC_PINNED_SENTINEL;
 use crate::dom_mutations::insert_child_into_phoenix_div;
 use crate::interaction::emit_owned_ui_event;
-use crate::prepaint::dispatch_plugin_click_handler;
 use crate::redraw::read_at;
 use crate::seams::global_seam_coordinator;
 use crate::settings_shell::{invalidate_phoenix_window, make_counted_shared_string_24};
@@ -35,6 +34,9 @@ static BUTTONS: RwLock<Vec<TitleBarButtonSpec>> = RwLock::new(Vec::new());
 static HAS_BUTTONS: AtomicBool = AtomicBool::new(false);
 /// The button that was clicked since the mouse button last went down.
 static CLICKED: AtomicPtr<ClickTarget> = AtomicPtr::new(std::ptr::null_mut());
+static MOUSE_DOWNS: AtomicU64 = AtomicU64::new(0);
+static LISTENER_CALLS: AtomicU64 = AtomicU64::new(0);
+static SENT_CLICKS: AtomicU64 = AtomicU64::new(0);
 static ICON_TABLE: AtomicUsize = AtomicUsize::new(0);
 static ICONS: OnceLock<FxHashMap<&'static str, usize>> = OnceLock::new();
 static CLICK_TARGETS: Mutex<Vec<&'static ClickTarget>> = Mutex::new(Vec::new());
@@ -60,6 +62,11 @@ struct ButtonName {
 struct ClickTarget {
     counters: ClickCounters,
     name: ButtonName,
+}
+
+/// How far clicks got: seen by the window, reported by Discord, and sent to the plugin.
+pub fn title_bar_clicks() -> [u64; 3] {
+    [&MOUSE_DOWNS, &LISTENER_CALLS, &SENT_CLICKS].map(|count| count.load(Ordering::Relaxed))
 }
 
 pub fn has_title_bar_buttons() -> bool {
@@ -256,6 +263,7 @@ unsafe extern "C" fn button_clicked(
     _window: *mut c_void,
     _app: *mut c_void,
 ) {
+    LISTENER_CALLS.fetch_add(1, Ordering::Relaxed);
     let name = unsafe { &*name.cast::<ButtonName>() };
     click_title_bar_button(&name.plugin_id, &name.button_id);
 }
@@ -269,7 +277,13 @@ pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {
         .iter()
         .find(|button| button.plugin_id == plugin_id && button.button_id == button_id)
         .map(|button| button.handler_id);
-    handler.is_some_and(dispatch_plugin_click_handler)
+    let Some(handler) = handler else {
+        return false;
+    };
+    SENT_CLICKS.fetch_add(1, Ordering::Relaxed);
+    // Handler ids are not enough to find the plugin, because every plugin has the same ones.
+    emit_owned_ui_event(Some(plugin_id), handler, None, None, UiEvent::Click);
+    true
 }
 
 /// Tells the buttons that want to know when the user clicked something else.
@@ -278,6 +292,7 @@ pub(crate) fn note_mouse_button(is_down: bool) {
         return;
     }
     if is_down {
+        MOUSE_DOWNS.fetch_add(1, Ordering::Relaxed);
         CLICKED.store(std::ptr::null_mut(), Ordering::Release);
     } else if let Some(hwnd) = subclassed_hwnd().filter(|_| !handlers_outside(None).is_empty()) {
         post_ui_thread_task_after(hwnd, CLICK_TIME, |_| {
@@ -370,6 +385,14 @@ mod tests {
         let header = (CLICK_VTABLE.align - 1) & !0xF;
         assert_eq!(start + header + 0x10, &raw const target.name as usize);
         assert_eq!(target.name.element_id, "sunrise-title-bar-listener-a");
+
+        upsert_title_bar_button(button("listener"));
+        let calls = title_bar_clicks()[1];
+        let (nothing, data) = (std::ptr::null_mut(), start + header + 0x10);
+        unsafe { (CLICK_VTABLE.call)(data as *mut c_void, nothing, nothing, nothing) };
+        assert!(title_bar_clicks()[1] > calls);
+        assert!(std::ptr::eq(CLICKED.load(Ordering::Acquire), target));
+        clear_title_bar_buttons("listener");
     }
 
     #[test]
