@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sunrise_abi::{
+    DISCORD_MAX_VOLUME, RVA_VOLUME_MAX_DRAG, RVA_VOLUME_MAX_FILL, RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
+};
+use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
@@ -65,6 +69,7 @@ use sunrise_gpui::settings_nav::{
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
 use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
+use sunrise_gpui::voice_volume::{set_slider_max, volume_hooks};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
     command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
@@ -84,7 +89,7 @@ use sunrise_gpui::wndproc::{
 use sunrise_hooks::{
     ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
-    ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
+    ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
     set_gateway_interceptor, set_http_poll_observer, update::get_update_source,
@@ -373,6 +378,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub edit_last_detour: Option<InlineDetour>,
+    pub volume_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -409,6 +415,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             edit_last_detour: None,
+            volume_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1202,6 +1209,14 @@ impl ActiveHooksBundle {
             });
         }
 
+        if caps.contains(SunriseCaps::VOICE_VOLUME)
+            && !volume_hooks()
+                .iter()
+                .any(|hook| is_hook_quarantined(quarantined, hook.name))
+        {
+            self.volume_detours = install_volume_hooks(module_base, locators, boot_state);
+        }
+
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
             && get_update_source().is_some()
             && !is_hook_quarantined(quarantined, "title_bar")
@@ -1375,6 +1390,53 @@ fn install_tracked_detour(
         Some(detour)
     } else {
         None
+    }
+}
+
+/// All of them or none. Only then Discord's volume sliders can go further than 200%.
+fn install_volume_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: Option<Vec<_>> = volume_hooks()
+        .iter()
+        .map(|hook| {
+            install_tracked_detour(
+                module_base,
+                locators.rva(hook.rva)?,
+                hook.detour as usize,
+                hook.id,
+                hook.name,
+                boot_state,
+                |tramp| hook.set_orig(tramp as *mut c_void),
+            )
+        })
+        .collect();
+    let places = |keys: &[&str]| -> Option<Vec<usize>> {
+        keys.iter()
+            .map(|key| Some(module_base.wrapping_add(locators.rva(key)? as usize)))
+            .collect()
+    };
+    let floats = places(&[
+        RVA_VOLUME_MAX_MENU,
+        RVA_VOLUME_MAX_DRAG,
+        RVA_VOLUME_MAX_KEYS,
+        RVA_VOLUME_MAX_FILL,
+    ]);
+    let doubles = places(&[RVA_VOLUME_MAX_PERCENT]);
+    let (Some(hooks), Some(floats), Some(doubles)) = (hooks, floats, doubles) else {
+        return Vec::new();
+    };
+    match unsafe { SharedNumber::install(&floats, &doubles, DISCORD_MAX_VOLUME) } {
+        Ok(max) => {
+            set_slider_max(move |percent| max.set(percent));
+            hooks
+        }
+        Err(error) => {
+            tracing::warn!(%error, "volume sliders keep their 200%");
+            Vec::new()
+        }
     }
 }
 

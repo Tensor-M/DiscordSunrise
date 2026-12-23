@@ -29,6 +29,7 @@ pub mod title_bar;
 pub mod toast;
 pub mod ui_kit;
 pub mod underlay;
+pub mod voice_volume;
 pub mod webview_studio;
 pub mod wndproc;
 
@@ -205,6 +206,7 @@ impl GpuiSubsystem {
         crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
         crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
+        crate::voice_volume::install_voice_volume_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

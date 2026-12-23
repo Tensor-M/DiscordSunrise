@@ -22,6 +22,7 @@ import quickReply from "./quick-reply.ts";
 import sendTimestamps from "./send-timestamps.ts";
 import textReplace from "./text-replace.ts";
 import customRpc from "./custom-rpc.ts";
+import volumeBooster from "./volume-booster.ts";
 
 export const builtinPlugins: SunrisePlugin<any>[] = [
   silentTyping,
@@ -47,6 +48,7 @@ export const builtinPlugins: SunrisePlugin<any>[] = [
   sendTimestamps,
   textReplace,
   customRpc,
+  volumeBooster,
 ];
 
 export {
@@ -73,4 +75,5 @@ export {
   sendTimestamps,
   textReplace,
   customRpc,
+  volumeBooster,
 };

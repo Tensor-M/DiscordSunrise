@@ -58,6 +58,7 @@ pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
+pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -140,6 +141,24 @@ pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
 pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
+pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
+pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
+pub const RVA_VOLUME_SET_PERSON: &str = "volume_set_person";
+pub const RVA_VOLUME_SET_STREAM: &str = "volume_set_stream";
+pub const RVA_VOLUME_APPLY_PERSON: &str = "volume_apply_person";
+pub const RVA_VOLUME_APPLY_STREAM: &str = "volume_apply_stream";
+pub const RVA_VOLUME_QUEUE: &str = "volume_queue";
+pub const RVA_VOLUME_SEND: &str = "volume_send";
+pub const RVA_VOLUME_SEND_GAIN: &str = "volume_send_gain";
+pub const RVA_VOLUME_SLIDERS: &str = "volume_sliders";
+pub const RVA_VOLUME_SLIDERS_TAKE: &str = "volume_sliders_take";
+pub const RVA_VOLUME_SLIDERS_DROP: &str = "volume_sliders_drop";
+pub const RVA_VOLUME_MAX_MENU: &str = "volume_max_menu";
+pub const RVA_VOLUME_MAX_PERCENT: &str = "volume_max_percent";
+pub const RVA_VOLUME_MAX_DRAG: &str = "volume_max_drag";
+pub const RVA_VOLUME_MAX_KEYS: &str = "volume_max_keys";
+pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -299,12 +318,31 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
     RVA_SHARE_ACTIVITY,
+    RVA_ACCOUNT_BY_ID,
+    RVA_VOLUME_GET_PERSON,
+    RVA_VOLUME_GET_STREAM,
+    RVA_VOLUME_SET_PERSON,
+    RVA_VOLUME_SET_STREAM,
+    RVA_VOLUME_APPLY_PERSON,
+    RVA_VOLUME_APPLY_STREAM,
+    RVA_VOLUME_QUEUE,
+    RVA_VOLUME_SEND,
+    RVA_VOLUME_SEND_GAIN,
+    RVA_VOLUME_SLIDERS,
+    RVA_VOLUME_SLIDERS_TAKE,
+    RVA_VOLUME_SLIDERS_DROP,
+    RVA_VOLUME_MAX_MENU,
+    RVA_VOLUME_MAX_PERCENT,
+    RVA_VOLUME_MAX_DRAG,
+    RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_FILL,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
     GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_VOLUME_SLIDERS,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[

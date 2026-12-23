@@ -132,7 +132,7 @@ pub fn register_cfg_valid_target(
     }
 }
 
-fn virtual_alloc_near(near_va: Option<usize>, alloc_size: usize) -> *mut c_void {
+pub(crate) fn virtual_alloc_near(near_va: Option<usize>, alloc_size: usize) -> *mut c_void {
     if let Some(target) = near_va {
         let max_delta = 0x6000_0000usize;
         let min_addr = target.saturating_sub(max_delta).max(0x10000);
