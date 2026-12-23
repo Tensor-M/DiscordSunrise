@@ -15,7 +15,7 @@ You need [Rust](https://rustup.rs) with its MSVC toolchain and [Bun](https://bun
 bun run --cwd plugins build
 cargo build --release --workspace --features sunrise-runtime/ts-strip
 $env:SUNRISE_CORE_DLL = "target\release\sunrise_core.dll"
-cargo build --release -p sunrise-app
+cargo build --release --workspace --features sunrise-runtime/ts-strip
 ```
 
 Then open `target\release\sunrise.exe` and press **Install**.

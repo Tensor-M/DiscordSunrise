@@ -69,13 +69,15 @@ function read(command: string[]): string {
   return stdout.toString().trim();
 }
 
-function build(what: string[], env: Record<string, string> = {}): void {
+function build(env: Record<string, string> = {}): void {
   run(
     [
       "cargo",
       "build",
       "--release",
-      ...what,
+      "--workspace",
+      "--features",
+      "sunrise-runtime/ts-strip",
       "--locked",
       "--target-dir",
       targetDir,
@@ -106,8 +108,8 @@ if (options.draft) {
 
 delete process.env.SUNRISE_UPDATE_URL;
 run([process.execPath, "run", "--cwd", "plugins", "build"]);
-build(["--workspace", "--exclude", "sunrise-app", "--features", "sunrise-runtime/ts-strip"]);
-build(["-p", "sunrise-app"], { SUNRISE_CORE_DLL: join(targetDir, "release", "sunrise_core.dll") });
+build();
+build({ SUNRISE_CORE_DLL: join(targetDir, "release", "sunrise_core.dll") });
 
 // Sunrise looks for its plugins, themes and catalog in these places next to the DLL.
 await rm(distDir, { recursive: true, force: true });

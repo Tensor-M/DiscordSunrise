@@ -133,3 +133,9 @@ oxc_parser = "0.163"
 oxc_semantic = "0.163"
 oxc_span = "0.163"
 oxc_transformer = "0.163"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
