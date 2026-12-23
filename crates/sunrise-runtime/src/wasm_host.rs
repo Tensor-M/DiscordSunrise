@@ -20,7 +20,7 @@ use sunrise_abi::{
     UiNode, UiOp, WidgetType,
 };
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
 
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
@@ -941,7 +941,7 @@ impl LoadedWasmPlugin {
                 let result = bindings
                     .sunrise_plugin_events()
                     .call_on_command(store, &invocation)
-                    .map_err(|e| RuntimeError::Wasm(e.root_cause().to_string()))?;
+                    .map_err(explain_trap)?;
                 Ok(CommandResult {
                     ok: result.ok,
                     reply_text: result.reply_text,
@@ -968,7 +968,7 @@ impl LoadedWasmPlugin {
                 let guild_id = invocation.guild_id.unwrap_or(0) as i64;
                 let packed = func
                     .call(&mut *store, (n_ptr, n_len, a_ptr, a_len, channel_id, guild_id))
-                    .map_err(|e| RuntimeError::Wasm(e.root_cause().to_string()))?;
+                    .map_err(explain_trap)?;
                 free_guest_bytes(store, instance, n_ptr, n_len);
                 free_guest_bytes(store, instance, a_ptr, a_len);
                 let result_json = read_and_free_packed_string(store, instance, packed as u64)?
@@ -977,6 +977,16 @@ impl LoadedWasmPlugin {
             }
         }
     }
+}
+
+fn explain_trap(err: wasmtime::Error) -> RuntimeError {
+    RuntimeError::Wasm(match err.downcast_ref::<Trap>() {
+        Some(Trap::Interrupt) => "the plugin took too long".to_owned(),
+        Some(Trap::CannotEnterComponent) => {
+            "the plugin crashed before, turn it off and on again".to_owned()
+        }
+        _ => err.root_cause().to_string(),
+    })
 }
 
 fn add_command(
