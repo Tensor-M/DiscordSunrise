@@ -6,7 +6,9 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
   const ask = (handlerId: number, ids: string[]) => {
     if (ids.length > 0) send(handlerId, JSON.stringify({ Submit: JSON.stringify(ids) }));
   };
+  const state = { canReplaceStatusDots: true };
   const raw: RawDecorate = {
+    canReplaceStatusDots: () => state.canReplaceStatusDots,
     addDecorator: (prefix, handlerId, beside) => void decorators.set(handlerId, { prefix, beside, drawn: new Map() }),
     setDecorations(handlerId, drawnJson) {
       for (const drawing of JSON.parse(drawnJson) as DrawnDecoration[]) {
@@ -29,6 +31,8 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     });
   return {
     raw,
+    /** Set `canReplaceStatusDots` to `false` for a Discord where that does not work. */
+    state,
     get prefixes() {
       return [...decorators.values()].map(({ prefix }) => prefix);
     },

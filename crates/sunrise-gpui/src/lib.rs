@@ -1,6 +1,7 @@
 pub mod account_actions;
 pub mod animations;
 pub mod assets;
+pub mod avatar_dots;
 pub mod chat_edits;
 pub mod chat_reply;
 pub mod chatbar;

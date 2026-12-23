@@ -41,6 +41,11 @@ pub struct Decoration {
 
 /// What plugins draw on rows and messages, by element name.
 pub trait RowDecorator: Send + Sync {
+    /// Whether `avatar-status-` works: the dot on avatars that shows whether someone is online.
+    fn can_replace_status_dots(&self) -> bool {
+        false
+    }
+
     fn add_decorator(&self, _decorator: DecoratorSpec) -> Result<(), BridgeError> {
         Err(unavailable())
     }

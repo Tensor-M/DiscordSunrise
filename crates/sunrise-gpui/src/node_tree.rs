@@ -21,6 +21,7 @@ use sunrise_abi::{
     TaffyPatch, VisualStylePatch, WidgetType,
 };
 
+use crate::avatar_dots::DotSize;
 use crate::decorate::{HOST_PREFIX, global_decorations};
 use crate::dom_mutations::{are_dom_mutations_active, mutation_engine};
 use crate::redraw::read_at;
@@ -410,6 +411,8 @@ pub(crate) enum HostId {
     /// Shows how wide the node is that a rule adds to.
     Ruler(u32),
     Decoration(u32),
+    /// A decoration on the dot of an avatar.
+    Dot { host: u32, size: DotSize },
 }
 
 pub(crate) struct HostName {
@@ -421,12 +424,19 @@ impl HostId {
     const RULE: u8 = b'r';
     const RULER: u8 = b'w';
     const DECORATION: u8 = b'd';
+    const DOT: u8 = b's';
+    /// More than there are sizes of avatars.
+    const DOT_SIZES: u32 = 16;
 
     pub fn name(self) -> HostName {
         let (kind, number) = match self {
             Self::Rule(number) => (Self::RULE, number),
             Self::Ruler(number) => (Self::RULER, number),
             Self::Decoration(number) => (Self::DECORATION, number),
+            Self::Dot { host, size } => {
+                let host = host.wrapping_mul(Self::DOT_SIZES);
+                (Self::DOT, host.wrapping_add(size.number().into()))
+            }
         };
         let mut text = [0; 24];
         let prefix = HOST_PREFIX.len();
@@ -455,6 +465,10 @@ impl HostId {
             Self::RULE => Some(Self::Rule(number)),
             Self::RULER => Some(Self::Ruler(number)),
             Self::DECORATION => Some(Self::Decoration(number)),
+            Self::DOT => Some(Self::Dot {
+                host: number / Self::DOT_SIZES,
+                size: DotSize::new((number % Self::DOT_SIZES) as u8)?,
+            }),
             _ => None,
         }
     }
@@ -644,6 +658,17 @@ impl<'a> NodeRef<'a> {
                 children[index..].rotate_right(1);
             }
         }
+    }
+}
+
+/// Puts something of Sunrise at the end of a node that Discord has just made.
+pub(crate) unsafe fn add_to_node(node: *mut c_void, id: HostId) {
+    let Some(bindings) = BINDINGS.get() else {
+        return;
+    };
+    let node = (node as usize).wrapping_add(COUNTS_SIZE) as *const u8;
+    if let Some(node) = unsafe { NodeRef::check(node, &bindings.layout) } {
+        unsafe { node.add_host(bindings, id, Place::End) };
     }
 }
 

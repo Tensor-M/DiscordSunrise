@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 26;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 27;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -66,6 +66,8 @@ pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 /// How Discord lays out the first line of a message. Compact messages have a line of their own.
 pub const GLOBAL_NAME_LINE: &str = "name_line";
 pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
+/// By this, the picture of a person can be told from other pictures.
+pub const GLOBAL_PERSON_PICTURE: &str = "person_picture";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -190,6 +192,9 @@ pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
 pub const RVA_NODE_OWN: &str = "node_own";
 pub const RVA_PROFILE_NAME: &str = "profile_name";
 pub const RVA_PROFILE_NAME_OTHER: &str = "profile_name_other";
+pub const RVA_AVATAR_GPUI: &str = "avatar_gpui";
+pub const RVA_AVATAR_NATIVE: &str = "avatar_native";
+pub const RVA_AVATAR_AS_NODE: &str = "avatar_as_node";
 pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
 pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
 pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
@@ -437,6 +442,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_OWN,
     RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
+    RVA_AVATAR_GPUI,
+    RVA_AVATAR_NATIVE,
+    RVA_AVATAR_AS_NODE,
     RVA_ACCOUNT_BY_ID,
     RVA_VOLUME_GET_PERSON,
     RVA_VOLUME_GET_STREAM,
@@ -464,6 +472,7 @@ pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_VOLUME_SLIDERS,
     GLOBAL_NAME_LINE,
     GLOBAL_NAME_LINE_OTHER,
+    GLOBAL_PERSON_PICTURE,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
