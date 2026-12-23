@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::time::Duration;
 use sunrise_abi::{
-    LocatorTable, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_SHARE_ACTIVITY,
-    RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
+    LocatorTable, OFF_ACCOUNT_SESSION, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED,
+    RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 
 use crate::account_actions::{Account, read_shares_activity};
@@ -18,11 +18,15 @@ use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
 
 /// Discord still holds the lock on the settings when it says that they changed.
 const SETTLE_TIME: Duration = Duration::from_millis(50);
+/// Discord takes that long at most to take over what it gets at login.
+const LOGIN_TIME: Duration = Duration::from_secs(3);
 /// While Discord is busy or still starting.
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_RETRIES: u32 = 120;
 /// Settings from Discord's server, not the ones for apps or recently used things.
 const PRELOADED_SETTINGS: u8 = 1;
+
+const NO_SESSION: u64 = u64::MAX;
 
 const UNKNOWN: u8 = 0;
 const OFF: u8 = 1;
@@ -75,6 +79,7 @@ pub(crate) struct ShareActivity {
     is_on: FnIsOn,
     settings_off: usize,
     loaded_off: usize,
+    session_off: usize,
 }
 
 type ChangeCallback = Arc<dyn Fn(Option<bool>) + Send + Sync>;
@@ -102,6 +107,7 @@ impl ShareActivity {
         let is_on = function(RVA_SHARES_ACTIVITY)?;
         let settings_off = locators.offset(OFF_USER_SETTINGS)?;
         let loaded_off = locators.offset(OFF_USER_SETTINGS_LOADED)?;
+        let session_off = locators.offset(OFF_ACCOUNT_SESSION)?;
         Some(unsafe {
             Self {
                 switch: std::mem::transmute::<usize, FnSwitch>(switch),
@@ -110,6 +116,7 @@ impl ShareActivity {
                 is_on: std::mem::transmute::<usize, FnIsOn>(is_on),
                 settings_off,
                 loaded_off,
+                session_off,
             }
         })
     }
@@ -119,7 +126,9 @@ impl ShareActivity {
         let mut data = AccountData([0; 8]);
         unsafe {
             (self.read)(&mut data, &account.client, &LOCATION);
-            let is_loaded = read_at::<u8>(data.0[0], self.loaded_off) != 0;
+            // They come with the login, or from Discord's cache or server without one.
+            let has_session = read_at::<u64>(data.0[0], self.session_off) != NO_SESSION;
+            let is_loaded = has_session || read_at::<u8>(data.0[0], self.loaded_off) != 0;
             let is_on = is_loaded.then(|| (self.is_on)(data.0[0] + self.settings_off) != 0);
             (self.drop)(&mut data);
             is_on
@@ -177,6 +186,23 @@ fn remember(state: Option<bool>) {
 pub(crate) fn refresh_shows_activity() {
     if IS_WANTED.load(Ordering::Acquire) {
         queue_read(SETTLE_TIME, MAX_RETRIES);
+    }
+}
+
+/// Call for every new window. What was queued for the one before it may never run.
+pub(crate) fn window_opened() {
+    IS_QUEUED.store(false, Ordering::Release);
+    refresh_shows_activity();
+}
+
+/// Call when Discord gets what it needs at login. It takes over the settings after that.
+pub fn account_is_loading() {
+    if !IS_WANTED.load(Ordering::Acquire) {
+        return;
+    }
+    refresh_shows_activity();
+    if let Some(hwnd) = subclassed_hwnd() {
+        post_ui_thread_task_after(hwnd, LOGIN_TIME, |_| read_or_retry(MAX_RETRIES));
     }
 }
 
@@ -268,13 +294,14 @@ mod tests {
 
     const SETTINGS_OFF: usize = 8;
     const LOADED_OFF: usize = 16;
+    const SESSION_OFF: usize = 24;
     const ACCOUNT: Account = Account {
         client: 0x5000,
         id: [42, 7],
     };
 
-    /// Discord's lock, whether the setting is on, and whether the settings are loaded.
-    static DATA: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    /// Discord's lock, whether the setting is on, whether the settings are loaded, and the session.
+    static DATA: Mutex<[u64; 4]> = Mutex::new([0; 4]);
     static SWITCHED: Mutex<Vec<([u64; 3], u8, u8)>> = Mutex::new(Vec::new());
     static TEST: Mutex<()> = Mutex::new(());
 
@@ -316,13 +343,14 @@ mod tests {
             is_on,
             settings_off: SETTINGS_OFF,
             loaded_off: LOADED_OFF,
+            session_off: SESSION_OFF,
         }
     }
 
     #[test]
     fn the_switch_is_only_used_for_a_change_and_leaves_the_status_alone() {
         let _guard = TEST.lock();
-        *DATA.lock() = [0, 1, 1];
+        *DATA.lock() = [0, 1, 1, NO_SESSION];
         SWITCHED.lock().clear();
         let null = std::ptr::null_mut();
         for on in [true, false, false, true] {
@@ -339,7 +367,7 @@ mod tests {
     #[test]
     fn discords_defaults_are_not_the_users_choice() {
         let _guard = TEST.lock();
-        *DATA.lock() = [0, 1, 0];
+        *DATA.lock() = [0, 1, 0, NO_SESSION];
         SWITCHED.lock().clear();
         let null = std::ptr::null_mut();
         assert_eq!(unsafe { share().is_on(ACCOUNT) }, None);
@@ -348,6 +376,15 @@ mod tests {
         }
         assert!(SWITCHED.lock().is_empty());
         assert_eq!(DATA.lock()[0], 0, "a lock was kept");
+    }
+
+    #[test]
+    fn settings_that_came_with_the_login_are_known() {
+        let _guard = TEST.lock();
+        for is_on in [true, false] {
+            *DATA.lock() = [0, is_on.into(), 0, 32];
+            assert_eq!(unsafe { share().is_on(ACCOUNT) }, Some(is_on));
+        }
     }
 
     #[test]
@@ -374,6 +411,14 @@ mod tests {
         };
         assert_eq!(returned as usize, 9);
         install_apply_user_settings_orig_ptr(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn a_new_window_does_not_wait_for_the_old_one() {
+        let _guard = TEST.lock();
+        IS_QUEUED.store(true, Ordering::Release);
+        window_opened();
+        assert!(!IS_QUEUED.load(Ordering::Acquire));
     }
 
     #[test]

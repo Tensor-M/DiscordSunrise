@@ -79,7 +79,7 @@ use sunrise_gpui::chat_reply::{
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
 };
 use sunrise_gpui::share_activity::{
-    apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
+    account_is_loading, apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
     install_set_user_setting_orig_ptr, set_user_setting_hook_target,
 };
 use sunrise_gpui::node_tree::{
@@ -379,6 +379,7 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
 
     fn read_login(&self, name: &str, json: &str) {
         self.session.read_login_event(name, json);
+        account_is_loading();
     }
 }
 

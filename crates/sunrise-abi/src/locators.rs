@@ -225,6 +225,7 @@ pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_USER_SETTINGS: &str = "user_settings";
 pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
+pub const OFF_ACCOUNT_SESSION: &str = "account_session";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -462,6 +463,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_ID,
     OFF_USER_SETTINGS,
     OFF_USER_SETTINGS_LOADED,
+    OFF_ACCOUNT_SESSION,
     OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
