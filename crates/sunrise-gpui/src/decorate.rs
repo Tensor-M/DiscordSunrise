@@ -17,18 +17,22 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use sunrise_abi::{Decoration, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode};
+use sunrise_abi::{
+    Decoration, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
+};
 
 use crate::animations::MotionPass;
 use crate::interaction::emit_owned_ui_event;
 use crate::native_settings::invalidate_phoenix_window;
-use crate::node_tree::{HostId, NodePlan, Place, style_host_div};
+use crate::node_tree::{HostId, NameFilter, NodePlan, Place, style_host_div};
 use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, push_child_into_phoenix_div,
 };
-use crate::ui_kit::{VnodeContext, materialize_retained_node, vnode_to_retained};
+use crate::ui_kit::{
+    RetainedNode, VnodeContext, materialize_retained_node, vnode_to_retained,
+};
 
 /// Names of the nodes Sunrise adds start like this. Not with `sunrise-`, because that would make
 /// them something to click on.
@@ -46,11 +50,72 @@ const MIN_ID_DIGITS: usize = 15;
 const MAX_SHARED_TREES: usize = 1024;
 
 /// What goes into one place, and who drew it.
-#[derive(Debug, PartialEq)]
 pub(crate) struct HostTree {
-    pub plugin_id: Arc<str>,
-    pub root: NodeId,
-    pub nodes: Vec<UiNode>,
+    plugin_id: Arc<str>,
+    root: NodeId,
+    nodes: Vec<UiNode>,
+    /// The tree ready to be drawn, if nothing in it reacts to the pointer. Then it looks the same
+    /// in every place.
+    still: Option<RetainedNode>,
+}
+
+impl HostTree {
+    pub fn new(plugin_id: Arc<str>, root: NodeId, nodes: Vec<UiNode>) -> Self {
+        let still = nodes.iter().all(is_still).then(|| still_tree(root, &nodes)).flatten();
+        Self {
+            plugin_id,
+            root,
+            nodes,
+            still,
+        }
+    }
+}
+
+impl PartialEq for HostTree {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.plugin_id, self.root, &self.nodes) == (&other.plugin_id, other.root, &other.nodes)
+    }
+}
+
+fn is_still(node: &UiNode) -> bool {
+    let is_picture = matches!(
+        node.widget_type,
+        WidgetType::Box
+            | WidgetType::Row
+            | WidgetType::Column
+            | WidgetType::Spacer
+            | WidgetType::Divider
+            | WidgetType::Text(_)
+            | WidgetType::Icon(_)
+            | WidgetType::Image { .. }
+            | WidgetType::Badge(_)
+    );
+    is_picture
+        && node.on_click.is_none()
+        && node.on_change.is_none()
+        && node.bind.is_none()
+        && !node.disabled
+        && node.style.hover.is_none()
+        && node.style.focus.is_none()
+}
+
+fn still_tree(root: NodeId, nodes: &[UiNode]) -> Option<RetainedNode> {
+    let nodes: FxHashMap<NodeId, &UiNode> = nodes.iter().map(|node| (node.id, node)).collect();
+    let context = VnodeContext {
+        id_prefix: Some(HOST_PREFIX.to_owned()),
+        ..Default::default()
+    };
+    let mut tree = vnode_to_retained(&nodes, root, &context, &mut 0).ok()?;
+    drop_ids(&mut tree);
+    Some(tree)
+}
+
+/// An ID is only good for following the pointer. Discord's tooltips do that too.
+fn drop_ids(node: &mut RetainedNode) {
+    if node.tooltip.is_none() {
+        node.id.clear();
+    }
+    node.children.iter_mut().for_each(drop_ids);
 }
 
 enum Change {
@@ -106,6 +171,9 @@ struct State {
     /// Which entry a node of Sunrise belongs to.
     hosts: FxHashMap<u32, (usize, Snowflake)>,
     next_host: u32,
+    /// Numbers nobody has anymore. The ones from this frame can still be on elements.
+    free_hosts: Vec<u32>,
+    freed_hosts: Vec<u32>,
     frame: u64,
     /// Views in which something changed.
     outdated: Vec<HostView>,
@@ -122,6 +190,7 @@ struct TreePool(FxHashMap<String, Weak<HostTree>>);
 #[derive(Default)]
 pub struct Decorations {
     is_active: AtomicBool,
+    filter: NameFilter,
     has_changes: AtomicBool,
     is_flush_posted: AtomicBool,
     changes: Mutex<Vec<Change>>,
@@ -157,6 +226,10 @@ impl Decorations {
         self.is_active.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn filter(&self) -> &NameFilter {
+        &self.filter
+    }
+
     /// How often something a plugin drew was put on an element, and how many nanoseconds that
     /// took for one of them.
     pub fn cost(&self) -> (u64, u64) {
@@ -165,6 +238,7 @@ impl Decorations {
     }
 
     pub fn add(&self, decorator: DecoratorSpec) {
+        self.filter.add(&decorator.prefix, false);
         self.is_active.store(true, Ordering::Release);
         self.change(Change::Add(decorator));
         invalidate_phoenix_window();
@@ -176,11 +250,7 @@ impl Decorations {
             .into_iter()
             .map(|decoration| {
                 let tree = decoration.root.map(|root| {
-                    self.trees.lock().share(HostTree {
-                        plugin_id: owner.clone(),
-                        root,
-                        nodes: decoration.nodes,
-                    })
+                    self.trees.lock().share(owner.clone(), root, decoration.nodes)
                 });
                 (decoration.id, tree)
             })
@@ -268,16 +338,19 @@ impl Decorations {
         for change in changes {
             state.apply(change);
         }
+        self.filter.clear();
+        for decorator in &state.decorators {
+            self.filter.add(&decorator.spec.prefix, false);
+        }
         self.is_active
             .store(!state.decorators.is_empty(), Ordering::Release);
     }
 
     pub fn on_frame_end(&self) {
-        if !self.is_active() {
-            return;
-        }
         if let Some(mut state) = self.state.try_lock() {
             state.frame += 1;
+            let freed = std::mem::take(&mut state.freed_hosts);
+            state.free_hosts.extend(freed);
             state.on_node.clear();
             state.divs.clear();
         }
@@ -399,13 +472,15 @@ impl State {
         let decorator = &mut self.decorators[index];
         if !decorator.entries.contains_key(&id) {
             if decorator.entries.len() >= MAX_ENTRIES {
-                self.hosts.retain(|_, (owner, _)| *owner != index);
-                decorator.forget_oldest();
-                self.hosts
-                    .extend(decorator.entries.iter().map(|(id, e)| (e.host, (index, *id))));
+                for host in decorator.forget_oldest() {
+                    self.hosts.remove(&host);
+                    self.freed_hosts.push(host);
+                }
             }
-            let host = self.next_host;
-            self.next_host = self.next_host.wrapping_add(1);
+            let host = self.free_hosts.pop().unwrap_or_else(|| {
+                self.next_host += 1;
+                self.next_host
+            });
             self.hosts.insert(host, (index, id));
             decorator.entries.insert(
                 id,
@@ -526,6 +601,7 @@ impl State {
         if self.decorators.len() == before {
             return;
         }
+        let had = std::mem::take(&mut self.hosts);
         self.hosts = self
             .decorators
             .iter()
@@ -535,6 +611,8 @@ impl State {
                 entries.map(move |(id, entry)| (entry.host, (index, *id)))
             })
             .collect();
+        let freed = had.into_keys().filter(|host| !self.hosts.contains_key(host));
+        self.freed_hosts.extend(freed);
         self.mark_outdated(outdated);
     }
 
@@ -563,19 +641,27 @@ impl State {
 }
 
 impl Decorator {
-    fn forget_oldest(&mut self) {
+    /// Returns the hosts of the entries that are gone.
+    fn forget_oldest(&mut self) -> Vec<u32> {
         let mut seen: Vec<u64> = self.entries.values().map(|entry| entry.last_seen).collect();
         let kept_from = seen.len() - KEPT_ENTRIES;
         let (_, &mut oldest_kept, _) = seen.select_nth_unstable(kept_from);
-        self.entries.retain(|_, entry| entry.last_seen > oldest_kept);
+        let mut freed = Vec::new();
+        self.entries.retain(|_, entry| {
+            let is_kept = entry.last_seen > oldest_kept;
+            if !is_kept {
+                freed.push(entry.host);
+            }
+            is_kept
+        });
+        freed
     }
 }
 
 impl TreePool {
-    fn share(&mut self, tree: HostTree) -> Arc<HostTree> {
-        let content = serde_json::to_string(&(&*tree.plugin_id, tree.root, &tree.nodes));
-        let Ok(content) = content else {
-            return Arc::new(tree);
+    fn share(&mut self, plugin_id: Arc<str>, root: NodeId, nodes: Vec<UiNode>) -> Arc<HostTree> {
+        let Ok(content) = serde_json::to_string(&(&*plugin_id, root, &nodes)) else {
+            return Arc::new(HostTree::new(plugin_id, root, nodes));
         };
         if let Some(shared) = self.0.get(&content).and_then(Weak::upgrade) {
             return shared;
@@ -583,7 +669,7 @@ impl TreePool {
         if self.0.len() >= MAX_SHARED_TREES {
             self.0.retain(|_, tree| tree.strong_count() > 0);
         }
-        let shared = Arc::new(tree);
+        let shared = Arc::new(HostTree::new(plugin_id, root, nodes));
         if self.0.len() < MAX_SHARED_TREES {
             self.0.insert(content, Arc::downgrade(&shared));
         }
@@ -622,6 +708,9 @@ fn materialize_tree(
     window: *mut c_void,
     app: *mut c_void,
 ) -> Option<PhoenixAnyElement> {
+    if let Some(still) = &tree.still {
+        return materialize_retained_node(host, patcher, tokens, still, window, app).ok();
+    }
     let nodes: FxHashMap<NodeId, &UiNode> = tree.nodes.iter().map(|node| (node.id, node)).collect();
     // The same tree can be on many rows, so its own numbers are not enough to tell them apart.
     let prefix = match id {

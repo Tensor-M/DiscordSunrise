@@ -9,7 +9,7 @@ use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
-use crate::node_tree::{HostId, NodePlan, Place};
+use crate::node_tree::{HostId, NameFilter, NodePlan, Place};
 use crate::scope_tree::{
     PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
 };
@@ -131,6 +131,20 @@ impl ElementSelector {
         }
     }
 
+    fn let_through(&self, filter: &NameFilter) {
+        match self {
+            Self::Exact(name) => filter.add(name, true),
+            Self::Within { parents, target } => {
+                filter.add(target, true);
+                for parent in parents {
+                    filter.add(parent, true);
+                }
+            }
+            Self::Prefix(prefix) => filter.add(prefix, false),
+            Self::Suffix(_) | Self::Contains(_) | Self::Regex { .. } => filter.add("", false),
+        }
+    }
+
     pub fn canonical_text(&self) -> String {
         match self {
             Self::Exact(s) => format!("#{s}"),
@@ -222,40 +236,17 @@ struct IndexedRule {
     parents: SmallVec<[u32; 2]>,
 }
 
-/// The first letters of all names that rules ask for. Most names stop here.
-#[derive(Default)]
-struct FirstLetters([u64; 4]);
-
-impl FirstLetters {
-    fn add(&mut self, name: &str) {
-        match name.as_bytes().first() {
-            Some(&letter) => self.0[usize::from(letter >> 6)] |= 1 << (letter & 63),
-            None => self.0 = [u64::MAX; 4],
-        }
-    }
-
-    fn may_have(&self, name: &str) -> bool {
-        name.as_bytes()
-            .first()
-            .is_some_and(|&letter| self.0[usize::from(letter >> 6)] >> (letter & 63) & 1 == 1)
-    }
-}
-
 /// What the rules look like to someone who has a name. Sorted, so a lower number goes first.
 #[derive(Default)]
 struct RuleIndex {
     rules: Vec<IndexedRule>,
     by_name: FxHashMap<String, SmallVec<[usize; 2]>>,
     by_pattern: Vec<usize>,
-    letters: FirstLetters,
 }
 
 impl RuleIndex {
     fn find(&self, name: &str) -> SmallVec<[usize; 4]> {
         let mut found = SmallVec::new();
-        if !self.letters.may_have(name) {
-            return found;
-        }
         if let Some(exact) = self.by_name.get(name) {
             found.extend_from_slice(exact);
         }
@@ -302,19 +293,14 @@ impl Drawing {
             if let Some((root, nodes, _)) = rule.op.addition() {
                 let old = old_trees.remove(&host).filter(|(old, _)| Arc::ptr_eq(old, rule));
                 let tree = old.unwrap_or_else(|| {
-                    let tree = HostTree {
-                        plugin_id: rule.plugin_id.as_str().into(),
-                        root,
-                        nodes: nodes.to_vec(),
-                    };
-                    (rule.clone(), Arc::new(tree))
+                    let owner = rule.plugin_id.as_str().into();
+                    (rule.clone(), Arc::new(HostTree::new(owner, root, nodes.to_vec())))
                 });
                 self.trees.insert(host, tree);
             }
             let mut parents = SmallVec::new();
             match &rule.selector {
                 ElementSelector::Exact(name) => {
-                    index.letters.add(name);
                     index.by_name.entry(name.clone()).or_default().push(at);
                 }
                 ElementSelector::Within {
@@ -322,23 +308,15 @@ impl Drawing {
                     target,
                 } => {
                     for name in names {
-                        index.letters.add(name);
                         let next = self.parent_names.len() as u32;
                         parents.push(*self.parent_names.entry(name.clone()).or_insert(next));
                     }
-                    index.letters.add(target);
                     index.by_name.entry(target.clone()).or_default().push(at);
                 }
-                ElementSelector::Prefix(prefix) => {
-                    index.letters.add(prefix);
-                    index.by_pattern.push(at);
-                }
-                ElementSelector::Suffix(_)
+                ElementSelector::Prefix(_)
+                | ElementSelector::Suffix(_)
                 | ElementSelector::Contains(_)
-                | ElementSelector::Regex { .. } => {
-                    index.letters.add("");
-                    index.by_pattern.push(at);
-                }
+                | ElementSelector::Regex { .. } => index.by_pattern.push(at),
             }
             index.rules.push(IndexedRule {
                 rule: rule.clone(),
@@ -362,6 +340,9 @@ pub struct GuiMutationEngine {
     rules: RwLock<FxHashMap<String, Arc<GuiMutationRule>>>,
     version: AtomicU64,
     has_rules: AtomicBool,
+    filter: NameFilter,
+    /// The colours were already looked up for this frame.
+    has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
 }
 
@@ -377,6 +358,8 @@ impl GuiMutationEngine {
             rules: RwLock::new(FxHashMap::default()),
             version: AtomicU64::new(0),
             has_rules: AtomicBool::new(false),
+            filter: NameFilter::default(),
+            has_colors: AtomicBool::new(false),
             drawing: Mutex::new(Drawing::default()),
         }
     }
@@ -385,6 +368,13 @@ impl GuiMutationEngine {
         let mut rules = self.rules.write();
         let result = change(&mut rules);
         let has_rules = rules.values().any(|rule| rule.enabled);
+        if !has_rules {
+            self.filter.clear();
+        }
+        // Names of rules that are gone stay in it, which only costs a closer look.
+        for rule in rules.values().filter(|rule| rule.enabled) {
+            rule.selector.let_through(&self.filter);
+        }
         self.has_rules.store(has_rules, Ordering::Release);
         DOM_MUTATIONS_ACTIVE.store(has_rules, Ordering::Release);
         self.version.fetch_add(1, Ordering::Release);
@@ -429,6 +419,10 @@ impl GuiMutationEngine {
         self.has_rules.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn filter(&self) -> &NameFilter {
+        &self.filter
+    }
+
     /// The rules as of now, or as of the last frame while someone is changing them.
     fn drawing(&self) -> Option<parking_lot::MutexGuard<'_, Drawing>> {
         let mut drawing = self.drawing.try_lock()?;
@@ -442,7 +436,13 @@ impl GuiMutationEngine {
         Some(drawing)
     }
 
+    /// Whether this is the first time someone asks since the last frame ended.
+    fn is_new_frame(&self) -> bool {
+        !self.has_colors.swap(true, Ordering::Relaxed)
+    }
+
     pub fn on_frame_end(&self) {
+        self.has_colors.store(false, Ordering::Relaxed);
         if let Some(mut drawing) = self.drawing.try_lock() {
             drawing.mutated_divs.clear();
             drawing.on_node.clear();
@@ -488,9 +488,6 @@ impl GuiMutationEngine {
         let drawing = &mut *drawing;
         let mut as_parent: SmallVec<[u32; 2]> = SmallVec::new();
         for &(name, is_element_name) in names {
-            if !drawing.index.letters.may_have(name) {
-                continue;
-            }
             as_parent.extend(drawing.parent_names.get(name).copied());
             for at in drawing.index.find(name) {
                 let IndexedRule {
@@ -810,7 +807,9 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
     if added.is_none() && rules.is_empty() && decorated.is_empty() {
         return;
     }
-    crate::theme_tokens::sync_live_tokens_if_changed();
+    if engine.is_new_frame() {
+        crate::theme_tokens::sync_live_tokens_if_changed();
+    }
     let (Some(patcher), Some(tokens)) =
         (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
     else {
@@ -840,6 +839,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
         let started = Instant::now();
         let mut added = [0; PHOENIX_DIV_SIZE];
         host.gpui_div_new(&mut added);
+        host.gpui_div_set_id_str(&mut added, id.name().as_str());
         let is_filled =
             fill_host_div(host, &mut added, &patcher, &tokens, id, &tree, window, app);
         let element = host.gpui_div_into_any(&mut added);

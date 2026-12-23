@@ -349,6 +349,11 @@ fn lay_out(discord: &Discord, name: &str) -> usize {
     children
 }
 
+/// Which number the host of this row has.
+fn host_of(row: &str) -> String {
+    draw(node(Named { group: Some(row), ..Default::default() })).unwrap().pop().unwrap()
+}
+
 fn next_frame(discord: &Discord) {
     discord.engine.on_frame_end();
     global_decorations().on_frame_end();
@@ -535,6 +540,55 @@ fn old_rows_are_forgotten() {
 }
 
 #[test]
+fn numbers_are_used_again_but_not_in_the_same_frame() {
+    let (_guard, discord) = discord();
+    next_frame(discord);
+    let start = |id: Snowflake| {
+        decorate("member-row-");
+        let name = format!("member-row-{id}");
+        draw(node(Named { group: Some(&name), ..Default::default() }));
+        answer(id, Some("online"));
+        host_of(&name)
+    };
+    let first = start(1);
+    global_decorations().remove(PLUGIN, 7);
+    let second = start(2);
+    assert_ne!(first, second);
+    global_decorations().remove(PLUGIN, 7);
+    global_decorations().flush();
+    next_frame(discord);
+    assert!([first, second].contains(&start(3)));
+}
+
+#[test]
+fn buttons_keep_their_id_and_pictures_have_none() {
+    let (_guard, discord) = discord();
+    let ids = |drawn: UiNode| {
+        discord.engine.register_rule(rule(
+            "add",
+            "#account-row",
+            GuiMutationOp::Append { root: 1, nodes: vec![UiNode { id: 1, ..drawn }] },
+        ));
+        let named = Named { key: Some(ACCOUNT), ..Default::default() };
+        let host = draw(node(named)).unwrap().pop().unwrap();
+        discord.host.clear_recorded_ids();
+        assert_eq!(lay_out(discord, &host), 1);
+        discord.host.recorded_ids()
+    };
+    let text = || WidgetType::Text("A".to_owned());
+    assert!(ids(UiNode { widget_type: text(), ..Default::default() }).is_empty());
+    let with_tooltip = ids(UiNode {
+        widget_type: text(),
+        tooltip: Some("B".to_owned()),
+        ..Default::default()
+    });
+    assert_eq!(with_tooltip.len(), 1);
+    assert!(!with_tooltip[0].contains("sunrise-"), "nothing to click on: {with_tooltip:?}");
+    let button = ids(UiNode { widget_type: text(), on_click: Some(5), ..Default::default() });
+    assert!(button[0].starts_with("sunrise-vnode-r"), "{button:?}");
+}
+
+#[test]
 fn a_node_that_looks_wrong_turns_drawing_off() {
     let (_guard, discord) = discord();
     discord.engine.register_rule(rule("add", "#account-row", append("A")));
@@ -587,10 +641,29 @@ fn cost() {
         time(&format!("on, {what}"), &mut || render(node));
     }
     let name = shown(inner(nodes[2].1)).pop().unwrap();
-    let started = Instant::now();
-    for _ in 0..2_000 {
-        lay_out(discord, &name);
-    }
-    println!("filling one: {:?}", started.elapsed() / 2_000);
+    let time_layout = |what: &str, name: &str| {
+        let started = Instant::now();
+        for _ in 0..20_000 {
+            lay_out(discord, name);
+        }
+        println!("{what}: {:?}", started.elapsed() / 20_000);
+    };
+    time_layout("laying out an element without anything", "control");
+    time_layout("laying out one with a text", &name);
+    let icon = |id| UiNode {
+        id,
+        widget_type: WidgetType::Icon("sunrise/test/phone.svg".to_owned()),
+        tooltip: Some("Phone".to_owned()),
+        ..Default::default()
+    };
+    let row = UiNode { id: 4, children: vec![1, 2, 3], ..Default::default() };
+    let icons = Decoration {
+        id: 100_000_000_000_000_001,
+        root: Some(4),
+        nodes: vec![icon(1), icon(2), icon(3), row],
+    };
+    global_decorations().set_drawn(PLUGIN, 7, vec![icons]);
+    global_decorations().flush();
+    time_layout("laying out one with three icons", &name);
     install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
 }
