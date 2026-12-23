@@ -2006,6 +2006,28 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
     let st = state.clone();
     store
         .set(
+            "currentCall",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.currentCall")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                // JavaScript would round the ids if they were numbers.
+                Ok(st.bridge.current_call().map(|call| {
+                    serde_json::json!({
+                        "channel_id": call.channel_id.to_string(),
+                        "guild_id": call.guild_id.map(|id| id.to_string()),
+                        "since_ms": call.since_ms,
+                    })
+                    .to_string()
+                }))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
             "getPresence",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
                 st.broker
