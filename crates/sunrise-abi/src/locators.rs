@@ -128,7 +128,14 @@ pub const RVA_CHAT_SUBMIT: &str = "chat_submit";
 pub const RVA_CHAT_PLAN: &str = "chat_plan";
 pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
 pub const RVA_CHAT_ENTER: &str = "chat_enter";
+pub const RVA_CHAT_OPTIONS: &str = "chat_options";
+pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
+pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_TYPED_COMMAND: &str = "typed_command";
+pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
+pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
 pub const RVA_LAYER_OPEN: &str = "layer_open";
@@ -141,9 +148,6 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
-pub const RVA_TYPED_COMMAND: &str = "typed_command";
-pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
-pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 pub const RVA_EDIT_SAVE: &str = "edit_save";
 pub const RVA_EDIT_PLAN: &str = "edit_plan";
 pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
@@ -158,6 +162,7 @@ pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
+pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -196,6 +201,7 @@ pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
 pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
+pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -314,7 +320,14 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_PLAN,
     RVA_CHAT_PLAN_DROP,
     RVA_CHAT_ENTER,
+    RVA_CHAT_OPTIONS,
+    RVA_CHAT_SHOW_WRONG_OPTION,
+    RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
+    RVA_TYPED_COMMAND,
+    RVA_COMMAND_BY_ID,
+    RVA_COMMAND_FROM_ROW,
+    RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
     RVA_LAYER_OPEN,
@@ -327,9 +340,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
-    RVA_TYPED_COMMAND,
-    RVA_COMMAND_BY_ID,
-    RVA_COMMAND_FROM_ROW,
     RVA_EDIT_SAVE,
     RVA_EDIT_PLAN,
     RVA_EDIT_HAS_BLANK,
@@ -344,6 +354,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
+    RVA_NODE_OWN_STYLE,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -396,6 +407,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE,
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
+    OFF_NODE_STYLE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

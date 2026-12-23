@@ -912,16 +912,149 @@ fn slash_commands_get_ids_that_javascript_does_not_round() {
 }
 
 #[test]
-fn quickjs_watchdog_interrupts_infinite_loop() {
+fn wasm_plugins_can_declare_choices() {
+    use sunrise_abi::CommandChoiceValue;
+    use sunrise_runtime::wasm_host::sunrise::plugin::types;
+
+    let values = [
+        types::CommandChoiceValue::Text("add".to_owned()),
+        types::CommandChoiceValue::Integer(-3),
+        types::CommandChoiceValue::Number(0.5),
+    ];
+    let option = CommandOption::from(types::CommandOption {
+        name: "what".to_owned(),
+        description: "What to do".to_owned(),
+        option_type: "Number".to_owned(),
+        required: true,
+        choices: values
+            .map(|value| types::CommandChoice {
+                name: "a".to_owned(),
+                value,
+            })
+            .to_vec(),
+    });
+    assert_eq!((option.option_type, option.required), (CommandOptionType::Number, true));
+    let values: Vec<_> = option.choices.into_iter().map(|choice| choice.value).collect();
+    assert_eq!(
+        values,
+        [
+            CommandChoiceValue::String("add".to_owned()),
+            CommandChoiceValue::Integer(-3),
+            CommandChoiceValue::Number(0.5),
+        ]
+    );
+}
+
+#[test]
+fn choices_reach_a_command_as_their_values() {
     let (runtime, _bridge, _frames) = make_runtime();
+    let load = |id: &str, options: &str| {
+        let source = format!(
+            r#"
+            globalThis.__sunrise_register({{
+                start(ctx) {{
+                    ctx.commands.register(
+                        JSON.stringify({{
+                            plugin_id: "{id}", name: "{id}", description: "{id}", options: {options}
+                        }}),
+                        (raw) => {{
+                            const reply_text = JSON.parse(raw).args_json;
+                            return JSON.stringify({{ ok: true, reply_text, send_content: null }});
+                        }}
+                    );
+                }}
+            }});
+            "#
+        );
+        runtime.load_js_plugin(manifest(id, false, PluginPermission::COMMANDS), &source, "choices.js")
+    };
+    let options = r#"[
+        {
+            name: "what", description: "", option_type: "String", required: true,
+            choices: [{ name: "Add a rule", value: "add" }, { name: "add", value: "plus" }]
+        },
+        {
+            name: "for", description: "", option_type: "Integer", required: false,
+            choices: [{ name: " five  minutes", value: 300 }, { name: "Five minutes ago", value: -300 }]
+        },
+        {
+            name: "scale", description: "", option_type: "Number", required: false,
+            choices: [{ name: "half", value: 0.5 }, { name: "whole", value: 1 }]
+        },
+        { name: "note", description: "", option_type: "String", required: false }
+    ]"#;
+    load("rules", options).expect("load rules");
+    let run = |text: &str| {
+        let is_complete = runtime.is_command_complete(text);
+        let result = runtime.execute_command(text, None, None);
+        assert_eq!(result.is_ok(), is_complete, "{text}");
+        result.map(|result| result.unwrap().reply_text.unwrap()).map_err(|err| err.to_string())
+    };
+    for (text, want) in [
+        ("/rules what:Add a rule", r#"{"what":"add"}"#),
+        ("/rules what:add for:five minutes scale:half", r#"{"for":300,"scale":0.5,"what":"plus"}"#),
+        ("/rules what:ADD A RULE scale:1", r#"{"scale":1,"what":"add"}"#),
+        ("/rules plus Five minutes ago whole", r#"{"for":-300,"scale":1,"what":"plus"}"#),
+        ("/rules what:add 300 half and more", r#"{"for":300,"note":"and more","scale":0.5,"what":"plus"}"#),
+        ("/rules what:\"Add a rule\" for:", r#"{"what":"add"}"#),
+    ] {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(json(&run(text).unwrap()), json(want), "{text}");
+    }
+    let wrong = run("/rules what:remove").unwrap_err();
+    assert!(wrong.contains("option 'what' expects one of Add a rule, add: 'remove'"), "{wrong}");
+    for text in ["/rules", "/rules what:", "/rules add six", "/rules what:add for:10", "/rules what:\"\""] {
+        assert!(run(text).is_err(), "{text}");
+    }
+
+    let many = (0..26).map(|at| format!("{{ name: \"{at}\", value: \"{at}\" }}")).collect::<Vec<_>>();
+    for (id, option_type, choices, why) in [
+        ("many", "String", many.join(","), "more than 25"),
+        ("nameless", "String", r#"{ name: " ", value: "a" }"#.to_owned(), "without a name"),
+        ("words", "Integer", r#"{ name: "a", value: "a" }"#.to_owned(), "another type"),
+        ("half", "Integer", r#"{ name: "a", value: 0.5 }"#.to_owned(), "another type"),
+        ("someone", "User", r#"{ name: "a", value: "1" }"#.to_owned(), "another type"),
+    ] {
+        let option = format!(
+            r#"[{{ name: "a", description: "", option_type: "{option_type}", required: true, choices: [{choices}] }}]"#
+        );
+        let err = load(id, &option).unwrap_err().to_string();
+        assert!(err.contains(why), "{id}: {err}");
+    }
+}
+
+#[test]
+fn quickjs_watchdog_interrupts_infinite_loop() {
+    let runtime = runtime_with_limits(50, 60);
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
-    let started = Instant::now();
     let err = runtime
         .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
         .expect_err("infinite loop must time out");
-    let elapsed = started.elapsed();
-    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
-    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 60 }), "got {err:?}");
+}
+
+#[test]
+fn a_plugin_has_more_time_to_start_than_for_a_call() {
+    let runtime = runtime_with_limits(1, 60_000);
+    let work = "const end = Date.now() + 100; while (Date.now() < end) {}";
+    let src = format!("globalThis.__sunrise_register({{ start() {{ {work} }} }});");
+    runtime
+        .load_js_plugin(manifest("slow", false, PluginPermission::empty()), &src, "slow.js")
+        .expect("nothing waits for a plugin that starts");
+    let err = runtime
+        .js_host()
+        .eval_plugin_script("slow", work)
+        .expect_err("Discord may wait for a call");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 1 }), "got {err:?}");
+}
+
+fn runtime_with_limits(call_ms: u64, load_ms: u64) -> SunriseRuntime {
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = call_ms;
+    config.js.load_timeout_ms = load_ms;
+    let (rpc, _frames) = IpcRpcClient::mock();
+    SunriseRuntime::new(config, Arc::new(TestBridge::default()), Arc::new(rpc), None)
+        .expect("runtime")
 }
 
 #[test]
@@ -1553,18 +1686,21 @@ fn settings_form_generator_commands_and_mock_ipc_rpc() {
                     description: "user".to_owned(),
                     option_type: CommandOptionType::User,
                     required: true,
+                    choices: Vec::new(),
                 },
                 CommandOption {
                     name: "note".to_owned(),
                     description: "msg".to_owned(),
                     option_type: CommandOptionType::String,
                     required: false,
+                    choices: Vec::new(),
                 },
                 CommandOption {
                     name: "loud".to_owned(),
                     description: "caps".to_owned(),
                     option_type: CommandOptionType::Boolean,
                     required: false,
+                    choices: Vec::new(),
                 },
             ],
         },

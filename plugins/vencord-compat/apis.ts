@@ -226,11 +226,19 @@ export const ContextMenu = {
   },
 };
 
+export interface VencordCommandChoice {
+  name: string;
+  label?: string;
+  displayName?: string;
+  value: string | number;
+}
+
 export interface VencordCommandOption {
   name: string;
   description: string;
   type: CommandOptionType | number;
   required?: boolean;
+  choices?: VencordCommandChoice[];
 }
 
 export interface VencordCommand {
@@ -270,6 +278,10 @@ export const Commands = {
       description: opt.description,
       option_type: mapOptionType(opt.type),
       required: Boolean(opt.required),
+      choices: opt.choices?.map((choice) => ({
+        name: choice.displayName ?? choice.label ?? choice.name,
+        value: choice.value,
+      })),
     }));
     return createSunriseClient(pluginId).commands.register(
       {

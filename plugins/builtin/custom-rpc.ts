@@ -96,7 +96,7 @@ function syncActivity(ctx: SunriseClient): void {
 export default definePlugin({
   id: "custom-rpc",
   name: "CustomRPC",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Publishes a customizable Rich Presence activity via the local Discord IPC bridge.",
   authors: ["Sunrise"],
   permissions: ["LOCAL_IPC", "COMMANDS"],
@@ -110,7 +110,17 @@ export default definePlugin({
         name: "rpc",
         description: "Update, clear, or inspect CustomRPC presence.",
         options: [
-          { name: "action", description: "set, clear, or status", option_type: "String", required: true },
+          {
+            name: "action",
+            description: "What to do with the activity",
+            option_type: "String",
+            required: true,
+            choices: [
+              { name: "set", value: "set" },
+              { name: "clear", value: "clear" },
+              { name: "status", value: "status" },
+            ],
+          },
           { name: "details", description: "Details line text", option_type: "String", required: false },
           { name: "state", description: "State line text", option_type: "String", required: false },
         ],

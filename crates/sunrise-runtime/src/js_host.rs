@@ -8,6 +8,7 @@ mod promises;
 mod timers;
 mod title_bar;
 mod voice;
+mod watchdog;
 
 use parking_lot::{Mutex, RwLock};
 use rquickjs::loader::{Loader, Resolver};
@@ -18,8 +19,8 @@ use rquickjs::{
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationAction, GuiMutationRule, GuiSelector,
@@ -39,9 +40,11 @@ use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::permissions::PermissionBroker;
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
+use watchdog::WatchdogState;
 
 pub const DEFAULT_THIRD_PARTY_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
+pub const DEFAULT_LOAD_TIMEOUT_MS: u64 = 2000;
 pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
 
 pub use fetch::{ExternalFetchHandler, FetchDone};
@@ -50,7 +53,10 @@ pub use outgoing::{MessageVerdict, OnVerdict};
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
     pub third_party_memory_limit_bytes: usize,
+    /// For calls into a running plugin. Discord may wait for them.
     pub watchdog_timeout_ms: u64,
+    /// For loading and starting a plugin. Nothing in Discord waits for that.
+    pub load_timeout_ms: u64,
     pub max_stack_size_bytes: usize,
 }
 
@@ -59,63 +65,9 @@ impl Default for JsHostConfig {
         Self {
             third_party_memory_limit_bytes: DEFAULT_THIRD_PARTY_MEMORY_LIMIT,
             watchdog_timeout_ms: DEFAULT_WATCHDOG_TIMEOUT_MS,
+            load_timeout_ms: DEFAULT_LOAD_TIMEOUT_MS,
             max_stack_size_bytes: DEFAULT_MAX_STACK_SIZE,
         }
-    }
-}
-
-fn monotonic_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-fn now_ns() -> u64 {
-    monotonic_epoch().elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
-#[derive(Clone, Default)]
-struct WatchdogState {
-    deadline_ns: Arc<AtomicU64>,
-    tripped: Arc<AtomicBool>,
-}
-
-impl WatchdogState {
-    /// Call this with the plugin's context locked. A thread that still waits for the lock must not
-    /// change how much time the running code has left.
-    fn arm(&self, timeout_ms: u64) -> Deadline<'_> {
-        self.tripped.store(false, Ordering::Release);
-        let timeout_ns = Duration::from_millis(timeout_ms)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let deadline = now_ns().saturating_add(timeout_ns.max(1));
-        self.deadline_ns.store(deadline, Ordering::Release);
-        Deadline(self)
-    }
-
-    fn is_tripped(&self) -> bool {
-        self.tripped.load(Ordering::Acquire)
-    }
-
-    fn should_interrupt(&self) -> bool {
-        let deadline = self.deadline_ns.load(Ordering::Acquire);
-        if deadline == 0 {
-            return false;
-        }
-        if now_ns() >= deadline {
-            self.tripped.store(true, Ordering::Release);
-            return true;
-        }
-        false
-    }
-}
-
-/// Ends the time limit when dropped.
-#[must_use]
-struct Deadline<'a>(&'a WatchdogState);
-
-impl Drop for Deadline<'_> {
-    fn drop(&mut self) {
-        self.0.deadline_ns.store(0, Ordering::Release);
     }
 }
 
@@ -1209,7 +1161,7 @@ export const jsxDEV = jsx;
             timers::PluginTimers::new(self.timer_alarm.clone()),
             promises::PluginPromises::new(self.timer_alarm.clone()),
         ));
-        let timeout_ms = self.config.watchdog_timeout_ms;
+        let timeout_ms = self.config.load_timeout_ms;
 
         context.with(|ctx| -> Result<(), RuntimeError> {
             let _deadline = watchdog.arm(timeout_ms);
@@ -1271,7 +1223,7 @@ export const jsxDEV = jsx;
             watchdog,
             host_state,
             memory_limit,
-            timeout_ms,
+            timeout_ms: self.config.watchdog_timeout_ms,
             plugin_ref_slot: Arc::new(Mutex::new(None)),
             last_error: None,
             reload_count: 0,

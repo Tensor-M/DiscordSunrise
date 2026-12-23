@@ -380,6 +380,9 @@ mod tests {
         fn is_command(&self, _text: &str) -> bool {
             false
         }
+        fn is_complete(&self, _text: &str) -> bool {
+            true
+        }
         fn run(&self, _command: TypedCommand) {}
         fn commands(&self) -> Vec<CommandDef> {
             Vec::new()

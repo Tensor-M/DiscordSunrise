@@ -1,8 +1,9 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use sunrise_abi::{ColorValue, LocatorTable, OFF_MANA_PALETTE_SIZE, RVA_MANA_PALETTE_GET_TOKEN};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -28,6 +29,9 @@ static THEME_REDUCED_MOTION_OFFSET: AtomicUsize =
     AtomicUsize::new(DEFAULT_THEME_REDUCED_MOTION_OFFSET);
 static REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static HAS_REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
+/// Every tree asks this at least once per frame, and looking it up takes system calls.
+static KNOWN_REDUCED_MOTION: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+const REDUCED_MOTION_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// Tokens as Discord's current theme defines them, without the user's CSS on top.
 static LIVE_BASE_TOKENS: RwLock<Option<ManaThemeTokens>> = RwLock::new(None);
@@ -635,6 +639,7 @@ pub fn is_mana_palette_token_resolver_installed() -> bool {
 pub fn set_reduced_motion_offset(offset: usize) {
     if offset > 0 && offset <= 1024 {
         THEME_REDUCED_MOTION_OFFSET.store(offset, Ordering::Release);
+        *KNOWN_REDUCED_MOTION.lock() = None;
     }
 }
 
@@ -654,6 +659,19 @@ pub fn is_reduced_motion_enabled() -> bool {
     if HAS_REDUCED_MOTION_OVERRIDE.load(Ordering::Acquire) {
         return REDUCED_MOTION_OVERRIDE.load(Ordering::Acquire);
     }
+    let now = Instant::now();
+    let mut known = KNOWN_REDUCED_MOTION.lock();
+    if let Some((at, value)) = *known {
+        if now.saturating_duration_since(at) < REDUCED_MOTION_MAX_AGE {
+            return value;
+        }
+    }
+    let value = look_up_reduced_motion();
+    *known = Some((now, value));
+    value
+}
+
+fn look_up_reduced_motion() -> bool {
     let theme_ptr = LIVE_THEME_PTR.load(Ordering::Acquire) as *const u8;
     let off = THEME_REDUCED_MOTION_OFFSET.load(Ordering::Acquire);
     if is_readable_range(theme_ptr, off + 1) {
@@ -735,7 +753,9 @@ pub unsafe fn record_live_cx_theme(theme: *const u8) -> Option<*const c_void> {
     if (palette as usize) < MIN_VALID_USER_PTR {
         return None;
     }
-    LIVE_THEME_PTR.store(theme as *mut c_void, Ordering::Release);
+    if LIVE_THEME_PTR.swap(theme as *mut c_void, Ordering::AcqRel) != theme as *mut c_void {
+        *KNOWN_REDUCED_MOTION.lock() = None;
+    }
     LIVE_PALETTE_PTR.store(palette as *mut c_void, Ordering::Release);
     if LIVE_PALETTE_HASH.load(Ordering::Acquire) == 0 {
         sync_live_tokens_if_changed();

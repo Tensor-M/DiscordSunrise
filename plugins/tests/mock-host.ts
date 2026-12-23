@@ -528,6 +528,13 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     commands: {
       register(commandDefJson, handler) {
         const def = JSON.parse(commandDefJson) as CommandDef;
+        for (const { name, option_type, choices = [] } of def.options) {
+          const type = { String: "string", Integer: "number", Number: "number" }[option_type as string];
+          const isInteger = option_type === "Integer";
+          if (choices.length > 25 || choices.some(({ value }) => typeof value !== type || (isInteger && !Number.isInteger(value)))) {
+            throw new Error(`the choices of option '${name}' do not fit`);
+          }
+        }
         state.commands.set(def.name, { def, fn: handler });
       },
       unregisterAll() {
