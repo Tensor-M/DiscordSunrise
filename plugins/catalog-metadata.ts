@@ -443,6 +443,10 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "- Works with Google without a key. Google Cloud, DeepL and a LibreTranslate server of your own work too.",
       "",
       "> The service that you choose gets the text. Translate tells you so before the first time.",
+      "",
+      "```text",
+      "/translate Guten Morgen",
+      "```",
     ].join("\n"),
   },
   "typing-indicator": {
