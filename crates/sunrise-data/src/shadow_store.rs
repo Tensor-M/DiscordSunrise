@@ -14,6 +14,7 @@ use sunrise_abi::{
 
 use crate::current_call::{CallTracker, now_ms};
 use crate::error::DataError;
+use crate::presences::{Presences, own_presence, people_in};
 use crate::proto::parse_snowflake_value;
 use crate::server_mutes::ServerMutes;
 
@@ -143,7 +144,7 @@ pub struct ShadowStore {
     members: DashMap<(Snowflake, Snowflake), MemberRecord>,
     messages: RwLock<MessageLru>,
     voice_states: DashMap<Snowflake, VoiceStateRecord>,
-    presences: DashMap<Snowflake, PresenceRecord>,
+    presences: Presences,
     relationships: DashMap<Snowflake, RelationshipRecord>,
     read_states: DashMap<Snowflake, ReadStateRecord>,
     server_mutes: ServerMutes,
@@ -180,7 +181,7 @@ impl ShadowStore {
             members: DashMap::new(),
             messages: RwLock::new(MessageLru::new(cap)),
             voice_states: DashMap::new(),
-            presences: DashMap::new(),
+            presences: Presences::default(),
             relationships: DashMap::new(),
             read_states: DashMap::new(),
             server_mutes: ServerMutes::default(),
@@ -287,6 +288,13 @@ impl ShadowStore {
             "MESSAGE_DELETE_BULK" => self.handle_message_delete_bulk(data),
             "VOICE_STATE_UPDATE" => self.handle_voice_state_update(data),
             "PRESENCE_UPDATE" => self.handle_presence_update(data),
+            "SESSIONS_REPLACE" => self.handle_own_sessions(data),
+            "PRESENCES_REPLACE"
+            | "GUILD_MEMBER_LIST_UPDATE"
+            | "GUILD_MEMBERS_CHUNK"
+            | "THREAD_MEMBER_LIST_UPDATE" => self.handle_people(&upper, data),
+            "CHANNEL_RECIPIENT_ADD" => self.handle_recipient(data, true),
+            "CHANNEL_RECIPIENT_REMOVE" => self.handle_recipient(data, false),
             "RELATIONSHIP_ADD" => self.handle_relationship_add(data),
             "RELATIONSHIP_REMOVE" => self.handle_relationship_remove(data),
             "TYPING_START" => self.handle_typing_start(data),
@@ -391,10 +399,17 @@ impl ShadowStore {
             }
         }
         self.server_mutes.read_ready(data);
+        if self.ready_seen.load(Ordering::Acquire) {
+            // A new connection. Who left in between is not in what Discord sends now.
+            self.presences.clear();
+        }
         if let Some(presences) = data.get("presences").and_then(Value::as_array) {
             for presence in presences {
                 self.handle_presence_update(presence);
             }
+        }
+        if let Some(sessions) = data.get("sessions") {
+            self.handle_own_sessions(sessions);
         }
         self.ready_seen.store(true, Ordering::Release);
         self.recalculate_hydration();
@@ -452,22 +467,7 @@ impl ShadowStore {
                 }
             }
         }
-        if let Some(merged_presences) = data.get("merged_presences") {
-            if let Some(friends) = merged_presences.get("friends").and_then(Value::as_array) {
-                for p in friends {
-                    self.handle_presence_update(p);
-                }
-            }
-            if let Some(guild_lists) = merged_presences.get("guilds").and_then(Value::as_array) {
-                for list in guild_lists {
-                    if let Some(arr) = list.as_array() {
-                        for p in arr {
-                            self.handle_presence_update(p);
-                        }
-                    }
-                }
-            }
-        }
+        self.handle_merged_presences(data);
         self.recalculate_hydration();
     }
 
@@ -567,7 +567,7 @@ impl ShadowStore {
             for p_val in presences {
                 if let Some(mut p) = parse_presence(p_val) {
                     p.guild_id = Some(gid);
-                    self.presences.insert(p.user_id, p);
+                    self.presences.set(p);
                 }
             }
         }
@@ -665,9 +665,35 @@ impl ShadowStore {
 
     fn handle_channel_upsert(&self, data: &Value) {
         let guild_hint = data.get("guild_id").and_then(parse_snowflake_value);
-        if let Some(channel) = parse_channel(data, guild_hint) {
+        if let Some(mut channel) = parse_channel(data, guild_hint) {
+            if channel.recipient_ids.is_empty() {
+                // Updates do not always say who is in it.
+                if let Some(known) = self.channels.get(&channel.id) {
+                    channel.recipient_ids = known.recipient_ids.clone();
+                }
+            }
             self.channels.insert(channel.id, channel);
         }
+        let recipients = data.get("recipients").and_then(Value::as_array);
+        for user in recipients.into_iter().flatten().filter_map(parse_user) {
+            self.users.insert(user.id, user);
+        }
+    }
+
+    /// Someone joined or left a group.
+    fn handle_recipient(&self, data: &Value, has_joined: bool) {
+        let channel = data.get("channel_id").and_then(parse_snowflake_value);
+        let user = data.get("user").and_then(parse_user);
+        let Some((channel, user)) = channel.zip(user) else {
+            return;
+        };
+        if let Some(mut channel) = self.channels.get_mut(&channel) {
+            channel.recipient_ids.retain(|known| *known != user.id);
+            if has_joined {
+                channel.recipient_ids.push(user.id);
+            }
+        }
+        self.users.insert(user.id, user);
     }
 
     fn handle_channel_delete(&self, data: &Value) {
@@ -845,6 +871,53 @@ impl ShadowStore {
         }
     }
 
+    /// The presences that come with `READY_SUPPLEMENTAL`: friends, and people in servers.
+    fn handle_merged_presences(&self, data: &Value) {
+        if let Some(merged_presences) = data.get("merged_presences") {
+            if let Some(friends) = merged_presences.get("friends").and_then(Value::as_array) {
+                for p in friends {
+                    self.handle_presence_update(p);
+                }
+            }
+            if let Some(guild_lists) = merged_presences.get("guilds").and_then(Value::as_array) {
+                for list in guild_lists {
+                    if let Some(arr) = list.as_array() {
+                        for p in arr {
+                            self.handle_presence_update(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Events that are about many people at once.
+    fn handle_people(&self, event: &str, data: &Value) {
+        for person in people_in(event, data) {
+            let user = person.user.and_then(parse_user);
+            if let Some(user) = user.filter(|user| !user.username.is_empty()) {
+                self.users.insert(user.id, user);
+            }
+            match person.presence {
+                Some(presence) => self.presences.set(parse_presence_of(person.id, presence)),
+                None => self.presences.set_offline(person.id),
+            }
+        }
+    }
+
+    fn handle_own_sessions(&self, sessions: &Value) {
+        let own = self
+            .current_user_id()
+            .and_then(|user| own_presence(user, sessions));
+        if let Some(own) = own {
+            self.presences.set(own);
+        }
+    }
+
+    pub fn take_changed_presences(&self) -> Vec<Snowflake> {
+        self.presences.take_changed()
+    }
+
     fn handle_presence_update(&self, data: &Value) {
         if let Some(user) = data.get("user").and_then(parse_user) {
             if !user.username.is_empty() {
@@ -852,7 +925,7 @@ impl ShadowStore {
             }
         }
         if let Some(presence) = parse_presence(data) {
-            self.presences.insert(presence.user_id, presence);
+            self.presences.set(presence);
         }
     }
 
@@ -960,7 +1033,11 @@ impl ShadowStoreReader for ShadowStore {
     }
 
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord> {
-        self.presences.get(&user_id).map(|v| v.clone())
+        self.presences.get(user_id)
+    }
+
+    fn list_presences(&self) -> Vec<PresenceRecord> {
+        self.presences.all()
     }
 
     fn get_relationships(&self) -> Vec<RelationshipRecord> {
@@ -1090,7 +1167,18 @@ fn parse_channel(val: &Value, guild_hint: Option<Snowflake>) -> Option<ChannelRe
         parent_id: val.get("parent_id").and_then(parse_snowflake_value),
         nsfw: val.get("nsfw").and_then(Value::as_bool).unwrap_or(false),
         last_message_id: val.get("last_message_id").and_then(parse_snowflake_value),
+        recipient_ids: parse_recipients(val),
     })
+}
+
+/// Discord sends their IDs, or all it knows about them.
+fn parse_recipients(channel: &Value) -> Vec<Snowflake> {
+    let list = |name: &str| channel.get(name).and_then(Value::as_array);
+    if let Some(ids) = list("recipient_ids") {
+        return ids.iter().filter_map(parse_snowflake_value).collect();
+    }
+    let users = list("recipients").into_iter().flatten();
+    users.filter_map(|user| user.get("id").and_then(parse_snowflake_value)).collect()
 }
 
 fn parse_member(val: &Value, guild_id: Snowflake) -> Option<MemberRecord> {
@@ -1209,13 +1297,20 @@ fn parse_voice_state(val: &Value) -> Option<VoiceStateRecord> {
     })
 }
 
-fn parse_presence(val: &Value) -> Option<PresenceRecord> {
+pub(crate) fn parse_presence(val: &Value) -> Option<PresenceRecord> {
     let user_id = val
         .get("user")
         .and_then(|u| u.get("id"))
         .or_else(|| val.get("user_id"))
         .and_then(parse_snowflake_value)?;
-    let client_status = val.get("client_status");
+    Some(parse_presence_of(user_id, val))
+}
+
+fn parse_presence_of(user_id: Snowflake, val: &Value) -> PresenceRecord {
+    let on_device = |device: &str| {
+        let status = val.get("client_status")?.get(device)?.as_str()?;
+        Some(status.to_owned())
+    };
     let activities = val
         .get("activities")
         .and_then(Value::as_array)
@@ -1248,7 +1343,7 @@ fn parse_presence(val: &Value) -> Option<PresenceRecord> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(PresenceRecord {
+    PresenceRecord {
         user_id,
         guild_id: val.get("guild_id").and_then(parse_snowflake_value),
         status: val
@@ -1256,20 +1351,13 @@ fn parse_presence(val: &Value) -> Option<PresenceRecord> {
             .and_then(Value::as_str)
             .unwrap_or("offline")
             .to_string(),
-        desktop_status: client_status
-            .and_then(|c| c.get("desktop"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        mobile_status: client_status
-            .and_then(|c| c.get("mobile"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        web_status: client_status
-            .and_then(|c| c.get("web"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        desktop_status: on_device("desktop"),
+        mobile_status: on_device("mobile"),
+        web_status: on_device("web"),
+        embedded_status: on_device("embedded"),
+        vr_status: on_device("vr"),
         activities,
-    })
+    }
 }
 
 fn parse_relationship(val: &Value) -> Option<RelationshipRecord> {

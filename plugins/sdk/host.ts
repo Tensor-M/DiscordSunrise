@@ -3,6 +3,7 @@ import { createDecorate, type DecorateClient } from "./api/decorate.ts";
 import { createLoaded, type LoadedClient } from "./api/loaded.ts";
 import { createMedia, type MediaClient } from "./api/media.ts";
 import { createOutgoing, type OutgoingClient } from "./api/outgoing.ts";
+import { createPresences, type PresencesClient } from "./api/presences.ts";
 import { createTimers, type TimersClient } from "./api/timers.ts";
 import { createTitleBar, type TitleBarClient } from "./api/title-bar.ts";
 import { createVoice, type VoiceClient } from "./api/voice.ts";
@@ -116,7 +117,7 @@ export interface RestClient {
   delete(path: string, headers?: Record<string, string>): RestResponse;
 }
 
-export interface StoreClient {
+export interface StoreClient extends PresencesClient {
   currentUserId(): Snowflake | null;
   getUser(id: Snowflake | number): UserRecord | null;
   getGuild(id: Snowflake | number): GuildRecord | null;
@@ -426,6 +427,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const store: StoreClient = {
+    ...createPresences({
+      raw: () => resolveHost().store,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      after: (ms, run) => void resolveHost().timers.after(ms, run),
+    }),
     currentUserId: () => resolveHost().store.currentUserId(),
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),

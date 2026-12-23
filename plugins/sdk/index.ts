@@ -108,6 +108,7 @@ export type * from "./api/decorate.ts";
 export type * from "./api/loaded.ts";
 export type * from "./api/media.ts";
 export type * from "./api/outgoing.ts";
+export type * from "./api/presences.ts";
 export type * from "./api/timers.ts";
 export type * from "./api/title-bar.ts";
 export type * from "./api/voice.ts";

@@ -3,6 +3,7 @@ import { createMockDecorate } from "./mock-api/decorate.ts";
 import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
 import { createMockOutgoing } from "./mock-api/outgoing.ts";
+import { createMockPresences } from "./mock-api/presences.ts";
 import { createMockTimers } from "./mock-api/timers.ts";
 import { createMockTitleBar } from "./mock-api/title-bar.ts";
 import { createMockVoice } from "./mock-api/voice.ts";
@@ -230,6 +231,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     logs: [],
   };
 
+  const presences = createMockPresences(state.presences, (handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const raw: RawSunriseHost = {
     pluginId,
     capabilities: () => permissions,
@@ -283,6 +285,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       return JSON.stringify(resp);
     },
     store: {
+      ...presences.raw,
       currentUserId: () => state.currentUserId,
       getUser: (id) => {
         const r = state.users.get(id);
@@ -584,6 +587,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     loaded,
     media,
     outgoing,
+    presences,
     timers,
     titleBar,
     voice,
