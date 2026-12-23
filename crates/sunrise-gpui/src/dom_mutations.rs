@@ -266,9 +266,7 @@ impl GuiMutationEngine {
 
     pub fn on_frame_end(&self) {
         if DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(mut guard) = self.store.try_write() {
-                guard.mutated_divs_this_frame.clear();
-            }
+            self.store.write().mutated_divs_this_frame.clear();
         }
     }
 
@@ -285,9 +283,8 @@ impl GuiMutationEngine {
         if !DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) || element_id.is_empty() {
             return out;
         }
-        let Some(guard) = self.store.try_read() else {
-            return out;
-        };
+        // Giving up here would leave a plugin's part out of this frame.
+        let guard = self.store.read();
         if let Some(exact) = guard.exact_index.get(element_id) {
             out.extend(exact.iter().cloned());
         }

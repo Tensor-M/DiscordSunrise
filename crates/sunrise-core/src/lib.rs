@@ -2,6 +2,7 @@ pub mod bootstrap;
 pub mod bridge;
 pub mod error;
 pub mod hooks_bridge;
+mod media;
 pub mod qa_pipe;
 pub mod session;
 pub mod ui_worker;

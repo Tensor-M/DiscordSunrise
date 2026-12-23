@@ -8,6 +8,7 @@ use std::time::Instant;
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
 };
+use sunrise_abi::{MediaAbilities, MediaApp, MediaCommand, MediaState, RepeatMode};
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
     CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
@@ -64,6 +65,8 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    media_watches: Mutex<Vec<u32>>,
+    media_commands: Mutex<Vec<MediaCommand>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -97,6 +100,8 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            media_watches: Mutex::new(Vec::new()),
+            media_commands: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -513,7 +518,39 @@ impl sunrise_abi::RowDecorator for TestBridge {}
 
 impl sunrise_abi::LoadedMessages for TestBridge {}
 
-impl sunrise_abi::MediaControl for TestBridge {}
+impl sunrise_abi::MediaControl for TestBridge {
+    fn watch_media(&self, _app: MediaApp, _plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
+        self.media_watches.lock().push(watch);
+        Ok(())
+    }
+
+    fn unwatch_media(&self, watch: u32) {
+        self.media_watches.lock().retain(|known| *known != watch);
+    }
+
+    fn media_state(&self, _app: MediaApp) -> Option<MediaState> {
+        Some(MediaState {
+            title: "Test Song".to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: String::new(),
+            cover: None,
+            playing: true,
+            position_ms: 1000.0,
+            at_ms: 0.0,
+            duration_ms: 60_000.0,
+            rate: 1.0,
+            can: MediaAbilities::default(),
+            shuffle: None,
+            repeat: Some(RepeatMode::One),
+            volume: Some(0.5),
+        })
+    }
+
+    fn control_media(&self, _app: MediaApp, command: MediaCommand) -> Result<(), BridgeError> {
+        self.media_commands.lock().push(command);
+        Ok(())
+    }
+}
 
 impl sunrise_abi::OutgoingMessages for TestBridge {}
 
@@ -665,6 +702,80 @@ fn an_account_action_needs_the_permission() {
     let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
     runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
     assert!(bridge.account_actions.lock().is_empty());
+}
+
+const MEDIA_PLUGIN: &str = r#"
+export default {
+    id: "media-js",
+    name: "MediaJS",
+    start(ctx) {
+        const save = (key, value) => ctx.storage.set(key, JSON.stringify(value));
+        const attempt = (key, run) => {
+            try { save(key, run() ?? "done"); } catch (error) { save(key, String(error)); }
+        };
+        attempt("other", () => ctx.media.current("chrome"));
+        attempt("seekWithoutTime", () => ctx.media.control("spotify", "seek"));
+        attempt("first", () => {
+            const tell = () => save("news", JSON.parse(ctx.media.current("spotify")));
+            return ctx.media.watch("spotify", tell);
+        });
+        attempt("second", () => ctx.media.watch("spotify", () => save("wrong", true)));
+        ctx.slots.onEvent(1, () => ctx.media.unwatch(JSON.parse(ctx.storage.get("second"))));
+        attempt("seek", () => ctx.media.control("spotify", "seek", 1500));
+        attempt("repeat", () => ctx.media.control("spotify", "repeat", 2));
+        attempt("volume", () => ctx.media.control("spotify", "volume", 7));
+    }
+};
+"#;
+
+#[test]
+fn plugins_follow_and_control_a_known_player() {
+    let (runtime, bridge, _) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("media-js", scopes).expect("broker");
+        let manifest = manifest("media-js", true, broker.permissions());
+        runtime
+            .load_js_plugin_with_broker(manifest, broker, MEDIA_PLUGIN, "media.js")
+            .expect("load media plugin");
+    };
+    let saved = |key: &str| -> serde_json::Value {
+        let saved = bridge.kv.lock().get(&("media-js".to_owned(), key.to_owned())).cloned();
+        saved.map_or(serde_json::Value::Null, |json| serde_json::from_str(&json).unwrap())
+    };
+
+    load(&["storage:kv", "ui:slots"]);
+    assert!(saved("first").to_string().contains("permission denied"), "{}", saved("first"));
+    assert!(bridge.media_watches.lock().is_empty());
+    assert!(bridge.media_commands.lock().is_empty());
+
+    load(&["storage:kv", "ui:slots", "media:control"]);
+    assert!(saved("other").to_string().contains("does not know a player"));
+    assert!(saved("seekWithoutTime").to_string().contains("needs a number"));
+    assert_eq!(
+        *bridge.media_commands.lock(),
+        [
+            MediaCommand::Seek(1500.0),
+            MediaCommand::Repeat(RepeatMode::All),
+            MediaCommand::Volume(1.0),
+        ]
+    );
+    let watches = bridge.media_watches.lock().clone();
+    assert_eq!(watches.len(), 2, "controlling a player it follows starts nothing new");
+
+    let news = || UiEvent::Input(String::new());
+    runtime.dispatch_ui_event("media-js", watches[0], news()).expect("news");
+    assert_eq!(saved("news")["title"], "Test Song");
+    assert_eq!(saved("news")["repeat"], "one");
+    assert!(saved("wrong").is_null());
+
+    runtime.dispatch_ui_event("media-js", 1, UiEvent::Click).expect("click");
+    assert_eq!(*bridge.media_watches.lock(), watches[..1]);
+    runtime.reload_js_plugin("media-js", MEDIA_PLUGIN, "media.js").expect("reload");
+    let after_reload = bridge.media_watches.lock().clone();
+    assert_eq!(after_reload.len(), 2, "the ones of the old version are gone");
+    assert!(!after_reload.contains(&watches[0]));
+    runtime.unload_plugin("media-js").expect("unload");
+    assert!(bridge.media_watches.lock().is_empty());
 }
 
 #[test]

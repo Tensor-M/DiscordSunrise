@@ -1423,6 +1423,7 @@ globalThis.__sunrise_start_plugin = function() {
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
         rpc: __sunrise_host.rpc,
+        media: __sunrise_host.media,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
         fetch: __sunrise_host.fetch,

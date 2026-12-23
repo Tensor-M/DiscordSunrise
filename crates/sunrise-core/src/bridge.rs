@@ -609,6 +609,7 @@ impl SlotCommitSink for SunriseHostBridge {
             priority: 0,
             enabled: true,
         });
+        invalidate_phoenix_window();
         Ok(())
     }
 
@@ -621,12 +622,15 @@ impl SlotCommitSink for SunriseHostBridge {
             .any(|r| r.rule_id == rule_id && r.plugin_id == plugin_id);
         if owned {
             let _ = self.gpui.mutations.unregister_rule(rule_id);
+            invalidate_phoenix_window();
         }
         Ok(())
     }
 
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
-        let _ = self.gpui.mutations.unregister_plugin_rules(plugin_id);
+        if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
+            invalidate_phoenix_window();
+        }
         Ok(())
     }
 
