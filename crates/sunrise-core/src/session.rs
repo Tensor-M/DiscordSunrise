@@ -53,12 +53,14 @@ use sunrise_runtime::{
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
 
+mod outgoing;
 mod web_requests;
 
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::ui_worker::{UiJob, UiWorker};
+use outgoing::OutgoingMessages;
 use web_requests::{TypedServers, WebRequests};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,6 +113,18 @@ impl CommandHost for SessionCommands {
             .upgrade()
             .map(|session| session.runtime.list_commands())
             .unwrap_or_default()
+    }
+
+    fn wants_messages(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|session| session.runtime.js_host().wants_messages())
+    }
+
+    fn check_message(&self, message: TypedCommand) {
+        if let Some(session) = self.0.upgrade() {
+            session.queue_ui_job(UiJob::CheckMessage(message));
+        }
     }
 }
 
@@ -208,6 +222,7 @@ pub struct SunriseCoreSession {
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
     typed_servers: TypedServers,
+    outgoing: OutgoingMessages,
 }
 
 
@@ -396,7 +411,9 @@ impl SunriseCoreSession {
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
             typed_servers,
+            outgoing: OutgoingMessages::default(),
         });
+        session.outgoing.set_session(Arc::downgrade(&session));
 
         if let Some(dist_dir) = config.plugins_dist_dir {
             if dist_dir.join("manifest.json").is_file() {
@@ -1863,6 +1880,11 @@ impl SunriseCoreSession {
             }
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
             UiJob::PluginTimers => self.run_plugin_timers(),
+            UiJob::CheckMessage(message) => self.check_message(message),
+            UiJob::MessageVerdict { run, turn, verdict } => {
+                self.take_verdict(*run, *turn, verdict);
+            }
+            UiJob::MessageTimeout(run) => self.end_message_time(*run),
         }
     }
 

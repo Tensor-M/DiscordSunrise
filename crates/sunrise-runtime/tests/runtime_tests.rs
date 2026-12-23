@@ -515,8 +515,6 @@ impl sunrise_abi::LoadedMessages for TestBridge {}
 
 impl sunrise_abi::MediaControl for TestBridge {}
 
-impl sunrise_abi::OutgoingMessages for TestBridge {}
-
 impl sunrise_abi::VoiceVolume for TestBridge {}
 
 impl sunrise_abi::SyntheticGatewayInjector for TestBridge {

@@ -16,6 +16,7 @@ use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
 use sunrise_gpui::native_settings::{NativeSettingsAction, invalidate_phoenix_window};
 use sunrise_gpui::slash_commands::TypedCommand;
+use sunrise_runtime::MessageVerdict;
 
 use crate::session::SunriseCoreSession;
 
@@ -43,8 +44,16 @@ pub enum UiJob {
     /// Tells the plugins about a request that an endpoint rule dropped.
     DroppedRequest(RestRequest),
     RefreshSnapshot,
-    /// Runs the plugin timers that are due.
+    /// Runs the plugin timers that are due, and hands over what plugins waited for.
     PluginTimers,
+    /// Asks the plugins about a message that Discord has not sent yet.
+    CheckMessage(TypedCommand),
+    MessageVerdict {
+        run: u64,
+        turn: usize,
+        verdict: MessageVerdict,
+    },
+    MessageTimeout(u64),
 }
 
 impl UiJob {
@@ -62,6 +71,9 @@ impl UiJob {
             Self::DroppedRequest(_) => "dropped request",
             Self::RefreshSnapshot => "refresh",
             Self::PluginTimers => "plugin timers",
+            Self::CheckMessage(_) => "message",
+            Self::MessageVerdict { .. } => "message verdict",
+            Self::MessageTimeout(_) => "message timeout",
         }
     }
 

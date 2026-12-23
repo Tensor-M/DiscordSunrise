@@ -44,6 +44,7 @@ pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
 pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
 
 pub use fetch::{ExternalFetchHandler, FetchDone};
+pub use outgoing::{MessageVerdict, OnVerdict};
 
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
@@ -234,6 +235,7 @@ struct PluginHostState {
     next_listener_id: AtomicU32,
     timers: timers::PluginTimers,
     promises: Arc<promises::PluginPromises>,
+    outgoing: outgoing::MessageListeners,
 }
 
 impl PluginHostState {
@@ -266,6 +268,7 @@ impl PluginHostState {
             next_listener_id: AtomicU32::new(1),
             timers,
             promises,
+            outgoing: outgoing::MessageListeners::default(),
         }
     }
 
@@ -579,6 +582,7 @@ impl LoadedJsPlugin {
 
     fn retire(self) {
         self.invoke_stop();
+        self.host_state.outgoing.clear();
         self.host_state.cleanup_bridge_registrations();
         *self.plugin_ref_slot.lock() = None;
     }
