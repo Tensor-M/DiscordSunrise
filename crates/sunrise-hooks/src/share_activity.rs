@@ -1,10 +1,13 @@
 //! Finds "Share my activity": how the switch in Discord's activity panel reads and changes it.
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use memchr::memmem;
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
-    LocatorTable, OFF_USER_SETTINGS, RVA_SET_USER_SETTING, RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY,
-    RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
+    LocatorTable, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_APPLY_USER_SETTINGS,
+    RVA_SET_USER_SETTING, RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP,
+    RVA_USER_SETTINGS_READ,
 };
 
 use crate::account_actions::{calls, code_at, functions_with};
@@ -16,6 +19,9 @@ const SHARE_SETTING: &[u8] = b"status.show_current_game";
 const SHARE_CLOSURE_SIZE: u64 = 0x20;
 const FUTURE_SIZE: u64 = 0x10;
 const MAX_CALLS_AFTER_SWITCH: usize = 24;
+/// The lock in front of what Discord knows about an account.
+const LOCK_SIZE: usize = 0x10;
+const CHUNK: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShareActivity {
@@ -26,6 +32,9 @@ struct ShareActivity {
     drop: u32,
     is_on: u32,
     settings_off: usize,
+    /// Takes over the settings that Discord's server sends, for whatever reason it does.
+    apply: u32,
+    loaded_off: usize,
 }
 
 pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
@@ -38,12 +47,16 @@ pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
         (RVA_USER_SETTINGS_READ, share.read),
         (RVA_USER_SETTINGS_DROP, share.drop),
         (RVA_SHARES_ACTIVITY, share.is_on),
+        (RVA_APPLY_USER_SETTINGS, share.apply),
     ] {
         table.rvas.insert(key.to_owned(), rva.into());
     }
-    table
-        .struct_offsets
-        .insert(OFF_USER_SETTINGS.to_owned(), share.settings_off);
+    for (key, off) in [
+        (OFF_USER_SETTINGS, share.settings_off),
+        (OFF_USER_SETTINGS_LOADED, share.loaded_off),
+    ] {
+        table.struct_offsets.insert(key.to_owned(), off);
+    }
 }
 
 pub(crate) fn is_found(table: &LocatorTable) -> bool {
@@ -53,10 +66,12 @@ pub(crate) fn is_found(table: &LocatorTable) -> bool {
         RVA_USER_SETTINGS_READ,
         RVA_USER_SETTINGS_DROP,
         RVA_SHARES_ACTIVITY,
+        RVA_APPLY_USER_SETTINGS,
     ]
     .iter()
     .all(|key| table.rva(key).is_some())
         && table.offset(OFF_USER_SETTINGS).is_some()
+        && table.offset(OFF_USER_SETTINGS_LOADED).is_some()
 }
 
 fn solve(pe: &PeImage) -> Option<ShareActivity> {
@@ -74,6 +89,7 @@ fn solve(pe: &PeImage) -> Option<ShareActivity> {
         && code_at(pe, drop)
             .iter()
             .any(|instr| instr.mnemonic() == Mnemonic::Xadd && instr.has_lock_prefix());
+    let (apply, loaded_off) = solve_apply(pe, settings_off)?;
     is_found.then_some(ShareActivity {
         switch,
         set_setting,
@@ -81,7 +97,52 @@ fn solve(pe: &PeImage) -> Option<ShareActivity> {
         drop,
         is_on,
         settings_off,
+        apply,
+        loaded_off,
     })
+}
+
+/// Before it replaces the settings, it notes that they are no longer Discord's defaults.
+fn solve_apply(pe: &PeImage, settings_off: usize) -> Option<(u32, usize)> {
+    let settings = settings_off.checked_sub(LOCK_SIZE)? as u32;
+    let wanted = settings.to_le_bytes();
+    let text = pe.text_bytes();
+    let functions: FxHashSet<u32> = (0..text.len().div_ceil(CHUNK))
+        .into_par_iter()
+        .flat_map_iter(|chunk| {
+            let start = chunk * CHUNK;
+            let end = (start + CHUNK + wanted.len() - 1).min(text.len());
+            memmem::find_iter(&text[start..end], &wanted)
+                .filter_map(|at| {
+                    let before = &text[(start + at).checked_sub(3)?..start + at];
+                    let is_lea = matches!(*before, [0x48..=0x4F, 0x8D, _]);
+                    let site = pe.text.virtual_address + (start + at) as u32;
+                    is_lea.then(|| pe.find_function(site)).flatten()
+                })
+                .map(|f| f.begin_rva)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    single(functions.into_iter().filter_map(|rva| {
+        let code = code_at(pe, rva);
+        let takes_a_kind = code.iter().take(24).any(|instr| {
+            instr.mnemonic() == Mnemonic::Cmp
+                && instr.op0_kind() == OpKind::Register
+                && instr.op0_register() == Register::DL
+        });
+        let loaded = code.windows(2).find_map(|pair| {
+            let (set, settings_at) = (&pair[0], &pair[1]);
+            let is_loaded_flag = set.mnemonic() == Mnemonic::Mov
+                && set.op0_kind() == OpKind::Memory
+                && set.op1_kind() == OpKind::Immediate8
+                && set.immediate8() == 1
+                && settings_at.mnemonic() == Mnemonic::Lea
+                && settings_at.memory_displacement64() == u64::from(settings)
+                && settings_at.memory_base() == set.memory_base();
+            is_loaded_flag.then(|| set.memory_displacement64() as usize)
+        })?;
+        takes_a_kind.then_some((rva, loaded + LOCK_SIZE))
+    }))
 }
 
 /// Locks what Discord knows about the account of a client, for reading.

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 17;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 18;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -135,6 +135,7 @@ pub const RVA_COMMAND_LIST: &str = "command_list";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_MESSAGE_FROM_JSON: &str = "message_from_json";
 pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
@@ -156,6 +157,7 @@ pub const RVA_SHARES_ACTIVITY: &str = "shares_activity";
 pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
 pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
 pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
+pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
 pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
 pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
@@ -198,6 +200,7 @@ pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_USER_SETTINGS: &str = "user_settings";
+pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -335,6 +338,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
+    RVA_MESSAGE_FROM_JSON,
     RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
@@ -356,6 +360,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_USER_SETTINGS_READ,
     RVA_USER_SETTINGS_DROP,
     RVA_SET_USER_SETTING,
+    RVA_APPLY_USER_SETTINGS,
     RVA_SERVERS_UNREAD,
     RVA_MARK_SERVERS_READ,
     RVA_MARK_CHANNELS_READ,
@@ -412,6 +417,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
     OFF_USER_SETTINGS,
+    OFF_USER_SETTINGS_LOADED,
     OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,

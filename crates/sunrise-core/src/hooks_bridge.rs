@@ -71,7 +71,8 @@ use sunrise_gpui::chat_reply::{
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
 };
 use sunrise_gpui::share_activity::{
-    gateway_event_handled, install_set_user_setting_orig_ptr, set_user_setting_hook_target,
+    apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
+    install_set_user_setting_orig_ptr, set_user_setting_hook_target,
 };
 use sunrise_gpui::node_tree::{
     install_node_render_orig_ptr, install_node_render_plain_orig_ptr,
@@ -367,10 +368,6 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
-
-    fn handled(&self, name: &str) {
-        gateway_event_handled(name);
-    }
 }
 
 pub struct ActiveHooksBundle {
@@ -393,8 +390,9 @@ pub struct ActiveHooksBundle {
     pub composer_apps_detour: Option<InlineDetour>,
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
+    pub loaded_message_detour: Option<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
-    pub set_user_setting_detour: Option<InlineDetour>,
+    pub user_setting_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -433,8 +431,9 @@ impl Default for ActiveHooksBundle {
             composer_apps_detour: None,
             chat_command_detours: Vec::new(),
             command_list_detour: None,
+            loaded_message_detour: None,
             chat_reply_detours: Vec::new(),
-            set_user_setting_detour: None,
+            user_setting_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1197,7 +1196,7 @@ impl ActiveHooksBundle {
                             |tramp| install_command_selected_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    // Otherwise Discord's servers would get the names of plugins' commands.
+                    // Otherwise Discord's servers would get numbers of commands that they do not know.
                     let is_private = selected.is_some();
                     let typed = locators.rva(RVA_TYPED_COMMAND).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
@@ -1269,21 +1268,50 @@ impl ActiveHooksBundle {
                 .extend([edit_last, escape, scroll].into_iter().flatten());
         }
 
-        if caps.contains(SunriseCaps::SHOW_ACTIVITY)
-            && !is_hook_quarantined(quarantined, "set_user_setting")
+        if caps.contains(SunriseCaps::LOADED_MESSAGES)
+            && !is_hook_quarantined(quarantined, "message_from_json")
         {
-            self.set_user_setting_detour =
-                locators.rva(sunrise_abi::RVA_SET_USER_SETTING).and_then(|rva| {
+            self.loaded_message_detour =
+                locators.rva(sunrise_abi::RVA_MESSAGE_FROM_JSON).and_then(|rva| {
                     install_tracked_detour(
                         module_base,
                         rva,
-                        set_user_setting_hook_target() as usize,
-                        84,
-                        "set_user_setting",
+                        sunrise_hooks::message_from_json_hook_target(),
+                        73,
+                        "message_from_json",
                         boot_state,
-                        |tramp| install_set_user_setting_orig_ptr(tramp as *mut c_void),
+                        sunrise_hooks::install_message_from_json_orig,
                     )
                 });
+        }
+
+        if caps.contains(SunriseCaps::SHOW_ACTIVITY)
+            && !is_hook_quarantined(quarantined, "set_user_setting")
+            && !is_hook_quarantined(quarantined, "apply_user_settings")
+        {
+            let set = locators.rva(sunrise_abi::RVA_SET_USER_SETTING).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    set_user_setting_hook_target() as usize,
+                    84,
+                    "set_user_setting",
+                    boot_state,
+                    |tramp| install_set_user_setting_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let apply = locators.rva(sunrise_abi::RVA_APPLY_USER_SETTINGS).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    apply_user_settings_hook_target() as usize,
+                    64,
+                    "apply_user_settings",
+                    boot_state,
+                    |tramp| install_apply_user_settings_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.user_setting_detours.extend([set, apply].into_iter().flatten());
         }
 
         if caps.contains(SunriseCaps::NODE_RENDER)

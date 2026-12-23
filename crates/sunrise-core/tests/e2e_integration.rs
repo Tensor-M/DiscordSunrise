@@ -2598,6 +2598,50 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
 }
 
 #[test]
+fn e2e_a_message_that_discord_reads_reaches_the_store_and_the_plugins() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("create session");
+    let permissions = sunrise_core::session::parse_permission_names(&[
+        "STORE_READ".to_owned(),
+        "STORAGE_KV".to_owned(),
+    ]);
+    session
+        .runtime()
+        .load_js_plugin(
+            sunrise_abi::PluginManifest {
+                id: "history".to_owned(),
+                name: "history".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: String::new(),
+                authors: Vec::new(),
+                entry: "index.js".to_owned(),
+                builtin: true,
+                is_wasm: false,
+                permissions,
+                subscribed_events: Vec::new(),
+            },
+            "({ id: 'history', start(ctx) { ctx.host.messages.onLoaded((json) => ctx.storage.set('loaded', json)); } })",
+            "history.js",
+        )
+        .expect("load plugin");
+
+    let message = json!({
+        "id": "70",
+        "channel_id": "4001",
+        "author": { "id": "1002", "username": "friend_one" },
+        "content": "from before the start",
+        "timestamp": "2026-12-20T12:00:00.000Z"
+    });
+    session.take_loaded_message(&message.to_string());
+    session.take_loaded_message("not a message");
+    assert_eq!(session.bridge().get_message(70).expect("stored").content, "from before the start");
+    let loaded = session.bridge().kv_get("history", "loaded").expect("kv_get").expect("plugin was called");
+    assert_eq!(serde_json::from_str::<Value>(&loaded).expect("json"), json!([message]));
+}
+
+#[test]
 fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
     let _guard = FULL_SESSION_LOCK.lock();
     use sunrise_gpui::native_settings::NativeSettingsAction;

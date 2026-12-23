@@ -108,6 +108,7 @@ impl SunriseBridgeConfig {
 
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
+    loaded: loaded::LoadedMessageQueue,
     presence_watchers: presences::PresenceWatchers,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
     fast_meta: Arc<FastMetaStore>,
@@ -162,6 +163,7 @@ impl SunriseHostBridge {
 
         Ok(Self {
             shadow_store,
+            loaded: loaded::LoadedMessageQueue::default(),
             presence_watchers: presences::PresenceWatchers::default(),
             meta_json: DashMap::new(),
             fast_meta,
@@ -345,6 +347,9 @@ impl SunriseHostBridge {
         &self,
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
+        if event.name.starts_with("MESSAGE_") {
+            self.store_loaded_messages();
+        }
         let (outcome, effective) = self.gateway_pipeline.process_inbound(event);
         match &effective {
             Some(ev) => {

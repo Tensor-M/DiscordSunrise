@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,11 +22,14 @@ use crate::server_mutes::ServerMutes;
 pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;
 pub const DEFAULT_DELETED_TOMBSTONE_CAP: usize = 16_000;
 pub const DEFAULT_EDIT_HISTORY_CAP: usize = 4_000;
+pub const MAX_MESSAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// DMs and group DMs.
 const DM_TYPES: [u8; 2] = [1, 3];
 
 struct LruNode {
     record: MessageRecord,
+    /// The message the way Discord sent it.
+    json: Arc<str>,
     prev: Option<Snowflake>,
     next: Option<Snowflake>,
 }
@@ -35,6 +39,7 @@ struct MessageLru {
     head: Option<Snowflake>,
     tail: Option<Snowflake>,
     capacity: usize,
+    json_bytes: usize,
 }
 
 impl MessageLru {
@@ -44,6 +49,7 @@ impl MessageLru {
             head: None,
             tail: None,
             capacity: capacity.max(1),
+            json_bytes: 0,
         }
     }
 
@@ -61,6 +67,7 @@ impl MessageLru {
 
     fn unlink(&mut self, id: Snowflake) -> Option<LruNode> {
         let node = self.map.remove(&id)?;
+        self.json_bytes -= node.json.len();
         match node.prev {
             Some(prev_id) => {
                 if let Some(prev) = self.map.get_mut(&prev_id) {
@@ -80,10 +87,12 @@ impl MessageLru {
         Some(node)
     }
 
-    fn push_head(&mut self, id: Snowflake, record: MessageRecord) {
+    fn push_head(&mut self, id: Snowflake, record: MessageRecord, json: Arc<str>) {
         let old_head = self.head;
+        self.json_bytes += json.len();
         let node = LruNode {
             record,
+            json,
             prev: None,
             next: old_head,
         };
@@ -98,22 +107,29 @@ impl MessageLru {
         self.map.insert(id, node);
     }
 
-    fn upsert(&mut self, record: MessageRecord) -> Option<Snowflake> {
+    fn upsert(&mut self, record: MessageRecord, json: Arc<str>) {
         let id = record.id;
-        if self.map.contains_key(&id) {
-            self.unlink(id);
-            self.push_head(id, record);
-            return None;
+        self.unlink(id);
+        self.push_head(id, record, json);
+        self.trim();
+    }
+
+    fn set_json(&mut self, id: Snowflake, json: Arc<str>) {
+        if let Some(node) = self.map.get_mut(&id) {
+            self.json_bytes = self.json_bytes - node.json.len() + json.len();
+            node.json = json;
+            self.trim();
         }
-        let mut evicted = None;
-        if self.map.len() >= self.capacity {
-            if let Some(tail_id) = self.tail {
-                self.unlink(tail_id);
-                evicted = Some(tail_id);
-            }
+    }
+
+    /// Lets go of the oldest messages. The newest one stays, however big it is.
+    fn trim(&mut self) {
+        while self.map.len() > self.capacity || self.json_bytes > MAX_MESSAGE_JSON_BYTES {
+            match self.tail.filter(|_| self.map.len() > 1) {
+                Some(tail) => self.unlink(tail),
+                None => break,
+            };
         }
-        self.push_head(id, record);
-        evicted
     }
 
     fn list_by_channel(&self, channel_id: Snowflake) -> Vec<MessageRecord> {
@@ -306,23 +322,68 @@ impl ShadowStore {
         Ok(())
     }
 
-    pub fn ingest_rest_messages(&self, channel_id: Snowflake, body_json: &str) -> Result<(), DataError> {
-        let value: Value = serde_json::from_str(body_json)?;
-        let Some(items) = value.as_array() else {
-            return Ok(());
-        };
-        for item in items {
-            if let Some(mut msg) = parse_message(item) {
-                if msg.channel_id == 0 {
-                    msg.channel_id = channel_id;
-                }
-                if let Some(author) = item.get("author").and_then(parse_user) {
-                    self.users.insert(author.id, author);
-                }
-                self.insert_message_record(msg);
+    /// Takes in a message that Discord read from a page of its history or from its own cache.
+    /// Returns its JSON, or None if there was nothing new in it.
+    pub fn ingest_loaded_message(&self, json: &str) -> Option<Arc<str>> {
+        let mut value: Value = serde_json::from_str(json).ok()?;
+        let author = value.get("author").and_then(parse_user)?;
+        let mut message = parse_message(&value)?;
+        if message.channel_id == 0 || self.is_message_deleted(message.id) {
+            return None;
+        }
+        let known = self.get_message(message.id);
+        if known
+            .as_ref()
+            .is_some_and(|known| known.edited_timestamp >= message.edited_timestamp)
+        {
+            return None;
+        }
+        if let Some(known) = known.filter(|known| known.content != message.content) {
+            self.record_edit(
+                message.id,
+                MessageEdit {
+                    edited_at: message.edited_timestamp.clone().unwrap_or_default(),
+                    previous_content: known.content,
+                    new_content: message.content.clone(),
+                },
+            );
+        }
+        if message.guild_id.is_none() {
+            // Pages of a server's history do not say which server it is.
+            message.guild_id = self
+                .channels
+                .get(&message.channel_id)
+                .and_then(|channel| channel.guild_id);
+            if let (Some(guild_id), Some(fields)) = (message.guild_id, value.as_object_mut()) {
+                fields.insert("guild_id".to_owned(), guild_id.to_string().into());
             }
         }
-        Ok(())
+        self.users.entry(author.id).or_insert(author);
+        let json: Arc<str> = value.to_string().into();
+        self.messages.write().upsert(message, json.clone());
+        Some(json)
+    }
+
+    /// The newest messages of a channel, or of all channels, the way Discord sent them. Oldest
+    /// first, without the deleted ones.
+    pub fn loaded_messages(&self, channel_id: Option<Snowflake>, limit: usize) -> Vec<Arc<str>> {
+        let messages = self.messages.read();
+        let mut found: Vec<&LruNode> = messages
+            .map
+            .values()
+            .filter(|node| {
+                !node.record.deleted && channel_id.is_none_or(|id| id == node.record.channel_id)
+            })
+            .collect();
+        found.sort_unstable_by_key(|node| node.record.id);
+        found[found.len().saturating_sub(limit)..]
+            .iter()
+            .map(|node| node.json.clone())
+            .collect()
+    }
+
+    pub fn message_json(&self, message_id: Snowflake) -> Option<Arc<str>> {
+        Some(self.messages.read().map.get(&message_id)?.json.clone())
     }
 
     fn recalculate_hydration(&self) {
@@ -757,16 +818,16 @@ impl ShadowStore {
             if let Some(mut ch) = self.channels.get_mut(&msg.channel_id) {
                 ch.last_message_id = Some(msg.id);
             }
-            self.insert_message_record(msg);
+            self.insert_message_record(msg, data);
         }
     }
 
-    fn insert_message_record(&self, mut msg: MessageRecord) {
+    fn insert_message_record(&self, mut msg: MessageRecord, data: &Value) {
         let is_deleted = self.deleted_messages.read().contains(&msg.id);
         if is_deleted {
             msg.deleted = true;
         }
-        self.messages.write().upsert(msg);
+        self.messages.write().upsert(msg, data.to_string().into());
     }
 
     fn handle_message_update(&self, data: &Value) {
@@ -807,20 +868,28 @@ impl ShadowStore {
                         serde_json::to_string(embeds).unwrap_or_else(|_| "[]".to_string());
                 }
             }
+            let json = lru.map.get(&msg_id).and_then(|node| with_update(&node.json, data));
+            if let Some(json) = json {
+                lru.set_json(msg_id, json);
+            }
         }
         if let Some(edit) = edit_to_record {
-            let mut edits = self.message_edits.write();
-            if !edits.contains_key(&msg_id) {
-                let mut order = self.edit_order.write();
-                if order.len() >= DEFAULT_EDIT_HISTORY_CAP {
-                    if let Some(oldest) = order.pop_front() {
-                        edits.remove(&oldest);
-                    }
-                }
-                order.push_back(msg_id);
-            }
-            edits.entry(msg_id).or_default().push(edit);
+            self.record_edit(msg_id, edit);
         }
+    }
+
+    fn record_edit(&self, msg_id: Snowflake, edit: MessageEdit) {
+        let mut edits = self.message_edits.write();
+        if !edits.contains_key(&msg_id) {
+            let mut order = self.edit_order.write();
+            if order.len() >= DEFAULT_EDIT_HISTORY_CAP {
+                if let Some(oldest) = order.pop_front() {
+                    edits.remove(&oldest);
+                }
+            }
+            order.push_back(msg_id);
+        }
+        edits.entry(msg_id).or_default().push(edit);
     }
 
     fn mark_message_deleted(&self, msg_id: Snowflake) {
@@ -1213,6 +1282,16 @@ fn parse_member(val: &Value, guild_id: Snowflake) -> Option<MemberRecord> {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
     })
+}
+
+/// An update only has the fields that changed.
+fn with_update(json: &str, update: &Value) -> Option<Arc<str>> {
+    let mut message: Value = serde_json::from_str(json).ok()?;
+    let fields = message.as_object_mut()?;
+    for (key, value) in update.as_object()? {
+        fields.insert(key.clone(), value.clone());
+    }
+    Some(message.to_string().into())
 }
 
 fn parse_message(val: &Value) -> Option<MessageRecord> {

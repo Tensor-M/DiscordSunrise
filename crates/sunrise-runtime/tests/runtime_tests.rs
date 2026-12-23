@@ -547,7 +547,16 @@ impl sunrise_abi::RowDecorator for TestBridge {}
 
 impl sunrise_abi::PresenceFeed for TestBridge {}
 
-impl sunrise_abi::LoadedMessages for TestBridge {}
+impl sunrise_abi::LoadedMessages for TestBridge {
+    fn loaded_messages(&self, channel_id: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> {
+        let messages = [(400, r#"{"id":"1","channel_id":"400"}"#), (401, r#"{"id":"2","channel_id":"401"}"#)];
+        Ok(messages
+            .into_iter()
+            .filter(|(channel, _)| channel_id.is_none_or(|id| id == *channel))
+            .map(|(_, json)| json.into())
+            .collect())
+    }
+}
 
 impl sunrise_abi::MediaControl for TestBridge {}
 
@@ -2359,6 +2368,51 @@ fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
     assert_eq!(read("first", "sent").as_deref(), Some("yes"));
     assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
     assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}
+
+#[test]
+fn plugins_read_loaded_messages_and_hear_about_new_ones() {
+    let (runtime, bridge, _) = make_runtime();
+    let src = r#"({
+        id: "history",
+        start(ctx) {
+            const host = ctx.host;
+            const ids = (json) => JSON.parse(json).map((message) => message.id).join();
+            ctx.storage.set("all", ids(host.messages.loaded()));
+            ctx.storage.set("one", ids(host.messages.loaded("401")));
+            ctx.gateway.on("*", () => ctx.storage.set("gateway", "called"));
+            let calls = 0;
+            const id = host.messages.onLoaded((json) => {
+                ctx.storage.set("new", ids(json));
+                if (++calls === 2) host.messages.offLoaded(id);
+            });
+        }
+    })"#;
+    let broker =
+        PermissionBroker::from_scopes("history", &["store:read", "gateway:listen", "storage:kv"]).expect("broker");
+    runtime
+        .load_js_plugin_with_broker(manifest("history", true, broker.permissions()), broker, src, "history.js")
+        .expect("load");
+    let stored = |key: &str| bridge.kv.lock().get(&("history".to_owned(), key.to_owned())).cloned();
+    assert_eq!(stored("all").as_deref(), Some("1,2"));
+    assert_eq!(stored("one").as_deref(), Some("2"));
+
+    let js_host = runtime.js_host();
+    js_host.dispatch_loaded_messages(&[r#"{"id":"3"}"#.into(), r#"{"id":"4"}"#.into()]);
+    assert_eq!(stored("new").as_deref(), Some("3,4"));
+    js_host.dispatch_loaded_messages(&[r#"{"id":"5"}"#.into()]);
+    js_host.dispatch_loaded_messages(&[r#"{"id":"6"}"#.into()]);
+    assert_eq!(stored("new").as_deref(), Some("5"));
+    assert_eq!(stored("gateway"), None);
+
+    let blocked = PermissionBroker::from_scopes("blocked", &["storage:kv"]).expect("broker");
+    let result = runtime.load_js_plugin_with_broker(
+        manifest("blocked", true, blocked.permissions()),
+        blocked,
+        "({ id: 'blocked', start(ctx) { ctx.host.messages.loaded(); } })",
+        "blocked.js",
+    );
+    assert!(result.is_err());
 }
 
 #[test]
