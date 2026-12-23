@@ -27,6 +27,7 @@ fn is_login_field(name: &str) -> bool {
             | "relationships"
             | "read_state"
             | "user_guild_settings"
+            | "sessions"
             | "d"
     )
 }
@@ -36,6 +37,11 @@ fn is_user_field(name: &str) -> bool {
         name,
         "id" | "username" | "discriminator" | "global_name" | "avatar" | "bot" | "public_flags"
     )
+}
+
+/// What the user's own devices show to others. Not the ids of the sessions.
+fn is_session_field(name: &str) -> bool {
+    matches!(name, "status" | "client_info" | "activities")
 }
 
 /// Leaves out what makes servers big and is not in the store.
@@ -58,6 +64,8 @@ fn is_channel_field(name: &str) -> bool {
             | "parent_id"
             | "nsfw"
             | "last_message_id"
+            | "recipient_ids"
+            | "recipients"
     )
 }
 
@@ -93,6 +101,7 @@ impl<'de> Visitor<'de> for Fields {
             let value = match name.as_str() {
                 "user" => fields.next_value_seed(Fields(is_user_field))?,
                 "guilds" => fields.next_value_seed(List(is_server_field))?,
+                "sessions" => fields.next_value_seed(List(is_session_field))?,
                 "channels" | "threads" | "private_channels" | "lazy_private_channels" => {
                     fields.next_value_seed(List(is_channel_field))?
                 }
@@ -223,6 +232,9 @@ impl ShadowStore {
         for presence in list(data, "presences") {
             self.handle_presence_update(presence);
         }
+        if let Some(sessions) = data.get("sessions") {
+            self.handle_own_sessions(sessions);
+        }
         self.ready_seen.store(true, Ordering::Release);
         self.recalculate_hydration();
     }
@@ -263,12 +275,7 @@ impl ShadowStore {
             }
         }
         self.handle_merged_members(data);
-        if let Some(presences) = data.get("merged_presences") {
-            let of_servers = list(presences, "guilds").filter_map(Value::as_array).flatten();
-            for presence in of_servers.chain(list(presences, "friends")) {
-                self.handle_presence_update(presence);
-            }
-        }
+        self.handle_merged_presences(data);
         self.recalculate_hydration();
     }
 

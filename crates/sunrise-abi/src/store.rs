@@ -54,6 +54,9 @@ pub struct ChannelRecord {
     pub parent_id: Option<Snowflake>,
     pub nsfw: bool,
     pub last_message_id: Option<Snowflake>,
+    /// Who else is in this direct message or group.
+    #[serde(default)]
+    pub recipient_ids: Vec<Snowflake>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +135,11 @@ pub struct PresenceRecord {
     pub desktop_status: Option<String>,
     pub mobile_status: Option<String>,
     pub web_status: Option<String>,
+    /// On a console.
+    #[serde(default)]
+    pub embedded_status: Option<String>,
+    #[serde(default)]
+    pub vr_status: Option<String>,
     pub activities: Vec<ActivityRecord>,
 }
 
@@ -186,6 +194,11 @@ pub trait ShadowStoreReader: Send + Sync {
 
     fn current_call(&self) -> Option<CurrentCall> {
         None
+    }
+
+    /// Everyone who is online.
+    fn list_presences(&self) -> Vec<PresenceRecord> {
+        Vec::new()
     }
 
     fn get_read_state(&self, _channel_id: Snowflake) -> Option<ReadStateRecord> {

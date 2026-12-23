@@ -1439,6 +1439,10 @@ impl SunriseCoreSession {
         self.bridge.dispatch_inbound_gateway(event)
     }
 
+    pub fn read_login_event(&self, name: &str, json: &str) {
+        self.bridge.read_login_event(name, json);
+    }
+
     pub fn process_rest_request(
         &self,
         caller: &str,

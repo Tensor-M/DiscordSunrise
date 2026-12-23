@@ -4,7 +4,7 @@ import { ui as uiCore } from "./ui.ts";
 import { createSunriseClient, type GuiClient } from "./host.ts";
 
 const guiFacade: GuiClient = {
-  decorate: (prefix, draw) => createSunriseClient().gui.decorate(prefix, draw),
+  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
   prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
   replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
@@ -110,6 +110,7 @@ export type * from "./api/decorate.ts";
 export type * from "./api/loaded.ts";
 export type * from "./api/media.ts";
 export type * from "./api/outgoing.ts";
+export type * from "./api/presences.ts";
 export type * from "./api/timers.ts";
 export type * from "./api/title-bar.ts";
 export type * from "./api/voice.ts";

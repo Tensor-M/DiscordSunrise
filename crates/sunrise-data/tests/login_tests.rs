@@ -10,7 +10,10 @@ fn ready() -> Value {
         "session_id": "this-client",
         "analytics_token": "SECRET",
         "auth_session_id_hash": "SECRET",
-        "sessions": [{ "session_id": "SECRET" }],
+        "sessions": [{
+            "session_id": "SECRET", "status": "dnd", "activities": [],
+            "client_info": { "client": "desktop", "os": "windows" }
+        }],
         "connected_accounts": [{ "access_token": "SECRET" }],
         "user_settings_proto": "SECRET",
         "user": {
@@ -91,7 +94,8 @@ fn the_store_has_everything_after_a_login() {
     assert_eq!(server.features, ["NEWS"]);
     let channel = store.get_channel(400).unwrap();
     assert_eq!((channel.guild_id, channel.name.as_deref()), (Some(200), Some("general")));
-    assert!(store.get_channel(500).is_some() && store.get_channel(501).is_some());
+    assert_eq!(store.get_channel(500).unwrap().recipient_ids, [101]);
+    assert_eq!(store.get_channel(501).unwrap().recipient_ids, [101]);
 
     assert_eq!(store.get_member(200, 100).unwrap().nick.as_deref(), Some("Boss"));
     assert_eq!(store.get_member(201, 100).unwrap().nick, None);
@@ -105,6 +109,7 @@ fn the_store_has_everything_after_a_login() {
     assert_eq!((voice.guild_id, voice.channel_id), (Some(200), Some(401)));
     assert_eq!(store.get_presence(101).unwrap().mobile_status.as_deref(), Some("idle"));
     assert_eq!(store.get_presence(102).unwrap().status, "online");
+    assert_eq!(store.get_presence(100).unwrap().desktop_status.as_deref(), Some("dnd"));
     assert_eq!(store.hydration_level(), HydrationLevel::Full);
 }
 
@@ -234,33 +239,4 @@ fn an_unknown_layout_is_reported_without_what_was_in_it() {
         assert!(!error.contains("SECRET"), "{error}");
     }
     assert_eq!(store.current_user_id(), None);
-}
-
-#[test]
-fn zz_measure() {
-    let mut ready = ready();
-    let channel = |id: usize| json!({
-        "id": id.to_string(), "type": 0, "name": "a-channel", "topic": "x".repeat(120), "position": 3,
-        "parent_id": "4000", "last_message_id": "123456789", "flags": 0, "rate_limit_per_user": 0,
-        "permission_overwrites": [{ "id": "1", "type": 0, "allow": "0", "deny": "1024" }, { "id": "2", "type": 0, "allow": "0", "deny": "1024" }]
-    });
-    let emoji = |id: usize| json!({ "id": id.to_string(), "name": "an_emoji", "animated": false, "available": true, "managed": false, "require_colons": true, "roles": [] });
-    let guilds: Vec<Value> = (0..13).map(|g| json!({
-        "id": (7000 + g).to_string(), "data_mode": "full", "member_count": 10,
-        "properties": { "name": "Server", "owner_id": "1", "features": [] },
-        "channels": (0..77).map(|c| channel(10_000 + g * 100 + c)).collect::<Vec<_>>(),
-        "roles": (0..28).map(|r| json!({ "id": (r + 1).to_string(), "name": "Role", "permissions": "0", "color": 0, "position": r, "colors": {"primary_color": 0} })).collect::<Vec<_>>(),
-        "emojis": (0..40).map(emoji).collect::<Vec<_>>(),
-        "stickers": (0..10).map(emoji).collect::<Vec<_>>(),
-    })).collect();
-    ready["guilds"] = json!(guilds);
-    ready["read_state"]["entries"] = json!((0..2422).map(|i| json!({ "id": i.to_string(), "last_message_id": "123456789012345678", "mention_count": 0, "flags": 0, "last_pin_timestamp": "2026-01-01T00:00:00+00:00", "last_viewed": 4000 })).collect::<Vec<_>>());
-    ready["user_settings_proto"] = json!("A".repeat(300_000));
-    let text = ready.to_string();
-    let store = ShadowStore::new();
-    for _ in 0..6 {
-        let started = std::time::Instant::now();
-        store.ingest_event("READY", &text).unwrap();
-        println!("MEASURE {} bytes in {:?}", text.len(), started.elapsed());
-    }
 }

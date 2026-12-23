@@ -27,6 +27,7 @@ use sunrise_abi::{
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
+    RVA_PROFILE_NAME, RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
@@ -83,8 +84,9 @@ use sunrise_gpui::share_activity::{
     install_set_user_setting_orig_ptr, set_user_setting_hook_target,
 };
 use sunrise_gpui::node_tree::{
-    install_node_render_orig_ptr, install_node_render_plain_orig_ptr, node_render_hook_target,
-    node_render_plain_hook_target,
+    install_node_render_orig_ptr, install_node_render_plain_orig_ptr,
+    install_profile_name_orig_ptr, node_render_hook_target, node_render_plain_hook_target,
+    profile_name_hook_targets,
 };
 use sunrise_gpui::voice_volume::{set_slider_max, volume_hooks};
 use sunrise_gpui::slash_commands::{
@@ -378,7 +380,7 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     }
 
     fn read_login(&self, name: &str, json: &str) {
-        self.session.bridge().read_login_event(name, json);
+        self.session.read_login_event(name, json);
     }
 }
 
@@ -396,6 +398,7 @@ pub struct ActiveHooksBundle {
     pub div_layout_core_detour: Option<InlineDetour>,
     pub node_render_detour: Option<InlineDetour>,
     pub node_render_plain_detour: Option<InlineDetour>,
+    pub profile_name_detours: [Option<InlineDetour>; 2],
     pub div_prepaint_detour: Option<InlineDetour>,
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
@@ -439,6 +442,7 @@ impl Default for ActiveHooksBundle {
             div_layout_core_detour: None,
             node_render_detour: None,
             node_render_plain_detour: None,
+            profile_name_detours: [None, None],
             div_prepaint_detour: None,
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
@@ -1357,6 +1361,26 @@ impl ActiveHooksBundle {
                     |tramp| install_node_render_orig_ptr(tramp as *mut c_void),
                 )
             });
+            let profile_names = [
+                (RVA_PROFILE_NAME, 85, "profile_name"),
+                (RVA_PROFILE_NAME_OTHER, 86, "profile_name_other"),
+            ];
+            for (which, (key, hook_id, name)) in profile_names.into_iter().enumerate() {
+                if self.node_render_detour.is_none() || is_hook_quarantined(quarantined, name) {
+                    continue;
+                }
+                self.profile_name_detours[which] = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        profile_name_hook_targets()[which] as usize,
+                        hook_id,
+                        name,
+                        boot_state,
+                        |tramp| install_profile_name_orig_ptr(which, tramp as *mut c_void),
+                    )
+                });
+            }
         }
 
         if caps.contains(SunriseCaps::VOICE_VOLUME)

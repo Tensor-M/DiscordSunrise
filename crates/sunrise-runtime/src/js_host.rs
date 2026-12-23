@@ -1,9 +1,11 @@
 mod account;
 mod decorate;
+mod exact_json;
 mod fetch;
 mod loaded;
 mod media;
 mod outgoing;
+mod presences;
 mod promises;
 mod timers;
 mod title_bar;
@@ -40,6 +42,7 @@ use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::permissions::PermissionBroker;
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
+use exact_json::to_exact_json;
 use watchdog::WatchdogState;
 
 pub const DEFAULT_THIRD_PARTY_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
@@ -127,6 +130,7 @@ struct PendingHostMutations {
     gui_rules: Vec<GuiMutationRule>,
     removed_gui_rules: Vec<String>,
     decorators: decorate::Pending,
+    presence_handlers: Vec<sunrise_abi::HandlerId>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
@@ -158,6 +162,7 @@ impl Default for PendingHostMutations {
             gui_rules: Vec::new(),
             removed_gui_rules: Vec::new(),
             decorators: decorate::Pending::default(),
+            presence_handlers: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
@@ -336,6 +341,9 @@ impl PluginHostState {
             self.bridge.upsert_gui_mutation(rule)?;
         }
         mutations.decorators.commit(&*self.bridge)?;
+        for handler_id in mutations.presence_handlers {
+            self.bridge.watch_presences(&self.plugin_id, handler_id)?;
+        }
         for (asset_path, bytes) in mutations.svg_assets {
             self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
         }
@@ -1864,7 +1872,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_user(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1883,7 +1891,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_guild(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1902,7 +1910,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_channel(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1924,7 +1932,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     let u = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                     st.bridge
                         .get_member(g, u)
-                        .map(|v| serde_json::to_string(&v))
+                        .map(|v| to_exact_json(&v))
                         .transpose()
                         .map_err(|e| throw_js(&ctx, e.into()))
                 },
@@ -1944,7 +1952,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_message(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1963,7 +1971,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_voice_state(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -2004,7 +2012,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_presence(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -2020,7 +2028,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 st.broker
                     .require(PluginPermission::STORE_READ, "store.getRelationships")
                     .map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_relationships())
+                to_exact_json(&st.bridge.get_relationships())
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
@@ -2051,7 +2059,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getMessageEdits")
                     .map_err(|e| throw_js(&ctx, e))?;
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_message_edits(sf))
+                to_exact_json(&st.bridge.get_message_edits(sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
@@ -2069,7 +2077,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_read_state(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -2086,13 +2094,14 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getTyping")
                     .map_err(|e| throw_js(&ctx, e))?;
                 let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_typing(sf))
+                to_exact_json(&st.bridge.get_typing(sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
         )
         .map_err(make_err)?;
 
+    presences::add_to(ctx, &store, state.clone())?;
     let st = state;
     store
         .set(
@@ -2101,7 +2110,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 st.broker
                     .require(PluginPermission::STORE_READ, "store.stats")
                     .map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.stats()).map_err(|e| throw_js(&ctx, e.into()))
+                to_exact_json(&st.bridge.stats()).map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
         )
