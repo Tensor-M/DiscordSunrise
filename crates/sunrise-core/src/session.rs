@@ -55,6 +55,7 @@ use sunrise_runtime::{
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
+use crate::slow_plugins::SlowPlugins;
 use crate::ui_worker::{UiJob, UiWorker};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,6 +207,7 @@ pub struct SunriseCoreSession {
     boot_stage: BootStage,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
+    slow_plugins: SlowPlugins,
 }
 
 struct DefaultExternalFetchHandler {
@@ -415,6 +417,7 @@ impl SunriseCoreSession {
             boot_stage: config.boot_stage,
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
+            slow_plugins: SlowPlugins::default(),
         });
 
         if let Some(dist_dir) = config.plugins_dist_dir {
@@ -545,7 +548,7 @@ impl SunriseCoreSession {
                         }
                     }
                 }
-                match self.runtime.load_js_plugin_with_broker(
+                match self.start_js_plugin(
                     manifest.clone(),
                     broker,
                     &source,
@@ -634,9 +637,7 @@ impl SunriseCoreSession {
         let started = if stays_off {
             Ok(())
         } else {
-            self.runtime
-                .load_js_plugin_with_broker(manifest.clone(), broker, &source, &manifest.entry)
-                .map(|_| ())
+            self.start_js_plugin(manifest.clone(), broker, &source, &manifest.entry)
         };
         if started.is_err() {
             // The old version would keep running otherwise.
@@ -673,7 +674,9 @@ impl SunriseCoreSession {
             list.retain(|m| m.id != manifest.id);
             list.push(manifest.clone());
         }
-        started?;
+        if !self.slow_plugins.is_waiting(&manifest.id) {
+            started?;
+        }
         if !stays_off {
             disabled.retain(|d| d != &manifest.id);
             self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
@@ -731,6 +734,7 @@ impl SunriseCoreSession {
 
     pub fn uninstall_marketplace_plugin(&self, plugin_id: &str) -> Result<bool, CoreError> {
         self.wanted_installs.lock().remove(plugin_id);
+        self.slow_plugins.forget(plugin_id);
         let removed = self.marketplace.uninstall(plugin_id)?;
         let _ = self.runtime.unload_plugin(plugin_id);
         self.plugin_sources.write().remove(plugin_id);
@@ -866,17 +870,19 @@ impl SunriseCoreSession {
                         }
                     }
                 }
-                if let Err(err) = self.runtime.load_js_plugin_with_broker(
-                    manifest.clone(),
-                    broker,
-                    &source,
-                    &entry.entry,
-                ) {
-                    tracing::warn!(plugin = %entry.id, error = %err, "failed to start js plugin");
-                    continue;
+                match self.start_js_plugin(manifest.clone(), broker, &source, &entry.entry) {
+                    Ok(()) => {
+                        let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
+                        (true, defs, vals)
+                    }
+                    Err(err) => {
+                        tracing::warn!(plugin = %entry.id, error = %err, "failed to start js plugin");
+                        if !self.slow_plugins.is_waiting(&manifest.id) {
+                            continue;
+                        }
+                        (false, Vec::new(), BTreeMap::new())
+                    }
                 }
-                let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
-                (true, defs, vals)
             };
 
             {
@@ -1895,6 +1901,7 @@ impl SunriseCoreSession {
             }
         }
         host.ring_timer_alarm();
+        self.retry_slow_plugins(Instant::now());
     }
 
     /// Does `job` in the background, or right away if there is no UI to keep responsive.
@@ -2205,6 +2212,48 @@ impl SunriseCoreSession {
         let _ = self.bridge.gpui().sync_post_command_state(false);
     }
 
+    /// A plugin that is too slow gets another chance later.
+    fn start_js_plugin(
+        &self,
+        manifest: PluginManifest,
+        broker: PermissionBroker,
+        source: &str,
+        entry: &str,
+    ) -> Result<(), RuntimeError> {
+        let plugin_id = manifest.id.clone();
+        let started = self
+            .runtime
+            .load_js_plugin_with_broker(manifest, broker, source, entry);
+        if matches!(started, Err(RuntimeError::Timeout { .. })) {
+            let due = self.slow_plugins.plan_retry(&plugin_id, Instant::now());
+            tracing::warn!(plugin = %plugin_id, will_retry = due.is_some(), "the plugin was too slow to start");
+            self.ring_for_slow_plugins();
+        } else {
+            self.slow_plugins.forget(&plugin_id);
+        }
+        started
+    }
+
+    fn ring_for_slow_plugins(&self) {
+        if let (Some(worker), Some(due)) = (self.ui_worker.get(), self.slow_plugins.next_due()) {
+            worker.timer_alarm()(due);
+        }
+    }
+
+    pub fn retry_slow_plugins(&self, now: Instant) {
+        for plugin_id in self.slow_plugins.due(now) {
+            let was_due_at = self.slow_plugins.due_at(&plugin_id);
+            if self.reload_plugin_from_source(&plugin_id) {
+                tracing::info!(plugin = %plugin_id, "the plugin started after all");
+            } else if self.slow_plugins.due_at(&plugin_id) == was_due_at {
+                // It did not even come to a try, for example because its file is gone.
+                self.slow_plugins.forget(&plugin_id);
+            }
+            self.sync_native_settings_snapshot();
+        }
+        self.ring_for_slow_plugins();
+    }
+
     fn reload_plugin_from_source(&self, plugin_id: &str) -> bool {
         let Some(src) = self.plugin_sources.read().get(plugin_id).cloned() else {
             return false;
@@ -2240,8 +2289,7 @@ impl SunriseCoreSession {
             broker = b;
         }
         if self
-            .runtime
-            .load_js_plugin_with_broker(src.manifest.clone(), broker, &code, &src.manifest.entry)
+            .start_js_plugin(src.manifest.clone(), broker, &code, &src.manifest.entry)
             .is_ok()
         {
             let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
@@ -2355,6 +2403,7 @@ impl SunriseCoreSession {
                 let is_running = *enabled && self.reload_plugin_from_source(plugin_id);
                 if !is_running {
                     if !enabled {
+                        self.slow_plugins.forget(plugin_id);
                         let _ = self.runtime.unload_plugin(plugin_id);
                     }
                     let mut drawer = self.bridge.gpui().drawer.lock();
@@ -2368,7 +2417,7 @@ impl SunriseCoreSession {
                 }
                 let mut disabled_ids = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
                 disabled_ids.retain(|id| id != plugin_id);
-                if !is_running {
+                if !is_running && !self.slow_plugins.is_waiting(plugin_id) {
                     disabled_ids.push(plugin_id.clone());
                 }
                 self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled_ids);

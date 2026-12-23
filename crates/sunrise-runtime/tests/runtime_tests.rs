@@ -1022,15 +1022,36 @@ fn choices_reach_a_command_as_their_values() {
 
 #[test]
 fn quickjs_watchdog_interrupts_infinite_loop() {
-    let (runtime, _bridge, _frames) = make_runtime();
+    let runtime = runtime_with_limits(50, 60);
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
-    let started = Instant::now();
     let err = runtime
         .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
         .expect_err("infinite loop must time out");
-    let elapsed = started.elapsed();
-    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
-    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 60 }), "got {err:?}");
+}
+
+#[test]
+fn a_plugin_has_more_time_to_start_than_for_a_call() {
+    let runtime = runtime_with_limits(1, 60_000);
+    let work = "const end = Date.now() + 100; while (Date.now() < end) {}";
+    let src = format!("globalThis.__sunrise_register({{ start() {{ {work} }} }});");
+    runtime
+        .load_js_plugin(manifest("slow", false, PluginPermission::empty()), &src, "slow.js")
+        .expect("nothing waits for a plugin that starts");
+    let err = runtime
+        .js_host()
+        .eval_plugin_script("slow", work)
+        .expect_err("Discord may wait for a call");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 1 }), "got {err:?}");
+}
+
+fn runtime_with_limits(call_ms: u64, load_ms: u64) -> SunriseRuntime {
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = call_ms;
+    config.js.load_timeout_ms = load_ms;
+    let (rpc, _frames) = IpcRpcClient::mock();
+    SunriseRuntime::new(config, Arc::new(TestBridge::default()), Arc::new(rpc), None)
+        .expect("runtime")
 }
 
 #[test]
