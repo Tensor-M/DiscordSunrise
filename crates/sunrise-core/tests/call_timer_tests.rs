@@ -30,12 +30,12 @@ fn voice_state(session: &SunriseCoreSession, session_id: &str, channel_id: Optio
     event(session, "VOICE_STATE_UPDATE", state);
 }
 
-/// The clock that the plugin draws beside "Voice Connected".
+/// The clock that the plugin draws across from "Voice Connected".
 fn clock(session: &SunriseCoreSession) -> Option<ClockSpec> {
     let rules = session.bridge().gpui().mutations.list_rules();
     let rule = rules.iter().find(|rule| rule.plugin_id == "call-timer")?;
-    assert!(rule.selector.matches("rtc-status-line"));
-    let GuiMutationOp::Append { nodes, .. } = &rule.op else {
+    assert!(rule.selector.matches("rtc-voice-buttons"));
+    let GuiMutationOp::Prepend { nodes, .. } = &rule.op else {
         panic!("{:?}", rule.op);
     };
     match &nodes[0].widget_type {

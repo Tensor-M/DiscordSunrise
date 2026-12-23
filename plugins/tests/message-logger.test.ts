@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createSunriseClient, type LoadedMessage } from "@sunrise/sdk";
+import messageLogger from "../builtin/message-logger.ts";
 import { createMockHost } from "./mock-host.ts";
 
 const message = (id: string, content: string, more: Partial<LoadedMessage> = {}): LoadedMessage => ({
@@ -31,5 +32,151 @@ describe("loaded messages", () => {
     expect(heard).toEqual(["3"]);
     expect(host.loaded.listening).toBe(0);
     host.cleanup();
+  });
+});
+
+const ME = "100000000000000001";
+const CHANNEL = "400000000000000001";
+const SERVER = "300000000000000001";
+
+describe("MessageLogger", () => {
+  let host: ReturnType<typeof createMockHost>;
+
+  beforeEach(() => {
+    host = createMockHost("message-logger");
+    messageLogger.settings!.reset();
+    messageLogger.start();
+  });
+  afterEach(() => {
+    messageLogger.stop();
+    host.cleanup();
+  });
+
+  const inServer = { channel_id: CHANNEL, guild_id: SERVER };
+  const load = (id: string, content = "hello", more: Partial<LoadedMessage> = {}) =>
+    host.loaded.load([message(id, content, { ...inServer, ...more })]);
+  const remove = (id: string) => host.emitGateway("MESSAGE_DELETE", { id, ...inServer });
+  const change = (id: string, content: string) =>
+    host.emitGateway("MESSAGE_UPDATE", { id, ...inServer, content, edited_timestamp: "2026-12-20T01:01:00Z" });
+  const texts = (id: string) =>
+    host.decorate.show(`message-content-${id}`).flat().flatMap(({ widget_type }) =>
+      typeof widget_type === "object" && "Text" in widget_type ? [widget_type.Text] : []);
+  const isRed = (id: string) => host.decorate.styles(`message-content-${id}`).some(({ bg }) => bg != null);
+
+  test("a deleted message stays, and Discord still deletes it", () => {
+    load("1", "hello", { attachments: [{ id: "9", filename: "cat.png", url: "", size: 1 }] });
+    expect(texts("1")).toEqual([]);
+    expect(remove("1")).toBe("Pass");
+    expect([...host.loaded.kept]).toEqual(["1"]);
+    expect(texts("1")).toEqual(["Deleted · cat.png"]);
+    expect(isRed("1")).toBe(true);
+    expect(host.state.replays).toEqual([]);
+    expect(host.state.storage.size).toBe(0);
+  });
+
+  test("many can be deleted at once, also some that Discord never loaded", () => {
+    for (const id of ["1", "2", "3"]) load(id);
+    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: ["1", "3", "4"], ...inServer })).toBe("Pass");
+    expect([...host.loaded.kept]).toEqual(["1", "3"]);
+    expect(isRed("2")).toBe(false);
+  });
+
+  test("an edited message shows what it said before, the newest version first", () => {
+    host.state.users.set("99", { id: "99", username: "friend", global_name: "Friend" } as any);
+    load("1", "one <@99> <:wave:123> ||secret||");
+    expect(change("1", "two")).toBe("Pass");
+    load("1", "two");
+    change("1", "two");
+    change("1", "three");
+    expect(texts("1")).toEqual(["two", "one @Friend :wave: (spoiler)"]);
+    expect(isRed("1")).toBe(false);
+  });
+
+  test("edits from while Discord was not connected are found", () => {
+    const edits = [{ edited_at: "2026-12-20T01:01:00Z", previous_content: "one", new_content: "two" }];
+    host.state.messageEdits.set("1", edits);
+    load("1", "two", { edited_timestamp: "2026-12-20T01:01:00Z" });
+    expect(texts("1")).toEqual(["one"]);
+  });
+
+  test("leaves out the messages it should", () => {
+    host.state.relationships.push({ id: 5, user_id: 5, relationship_type: 2, nickname: null });
+    messageLogger.settings!.set("ignoreBots", true);
+    load("1", "mine", { author: { id: ME, username: "me" } });
+    load("2", "bot", { author: { id: "7", username: "bot", bot: true } });
+    load("3", "blocked", { author: { id: "5", username: "blocked" } });
+    load("4", "only you can see this", { flags: 64 });
+    for (const id of ["1", "2", "3", "4"]) {
+      change(id, "changed");
+      remove(id);
+      expect(texts(id)).toEqual([]);
+    }
+    expect(host.loaded.kept.size).toBe(0);
+
+    messageLogger.settings!.set("ignoreSelf", false);
+    remove("1");
+    expect([...host.loaded.kept]).toEqual(["1"]);
+  });
+
+  test("keeps nothing as long as it does not know who the user is", () => {
+    host.state.currentUserId = null;
+    load("1");
+    remove("1");
+    expect(host.loaded.kept.size).toBe(0);
+  });
+
+  test("/ml-ignore ignores a channel with its threads, or a server, and stops again", () => {
+    const thread = "400000000000000002";
+    host.state.channels.set(CHANNEL, { id: CHANNEL, name: "general", parent_id: null } as any);
+    host.state.channels.set(thread, { id: thread, name: "thread", parent_id: Number(CHANNEL) } as any);
+    host.state.guilds.set(SERVER, { id: SERVER, name: "Cats, dogs" } as any);
+    const ignore = (what?: string) => host.runCommand("ml-ignore", what ? { what } : {}, CHANNEL, SERVER);
+    const isKept = (id: string, channel_id: string) => {
+      load(id, "hello", { channel_id });
+      host.emitGateway("MESSAGE_DELETE", { id, channel_id, guild_id: SERVER });
+      return host.loaded.kept.has(id);
+    };
+
+    expect(ignore().reply_text).toBe("MessageLogger ignores #general from now on.");
+    expect(messageLogger.settings!.store.ignored).toBe(`#general ${CHANNEL}`);
+    expect([isKept("1", CHANNEL), isKept("2", thread), isKept("3", "400000000000000003")]).toEqual([false, false, true]);
+    ignore("server");
+    expect(messageLogger.settings!.store.ignored).toBe(`#general ${CHANNEL}, Cats  dogs ${SERVER}`);
+    expect(isKept("4", "400000000000000003")).toBe(false);
+    ignore("server");
+    expect(ignore().reply_text).toBe("MessageLogger no longer ignores #general.");
+    expect(messageLogger.settings!.store.ignored).toBe("");
+    expect(isKept("5", CHANNEL)).toBe(true);
+    expect(host.runCommand("ml-ignore", { what: "server" }, CHANNEL, null).ok).toBe(false);
+  });
+
+  test("/ml-clear and turning it off remove everything", () => {
+    for (const id of ["1", "2"]) load(id);
+    remove("1");
+    change("2", "changed");
+    expect([isRed("1"), texts("2")]).toEqual([true, ["hello"]]);
+    expect(host.runCommand("ml-clear").reply_text).toBe("Cleared 2 messages.");
+    expect([isRed("1"), texts("2"), host.loaded.kept.size]).toEqual([false, [], 0]);
+
+    load("3");
+    remove("3");
+    messageLogger.stop();
+    expect(host.loaded.kept.size).toBe(0);
+    expect(host.decorate.prefixes).toEqual([]);
+    expect(host.loaded.listening).toBe(0);
+  });
+
+  test("only the newest are kept", () => {
+    for (let id = 1; id <= 1001; id++) load(String(id));
+    host.emitGateway("MESSAGE_DELETE_BULK", { ids: Array.from({ length: 1001 }, (_, at) => String(at + 1)), ...inServer });
+    expect([isRed("1"), isRed("2"), isRed("1001")]).toEqual([false, true, true]);
+  });
+
+  test("removes the messages that older versions saved to the disk", () => {
+    for (const id of ["1", "2", "3"]) host.state.storage.set(`ml:msg:${id}`, "{}");
+    host.state.storage.set("other", "1");
+    host.timers.advance(1000);
+    expect([...host.state.storage.keys()]).toEqual(["other"]);
+    expect(host.timers.running).toBe(0);
   });
 });

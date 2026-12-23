@@ -4,8 +4,8 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use memchr::memmem;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
-    LocatorTable, OFF_CLICKABLE_DIV, RVA_CLICKABLE_NEW, RVA_CLICKABLE_TOOLTIP, RVA_GPUI_DIV_NEW,
-    RVA_TITLE_BAR_BUTTON, RVA_TOOLTIP_INTO_ANY,
+    LocatorTable, OFF_CLICKABLE_DIV, OFF_CLICKABLE_TAB_STOP, RVA_CLICKABLE_NEW,
+    RVA_CLICKABLE_TOOLTIP, RVA_GPUI_DIV_NEW, RVA_TITLE_BAR_BUTTON, RVA_TOOLTIP_INTO_ANY,
 };
 
 use crate::account_actions::{calls, code_at};
@@ -27,6 +27,8 @@ struct Tooltip {
     into_any: u32,
     /// In a clickable: the element itself.
     div_off: usize,
+    /// In a clickable: whether the Tab key stops there.
+    tab_stop_off: usize,
 }
 
 pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
@@ -44,9 +46,12 @@ pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
     ] {
         table.rvas.insert(key.to_owned(), rva.into());
     }
-    table
-        .struct_offsets
-        .insert(OFF_CLICKABLE_DIV.to_owned(), tooltip.div_off);
+    for (key, offset) in [
+        (OFF_CLICKABLE_DIV, tooltip.div_off),
+        (OFF_CLICKABLE_TAB_STOP, tooltip.tab_stop_off),
+    ] {
+        table.struct_offsets.insert(key.to_owned(), offset);
+    }
 }
 
 fn solve(pe: &PeImage, title_bar_button: u32, new_div: u32) -> Option<Tooltip> {
@@ -67,6 +72,7 @@ fn solve(pe: &PeImage, title_bar_button: u32, new_div: u32) -> Option<Tooltip> {
         add_text,
         into_any,
         div_off,
+        tab_stop_off: tab_stop(&code_at(pe, new_clickable))?,
     })
 }
 
@@ -134,5 +140,17 @@ fn clickable_div(code: &[Instruction], new_div: u32) -> Option<usize> {
                     && !matches!(instr.memory_base(), Register::RSP | Register::RBP)
             })
             .map(|instr| instr.memory_displacement64() as usize)
+    }))
+}
+
+/// The only flag that a new clickable has on.
+fn tab_stop(code: &[Instruction]) -> Option<usize> {
+    single(code.iter().filter_map(|instr| {
+        let is_flag = instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Memory
+            && instr.op1_kind() == OpKind::Immediate8
+            && instr.immediate8() == 1
+            && !matches!(instr.memory_base(), Register::RSP | Register::RBP);
+        is_flag.then(|| instr.memory_displacement64() as usize)
     }))
 }

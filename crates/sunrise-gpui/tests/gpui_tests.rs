@@ -3368,6 +3368,46 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
 }
 
 #[test]
+fn what_covers_a_button_does_not_take_its_clicks() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::prepaint::{
+        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
+        clear_committed_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
+        sunrise_div_prepaint_detour,
+    };
+
+    let place = |id: &'static str| {
+        let mut inter = [0u8; 0x450];
+        inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
+        inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
+        inter[0x3C8 + 16..0x3C8 + 24].copy_from_slice(&(id.as_ptr() as usize).to_le_bytes());
+        inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&id.len().to_le_bytes());
+        let mut div = [0u8; 0x110];
+        div[0] = DRAWABLE_DIV_STATE_READY;
+        for (i, side) in [10.0f32, 20.0, 32.0, 32.0].iter().enumerate() {
+            let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
+            div[off..off + 4].copy_from_slice(&side.to_le_bytes());
+        }
+        div[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
+            .copy_from_slice(&(inter.as_ptr() as usize).to_le_bytes());
+        let (mut sret, null) = ([0u8; 32], std::ptr::null_mut());
+        unsafe { sunrise_div_prepaint_detour(sret.as_mut_ptr(), div.as_mut_ptr(), null, null) };
+        let is_clickable = list_committed_hitboxes().iter().any(|known| known.element_id == id);
+        let is_picked = list_committed_picker_elements().iter().any(|known| known.element_id == id);
+        [is_clickable, is_picked]
+    };
+
+    clear_committed_hitboxes();
+    sunrise_gpui::prepaint::set_picker_active_fast(true);
+    for id in ["snr-tooltip", "sunrise-ruler-covering-test"] {
+        assert_eq!(place(id), [false, false], "{id}");
+    }
+    assert_eq!(place("sunrise-covered-button"), [true, true]);
+    sunrise_gpui::prepaint::set_picker_active_fast(false);
+    clear_committed_hitboxes();
+}
+
+#[test]
 fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;

@@ -917,7 +917,7 @@ unsafe fn record_drawable_div_hitbox(
         return;
     };
     let width = unsafe { *(drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET + 8) as *const f32) };
-    if crate::narrow::measure(id_str, width, window) {
+    if crate::tooltip::is_tooltip(id_str) || crate::narrow::measure(id_str, width, window) {
         return;
     }
     let is_settings_div = is_settings_modal_presence_id(id_str);

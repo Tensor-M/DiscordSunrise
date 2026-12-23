@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod gateway_login;
 pub mod iat;
 mod icon_table;
+mod kept_messages;
 mod loaded_messages;
 mod image_element;
 pub mod manifest;
@@ -24,6 +25,7 @@ mod shared_number;
 pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
+mod timeline;
 mod tooltip;
 pub mod veh;
 mod voice_volume;
@@ -55,6 +57,12 @@ pub use gateway::{
 };
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
+};
+pub use kept_messages::{
+    can_keep_messages, forget_kept_messages, install_kept_messages, install_message_action_orig,
+    install_message_slices_orig, install_timeline_rows_orig, install_timeline_update_orig,
+    is_message_kept, keep_message, message_action_hook_target, message_slices_hook_target,
+    timeline_rows_hook_target, timeline_update_hook_target,
 };
 pub use loaded_messages::{
     install_message_from_json_orig, message_from_json_hook_target, set_loaded_message_callback,

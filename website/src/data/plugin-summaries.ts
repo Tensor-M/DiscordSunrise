@@ -9,7 +9,7 @@ export const PLUGIN_SUMMARIES: Record<string, string> = {
   "game-activity": "Shows or hides what you are playing with one click.",
   "member-count": "Shows how many people are in a server, online and in voice.",
   "message-latency": "Shows how long a slow message took to send.",
-  "message-logger": "Keeps deleted and edited messages, on your PC only.",
+  "message-logger": "Shows deleted messages and what edited ones said before.",
   "permissions-viewer": "Shows what someone is allowed to do in a server.",
   "platform-indicators": "Shows who is on desktop, mobile or web.",
   "pronoun-db": "Shows people's pronouns from PronounDB.",

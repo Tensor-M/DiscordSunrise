@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use sunrise_abi::{
-    LengthValue, LocatorTable, OFF_CLICKABLE_DIV, PositionValue, RVA_CLICKABLE_NEW,
-    RVA_CLICKABLE_TOOLTIP, RVA_TOOLTIP_INTO_ANY, TaffyPatch, VisualStylePatch,
+    LengthValue, LocatorTable, OFF_CLICKABLE_DIV, OFF_CLICKABLE_TAB_STOP, PositionValue,
+    RVA_CLICKABLE_NEW, RVA_CLICKABLE_TOOLTIP, RVA_TOOLTIP_INTO_ANY, TaffyPatch, VisualStylePatch,
 };
 
 use crate::seams::global_seam_coordinator;
@@ -17,7 +17,8 @@ use crate::splicer::{
 };
 
 const MAX_SIZE: usize = 0x800;
-const NAME: &str = "sunrise-tooltip";
+/// Not one of our click areas, so it must not be named like them.
+const NAME: &str = "snr-tooltip";
 
 type FnNew = unsafe extern "C" fn(
     out: *mut Buffer,
@@ -42,6 +43,7 @@ struct Bindings {
     add_text: FnAddText,
     into_any: FnIntoAny,
     div_off: usize,
+    tab_stop_off: usize,
 }
 
 static BINDINGS: OnceLock<Bindings> = OnceLock::new();
@@ -59,18 +61,25 @@ pub fn install_tooltips_from_locators(
     };
     let bindings = || {
         let div_off = locators.offset(OFF_CLICKABLE_DIV)?;
+        let tab_stop_off = locators.offset(OFF_CLICKABLE_TAB_STOP)?;
         Some(unsafe {
             Bindings {
                 new: std::mem::transmute::<usize, FnNew>(function(RVA_CLICKABLE_NEW)?),
                 add_text: std::mem::transmute::<usize, FnAddText>(function(RVA_CLICKABLE_TOOLTIP)?),
                 into_any: std::mem::transmute::<usize, FnIntoAny>(function(RVA_TOOLTIP_INTO_ANY)?),
                 div_off: Some(div_off).filter(|off| off + PHOENIX_DIV_SIZE <= MAX_SIZE)?,
+                tab_stop_off: Some(tab_stop_off).filter(|off| *off < MAX_SIZE)?,
             }
         })
     };
     if let Some(bindings) = bindings() {
         let _ = BINDINGS.set(bindings);
     }
+}
+
+/// Whether an element only shows the tooltip of the one it covers.
+pub(crate) fn is_tooltip(element_id: &str) -> bool {
+    element_id == NAME
 }
 
 /// `div` needs a name. The tooltip goes in as a child that takes no room.
@@ -94,6 +103,8 @@ fn build(host: &dyn PhoenixHostOps, bindings: &Bindings, text: &str) -> Option<P
     unsafe {
         let mut label = make_counted_shared_string_24(text);
         (bindings.new)(&mut clickable, NAME.as_ptr(), NAME.len(), &mut label);
+        // The Tab key is for buttons that do something.
+        clickable.0[bindings.tab_stop_off] = 0;
         let div = clickable.0.as_mut_ptr().add(bindings.div_off);
         patch_div_style_with(
             host,
@@ -123,6 +134,7 @@ mod tests {
     use crate::splicer::SimulatedPhoenixHostOps;
     use parking_lot::Mutex;
 
+    const TAB_STOP_OFF: usize = 0x300;
     static MADE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     unsafe fn text_of(text: *mut PhoenixSharedString24) -> String {
@@ -139,14 +151,16 @@ mod tests {
         let name = unsafe { std::slice::from_raw_parts(name, name_len) };
         let name = std::str::from_utf8(name).unwrap();
         MADE.lock().push(format!("{name}: {}", unsafe { text_of(label) }));
+        unsafe { (*out).0[TAB_STOP_OFF] = 1 };
         out.cast()
     }
 
     unsafe extern "C" fn add_text(
         out: *mut Buffer,
-        _clickable: *mut Buffer,
+        clickable: *mut Buffer,
         text: *mut PhoenixSharedString24,
     ) -> *mut c_void {
+        assert_eq!(unsafe { (*clickable).0[TAB_STOP_OFF] }, 0, "the Tab key stops there");
         MADE.lock().push(unsafe { text_of(text) });
         out.cast()
     }
@@ -165,6 +179,7 @@ mod tests {
             add_text,
             into_any,
             div_off: 0x100,
+            tab_stop_off: TAB_STOP_OFF,
         };
         let seams = SeamCoordinator::from_locators(&LocatorTable::default());
         register_global_seam_coordinator(std::sync::Arc::new(seams));
@@ -173,7 +188,7 @@ mod tests {
         assert!(build(&host, &bindings, "Stop sharing my activity").is_none());
         assert_eq!(
             *MADE.lock(),
-            ["sunrise-tooltip: Stop sharing my activity", "Stop sharing my activity"]
+            ["snr-tooltip: Stop sharing my activity", "Stop sharing my activity"]
         );
     }
 }

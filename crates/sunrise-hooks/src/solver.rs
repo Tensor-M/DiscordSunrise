@@ -69,8 +69,8 @@ use crate::gateway_login::add_login_locators;
 use crate::read_all;
 use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
-use crate::loaded_messages::solve_message_from_json;
 use crate::image_element::solve_image_element;
+use crate::loaded_messages::insert_messages;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::node_render::{insert_node_render, resolves_node_render};
@@ -1037,9 +1037,7 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    if let Some(rva) = solve_message_from_json(&pe) {
-        table.rvas.insert(sunrise_abi::RVA_MESSAGE_FROM_JSON.to_owned(), rva as u64);
-    }
+    insert_messages(&pe, &mut table);
 
     account_actions::add_account_locators(&pe, &mut table);
     crate::tooltip::add_locators(&pe, &mut table);
