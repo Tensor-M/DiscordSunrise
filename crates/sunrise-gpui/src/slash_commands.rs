@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
     CommandChoiceValue, CommandDef, CommandOption, CommandOptionType, LocatorTable,
@@ -43,6 +43,10 @@ const PLAN_TOO_LONG: i64 = 5;
 const PLAN_BLOCKED: i64 = 6;
 const PLAN_BOT_COMMAND: i64 = 7;
 const PLAN_DISCORD_COMMAND: i64 = 9;
+/// `+:emoji:`, which reacts to the last message.
+const PLAN_REACTION: i64 = 10;
+/// `s/old/new`, which changes the last message.
+const PLAN_CORRECTION: i64 = 11;
 
 /// What `plan` answers. The rest depends on the tag.
 #[repr(C)]
@@ -109,8 +113,13 @@ static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut
 static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_SELECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Discord answers with these numbers for messages. The rest is something else, like a command.
-const MESSAGE_PLANS: std::ops::Range<i64> = i64::MIN..PLAN_NOTHING;
+/// Discord has several numbers for messages: 12, and below 3 if there are files. A number that
+/// nobody knows counts as well, so that a message never gets past the plugins.
+fn is_message(tag: i64) -> bool {
+    let is_command = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
+    let is_shortcut = matches!(tag, PLAN_REACTION | PLAN_CORRECTION);
+    !(PLAN_NOTHING..=PLAN_BLOCKED).contains(&tag) && !is_command && !is_shortcut
+}
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -154,6 +163,8 @@ pub struct TypedCommand {
     pub channel_id: u64,
     /// The message that this is an edit of.
     pub edited: Option<u64>,
+    /// `s/old/new`. Nobody knows here what the last message will be then.
+    pub is_correction: bool,
     chat: Option<Chat>,
     run: u64,
 }
@@ -175,6 +186,7 @@ impl TypedCommand {
             text: text.into(),
             channel_id,
             edited: None,
+            is_correction: false,
             chat: None,
             run: next_run(),
         }
@@ -513,11 +525,14 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
 
     match submitting {
         Submitting::Typed { chat, view, cx } => {
+            let tag = plan_for(typed);
+            LAST_PLAN.store(tag, Ordering::Relaxed);
             let command = TypedCommand {
                 chat: Some(chat),
+                is_correction: tag == PLAN_CORRECTION,
                 ..TypedCommand::new(typed, channel_id)
             };
-            let tag = plan_for(typed);
+            let has_text = !typed.trim().is_empty();
             let is_discords = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
             if let Some(host) = host().filter(|host| !is_discords && host.is_command(typed)) {
                 unsafe { drop_plan(bindings, plan) };
@@ -527,7 +542,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
                 if !shows_wrong_option && start_running(&command) {
                     host.run(command);
                 }
-            } else if MESSAGE_PLANS.contains(&tag) && wants_messages() {
+            } else if has_text && (is_message(tag) || command.is_correction) && wants_messages() {
                 unsafe { drop_plan(bindings, plan) };
                 answer(PLAN_NOTHING);
                 hand_to_plugins(command);
@@ -548,13 +563,12 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
                 Some(content) => {
                     let tag = plan_for(content);
                     // Discord says itself why it did not send something.
-                    let is_message =
-                        !(PLAN_NOTHING..=PLAN_DISCORD_COMMAND).contains(&tag)
-                            || matches!(tag, PLAN_TOO_LONG | PLAN_BLOCKED);
-                    if !is_message {
+                    let is_taken =
+                        is_message(tag) || matches!(tag, PLAN_TOO_LONG | PLAN_BLOCKED);
+                    if !is_taken {
                         unsafe { drop_plan(bindings, plan) };
                     }
-                    is_message
+                    is_taken
                 }
             };
             if !is_done {
@@ -598,6 +612,7 @@ unsafe fn show_wrong_option(
 }
 
 static SUBMIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_PLAN: AtomicI64 = AtomicI64::new(PLAN_NOTHING);
 static IS_HOLDING: AtomicBool = AtomicBool::new(false);
 static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -616,6 +631,11 @@ pub fn is_holding_messages() -> bool {
 /// through here before anything is typed that must not be sent.
 pub fn submit_count() -> u64 {
     SUBMIT_COUNT.load(Ordering::Relaxed)
+}
+
+/// What Discord wanted to do with what was typed last.
+pub fn last_plan() -> i64 {
+    LAST_PLAN.load(Ordering::Relaxed)
 }
 
 /// What would have been sent.
@@ -1446,6 +1466,11 @@ pub(crate) mod tests {
     use super::*;
     use sunrise_abi::CommandChoice;
 
+    /// What Discord really answers for a message. Read in its code, so keep them apart from what
+    /// the hook believes.
+    const PLAN_TEXT: i64 = 12;
+    const PLAN_WITH_FILES: i64 = -1;
+
     static APP: [u64; 1] = [0];
     pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -1455,7 +1480,9 @@ pub(crate) mod tests {
         message_box: String,
         channel_id: u64,
         is_chat_closed: bool,
+        has_files: bool,
         sent: Vec<String>,
+        used_shortcut: usize,
         used_own_command: usize,
         dropped: usize,
         reported: Vec<String>,
@@ -1517,8 +1544,12 @@ pub(crate) mod tests {
             )
         };
         DISCORD.with_borrow_mut(|discord| match plan.tag {
-            -1 => {
+            PLAN_TEXT | PLAN_WITH_FILES => {
                 discord.sent.push(PLANNED.take());
+                discord.message_box.clear();
+            }
+            PLAN_REACTION | PLAN_CORRECTION => {
+                discord.used_shortcut += 1;
                 discord.message_box.clear();
             }
             PLAN_CLEAR => discord.message_box.clear(),
@@ -1558,12 +1589,16 @@ pub(crate) mod tests {
         let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
         let text = text.unwrap();
         PLANNED.set(text.to_owned());
+        let has_files = DISCORD.with_borrow(|discord| discord.has_files);
         let tag = match text {
+            _ if has_files => PLAN_WITH_FILES,
             "" => PLAN_NOTHING,
             _ if text.starts_with("/shrug") => PLAN_DISCORD_COMMAND,
             _ if text.starts_with("/bot") => PLAN_BOT_COMMAND,
+            _ if text.starts_with("+:") => PLAN_REACTION,
+            _ if text.starts_with("s/") => PLAN_CORRECTION,
             _ if text.len() > 2000 => PLAN_TOO_LONG,
-            _ => -1,
+            _ => PLAN_TEXT,
         };
         unsafe { (*plan).tag = tag };
         plan
@@ -1907,6 +1942,80 @@ pub(crate) mod tests {
         hold_messages(false);
         assert_eq!(sent(), Vec::<String>::new());
         assert_eq!(DISCORD.with_borrow(|discord| discord.used_own_command), 0);
+    }
+
+    #[test]
+    fn everything_that_can_be_a_message_goes_to_the_plugins() {
+        let others = [3, 4, 5, 6, 7, 9, 10, 11];
+        for tag in [i64::MIN, PLAN_WITH_FILES, 0, 1, 2, 8, PLAN_TEXT, 13, i64::MAX] {
+            assert!(is_message(tag), "{tag}");
+        }
+        assert!(others.iter().all(|tag| !is_message(*tag)));
+    }
+
+    #[test]
+    fn the_text_of_a_message_with_files_goes_to_the_plugins_too() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        DISCORD.with_borrow_mut(|discord| discord.has_files = true);
+        type_in_box("grüner Hund");
+        press_enter();
+        assert_eq!(sent(), Vec::<String>::new());
+        let ran = plugins.ran.lock().clone();
+        assert!(finish(&ran[0], Some("green dog")));
+        assert_eq!(sent(), ["green dog"]);
+        // Only a file, so there is nothing to ask about.
+        type_in_box("");
+        press_enter();
+        assert_eq!(sent(), ["green dog", ""]);
+        assert_eq!(plugins.ran.lock().len(), 1);
+    }
+
+    #[test]
+    fn a_correction_waits_for_plugins_and_a_reaction_does_not() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        let used = || DISCORD.with_borrow(|discord| discord.used_shortcut);
+        type_in_box("+:wave:");
+        press_enter();
+        assert_eq!((used(), plugins.ran.lock().len()), (1, 0));
+        type_in_box("s/Hund/Katze");
+        press_enter();
+        assert_eq!((used(), message_box().as_str()), (1, "s/Hund/Katze"));
+        assert!(plugins.ran.lock()[0].is_correction);
+
+        plugins.wants_messages.store(false, Ordering::Relaxed);
+        press_enter();
+        assert_eq!((used(), message_box().as_str()), (2, ""));
+    }
+
+    #[test]
+    fn what_plugins_make_of_a_message_stays_a_message() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        type_in_box("hallo");
+        press_enter();
+        let ran = plugins.ran.lock().clone();
+        for other in ["/bot do something", "+:wave:", "s/a/b"] {
+            assert!(!finish(&ran[0], Some(other)), "{other}");
+        }
+        assert_eq!(DISCORD.with_borrow(|discord| discord.used_shortcut), 0);
+        assert_eq!((sent().len(), message_box().as_str()), (0, "hallo"));
+    }
+
+    #[test]
+    fn messages_are_held_as_the_plugins_left_them() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        hold_messages(true);
+        type_in_box("grüner Hund");
+        press_enter();
+        assert_eq!(held_messages(), Vec::<String>::new());
+        let ran = plugins.ran.lock().clone();
+        assert!(finish(&ran[0], Some("green dog")));
+        assert_eq!(held_messages(), ["green dog"]);
+        hold_messages(false);
+        assert_eq!((sent().len(), message_box().as_str()), (0, "grüner Hund"));
     }
 
     fn start_with_messages() -> Arc<Plugins> {

@@ -8,7 +8,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sunrise_abi::{GatewayEvent, StorageProvider};
+use sunrise_abi::{
+    GatewayEvent, LocatorTable, OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_CHAT_BOX,
+    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, RVA_APP_BORROW_DROP,
+    RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_PLAN_DROP, StorageProvider, UiEvent,
+};
 use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_gpui::decorate::global_decorations;
@@ -17,7 +21,10 @@ use sunrise_gpui::dom_mutations::{
     install_div_request_layout_orig_ptr, read_div_children, sunrise_div_request_layout_detour,
 };
 use sunrise_gpui::native_settings::NativeSettingsAction;
-use sunrise_gpui::slash_commands::TypedCommand;
+use sunrise_gpui::slash_commands::{
+    Plan, ViewContext, install_chat_plan_orig_ptr, install_chat_submit_orig_ptr,
+    install_slash_commands_from_locators, sunrise_chat_plan_detour, sunrise_chat_submit_detour,
+};
 use sunrise_gpui::splicer::PHOENIX_DIV_SIZE;
 
 const PLUGIN: &str = "translate";
@@ -95,6 +102,79 @@ fn wait_for(what: &str, is_done: impl Fn() -> bool) {
     }
 }
 
+/// What is in Discord's message box, and what left it.
+static MESSAGE_BOX: Mutex<String> = Mutex::new(String::new());
+static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// How long an answer of Discord's `plan` is, and what it starts with for a message.
+const PLAN_SIZE: usize = 9;
+const PLAN_TEXT: u64 = 12;
+
+unsafe extern "C" fn discords_plan(
+    plan: *mut Plan,
+    _: *mut c_void,
+    _: u64,
+    _: *const u8,
+    _: usize,
+) -> *mut Plan {
+    unsafe { *(plan as *mut u64) = PLAN_TEXT };
+    plan
+}
+
+unsafe extern "C" fn discords_submit(_: *mut c_void, _: u8, _: *mut c_void, _: *mut ViewContext) {
+    let text = MESSAGE_BOX.lock().clone();
+    let mut plan = [0u64; PLAN_SIZE];
+    let answer = plan.as_mut_ptr() as *mut Plan;
+    let none = std::ptr::null_mut();
+    unsafe { sunrise_chat_plan_detour(answer, none, 200, text.as_ptr(), text.len()) };
+    if plan[0] == PLAN_TEXT {
+        SENT.lock().push(text);
+        MESSAGE_BOX.lock().clear();
+    }
+}
+
+unsafe extern "C" fn does_nothing() {}
+
+fn hook_message_box() {
+    let nothing = does_nothing as *const () as u64;
+    let mut locators = LocatorTable::default();
+    for key in [RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_APP_BORROW_DROP, RVA_CHAT_PLAN_DROP] {
+        locators.rvas.insert(key.to_owned(), nothing);
+    }
+    for key in [
+        OFF_APP_ENTITIES,
+        OFF_APP_PENDING_UPDATES,
+        OFF_CHAT_BOX,
+        OFF_CHAT_BOX_TEXT,
+        OFF_CHAT_ENTER_PICKS,
+        OFF_CHAT_LIST_ROW,
+    ] {
+        locators.struct_offsets.insert(key.to_owned(), 0);
+    }
+    assert!(install_slash_commands_from_locators(0, &locators, |va| va));
+    install_chat_submit_orig_ptr(discords_submit as *mut c_void);
+    install_chat_plan_orig_ptr(discords_plan as *mut c_void);
+}
+
+fn type_and_press_enter(text: &str) {
+    *MESSAGE_BOX.lock() = text.to_owned();
+    let mut cx = std::mem::MaybeUninit::<ViewContext>::zeroed();
+    let none = std::ptr::null_mut();
+    unsafe { sunrise_chat_submit_detour(none, 0, none, cx.as_mut_ptr()) };
+}
+
+fn press_chatbar_button(session: &SunriseCoreSession) {
+    let buttons = session.bridge().gpui().chatbar.list_buttons();
+    let button = buttons.iter().find(|button| button.plugin_id == PLUGIN).expect("a button");
+    sunrise_gpui::interaction::emit_owned_ui_event(
+        Some(PLUGIN),
+        button.handler_id.expect("something to click on"),
+        None,
+        None,
+        UiEvent::Click,
+    );
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+}
+
 unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
 
 /// Lays out an element with this name, and returns whether something was drawn on it.
@@ -137,6 +217,7 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     session.bridge().gpui().install_global_singletons();
     session.install_global_ui_callbacks();
     install_div_request_layout_orig_ptr(discords_layout as *mut c_void);
+    hook_message_box();
 
     // What someone chose the last time.
     for (key, value) in [
@@ -149,7 +230,6 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     }
     let storage = session.bridge().storage();
     storage.kv_set(PLUGIN, "allowed", r#"["libretranslate"]"#, None).unwrap();
-    storage.kv_set(PLUGIN, "writing", "true", None).unwrap();
     event(&session, "READY", json!({ "user": { "id": ME, "username": "someone" } }));
     event(
         &session,
@@ -164,7 +244,11 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
         .install_marketplace_plugin(PLUGIN)
         .expect("run `bun run --cwd plugins build` first");
     let host = session.runtime().js_host();
-    wait_for("translating what is written goes on", || host.wants_messages());
+    let is_shown = || {
+        let buttons = session.bridge().gpui().chatbar.list_buttons();
+        buttons.iter().any(|button| button.plugin_id == PLUGIN)
+    };
+    wait_for("the button in the chat bar", is_shown);
 
     wait_for("a translation under the message", || {
         is_drawn_on(&session, "message-content-1300000000000000300")
@@ -181,18 +265,31 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     };
     let send = |text: &str| {
         let before = notices().len();
-        session.queue_ui_job(UiJob::CheckMessage(TypedCommand::new(text, 200)));
+        type_and_press_enter(text);
         wait_for("the message is released or kept", || notices().len() > before);
+        assert_eq!(*MESSAGE_BOX.lock(), text);
         notices().pop().unwrap()
     };
-    // Nobody typed it, so there is no message box that it could be sent from.
+    type_and_press_enter("so wie es ist");
+    assert_eq!(std::mem::take(&mut *SENT.lock()), ["so wie es ist"]);
+    press_chatbar_button(&session);
+    assert_eq!(session.message_listeners(), (vec![PLUGIN.to_owned()], 0));
+    // There is no window here, so Discord cannot be asked to send the translation.
     let released = send("guten Morgen");
     assert!(released.starts_with("The text or the chat changed"), "{released}");
     assert_eq!(asked.lock().pop(), Some(("guten Morgen".to_owned(), "fr".to_owned())));
+    assert_eq!(session.message_listeners().1, 1);
 
     change_setting(&session, "server", json!("http://127.0.0.1:1"));
     let kept = send("gute Nacht");
     assert!(kept.starts_with("Translate: 127.0.0.1 cannot be reached. Your message was not"), "{kept}");
+    assert_eq!(*SENT.lock(), Vec::<String>::new(), "something left without a translation");
+
+    press_chatbar_button(&session);
+    type_and_press_enter("wieder so");
+    assert_eq!(*SENT.lock(), ["wieder so"]);
+    press_chatbar_button(&session);
+    assert!(host.wants_messages());
 
     session.runtime().unload_plugin(PLUGIN).expect("turn the plugin off");
     assert!(!host.wants_messages());
