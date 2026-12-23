@@ -80,7 +80,7 @@ use sunrise_gpui::chat_reply::{
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
 };
 use sunrise_gpui::share_activity::{
-    apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
+    account_is_loading, apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
     install_set_user_setting_orig_ptr, set_user_setting_hook_target,
 };
 use sunrise_gpui::node_tree::{
@@ -381,6 +381,7 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
 
     fn read_login(&self, name: &str, json: &str) {
         self.session.read_login_event(name, json);
+        account_is_loading();
     }
 }
 
@@ -406,6 +407,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub loaded_message_detour: Option<InlineDetour>,
+    pub kept_message_detours: Vec<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
     pub user_setting_detours: Vec<InlineDetour>,
     pub volume_detours: Vec<InlineDetour>,
@@ -450,6 +452,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             loaded_message_detour: None,
+            kept_message_detours: Vec::new(),
             chat_reply_detours: Vec::new(),
             user_setting_detours: Vec::new(),
             volume_detours: Vec::new(),
@@ -1303,6 +1306,9 @@ impl ActiveHooksBundle {
                         sunrise_hooks::install_message_from_json_orig,
                     )
                 });
+            if self.loaded_message_detour.is_some() {
+                self.keep_messages(session, module_base, locators, boot_state, quarantined);
+            }
         }
 
         if caps.contains(SunriseCaps::SHOW_ACTIVITY)
@@ -1574,6 +1580,61 @@ impl ActiveHooksBundle {
         }
 
         clear_active(boot_state);
+    }
+
+    /// Lets deleted messages stay on screen.
+    fn keep_messages(
+        &mut self,
+        session: &Arc<SunriseCoreSession>,
+        module_base: usize,
+        locators: &LocatorTable,
+        boot_state: Option<&Arc<BootStateHandle>>,
+        quarantined: &[String],
+    ) {
+        let hooks: [(&str, u32, &str, usize, fn(usize)); 4] = [
+            (
+                sunrise_abi::RVA_MESSAGE_SLICES,
+                75,
+                "message_slices",
+                sunrise_hooks::message_slices_hook_target(),
+                sunrise_hooks::install_message_slices_orig,
+            ),
+            (
+                sunrise_abi::RVA_TIMELINE_ROWS,
+                74,
+                "timeline_rows",
+                sunrise_hooks::timeline_rows_hook_target(),
+                sunrise_hooks::install_timeline_rows_orig,
+            ),
+            (
+                sunrise_abi::RVA_TIMELINE_UPDATE,
+                76,
+                "timeline_update",
+                sunrise_hooks::timeline_update_hook_target(),
+                sunrise_hooks::install_timeline_update_orig,
+            ),
+            (
+                sunrise_abi::RVA_MESSAGE_ACTION,
+                100,
+                "message_action",
+                sunrise_hooks::message_action_hook_target(),
+                sunrise_hooks::install_message_action_orig,
+            ),
+        ];
+        let is_off = hooks.iter().any(|(_, _, name, ..)| is_hook_quarantined(quarantined, name));
+        let store = session.bridge().shadow_store().clone();
+        let has_nothing_between =
+            move |channel_id, older, newer| !store.has_message_between(channel_id, older, newer);
+        if is_off || !sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between) {
+            return;
+        }
+        for (key, id, name, target, install_orig) in hooks {
+            let detour = locators.rva(key).and_then(|rva| {
+                install_tracked_detour(module_base, rva, target, id, name, boot_state, install_orig)
+            });
+            self.kept_message_detours.extend(detour);
+        }
+        sunrise_gpui::chat_reply::skip_messages(sunrise_hooks::is_message_kept);
     }
 
     pub fn upgrade_telemetry_choke_points(

@@ -391,6 +391,28 @@ impl ShadowStore {
             .collect()
     }
 
+    /// Whether a message that still exists is known between two others of the same channel.
+    pub fn has_message_between(&self, channel_id: Snowflake, older: Snowflake, newer: Snowflake) -> bool {
+        self.messages.read().map.values().any(|node| {
+            let message = &node.record;
+            message.channel_id == channel_id
+                && !message.deleted
+                && message.id > older
+                && message.id < newer
+        })
+    }
+
+    /// Lets go of a message's text and of its earlier versions.
+    pub fn forget_message(&self, message_id: Snowflake) {
+        self.messages.write().unlink(message_id);
+        self.forget_edits(message_id);
+    }
+
+    pub fn forget_edits(&self, message_id: Snowflake) {
+        self.message_edits.write().remove(&message_id);
+        self.edit_order.write().retain(|id| *id != message_id);
+    }
+
     pub fn message_json(&self, message_id: Snowflake) -> Option<Arc<str>> {
         Some(self.messages.read().map.get(&message_id)?.json.clone())
     }

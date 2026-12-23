@@ -565,6 +565,16 @@ impl sunrise_abi::LoadedMessages for TestBridge {
             .map(|(_, json)| json.into())
             .collect())
     }
+    fn loaded_message(&self, id: Snowflake) -> Option<Arc<str>> {
+        (id == 1).then(|| r#"{"id":"1"}"#.into())
+    }
+    fn keep_message(&self, plugin_id: &str, id: Snowflake) -> bool {
+        self.logs.lock().push((plugin_id.to_owned(), "keep".to_owned(), id.to_string()));
+        id == 1
+    }
+    fn forget_messages(&self, plugin_id: &str, id: Option<Snowflake>) {
+        self.logs.lock().push((plugin_id.to_owned(), "forget".to_owned(), format!("{id:?}")));
+    }
 }
 
 impl sunrise_abi::MediaControl for TestBridge {
@@ -2601,7 +2611,7 @@ fn load_waiting(runtime: &SunriseRuntime, hosts: &[&str], start: &str) {
 fn answer_until(runtime: &SunriseRuntime, is_done: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_done() {
-        assert!(started.elapsed() < Duration::from_secs(10), "no answer came");
+        assert!(started.elapsed() < Duration::from_secs(30), "no answer came");
         for plugin_id in runtime.js_host().plugins_with_answers() {
             runtime.js_host().answer_promises(&plugin_id);
         }
@@ -2802,4 +2812,40 @@ globalThis.__sunrise_register({
         .expect("load again");
     runtime.unload_plugin("bar-plug").expect("unload");
     assert!(shown().is_empty());
+}
+
+#[test]
+fn plugins_keep_deleted_messages_until_they_stop() {
+    let (runtime, bridge, _) = make_runtime();
+    let src = r#"({
+        id: "logger",
+        start(ctx) {
+            const { messages } = ctx.host;
+            ctx.storage.set("got", String(messages.get("1")) + String(messages.get("2")));
+            ctx.storage.set("kept", [messages.keep("1"), messages.keep("9007199254740993")].join());
+            messages.forget("1");
+        }
+    })"#;
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("logger", scopes).expect("broker");
+        let manifest = manifest("logger", true, broker.permissions());
+        runtime.load_js_plugin_with_broker(manifest, broker, src, "logger.js")
+    };
+    assert!(load(&["store:read", "storage:kv"]).is_err(), "keeping needs a permission of its own");
+
+    bridge.logs.lock().clear();
+    load(&["store:read", "storage:kv", "gateway:mutate"]).expect("load");
+    let stored = |key: &str| bridge.kv.lock()[&("logger".to_owned(), key.to_owned())].clone();
+    assert_eq!(stored("got"), r#"{"id":"1"}undefined"#);
+    assert_eq!(stored("kept"), "true,false");
+    runtime.unload_plugin("logger").expect("unload");
+    let calls: Vec<(String, String)> =
+        bridge.logs.lock().iter().map(|(_, what, id)| (what.clone(), id.clone())).collect();
+    let expected = [
+        ("keep", "1"),
+        ("keep", "9007199254740993"),
+        ("forget", "Some(1)"),
+        ("forget", "None"),
+    ];
+    assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }

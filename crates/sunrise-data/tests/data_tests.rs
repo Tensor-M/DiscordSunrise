@@ -1590,6 +1590,26 @@ fn loaded_messages_fill_the_store_without_undoing_what_the_gateway_said() {
 }
 
 #[test]
+fn the_store_knows_what_is_between_two_messages_and_can_forget_one() {
+    let store = ShadowStore::new();
+    for id in [10, 20, 30] {
+        store.ingest_loaded_message(&loaded_message(id, "hi", None));
+    }
+    assert!(store.has_message_between(400, 10, 30));
+    assert!(!store.has_message_between(400, 10, 20));
+    assert!(!store.has_message_between(401, 0, u64::MAX));
+    store.ingest_event("MESSAGE_DELETE", r#"{"id":"20","channel_id":"400"}"#).unwrap();
+    assert!(!store.has_message_between(400, 10, 30));
+
+    let update = r#"{"id":"30","channel_id":"400","content":"changed"}"#;
+    store.ingest_event("MESSAGE_UPDATE", update).unwrap();
+    assert_eq!(store.get_message_edits(30).len(), 1);
+    store.forget_message(30);
+    assert!(store.message_json(30).is_none());
+    assert!(store.get_message_edits(30).is_empty());
+}
+
+#[test]
 fn the_store_lets_go_of_the_oldest_messages_when_they_get_too_many_or_too_big() {
     let store = ShadowStore::with_message_capacity(2);
     for id in 1..=3 {

@@ -30,6 +30,46 @@ pub(super) fn add_to<'js>(
         .map_err(make_err)?;
 
     let st = state.clone();
+    let get = move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<Option<String>> {
+        st.broker
+            .require(PluginPermission::STORE_READ, "messages.get")
+            .map_err(|e| throw_js(&ctx, e))?;
+        let id = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+        Ok(st.bridge.loaded_message(id).map(|json| json.to_string()))
+    };
+    messages
+        .set("get", Function::new(ctx.clone(), get).map_err(make_err)?)
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    let keep = move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<bool> {
+        st.broker
+            .require(PluginPermission::GATEWAY_MUTATE, "messages.keep")
+            .map_err(|e| throw_js(&ctx, e))?;
+        let id = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
+        Ok(st.bridge.keep_message(&st.plugin_id, id))
+    };
+    messages
+        .set("keep", Function::new(ctx.clone(), keep).map_err(make_err)?)
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    let forget = move |ctx: Ctx<'js>, id: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+        st.broker
+            .require(PluginPermission::GATEWAY_MUTATE, "messages.forget")
+            .map_err(|e| throw_js(&ctx, e))?;
+        let id = opt_null_string(id)?
+            .map(|id| parse_snowflake(&id))
+            .transpose()
+            .map_err(|e| throw_js(&ctx, e))?;
+        st.bridge.forget_messages(&st.plugin_id, id);
+        Ok(())
+    };
+    messages
+        .set("forget", Function::new(ctx.clone(), forget).map_err(make_err)?)
+        .map_err(make_err)?;
+
+    let st = state.clone();
     let on_loaded = move |ctx: Ctx<'js>, callback: Function<'js>| -> rquickjs::Result<u32> {
         st.broker
             .require(PluginPermission::STORE_READ, "messages.onLoaded")
