@@ -413,3 +413,46 @@ fn functions_sending(pe: &PeImage, number: u64) -> FxHashSet<u32> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_abi::{
+        OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_APP_PENDING_UPDATES,
+        RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE, RVA_FIRST_ACCOUNT,
+    };
+
+    #[test]
+    fn a_single_missing_place_turns_all_of_it_off() {
+        let mut table = LocatorTable::default();
+        let account = [
+            RVA_ACCOUNTS,
+            RVA_FIRST_ACCOUNT,
+            RVA_ACCOUNT_GENERATION,
+            RVA_APP_FINISH_UPDATE,
+            RVA_APP_BORROW_DROP,
+        ];
+        for key in RVA_KEYS.into_iter().chain(account) {
+            table.rvas.insert(key.to_owned(), 0x1000);
+        }
+        for key in [
+            OFF_ACCOUNT_CLIENT,
+            OFF_ACCOUNT_COUNT,
+            OFF_ACCOUNT_ID,
+            OFF_APP_PENDING_UPDATES,
+        ] {
+            table.struct_offsets.insert(key.to_owned(), 8);
+        }
+        table.globals.insert(GLOBAL_VOLUME_SLIDERS.to_owned(), 0x1000);
+
+        let caps = |table: &LocatorTable| resolved_caps(table, SunriseCaps::INVALIDATOR_PACING);
+        assert_eq!(caps(&table), SunriseCaps::VOICE_VOLUME);
+        for key in RVA_KEYS {
+            let mut table = table.clone();
+            table.rvas.remove(key);
+            assert_eq!(caps(&table), SunriseCaps::empty(), "{key}");
+        }
+        table.globals.clear();
+        assert_eq!(caps(&table), SunriseCaps::empty());
+    }
+}

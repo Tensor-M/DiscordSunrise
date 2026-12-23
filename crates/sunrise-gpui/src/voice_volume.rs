@@ -32,12 +32,15 @@ const MAX_RETRIES: u32 = 100;
 /// A plugin has 50 ms for everything it does at once.
 const LONGEST_READ: Duration = Duration::from_millis(40);
 
-/// The volumes that Discord saves for somebody who is louder than 200%. No slider of Discord's
-/// ends on one of these: its 200% is 199.53. The two differ because the media process only gets
-/// told whose volume it is, not whether it is that of the stream.
-const SAVED_FOR_PERSON: f32 = 200.0;
+/// The volumes that Discord saves for somebody who is louder than 200%. Only these are boosted,
+/// and nothing else comes up with them: 200% on Discord's sliders is 199.53, and other programs
+/// save 200. The two differ because the media process only gets told whose volume it is, not
+/// whether it is that of the stream.
+const SAVED_FOR_PERSON: f32 = 199.9;
 const SAVED_FOR_STREAM: f32 = 199.8;
-const SAVED_TOLERANCE: f32 = 0.05;
+const SAVED_TOLERANCE: f32 = 0.02;
+/// Discord saves nothing higher.
+const HIGHEST_SAVED: f32 = 200.0;
 
 type FnGet = unsafe extern "C" fn(client: *const usize, user_id: u64) -> f32;
 type FnSet = unsafe extern "C" fn(client: *const usize, commit: u8, user_id: u64, volume: f32);
@@ -334,7 +337,7 @@ impl State {
         };
         let user_id = user_of(source);
         let percent = (percent_of(volume) * 100.0).round() / 100.0;
-        if volume <= SAVED_FOR_PERSON || !is_boost(percent, max) {
+        if volume <= HIGHEST_SAVED || !is_boost(percent, max) {
             let was_boosted = self.boosts_of(source).remove(&user_id).is_some();
             return (volume, was_boosted);
         }
@@ -837,7 +840,7 @@ mod tests {
     #[test]
     fn discord_saves_at_most_200_and_the_slider_shows_the_rest() {
         let mut state = state(300.0);
-        for (source, saved) in [(PERSON, 200.0), (STREAM, 199.8)] {
+        for (source, saved) in [(PERSON, 199.9), (STREAM, 199.8)] {
             assert_eq!(state.change(source, volume_of(300.0)), (saved, true));
             assert_eq!(state.change(source, volume_of(300.0)), (saved, false), "nothing new");
             assert!(is_close(state.shown(source, saved), volume_of(300.0)));
@@ -873,14 +876,14 @@ mod tests {
     fn only_the_volume_saved_for_a_boost_is_boosted() {
         let mut state = state(400.0);
         state.change(PERSON, volume_of(400.0));
-        assert!(is_close(state.gain(ID, 200.0) * 200.0, volume_of(400.0)));
-        for volume in [0.0, 18.0, 100.0, SLIDER_200, SAVED_FOR_STREAM, f32::NAN] {
+        assert!(is_close(state.gain(ID, 199.9) * 199.9, volume_of(400.0)));
+        for volume in [0.0, 18.0, 100.0, SLIDER_200, HIGHEST_SAVED, SAVED_FOR_STREAM, f32::NAN] {
             assert_eq!(state.gain(ID, volume), 1.0, "{volume}");
         }
-        assert_eq!(state.gain(ID + 1, 200.0), 1.0, "somebody else");
+        assert_eq!(state.gain(ID + 1, 199.9), 1.0, "somebody else");
         state.limit = None;
-        assert_eq!(state.gain(ID, 200.0), 1.0);
-        assert_eq!(state.shown(PERSON, 200.0), 200.0);
+        assert_eq!(state.gain(ID, 199.9), 1.0);
+        assert_eq!(state.shown(PERSON, 199.9), 199.9);
     }
 
     #[test]
@@ -890,7 +893,7 @@ mod tests {
         if let Some(limit) = &mut state.limit {
             limit.max = 250.0;
         }
-        assert!(is_close(state.shown(PERSON, 200.0), volume_of(250.0)));
+        assert!(is_close(state.shown(PERSON, 199.9), volume_of(250.0)));
         assert_eq!(state.boosts.people[&ID], 400.0, "for when the limit goes up again");
     }
 
@@ -1087,7 +1090,7 @@ mod tests {
         restore_limit(newer, None);
         assert_eq!(*MAX.lock(), 200.0);
         let off = without_a_loud_moment("turned off", || send_saved(*SAVED.lock()));
-        assert!(is_close(off, 2.0));
+        assert!(is_close(off, 1.999), "200%");
         assert!(CALLS.lock().0.is_empty());
     }
 

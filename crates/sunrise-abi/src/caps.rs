@@ -44,6 +44,7 @@ bitflags! {
         const TITLE_BAR_UPDATE    = 1 << 41;
         const CHAT_REPLY          = 1 << 42;
         const SHOW_ACTIVITY       = 1 << 45;
+        const NODE_RENDER         = 1 << 49;
         const VOICE_VOLUME        = 1 << 47;
     }
 }
@@ -96,6 +97,7 @@ impl SunriseCaps {
             | Self::TITLE_BAR_UPDATE
             | Self::CHAT_REPLY
             | Self::SHOW_ACTIVITY
+            | Self::NODE_RENDER
             | Self::VOICE_VOLUME
     }
 
