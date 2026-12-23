@@ -3,6 +3,7 @@ import { createMockDecorate } from "./mock-api/decorate.ts";
 import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
 import { createMockOutgoing } from "./mock-api/outgoing.ts";
+import { createMockPresences } from "./mock-api/presences.ts";
 import { createMockTimers } from "./mock-api/timers.ts";
 import { createMockTitleBar } from "./mock-api/title-bar.ts";
 import { createMockVoice } from "./mock-api/voice.ts";
@@ -12,6 +13,7 @@ import {
   type CommandDef,
   type CommandInvocation,
   type CommandResult,
+  type FetchResponse,
   type GatewayEvent,
   type GuildRecord,
   type KeybindDef,
@@ -105,7 +107,8 @@ export interface MockHostState {
   logs: { level: string; message: string }[];
 
   restResponder?: (req: RestRequest) => RestResponse;
-  fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
+  /** Can also throw, like a request that fails. */
+  fetchResponder?: (url: string, options: any) => FetchResponse | Promise<FetchResponse>;
 }
 
 const ALL_PERMISSIONS = [
@@ -230,6 +233,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     logs: [],
   };
 
+  const presences = createMockPresences(state.presences, (handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const raw: RawSunriseHost = {
     pluginId,
     capabilities: () => permissions,
@@ -274,15 +278,16 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         return JSON.stringify(resp);
       },
     },
-    fetch(url, optionsJson) {
+    async fetch(url, optionsJson) {
       const options = optionsJson ? JSON.parse(optionsJson) : undefined;
       state.fetchCalls.push({ url, options });
       const resp = state.fetchResponder
-        ? state.fetchResponder(url, options)
+        ? await state.fetchResponder(url, options)
         : { status: 200, headers: {}, body: "{}" };
       return JSON.stringify(resp);
     },
     store: {
+      ...presences.raw,
       currentUserId: () => state.currentUserId,
       getUser: (id) => {
         const r = state.users.get(id);
@@ -584,6 +589,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     loaded,
     media,
     outgoing,
+    presences,
     timers,
     titleBar,
     voice,

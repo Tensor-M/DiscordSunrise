@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 19;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 20;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
 pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
 
 pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
+pub const RVA_GATEWAY_READY: &str = "gateway_ready";
+pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
@@ -156,6 +158,9 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
+pub const RVA_EDIT_SAVE: &str = "edit_save";
+pub const RVA_EDIT_PLAN: &str = "edit_plan";
+pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
 pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
@@ -173,6 +178,9 @@ pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
 pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
+pub const RVA_NODE_OWN: &str = "node_own";
+pub const RVA_PROFILE_NAME: &str = "profile_name";
+pub const RVA_PROFILE_NAME_OTHER: &str = "profile_name_other";
 pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
 pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
 pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
@@ -213,6 +221,7 @@ pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
@@ -234,6 +243,10 @@ pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
 pub const OFF_NODE_STYLE: &str = "node_style";
+pub const OFF_NODE_ROLE: &str = "node_role";
+/// Not a place but the role that the name of a person has.
+pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
+pub const OFF_PROFILE_USER: &str = "profile_user";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -251,6 +264,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC,
     RVA_GATEWAY_DISPATCH_SINGLE,
+    RVA_GATEWAY_READY,
+    RVA_GATEWAY_READY_SUPPLEMENTAL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_HTTP_CLIENT_POLL,
@@ -379,6 +394,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
+    RVA_EDIT_SAVE,
+    RVA_EDIT_PLAN,
+    RVA_EDIT_HAS_BLANK,
     RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
@@ -396,6 +414,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
     RVA_NODE_OWN_STYLE,
+    RVA_NODE_OWN,
+    RVA_PROFILE_NAME,
+    RVA_PROFILE_NAME_OTHER,
     RVA_ACCOUNT_BY_ID,
     RVA_VOLUME_GET_PERSON,
     RVA_VOLUME_GET_STREAM,
@@ -451,6 +472,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,
     OFF_ITEM_MESSAGE,
@@ -472,6 +494,9 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
     OFF_NODE_STYLE,
+    OFF_NODE_ROLE,
+    OFF_NODE_ROLE_OF_NAMES,
+    OFF_PROFILE_USER,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

@@ -43,11 +43,13 @@ bitflags! {
         const COMMAND_LIST        = 1 << 40;
         const TITLE_BAR_UPDATE    = 1 << 41;
         const CHAT_REPLY          = 1 << 42;
+        const CHAT_EDITS          = 1 << 44;
         const SHOW_ACTIVITY       = 1 << 45;
         const MARK_READ           = 1 << 46;
         const LOADED_MESSAGES     = 1 << 48;
         const NODE_RENDER         = 1 << 49;
         const VOICE_VOLUME        = 1 << 47;
+        const GATEWAY_LOGIN       = 1 << 50;
     }
 }
 
@@ -98,11 +100,13 @@ impl SunriseCaps {
             | Self::COMMAND_LIST
             | Self::TITLE_BAR_UPDATE
             | Self::CHAT_REPLY
+            | Self::CHAT_EDITS
             | Self::SHOW_ACTIVITY
             | Self::MARK_READ
             | Self::LOADED_MESSAGES
             | Self::NODE_RENDER
             | Self::VOICE_VOLUME
+            | Self::GATEWAY_LOGIN
     }
 
     pub fn all_verified() -> Self {

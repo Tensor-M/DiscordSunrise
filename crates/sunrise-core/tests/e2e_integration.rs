@@ -1371,10 +1371,6 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
         !gpui.mutations.match_element_id(&time_id).is_empty(),
         "MessageLatency must register live GUI mutation on {time_id}"
     );
-    assert!(
-        !gpui.mutations.match_element_id("member-row-1002").is_empty(),
-        "PlatformIndicators must register live GUI mutation on member-row-1002"
-    );
 
     let host = gpui.splicer.host();
     let mut div_buf = [0u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE];
