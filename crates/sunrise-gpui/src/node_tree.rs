@@ -291,6 +291,8 @@ pub(crate) struct NodePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum HostId {
     Rule(u32),
+    /// Shows how wide the node is that a rule adds to.
+    Ruler(u32),
     Decoration(u32),
 }
 
@@ -301,11 +303,13 @@ pub(crate) struct HostName {
 
 impl HostId {
     const RULE: u8 = b'r';
+    const RULER: u8 = b'w';
     const DECORATION: u8 = b'd';
 
     pub fn name(self) -> HostName {
         let (kind, number) = match self {
             Self::Rule(number) => (Self::RULE, number),
+            Self::Ruler(number) => (Self::RULER, number),
             Self::Decoration(number) => (Self::DECORATION, number),
         };
         let mut text = [0; 24];
@@ -333,6 +337,7 @@ impl HostId {
         let number = rest.get(1..)?.parse().ok()?;
         match rest.as_bytes()[0] {
             Self::RULE => Some(Self::Rule(number)),
+            Self::RULER => Some(Self::Ruler(number)),
             Self::DECORATION => Some(Self::Decoration(number)),
             _ => None,
         }

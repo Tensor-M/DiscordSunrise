@@ -267,6 +267,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "## Features",
       "- A button next to mute, deafen and the settings turns **Share my activity** on or off, the same switch as in Discord's settings.",
       "- The icon shows whether others see your activity, also after you change it in Discord's settings or on another device.",
+      "- The button hides while the panel is too narrow for your name.",
       "",
       "> The setting belongs to your account, so it changes on all your devices. While you are invisible, Discord hides your activity anyway. The button works while one account is open.",
       "",

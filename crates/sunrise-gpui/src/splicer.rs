@@ -9,7 +9,7 @@ use sunrise_abi::{
     JustifyValue, LengthValue, LocatorTable, NodeId, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE,
     OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
-    RVA_DIV_SET_TOOLTIP, RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT,
+    RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT,
     RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, StyleProps,
     SunriseCaps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
@@ -474,8 +474,6 @@ pub type FnManaRadio = unsafe extern "C" fn(
     *mut c_void,
 ) -> *mut PhoenixAnyElement;
 pub type FnAnyElementDrop = unsafe extern "C" fn(*mut PhoenixAnyElement, usize);
-pub type FnDivSetTooltip =
-    unsafe extern "C" fn(*mut u8, *mut u8, *const PhoenixSharedString24) -> *mut u8;
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
@@ -520,7 +518,6 @@ const _: () = assert!(std::mem::size_of::<ManaRadioDesc88>() == 0x58);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TierAComponentFns {
-    pub div_set_tooltip: Option<FnDivSetTooltip>,
     pub any_element_drop: Option<FnAnyElementDrop>,
     pub mana_switch: Option<FnManaSwitch>,
     pub mana_checkbox: Option<FnManaCheckbox>,
@@ -809,7 +806,6 @@ impl LivePhoenixHostOps {
             .unwrap_or(0);
 
         let tier_a = TierAComponentFns {
-            div_set_tooltip: resolve_tier_a_fn(module_base, locators, RVA_DIV_SET_TOOLTIP),
             any_element_drop: resolve_tier_a_fn(module_base, locators, RVA_ANY_ELEMENT_DROP),
             mana_switch: resolve_tier_a_fn(module_base, locators, RVA_MANA_SWITCH),
             mana_checkbox: resolve_tier_a_fn(module_base, locators, RVA_MANA_CHECKBOX),
@@ -905,10 +901,6 @@ impl LivePhoenixHostOps {
             if let Some(f) = self.native_components.gpui_svg_into_any {
                 self.native_components.gpui_svg_into_any =
                     Some(std::mem::transmute::<usize, FnGpuiSvgIntoAny>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.div_set_tooltip {
-                self.tier_a.div_set_tooltip =
-                    Some(std::mem::transmute::<usize, FnDivSetTooltip>(wrap(f as usize)));
             }
             if let Some(f) = self.tier_a.any_element_drop {
                 self.tier_a.any_element_drop =
@@ -1124,16 +1116,8 @@ impl PhoenixHostOps for LivePhoenixHostOps {
     }
 
     fn gpui_div_set_tooltip(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(set_tooltip) = self.tier_a.div_set_tooltip {
-            let ss = make_counted_shared_string_24(text);
-            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
-            unsafe {
-                set_tooltip(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss);
-            }
-            *div_buf = out_div;
+        if !text.is_empty() {
+            crate::tooltip::add_tooltip(self, div_buf, text);
         }
     }
 

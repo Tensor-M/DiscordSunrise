@@ -1026,6 +1026,7 @@ pub fn resolve_binary_with_report(
     }
 
     account_actions::add_account_locators(&pe, &mut table);
+    crate::tooltip::add_locators(&pe, &mut table);
     read_all::add_read_all_locators(&pe, &mut table);
 
     insert_node_render(&pe, &mut table);

@@ -8,8 +8,8 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 use sunrise_abi::{
-    AlignValue, ColorValue, Edges, JustifyValue, LengthValue, OverflowValue, PositionValue,
-    ShadowSpec, SunriseCaps,
+    AlignValue, ColorValue, Edges, HoverMotion, JustifyValue, LengthValue, OverflowValue,
+    PositionValue, ShadowSpec, SunriseCaps,
 };
 
 use super::{
@@ -17,9 +17,10 @@ use super::{
     UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
-    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWITCH_TIMING,
-    global_motion_engine, preset_timing,
+    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWING_TIMING, SWITCH_TIMING,
+    global_motion_engine, preset_timing, swing_angle_deg,
 };
+use crate::assets::{quantize_svg_angle_deg, resolve_rotated_svg_asset};
 use crate::error::GpuiError;
 use crate::interaction::{
     InteractiveTargetSpec, PaintLayer, hovered_element_id, mark_pointer_sensitive, pressed_look,
@@ -46,6 +47,7 @@ const RADIO_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
 };
 const PROGRESS_TIMING: PhoenixTimingSpec =
     PhoenixTimingSpec::both_ways(200.0, MotionCurve::EaseOut);
+const SWING_BACK_MS: f32 = 80.0;
 
 const SWITCH_SIZE: (f32, f32) = (48.0, 24.0);
 const SLIDER_HEIGHT: f32 = 24.0;
@@ -98,6 +100,8 @@ struct Scope {
     /// Something further out changes its look when the pointer is on this element.
     inside_hover_style: bool,
     text_color: Option<Rgba>,
+    /// For icons that move: whether the pointer is on the button around them, and their colour.
+    button: Option<(bool, Option<Rgba>)>,
     /// The closest element around it that crops what does not fit.
     clip: Option<Rc<str>>,
 }
@@ -130,6 +134,7 @@ impl Resolver<'_> {
                 || node.style.hover.is_some()
                 || node.style.pressed.is_some(),
             text_color: outer.text_color,
+            button: outer.button,
             clip: outer.clip.clone(),
         };
         self.register(&node, &scope);
@@ -199,6 +204,11 @@ impl Resolver<'_> {
             other => node.content = other,
         }
 
+        if let Some(hover) = &node.style.hover {
+            let rest = self.color(node.style.visual.text_color.as_ref()).or(scope.text_color);
+            let over = self.color(hover.visual.text_color.as_ref()).or(rest);
+            scope.button = Some((pointer.is_over, if pointer.is_over { over } else { rest }));
+        }
         self.blend_pointer_styles(&mut node.style, pointer, scope.text_color);
         if node.disabled && !outer.disabled {
             let opacity = node.style.visual.opacity.unwrap_or(1.0);
@@ -206,6 +216,18 @@ impl Resolver<'_> {
         }
         if let Some(rgba) = self.color(node.style.visual.text_color.as_ref()) {
             scope.text_color = Some(rgba);
+        }
+        if let UiContent::Svg {
+            path,
+            color,
+            hover_motion: Some(HoverMotion::Swing),
+            ..
+        } = &mut node.content
+        {
+            let (is_over, button_color) = scope.button.unwrap_or_default();
+            *path = resolve_rotated_svg_asset(path, self.swing(&node.id, is_over));
+            // Discord's icons change their colour at once, only the background fades.
+            *color = color.take().or(button_color.map(solid));
         }
         if let UiContent::Svg { color, .. } = &mut node.content {
             if color.is_none() {
@@ -220,6 +242,19 @@ impl Resolver<'_> {
             .map(|child| self.resolve(child, scope.clone()))
             .collect();
         node
+    }
+
+    /// Once each time the pointer gets on the button. If it leaves early, the icon goes back.
+    fn swing(&self, id: &str, is_over: bool) -> i16 {
+        let mut engine = global_motion_engine().lock();
+        let (angle, back) = if is_over {
+            let progress = engine.enter(&format!("swing:{id}"), SWING_TIMING);
+            (swing_angle_deg(progress), 0.0)
+        } else {
+            (0.0, SWING_BACK_MS)
+        };
+        let timing = PhoenixTimingSpec::both_ways(back, MotionCurve::EaseOut);
+        quantize_svg_angle_deg(engine.drive(&format!("angle:{id}"), angle, timing))
     }
 
     fn register(&self, node: &RetainedNode, scope: &Scope) {
@@ -1057,7 +1092,9 @@ impl Emitter<'_> {
                     div.push_child(child)?;
                 }
             }
-            UiContent::Svg { path, size, color } => {
+            UiContent::Svg {
+                path, size, color, ..
+            } => {
                 let rgba = color
                     .as_ref()
                     .and_then(|c| self.tokens.resolve_color(c))

@@ -197,6 +197,19 @@ pub struct StyleProps {
     pub focus: Option<Box<StyleProps>>,
     #[serde(default)]
     pub motion: Option<MotionPreset>,
+    /// On what a plugin adds: not shown while the element it is added to is narrower than this.
+    #[serde(default)]
+    pub hide_below: Option<f32>,
+    /// On an icon: how it moves when the pointer gets on the button around it.
+    #[serde(default)]
+    pub hover_motion: Option<HoverMotion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoverMotion {
+    /// Tips to one side, then to the other, and settles.
+    Swing,
 }
 
 /// A time that changes by itself: it showed `from_ms` at `at_ms` and moves on from there.

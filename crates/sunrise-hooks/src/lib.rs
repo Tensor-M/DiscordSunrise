@@ -20,6 +20,7 @@ mod share_activity;
 pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
+mod tooltip;
 pub mod veh;
 
 pub use actions::{

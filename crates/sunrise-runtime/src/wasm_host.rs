@@ -1627,6 +1627,8 @@ fn convert_wit_style(s: sunrise::plugin::types::StyleProps) -> StyleProps {
         hover: None,
         focus: None,
         motion: s.motion.map(convert_wit_motion),
+        hide_below: None,
+        hover_motion: None,
     }
 }
 

@@ -355,6 +355,16 @@ pub const LAYER_SLIDE_TIMING: PhoenixTimingSpec =
 /// Select lists and menus.
 pub const MENU_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(100.0, MotionCurve::Ease);
 
+/// How long an icon swings once the pointer gets on it, like Discord's microphone.
+pub const SWING_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(520.0, MotionCurve::Linear);
+const SWING_DEG: f32 = 9.6;
+
+/// The angle of an icon that has done this much of its swing, 0 to 1.
+pub fn swing_angle_deg(progress: f32) -> f32 {
+    let u = progress.clamp(0.0, 1.0);
+    -SWING_DEG * (u * std::f32::consts::TAU).sin() * (1.0 - u * u)
+}
+
 pub fn preset_timing(preset: &MotionPreset) -> PhoenixTimingSpec {
     match preset {
         MotionPreset::Switch => SWITCH_TIMING,

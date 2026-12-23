@@ -66,6 +66,9 @@ use sunrise_abi::{
     RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD, RVA_SET_USER_SETTING,
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
+use sunrise_abi::{
+    OFF_CLICKABLE_DIV, RVA_CLICKABLE_NEW, RVA_CLICKABLE_TOOLTIP, RVA_TOOLTIP_INTO_ANY,
+};
 use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::core::GUID;
@@ -241,6 +244,9 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_USER_SETTINGS_DROP, 0x000040ff),
         (RVA_SET_USER_SETTING, 0x0c9d7bc0),
         (RVA_APPLY_USER_SETTINGS, 0x0cd9e550),
+        (RVA_CLICKABLE_NEW, 0x09c73d52),
+        (RVA_CLICKABLE_TOOLTIP, 0x0e79d831),
+        (RVA_TOOLTIP_INTO_ANY, 0x0ab37d00),
         (RVA_SERVERS_UNREAD, 0x07994650),
         (RVA_MARK_SERVERS_READ, 0x079942e2),
         (RVA_MARK_CHANNELS_READ, 0x03c5e2a0),
@@ -321,6 +327,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ACCOUNT_ID, 0x30),
         (OFF_USER_SETTINGS, 0x6808),
         (OFF_USER_SETTINGS_LOADED, 0x851e),
+        (OFF_CLICKABLE_DIV, 464),
         (OFF_MARK_CHANNELS_STATE, 0x1c0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
