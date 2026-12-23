@@ -1,7 +1,8 @@
 export const REPOSITORY_URL = "https://github.com/Tensor-M/DiscordSunrise";
 
-/** Set this to the installer's address once there is a release. The Install page then offers it instead of the build steps. */
-export const DOWNLOAD_URL: string | null = null;
+/** Without it, the Install page shows the build steps instead. */
+export const DOWNLOAD_URL: string | null =
+  "https://github.com/Tensor-M/DiscordSunrise/releases/latest/download/sunrise.exe";
 
 export const NAV_LINKS = [
   { href: "/plugins", label: "Plugins" },

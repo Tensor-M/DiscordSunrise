@@ -5,7 +5,11 @@ Adds a plugin Marketplace to Discord Phoenix, Discord's native app for Windows.
 **[getsunrise.dev](https://getsunrise.dev)**
 
 > [!WARNING]
-> Sunrise is in early development. Expect bugs, and there is no download yet. Discord does not allow client mods, so don't use it on an account you can't lose.
+> Sunrise is in early development, so expect bugs. Discord does not allow client mods, so don't use it on an account you can't lose.
+
+## Install
+
+Download [sunrise.exe](https://github.com/Tensor-M/DiscordSunrise/releases/latest/download/sunrise.exe), open it and press **Install**. It is not code-signed yet, so Windows may ask you to confirm first.
 
 ## Build
 
@@ -18,7 +22,7 @@ $env:SUNRISE_CORE_DLL = "target\release\sunrise_core.dll"
 cargo build --release --workspace --features sunrise-runtime/ts-strip
 ```
 
-Then open `target\release\sunrise.exe` and press **Install**.
+The app is `target\release\sunrise.exe`.
 
 ## More
 

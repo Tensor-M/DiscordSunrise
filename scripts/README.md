@@ -26,5 +26,3 @@ bun scripts/release.ts --key <key file> --draft
 ```
 
 This uploads `sunrise.exe` and `update.json` as a draft release. Everyone gets the update once you publish it.
-
-After the first release, set `DOWNLOAD_URL` in `website/src/site.ts` to `https://github.com/Tensor-M/DiscordSunrise/releases/latest/download/sunrise.exe`.
