@@ -13,7 +13,10 @@
   (data (i32.const 296) "twice")
   (data (i32.const 304) "GET")
   (data (i32.const 312) "/users/@me")
+  (data (i32.const 328) "rest:send")
+  (data (i32.const 344) "\48\01\00\00\09\00\00\00")
   (data (i32.const 704) "\00\01\00\00\04\00\00\00")
+  (data (i32.const 736) "\58\01\00\00\01\00\00\00")
 
   (func $ask
     (call $send_rest

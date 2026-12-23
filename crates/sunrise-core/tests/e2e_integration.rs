@@ -141,7 +141,7 @@ fn build_full_session(
         wasm_path.display()
     );
     let wasm_id = session
-        .load_wasm_plugin("code-highlight", &["ui:slots"], &wasm_path)
+        .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load code-highlight wasm plugin");
     assert_eq!(wasm_id, "code-highlight");
     session
@@ -1948,7 +1948,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     let wasm_path = tmp.path().join("core_ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
     session
-        .load_wasm_plugin("core-ui", &["ui:slots"], &wasm_path)
+        .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load core wasm in session");
 
     let ev = UiEvent::Submit("s3cr3t".to_owned());
@@ -2511,6 +2511,121 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
     let drawer = session.bridge().gpui().drawer.lock();
     let entry = drawer.plugins.iter().find(|p| p.manifest.id == "code-highlight");
     assert!(!entry.expect("still listed").enabled);
+}
+
+fn build_echo_plugin(edit: impl Fn(&str) -> String) -> Vec<u8> {
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(repo_root().join("wit/sunrise-plugin.wit")).expect("wit");
+    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
+    let source = edit(include_str!("../../sunrise-runtime/tests/command_plugin.wat"));
+    let mut module = wat::parse_str(source).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+fn has_text(node: &sunrise_gpui::ui_kit::RetainedNode, text: &str) -> bool {
+    matches!(&node.content, sunrise_gpui::ui_kit::UiContent::Text(shown) if shown.contains(text))
+        || node.children.iter().any(|child| has_text(child, text))
+}
+
+#[test]
+fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::{
+        SunriseSettingsTab, build_settings_page, dispatch_native_settings_hit,
+        reset_settings_ui_state_for_tests, set_active_settings_tab,
+    };
+
+    let asks_for_nothing = build_echo_plugin(|source| {
+        source.replace(r#""\58\01\00\00\01\00\00\00""#, r#""\58\01\00\00\00\00\00\00""#)
+    });
+    let sends = build_echo_plugin(str::to_owned);
+    let asks_for = |scope: &str| {
+        build_echo_plugin(|source| {
+            let len = format!(r"\48\01\00\00\{:02x}\00\00\00", scope.len());
+            source.replace("rest:send", scope).replace(r"\48\01\00\00\09\00\00\00", &len)
+        })
+    };
+    let writes = asks_for("rest:write");
+    let has_typo = asks_for("rest:sent");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wasm_dir = tmp.path().join("wasm");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    let transport = Arc::new(RecordingRestTransport::default());
+    let start = || {
+        let session = build_default_session(tmp.path(), Some(transport.clone()), false, None);
+        session.install_global_ui_callbacks();
+        reset_settings_ui_state_for_tests();
+        set_active_settings_tab(SunriseSettingsTab::Plugins);
+        session
+    };
+    let load = |session: &SunriseCoreSession, plugin: &[u8]| {
+        std::fs::write(wasm_dir.join("echo.wasm"), plugin).unwrap();
+        session.load_wasm_plugins_from_dir(&wasm_dir).expect("load")
+    };
+    let click = |session: &SunriseCoreSession| {
+        assert!(dispatch_native_settings_hit("sunrise-plugin-toggle-echo"));
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    };
+    let shows = |text: &str| has_text(&build_settings_page(), text);
+    let has_sent = |session: &SunriseCoreSession| {
+        transport.requests.lock().clear();
+        let result = session.execute_command("/echo times:Twice", Some(15), Some(1)).expect("run");
+        let requests = transport.requests.lock();
+        assert!(requests.iter().all(|request| request.path == "/users/@me"));
+        result.map(|_| requests.len())
+    };
+    let notices = |session: &SunriseCoreSession| {
+        let notices = session.bridge().notices();
+        notices.iter().filter(|notice| notice.plugin_id == "echo").count()
+    };
+    let public = "Load public things from Discord";
+    let write = "Send requests to Discord without your login";
+
+    let session = start();
+    load(&session, &asks_for_nothing);
+    assert_eq!(has_sent(&session), Some(0), "it did not ask");
+    assert!(!shows(public));
+
+    assert_eq!(load(&session, &sends), ["echo"]);
+    assert_eq!(has_sent(&session), None, "nobody allowed it");
+    assert!(shows(public) && !shows(write));
+    assert!(shows("echo"), "it has no name, so its id has to do");
+    assert_eq!(notices(&session), 1);
+    load(&session, &sends);
+    assert_eq!(notices(&session), 1, "once is enough");
+    session.queue_drawer_command(sunrise_gpui::drawer::DrawerCommand::TogglePlugin {
+        plugin_id: "echo".to_owned(),
+        enabled: true,
+    });
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    assert_eq!(has_sent(&session), None, "the drawer does not say what it asks for");
+
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1));
+    assert!(!shows(public));
+    click(&session);
+    assert_eq!(has_sent(&session), None);
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1), "it was allowed before");
+    drop(session);
+
+    let session = start();
+    load(&session, &sends);
+    assert_eq!(has_sent(&session), Some(1), "it was allowed before the restart");
+    load(&session, &writes);
+    assert_eq!(has_sent(&session), None, "it asks for more now");
+    assert!(shows(write) && !shows(public));
+    click(&session);
+    assert_eq!(has_sent(&session), Some(1));
+
+    assert!(load(&session, &has_typo).is_empty());
+    load(&session, &sends);
+    assert_eq!(has_sent(&session), None, "whoever puts it back has to allow it again");
 }
 
 #[test]
