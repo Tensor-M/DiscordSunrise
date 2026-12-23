@@ -5,7 +5,7 @@
     {
       "id": "silent-typing",
       "name": "SilentTyping",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -22,10 +22,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "d5689ac48ce8e4cdc6fdf6c99de25a4d2664c957c244d1cea07489e42ae21ce3",
+      "sha256": "03505ee82fc976840269897affbb506bc79d41ba33148b73483de41791b6c0c3",
       "source_path": "plugins/builtin/silent-typing.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/silent-typing/d5689ac48ce8e4cd.js",
+      "bundle_path_or_url": "packages/silent-typing/03505ee82fc97684.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     }
