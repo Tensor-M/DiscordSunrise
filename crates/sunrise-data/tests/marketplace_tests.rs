@@ -91,6 +91,7 @@ fn validation_and_search_helpers_work() {
     assert!(version_satisfies("0.2.0", "0.1.0"));
     assert!(version_satisfies("1.0.0", "1.0.0"));
     assert!(!version_satisfies("0.1.0", "0.2.0"));
+    assert_eq!(MarketplaceConfig::new(".").sunrise_version, env!("CARGO_PKG_VERSION"));
 
     assert!(sanitize_discord_invite("https://discord.gg/sunrise-plugins").is_ok());
     assert!(sanitize_discord_invite("https://discord.com/invite/abc123").is_ok());
