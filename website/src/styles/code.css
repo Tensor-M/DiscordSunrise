@@ -12,15 +12,16 @@
   --code-token-punctuation: #b3acca;
   --code-token-link: #a9d8f5;
 
+  display: grid;
   overflow-x: auto;
   padding: calc(1.25rem + var(--trimmed-space)) 1.5rem;
   border-radius: 1rem;
   font: 400 0.9rem/round(1.65em, 1px) var(--font-code);
-  text-box: trim-both cap alphabetic;
   tab-size: 2;
   scrollbar-color: #6d6788 transparent;
 }
 
 .shiki code {
   font: inherit;
+  text-box: trim-both cap alphabetic;
 }

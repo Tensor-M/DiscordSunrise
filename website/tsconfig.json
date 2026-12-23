@@ -1,11 +1,7 @@
 {
   "extends": "astro/tsconfigs/strict",
   "compilerOptions": {
-    "allowImportingTsExtensions": true,
-    "paths": {
-      "@sunrise/sdk": ["../plugins/sdk/index.ts"],
-      "@plugins/*": ["../plugins/builtin/*"]
-    }
+    "allowImportingTsExtensions": true
   },
   "include": [".astro/types.d.ts", "src"],
   "exclude": ["dist"]
