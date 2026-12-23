@@ -2,7 +2,7 @@ use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandOptionType, CommandResult, Snowflake,
+    CommandDef, CommandInvocation, CommandOption, CommandOptionType, CommandResult, Snowflake,
 };
 
 use crate::error::RuntimeError;
@@ -107,7 +107,7 @@ impl CommandRegistry {
         if !Self::is_slash_command(input) {
             return Ok(None);
         }
-        let Some((name, tokens)) = tokenize_slash_command(input) else {
+        let Some((name, _)) = tokenize_slash_command(input) else {
             return Ok(None);
         };
         let (def, handler) = {
@@ -117,7 +117,8 @@ impl CommandRegistry {
             };
             (entry.def.clone(), entry.handler.clone())
         };
-        let args = parse_command_args(&def, &tokens)?;
+        let options = input.trim().split_once(char::is_whitespace);
+        let args = parse_command_args(&def, options.map_or("", |(_, options)| options))?;
         let invocation = CommandInvocation {
             command_name: def.name,
             channel_id,
@@ -132,15 +133,26 @@ impl CommandRegistry {
 pub fn tokenize_slash_command(input: &str) -> Option<(String, Vec<String>)> {
     let trimmed = input.trim();
     let rest = trimmed.strip_prefix('/')?;
-    if rest.is_empty() {
+    let mut parts = split_words(rest);
+    if parts.is_empty() {
         return None;
     }
+    let cmd = parts.remove(0).to_ascii_lowercase();
+    if !cmd
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some((cmd, parts))
+}
+
+fn split_words(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
     let mut escaped = false;
-    let mut chars = rest.chars().peekable();
-    while let Some(ch) = chars.next() {
+    for ch in text.chars() {
         if escaped {
             current.push(ch);
             escaped = false;
@@ -165,44 +177,82 @@ pub fn tokenize_slash_command(input: &str) -> Option<(String, Vec<String>)> {
     if !current.is_empty() {
         parts.push(current);
     }
-    if parts.is_empty() {
-        return None;
+    parts
+}
+
+struct NamedOption<'a> {
+    option: &'a CommandOption,
+    start: usize,
+    value_start: usize,
+}
+
+fn find_named_options<'a>(def: &'a CommandDef, text: &str) -> Vec<NamedOption<'a>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let start = at;
+        if let Some(option) = def.options.iter().find(|option| is_named(&text[at..], &option.name)) {
+            at += option.name.len() + 1;
+            found.push(NamedOption {
+                option,
+                start,
+                value_start: at,
+            });
+        }
+        at += quoted_len(&text[at..]).unwrap_or(0);
+        at += text[at..].find(char::is_whitespace).unwrap_or(text.len() - at);
+        at = text.len() - text[at..].trim_start().len();
     }
-    let cmd = parts.remove(0).to_ascii_lowercase();
-    if !cmd
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return None;
-    }
-    Some((cmd, parts))
+    found
+}
+
+fn is_named(text: &str, name: &str) -> bool {
+    text.split_once(':')
+        .is_some_and(|(before, _)| before.eq_ignore_ascii_case(name))
+}
+
+fn quoted_len(text: &str) -> Option<usize> {
+    let quoted = text.strip_prefix('"')?;
+    let mut escaped = false;
+    let end = quoted.find(|ch| {
+        let is_end = ch == '"' && !escaped;
+        escaped = ch == '\\' && !escaped;
+        is_end
+    })?;
+    Some(end + 2)
 }
 
 fn parse_command_args(
     def: &CommandDef,
-    tokens: &[String],
+    text: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, RuntimeError> {
     let mut args = serde_json::Map::new();
     let mut positional_idx = 0usize;
-    let mut leftover_positional = Vec::new();
+    let named = find_named_options(def, text);
+    let named_start = named.first().map_or(text.len(), |first| first.start);
+    let mut leftover_positional = split_words(&text[..named_start]);
 
-    for token in tokens {
-        if let Some((key, value)) = token.split_once(':') {
-            let key_lower = key.to_ascii_lowercase();
-            if let Some(opt) = def
-                .options
-                .iter()
-                .find(|o| o.name.eq_ignore_ascii_case(&key_lower))
-            {
-                let parsed = parse_option_value(&opt.name, opt.option_type, value)?;
-                args.insert(opt.name.clone(), parsed);
-                continue;
-            }
+    for (idx, NamedOption { option, value_start, .. }) in named.iter().enumerate() {
+        let end = named.get(idx + 1).map_or(text.len(), |next| next.start);
+        let value = text[*value_start..end].trim();
+        if value.is_empty() {
+            continue;
         }
-        leftover_positional.push(token.as_str());
+        let is_quoted = quoted_len(value) == Some(value.len());
+        let value = match option.option_type {
+            CommandOptionType::String if !is_quoted => value.to_owned(),
+            _ => {
+                let mut words = split_words(value).into_iter();
+                let first = words.next().unwrap_or_default();
+                leftover_positional.extend(words);
+                first
+            }
+        };
+        let parsed = parse_option_value(&option.name, option.option_type, &value)?;
+        args.insert(option.name.clone(), parsed);
     }
 
-    for value in leftover_positional {
+    for value in &leftover_positional {
         while positional_idx < def.options.len()
             && args.contains_key(&def.options[positional_idx].name)
         {

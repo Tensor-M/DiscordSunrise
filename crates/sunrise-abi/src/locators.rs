@@ -133,6 +133,9 @@ pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
 pub const RVA_MESSAGE_ACTION: &str = "message_action";
 pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
+pub const RVA_TYPED_COMMAND: &str = "typed_command";
+pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
+pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -282,6 +285,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL,
     RVA_WINDOW_DISPATCH_ACTION,
+    RVA_TYPED_COMMAND,
+    RVA_COMMAND_BY_ID,
+    RVA_COMMAND_FROM_ROW,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[

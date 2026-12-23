@@ -404,6 +404,7 @@ fn run_entrypoint_bootstrap() {
         composer_apps = hooks.composer_apps_detour.is_some(),
         chat_commands = hooks.chat_command_detours.len(),
         command_list = hooks.command_list_detour.is_some(),
+        command_options = hooks.command_option_detours.len(),
         title_bar = hooks.title_bar_detours.len(),
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),

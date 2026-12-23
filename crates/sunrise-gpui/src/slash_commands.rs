@@ -8,17 +8,20 @@
 //! everything that belongs to it, like slowmode, replies and attachments.
 //!
 //! Discord's list of commands has a fixed table for its own ones. The function that turns it into
-//! a list gets a longer table, with the plugins' commands at the end.
+//! a list gets a longer table, with the plugins' commands at the end. Discord looks up the command
+//! in the message box in the fixed table again, by its name and by its number. Where it finds
+//! nothing, it gets the plugin's command, and shows fields for the options like for its own.
 
 use parking_lot::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    CommandDef, LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_BOX, OFF_CHAT_BOX_TEXT,
+    CommandDef, CommandOptionType, LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_BOX, OFF_CHAT_BOX_TEXT,
     OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, RVA_APP_ENTITY, RVA_CHAT_PLAN_DROP,
+    RVA_COMMAND_FROM_ROW,
 };
 
 use crate::redraw::{AppUpdateBindings, with_window_update};
@@ -77,6 +80,8 @@ static ORIG_CHAT_SUBMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut()
 static ORIG_CHAT_PLAN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_CHAT_ENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_LIST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -84,6 +89,7 @@ struct Bindings {
     entity: FnAppEntity,
     entities_off: usize,
     plan_drop: FnPlanDrop,
+    command_from_row: Option<FnCommandFromRow>,
     /// In a chat: which entity its message box is.
     box_off: usize,
     /// In a message box: its text.
@@ -165,6 +171,7 @@ enum Submitting {
 
 thread_local! {
     static SUBMITTING: RefCell<Option<Submitting>> = const { RefCell::new(None) };
+    static IS_PLANNING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn chat_submit_hook_target() -> *const c_void {
@@ -183,6 +190,14 @@ pub fn command_list_hook_target() -> *const c_void {
     sunrise_command_list_detour as *const c_void
 }
 
+pub fn typed_command_hook_target() -> *const c_void {
+    sunrise_typed_command_detour as *const c_void
+}
+
+pub fn command_by_id_hook_target() -> *const c_void {
+    sunrise_command_by_id_detour as *const c_void
+}
+
 pub fn install_chat_submit_orig_ptr(orig: *mut c_void) {
     ORIG_CHAT_SUBMIT.store(orig, Ordering::Release);
 }
@@ -199,6 +214,14 @@ pub fn install_command_list_orig_ptr(orig: *mut c_void) {
     ORIG_COMMAND_LIST.store(orig, Ordering::Release);
 }
 
+pub fn install_typed_command_orig_ptr(orig: *mut c_void) {
+    ORIG_TYPED_COMMAND.store(orig, Ordering::Release);
+}
+
+pub fn install_command_by_id_orig_ptr(orig: *mut c_void) {
+    ORIG_COMMAND_BY_ID.store(orig, Ordering::Release);
+}
+
 pub fn is_slash_commands_hook_installed() -> bool {
     BINDINGS.lock().is_some()
         && !ORIG_CHAT_SUBMIT.load(Ordering::Acquire).is_null()
@@ -208,6 +231,12 @@ pub fn is_slash_commands_hook_installed() -> bool {
 
 pub fn is_command_list_hook_installed() -> bool {
     !ORIG_COMMAND_LIST.load(Ordering::Acquire).is_null()
+}
+
+pub fn are_option_fields_installed() -> bool {
+    !ORIG_TYPED_COMMAND.load(Ordering::Acquire).is_null()
+        && !ORIG_COMMAND_BY_ID.load(Ordering::Acquire).is_null()
+        && command_from_row().is_some()
 }
 
 /// Returns false if something is missing. Commands are sent as text then, like without Sunrise.
@@ -244,6 +273,8 @@ pub fn install_slash_commands_from_locators(
             entity: std::mem::transmute::<usize, FnAppEntity>(entity),
             entities_off,
             plan_drop: std::mem::transmute::<usize, FnPlanDrop>(plan_drop),
+            command_from_row: function(RVA_COMMAND_FROM_ROW)
+                .map(|va| std::mem::transmute::<usize, FnCommandFromRow>(va)),
             box_off,
             text_off,
             picks_off,
@@ -275,8 +306,8 @@ pub unsafe extern "C" fn sunrise_chat_submit_detour(
     SUBMITTING.set(outer);
 }
 
-/// Enter picks a row while the list of commands is open. Discord opens it again for every colon,
-/// since that is how its options are typed, and picking would drop what stands behind the name.
+/// Enter picks a row while the list of commands is open. Discord opens it again for every colon
+/// if it does not know a command's options, and picking would drop what stands behind the name.
 /// If someone moved to another row, they want that one, which can be a bot's with the same name.
 pub unsafe extern "C" fn sunrise_chat_enter_detour(
     chat: *mut c_void,
@@ -289,7 +320,7 @@ pub unsafe extern "C" fn sunrise_chat_enter_detour(
     }
     let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
     let bindings = *BINDINGS.lock();
-    if let Some(bindings) = bindings {
+    if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed()) {
         unsafe {
             let row = *((chat as usize + bindings.row_off) as *const usize);
             let text = text_in_box(bindings, chat, (*cx).app);
@@ -337,7 +368,9 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     }
     let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
     let plan_for = |text: &str| unsafe {
+        IS_PLANNING.set(true);
         orig(plan, state, channel_id, text.as_ptr(), text.len());
+        IS_PLANNING.set(false);
         (*plan).tag
     };
     let bindings = *BINDINGS.lock();
@@ -347,7 +380,9 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     };
     let (Some(bindings), Some(typed), Some(submitting)) = (bindings, typed, SUBMITTING.take())
     else {
+        IS_PLANNING.set(true);
         unsafe { orig(plan, state, channel_id, text, text_len) };
+        IS_PLANNING.set(false);
         if IS_HOLDING.load(Ordering::Acquire) {
             unsafe { (*plan).tag = PLAN_BLOCKED };
         }
@@ -618,7 +653,6 @@ const _: () = assert!(std::mem::offset_of!(CommandRow, options) == 0x40);
 const _: () = assert!(std::mem::offset_of!(CommandRow, id) == 0x51);
 const _: () = assert!(std::mem::offset_of!(OptionRow, kind) == 0x54);
 
-const OPTION_KIND_TEXT: u32 = 3;
 const NO_DESCRIPTION_KEY: &str = "SUNRISE_PLUGIN_COMMAND";
 const MAX_TEXT_LEN: usize = 1 << 20;
 const MAX_NAME_LEN: usize = 32;
@@ -654,6 +688,7 @@ impl From<&'static str> for StaticStr {
 /// Discord's table with commands of plugins at the end.
 struct CommandTable {
     discords: usize,
+    discords_len: usize,
     commands: Vec<CommandDef>,
     rows: &'static [CommandRow],
 }
@@ -714,6 +749,7 @@ unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
             let rows = build_rows(own, &commands);
             tables.push(CommandTable {
                 discords,
+                discords_len: len,
                 commands,
                 rows,
             });
@@ -725,6 +761,154 @@ unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
         next: all.start,
         end: all.end,
     })
+}
+
+const NO_COMMAND: u64 = u64::MAX;
+
+type Command = [u64; 20];
+
+#[repr(C)]
+pub struct FoundCommand {
+    command: Command,
+    section: EmptyString,
+    match_rank: u64,
+    options: StaticStr,
+}
+
+#[repr(C)]
+struct EmptyString {
+    capacity: usize,
+    text: StaticStr,
+}
+
+const _: () = assert!(std::mem::offset_of!(FoundCommand, section) == 0xa0);
+const _: () = assert!(std::mem::offset_of!(FoundCommand, options) == 0xc0);
+const _: () = assert!(std::mem::size_of::<FoundCommand>() == 0xd0);
+
+pub type FnTypedCommand = unsafe extern "C" fn(
+    found: *mut FoundCommand,
+    state: *mut c_void,
+    channel_id: u64,
+    text: *const u8,
+    text_len: usize,
+    now: u64,
+    is_fixed_time: u8,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut FoundCommand;
+pub type FnCommandById = unsafe extern "C" fn(
+    command: *mut Command,
+    state: *mut c_void,
+    channel_id: u64,
+    id: *const u8,
+    id_len: usize,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut Command;
+type FnCommandFromRow = unsafe extern "C" fn(
+    command: *mut Command,
+    state: *mut c_void,
+    row: *const CommandRow,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut c_void;
+
+pub unsafe extern "C" fn sunrise_typed_command_detour(
+    found: *mut FoundCommand,
+    state: *mut c_void,
+    channel_id: u64,
+    text: *const u8,
+    text_len: usize,
+    now: u64,
+    is_fixed_time: u8,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut FoundCommand {
+    let orig = ORIG_TYPED_COMMAND.load(Ordering::Acquire);
+    if orig.is_null() {
+        return found;
+    }
+    let orig: FnTypedCommand = unsafe { std::mem::transmute(orig) };
+    unsafe {
+        orig(
+            found,
+            state,
+            channel_id,
+            text,
+            text_len,
+            now,
+            is_fixed_time,
+            language,
+            language_vtable,
+        );
+        if (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+            return found;
+        }
+        let typed = StaticStr {
+            ptr: text,
+            len: text_len,
+        };
+        let typed = typed.as_str().unwrap_or_default().trim_start();
+        let name_len = typed.find(char::is_whitespace).unwrap_or(typed.len());
+        let (name, options) = typed.split_at(name_len);
+        let row = find_plugin_row(|row| {
+            row.name.as_str().is_some_and(|other| other.eq_ignore_ascii_case(name))
+        });
+        if let Some((row, command_from_row)) = row.zip(command_from_row()) {
+            command_from_row(&mut (*found).command, state, row, language, language_vtable);
+            (*found).section = EmptyString {
+                capacity: 0,
+                text: "".into(),
+            };
+            (*found).match_rank = 0;
+            (*found).options = options.into();
+        }
+    }
+    found
+}
+
+pub unsafe extern "C" fn sunrise_command_by_id_detour(
+    command: *mut Command,
+    state: *mut c_void,
+    channel_id: u64,
+    id: *const u8,
+    id_len: usize,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut Command {
+    let orig = ORIG_COMMAND_BY_ID.load(Ordering::Acquire);
+    if orig.is_null() {
+        return command;
+    }
+    let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
+    unsafe {
+        orig(command, state, channel_id, id, id_len, language, language_vtable);
+        if (*command)[0] != NO_COMMAND {
+            return command;
+        }
+        let id = StaticStr {
+            ptr: id,
+            len: id_len,
+        };
+        let id = id.as_str().and_then(|id| id.strip_prefix('-')?.parse::<u8>().ok());
+        let row = id.and_then(|id| find_plugin_row(|row| row.id == id));
+        if let Some((row, command_from_row)) = row.zip(command_from_row()) {
+            command_from_row(command, state, row, language, language_vtable);
+        }
+    }
+    command
+}
+
+fn command_from_row() -> Option<FnCommandFromRow> {
+    BINDINGS.lock().and_then(|bindings| bindings.command_from_row)
+}
+
+fn find_plugin_row(is_wanted: impl Fn(&CommandRow) -> bool) -> Option<&'static CommandRow> {
+    let host = host().filter(|_| is_slash_commands_hook_installed())?;
+    let commands = host.commands();
+    let tables = TABLES.lock();
+    let table = tables.iter().find(|table| table.commands == commands)?;
+    table.rows[table.discords_len..].iter().find(|row| is_wanted(row))
 }
 
 fn build_rows(discords: &[CommandRow], commands: &[CommandDef]) -> &'static [CommandRow] {
@@ -769,7 +953,7 @@ fn command_row(command: &CommandDef, id: u8) -> CommandRow {
             description: StaticStr::leak(plain_description(&option.description, &option.name)),
             is_required: option.required.into(),
             flags: [option.required.into(), 0, 0],
-            kind: OPTION_KIND_TEXT,
+            kind: discords_option_type(option.option_type),
         })
         .collect();
     let options = Box::leak(options.into_boxed_slice());
@@ -782,6 +966,18 @@ fn command_row(command: &CommandDef, id: u8) -> CommandRow {
         options_len: options.len(),
         is_for_any_box: 0,
         id,
+    }
+}
+
+fn discords_option_type(option_type: CommandOptionType) -> u32 {
+    match option_type {
+        CommandOptionType::String => 3,
+        CommandOptionType::Integer => 4,
+        CommandOptionType::Boolean => 5,
+        CommandOptionType::User => 6,
+        CommandOptionType::Channel => 7,
+        CommandOptionType::Role => 8,
+        CommandOptionType::Number => 10,
     }
 }
 
@@ -809,7 +1005,7 @@ fn plain_description(description: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sunrise_abi::{CommandOption, CommandOptionType};
+    use sunrise_abi::CommandOption;
 
     static APP: [u64; 1] = [0];
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -1016,6 +1212,7 @@ mod tests {
             entity: discord_entity,
             entities_off: 0x28,
             plan_drop: discord_plan_drop,
+            command_from_row: None,
             box_off: std::mem::offset_of!(Chat, message_box),
             text_off: std::mem::offset_of!(MessageBox, text),
             picks_off: std::mem::offset_of!(Chat, picks),
@@ -1319,6 +1516,8 @@ mod tests {
             ]
         );
         assert_eq!(list(&discords).0, first, "the same commands use the same table");
+        let timestamp = unsafe { &*first.next.add(2) };
+        assert_eq!(unsafe { (*timestamp.options).kind }, 4, "an integer");
 
         let assert_only_discords = || {
             let (rows, listed) = list(&discords);
@@ -1330,6 +1529,127 @@ mod tests {
         *BINDINGS.lock() = Some(bindings());
         plugins.commands.lock().clear();
         assert_only_discords();
+    }
+
+    unsafe extern "C" fn discord_typed(
+        found: *mut FoundCommand,
+        _state: *mut c_void,
+        _channel_id: u64,
+        text: *const u8,
+        text_len: usize,
+        _now: u64,
+        _is_fixed_time: u8,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut FoundCommand {
+        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
+        let is_own = text.unwrap().starts_with("shrug");
+        unsafe { (*found).command[0] = if is_own { 1 } else { NO_COMMAND } };
+        found
+    }
+
+    unsafe extern "C" fn discord_by_id(
+        command: *mut Command,
+        _state: *mut c_void,
+        _channel_id: u64,
+        id: *const u8,
+        id_len: usize,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut Command {
+        let id = unsafe { std::slice::from_raw_parts(id, id_len) };
+        unsafe { (*command)[0] = if id == b"-1" { 1 } else { NO_COMMAND } };
+        command
+    }
+
+    unsafe extern "C" fn discord_from_row(
+        command: *mut Command,
+        _state: *mut c_void,
+        row: *const CommandRow,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut c_void {
+        unsafe { (*command)[0] = (*row).id.into() };
+        command as *mut c_void
+    }
+
+    fn look_up(text: &str) -> Option<(u64, String)> {
+        let mut found = std::mem::MaybeUninit::<FoundCommand>::zeroed();
+        let nobody = std::ptr::null_mut();
+        unsafe {
+            let (text, len) = (text.as_ptr(), text.len());
+            sunrise_typed_command_detour(
+                found.as_mut_ptr(),
+                nobody,
+                200,
+                text,
+                len,
+                0,
+                0,
+                nobody,
+                nobody,
+            );
+            let found = found.assume_init();
+            let options = found.options.as_str().unwrap_or_default().to_owned();
+            (found.command[0] != NO_COMMAND).then_some((found.command[0], options))
+        }
+    }
+
+    fn look_up_id(id: &str) -> Option<u64> {
+        let mut command = [0; 20];
+        let nobody = std::ptr::null_mut();
+        let (id, len) = (id.as_ptr(), id.len());
+        unsafe { sunrise_command_by_id_detour(&mut command, nobody, 200, id, len, nobody, nobody) };
+        Some(command[0]).filter(|id| *id != NO_COMMAND)
+    }
+
+    #[test]
+    fn discord_finds_plugin_commands_where_it_has_none_of_its_own() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&["timestamp", "shrug", "nick", "ml-stats"]);
+        install_typed_command_orig_ptr(discord_typed as *mut c_void);
+        install_command_by_id_orig_ptr(discord_by_id as *mut c_void);
+        assert!(!are_option_fields_installed());
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(discord_from_row),
+            ..bindings()
+        });
+        assert!(are_option_fields_installed());
+        type_in_box("/timestamp ti");
+        open_list(0);
+        press_enter();
+        assert_eq!(message_box(), "/picked ", "Discord knows the options and lets people pick them");
+
+        let discords = [
+            command_row(&command("shrug", "Discord's"), 1),
+            command_row(&command("nick", "Discord's, but not everywhere"), 7),
+        ];
+        TABLES.lock().clear();
+        assert_eq!(look_up("timestamp"), None, "Discord has not listed anything yet");
+        list(&discords);
+
+        let found = |id, options: &str| Some((id, options.to_owned()));
+        assert_eq!(look_up("timestamp"), found(255, ""));
+        assert_eq!(look_up(" Timestamp time:now  style:"), found(255, " time:now  style:"));
+        assert_eq!(look_up("ml-stats\n"), found(254, "\n"));
+        assert_eq!(look_up("shrug oh well"), found(1, ""));
+        for text in ["", " ", "time", "timestamps", "timestamp:now", "nick", "say timestamp"] {
+            assert_eq!(look_up(text), None, "{text}");
+        }
+        for id in ["-255", "-254", "-1"] {
+            assert_eq!(look_up_id(id), id[1..].parse().ok());
+        }
+        for id in ["", "-", "-7", "-253", "255", "-511", "1234567890"] {
+            assert_eq!(look_up_id(id), None, "{id}");
+        }
+
+        IS_PLANNING.set(true);
+        assert_eq!(look_up("timestamp"), None);
+        IS_PLANNING.set(false);
+        plugins.commands.lock().remove(0);
+        assert_eq!(look_up("timestamp"), None);
+        assert_eq!(look_up_id("-255"), None);
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
     }
 
     #[test]
