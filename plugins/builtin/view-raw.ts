@@ -50,7 +50,7 @@ function lookupTarget(
 export default definePlugin({
   id: "view-raw",
   name: "ViewRaw",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Inspect raw JSON payloads for messages, users, channels, and guilds with REST fallback.",
   authors: ["Sunrise"],
   permissions: ["STORE_READ", "REST_SEND", "UI_SLOTS", "COMMANDS"],
@@ -62,7 +62,18 @@ export default definePlugin({
         name: "viewraw",
         description: "Render raw JSON for a message, user, channel, or guild.",
         options: [
-          { name: "type", description: "message, user, channel, or guild", option_type: "String", required: false },
+          {
+            name: "type",
+            description: "What the ID belongs to",
+            option_type: "String",
+            required: false,
+            choices: [
+              { name: "message", value: "message" },
+              { name: "user", value: "user" },
+              { name: "channel", value: "channel" },
+              { name: "guild", value: "guild" },
+            ],
+          },
           { name: "id", description: "Target snowflake ID", option_type: "String", required: true },
         ],
       },

@@ -211,6 +211,10 @@ impl SunriseRuntime {
         self.commands.find(input)
     }
 
+    pub fn is_command_complete(&self, input: &str) -> bool {
+        self.commands.is_complete(input)
+    }
+
     pub fn list_commands(&self) -> Vec<CommandDef> {
         self.commands.list()
     }
