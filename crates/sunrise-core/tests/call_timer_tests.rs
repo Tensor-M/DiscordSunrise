@@ -35,7 +35,7 @@ fn clock(session: &SunriseCoreSession) -> Option<ClockSpec> {
     let rules = session.bridge().gpui().mutations.list_rules();
     let rule = rules.iter().find(|rule| rule.plugin_id == "call-timer")?;
     assert!(rule.selector.matches("rtc-voice-buttons"));
-    let GuiMutationOp::Append { nodes, .. } = &rule.op else {
+    let GuiMutationOp::Prepend { nodes, .. } = &rule.op else {
         panic!("{:?}", rule.op);
     };
     match &nodes[0].widget_type {
