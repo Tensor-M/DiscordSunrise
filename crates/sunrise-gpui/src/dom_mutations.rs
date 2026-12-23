@@ -954,7 +954,19 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
     let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
     if !orig_raw.is_null() {
         let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(window, elem_id_opt, ctx) };
+        let div_ptr = if sunrise_page && (ctx as usize) >= MIN_VALID_USER_PTR {
+            unsafe { *(ctx as *const *const u8) }
+        } else {
+            std::ptr::null()
+        };
+        let out = unsafe { orig(window, elem_id_opt, ctx) };
+        if (div_ptr as usize) >= MIN_VALID_USER_PTR {
+            unsafe {
+                let inter_ptr = *(div_ptr.add(8) as *const *const u8);
+                crate::smooth_scroll::place_box(inter_ptr, window);
+            }
+        }
+        return out;
     }
     0
 }

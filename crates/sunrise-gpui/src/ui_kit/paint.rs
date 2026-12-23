@@ -27,6 +27,7 @@ use crate::interaction::{
     register_interactive_target, set_clip_container, set_disabled, set_inert,
 };
 use crate::seams::{StyleRefinementPatcher, srgba_to_hsla};
+use crate::smooth_scroll::note_box;
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixBoxShadow, PhoenixHostOps, patch_div_style_with,
     push_child_into_phoenix_div,
@@ -941,6 +942,15 @@ fn slider_thumb(control_h: f32, thumb_d: f32, ratio: f32, bubble: Option<String>
         .child_opt(bubble)
 }
 
+fn vertical_padding(style: &UiStyle) -> f32 {
+    let [top, _, bottom, _] = style.taffy.padding.unwrap_or_default();
+    let px = |side| match side {
+        Some(LengthValue::Px(px)) => px,
+        _ => 0.0,
+    };
+    px(top) + px(bottom)
+}
+
 /// Only elements with an id are measured, so only they can crop what is clickable.
 fn crops_children(node: &RetainedNode) -> bool {
     let crops = |o: &Option<OverflowValue>| matches!(o, Some(v) if *v != OverflowValue::Visible);
@@ -1076,6 +1086,9 @@ impl Emitter<'_> {
         }
         if let Some(tip) = &node.tooltip {
             self.host.gpui_div_set_tooltip(&mut div.buf, tip);
+        }
+        if node.style.taffy.overflow_y == Some(OverflowValue::Scroll) {
+            note_box(&node.id, vertical_padding(&node.style));
         }
         if node.blocks_clicks {
             self.host

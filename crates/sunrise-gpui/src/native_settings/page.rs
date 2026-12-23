@@ -244,6 +244,7 @@ pub(super) fn forget_motion() {
     *SELECT_LIST.last_shown.lock() = None;
     *MENU.last_shown.lock() = None;
     select::forget_selects();
+    crate::smooth_scroll::forget_boxes();
     global_motion_engine().lock().forget_surface(MOTION_SURFACE);
 }
 

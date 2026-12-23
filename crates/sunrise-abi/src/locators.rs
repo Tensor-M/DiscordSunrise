@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 30;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 31;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -218,6 +218,8 @@ pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
 pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
 pub const OFF_INTERACTIVITY_HITBOX: &str = "interactivity_hitbox";
+pub const OFF_INTERACTIVITY_SCROLL_OFFSET: &str = "interactivity_scroll_offset";
+pub const OFF_INTERACTIVITY_CONTENT_SIZE: &str = "interactivity_content_size";
 pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
 pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
 pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
@@ -486,6 +488,8 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_INTERACTIVITY_STYLE_PTR,
     OFF_INTERACTIVITY_ELEMENT_ID,
     OFF_INTERACTIVITY_HITBOX,
+    OFF_INTERACTIVITY_SCROLL_OFFSET,
+    OFF_INTERACTIVITY_CONTENT_SIZE,
     OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY,
     OFF_WINDOW_INVALIDATOR,

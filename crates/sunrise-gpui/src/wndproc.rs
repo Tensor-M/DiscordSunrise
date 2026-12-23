@@ -885,6 +885,7 @@ pub fn handle_native_pointer_message(
             if crate::ui_kit::select::scroll_rows((wparam.0 >> 16) as u16 as i16) {
                 return true;
             }
+            crate::smooth_scroll::note_wheel();
             let scale = dpi_scale.max(0.5);
             let (x, y) = wheel_position(hwnd, lparam);
             crate::native_settings::is_dialog_open()

@@ -31,6 +31,7 @@ pub mod share_activity;
 pub mod settings_shell;
 pub mod slash_commands;
 pub mod slots;
+mod smooth_scroll;
 pub mod splicer;
 pub mod theme_tokens;
 pub mod title_bar;
@@ -210,6 +211,7 @@ impl GpuiSubsystem {
             wrap,
         );
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
+        crate::smooth_scroll::install_from_locators(&locators);
         crate::toast::install_toasts_from_locators(module_base, &locators, wrap);
         crate::title_bar::install_title_bar_from_locators(module_base, &locators, wrap);
         crate::title_bar_buttons::install_icon_table_from_locators(module_base, &locators);
