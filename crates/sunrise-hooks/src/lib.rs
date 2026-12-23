@@ -11,6 +11,7 @@ mod image_element;
 pub mod manifest;
 pub mod update;
 pub mod net;
+mod node_render;
 pub mod pe;
 pub mod sandbox_shield;
 pub mod solver;

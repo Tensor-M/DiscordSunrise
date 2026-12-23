@@ -21,7 +21,7 @@ use sunrise_abi::{
     RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
-    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON,
+    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
@@ -65,6 +65,10 @@ use sunrise_gpui::settings_nav::{
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
 use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
+use sunrise_gpui::node_tree::{
+    install_node_render_orig_ptr, install_node_render_plain_orig_ptr, node_render_hook_target,
+    node_render_plain_hook_target,
+};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
     command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
@@ -366,6 +370,8 @@ pub struct ActiveHooksBundle {
     pub native_settings_detours: Vec<InlineDetour>,
     pub div_request_layout_detour: Option<InlineDetour>,
     pub div_layout_core_detour: Option<InlineDetour>,
+    pub node_render_detour: Option<InlineDetour>,
+    pub node_render_plain_detour: Option<InlineDetour>,
     pub div_prepaint_detour: Option<InlineDetour>,
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
@@ -402,6 +408,8 @@ impl Default for ActiveHooksBundle {
             native_settings_detours: Vec::new(),
             div_request_layout_detour: None,
             div_layout_core_detour: None,
+            node_render_detour: None,
+            node_render_plain_detour: None,
             div_prepaint_detour: None,
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
@@ -1198,6 +1206,35 @@ impl ActiveHooksBundle {
                     "chat_edit_last",
                     boot_state,
                     |tramp| install_edit_last_orig_ptr(tramp as *mut c_void),
+                )
+            });
+        }
+
+        if caps.contains(SunriseCaps::NODE_RENDER)
+            && self.div_layout_core_detour.is_some()
+            && !is_hook_quarantined(quarantined, "node_render")
+            && !is_hook_quarantined(quarantined, "node_render_plain")
+        {
+            self.node_render_plain_detour = locators.rva(RVA_NODE_RENDER_PLAIN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    node_render_plain_hook_target() as usize,
+                    82,
+                    "node_render_plain",
+                    boot_state,
+                    |tramp| install_node_render_plain_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.node_render_detour = locators.rva(RVA_NODE_RENDER).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    node_render_hook_target() as usize,
+                    83,
+                    "node_render",
+                    boot_state,
+                    |tramp| install_node_render_orig_ptr(tramp as *mut c_void),
                 )
             });
         }

@@ -53,6 +53,9 @@ use sunrise_abi::{
     RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
     RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
+    OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
+    OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
+    RVA_NODE_SET_NAME,
     SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 use sunrise_abi::{
@@ -157,6 +160,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_NODE_H_FLEX, 0x0af95d60),
         (RVA_NODE_SET_ID, 0x0ab55530),
         (RVA_NODE_PUSH_ANY, 0x0ab55750),
+        (RVA_NODE_RENDER, 0x0af46300),
+        (RVA_NODE_RENDER_PLAIN, 0x0af1e310),
+        (RVA_NODE_SET_NAME, 0x000441c0),
+        (RVA_NODE_PUSH_CHILD, 0x0ae2e1a0),
         (RVA_ANY_DIV_REQUEST_LAYOUT, 0x0cf945e0),
         (RVA_ANY_DIV_PREPAINT, 0x0cf940d0),
         (RVA_ANY_STATEFUL_DIV_PAINT, 0x0cf907c0),
@@ -246,6 +253,12 @@ fn real_phoenix_binary_solver_full_verification() {
     }
 
     let expected_offsets: &[(&str, usize)] = &[
+        (OFF_NODE_CHILDREN, 0xB0),
+        (OFF_NODE_LABELS, 0x70),
+        (OFF_NODE_LABELS_NAME, 0x198),
+        (OFF_NODE_RARE, 0xA8),
+        (OFF_NODE_RARE_GROUP, 0x120),
+        (OFF_NODE_RARE_ID, 0x198),
         (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),
         (OFF_WINDOW_ELEM_HASH_STACK, 0x4168),
         (OFF_WINDOW_LAYOUT_FRAME_STACK, 0x18e0),

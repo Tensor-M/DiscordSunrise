@@ -64,6 +64,7 @@ use crate::chat_reply::solve_chat_reply;
 use crate::image_element::solve_image_element;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
+use crate::node_render::{insert_node_render, resolves_node_render};
 use crate::pe::{PeImage, RuntimeFunction};
 use crate::style_recovery::{
     extract_alloc_size_in_fn, inspect_div_drop_callee, recover_div_layout,
@@ -996,6 +997,7 @@ pub fn resolve_binary_with_report(
 
     account_actions::add_account_locators(&pe, &mut table);
 
+    insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
     if let Some(image) = solve_image_element(&pe) {
@@ -1420,6 +1422,9 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
     caps |= account_actions::resolved_caps(table, caps);
+    if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+        caps |= SunriseCaps::NODE_RENDER;
+    }
     caps
 }
 
