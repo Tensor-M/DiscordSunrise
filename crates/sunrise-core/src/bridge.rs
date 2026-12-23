@@ -340,10 +340,28 @@ impl SunriseHostBridge {
         ctx
     }
 
+    /// Fills the store first, so that plugins find everything there when they hear of the login.
+    pub fn read_login_event(&self, name: &str, json: &str) {
+        if let Err(err) = self.shadow_store.ingest_event(name, json) {
+            tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");
+        }
+        self.gateway_pipeline.process_inbound(&GatewayEvent {
+            name: name.to_owned(),
+            domain_id: 0,
+            payload_json: "{}".to_owned(),
+            seq: None,
+            synthetic: false,
+        });
+    }
+
     pub fn dispatch_inbound_gateway(
         &self,
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
+        if sunrise_abi::is_login_event(&event.name) {
+            self.read_login_event(&event.name, &event.payload_json);
+            return (GatewayInterceptOutcome::Pass, Some(event.clone()));
+        }
         if event.name.starts_with("MESSAGE_") {
             self.store_loaded_messages();
         }

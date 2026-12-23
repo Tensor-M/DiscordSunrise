@@ -378,7 +378,7 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     }
 
     fn read_login(&self, name: &str, json: &str) {
-        self.session.read_login_event(name, json);
+        self.session.bridge().read_login_event(name, json);
     }
 }
 

@@ -18,6 +18,10 @@ use crate::error::DataError;
 use crate::proto::parse_snowflake_value;
 use crate::server_mutes::ServerMutes;
 
+mod login;
+
+use login::update_server;
+
 pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;
 pub const DEFAULT_DELETED_TOMBSTONE_CAP: usize = 16_000;
 pub const DEFAULT_EDIT_HISTORY_CAP: usize = 4_000;
@@ -281,13 +285,18 @@ impl ShadowStore {
     }
 
     pub fn ingest_event(&self, event_name: &str, payload_json: &str) -> Result<(), DataError> {
-        let value: Value = serde_json::from_str(payload_json)?;
-        let data = value.get("d").unwrap_or(&value);
         let upper = event_name.to_ascii_uppercase();
+        let value: Value = match upper.as_str() {
+            "READY" | "READY_SUPPLEMENTAL" => login::read_login_fields(payload_json)?,
+            _ => serde_json::from_str(payload_json)?,
+        };
+        let data = value.get("d").unwrap_or(&value);
         match upper.as_str() {
             "READY" => self.handle_ready(data),
             "READY_SUPPLEMENTAL" => self.handle_ready_supplemental(data),
-            "GUILD_CREATE" => self.handle_guild_create(data),
+            "GUILD_CREATE" | "INITIAL_GUILD" => self.handle_guild_create(data),
+            "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => self.handle_passive_update(data),
+            "CALL_CREATE" => self.handle_call_create(data),
             "GUILD_UPDATE" => self.handle_guild_update(data),
             "GUILD_DELETE" => self.handle_guild_delete(data),
             "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => self.handle_role_upsert(data),
@@ -379,162 +388,20 @@ impl ShadowStore {
     }
 
     fn recalculate_hydration(&self) {
-        if self.ready_seen.load(Ordering::Acquire) && self.unavailable_guilds.is_empty() {
+        let is_partial = |server: &GuildRecord| server.hydration == HydrationLevel::Partial;
+        if self.ready_seen.load(Ordering::Acquire)
+            && self.unavailable_guilds.is_empty()
+            && !self.guilds.iter().any(|server| is_partial(server.value()))
+        {
             *self.hydration.write() = HydrationLevel::Full;
         } else {
             *self.hydration.write() = HydrationLevel::Partial;
         }
     }
 
-    fn handle_ready(&self, data: &Value) {
-        if let Some(user) = data.get("user").and_then(parse_user) {
-            self.current_user_id.store(user.id, Ordering::Release);
-            self.users.insert(user.id, user);
-        }
-        self.call.write().on_ready(data, now_ms());
-        if let Some(users) = data.get("users").and_then(Value::as_array) {
-            for user in users.iter().filter_map(parse_user) {
-                self.users.insert(user.id, user);
-            }
-        }
-        self.unavailable_guilds.clear();
-        if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
-            for guild_val in guilds {
-                let Some(gid) = guild_val.get("id").and_then(parse_snowflake_value) else {
-                    continue;
-                };
-                let unavailable = guild_val
-                    .get("unavailable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if unavailable {
-                    self.unavailable_guilds.insert(gid);
-                    self.guilds.entry(gid).or_insert_with(|| GuildRecord {
-                        id: gid,
-                        name: String::new(),
-                        icon: None,
-                        owner_id: 0,
-                        member_count: 0,
-                        features: Vec::new(),
-                        roles: BTreeMap::new(),
-                        hydration: HydrationLevel::Partial,
-                    });
-                } else {
-                    self.ingest_full_guild(guild_val);
-                }
-            }
-        }
-        if let Some(channels) = data.get("private_channels").and_then(Value::as_array) {
-            for ch in channels.iter().filter_map(|v| parse_channel(v, None)) {
-                self.channels.insert(ch.id, ch);
-            }
-        }
-        if let Some(rels) = data.get("relationships").and_then(Value::as_array) {
-            for rel_val in rels {
-                self.handle_relationship_add(rel_val);
-            }
-        }
-        if let Some(read_states) = data.get("read_state").and_then(Value::as_array) {
-            for rs in read_states {
-                if let Some(record) = parse_read_state(rs) {
-                    self.read_states.insert(record.channel_id, record);
-                }
-            }
-        } else if let Some(entries) = data
-            .get("read_state")
-            .and_then(|v| v.get("entries"))
-            .and_then(Value::as_array)
-        {
-            for rs in entries {
-                if let Some(record) = parse_read_state(rs) {
-                    self.read_states.insert(record.channel_id, record);
-                }
-            }
-        }
-        self.server_mutes.read_ready(data);
-        if let Some(presences) = data.get("presences").and_then(Value::as_array) {
-            for presence in presences {
-                self.handle_presence_update(presence);
-            }
-        }
-        self.ready_seen.store(true, Ordering::Release);
-        self.recalculate_hydration();
-    }
-
-    fn handle_ready_supplemental(&self, data: &Value) {
-        if let Some(channels) = data.get("lazy_private_channels").and_then(Value::as_array) {
-            for ch in channels.iter().filter_map(|v| parse_channel(v, None)) {
-                self.channels.insert(ch.id, ch);
-            }
-        }
-        if let Some(guilds) = data.get("guilds").and_then(Value::as_array) {
-            for guild_val in guilds {
-                let guild_id = guild_val.get("id").and_then(parse_snowflake_value);
-                if let Some(vs_list) = guild_val.get("voice_states").and_then(Value::as_array) {
-                    for vs_val in vs_list {
-                        if let Some(mut vs) = parse_voice_state(vs_val) {
-                            if vs.guild_id.is_none() {
-                                vs.guild_id = guild_id;
-                            }
-                            if vs.channel_id.is_some() {
-                                self.voice_states.insert(vs.user_id, vs);
-                            } else {
-                                self.voice_states.remove(&vs.user_id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(merged_members) = data.get("merged_members").and_then(Value::as_array) {
-            let guild_ids: Vec<Snowflake> = data
-                .get("guilds")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|g| g.get("id").and_then(parse_snowflake_value))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (idx, guild_members) in merged_members.iter().enumerate() {
-                let gid = guild_ids.get(idx).copied().unwrap_or(0);
-                if gid == 0 {
-                    continue;
-                }
-                if let Some(list) = guild_members.as_array() {
-                    for m_val in list {
-                        if let Some(member) = parse_member(m_val, gid) {
-                            if let Some(user) = m_val.get("user").and_then(parse_user) {
-                                self.users.insert(user.id, user);
-                            }
-                            self.members.insert((gid, member.user_id), member);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(merged_presences) = data.get("merged_presences") {
-            if let Some(friends) = merged_presences.get("friends").and_then(Value::as_array) {
-                for p in friends {
-                    self.handle_presence_update(p);
-                }
-            }
-            if let Some(guild_lists) = merged_presences.get("guilds").and_then(Value::as_array) {
-                for list in guild_lists {
-                    if let Some(arr) = list.as_array() {
-                        for p in arr {
-                            self.handle_presence_update(p);
-                        }
-                    }
-                }
-            }
-        }
-        self.recalculate_hydration();
-    }
-
     fn handle_guild_create(&self, data: &Value) {
-        self.ingest_full_guild(data);
         if let Some(gid) = data.get("id").and_then(parse_snowflake_value) {
+            self.handle_server(gid, data);
             self.unavailable_guilds.remove(&gid);
         }
         self.recalculate_hydration();
@@ -561,35 +428,17 @@ impl ShadowStore {
                     .map(|a| a.len() as u64)
                     .unwrap_or(0)
             }) as u32;
-        let record = GuildRecord {
+        let mut record = GuildRecord {
             id: gid,
-            name: data
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            icon: data
-                .get("icon")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            owner_id: data
-                .get("owner_id")
-                .and_then(parse_snowflake_value)
-                .unwrap_or(0),
+            name: String::new(),
+            icon: None,
+            owner_id: 0,
             member_count,
-            features: data
-                .get("features")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            features: Vec::new(),
             roles,
             hydration: HydrationLevel::Full,
         };
+        update_server(&mut record, data);
         self.guilds.insert(gid, record);
 
         if let Some(channels) = data.get("channels").and_then(Value::as_array) {
@@ -639,28 +488,7 @@ impl ShadowStore {
             return;
         };
         if let Some(mut existing) = self.guilds.get_mut(&gid) {
-            if let Some(name) = data.get("name").and_then(Value::as_str) {
-                existing.name = name.to_string();
-            }
-            if data.get("icon").is_some() {
-                existing.icon = data
-                    .get("icon")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-            }
-            if let Some(owner_id) = data.get("owner_id").and_then(parse_snowflake_value) {
-                existing.owner_id = owner_id;
-            }
-            if let Some(mc) = data.get("member_count").and_then(Value::as_u64) {
-                existing.member_count = mc as u32;
-            }
-            if let Some(features) = data.get("features").and_then(Value::as_array) {
-                existing.features = features
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect();
-            }
+            update_server(&mut existing, data);
             if let Some(roles) = data.get("roles").and_then(Value::as_array) {
                 let mut map = BTreeMap::new();
                 for r in roles.iter().filter_map(|v| parse_role(v, gid)) {

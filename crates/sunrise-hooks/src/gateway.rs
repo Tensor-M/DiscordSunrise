@@ -11,7 +11,8 @@ use sunrise_abi::{
 use crate::allocator::global_allocator;
 use crate::detour::{InlineDetour, make_cfg_call_thunk};
 use crate::error::HooksError;
-use crate::gateway_login::{is_login_event, read_login_event};
+use crate::gateway_login::read_login_event;
+use sunrise_abi::is_login_event;
 
 pub const GW_THUNK_CAPACITY: usize = 512;
 pub const SKIPPED_DISPATCH_SRET: [u64; 4] = [(-2i64) as u64, 0, 8, 0];

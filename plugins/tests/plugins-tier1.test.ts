@@ -159,10 +159,10 @@ describe("Tier 1 built-in plugins", () => {
   test("RelationshipNotifier alerts on removals and ignores unavailable guild outages", () => {
     const host = createMockHost("relationship-notifier");
     relationshipNotifier.start();
-    host.emitGateway("READY", {
-      relationships: [{ id: "42", type: 1, user: { id: "42", username: "Sam" } }],
-      guilds: [{ id: "300", name: "Core Guild" }],
-    });
+    host.state.users.set("42", { id: "42", username: "Sam" });
+    host.state.relationships.push({ id: "42", user_id: "42", relationship_type: 1, nickname: null });
+    host.emitGateway("READY", {});
+    host.state.users.clear();
     host.emitGateway("GUILD_DELETE", { id: "300", unavailable: true });
     expect(host.state.notices.length).toBe(0);
 
@@ -170,6 +170,7 @@ describe("Tier 1 built-in plugins", () => {
     host.emitGateway("GUILD_DELETE", { id: "300", unavailable: false });
     host.emitGateway("CHANNEL_DELETE", { id: "901", type: 3, name: "Weekend Squad" });
     expect(host.state.notices.length).toBe(3);
+    expect(host.state.notices[0].message).toContain("Sam (42)");
     expect(host.runCommand("relhistory").reply_text).toContain("Weekend Squad");
     relationshipNotifier.stop();
     host.cleanup();
