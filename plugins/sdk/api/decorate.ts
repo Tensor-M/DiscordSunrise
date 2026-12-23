@@ -1,11 +1,14 @@
-import type { HandlerId, NodeId, Snowflake, UiEvent, UiNode } from "../types.ts";
-import { allocateHandlerId, type VNode } from "../ui.ts";
+import type { HandlerId, NodeId, Snowflake, StyleProps, UiEvent, UiNode } from "../types.ts";
+import { allocateHandlerId, normalizeStyle, type VNode, type VNodeStyle } from "../ui.ts";
 
 export interface Decorator {
   /** Draws again for one ID, for several, or for all of them. The old drawing stays until then. */
   refresh(id?: Snowflake | Snowflake[]): void;
   stop(): void;
 }
+
+/** Something to add to an element, a change to how the element itself looks, or both. */
+export type Drawing = VNode | { tree?: VNode | null; style?: VNodeStyle | null };
 
 export interface DecorateClient {
   /**
@@ -15,13 +18,14 @@ export interface DecorateClient {
    * `draw` runs in the background the first time an ID is on screen. Its answer is kept, also
    * `null` for nothing, until `refresh` is called.
    */
-  decorate(prefix: string, draw: (id: Snowflake) => VNode | null): Decorator;
+  decorate(prefix: string, draw: (id: Snowflake) => Drawing | null): Decorator;
 }
 
 export interface DrawnDecoration {
   id: Snowflake;
   root?: NodeId | null;
   nodes?: UiNode[];
+  style?: StyleProps;
 }
 
 export interface RawDecorate {
@@ -44,8 +48,14 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       const handlerId = allocateHandlerId();
       const drawOne = (id: Snowflake): DrawnDecoration => {
         try {
-          const { root, nodes } = host.flatten(draw(id));
-          return root === null ? { id } : { id, root, nodes };
+          const drawing = draw(id);
+          const { tree = null, style = null } = drawing && "tag" in drawing ? { tree: drawing } : (drawing ?? {});
+          const { root, nodes } = host.flatten(tree);
+          return {
+            id,
+            ...(root === null ? {} : { root, nodes }),
+            ...(style === null ? {} : { style: normalizeStyle(style) }),
+          };
         } catch (error) {
           host.logError(`could not draw on ${prefix}*: ${error}`);
           return { id };

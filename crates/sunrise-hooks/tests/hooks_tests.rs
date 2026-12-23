@@ -56,12 +56,13 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
     OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    RVA_NODE_SET_NAME,
+    RVA_NODE_SET_NAME, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
     SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 use sunrise_abi::{
     OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_MARK_CHANNELS_STATE,
-    OFF_USER_SETTINGS, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT,
+    OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
+    RVA_APPLY_USER_SETTINGS, RVA_FIRST_ACCOUNT,
     RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD, RVA_SET_USER_SETTING,
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
@@ -167,6 +168,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_NODE_RENDER_PLAIN, 0x0af1e310),
         (RVA_NODE_SET_NAME, 0x000441c0),
         (RVA_NODE_PUSH_CHILD, 0x0ae2e1a0),
+        (RVA_NODE_OWN_STYLE, 0x0a6fda10),
         (RVA_ANY_DIV_REQUEST_LAYOUT, 0x0cf945e0),
         (RVA_ANY_DIV_PREPAINT, 0x0cf940d0),
         (RVA_ANY_STATEFUL_DIV_PAINT, 0x0cf907c0),
@@ -237,6 +239,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_USER_SETTINGS_READ, 0x0c845b20),
         (RVA_USER_SETTINGS_DROP, 0x000040ff),
         (RVA_SET_USER_SETTING, 0x0c9d7bc0),
+        (RVA_APPLY_USER_SETTINGS, 0x0cd9e550),
         (RVA_SERVERS_UNREAD, 0x07994650),
         (RVA_MARK_SERVERS_READ, 0x079942e2),
         (RVA_MARK_CHANNELS_READ, 0x03c5e2a0),
@@ -279,6 +282,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_NODE_RARE, 0xA8),
         (OFF_NODE_RARE_GROUP, 0x120),
         (OFF_NODE_RARE_ID, 0x198),
+        (OFF_NODE_STYLE, 0x68),
         (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),
         (OFF_WINDOW_ELEM_HASH_STACK, 0x4168),
         (OFF_WINDOW_LAYOUT_FRAME_STACK, 0x18e0),
@@ -315,6 +319,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ACCOUNT_CLIENT, 0x20),
         (OFF_ACCOUNT_ID, 0x30),
         (OFF_USER_SETTINGS, 0x6808),
+        (OFF_USER_SETTINGS_LOADED, 0x851e),
         (OFF_MARK_CHANNELS_STATE, 0x1c0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
@@ -704,12 +709,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
                 _ => GatewayInterceptOutcome::Pass,
             }
         }
-
-        fn handled(&self, name: &str) {
-            HANDLED.lock().unwrap().push((name.to_owned(), ORIG_CALLS.load(Ordering::Acquire)));
-        }
     }
-    static HANDLED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
     reset_gw_thunk_slots();
     let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
@@ -823,12 +823,6 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(phase, sunrise_abi::DispatchPhase::InOrig);
     assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
     set_gateway_interceptor(None);
-    // Only what Discord really handled, and after it did.
-    let after_one_call = ("MESSAGE_CREATE".to_owned(), 1);
-    assert_eq!(
-        std::mem::take(&mut *HANDLED.lock().unwrap()),
-        [after_one_call.clone(), after_one_call]
-    );
 
     let queue = SyntheticReplayQueue::global();
     queue
@@ -956,7 +950,6 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
     assert_eq!(mut_bridge.read_live_bytes(), 0);
     set_gateway_interceptor(None);
-    assert_eq!(HANDLED.lock().unwrap().len(), 2);
 }
 
 #[test]

@@ -156,6 +156,7 @@ pub const RVA_SHARES_ACTIVITY: &str = "shares_activity";
 pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
 pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
 pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
+pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
 pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
 pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
@@ -163,6 +164,7 @@ pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
+pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -194,6 +196,7 @@ pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_USER_SETTINGS: &str = "user_settings";
+pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -201,6 +204,7 @@ pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
 pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
+pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -347,6 +351,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_USER_SETTINGS_READ,
     RVA_USER_SETTINGS_DROP,
     RVA_SET_USER_SETTING,
+    RVA_APPLY_USER_SETTINGS,
     RVA_SERVERS_UNREAD,
     RVA_MARK_SERVERS_READ,
     RVA_MARK_CHANNELS_READ,
@@ -354,6 +359,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
+    RVA_NODE_OWN_STYLE,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -399,6 +405,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
     OFF_USER_SETTINGS,
+    OFF_USER_SETTINGS_LOADED,
     OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
@@ -406,6 +413,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE,
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
+    OFF_NODE_STYLE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

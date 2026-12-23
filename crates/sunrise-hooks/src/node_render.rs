@@ -6,7 +6,8 @@ use memchr::memmem;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sunrise_abi::{
     LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE,
-    OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, RVA_DIV_LAYOUT_CORE, RVA_NODE_PUSH_CHILD,
+    OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_STYLE, RVA_DIV_LAYOUT_CORE,
+    RVA_NODE_OWN_STYLE, RVA_NODE_PUSH_CHILD,
     RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX,
     RVA_SETTINGS_SECTION_APPEND,
 };
@@ -21,6 +22,9 @@ const NAMED_TEXT: &[u8] = b"user-settings-content-anchor";
 /// `fmt` keeps the length in front of the text and marks where a value goes with 0xC0.
 const LABEL_TEXTS: [&[u8]; 2] = [b"\x0fmessage-author-\xC0", b"\x0fmessage-header-\xC0"];
 const GROUP_TEXTS: [&[u8]; 2] = [b"profile-badges", b"\x0bmember-row-\xC0"];
+
+const STYLE_TEXT: &[u8] = b"internal error: entered unreachable code: a style was just taken";
+const MAX_STYLE_GETTER_LEN: u32 = 0xA0;
 
 /// Both names and labels sit behind the two counts of an `Rc`.
 const RC_HEADER: usize = 0x10;
@@ -43,8 +47,13 @@ struct NodeRender {
 }
 
 pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
+    let texts = TextUsers::find(pe);
+    if let Some((own_style, style_off)) = solve_node_style(pe, &texts) {
+        table.rvas.insert(RVA_NODE_OWN_STYLE.to_owned(), own_style.into());
+        table.struct_offsets.insert(OFF_NODE_STYLE.to_owned(), style_off);
+    }
     let append = table.rva(RVA_SETTINGS_SECTION_APPEND).map(|rva| rva as u32);
-    let Some(found) = append.and_then(|append| solve_node_render(pe, append)) else {
+    let Some(found) = append.and_then(|append| solve_node_render(pe, &texts, append)) else {
         return;
     };
     for (key, rva) in [
@@ -92,8 +101,45 @@ pub(crate) fn resolves_node_render(table: &LocatorTable) -> bool {
         .all(|key| table.offset(key).is_some())
 }
 
-fn solve_node_render(pe: &PeImage, section_append: u32) -> Option<NodeRender> {
-    let texts = TextUsers::find(pe);
+/// Styles are shared between nodes until one is written to. What hands out a style to write to
+/// first makes sure that the node has it for itself. Returns the function for that, and where a
+/// node keeps its style.
+fn solve_node_style(pe: &PeImage, texts: &TextUsers) -> Option<(u32, usize)> {
+    single(
+        texts
+            .functions(STYLE_TEXT)
+            .into_iter()
+            .filter_map(|rva| pe.find_function(rva))
+            .filter(|f| f.len() <= MAX_STYLE_GETTER_LEN)
+            .filter_map(|getter| {
+                let code: Vec<Instruction> = decode(pe, getter);
+                let reads: FxHashSet<u64> = code
+                    .iter()
+                    .filter(|instr| {
+                        instr.mnemonic() == Mnemonic::Mov && instr.op1_kind() == OpKind::Memory
+                    })
+                    .map(Instruction::memory_displacement64)
+                    .collect();
+                let slot = code.iter().find(|instr| {
+                    instr.mnemonic() == Mnemonic::Add
+                        && instr.op0_register() != Register::RSP
+                        && instr.op1_kind() == OpKind::Immediate8to64
+                        && reads.contains(&instr.immediate(1))
+                })?;
+                let own_style = code
+                    .iter()
+                    .skip_while(|instr| instr.ip() != slot.ip())
+                    .find_map(call_target)?;
+                Some((own_style, node_offset(slot.immediate(1))?))
+            }),
+    )
+}
+
+fn solve_node_render(
+    pe: &PeImage,
+    texts: &TextUsers,
+    section_append: u32,
+) -> Option<NodeRender> {
     let render = single(texts.functions_with_all(&RENDER_TEXTS).into_iter())?;
     let called = calls(pe, render);
     let render_plain = single(
@@ -163,7 +209,7 @@ impl TextUsers {
     fn find(pe: &PeImage) -> Self {
         let wanted: Vec<&'static [u8]> = RENDER_TEXTS
             .into_iter()
-            .chain([PLAIN_TEXT, NAMED_TEXT])
+            .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT])
             .chain(LABEL_TEXTS)
             .chain(GROUP_TEXTS)
             .collect();

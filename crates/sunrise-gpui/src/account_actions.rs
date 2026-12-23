@@ -152,7 +152,7 @@ pub(crate) fn read_shares_activity() -> Option<Option<bool>> {
     };
     let mut state = None;
     with_account(bindings.account, |account, _window, _app| {
-        state = account.map(|account| unsafe { share_activity.is_on(account) });
+        state = account.and_then(|account| unsafe { share_activity.is_on(account) });
     })
     .then_some(state)
 }
