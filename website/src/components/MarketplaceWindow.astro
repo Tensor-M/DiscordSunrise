@@ -29,20 +29,11 @@ const authorsLine = (plugin: Plugin) =>
   </div>
 
   <ul class="sidebar" aria-hidden="true">
-    {SETTINGS_PAGES.map((page) => <li class:list={{ "is-first": page === "My Account" }}><span>{page}</span></li>)}
+    {SETTINGS_PAGES.map((page) => <li><span>{page}</span></li>)}
     <li class="sunrise-entry"><Fragment set:html={sunriseIcon} /><span>Sunrise</span></li>
   </ul>
 
-  <div class="pane account-page" aria-hidden="true">
-    <div class="page-title">My Account</div>
-    <dl>
-      <div><dt>Display Name</dt><dd>ollie</dd></div>
-      <div><dt>Username</dt><dd>ollie.wav</dd></div>
-      <div><dt>Email</dt><dd>••••••••@example.com</dd></div>
-    </dl>
-  </div>
-
-  <div class="pane sunrise-page">
+  <div class="pane">
     <div>
       <div class="page-title">Sunrise</div>
       <p class="subtle">Plugins and themes for Discord.</p>
@@ -179,7 +170,6 @@ const authorsLine = (plugin: Plugin) =>
     margin-top: 0.75rem;
     background: var(--d-strong);
     color: var(--d-text-strong) !important;
-    transition: opacity 300ms, translate 500ms var(--ease-out);
   }
 
   .sunrise-entry :global(svg) {
@@ -194,52 +184,6 @@ const authorsLine = (plugin: Plugin) =>
     gap: 1.25rem;
     overflow-y: auto;
     padding: 1.75rem max(1.5rem, calc((100% - 43.5rem) / 2));
-    transition: opacity 300ms, translate 500ms var(--ease-out), visibility 0s;
-  }
-
-  .account-page {
-    visibility: hidden;
-    opacity: 0;
-    transition: opacity 200ms, visibility 0s 200ms;
-  }
-
-  .account-page dl {
-    display: grid;
-    gap: 1.25rem;
-    padding: 1.25rem;
-    border-radius: 0.5rem;
-    background: var(--d-low);
-  }
-
-  .account-page dt {
-    font-weight: 500;
-  }
-
-  .account-page dd {
-    color: var(--d-text-subtle);
-  }
-
-  :global([data-sunrise="off"]) .sunrise-page {
-    visibility: hidden;
-    opacity: 0;
-    translate: 0 0.5rem;
-    transition: opacity 200ms, translate 200ms, visibility 0s 200ms;
-  }
-
-  :global([data-sunrise="off"]) .account-page {
-    visibility: visible;
-    opacity: 1;
-    transition: opacity 300ms 150ms, visibility 0s;
-  }
-
-  :global([data-sunrise="off"]) .sunrise-entry {
-    opacity: 0;
-    translate: 0 -0.5rem;
-  }
-
-  :global([data-sunrise="off"]) .is-first {
-    background: var(--d-strong);
-    color: var(--d-text-strong);
   }
 
   .page-title {

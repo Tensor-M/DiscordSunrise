@@ -1,7 +1,7 @@
 ---
 /**
  * The sky behind the first screen: a sun on the horizon, which is this element's bottom edge, and
- * the bands of light around it. With data-sunrise="off" on <html> all of it sinks below.
+ * the bands of light around it.
  */
 const BANDS = [
   { color: "--indigo", radius: 1180 },
@@ -12,17 +12,9 @@ const BANDS = [
   { color: "--amber", radius: 375 },
   { color: "--sun", radius: 300 },
 ];
-
-const STARS = [
-  [6, 58], [13, 20], [21, 74], [29, 38], [37, 12], [44, 66], [52, 30], [58, 82], [64, 16],
-  [71, 48], [77, 24], [83, 70], [89, 36], [95, 14],
-];
 ---
 
 <div class="sky" aria-hidden="true">
-  <svg class="stars" viewBox="0 0 100 100" preserveAspectRatio="none">
-    {STARS.map(([x, y]) => <path d={`M${x} ${y}h0`}></path>)}
-  </svg>
   {BANDS.map(({ color, radius }, order) => (
     <div class="band" style={`--radius:${radius};--band:var(${color});--order:${order}`}></div>
   ))}
@@ -36,22 +28,6 @@ const STARS = [
     background: var(--night);
   }
 
-  .stars {
-    position: absolute;
-    width: 100%;
-    height: 100%;
-    fill: none;
-    stroke: var(--moonlight);
-    stroke-width: 3px;
-    stroke-linecap: round;
-    opacity: 0;
-    transition: opacity 500ms;
-  }
-
-  .stars path {
-    vector-effect: non-scaling-stroke;
-  }
-
   .band {
     position: absolute;
     bottom: 0;
@@ -61,7 +37,6 @@ const STARS = [
     border-radius: 50%;
     background: var(--band);
     translate: -50% 50%;
-    transition: translate 1300ms var(--ease-out) calc(var(--order) * 55ms);
     animation: rise 1700ms var(--ease-out) calc(var(--order) * 70ms) backwards;
   }
 
@@ -69,15 +44,5 @@ const STARS = [
     from {
       translate: -50% 100%;
     }
-  }
-
-  :global([data-sunrise="off"]) .band {
-    translate: -50% 100%;
-    transition: translate 800ms cubic-bezier(0.5, 0, 0.75, 0) calc((6 - var(--order)) * 40ms);
-  }
-
-  :global([data-sunrise="off"]) .stars {
-    opacity: 0.75;
-    transition: opacity 900ms 700ms;
   }
 </style>
