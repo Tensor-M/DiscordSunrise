@@ -44,6 +44,8 @@ pub enum UiJob {
     DroppedRequest(RestRequest),
     /// Hands the messages that Discord has loaded to the plugins.
     LoadedMessages,
+    /// Whether others see the activity now.
+    ShowsActivity(Option<bool>),
     RefreshSnapshot,
     /// Runs the plugin timers that are due.
     PluginTimers,

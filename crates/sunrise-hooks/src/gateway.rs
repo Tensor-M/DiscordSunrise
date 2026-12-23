@@ -79,6 +79,9 @@ pub type GwRegistryBuilderFn = unsafe extern "C" fn(slot_ptr_ptr: *mut *mut *mut
 
 pub trait GatewayInterceptor: Send + Sync {
     fn intercept(&self, event: &GatewayEvent) -> GatewayInterceptOutcome;
+
+    /// Discord has handled the event with this name.
+    fn handled(&self, _name: &str) {}
 }
 
 static GW_INTERCEPTOR: RwLock<Option<Arc<dyn GatewayInterceptor>>> = RwLock::new(None);
@@ -231,6 +234,7 @@ pub unsafe fn dispatch_single_with_fns(
     json_len: usize,
     phase: &mut DispatchPhase,
 ) {
+    let mut handled = None;
     if !lookup.is_null() && !json_ptr.is_null() && json_len <= 32 * 1024 * 1024 {
         let lk = unsafe { *lookup };
         if lk.fn_ptr != 0 && !lk.name_ptr.is_null() && lk.name_len > 0 && lk.name_len <= 128 {
@@ -250,7 +254,7 @@ pub unsafe fn dispatch_single_with_fns(
                         synthetic: false,
                     };
                     match cb.intercept(&event) {
-                        GatewayInterceptOutcome::Pass => {}
+                        GatewayInterceptOutcome::Pass => handled = Some((cb, name)),
                         GatewayInterceptOutcome::Drop => {
                             set_phase(phase, DispatchPhase::InOrig);
                             if !out_sret.is_null() {
@@ -276,6 +280,7 @@ pub unsafe fn dispatch_single_with_fns(
                                     }
                                     set_phase(phase, DispatchPhase::AfterOrig);
                                     drop(buf);
+                                    cb.handled(name);
                                     unsafe {
                                         drain_synthetic_replays_with_fns(orig, lookup_fn, state);
                                     }
@@ -294,6 +299,9 @@ pub unsafe fn dispatch_single_with_fns(
         orig(out_sret, state, lookup, json_ptr, json_len);
     }
     set_phase(phase, DispatchPhase::AfterOrig);
+    if let Some((cb, name)) = handled {
+        cb.handled(name);
+    }
     unsafe {
         drain_synthetic_replays_with_fns(orig, lookup_fn, state);
     }
@@ -536,6 +544,7 @@ pub unsafe fn dispatch_thunk_slot(
         return;
     }
     let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
+    let mut handled = None;
 
     if !payload.is_null() {
         let env = unsafe { &*(payload as *const GwPayloadEnvelope) };
@@ -557,7 +566,7 @@ pub unsafe fn dispatch_thunk_slot(
                         synthetic: false,
                     };
                     match cb.intercept(&event) {
-                        GatewayInterceptOutcome::Pass => {}
+                        GatewayInterceptOutcome::Pass => handled = Some((cb, event.name)),
                         GatewayInterceptOutcome::Drop => {
                             set_phase(phase, DispatchPhase::InOrig);
                             if !out_ret.is_null() {
@@ -587,6 +596,7 @@ pub unsafe fn dispatch_thunk_slot(
                                     }
                                     set_phase(phase, DispatchPhase::AfterOrig);
                                     drop(buf);
+                                    cb.handled(&event.name);
                                     return;
                                 }
                             }
@@ -602,6 +612,9 @@ pub unsafe fn dispatch_thunk_slot(
         orig(out_ret, state, payload, events_vec);
     }
     set_phase(phase, DispatchPhase::AfterOrig);
+    if let Some((cb, name)) = handled {
+        cb.handled(&name);
+    }
 }
 
 unsafe extern "C" fn gw_thunk<const SLOT: usize>(
