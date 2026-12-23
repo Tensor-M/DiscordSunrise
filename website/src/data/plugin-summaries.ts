@@ -6,6 +6,7 @@ export const PLUGIN_SUMMARIES: Record<string, string> = {
   "call-timer": "Shows how long you have been in a voice channel.",
   "clear-urls": "Removes tracking from the links you send and receive.",
   "custom-rpc": "Shows an activity on your profile that you write yourself.",
+  "game-activity": "Shows or hides what you are playing with one click.",
   "member-count": "Shows how many people are in a server, online and in voice.",
   "message-latency": "Shows how long a slow message took to send.",
   "message-logger": "Keeps deleted and edited messages, on your PC only.",
