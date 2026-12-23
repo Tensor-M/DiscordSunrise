@@ -362,12 +362,17 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
+
+    fn read_login(&self, name: &str, json: &str) {
+        self.session.read_login_event(name, json);
+    }
 }
 
 pub struct ActiveHooksBundle {
     pub http_polls: Option<HttpPollHooks>,
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
+    pub gateway_login_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
     pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
@@ -406,6 +411,7 @@ impl Default for ActiveHooksBundle {
             http_polls: None,
             http_typing_poll: None,
             gateway_single: None,
+            gateway_login_detours: Vec::new(),
             gateway_fallback: None,
             leyline_menu_detour: None,
             asset_source_detour: None,
@@ -1352,6 +1358,38 @@ impl ActiveHooksBundle {
                     }
                 }
             }
+        }
+
+        if caps.contains(SunriseCaps::GATEWAY_LOGIN)
+            && !is_hook_quarantined(quarantined, "gateway_login")
+        {
+            use sunrise_hooks::gateway_login as login;
+            let mut install = |key: &str, id: u32, target: usize, set_orig: fn(usize)| {
+                let detour = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        target,
+                        id,
+                        "gateway_login",
+                        boot_state,
+                        set_orig,
+                    )
+                });
+                self.gateway_login_detours.extend(detour);
+            };
+            install(
+                sunrise_abi::RVA_GATEWAY_READY,
+                87,
+                login::ready_hook_target(),
+                login::install_ready_orig_ptr,
+            );
+            install(
+                sunrise_abi::RVA_GATEWAY_READY_SUPPLEMENTAL,
+                88,
+                login::ready_supplemental_hook_target(),
+                login::install_ready_supplemental_orig_ptr,
+            );
         }
 
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)

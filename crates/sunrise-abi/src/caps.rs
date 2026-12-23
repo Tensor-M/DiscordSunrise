@@ -46,6 +46,7 @@ bitflags! {
         const SHOW_ACTIVITY       = 1 << 45;
         const MARK_READ           = 1 << 46;
         const NODE_RENDER         = 1 << 49;
+        const GATEWAY_LOGIN       = 1 << 50;
     }
 }
 
@@ -99,6 +100,7 @@ impl SunriseCaps {
             | Self::SHOW_ACTIVITY
             | Self::MARK_READ
             | Self::NODE_RENDER
+            | Self::GATEWAY_LOGIN
     }
 
     pub fn all_verified() -> Self {

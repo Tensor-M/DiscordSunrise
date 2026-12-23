@@ -408,6 +408,7 @@ fn run_entrypoint_bootstrap() {
         title_bar = hooks.title_bar_detours.len(),
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
+        gateway_login = hooks.gateway_login_detours.len(),
         http_polls = hooks.http_polls.is_some(),
         http_typing_poll = hooks.http_typing_poll.is_some(),
         action_registrar = hooks.action_registrar.is_some(),
