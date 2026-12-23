@@ -48,6 +48,23 @@ pub enum UiJob {
 }
 
 impl UiJob {
+    /// All that is logged about a job. The rest can be what someone typed, even a key.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SettingsAction(_) => "settings action",
+            Self::InstallPackage { .. } => "install",
+            Self::DrawerCommand(_) => "drawer command",
+            Self::ChatbarClick { .. } => "chat bar click",
+            Self::PluginClick(_) => "plugin click",
+            Self::RunCommand(_) => "slash command",
+            Self::PluginEvent(_) => "plugin event",
+            Self::OverlayEvents => "overlay events",
+            Self::DroppedRequest(_) => "dropped request",
+            Self::RefreshSnapshot => "refresh",
+            Self::PluginTimers => "plugin timers",
+        }
+    }
+
     /// Whether doing `self` right after `previous` makes `previous` pointless. Typing into a
     /// setting would otherwise save every letter.
     fn replaces(&self, previous: &Self) -> bool {
@@ -188,7 +205,7 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| session.run_ui_job(&job)));
         if outcome.is_err() {
-            tracing::error!(?job, "a Sunrise UI job panicked");
+            tracing::error!(job = job.name(), "a Sunrise UI job panicked");
         }
         drop(session);
         finish_job(shared, started);
