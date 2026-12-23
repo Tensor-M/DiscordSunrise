@@ -14,12 +14,21 @@ const COMMAND_NAME_OFF: u32 = 0x10;
 const COMMAND_KEY_OFF: u32 = 0x20;
 const COMMAND_TEXT_OFF: u32 = 0x30;
 const COMMAND_OPTIONS_OFF: u32 = 0x40;
+const COMMAND_ID_OFF: u32 = 0x51;
 const COMMAND_ANCHOR: (&[u8], &str) = (b"COMMAND_SHRUG_DESCRIPTION", "shrug");
 const MIN_COMMANDS: u32 = 8;
 const MAX_COMMANDS: u32 = 64;
 
 const MAX_CALLER_DEPTH: usize = 6;
 const MAX_CALLERS: usize = 2000;
+const MAX_LOOKUP_DEPTH: usize = 4;
+
+const SELECTED_EVENT: &[u8] = b"application_command_selected";
+/// In the table of an event's functions: the one that says its name.
+const EVENT_NAME_OFF: u32 = 0x20;
+
+/// What `read` in `ChatOptions` writes.
+const CHAT_OPTIONS_SIZE: u64 = 0xA8;
 
 /// What `plan` answers for one of Discord's own commands.
 const PLAN_BUILTIN_COMMAND: u64 = 9;
@@ -29,6 +38,13 @@ pub(crate) struct CommandTable {
     start: u32,
     end: u32,
     anchor: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandLookup {
+    pub typed: u32,
+    pub by_id: u32,
+    pub from_row: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +59,14 @@ pub(crate) struct ChatSubmit {
     /// In the message box: its text.
     pub text_off: usize,
     pub enter: ChatEnter,
+    pub options: Option<ChatOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatOptions {
+    pub read: u32,
+    pub show_wrong: u32,
+    pub drop: u32,
 }
 
 /// What Enter does while there is a list above the message box.
@@ -163,6 +187,128 @@ pub(crate) fn solve_command_list(pe: &PeImage, table: CommandTable) -> Option<u3
     steps_over_commands.then_some(list)
 }
 
+pub(crate) fn solve_command_lookup(
+    pe: &PeImage,
+    table: CommandTable,
+    list: u32,
+) -> Option<CommandLookup> {
+    let calls = |rva: u32| -> FxHashSet<u32> {
+        pe.find_function(rva)
+            .map(|f| decode(pe, f).iter().filter_map(call_target).collect())
+            .unwrap_or_default()
+    };
+    let list_calls = calls(list);
+    let (from_row, by_name) = single(rdata_lea_sites(pe, table.start).into_iter().filter_map(
+        |site| {
+            let reader = pe.find_function(site)?.begin_rva;
+            let from_row = calls(reader)
+                .intersection(&list_calls)
+                .copied()
+                .find(|&rva| reads_command_row(pe, rva))?;
+            Some((from_row, reader))
+        },
+    ))?;
+
+    let by_id = single(find_callers(pe, from_row).into_iter().filter(|&rva| {
+        ![list, by_name].contains(&rva) && !list_calls.contains(&rva) && checks_for_minus(pe, rva)
+    }))?;
+
+    let mut typed = by_name;
+    for _ in 0..MAX_LOOKUP_DEPTH {
+        let callers = find_callers(pe, typed);
+        if let [caller] = callers[..] {
+            typed = caller;
+            continue;
+        }
+        let matching = callers.iter().filter(|&&caller| passes_typed_text(pe, caller, typed));
+        return (matching.count() >= 3).then_some(CommandLookup {
+            typed,
+            by_id,
+            from_row,
+        });
+    }
+    None
+}
+
+/// Discord tells its servers which command someone selected. Returns the function that only does
+/// that.
+pub(crate) fn solve_command_selected_event(pe: &PeImage) -> Option<u32> {
+    let rdata = pe.rdata_bytes();
+    let rdata_rva = pe.rdata.virtual_address;
+    let events = memmem::find_iter(rdata, SELECTED_EVENT)
+        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|name| {
+            let name = (pe.image_base + u64::from(name)).to_le_bytes();
+            memmem::find_iter(rdata, &name).map(|at| at as u32).collect::<Vec<_>>()
+        })
+        .filter_map(|at| (rdata_rva + at).checked_sub(EVENT_NAME_OFF));
+    single(
+        events
+            .flat_map(|event| rdata_lea_sites(pe, event))
+            .filter_map(|site| Some(pe.find_function(site)?.begin_rva)),
+    )
+}
+
+fn find_callers(pe: &PeImage, rva: u32) -> Vec<u32> {
+    find_direct_callers_batch(pe, &[rva]).into_values().flatten().collect()
+}
+
+fn checks_for_minus(pe: &PeImage, rva: u32) -> bool {
+    pe.find_function(rva).is_some_and(|f| {
+        decode(pe, f).iter().take(24).any(|instr| {
+            instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_kind() == OpKind::Memory
+                && instr.op1_kind() == OpKind::Immediate32
+                && instr.immediate(1) == u64::from(b'-')
+        })
+    })
+}
+
+fn reads_command_row(pe: &PeImage, rva: u32) -> bool {
+    let Some(f) = pe.find_function(rva).filter(|f| f.begin_rva == rva) else {
+        return false;
+    };
+    let code = decode(pe, f);
+    let Some(options_size) = code.iter().find(|instr| {
+        instr.mnemonic() == Mnemonic::Imul
+            && instr.op1_kind() == OpKind::Memory
+            && instr.memory_displacement64() == u64::from(COMMAND_OPTIONS_OFF + 8)
+            && instr.immediate(2) == u64::from(COMMAND_SIZE)
+    }) else {
+        return false;
+    };
+    let reads = |mnemonic: Mnemonic, off: u32| {
+        code.iter().any(|instr| {
+            instr.mnemonic() == mnemonic
+                && instr.op1_kind() == OpKind::Memory
+                && instr.memory_base() == options_size.memory_base()
+                && instr.memory_displacement64() == u64::from(off)
+        })
+    };
+    reads(Mnemonic::Movzx, COMMAND_ID_OFF) && reads(Mnemonic::Mov, COMMAND_OPTIONS_OFF)
+}
+
+fn passes_typed_text(pe: &PeImage, caller: u32, callee: u32) -> bool {
+    let Some(f) = pe.find_function(caller) else {
+        return false;
+    };
+    let code = decode(pe, f);
+    let Some(at) = code.iter().position(|instr| call_target(instr) == Some(callee)) else {
+        return false;
+    };
+    let mut stack_args: Vec<(u64, usize)> = code[at.saturating_sub(16)..at]
+        .iter()
+        .filter(|instr| {
+            instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_kind() == OpKind::Memory
+                && instr.memory_base() == Register::RSP
+        })
+        .map(|instr| (instr.memory_displacement64(), instr.memory_size().size()))
+        .collect();
+    stack_args.sort_unstable();
+    stack_args == [(0x20, 8), (0x28, 8), (0x30, 1), (0x38, 8), (0x40, 8)]
+}
+
 /// Sending starts in the chat's `submit`. It asks `plan` what the text is, and that has to look
 /// for Discord's own commands, so both are among the callers of whatever reads their table.
 pub(crate) fn solve_chat_submit(pe: &PeImage, table: CommandTable) -> Option<ChatSubmit> {
@@ -270,6 +416,51 @@ fn match_chat_submit(pe: &PeImage, f: RuntimeFunction) -> Option<ChatSubmit> {
         box_off,
         text_off,
         enter,
+        options: arm(9).and_then(|at| solve_chat_options(pe, &code[at..])),
+    })
+}
+
+/// ```text
+/// call read(&options, ..)
+/// call show_and_report(&options, ..)
+/// test al, al
+/// jne  ..
+/// call run_builtin_command
+/// ```
+fn solve_chat_options(pe: &PeImage, builtin_command: &[Instruction]) -> Option<ChatOptions> {
+    let function = |rva: u32| {
+        let f = pe.find_function(rva).filter(|f| f.begin_rva == rva)?;
+        let code = decode(pe, f);
+        let calls: Vec<u32> = code.iter().filter_map(call_target).collect();
+        Some((code, calls))
+    };
+    let is_test = |instr: &Instruction| {
+        instr.mnemonic() == Mnemonic::Test && instr.op0_register() == Register::AL
+    };
+    let shown = builtin_command.iter().take(40).position(is_test)?;
+    let mut calls = builtin_command[..shown].iter().rev().filter_map(call_target);
+    let (show_and_drop, read) = (calls.next()?, calls.next()?);
+
+    let (code, calls) = function(show_and_drop)?;
+    let &[_, show_and_report, drop] = &calls[..] else {
+        return None;
+    };
+    let copies_options = code.iter().any(|instr| {
+        instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_register() == Register::R8D
+            && instr.op1_kind() == OpKind::Immediate32
+            && instr.immediate(1) == CHAT_OPTIONS_SIZE
+    });
+    let (code, calls) = function(show_and_report)?;
+    let &[show_wrong, .., _] = &calls[..] else {
+        return None;
+    };
+    let first_call = code.iter().position(|instr| call_target(instr).is_some())?;
+    let reports_if_shown = code[first_call..].iter().take(4).any(is_test);
+    (copies_options && reports_if_shown).then_some(ChatOptions {
+        read,
+        show_wrong,
+        drop,
     })
 }
 

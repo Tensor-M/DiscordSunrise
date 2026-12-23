@@ -148,6 +148,22 @@ describe("@sunrise/vencord-compat", () => {
           description: "Ping command",
           execute: () => ({ ok: true, reply_text: "pong", send_content: null }),
         },
+        {
+          name: "roll",
+          description: "Has choices",
+          options: [
+            {
+              name: "sides",
+              description: "Sides",
+              type: 4,
+              choices: [
+                { name: "six", label: "Six", value: 6 },
+                { name: "eight", value: 8 },
+              ],
+            },
+          ],
+          execute: ([sides]) => `${sides.name} ${sides.value}`,
+        },
       ],
       contextMenus: {
         message: (items) => [...items, ui.text("Inspect")],
@@ -162,6 +178,19 @@ describe("@sunrise/vencord-compat", () => {
 
     plugin.start();
     expect(host.runCommand("ping").reply_text).toBe("pong");
+    expect(host.runCommand("roll", { sides: 6 }).reply_text).toBe("sides 6");
+    expect(host.state.commands.get("roll")?.def.options).toEqual([
+      {
+        name: "sides",
+        description: "Sides",
+        option_type: "Integer",
+        required: false,
+        choices: [
+          { name: "Six", value: 6 },
+          { name: "eight", value: 8 },
+        ],
+      },
+    ]);
     expect(ContextMenu.build("message").length).toBe(1);
     expect(MessageDecorations.renderAll("900").length).toBe(1);
     expect(MessageAccessories.renderAll("900").length).toBe(1);

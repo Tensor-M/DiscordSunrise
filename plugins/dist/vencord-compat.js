@@ -1555,7 +1555,11 @@ var Commands = {
       name: opt.name,
       description: opt.description,
       option_type: mapOptionType(opt.type),
-      required: Boolean(opt.required)
+      required: Boolean(opt.required),
+      choices: opt.choices?.map((choice) => ({
+        name: choice.displayName ?? choice.label ?? choice.name,
+        value: choice.value
+      }))
     }));
     return createSunriseClient(pluginId).commands.register({
       plugin_id: pluginId,

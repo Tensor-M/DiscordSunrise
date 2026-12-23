@@ -1466,7 +1466,7 @@ function getBlockedTypingCount() {
 var silent_typing_default = definePlugin({
   id: "silent-typing",
   name: "SilentTyping",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Prevents Discord from broadcasting your typing status in channels and DMs.",
   authors: ["Sunrise"],
   permissions: ["REST_INTERCEPT", "COMMANDS", "UI_SLOTS"],
@@ -1495,9 +1495,14 @@ var silent_typing_default = definePlugin({
       options: [
         {
           name: "state",
-          description: "on, off, or status",
+          description: "Turn it on or off, or show the status",
           option_type: "String",
-          required: false
+          required: false,
+          choices: [
+            { name: "on", value: "on" },
+            { name: "off", value: "off" },
+            { name: "status", value: "status" }
+          ]
         }
       ]
     }, (_inv, args) => {

@@ -8,18 +8,26 @@
 //! everything that belongs to it, like slowmode, replies and attachments.
 //!
 //! Discord's list of commands has a fixed table for its own ones. The function that turns it into
-//! a list gets a longer table, with the plugins' commands at the end.
+//! a list gets a longer table, with the plugins' commands at the end. Discord looks up the command
+//! in the message box in the fixed table again, by its name and by its number. Where it finds
+//! nothing, it gets the plugin's command, and shows fields for the options like for its own.
+//! If one is missing or wrong when a command is sent, Discord shows which, and nothing runs.
+//! Discord also reports to its servers which command was selected, except for the plugins' ones.
 
 use parking_lot::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    CommandDef, LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_BOX, OFF_CHAT_BOX_TEXT,
-    OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW, RVA_APP_ENTITY, RVA_CHAT_PLAN_DROP,
+    CommandChoiceValue, CommandDef, CommandOption, CommandOptionType, LocatorTable,
+    OFF_APP_ENTITIES, OFF_CHAT_BOX, OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_LIST_ROW,
+    RVA_APP_ENTITY, RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP,
+    RVA_CHAT_SHOW_WRONG_OPTION, RVA_COMMAND_FROM_ROW,
 };
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::redraw::{AppUpdateBindings, with_window_update};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
@@ -70,6 +78,20 @@ pub type FnChatPlan = unsafe extern "C" fn(
 pub type FnChatEnter =
     unsafe extern "C" fn(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext) -> u8;
 type FnPlanDrop = unsafe extern "C" fn(plan: *mut Plan);
+type FnChatOptions = unsafe extern "C" fn(
+    options: *mut ChatOptions,
+    state: *mut c_void,
+    channel_id: u64,
+    text: *const u8,
+    text_len: usize,
+) -> *mut c_void;
+type FnShowWrongOption = unsafe extern "C" fn(
+    chat: *mut c_void,
+    channel_id: u64,
+    options: *const ChatOptions,
+    cx: *mut ViewContext,
+) -> u8;
+type FnChatOptionsDrop = unsafe extern "C" fn(options: *mut ChatOptions) -> *mut c_void;
 type FnAppEntity =
     unsafe extern "C" fn(entities: *mut c_void, index: u32, generation: u32) -> *mut c_void;
 
@@ -77,6 +99,9 @@ static ORIG_CHAT_SUBMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut()
 static ORIG_CHAT_PLAN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_CHAT_ENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_LIST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_COMMAND_SELECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -84,6 +109,8 @@ struct Bindings {
     entity: FnAppEntity,
     entities_off: usize,
     plan_drop: FnPlanDrop,
+    command_from_row: Option<FnCommandFromRow>,
+    wrong_option: Option<WrongOptionBindings>,
     /// In a chat: which entity its message box is.
     box_off: usize,
     /// In a message box: its text.
@@ -92,6 +119,13 @@ struct Bindings {
     picks_off: usize,
     /// In a chat: which row of that list is highlighted.
     row_off: usize,
+}
+
+#[derive(Clone, Copy)]
+struct WrongOptionBindings {
+    read: FnChatOptions,
+    show: FnShowWrongOption,
+    drop: FnChatOptionsDrop,
 }
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
@@ -136,6 +170,8 @@ pub enum AfterCommand {
 pub trait CommandHost: Send + Sync {
     /// Called on the UI thread for everything that is sent, so it has to be quick.
     fn is_command(&self, text: &str) -> bool;
+    /// Whether nothing is missing or wrong. Called on the UI thread, like `is_command`.
+    fn is_complete(&self, text: &str) -> bool;
     /// Called on the UI thread. `finish_command` has to follow, from any thread.
     fn run(&self, command: TypedCommand);
     fn commands(&self) -> Vec<CommandDef>;
@@ -154,7 +190,11 @@ pub fn register_command_host(host: Arc<dyn CommandHost>) {
 
 /// What `submit` is doing on this thread.
 enum Submitting {
-    Typed(Chat),
+    Typed {
+        chat: Chat,
+        view: *mut c_void,
+        cx: *mut ViewContext,
+    },
     Finishing {
         command: TypedCommand,
         /// None empties the message box.
@@ -165,6 +205,7 @@ enum Submitting {
 
 thread_local! {
     static SUBMITTING: RefCell<Option<Submitting>> = const { RefCell::new(None) };
+    static IS_PLANNING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn chat_submit_hook_target() -> *const c_void {
@@ -183,6 +224,18 @@ pub fn command_list_hook_target() -> *const c_void {
     sunrise_command_list_detour as *const c_void
 }
 
+pub fn typed_command_hook_target() -> *const c_void {
+    sunrise_typed_command_detour as *const c_void
+}
+
+pub fn command_by_id_hook_target() -> *const c_void {
+    sunrise_command_by_id_detour as *const c_void
+}
+
+pub fn command_selected_hook_target() -> *const c_void {
+    sunrise_command_selected_detour as *const c_void
+}
+
 pub fn install_chat_submit_orig_ptr(orig: *mut c_void) {
     ORIG_CHAT_SUBMIT.store(orig, Ordering::Release);
 }
@@ -199,6 +252,18 @@ pub fn install_command_list_orig_ptr(orig: *mut c_void) {
     ORIG_COMMAND_LIST.store(orig, Ordering::Release);
 }
 
+pub fn install_typed_command_orig_ptr(orig: *mut c_void) {
+    ORIG_TYPED_COMMAND.store(orig, Ordering::Release);
+}
+
+pub fn install_command_by_id_orig_ptr(orig: *mut c_void) {
+    ORIG_COMMAND_BY_ID.store(orig, Ordering::Release);
+}
+
+pub fn install_command_selected_orig_ptr(orig: *mut c_void) {
+    ORIG_COMMAND_SELECTED.store(orig, Ordering::Release);
+}
+
 pub fn is_slash_commands_hook_installed() -> bool {
     BINDINGS.lock().is_some()
         && !ORIG_CHAT_SUBMIT.load(Ordering::Acquire).is_null()
@@ -208,6 +273,12 @@ pub fn is_slash_commands_hook_installed() -> bool {
 
 pub fn is_command_list_hook_installed() -> bool {
     !ORIG_COMMAND_LIST.load(Ordering::Acquire).is_null()
+}
+
+pub fn are_option_fields_installed() -> bool {
+    !ORIG_TYPED_COMMAND.load(Ordering::Acquire).is_null()
+        && !ORIG_COMMAND_BY_ID.load(Ordering::Acquire).is_null()
+        && command_from_row().is_some()
 }
 
 /// Returns false if something is missing. Commands are sent as text then, like without Sunrise.
@@ -244,6 +315,16 @@ pub fn install_slash_commands_from_locators(
             entity: std::mem::transmute::<usize, FnAppEntity>(entity),
             entities_off,
             plan_drop: std::mem::transmute::<usize, FnPlanDrop>(plan_drop),
+            command_from_row: function(RVA_COMMAND_FROM_ROW)
+                .map(|va| std::mem::transmute::<usize, FnCommandFromRow>(va)),
+            wrong_option: function(RVA_CHAT_OPTIONS)
+                .zip(function(RVA_CHAT_SHOW_WRONG_OPTION))
+                .zip(function(RVA_CHAT_OPTIONS_DROP))
+                .map(|((read, show), drop)| WrongOptionBindings {
+                    read: std::mem::transmute::<usize, FnChatOptions>(read),
+                    show: std::mem::transmute::<usize, FnShowWrongOption>(show),
+                    drop: std::mem::transmute::<usize, FnChatOptionsDrop>(drop),
+                }),
             box_off,
             text_off,
             picks_off,
@@ -270,13 +351,17 @@ pub unsafe extern "C" fn sunrise_chat_submit_detour(
         flag,
         cx: unsafe { cx.read() },
     };
-    let outer = SUBMITTING.replace(Some(Submitting::Typed(typed_in)));
+    let outer = SUBMITTING.replace(Some(Submitting::Typed {
+        chat: typed_in,
+        view: chat,
+        cx,
+    }));
     unsafe { orig(chat, flag, window, cx) };
     SUBMITTING.set(outer);
 }
 
-/// Enter picks a row while the list of commands is open. Discord opens it again for every colon,
-/// since that is how its options are typed, and picking would drop what stands behind the name.
+/// Enter picks a row while the list of commands is open. Discord opens it again for every colon
+/// if it does not know a command's options, and picking would drop what stands behind the name.
 /// If someone moved to another row, they want that one, which can be a bot's with the same name.
 pub unsafe extern "C" fn sunrise_chat_enter_detour(
     chat: *mut c_void,
@@ -289,7 +374,7 @@ pub unsafe extern "C" fn sunrise_chat_enter_detour(
     }
     let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
     let bindings = *BINDINGS.lock();
-    if let Some(bindings) = bindings {
+    if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed()) {
         unsafe {
             let row = *((chat as usize + bindings.row_off) as *const usize);
             let text = text_in_box(bindings, chat, (*cx).app);
@@ -337,7 +422,9 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     }
     let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
     let plan_for = |text: &str| unsafe {
+        IS_PLANNING.set(true);
         orig(plan, state, channel_id, text.as_ptr(), text.len());
+        IS_PLANNING.set(false);
         (*plan).tag
     };
     let bindings = *BINDINGS.lock();
@@ -347,7 +434,9 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     };
     let (Some(bindings), Some(typed), Some(submitting)) = (bindings, typed, SUBMITTING.take())
     else {
+        IS_PLANNING.set(true);
         unsafe { orig(plan, state, channel_id, text, text_len) };
+        IS_PLANNING.set(false);
         if IS_HOLDING.load(Ordering::Acquire) {
             unsafe { (*plan).tag = PLAN_BLOCKED };
         }
@@ -357,7 +446,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     let answer = |tag: i64| unsafe { (*plan).tag = tag };
 
     match submitting {
-        Submitting::Typed(chat) => {
+        Submitting::Typed { chat, view, cx } => {
             let command = TypedCommand {
                 text: typed.to_owned(),
                 channel_id,
@@ -368,7 +457,9 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
             if let Some(host) = host().filter(|host| !is_discords && host.is_command(typed)) {
                 unsafe { drop_plan(bindings, plan) };
                 answer(PLAN_NOTHING);
-                if start_running(&command) {
+                let shows_wrong_option = !host.is_complete(typed)
+                    && unsafe { show_wrong_option(bindings, state, view, cx, channel_id, typed) };
+                if !shows_wrong_option && start_running(&command) {
                     host.run(command);
                 }
             }
@@ -409,6 +500,32 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         }
     }
     plan
+}
+
+type ChatOptions = [u64; 21];
+const NO_CHAT_OPTIONS: u32 = 2;
+
+unsafe fn show_wrong_option(
+    bindings: Bindings,
+    state: *mut c_void,
+    view: *mut c_void,
+    cx: *mut ViewContext,
+    channel_id: u64,
+    text: &str,
+) -> bool {
+    let Some(wrong_option) = bindings.wrong_option.filter(|_| are_option_fields_installed()) else {
+        return false;
+    };
+    let mut options: ChatOptions = [0; 21];
+    unsafe {
+        (wrong_option.read)(&mut options, state, channel_id, text.as_ptr(), text.len());
+        if options[0] as u32 == NO_CHAT_OPTIONS {
+            return false;
+        }
+        let is_shown = (wrong_option.show)(view, channel_id, &options, cx) != 0;
+        (wrong_option.drop)(&mut options);
+        is_shown
+    }
 }
 
 static SUBMIT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -618,7 +735,6 @@ const _: () = assert!(std::mem::offset_of!(CommandRow, options) == 0x40);
 const _: () = assert!(std::mem::offset_of!(CommandRow, id) == 0x51);
 const _: () = assert!(std::mem::offset_of!(OptionRow, kind) == 0x54);
 
-const OPTION_KIND_TEXT: u32 = 3;
 const NO_DESCRIPTION_KEY: &str = "SUNRISE_PLUGIN_COMMAND";
 const MAX_TEXT_LEN: usize = 1 << 20;
 const MAX_NAME_LEN: usize = 32;
@@ -651,11 +767,32 @@ impl From<&'static str> for StaticStr {
     }
 }
 
+impl DiscordsString {
+    fn leak(text: &str) -> Self {
+        Self {
+            capacity: 0,
+            text: StaticStr::leak(text.to_owned()),
+        }
+    }
+}
+
+impl From<&'static str> for DiscordsString {
+    fn from(text: &'static str) -> Self {
+        Self {
+            capacity: 0,
+            text: text.into(),
+        }
+    }
+}
+
 /// Discord's table with commands of plugins at the end.
 struct CommandTable {
     discords: usize,
+    discords_len: usize,
     commands: Vec<CommandDef>,
     rows: &'static [CommandRow],
+    /// For every option of the plugins' commands.
+    choices: Vec<&'static [&'static [Choice]]>,
 }
 
 unsafe impl Send for CommandTable {}
@@ -711,11 +848,13 @@ unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
         None if tables.len() >= MAX_TABLES => return None,
         None => {
             let own = unsafe { std::slice::from_raw_parts(rows.next, len) };
-            let rows = build_rows(own, &commands);
+            let (rows, choices) = build_rows(own, &commands);
             tables.push(CommandTable {
                 discords,
+                discords_len: len,
                 commands,
                 rows,
+                choices,
             });
             rows
         }
@@ -727,7 +866,361 @@ unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
     })
 }
 
-fn build_rows(discords: &[CommandRow], commands: &[CommandDef]) -> &'static [CommandRow] {
+const NO_COMMAND: u64 = u64::MAX;
+
+type Command = [u64; 20];
+/// Which part of a command points to its options.
+const COMMAND_OPTIONS: usize = 19;
+
+#[repr(C)]
+pub struct FoundCommand {
+    command: Command,
+    section: DiscordsString,
+    match_rank: u64,
+    options: StaticStr,
+}
+
+/// With a capacity of 0, Discord never frees the text.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiscordsString {
+    capacity: usize,
+    text: StaticStr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CommandOptions {
+    counts: [usize; 2],
+    capacity: usize,
+    first: *mut BuiltOption,
+    len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BuiltOption {
+    limits: [u64; 4],
+    name: DiscordsString,
+    description: DiscordsString,
+    choices: Choices,
+    others: [u8; 0xBA],
+    kind: u8,
+    more: [u8; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Choices {
+    capacity: usize,
+    first: *const Choice,
+    len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Choice {
+    name: DiscordsString,
+    translations: [[u64; 3]; 2],
+    value: [u64; 3],
+}
+
+unsafe impl Send for Choice {}
+unsafe impl Sync for Choice {}
+
+const NO_TRANSLATION: u64 = u64::MAX;
+const INTEGER_VALUE: u64 = 1 << 63;
+const NUMBER_VALUE: u64 = INTEGER_VALUE + 1;
+
+const _: () = assert!(std::mem::offset_of!(BuiltOption, choices) == 0x50);
+const _: () = assert!(std::mem::offset_of!(BuiltOption, kind) == 0x122);
+const _: () = assert!(std::mem::size_of::<BuiltOption>() == 0x128);
+const _: () = assert!(std::mem::size_of::<Choice>() == 0x60);
+
+const _: () = assert!(std::mem::offset_of!(FoundCommand, section) == 0xa0);
+const _: () = assert!(std::mem::offset_of!(FoundCommand, options) == 0xc0);
+const _: () = assert!(std::mem::size_of::<FoundCommand>() == 0xd0);
+
+pub type FnTypedCommand = unsafe extern "C" fn(
+    found: *mut FoundCommand,
+    state: *mut c_void,
+    channel_id: u64,
+    text: *const u8,
+    text_len: usize,
+    now: u64,
+    is_fixed_time: u8,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut FoundCommand;
+pub type FnCommandById = unsafe extern "C" fn(
+    command: *mut Command,
+    state: *mut c_void,
+    channel_id: u64,
+    id: *const u8,
+    id_len: usize,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut Command;
+pub type FnCommandSelected = unsafe extern "C" fn(
+    state: *mut c_void,
+    command: *const Command,
+    source: *const u8,
+    source_len: usize,
+    section: u8,
+    list_len: u64,
+    query_len: u64,
+);
+type FnCommandFromRow = unsafe extern "C" fn(
+    command: *mut Command,
+    state: *mut c_void,
+    row: *const CommandRow,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut c_void;
+
+pub unsafe extern "C" fn sunrise_typed_command_detour(
+    found: *mut FoundCommand,
+    state: *mut c_void,
+    channel_id: u64,
+    text: *const u8,
+    text_len: usize,
+    now: u64,
+    is_fixed_time: u8,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut FoundCommand {
+    let orig = ORIG_TYPED_COMMAND.load(Ordering::Acquire);
+    if orig.is_null() {
+        return found;
+    }
+    let orig: FnTypedCommand = unsafe { std::mem::transmute(orig) };
+    unsafe {
+        orig(
+            found,
+            state,
+            channel_id,
+            text,
+            text_len,
+            now,
+            is_fixed_time,
+            language,
+            language_vtable,
+        );
+        if (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+            return found;
+        }
+        let typed = StaticStr {
+            ptr: text,
+            len: text_len,
+        };
+        let typed = typed.as_str().unwrap_or_default().trim_start();
+        let name_len = typed.find(char::is_whitespace).unwrap_or(typed.len());
+        let (name, options) = typed.split_at(name_len);
+        let row = find_plugin_row(|row| {
+            row.name.as_str().is_some_and(|other| other.eq_ignore_ascii_case(name))
+        });
+        if make_command(&mut (*found).command, state, row, language, language_vtable) {
+            (*found).section = "".into();
+            (*found).match_rank = 0;
+            (*found).options = options.into();
+        }
+    }
+    found
+}
+
+pub unsafe extern "C" fn sunrise_command_by_id_detour(
+    command: *mut Command,
+    state: *mut c_void,
+    channel_id: u64,
+    id: *const u8,
+    id_len: usize,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> *mut Command {
+    let orig = ORIG_COMMAND_BY_ID.load(Ordering::Acquire);
+    if orig.is_null() {
+        return command;
+    }
+    let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
+    unsafe {
+        orig(command, state, channel_id, id, id_len, language, language_vtable);
+        if (*command)[0] != NO_COMMAND {
+            return command;
+        }
+        let id = StaticStr {
+            ptr: id,
+            len: id_len,
+        };
+        let row = own_command_id(id).and_then(|id| find_plugin_row(|row| row.id == id));
+        make_command(command, state, row, language, language_vtable);
+    }
+    command
+}
+
+pub unsafe extern "C" fn sunrise_command_selected_detour(
+    state: *mut c_void,
+    command: *const Command,
+    source: *const u8,
+    source_len: usize,
+    section: u8,
+    list_len: u64,
+    query_len: u64,
+) {
+    let orig = ORIG_COMMAND_SELECTED.load(Ordering::Acquire);
+    if orig.is_null() {
+        return;
+    }
+    let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
+    let [_, id, id_len, ..] = unsafe { *command };
+    let id = StaticStr {
+        ptr: id as *const u8,
+        len: id_len as usize,
+    };
+    if !own_command_id(id).is_some_and(is_plugins_id) {
+        unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
+    }
+}
+
+/// Commands that do not belong to a bot have negative numbers.
+fn own_command_id(id: StaticStr) -> Option<u8> {
+    unsafe { id.as_str() }?.strip_prefix('-')?.parse().ok()
+}
+
+fn is_plugins_id(id: u8) -> bool {
+    TABLES
+        .lock()
+        .iter()
+        .any(|table| table.rows[table.discords_len..].iter().any(|row| row.id == id))
+}
+
+fn command_from_row() -> Option<FnCommandFromRow> {
+    BINDINGS.lock().and_then(|bindings| bindings.command_from_row)
+}
+
+struct PluginRow {
+    row: &'static CommandRow,
+    choices: &'static [&'static [Choice]],
+    discords: &'static [CommandRow],
+}
+
+fn find_plugin_row(is_wanted: impl Fn(&CommandRow) -> bool) -> Option<PluginRow> {
+    let host = host().filter(|_| is_slash_commands_hook_installed())?;
+    let commands = host.commands();
+    let tables = TABLES.lock();
+    let table = tables.iter().find(|table| table.commands == commands)?;
+    let (discords, rows) = table.rows.split_at(table.discords_len);
+    let at = rows.iter().position(is_wanted)?;
+    Some(PluginRow {
+        row: &rows[at],
+        choices: table.choices[at],
+        discords,
+    })
+}
+
+unsafe fn make_command(
+    command: *mut Command,
+    state: *mut c_void,
+    row: Option<PluginRow>,
+    language: *mut c_void,
+    language_vtable: *const c_void,
+) -> bool {
+    let (Some(plugin), Some(command_from_row)) = (row, command_from_row()) else {
+        return false;
+    };
+    let from_row = |row: &CommandRow, command: *mut Command| unsafe {
+        command_from_row(command, state, row, language, language_vtable);
+    };
+    from_row(plugin.row, command);
+    let has_choices = plugin.choices.iter().any(|choices| !choices.is_empty());
+    if has_choices && *KNOWS_CHOICES.lock().get_or_insert_with(|| knows_choices(plugin.discords, from_row)) {
+        unsafe {
+            let options = (*command)[COMMAND_OPTIONS] as *const CommandOptions;
+            for (at, choices) in plugin.choices.iter().enumerate() {
+                (*(*options).first.add(at)).choices = Choices {
+                    capacity: 0,
+                    first: choices.as_ptr(),
+                    len: choices.len(),
+                };
+            }
+        }
+    }
+    true
+}
+
+static KNOWS_CHOICES: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Looks for the choices of Discord's own commands where the plugins' ones will be put. A command
+/// that was made for this stays in memory.
+fn knows_choices(
+    discords: &[CommandRow],
+    from_row: impl Fn(&CommandRow, *mut Command),
+) -> bool {
+    let options_of = |row: &CommandRow| match row.options_len {
+        0 => &[][..],
+        len => unsafe { std::slice::from_raw_parts(row.options, len) },
+    };
+    let has_choices = |option: &OptionRow| option.flags[2] != 0;
+    let Some(row) = discords.iter().find(|row| options_of(row).iter().any(has_choices)) else {
+        return false;
+    };
+    let mut command = [0; 20];
+    from_row(row, &mut command);
+    let is_known = read_memory::<CommandOptions>(command[COMMAND_OPTIONS] as usize).is_some_and(|options| {
+        options.len >= row.options_len
+            && options_of(row).iter().enumerate().all(|(at, option)| {
+                let address = options.first as usize + at * std::mem::size_of::<BuiltOption>();
+                read_memory(address).is_some_and(|built| is_same_option(option, &built))
+            })
+    });
+    if !is_known {
+        tracing::warn!("options of commands look different, so they have no choices");
+    }
+    is_known
+}
+
+fn is_same_option(row: &OptionRow, built: &BuiltOption) -> bool {
+    let is_choice = |at: usize| {
+        let address = built.choices.first as usize + at * std::mem::size_of::<Choice>();
+        read_memory::<Choice>(address).is_some_and(|choice| {
+            choice.name.text.len > 0
+                && has_text(choice.name)
+                && choice.translations.iter().all(|text| text[0] == NO_TRANSLATION)
+                && choice.value[0] == INTEGER_VALUE
+        })
+    };
+    let has_right_choices = match row.flags[2] {
+        0 => built.choices.len == 0,
+        _ => (1..=MAX_OPTIONS).contains(&built.choices.len) && (0..built.choices.len).all(is_choice),
+    };
+    built.kind as u32 == row.kind
+        && has_text(built.name)
+        && unsafe { built.name.text.as_str() == row.name.as_str() }
+        && has_right_choices
+}
+
+fn has_text(string: DiscordsString) -> bool {
+    let StaticStr { ptr, len } = string.text;
+    len <= MAX_DESCRIPTION_CHARS && (0..len).all(|at| read_memory::<u8>(ptr as usize + at).is_some())
+}
+
+fn read_memory<T: Copy>(address: usize) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            value.as_mut_ptr() as *mut c_void,
+            std::mem::size_of::<T>(),
+            None,
+        )
+        .ok()?;
+        Some(value.assume_init())
+    }
+}
+
+type Rows = (&'static [CommandRow], Vec<&'static [&'static [Choice]]>);
+
+fn build_rows(discords: &[CommandRow], commands: &[CommandDef]) -> Rows {
     let is_taken = |name: &str| {
         discords
             .iter()
@@ -740,12 +1233,45 @@ fn build_rows(discords: &[CommandRow], commands: &[CommandDef]) -> &'static [Com
         .iter()
         .filter(|command| is_listable(&command.name) && !is_taken(&command.name))
         .take(MAX_PLUGIN_COMMANDS);
-    let rows: Vec<CommandRow> = discords
+    let (own, choices): (Vec<_>, Vec<_>) = listed
+        .zip(ids)
+        .map(|(command, id)| (command_row(command, id), command_choices(command)))
+        .unzip();
+    let rows: Vec<CommandRow> = discords.iter().copied().chain(own).collect();
+    (Box::leak(rows.into_boxed_slice()), choices)
+}
+
+fn listed_options(command: &CommandDef) -> impl Iterator<Item = &CommandOption> {
+    command
+        .options
         .iter()
-        .copied()
-        .chain(listed.zip(ids).map(|(command, id)| command_row(command, id)))
+        .filter(|option| is_listable(&option.name))
+        .take(MAX_OPTIONS)
+}
+
+fn command_choices(command: &CommandDef) -> &'static [&'static [Choice]] {
+    let choices: Vec<&'static [Choice]> = listed_options(command)
+        .map(|option| {
+            let choices: Vec<Choice> = option
+                .choices
+                .iter()
+                .map(|choice| Choice {
+                    name: DiscordsString::leak(&choice.name),
+                    translations: [[NO_TRANSLATION, 0, 0]; 2],
+                    value: match &choice.value {
+                        CommandChoiceValue::Integer(value) => [INTEGER_VALUE, *value as u64, 0],
+                        CommandChoiceValue::Number(value) => [NUMBER_VALUE, value.to_bits(), 0],
+                        CommandChoiceValue::String(value) => {
+                            let value = StaticStr::leak(value.clone());
+                            [0, value.ptr as u64, value.len as u64]
+                        }
+                    },
+                })
+                .collect();
+            &*Box::leak(choices.into_boxed_slice())
+        })
         .collect();
-    Box::leak(rows.into_boxed_slice())
+    Box::leak(choices.into_boxed_slice())
 }
 
 /// Whether what is picked from the list can be typed as well.
@@ -757,11 +1283,7 @@ fn is_listable(name: &str) -> bool {
 }
 
 fn command_row(command: &CommandDef, id: u8) -> CommandRow {
-    let options: Vec<OptionRow> = command
-        .options
-        .iter()
-        .filter(|option| is_listable(&option.name))
-        .take(MAX_OPTIONS)
+    let options: Vec<OptionRow> = listed_options(command)
         .map(|option| OptionRow {
             limits: [0; 4],
             name: StaticStr::leak(option.name.clone()),
@@ -769,7 +1291,7 @@ fn command_row(command: &CommandDef, id: u8) -> CommandRow {
             description: StaticStr::leak(plain_description(&option.description, &option.name)),
             is_required: option.required.into(),
             flags: [option.required.into(), 0, 0],
-            kind: OPTION_KIND_TEXT,
+            kind: discords_option_type(option.option_type),
         })
         .collect();
     let options = Box::leak(options.into_boxed_slice());
@@ -782,6 +1304,18 @@ fn command_row(command: &CommandDef, id: u8) -> CommandRow {
         options_len: options.len(),
         is_for_any_box: 0,
         id,
+    }
+}
+
+fn discords_option_type(option_type: CommandOptionType) -> u32 {
+    match option_type {
+        CommandOptionType::String => 3,
+        CommandOptionType::Integer => 4,
+        CommandOptionType::Boolean => 5,
+        CommandOptionType::User => 6,
+        CommandOptionType::Channel => 7,
+        CommandOptionType::Role => 8,
+        CommandOptionType::Number => 10,
     }
 }
 
@@ -809,7 +1343,7 @@ fn plain_description(description: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sunrise_abi::{CommandOption, CommandOptionType};
+    use sunrise_abi::CommandChoice;
 
     static APP: [u64; 1] = [0];
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -823,6 +1357,9 @@ mod tests {
         sent: Vec<String>,
         used_own_command: usize,
         dropped: usize,
+        reported: Vec<String>,
+        shown_options: Vec<String>,
+        dropped_options: usize,
         picked: usize,
     }
 
@@ -972,6 +1509,7 @@ mod tests {
     #[derive(Default)]
     struct Plugins {
         ran: Mutex<Vec<TypedCommand>>,
+        incomplete: Mutex<Vec<String>>,
         commands: Mutex<Vec<CommandDef>>,
     }
 
@@ -981,6 +1519,10 @@ mod tests {
                 .lock()
                 .iter()
                 .any(|command| text.split(' ').next() == Some(&format!("/{}", command.name)))
+        }
+
+        fn is_complete(&self, text: &str) -> bool {
+            !self.incomplete.lock().iter().any(|other| other == text)
         }
 
         fn run(&self, command: TypedCommand) {
@@ -1002,6 +1544,7 @@ mod tests {
                 description: "When".to_owned(),
                 option_type: CommandOptionType::Integer,
                 required: true,
+                choices: Vec::new(),
             }],
         }
     }
@@ -1016,6 +1559,8 @@ mod tests {
             entity: discord_entity,
             entities_off: 0x28,
             plan_drop: discord_plan_drop,
+            command_from_row: None,
+            wrong_option: None,
             box_off: std::mem::offset_of!(Chat, message_box),
             text_off: std::mem::offset_of!(MessageBox, text),
             picks_off: std::mem::offset_of!(Chat, picks),
@@ -1319,6 +1864,8 @@ mod tests {
             ]
         );
         assert_eq!(list(&discords).0, first, "the same commands use the same table");
+        let timestamp = unsafe { &*first.next.add(2) };
+        assert_eq!(unsafe { (*timestamp.options).kind }, 4, "an integer");
 
         let assert_only_discords = || {
             let (rows, listed) = list(&discords);
@@ -1330,6 +1877,392 @@ mod tests {
         *BINDINGS.lock() = Some(bindings());
         plugins.commands.lock().clear();
         assert_only_discords();
+    }
+
+    unsafe extern "C" fn discord_typed(
+        found: *mut FoundCommand,
+        _state: *mut c_void,
+        _channel_id: u64,
+        text: *const u8,
+        text_len: usize,
+        _now: u64,
+        _is_fixed_time: u8,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut FoundCommand {
+        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) });
+        let is_own = text.unwrap().starts_with("shrug");
+        unsafe { (*found).command[0] = if is_own { 1 } else { NO_COMMAND } };
+        found
+    }
+
+    unsafe extern "C" fn discord_by_id(
+        command: *mut Command,
+        _state: *mut c_void,
+        _channel_id: u64,
+        id: *const u8,
+        id_len: usize,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut Command {
+        let id = unsafe { std::slice::from_raw_parts(id, id_len) };
+        unsafe { (*command)[0] = if id == b"-1" { 1 } else { NO_COMMAND } };
+        command
+    }
+
+    unsafe extern "C" fn discord_from_row(
+        command: *mut Command,
+        _state: *mut c_void,
+        row: *const CommandRow,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut c_void {
+        unsafe { (*command)[0] = (*row).id.into() };
+        command as *mut c_void
+    }
+
+    unsafe extern "C" fn discord_reports(
+        _state: *mut c_void,
+        _command: *const Command,
+        source: *const u8,
+        source_len: usize,
+        section: u8,
+        _list_len: u64,
+        query_len: u64,
+    ) {
+        assert_eq!((section, query_len), (255, 3));
+        let source = unsafe { std::str::from_utf8(std::slice::from_raw_parts(source, source_len)) };
+        DISCORD.with_borrow_mut(|discord| discord.reported.push(source.unwrap().to_owned()));
+    }
+
+    fn look_up(text: &str) -> Option<(u64, String)> {
+        let mut found = std::mem::MaybeUninit::<FoundCommand>::zeroed();
+        let nobody = std::ptr::null_mut();
+        unsafe {
+            let (text, len) = (text.as_ptr(), text.len());
+            sunrise_typed_command_detour(
+                found.as_mut_ptr(),
+                nobody,
+                200,
+                text,
+                len,
+                0,
+                0,
+                nobody,
+                nobody,
+            );
+            let found = found.assume_init();
+            let options = found.options.as_str().unwrap_or_default().to_owned();
+            (found.command[0] != NO_COMMAND).then_some((found.command[0], options))
+        }
+    }
+
+    fn look_up_id(id: &str) -> Option<u64> {
+        let mut command = [0; 20];
+        let nobody = std::ptr::null_mut();
+        let (id, len) = (id.as_ptr(), id.len());
+        unsafe { sunrise_command_by_id_detour(&mut command, nobody, 200, id, len, nobody, nobody) };
+        Some(command[0]).filter(|id| *id != NO_COMMAND)
+    }
+
+    #[test]
+    fn discord_finds_plugin_commands_where_it_has_none_of_its_own() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&["timestamp", "shrug", "nick", "ml-stats"]);
+        install_typed_command_orig_ptr(discord_typed as *mut c_void);
+        install_command_by_id_orig_ptr(discord_by_id as *mut c_void);
+        assert!(!are_option_fields_installed());
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(discord_from_row),
+            ..bindings()
+        });
+        assert!(are_option_fields_installed());
+        type_in_box("/timestamp ti");
+        open_list(0);
+        press_enter();
+        assert_eq!(message_box(), "/picked ", "Discord knows the options and lets people pick them");
+
+        let discords = [
+            command_row(&command("shrug", "Discord's"), 1),
+            command_row(&command("nick", "Discord's, but not everywhere"), 7),
+        ];
+        TABLES.lock().clear();
+        assert_eq!(look_up("timestamp"), None, "Discord has not listed anything yet");
+        list(&discords);
+
+        let found = |id, options: &str| Some((id, options.to_owned()));
+        assert_eq!(look_up("timestamp"), found(255, ""));
+        assert_eq!(look_up(" Timestamp time:now  style:"), found(255, " time:now  style:"));
+        assert_eq!(look_up("ml-stats\n"), found(254, "\n"));
+        assert_eq!(look_up("shrug oh well"), found(1, ""));
+        for text in ["", " ", "time", "timestamps", "timestamp:now", "nick", "say timestamp"] {
+            assert_eq!(look_up(text), None, "{text}");
+        }
+        for id in ["-255", "-254", "-1"] {
+            assert_eq!(look_up_id(id), id[1..].parse().ok());
+        }
+        for id in ["", "-", "-7", "-253", "255", "-511", "1234567890"] {
+            assert_eq!(look_up_id(id), None, "{id}");
+        }
+
+        install_command_selected_orig_ptr(discord_reports as *mut c_void);
+        for (id, is_reported) in [("-255", false), ("-254", false), ("-1", true), ("1234567890", true)] {
+            let mut command = [0; 20];
+            (command[1], command[2]) = (id.as_ptr() as u64, id.len() as u64);
+            let nobody = std::ptr::null_mut();
+            unsafe { sunrise_command_selected_detour(nobody, &command, id.as_ptr(), id.len(), 255, 0, 3) };
+            let reported = DISCORD.with_borrow_mut(|discord| std::mem::take(&mut discord.reported));
+            assert_eq!(reported, is_reported.then_some(id).into_iter().collect::<Vec<_>>());
+        }
+
+        IS_PLANNING.set(true);
+        assert_eq!(look_up("timestamp"), None);
+        IS_PLANNING.set(false);
+        plugins.commands.lock().remove(0);
+        assert_eq!(look_up("timestamp"), None);
+        assert_eq!(look_up_id("-255"), None);
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    unsafe extern "C" fn discord_options(
+        options: *mut ChatOptions,
+        _state: *mut c_void,
+        channel_id: u64,
+        text: *const u8,
+        text_len: usize,
+    ) -> *mut c_void {
+        assert_eq!(channel_id, 200);
+        assert!(!IS_PLANNING.get());
+        let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(text, text_len)) };
+        let result = match text.unwrap() {
+            "/timestamp gone" => NO_CHAT_OPTIONS.into(),
+            text if text.ends_with(':') => 1,
+            _ => 0,
+        };
+        unsafe { (*options)[0] = result };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn discord_show_option(
+        chat: *mut c_void,
+        channel_id: u64,
+        options: *const ChatOptions,
+        cx: *mut ViewContext,
+    ) -> u8 {
+        assert_eq!((chat, channel_id), (chat_ptr(), 200));
+        assert_eq!(unsafe { (*cx).entity_index }, 7);
+        let is_wrong = unsafe { (*options)[0] == 1 };
+        if is_wrong {
+            DISCORD.with_borrow_mut(|discord| {
+                let text = discord.message_box.clone();
+                discord.shown_options.push(text);
+            });
+        }
+        is_wrong.into()
+    }
+
+    unsafe extern "C" fn discord_options_drop(_options: *mut ChatOptions) -> *mut c_void {
+        DISCORD.with_borrow_mut(|discord| discord.dropped_options += 1);
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn a_missing_option_is_shown_instead_of_running() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&["timestamp"]);
+        let incomplete = ["/timestamp time:", "/timestamp", "/timestamp gone"];
+        *plugins.incomplete.lock() = incomplete.map(str::to_owned).to_vec();
+        let press_enter_with = |text: &str| {
+            type_in_box(text);
+            press_enter();
+            assert_eq!(message_box(), text);
+        };
+        press_enter_with("/timestamp time:");
+        assert_eq!(plugins.ran.lock().len(), 1, "the function was not found");
+
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(discord_from_row),
+            wrong_option: Some(WrongOptionBindings {
+                read: discord_options,
+                show: discord_show_option,
+                drop: discord_options_drop,
+            }),
+            ..bindings()
+        });
+        install_typed_command_orig_ptr(discord_typed as *mut c_void);
+        install_command_by_id_orig_ptr(discord_by_id as *mut c_void);
+        RUNNING.lock().clear();
+        plugins.ran.lock().clear();
+        press_enter_with("/timestamp time:");
+        press_enter_with("/timestamp time:");
+        assert!(plugins.ran.lock().is_empty());
+        let shown = DISCORD.with_borrow(|discord| discord.shown_options.clone());
+        assert_eq!(shown, ["/timestamp time:"; 2]);
+
+        // Nothing is wrong for Discord, so the plugin says what is.
+        press_enter_with("/timestamp");
+        press_enter_with("/timestamp gone");
+        press_enter_with("/timestamp now");
+        assert_eq!(plugins.ran.lock().len(), 3);
+        assert_eq!(DISCORD.with_borrow(|discord| discord.dropped_options), 3);
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    /// Discord's own choices have numbers.
+    static DISCORDS_CHOICES: [Choice; 2] = [
+        Choice {
+            name: DiscordsString {
+                capacity: 0,
+                text: StaticStr {
+                    ptr: b"d4".as_ptr(),
+                    len: 2,
+                },
+            },
+            translations: [[NO_TRANSLATION, 0, 0]; 2],
+            value: [INTEGER_VALUE, 4, 0],
+        },
+        Choice {
+            name: DiscordsString {
+                capacity: 0,
+                text: StaticStr {
+                    ptr: b"d6".as_ptr(),
+                    len: 2,
+                },
+            },
+            translations: [[NO_TRANSLATION, 0, 0]; 2],
+            value: [INTEGER_VALUE, 6, 0],
+        },
+    ];
+
+    unsafe extern "C" fn discord_builds_options(
+        command: *mut Command,
+        _state: *mut c_void,
+        row: *const CommandRow,
+        _language: *mut c_void,
+        _language_vtable: *const c_void,
+    ) -> *mut c_void {
+        let row = unsafe { &*row };
+        let options: Vec<BuiltOption> = unsafe { std::slice::from_raw_parts(row.options, row.options_len) }
+            .iter()
+            .map(|option| BuiltOption {
+                limits: option.limits,
+                name: DiscordsString {
+                    capacity: 0,
+                    text: option.name,
+                },
+                description: "".into(),
+                choices: match option.flags[2] {
+                    0 => Choices {
+                        capacity: 0,
+                        first: std::ptr::dangling(),
+                        len: 0,
+                    },
+                    _ => Choices {
+                        capacity: 2,
+                        first: DISCORDS_CHOICES.as_ptr(),
+                        len: 2,
+                    },
+                },
+                others: [0; 0xBA],
+                kind: option.kind as u8,
+                more: [0; 5],
+            })
+            .collect();
+        let options = Box::leak(options.into_boxed_slice());
+        let options = Box::leak(Box::new(CommandOptions {
+            counts: [1, 1],
+            capacity: options.len(),
+            first: options.as_mut_ptr(),
+            len: options.len(),
+        }));
+        unsafe {
+            (*command)[0] = 1;
+            (*command)[COMMAND_OPTIONS] = options as *mut CommandOptions as u64;
+        }
+        command as *mut c_void
+    }
+
+    #[test]
+    fn options_get_the_choices_of_the_plugin() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&[]);
+        let choice = |name: &str, value| CommandChoice {
+            name: name.to_owned(),
+            value,
+        };
+        let mut rules = command("rules", "Has choices");
+        rules.options.push(CommandOption {
+            name: "what".to_owned(),
+            option_type: CommandOptionType::String,
+            choices: vec![
+                choice("Add a rule", CommandChoiceValue::String("add".to_owned())),
+                choice("five", CommandChoiceValue::Integer(-5)),
+                choice("half", CommandChoiceValue::Number(0.5)),
+            ],
+            ..rules.options[0].clone()
+        });
+        plugins.commands.lock().push(rules);
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(discord_builds_options),
+            ..bindings()
+        });
+        let mut dice = command_row(&command("dice", "Discord's"), 1);
+        let options = unsafe { std::slice::from_raw_parts(dice.options, 1) };
+        let mut has_choices = options[0];
+        has_choices.flags[2] = 3;
+        let options = Box::leak(Box::new([options[0], has_choices]));
+        (dice.options, dice.options_len) = (options.as_ptr(), 2);
+
+        let choices_with = |discords: &[CommandRow]| {
+            TABLES.lock().clear();
+            *KNOWS_CHOICES.lock() = None;
+            list(discords);
+            let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+            assert!(row.is_some());
+            let mut command = [0; 20];
+            let nobody = std::ptr::null_mut();
+            unsafe {
+                assert!(make_command(&mut command, nobody, row, nobody, nobody));
+                let options = &*(command[COMMAND_OPTIONS] as *const CommandOptions);
+                let options = std::slice::from_raw_parts(options.first, options.len);
+                assert_eq!(options[0].choices.len, 0);
+                let choices = options[1].choices;
+                assert_eq!(choices.capacity, 0);
+                std::slice::from_raw_parts(choices.first, choices.len)
+            }
+        };
+        let choices = choices_with(&[dice]);
+        let texts = |[_, ptr, len]: [u64; 3]| {
+            let text = StaticStr {
+                ptr: ptr as *const u8,
+                len: len as usize,
+            };
+            unsafe { text.as_str() }.unwrap()
+        };
+        let names: Vec<_> = choices.iter().map(|choice| unsafe { choice.name.text.as_str() }.unwrap()).collect();
+        assert_eq!(names, ["Add a rule", "five", "half"]);
+        assert_eq!((choices[0].value[0], texts(choices[0].value)), (0, "add"));
+        assert_eq!(choices[1].value[..2], [INTEGER_VALUE, -5i64 as u64]);
+        assert_eq!(choices[2].value[..2], [NUMBER_VALUE, 0.5f64.to_bits()]);
+
+        // Without choices of Discord's own to compare with, nobody knows whether they fit.
+        let plain = command_row(&command("me", "Discord's"), 1);
+        assert!(choices_with(&[plain]).is_empty());
+        let mut moved = dice;
+        let mut wrong_type = *options;
+        wrong_type[1].kind = 3 << 8;
+        moved.options = Box::leak(Box::new(wrong_type)).as_ptr();
+        assert!(choices_with(&[moved]).is_empty());
+        *KNOWS_CHOICES.lock() = None;
+        TABLES.lock().clear();
+    }
+
+    #[test]
+    fn memory_that_is_not_there_is_not_read() {
+        assert_eq!(read_memory::<u64>(&42u64 as *const u64 as usize), Some(42));
+        for address in [0, 8, 1 << 46, usize::MAX - 3] {
+            assert_eq!(read_memory::<u64>(address), None);
+        }
     }
 
     #[test]

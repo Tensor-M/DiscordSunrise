@@ -59,7 +59,7 @@ export function applyTextReplacements(
 export default definePlugin({
   id: "text-replace",
   name: "TextReplace",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Applies configurable literal or regex text replacements to outgoing messages while skipping code blocks.",
   authors: ["Sunrise"],
   permissions: ["REST_INTERCEPT", "STORAGE_KV", "COMMANDS"],
@@ -93,7 +93,17 @@ export default definePlugin({
         name: "textreplace",
         description: "Manage outgoing text replacement rules.",
         options: [
-          { name: "action", description: "list, add, or remove", option_type: "String", required: true },
+          {
+            name: "action",
+            description: "What to do with the rules",
+            option_type: "String",
+            required: true,
+            choices: [
+              { name: "list", value: "list" },
+              { name: "add", value: "add" },
+              { name: "remove", value: "remove" },
+            ],
+          },
           { name: "find", description: "Pattern or literal to match", option_type: "String", required: false },
           { name: "replace", description: "Replacement string", option_type: "String", required: false },
           { name: "regex", description: "Treat find as regular expression", option_type: "Boolean", required: false },
