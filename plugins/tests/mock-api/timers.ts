@@ -6,12 +6,14 @@ export function createMockTimers() {
   let nextId = 1;
   const timers = new Map<number, { at: number; every: number | null; run: () => void }>();
   const add = (ms: number, run: () => void, every: number | null) => {
+    if (timers.size >= 32) throw new Error("invalid argument: a plugin can have 32 timers at a time");
     timers.set(nextId, { at: now + ms, every, run });
     return nextId++;
   };
+  // The same limits as in js_host/timers.rs.
   const raw: RawTimers = {
-    every: (ms, run) => add(ms, run, ms),
-    after: (ms, run) => add(ms, run, null),
+    every: (ms, run) => add(Math.max(ms, 250), run, Math.max(ms, 250)),
+    after: (ms, run) => add(Math.max(ms, 50), run, null),
     clear: (id) => void timers.delete(id),
   };
   return {
@@ -27,7 +29,7 @@ export function createMockTimers() {
         const [id, timer] = due;
         now = timer.at;
         if (timer.every === null) timers.delete(id);
-        else timer.at += Math.max(timer.every, 1);
+        else timer.at += timer.every;
         timer.run();
       }
       now = end;

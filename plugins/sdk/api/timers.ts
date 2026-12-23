@@ -1,6 +1,11 @@
 export interface TimersClient {
-  /** Runs `run` every `ms` milliseconds until the returned function is called or the plugin stops. */
+  /**
+   * Runs `run` every `ms` milliseconds, at least 250, until the returned function is called or the
+   * plugin stops. Turns that were missed are left out. To show a time that counts, draw
+   * `ui.clock`: it needs no timer.
+   */
   every(ms: number, run: () => void): () => void;
+  /** Runs `run` once after `ms` milliseconds, at least 50. */
   after(ms: number, run: () => void): () => void;
 }
 

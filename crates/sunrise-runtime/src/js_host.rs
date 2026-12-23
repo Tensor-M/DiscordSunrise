@@ -232,6 +232,7 @@ struct PluginHostState {
     rest_resp_listeners: Mutex<Vec<u32>>,
     registered_styles: Mutex<Vec<String>>,
     next_listener_id: AtomicU32,
+    timers: timers::PluginTimers,
 }
 
 impl PluginHostState {
@@ -244,6 +245,7 @@ impl PluginHostState {
         rpc: Arc<IpcRpcClient>,
         external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
         staging: bool,
+        timers: timers::PluginTimers,
     ) -> Self {
         Self {
             plugin_id,
@@ -260,6 +262,7 @@ impl PluginHostState {
             rest_resp_listeners: Mutex::new(Vec::new()),
             registered_styles: Mutex::new(Vec::new()),
             next_listener_id: AtomicU32::new(1),
+            timers,
         }
     }
 
@@ -555,6 +558,7 @@ impl LoadedJsPlugin {
             if let Ok(stop_fn) = globals.get::<_, Function>("__sunrise_stop_plugin") {
                 let _ = stop_fn.call::<_, ()>(());
             }
+            self.host_state.timers.clear_all();
         });
     }
 
@@ -594,6 +598,7 @@ pub struct JsHost {
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     virtual_modules: VirtualModuleStore,
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
+    timer_alarm: Arc<timers::TimerAlarm>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -713,6 +718,7 @@ export const jsxDEV = jsx;
             external_fetch,
             virtual_modules,
             plugins: Mutex::new(FxHashMap::default()),
+            timer_alarm: Arc::default(),
         })
     }
 
@@ -740,6 +746,7 @@ export const jsxDEV = jsx;
         loaded.host_state.promote();
         loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
         self.plugins.lock().insert(manifest.id.clone(), loaded);
+        self.ring_timer_alarm();
         Ok(())
     }
 
@@ -783,6 +790,7 @@ export const jsxDEV = jsx;
             return Err(err);
         }
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
+        self.ring_timer_alarm();
         Ok(started.elapsed())
     }
 
@@ -1166,6 +1174,7 @@ export const jsxDEV = jsx;
             self.rpc.clone(),
             self.external_fetch.clone(),
             true,
+            timers::PluginTimers::new(self.timer_alarm.clone()),
         ));
         let timeout_ms = self.config.watchdog_timeout_ms;
 
@@ -1423,6 +1432,7 @@ globalThis.__sunrise_start_plugin = function() {
         commands: __sunrise_host.commands,
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
+        timers: __sunrise_host.timers,
         rpc: __sunrise_host.rpc,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
