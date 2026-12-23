@@ -92,9 +92,9 @@ pub use store::{
     ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord, VoiceStateRecord,
 };
 pub use ui::{
-    BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ColorValue, ContextMenuItemSpec,
-    Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule, GuiSelector, HandlerId,
-    IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
+    BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ClockSpec, ColorValue,
+    ContextMenuItemSpec, Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule,
+    GuiSelector, HandlerId, IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
     PluginSettingsSectionSpec, SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU,
     SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR, SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR,
     SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME,
