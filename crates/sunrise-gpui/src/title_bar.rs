@@ -21,6 +21,7 @@ use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, VNodeMaterializer, global_materializer,
     patch_div_style_with, push_child_into_phoenix_div,
 };
+use crate::title_bar_buttons::{add_plugin_buttons, has_title_bar_buttons};
 
 const MAX_CLICKABLE_SIZE: usize = 0x800;
 const DISCORD_BUTTON: &[u8] = b"update";
@@ -39,7 +40,7 @@ type FnTitleBar = unsafe extern "C" fn(
     window: *mut c_void,
     cx: *mut *mut c_void,
 ) -> *mut c_void;
-type FnTitleBarButton = unsafe extern "C" fn(
+pub(crate) type FnTitleBarButton = unsafe extern "C" fn(
     out: *mut c_void,
     id: *const u8,
     id_len: usize,
@@ -77,19 +78,19 @@ struct SourceLocation {
 }
 
 #[repr(C)]
-struct ClickVtable {
-    drop_in_place: unsafe extern "C" fn(*mut c_void),
-    size: usize,
-    align: usize,
-    call_once: FnIconButtonClick4,
-    call_mut: FnIconButtonClick4,
-    call: FnIconButtonClick4,
+pub(crate) struct ClickVtable {
+    pub drop_in_place: unsafe extern "C" fn(*mut c_void),
+    pub size: usize,
+    pub align: usize,
+    pub call_once: FnIconButtonClick4,
+    pub call_mut: FnIconButtonClick4,
+    pub call: FnIconButtonClick4,
 }
 
 #[repr(C)]
-struct ClickCounters {
-    strong: AtomicUsize,
-    weak: AtomicUsize,
+pub(crate) struct ClickCounters {
+    pub strong: AtomicUsize,
+    pub weak: AtomicUsize,
 }
 
 static LOCATION: SourceLocation = SourceLocation {
@@ -111,14 +112,14 @@ static CLICK_VTABLE: ClickVtable = ClickVtable {
 };
 
 #[derive(Clone, Copy)]
-struct Bindings {
+pub(crate) struct Bindings {
     update_state: FnUpdateState,
     occlude: FnOcclude,
     into_any: FnClickableIntoAny,
     push_child: FnClickablePushChild,
     on_click_off: usize,
     no_drag_off: usize,
-    icon: usize,
+    pub icon: usize,
 }
 
 type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
@@ -199,7 +200,7 @@ pub fn register_update_callback(callback: impl Fn() + Send + Sync + 'static) {
     *ON_UPDATE.lock() = Some(Arc::new(callback));
 }
 
-unsafe extern "C" fn drop_nothing(_data: *mut c_void) {}
+pub(crate) unsafe extern "C" fn drop_nothing(_data: *mut c_void) {}
 
 unsafe extern "C" fn sunrise_update_clicked(
     _data: *mut c_void,
@@ -231,27 +232,27 @@ pub unsafe extern "C" fn sunrise_title_bar_detour(
     }
     let orig: FnTitleBar = unsafe { std::mem::transmute(orig) };
     let returned = unsafe { orig(out, view, flags, window, cx) };
-    if is_update_ready() {
-        unsafe { add_sunrise_button(&mut *out.cast(), *cx) };
+    if is_update_ready() || has_title_bar_buttons() {
+        unsafe { add_sunrise_buttons(&mut *out.cast(), *cx) };
     }
     returned
 }
 
-unsafe fn add_sunrise_button(title_bar: &mut [u8; PHOENIX_DIV_SIZE], app: *mut c_void) {
+unsafe fn add_sunrise_buttons(title_bar: &mut [u8; PHOENIX_DIV_SIZE], app: *mut c_void) {
     let (Some(bindings), Some(build), Some(materializer)) =
         (BINDINGS.get(), title_bar_button(), global_materializer())
     else {
         return;
     };
-    if unsafe { (bindings.update_state)(app) } == DISCORD_READY {
-        return;
-    }
-    let host = materializer.host().as_ref();
     let Some(group) = (unsafe { find_button_group(&materializer, title_bar) }) else {
         return;
     };
-    let button = unsafe { build_sunrise_button(bindings, build, app) };
-    if push_child_into_phoenix_div(host, group, button).is_err() {
+    unsafe { add_plugin_buttons(bindings, build, &materializer, group, app) };
+    if !is_update_ready() || unsafe { (bindings.update_state)(app) } == DISCORD_READY {
+        return;
+    }
+    let button = unsafe { build_update_button(bindings, build, app) };
+    if push_child_into_phoenix_div(materializer.host().as_ref(), group, button).is_err() {
         materializer.release_element(button);
     }
 }
@@ -274,30 +275,63 @@ unsafe fn find_button_group<'a>(
     Some(unsafe { &mut *(group as *mut [u8; PHOENIX_DIV_SIZE]) })
 }
 
-unsafe fn build_sunrise_button(
+unsafe fn build_update_button(
     bindings: &Bindings,
     build: FnTitleBarButton,
     app: *mut c_void,
 ) -> PhoenixAnyElement {
-    let mut tooltip = make_phoenix_shared_string_24("Update Sunrise");
-    let mut built = Clickable([0; MAX_CLICKABLE_SIZE]);
-    let mut button = Clickable([0; MAX_CLICKABLE_SIZE]);
-    let mut element = PhoenixAnyElement::empty();
+    let look = ButtonLook {
+        id: SUNRISE_BUTTON,
+        icon: bindings.icon,
+        tooltip: make_phoenix_shared_string_24("Update Sunrise"),
+        is_selected: false,
+        color: Some(SUNRISE_ORANGE),
+        cover: None,
+    };
     let on_click = [
         &raw const CLICK_COUNTERS as usize,
         &raw const CLICK_VTABLE as usize,
     ];
+    unsafe { build_button(bindings, build, look, on_click, app) }
+}
+
+pub(crate) struct ButtonLook {
+    pub id: &'static str,
+    pub icon: usize,
+    pub tooltip: PhoenixSharedString24,
+    pub is_selected: bool,
+    /// Discord's own colors, hover included, if there is none.
+    pub color: Option<[u8; 4]>,
+    /// Drawn over the button.
+    pub cover: Option<PhoenixAnyElement>,
+}
+
+/// `on_click` is an `Rc<dyn Fn>` that Discord never frees.
+pub(crate) unsafe fn build_button(
+    bindings: &Bindings,
+    build: FnTitleBarButton,
+    look: ButtonLook,
+    on_click: [usize; 2],
+    app: *mut c_void,
+) -> PhoenixAnyElement {
+    let mut tooltip = look.tooltip;
+    let mut built = Clickable([0; MAX_CLICKABLE_SIZE]);
+    let mut button = Clickable([0; MAX_CLICKABLE_SIZE]);
+    let mut element = PhoenixAnyElement::empty();
+    let (color_type, color) = look.color.map_or((0, 0), |color| {
+        (SOLID_COLOR, u32::from_be_bytes(color) as usize)
+    });
     unsafe {
         build(
             (&raw mut built).cast(),
-            SUNRISE_BUTTON.as_ptr(),
-            SUNRISE_BUTTON.len(),
-            bindings.icon,
+            look.id.as_ptr(),
+            look.id.len(),
+            look.icon,
             &mut tooltip,
+            usize::from(look.is_selected),
             0,
-            0,
-            SOLID_COLOR,
-            u32::from_be_bytes(SUNRISE_ORANGE) as usize,
+            color_type,
+            color,
             0,
             0,
             0,
@@ -305,6 +339,9 @@ unsafe fn build_sunrise_button(
             0,
             app,
         );
+        if let Some(mut cover) = look.cover {
+            (bindings.push_child)((&raw mut built).cast(), &mut cover);
+        }
         (bindings.occlude)(&mut button, &mut built);
         button.0[bindings.no_drag_off] = 1;
         let click_slot = button.0.as_mut_ptr().add(bindings.on_click_off);
@@ -406,9 +443,18 @@ fn build_icon_half(
     half: IconHalf,
     color: [u8; 4],
 ) -> Option<PhoenixAnyElement> {
+    build_icon_cover(host, &half_icon_path(ICON_PATH, half), color)
+}
+
+/// An icon that fills the button it is put in, the size of Discord's own.
+pub(crate) fn build_icon_cover(
+    host: &dyn PhoenixHostOps,
+    path: &str,
+    color: [u8; 4],
+) -> Option<PhoenixAnyElement> {
     let seams = global_seam_coordinator()?;
     let icon = host.gpui_svg_into_any(
-        &half_icon_path(ICON_PATH, half),
+        path,
         LengthValue::Percent(ICON_SHARE),
         srgba_to_hsla(color),
     )?;

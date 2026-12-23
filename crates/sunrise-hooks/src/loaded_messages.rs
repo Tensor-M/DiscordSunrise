@@ -9,7 +9,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use parking_lot::RwLock;
 
 use crate::chat_commands::{call_target, decode, single};
-use crate::chat_reply::functions_with_text;
+use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
 
 const READING_FAILED: &[u8] = b"bot message didn't parse";
@@ -68,7 +68,7 @@ unsafe extern "C" fn message_from_json_detour(
 /// }
 /// ```
 pub(crate) fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
-    let functions = functions_with_text(pe, READING_FAILED);
+    let [functions] = functions_with_texts(pe, [READING_FAILED]);
     let readers = functions.iter().filter_map(|&rva| {
         let code = decode(pe, pe.find_function(rva)?);
         single(

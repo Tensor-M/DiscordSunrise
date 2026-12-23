@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::{DashMap, DashSet};
 use parking_lot::RwLock;
@@ -15,11 +16,14 @@ use sunrise_abi::{
 use crate::current_call::{CallTracker, now_ms};
 use crate::error::DataError;
 use crate::proto::parse_snowflake_value;
+use crate::server_mutes::ServerMutes;
 
 pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;
 pub const DEFAULT_DELETED_TOMBSTONE_CAP: usize = 16_000;
 pub const DEFAULT_EDIT_HISTORY_CAP: usize = 4_000;
 pub const MAX_MESSAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
+/// DMs and group DMs.
+const DM_TYPES: [u8; 2] = [1, 3];
 
 struct LruNode {
     record: MessageRecord,
@@ -158,6 +162,7 @@ pub struct ShadowStore {
     presences: DashMap<Snowflake, PresenceRecord>,
     relationships: DashMap<Snowflake, RelationshipRecord>,
     read_states: DashMap<Snowflake, ReadStateRecord>,
+    server_mutes: ServerMutes,
     typing: DashMap<(Snowflake, Snowflake), TypingRecord>,
     deleted_messages: RwLock<HashSet<Snowflake>>,
     deleted_order: RwLock<std::collections::VecDeque<Snowflake>>,
@@ -194,6 +199,7 @@ impl ShadowStore {
             presences: DashMap::new(),
             relationships: DashMap::new(),
             read_states: DashMap::new(),
+            server_mutes: ServerMutes::default(),
             typing: DashMap::new(),
             deleted_messages: RwLock::new(HashSet::new()),
             deleted_order: RwLock::new(std::collections::VecDeque::new()),
@@ -202,6 +208,29 @@ impl ShadowStore {
             message_capacity: cap,
             call: RwLock::default(),
         }
+    }
+
+    /// Every server the user is in. Which of them have something unread, only Discord knows.
+    pub fn server_ids(&self, include_muted: bool) -> Vec<Snowflake> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now_ms = now.as_millis() as i64;
+        let ids = self.guilds.iter().map(|server| *server.key());
+        ids.filter(|&id| include_muted || !self.server_mutes.is_muted(id, now_ms))
+            .collect()
+    }
+
+    /// DMs and group DMs, without the ones that are certainly read.
+    pub fn unread_dm_ids(&self) -> Vec<Snowflake> {
+        let is_unread = |dm: &ChannelRecord| match self.read_states.get(&dm.id) {
+            Some(read) => read.mention_count > 0 || read.last_message_id < dm.last_message_id,
+            None => dm.last_message_id.is_some(),
+        };
+        self.channels
+            .iter()
+            .filter(|dm| dm.guild_id.is_none() && DM_TYPES.contains(&dm.channel_type))
+            .filter(|dm| is_unread(dm))
+            .map(|dm| dm.id)
+            .collect()
     }
 
     pub fn message_capacity(&self) -> usize {
@@ -278,6 +307,7 @@ impl ShadowStore {
             "RELATIONSHIP_REMOVE" => self.handle_relationship_remove(data),
             "TYPING_START" => self.handle_typing_start(data),
             "MESSAGE_ACK" => self.handle_message_ack(data),
+            "USER_GUILD_SETTINGS_UPDATE" => self.server_mutes.read_update(data),
             "USER_UPDATE" => self.handle_user_update(data),
             _ => {}
         }
@@ -421,6 +451,7 @@ impl ShadowStore {
                 }
             }
         }
+        self.server_mutes.read_ready(data);
         if let Some(presences) = data.get("presences").and_then(Value::as_array) {
             for presence in presences {
                 self.handle_presence_update(presence);

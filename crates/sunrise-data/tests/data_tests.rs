@@ -1607,3 +1607,43 @@ fn the_store_lets_go_of_the_oldest_messages_when_they_get_too_many_or_too_big() 
     assert_eq!(store.stats().messages, 1);
     assert!(store.message_json(3).is_some());
 }
+
+#[test]
+fn the_store_knows_which_servers_and_dms_could_be_unread() {
+    let store = ShadowStore::new();
+    let ready = serde_json::json!({
+        "user": { "id": "1", "username": "me", "discriminator": "0" },
+        "guilds": [
+            { "id": "10", "name": "a", "channels": [{ "id": "11", "type": 0, "last_message_id": "900" }] },
+            { "id": "20", "name": "b", "channels": [] }
+        ],
+        "private_channels": [
+            { "id": "30", "type": 1, "last_message_id": "500" },
+            { "id": "31", "type": 3, "last_message_id": "500" },
+            { "id": "32", "type": 1, "last_message_id": "500" },
+            { "id": "33", "type": 1, "last_message_id": null },
+            { "id": "34", "type": 1, "last_message_id": "500" }
+        ],
+        "read_state": { "entries": [
+            { "id": "30", "last_message_id": "500", "mention_count": 0 },
+            { "id": "31", "last_message_id": "400", "mention_count": 0 },
+            { "id": "34", "last_message_id": "500", "mention_count": 2 }
+        ] },
+        "user_guild_settings": { "entries": [{ "guild_id": "20", "muted": true, "mute_config": null }] }
+    });
+    store.ingest_event("READY", &ready.to_string()).unwrap();
+    let sorted = |mut ids: Vec<u64>| {
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(sorted(store.server_ids(true)), [10, 20]);
+    assert_eq!(store.server_ids(false), [10]);
+    assert_eq!(sorted(store.unread_dm_ids()), [31, 32, 34]);
+
+    let read = r#"{ "channel_id": "31", "message_id": "500", "mention_count": 0 }"#;
+    store.ingest_event("MESSAGE_ACK", read).unwrap();
+    let unmuted = r#"{ "guild_id": "20", "muted": false }"#;
+    store.ingest_event("USER_GUILD_SETTINGS_UPDATE", unmuted).unwrap();
+    assert_eq!(sorted(store.unread_dm_ids()), [32, 34]);
+    assert_eq!(sorted(store.server_ids(false)), [10, 20]);
+}

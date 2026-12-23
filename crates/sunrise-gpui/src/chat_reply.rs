@@ -4,10 +4,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
 use sunrise_abi::{
-    LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_ITEMS, OFF_CHAT_STATE, OFF_CHAT_STATE_REPLY,
-    OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS, OFF_MESSAGE_TYPE,
-    RVA_APP_ENTITY, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION, RVA_REPLY_CANCEL,
-    RVA_WINDOW_DISPATCH_ACTION, ReplyMove, ReplyTo,
+    LocatorTable, OFF_APP_ENTITIES, OFF_CHAT_FOCUS_MESSAGE, OFF_CHAT_ITEMS, OFF_CHAT_STATE,
+    OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
+    OFF_MESSAGE_TYPE, RVA_APP_ENTITY, RVA_CHAT_IN_SLOT, RVA_EDIT_LAST_ACTION,
+    RVA_ESCAPE_CHANNELS_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION, RVA_REPLY_CANCEL,
+    RVA_REPLY_JUMP, RVA_WINDOW_DISPATCH_ACTION, RVA_WORKSPACE_CHATS, ReplyMove, ReplyTo,
 };
 
 use crate::redraw::{AppUpdateBindings, read_at, with_app_update};
@@ -28,13 +29,35 @@ pub type FnEditLast = unsafe extern "C" fn(
     window: *mut c_void,
     cx: *mut c_void,
 );
+pub type FnEscapeChannels =
+    unsafe extern "C" fn(workspace: *mut c_void, window: *mut c_void, cx: *mut c_void);
+pub type FnScroll =
+    unsafe extern "C" fn(chat: *mut c_void, window: *mut c_void, cx: *mut c_void, extra: usize);
 type FnDispatchAction =
     unsafe extern "C" fn(window: *mut c_void, action: usize, vtable: usize, app: *mut c_void);
 type FnMessageAction =
     unsafe extern "C" fn(chat: *const [*mut c_void; 3], action: u8, message_id: u64, no_ping: u8);
-type FnCancelReply = unsafe extern "C" fn(chat: *mut c_void, cx: *mut c_void);
+type FnLayerOpen = unsafe extern "C" fn(window: *mut c_void, app: *mut c_void) -> u8;
+type FnReplyBar = unsafe extern "C" fn(chat: *mut c_void, cx: *mut c_void);
+type FnWorkspaceChats = unsafe extern "C" fn(workspace: *mut c_void) -> *const c_void;
+type FnChatInSlot = unsafe extern "C" fn(slot: *const c_void) -> *const ChatHandle;
 type FnAppEntity =
     unsafe extern "C" fn(entities: *mut c_void, index: u32, generation: u32) -> *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ChatHandle {
+    index: u32,
+    generation: u32,
+    counts: usize,
+    entity_type: [u64; 2],
+}
+
+#[repr(C)]
+struct ChatContext {
+    app: *mut c_void,
+    chat: ChatHandle,
+}
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -42,8 +65,13 @@ struct Bindings {
     entity: FnAppEntity,
     dispatch_action: FnDispatchAction,
     message_action: FnMessageAction,
-    cancel_reply: FnCancelReply,
+    layer_open: FnLayerOpen,
+    cancel_reply: FnReplyBar,
+    jump_to_reply: FnReplyBar,
+    workspace_chats: FnWorkspaceChats,
+    chat_in_slot: FnChatInSlot,
     edit_last_action: usize,
+    escape_action: usize,
     entities_off: usize,
     items_off: usize,
     list_off: usize,
@@ -53,13 +81,17 @@ struct Bindings {
     reply_off: usize,
     type_off: usize,
     flags_off: usize,
+    focus_off: usize,
 }
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
 static ORIG_EDIT_LAST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_ESCAPE_CHANNELS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SCROLL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 thread_local! {
     static MOVING: Cell<Option<ReplyMove>> = const { Cell::new(None) };
+    static SCROLLING_CHAT: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn edit_last_hook_target() -> *const c_void {
@@ -70,8 +102,27 @@ pub fn install_edit_last_orig_ptr(orig: *mut c_void) {
     ORIG_EDIT_LAST.store(orig, Ordering::Release);
 }
 
+pub fn escape_channels_hook_target() -> *const c_void {
+    sunrise_escape_channels_detour as *const c_void
+}
+
+pub fn install_escape_channels_orig_ptr(orig: *mut c_void) {
+    ORIG_ESCAPE_CHANNELS.store(orig, Ordering::Release);
+}
+
+pub fn scroll_hook_target() -> *const c_void {
+    sunrise_scroll_detour as *const c_void
+}
+
+pub fn install_scroll_orig_ptr(orig: *mut c_void) {
+    ORIG_SCROLL.store(orig, Ordering::Release);
+}
+
 pub fn is_chat_reply_hook_installed() -> bool {
-    BINDINGS.lock().is_some() && !ORIG_EDIT_LAST.load(Ordering::Acquire).is_null()
+    BINDINGS.lock().is_some()
+        && !ORIG_EDIT_LAST.load(Ordering::Acquire).is_null()
+        && !ORIG_ESCAPE_CHANNELS.load(Ordering::Acquire).is_null()
+        && !ORIG_SCROLL.load(Ordering::Acquire).is_null()
 }
 
 pub fn install_chat_reply_from_locators(
@@ -100,14 +151,23 @@ fn find_bindings(
     let entity = function(RVA_APP_ENTITY)?;
     let dispatch_action = function(RVA_WINDOW_DISPATCH_ACTION)?;
     let message_action = function(RVA_MESSAGE_ACTION)?;
+    let layer_open = function(RVA_LAYER_OPEN)?;
     let cancel_reply = function(RVA_REPLY_CANCEL)?;
+    let jump_to_reply = function(RVA_REPLY_JUMP)?;
+    let workspace_chats = function(RVA_WORKSPACE_CHATS)?;
+    let chat_in_slot = function(RVA_CHAT_IN_SLOT)?;
     Some(Bindings {
         app: AppUpdateBindings::from_locators(module_base, locators, &wrap)?,
         entity: unsafe { std::mem::transmute::<usize, FnAppEntity>(entity) },
         dispatch_action: unsafe { std::mem::transmute::<usize, FnDispatchAction>(dispatch_action) },
         message_action: unsafe { std::mem::transmute::<usize, FnMessageAction>(message_action) },
-        cancel_reply: unsafe { std::mem::transmute::<usize, FnCancelReply>(cancel_reply) },
+        layer_open: unsafe { std::mem::transmute::<usize, FnLayerOpen>(layer_open) },
+        cancel_reply: unsafe { std::mem::transmute::<usize, FnReplyBar>(cancel_reply) },
+        jump_to_reply: unsafe { std::mem::transmute::<usize, FnReplyBar>(jump_to_reply) },
+        workspace_chats: unsafe { std::mem::transmute::<usize, FnWorkspaceChats>(workspace_chats) },
+        chat_in_slot: unsafe { std::mem::transmute::<usize, FnChatInSlot>(chat_in_slot) },
         edit_last_action: address(RVA_EDIT_LAST_ACTION)?,
+        escape_action: address(RVA_ESCAPE_CHANNELS_ACTION)?,
         entities_off: locators.offset(OFF_APP_ENTITIES)?,
         items_off: locators.offset(OFF_CHAT_ITEMS)?,
         list_off: locators.offset(OFF_ITEM_LIST)?,
@@ -117,6 +177,7 @@ fn find_bindings(
         reply_off: locators.offset(OFF_CHAT_STATE_REPLY)?,
         type_off: locators.offset(OFF_MESSAGE_TYPE)?,
         flags_off: locators.offset(OFF_MESSAGE_FLAGS)?,
+        focus_off: locators.offset(OFF_CHAT_FOCUS_MESSAGE)?,
     })
 }
 
@@ -132,13 +193,17 @@ fn move_or_retry(reply: ReplyMove, retries: u32) {
     let Some(bindings) = bindings else {
         return;
     };
-    let is_done = with_app_update(bindings.app, |window, app| {
+    let try_action = |action: usize| {
         MOVING.set(Some(reply));
-        unsafe {
-            (bindings.dispatch_action)(window, EMPTY_BOX, bindings.edit_last_action, app);
-        }
-    });
-    MOVING.set(None);
+        let is_done = with_app_update(bindings.app, |window, app| unsafe {
+            (bindings.dispatch_action)(window, EMPTY_BOX, action, app);
+        });
+        (is_done, MOVING.take().is_none())
+    };
+    let is_done = match try_action(bindings.edit_last_action) {
+        (true, false) => try_action(bindings.escape_action).0,
+        (is_done, _) => is_done,
+    };
     if let Some(hwnd) = subclassed_hwnd().filter(|_| !is_done && retries > 0) {
         post_ui_thread_task_after(hwnd, RETRY_INTERVAL, move |_| {
             move_or_retry(reply, retries - 1)
@@ -163,6 +228,67 @@ pub unsafe extern "C" fn sunrise_edit_last_detour(
     }
 }
 
+pub unsafe extern "C" fn sunrise_escape_channels_detour(
+    workspace: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) {
+    let bindings = *BINDINGS.lock();
+    if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
+        return unsafe { move_reply_in_main_chat(bindings, reply, workspace, window, cx) };
+    }
+    let orig = ORIG_ESCAPE_CHANNELS.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let orig: FnEscapeChannels = unsafe { std::mem::transmute(orig) };
+        unsafe { orig(workspace, window, cx) };
+    }
+}
+
+pub unsafe extern "C" fn sunrise_scroll_detour(
+    chat: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+    extra: usize,
+) {
+    let orig = ORIG_SCROLL.load(Ordering::Acquire);
+    if orig.is_null() {
+        return;
+    }
+    let orig: FnScroll = unsafe { std::mem::transmute(orig) };
+    unsafe { orig(chat, window, cx, extra) };
+    let bindings = *BINDINGS.lock();
+    if let Some(bindings) = bindings.filter(|_| SCROLLING_CHAT.get() == chat as usize) {
+        let takes_focus = (chat as usize + bindings.focus_off) as *mut u64;
+        if unsafe { *takes_focus } == 1 {
+            unsafe { *takes_focus = 0 };
+            SCROLLING_CHAT.set(0);
+        }
+    }
+}
+
+unsafe fn move_reply_in_main_chat(
+    bindings: Bindings,
+    reply: ReplyMove,
+    workspace: *mut c_void,
+    window: *mut c_void,
+    cx: *mut c_void,
+) {
+    unsafe {
+        let app: *mut c_void = read_at(cx as usize, 0);
+        if (bindings.layer_open)(window, app) & 1 == 1 {
+            return;
+        }
+        let main_slot = (bindings.workspace_chats)(workspace);
+        let chat = *(bindings.chat_in_slot)(main_slot);
+        let entities = (app as usize + bindings.entities_off) as *mut c_void;
+        let view = (bindings.entity)(entities, chat.index, chat.generation);
+        if !view.is_null() {
+            let mut cx = ChatContext { app, chat };
+            move_reply_in(bindings, reply, view, window, (&raw mut cx).cast());
+        }
+    }
+}
+
 unsafe fn move_reply_in(
     bindings: Bindings,
     reply: ReplyMove,
@@ -175,12 +301,16 @@ unsafe fn move_reply_in(
         let messages = replyable_messages(bindings, chat as usize, app as usize);
         let current = current_reply(bindings, chat as usize);
         match next_reply(&messages, current, reply.to) {
-            NextReply::Message(id) => (bindings.message_action)(
-                &[chat, window, cx],
-                REPLY_ACTION,
-                id,
-                u8::from(!reply.ping),
-            ),
+            NextReply::Message(id) => {
+                (bindings.message_action)(
+                    &[chat, window, cx],
+                    REPLY_ACTION,
+                    id,
+                    u8::from(!reply.ping),
+                );
+                (bindings.jump_to_reply)(chat, cx);
+                SCROLLING_CHAT.set(chat as usize);
+            }
             NextReply::Cancel => (bindings.cancel_reply)(chat, cx),
             NextReply::Stay => {}
         }

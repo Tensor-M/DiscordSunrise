@@ -117,6 +117,7 @@ pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
 pub const RVA_TITLE_BAR_BUTTON: &str = "title_bar_button";
 pub const RVA_TITLE_BAR_UPDATE_STATE: &str = "title_bar_update_state";
+pub const RVA_ICON_TABLE: &str = "icon_table";
 pub const RVA_CLICKABLE_OCCLUDE: &str = "clickable_occlude";
 pub const RVA_CLICKABLE_INTO_ANY: &str = "clickable_into_any";
 pub const RVA_CLICKABLE_PUSH_CHILD: &str = "clickable_push_child";
@@ -127,24 +128,39 @@ pub const RVA_CHAT_SUBMIT: &str = "chat_submit";
 pub const RVA_CHAT_PLAN: &str = "chat_plan";
 pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
 pub const RVA_CHAT_ENTER: &str = "chat_enter";
+pub const RVA_CHAT_OPTIONS: &str = "chat_options";
+pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
+pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
-pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
-pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
-pub const RVA_MESSAGE_ACTION: &str = "message_action";
-pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
-pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 pub const RVA_MESSAGE_FROM_JSON: &str = "message_from_json";
+pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
+pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
+pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
+pub const RVA_LAYER_OPEN: &str = "layer_open";
+pub const RVA_MESSAGE_ACTION: &str = "message_action";
+pub const RVA_REPLY_CANCEL: &str = "reply_cancel";
+pub const RVA_CHAT_IN_SLOT: &str = "chat_in_slot";
+pub const RVA_ESCAPE_CHANNELS: &str = "escape_channels";
+pub const RVA_ESCAPE_CHANNELS_ACTION: &str = "escape_channels_action";
+pub const RVA_REPLY_JUMP: &str = "reply_jump";
+pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
+pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
+pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
 pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
+pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
+pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
 pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
+pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -163,6 +179,7 @@ pub const OFF_CHAT_BOX: &str = "chat_box";
 pub const OFF_CHAT_BOX_TEXT: &str = "chat_box_text";
 pub const OFF_CHAT_ENTER_PICKS: &str = "chat_enter_picks";
 pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
+pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
@@ -174,12 +191,14 @@ pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
+pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
 pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
 pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
+pub const OFF_NODE_STYLE: &str = "node_style";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -287,6 +306,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON,
     RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_ICON_TABLE,
     RVA_CLICKABLE_OCCLUDE,
     RVA_CLICKABLE_INTO_ANY,
     RVA_CLICKABLE_PUSH_CHILD,
@@ -297,24 +317,39 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_PLAN,
     RVA_CHAT_PLAN_DROP,
     RVA_CHAT_ENTER,
+    RVA_CHAT_OPTIONS,
+    RVA_CHAT_SHOW_WRONG_OPTION,
+    RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
-    RVA_CHAT_EDIT_LAST,
-    RVA_EDIT_LAST_ACTION,
-    RVA_MESSAGE_ACTION,
-    RVA_REPLY_CANCEL,
-    RVA_WINDOW_DISPATCH_ACTION,
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
     RVA_MESSAGE_FROM_JSON,
+    RVA_COMMAND_SELECTED_EVENT,
+    RVA_CHAT_EDIT_LAST,
+    RVA_EDIT_LAST_ACTION,
+    RVA_LAYER_OPEN,
+    RVA_MESSAGE_ACTION,
+    RVA_REPLY_CANCEL,
+    RVA_CHAT_IN_SLOT,
+    RVA_ESCAPE_CHANNELS,
+    RVA_ESCAPE_CHANNELS_ACTION,
+    RVA_REPLY_JUMP,
+    RVA_SCROLL_TO_MESSAGE,
+    RVA_WORKSPACE_CHATS,
+    RVA_WINDOW_DISPATCH_ACTION,
     RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
     RVA_SHARE_ACTIVITY,
+    RVA_SERVERS_UNREAD,
+    RVA_MARK_SERVERS_READ,
+    RVA_MARK_CHANNELS_READ,
     RVA_NODE_RENDER,
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
+    RVA_NODE_OWN_STYLE,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -347,6 +382,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_BOX_TEXT,
     OFF_CHAT_ENTER_PICKS,
     OFF_CHAT_LIST_ROW,
+    OFF_CHAT_FOCUS_MESSAGE,
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
@@ -358,12 +394,14 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
+    OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
     OFF_NODE_LABELS_NAME,
     OFF_NODE_RARE,
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
+    OFF_NODE_STYLE,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

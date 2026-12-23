@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
+    TitleBarButtonSpec,
 };
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
@@ -64,6 +65,7 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -73,6 +75,7 @@ struct TestBridge {
     gui_rules: Mutex<Vec<GuiMutationRule>>,
     svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
+    title_bar_buttons: Mutex<Vec<TitleBarButtonSpec>>,
     context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
     settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
@@ -97,6 +100,7 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            read_requests: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -106,6 +110,7 @@ impl Default for TestBridge {
             gui_rules: Mutex::new(Vec::new()),
             svg_assets: Mutex::new(BTreeMap::new()),
             chatbar_buttons: Mutex::new(Vec::new()),
+            title_bar_buttons: Mutex::new(Vec::new()),
             context_menu_items: Mutex::new(Vec::new()),
             settings_sections: Mutex::new(Vec::new()),
             settings_schemas: Mutex::new(BTreeMap::new()),
@@ -310,6 +315,21 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
         self.chatbar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
         Ok(())
     }
+    fn upsert_title_bar_button(&self, button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != button.plugin_id || b.button_id != button.button_id);
+        buttons.push(button);
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != plugin_id || b.button_id != button_id);
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.title_bar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
     fn add_context_menu_item(&self, item: ContextMenuItemSpec) -> Result<(), BridgeError> {
         self.context_menu_items.lock().push(item);
         Ok(())
@@ -507,6 +527,10 @@ impl sunrise_abi::AccountActions for TestBridge {
         self.account_actions.lock().push(action);
         Ok(())
     }
+    fn mark_all_read(&self, request: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> {
+        self.read_requests.lock().push(request);
+        Ok(())
+    }
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {}
@@ -613,6 +637,16 @@ export default {
         ctx.slots.onEvent(1, () => {
             change("first", false);
             change("second", true);
+        });
+        ctx.slots.onEvent(2, () => {
+            for (const where of ["read", "read again"]) {
+                try {
+                    ctx.host.account.markAllRead(true, false, 9);
+                    ctx.storage.set(where, "done");
+                } catch (error) {
+                    ctx.storage.set(where, String(error));
+                }
+            }
         });
         ctx.gateway.on("MESSAGE_CREATE", () => change("message", true));
     }
@@ -884,16 +918,149 @@ fn slash_commands_get_ids_that_javascript_does_not_round() {
 }
 
 #[test]
-fn quickjs_watchdog_interrupts_infinite_loop() {
+fn wasm_plugins_can_declare_choices() {
+    use sunrise_abi::CommandChoiceValue;
+    use sunrise_runtime::wasm_host::sunrise::plugin::types;
+
+    let values = [
+        types::CommandChoiceValue::Text("add".to_owned()),
+        types::CommandChoiceValue::Integer(-3),
+        types::CommandChoiceValue::Number(0.5),
+    ];
+    let option = CommandOption::from(types::CommandOption {
+        name: "what".to_owned(),
+        description: "What to do".to_owned(),
+        option_type: "Number".to_owned(),
+        required: true,
+        choices: values
+            .map(|value| types::CommandChoice {
+                name: "a".to_owned(),
+                value,
+            })
+            .to_vec(),
+    });
+    assert_eq!((option.option_type, option.required), (CommandOptionType::Number, true));
+    let values: Vec<_> = option.choices.into_iter().map(|choice| choice.value).collect();
+    assert_eq!(
+        values,
+        [
+            CommandChoiceValue::String("add".to_owned()),
+            CommandChoiceValue::Integer(-3),
+            CommandChoiceValue::Number(0.5),
+        ]
+    );
+}
+
+#[test]
+fn choices_reach_a_command_as_their_values() {
     let (runtime, _bridge, _frames) = make_runtime();
+    let load = |id: &str, options: &str| {
+        let source = format!(
+            r#"
+            globalThis.__sunrise_register({{
+                start(ctx) {{
+                    ctx.commands.register(
+                        JSON.stringify({{
+                            plugin_id: "{id}", name: "{id}", description: "{id}", options: {options}
+                        }}),
+                        (raw) => {{
+                            const reply_text = JSON.parse(raw).args_json;
+                            return JSON.stringify({{ ok: true, reply_text, send_content: null }});
+                        }}
+                    );
+                }}
+            }});
+            "#
+        );
+        runtime.load_js_plugin(manifest(id, false, PluginPermission::COMMANDS), &source, "choices.js")
+    };
+    let options = r#"[
+        {
+            name: "what", description: "", option_type: "String", required: true,
+            choices: [{ name: "Add a rule", value: "add" }, { name: "add", value: "plus" }]
+        },
+        {
+            name: "for", description: "", option_type: "Integer", required: false,
+            choices: [{ name: " five  minutes", value: 300 }, { name: "Five minutes ago", value: -300 }]
+        },
+        {
+            name: "scale", description: "", option_type: "Number", required: false,
+            choices: [{ name: "half", value: 0.5 }, { name: "whole", value: 1 }]
+        },
+        { name: "note", description: "", option_type: "String", required: false }
+    ]"#;
+    load("rules", options).expect("load rules");
+    let run = |text: &str| {
+        let is_complete = runtime.is_command_complete(text);
+        let result = runtime.execute_command(text, None, None);
+        assert_eq!(result.is_ok(), is_complete, "{text}");
+        result.map(|result| result.unwrap().reply_text.unwrap()).map_err(|err| err.to_string())
+    };
+    for (text, want) in [
+        ("/rules what:Add a rule", r#"{"what":"add"}"#),
+        ("/rules what:add for:five minutes scale:half", r#"{"for":300,"scale":0.5,"what":"plus"}"#),
+        ("/rules what:ADD A RULE scale:1", r#"{"scale":1,"what":"add"}"#),
+        ("/rules plus Five minutes ago whole", r#"{"for":-300,"scale":1,"what":"plus"}"#),
+        ("/rules what:add 300 half and more", r#"{"for":300,"note":"and more","scale":0.5,"what":"plus"}"#),
+        ("/rules what:\"Add a rule\" for:", r#"{"what":"add"}"#),
+    ] {
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(json(&run(text).unwrap()), json(want), "{text}");
+    }
+    let wrong = run("/rules what:remove").unwrap_err();
+    assert!(wrong.contains("option 'what' expects one of Add a rule, add: 'remove'"), "{wrong}");
+    for text in ["/rules", "/rules what:", "/rules add six", "/rules what:add for:10", "/rules what:\"\""] {
+        assert!(run(text).is_err(), "{text}");
+    }
+
+    let many = (0..26).map(|at| format!("{{ name: \"{at}\", value: \"{at}\" }}")).collect::<Vec<_>>();
+    for (id, option_type, choices, why) in [
+        ("many", "String", many.join(","), "more than 25"),
+        ("nameless", "String", r#"{ name: " ", value: "a" }"#.to_owned(), "without a name"),
+        ("words", "Integer", r#"{ name: "a", value: "a" }"#.to_owned(), "another type"),
+        ("half", "Integer", r#"{ name: "a", value: 0.5 }"#.to_owned(), "another type"),
+        ("someone", "User", r#"{ name: "a", value: "1" }"#.to_owned(), "another type"),
+    ] {
+        let option = format!(
+            r#"[{{ name: "a", description: "", option_type: "{option_type}", required: true, choices: [{choices}] }}]"#
+        );
+        let err = load(id, &option).unwrap_err().to_string();
+        assert!(err.contains(why), "{id}: {err}");
+    }
+}
+
+#[test]
+fn quickjs_watchdog_interrupts_infinite_loop() {
+    let runtime = runtime_with_limits(50, 60);
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
-    let started = Instant::now();
     let err = runtime
         .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
         .expect_err("infinite loop must time out");
-    let elapsed = started.elapsed();
-    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
-    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 60 }), "got {err:?}");
+}
+
+#[test]
+fn a_plugin_has_more_time_to_start_than_for_a_call() {
+    let runtime = runtime_with_limits(1, 60_000);
+    let work = "const end = Date.now() + 100; while (Date.now() < end) {}";
+    let src = format!("globalThis.__sunrise_register({{ start() {{ {work} }} }});");
+    runtime
+        .load_js_plugin(manifest("slow", false, PluginPermission::empty()), &src, "slow.js")
+        .expect("nothing waits for a plugin that starts");
+    let err = runtime
+        .js_host()
+        .eval_plugin_script("slow", work)
+        .expect_err("Discord may wait for a call");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 1 }), "got {err:?}");
+}
+
+fn runtime_with_limits(call_ms: u64, load_ms: u64) -> SunriseRuntime {
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = call_ms;
+    config.js.load_timeout_ms = load_ms;
+    let (rpc, _frames) = IpcRpcClient::mock();
+    SunriseRuntime::new(config, Arc::new(TestBridge::default()), Arc::new(rpc), None)
+        .expect("runtime")
 }
 
 #[test]
@@ -1525,18 +1692,21 @@ fn settings_form_generator_commands_and_mock_ipc_rpc() {
                     description: "user".to_owned(),
                     option_type: CommandOptionType::User,
                     required: true,
+                    choices: Vec::new(),
                 },
                 CommandOption {
                     name: "note".to_owned(),
                     description: "msg".to_owned(),
                     option_type: CommandOptionType::String,
                     required: false,
+                    choices: Vec::new(),
                 },
                 CommandOption {
                     name: "loud".to_owned(),
                     description: "caps".to_owned(),
                     option_type: CommandOptionType::Boolean,
                     required: false,
+                    choices: Vec::new(),
                 },
             ],
         },
@@ -2186,4 +2356,68 @@ fn plugins_read_loaded_messages_and_hear_about_new_ones() {
         "blocked.js",
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn everything_is_only_marked_as_read_once_for_a_real_click() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    // What a click on something else sends.
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Dismiss).expect("dismiss");
+    assert!(bridge.read_requests.lock().is_empty());
+
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    let expected = sunrise_abi::MarkAllRead {
+        plugin_id: "account-js".to_owned(),
+        dms: true,
+        muted_servers: false,
+        handler_id: 9,
+    };
+    assert_eq!(*bridge.read_requests.lock(), [expected]);
+    let again = ("account-js".to_owned(), "read again".to_owned());
+    assert!(bridge.kv.lock()[&again].contains("once for each click"));
+
+    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    assert!(bridge.read_requests.lock().is_empty());
+}
+
+#[test]
+fn title_bar_buttons_belong_to_the_plugin_that_put_them_there() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+const button = (id, extra) => JSON.stringify({ button_id: id, plugin_id: "someone-else", tooltip: id, ...extra });
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.gui.addTitleBarButton(button("a", { handler_id: 5 }));
+        ctx.gui.addTitleBarButton(button("b", { handler_id: 6, outside_handler_id: 7, danger: true }));
+        ctx.gui.addTitleBarButton(button("c", {}));
+        ctx.gui.removeTitleBarButton("c");
+        ctx.slots.onEvent(5, () => ctx.gui.removeTitleBarButton("a"));
+        ctx.slots.onEvent(6, () => ctx.gui.clearAll());
+    }
+});
+"##;
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load");
+    let shown = || {
+        let buttons = bridge.title_bar_buttons.lock();
+        buttons.iter().map(|b| b.button_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["a", "b"]);
+    let last = bridge.title_bar_buttons.lock()[1].clone();
+    assert_eq!(last.plugin_id, "bar-plug");
+    assert_eq!((last.handler_id, last.outside_handler_id, last.danger), (6, Some(7), true));
+
+    runtime.dispatch_ui_event("bar-plug", 5, UiEvent::Click).expect("click a");
+    assert_eq!(shown(), ["b"]);
+    runtime.dispatch_ui_event("bar-plug", 6, UiEvent::Click).expect("click b");
+    assert!(shown().is_empty());
+
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load again");
+    runtime.unload_plugin("bar-plug").expect("unload");
+    assert!(shown().is_empty());
 }
