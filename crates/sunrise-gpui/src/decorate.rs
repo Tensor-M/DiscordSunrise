@@ -748,7 +748,7 @@ fn materialize_tree(
     let nodes: FxHashMap<NodeId, &UiNode> = tree.nodes.iter().map(|node| (node.id, node)).collect();
     // The same tree can be on many rows, so its own numbers are not enough to tell them apart.
     let prefix = match id {
-        HostId::Rule(number) => format!("sunrise-vnode-r{number}"),
+        HostId::Rule(number) | HostId::Ruler(number) => format!("sunrise-vnode-r{number}"),
         HostId::Decoration(number) => format!("sunrise-vnode-d{number}"),
     };
     let pass = MotionPass::begin(&prefix, window);

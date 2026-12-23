@@ -20,8 +20,8 @@ pub use vnode::{VnodeContext, materialize_vnode_tree, vnode_to_retained};
 
 use std::sync::Arc;
 use sunrise_abi::{
-    AlignValue, BindTarget, ColorValue, DisplayValue, Edges, FlexDir, HandlerId, JustifyValue,
-    LengthValue, MotionPreset, OverflowValue, PositionValue, ShadowSpec, TabItemSpec, TaffyPatch,
+    AlignValue, BindTarget, ColorValue, DisplayValue, Edges, FlexDir, HandlerId, HoverMotion,
+    JustifyValue, LengthValue, MotionPreset, OverflowValue, PositionValue, ShadowSpec, TabItemSpec, TaffyPatch,
     UiEvent, VisualStylePatch,
 };
 
@@ -382,6 +382,7 @@ pub enum UiContent {
         path: String,
         size: f32,
         color: Option<ColorValue>,
+        hover_motion: Option<HoverMotion>,
     },
     /// One of Sunrise's pictures, see [`crate::pictures`].
     Picture {
@@ -666,6 +667,7 @@ pub fn icon_svg(
             path: path.into(),
             size: size_px,
             color,
+            hover_motion: None,
         },
         style: UiStyle::default().flex_shrink(0.0),
         ..Default::default()
