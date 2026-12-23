@@ -1,5 +1,7 @@
 use serde::Deserialize;
-use sunrise_abi::{Decoration, DecoratorSpec, HandlerId, NodeId, StyleProps};
+use sunrise_abi::{
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, StyleProps,
+};
 
 use super::*;
 
@@ -44,7 +46,11 @@ pub(super) fn add_to<'js>(
         "addDecorator",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, prefix: String, handler_id: HandlerId| -> rquickjs::Result<()> {
+            move |ctx: Ctx<'js>,
+                  prefix: String,
+                  handler_id: HandlerId,
+                  beside: rquickjs::function::Opt<Option<String>>|
+                  -> rquickjs::Result<()> {
                 st.broker
                     .require(PluginPermission::UI_SLOTS, "gui.decorate")
                     .map_err(|e| throw_js(&ctx, e))?;
@@ -52,6 +58,10 @@ pub(super) fn add_to<'js>(
                     plugin_id: st.plugin_id.clone(),
                     handler_id,
                     prefix,
+                    place: match beside.0.flatten().as_deref() {
+                        Some("name") => DecorationPlace::Name,
+                        _ => DecorationPlace::End,
+                    },
                 };
                 if st.is_staging() {
                     st.pending.lock().decorators.0.push(decorator);

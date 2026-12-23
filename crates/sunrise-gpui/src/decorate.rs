@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sunrise_abi::{
-    Decoration, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, Snowflake, UiEvent, UiNode, WidgetType,
 };
 
 use crate::animations::MotionPass;
@@ -398,7 +398,11 @@ impl Decorations {
                 let Some((host, look)) = seen else {
                     continue;
                 };
-                let host = (HostId::Decoration(host), Place::End);
+                let place = match state.decorators[index].spec.place {
+                    DecorationPlace::End => Place::End,
+                    DecorationPlace::Name => Place::AfterName,
+                };
+                let host = (HostId::Decoration(host), place);
                 if look.tree.is_some() && !plan.hosts.contains(&host) {
                     plan.hosts.push(host);
                 }

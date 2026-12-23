@@ -10,6 +10,14 @@ export interface Decorator {
 /** Something to add to an element, a change to how the element itself looks, or both. */
 export type Drawing = VNode | { tree?: VNode | null; style?: VNodeStyle | null };
 
+export interface DecorateOptions {
+  /**
+   * `"name"` puts the drawing right after the name of the person that the element is about.
+   * Otherwise, and if there is no name on it, it goes to the end.
+   */
+  beside?: "name";
+}
+
 export interface DecorateClient {
   /**
    * Draws on every element whose name is `prefix` and an ID, like `member-row-` or
@@ -18,7 +26,7 @@ export interface DecorateClient {
    * `draw` runs in the background the first time an ID is on screen. Its answer is kept, also
    * `null` for nothing, until `refresh` is called.
    */
-  decorate(prefix: string, draw: (id: Snowflake) => Drawing | null): Decorator;
+  decorate(prefix: string, draw: (id: Snowflake) => Drawing | null, options?: DecorateOptions): Decorator;
 }
 
 export interface DrawnDecoration {
@@ -29,7 +37,7 @@ export interface DrawnDecoration {
 }
 
 export interface RawDecorate {
-  addDecorator(prefix: string, handlerId: HandlerId): void;
+  addDecorator(prefix: string, handlerId: HandlerId, beside?: string): void;
   setDecorations(handlerId: HandlerId, drawnJson: string): void;
   refreshDecorations(handlerId: HandlerId, idsJson?: string): void;
   removeDecorator(handlerId: HandlerId): void;
@@ -44,7 +52,7 @@ interface DecorateHost {
 
 export function createDecorate(host: DecorateHost): DecorateClient {
   return {
-    decorate(prefix, draw) {
+    decorate(prefix, draw, options) {
       const handlerId = allocateHandlerId();
       const drawOne = (id: Snowflake): DrawnDecoration => {
         try {
@@ -66,7 +74,7 @@ export function createDecorate(host: DecorateHost): DecorateClient {
         const ids: Snowflake[] = JSON.parse(event.Submit);
         host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
       });
-      host.raw().addDecorator(prefix, handlerId);
+      host.raw().addDecorator(prefix, handlerId, options?.beside);
       return {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));

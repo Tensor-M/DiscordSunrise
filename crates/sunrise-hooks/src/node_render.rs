@@ -6,8 +6,9 @@ use memchr::memmem;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sunrise_abi::{
     LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE,
-    OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_STYLE, RVA_DIV_LAYOUT_CORE,
-    RVA_NODE_OWN_STYLE, RVA_NODE_PUSH_CHILD,
+    OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES, OFF_NODE_STYLE,
+    OFF_PROFILE_USER, RVA_DIV_LAYOUT_CORE, RVA_NODE_OWN, RVA_NODE_OWN_STYLE, RVA_NODE_PUSH_CHILD,
+    RVA_PROFILE_NAME, RVA_PROFILE_NAME_OTHER,
     RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX,
     RVA_SETTINGS_SECTION_APPEND,
 };
@@ -23,6 +24,8 @@ const NAMED_TEXT: &[u8] = b"user-settings-content-anchor";
 const LABEL_TEXTS: [&[u8]; 2] = [b"\x0fmessage-author-\xC0", b"\x0fmessage-header-\xC0"];
 const GROUP_TEXTS: [&[u8]; 2] = [b"profile-badges", b"\x0bmember-row-\xC0"];
 
+const STYLED_NAME_TEXT: &[u8] = b"\x13member-styled-name-\xC0";
+const PROFILE_NAME_TEXT: &[u8] = b"\x12profile-card-name-\xC0";
 const STYLE_TEXT: &[u8] = b"internal error: entered unreachable code: a style was just taken";
 const MAX_STYLE_GETTER_LEN: u32 = 0xA0;
 
@@ -51,6 +54,17 @@ pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
     if let Some((own_style, style_off)) = solve_node_style(pe, &texts) {
         table.rvas.insert(RVA_NODE_OWN_STYLE.to_owned(), own_style.into());
         table.struct_offsets.insert(OFF_NODE_STYLE.to_owned(), style_off);
+    }
+    let new_node = table.rva(RVA_NODE_V_FLEX).map(|rva| rva as u32);
+    if let Some(names) = new_node.and_then(|new_node| solve_names(pe, &texts, new_node)) {
+        table.rvas.insert(RVA_NODE_OWN.to_owned(), names.own.into());
+        table.struct_offsets.insert(OFF_NODE_ROLE.to_owned(), names.role_off);
+        table.struct_offsets.insert(OFF_NODE_ROLE_OF_NAMES.to_owned(), names.role);
+    }
+    if let Some(([one, other], user_off)) = solve_profile_names(pe, &texts) {
+        table.rvas.insert(RVA_PROFILE_NAME.to_owned(), one.into());
+        table.rvas.insert(RVA_PROFILE_NAME_OTHER.to_owned(), other.into());
+        table.struct_offsets.insert(OFF_PROFILE_USER.to_owned(), user_off);
     }
     let append = table.rva(RVA_SETTINGS_SECTION_APPEND).map(|rva| rva as u32);
     let Some(found) = append.and_then(|append| solve_node_render(pe, &texts, append)) else {
@@ -135,6 +149,69 @@ fn solve_node_style(pe: &PeImage, texts: &TextUsers) -> Option<(u32, usize)> {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Names {
+    /// Makes sure that nobody else has the same node, and returns it to write to.
+    own: u32,
+    role_off: usize,
+    role: usize,
+}
+
+/// The name of a person is made as a new node, and the first thing it gets is its role.
+fn solve_names(pe: &PeImage, texts: &TextUsers, new_node: u32) -> Option<Names> {
+    single(texts.functions(STYLED_NAME_TEXT).into_iter().filter_map(|rva| {
+        let code = decode(pe, pe.find_function(rva)?);
+        let after: Vec<&Instruction> = code
+            .iter()
+            .skip_while(|instr| call_target(instr) != Some(new_node))
+            .skip(1)
+            .take(6)
+            .collect();
+        let role = after.iter().find(|instr| {
+            instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_register() == Register::DL
+                && instr.op1_kind() == OpKind::Immediate8
+        })?;
+        let set_role = after.iter().find_map(|instr| call_target(instr))?;
+        let setter = decode(pe, pe.find_function(set_role)?);
+        let write = setter.iter().find(|instr| {
+            instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_kind() == OpKind::Memory
+                && instr.memory_base() == Register::RAX
+                && instr.op1_register().is_gpr8()
+        })?;
+        let role_off = usize::try_from(write.memory_displacement64()).ok()?;
+        (role_off < MAX_NODE_SIZE).then_some(Names {
+            own: setter.iter().find_map(call_target)?,
+            role_off,
+            role: role.immediate(1) as usize,
+        })
+    }))
+}
+
+/// The two functions that build the name in a profile, and where the user's ID is in what they
+/// get first. They write the ID into a name right after they looked it up.
+fn solve_profile_names(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usize)> {
+    const MAX_PROFILE_SIZE: usize = 0x1000;
+    let mut functions: Vec<u32> = texts.functions(PROFILE_NAME_TEXT).into_iter().collect();
+    functions.sort_unstable();
+    let functions: [u32; 2] = functions.try_into().ok()?;
+    let user_off = single(texts.sites(PROFILE_NAME_TEXT).iter().map(|&(site, f)| {
+        decode(pe, f)
+            .iter()
+            .take_while(|instr| instr.ip() as u32 != site)
+            .filter(|instr| {
+                instr.mnemonic() == Mnemonic::Lea
+                    && !instr.is_ip_rel_memory_operand()
+                    && !matches!(instr.memory_base(), Register::RSP | Register::RBP)
+            })
+            .last()
+            .map(|instr| instr.memory_displacement64() as usize)
+            .filter(|off| *off >= 8 && *off < MAX_PROFILE_SIZE && off % 8 == 0)
+    }))??;
+    Some((functions, user_off))
+}
+
 fn solve_node_render(
     pe: &PeImage,
     texts: &TextUsers,
@@ -209,7 +286,7 @@ impl TextUsers {
     fn find(pe: &PeImage) -> Self {
         let wanted: Vec<&'static [u8]> = RENDER_TEXTS
             .into_iter()
-            .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT])
+            .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT, STYLED_NAME_TEXT, PROFILE_NAME_TEXT])
             .chain(LABEL_TEXTS)
             .chain(GROUP_TEXTS)
             .collect();

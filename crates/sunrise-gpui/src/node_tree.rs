@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use sunrise_abi::{
     DisplayValue, FlexDir, JustifyValue, LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME,
-    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
+    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_ROLE, OFF_NODE_ROLE_OF_NAMES,
+    OFF_NODE_STYLE, OFF_PROFILE_USER, RVA_NODE_OWN, RVA_NODE_OWN_STYLE,
     RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, StyleProps,
     TaffyPatch, VisualStylePatch, WidgetType,
 };
@@ -55,6 +57,15 @@ type FnNodeNew = unsafe extern "C" fn() -> Node;
 type FnNodeSetText = unsafe extern "C" fn(node: Node, text: *const u8, len: usize) -> Node;
 /// Gives a node a style that it does not share with others. Takes where the node keeps it.
 type FnNodeOwnStyle = unsafe extern "C" fn(slot: *mut usize) -> *mut c_void;
+/// Makes sure that nobody else has the same node. Takes where its parent keeps it.
+type FnNodeOwn = unsafe extern "C" fn(slot: *mut usize) -> *mut u8;
+/// Builds the name block of a profile. The user's ID is in the first argument.
+pub type FnProfileName = unsafe extern "C" fn(
+    profile: *const u8,
+    app: *mut c_void,
+    tag: *mut c_void,
+    badges: *mut c_void,
+) -> Node;
 type FnNodePushChild = unsafe extern "C" fn(node: *mut u8, child: *const NodeChild);
 
 /// Turns a node into an element. `flag` and the ones after `node` are Discord's own.
@@ -107,11 +118,27 @@ struct NodeBindings {
     set_name: FnNodeSetText,
     push_child: FnNodePushChild,
     style: Option<(usize, FnNodeOwnStyle)>,
+    names: Option<NameBindings>,
+}
+
+/// What finding the name of a person inside a node takes.
+#[derive(Clone, Copy)]
+struct NameBindings {
+    own: FnNodeOwn,
+    role_offset: usize,
+    role: u8,
 }
 
 static BINDINGS: OnceLock<NodeBindings> = OnceLock::new();
 static ORIG_RENDER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_RENDER_PLAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_PROFILE_NAME: [AtomicPtr<c_void>; 2] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 2];
+static PROFILE_USER_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// The name blocks of profiles that Discord built last, and whose they are. They have no name of
+/// their own that says so.
+static HAS_PROFILE_NAMES: AtomicBool = AtomicBool::new(false);
+static PROFILE_NAMES: Mutex<[(usize, u64); 4]> = Mutex::new([(0, 0); 4]);
 /// A node did not look like one. Nothing is drawn on nodes from then on.
 static IS_BROKEN: AtomicBool = AtomicBool::new(false);
 /// The node that is being turned into an element. One renderer can hand it on to the other.
@@ -147,6 +174,15 @@ pub fn install_nodes_from_locators(
         Some(unsafe {
             NodeBindings {
                 layout,
+                names: locators
+                    .offset(OFF_NODE_ROLE)
+                    .zip(locators.offset(OFF_NODE_ROLE_OF_NAMES))
+                    .zip(function(RVA_NODE_OWN))
+                    .map(|((role_offset, role), own)| NameBindings {
+                        own: std::mem::transmute::<usize, FnNodeOwn>(own),
+                        role_offset,
+                        role: role as u8,
+                    }),
                 style: locators
                     .offset(OFF_NODE_STYLE)
                     .zip(function(RVA_NODE_OWN_STYLE))
@@ -162,6 +198,9 @@ pub fn install_nodes_from_locators(
     };
     if let Some(bindings) = bindings() {
         let _ = BINDINGS.set(bindings);
+    }
+    if let Some(offset) = locators.offset(OFF_PROFILE_USER) {
+        PROFILE_USER_OFFSET.store(offset, Ordering::Release);
     }
 }
 
@@ -179,6 +218,70 @@ pub fn install_node_render_orig_ptr(orig: *mut c_void) {
 
 pub fn install_node_render_plain_orig_ptr(orig: *mut c_void) {
     ORIG_RENDER_PLAIN.store(orig, Ordering::Release);
+}
+
+/// Discord has this function twice, for two kinds of profile.
+pub fn profile_name_hook_targets() -> [*const c_void; 2] {
+    [
+        sunrise_profile_name_detour::<0> as *const c_void,
+        sunrise_profile_name_detour::<1> as *const c_void,
+    ]
+}
+
+pub fn install_profile_name_orig_ptr(which: usize, orig: *mut c_void) {
+    ORIG_PROFILE_NAME[which].store(orig, Ordering::Release);
+}
+
+pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
+    profile: *const u8,
+    app: *mut c_void,
+    tag: *mut c_void,
+    badges: *mut c_void,
+) -> *mut c_void {
+    let orig = ORIG_PROFILE_NAME[WHICH].load(Ordering::Acquire);
+    if orig.is_null() {
+        return std::ptr::null_mut();
+    }
+    let offset = PROFILE_USER_OFFSET.load(Ordering::Acquire);
+    // Discord takes the profile apart, so this has to be read before.
+    let user: u64 = if offset != 0 && is_plausible_ptr(profile as usize) {
+        unsafe { read_at(profile as usize, offset) }
+    } else {
+        0
+    };
+    let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
+    let node = unsafe { orig(profile, app, tag, badges) };
+    if user != 0 && !node.is_null() {
+        let mut known = PROFILE_NAMES.lock();
+        known.rotate_right(1);
+        known[0] = (node as usize + COUNTS_SIZE, user);
+        HAS_PROFILE_NAMES.store(true, Ordering::Relaxed);
+    }
+    node
+}
+
+/// Most of the time no profile is open, so this has to be quick.
+fn is_profile_name(node: usize) -> bool {
+    HAS_PROFILE_NAMES.load(Ordering::Relaxed)
+        && PROFILE_NAMES.lock().iter().any(|(at, _)| *at == node)
+}
+
+/// The name of a node that only its address gives away.
+#[inline(never)]
+fn profile_name(node: usize) -> Option<String> {
+    let mut known = PROFILE_NAMES.lock();
+    let (at, user) = known.iter_mut().find(|(at, _)| *at == node)?;
+    *at = 0;
+    let name = format!("{PROFILE_PREFIX}{user}");
+    HAS_PROFILE_NAMES.store(known.iter().any(|(at, _)| *at != 0), Ordering::Relaxed);
+    Some(name)
+}
+
+/// Nodes only live for one frame. After that, something else can be at the same place.
+pub(crate) fn on_frame_end() {
+    if HAS_PROFILE_NAMES.swap(false, Ordering::Relaxed) {
+        *PROFILE_NAMES.lock() = [(0, 0); 4];
+    }
 }
 
 /// Whether Sunrise can draw on nodes in this Discord.
@@ -226,7 +329,7 @@ impl NameFilter {
         }
     }
 
-    fn may_have(&self, name: &[u8]) -> bool {
+    pub fn may_have(&self, name: &[u8]) -> bool {
         let (word, bit) = Self::slot(name);
         self.0[word].load(Ordering::Relaxed) & bit != 0
     }
@@ -277,6 +380,8 @@ pub(crate) enum Place {
     End,
     /// Before the child with this number.
     At(usize),
+    /// Right after the name of the person this is about, which can be further inside.
+    AfterName,
 }
 
 /// What to do with one node.
@@ -354,7 +459,7 @@ fn is_plausible_ptr(addr: usize) -> bool {
 }
 
 /// Text the way GPUI keeps it: in place if it is short, else borrowed or counted.
-unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
+pub(crate) unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
     let tag: u8 = unsafe { read_at(at, 0) };
     let (start, len) = match tag {
         PHOENIX_SHARED_STRING_STATIC_FLAG | PHOENIX_SHARED_STRING_ARC_FLAG => {
@@ -480,6 +585,14 @@ impl<'a> NodeRef<'a> {
     }
 
     unsafe fn add_host(self, bindings: &NodeBindings, id: HostId, place: Place) {
+        if place == Place::AfterName {
+            return match unsafe { self.after_name(bindings) } {
+                Some((parent, index)) => unsafe {
+                    parent.add_host(bindings, id, Place::At(index));
+                },
+                None => unsafe { self.add_host(bindings, id, Place::End) },
+            };
+        }
         let name = id.name();
         let name = name.bytes();
         if unsafe { self.has_host(name) } {
@@ -510,6 +623,117 @@ impl<'a> NodeRef<'a> {
                 children[index..].rotate_right(1);
             }
         }
+    }
+}
+
+const MAX_NAME_DEPTH: usize = 12;
+const MAX_SEARCHED_NODES: usize = 256;
+/// What the name in a message and in a profile go by. Elsewhere it is known by its role.
+const AUTHOR_LABEL: &[u8] = b"message-author-";
+const PROFILE_NAME_KEY: &[u8] = b"profile-name";
+/// Followed by the user's ID.
+pub(crate) const PROFILE_PREFIX: &str = "profile-card-";
+
+type NamePath = SmallVec<[usize; MAX_NAME_DEPTH]>;
+
+impl<'a> NodeRef<'a> {
+    /// Where the parent keeps the node that is its child with this number.
+    unsafe fn child_slot(self, index: usize) -> Option<usize> {
+        let (start, len) = unsafe { self.children() }?;
+        let child = start + index * CHILD_SIZE;
+        (index < len && unsafe { read_at::<u32>(child, 0) } == CHILD_NODE).then_some(child + 8)
+    }
+
+    unsafe fn child(self, index: usize) -> Option<Self> {
+        let node: usize = unsafe { read_at(self.child_slot(index)?, 0) };
+        unsafe { Self::check((node + COUNTS_SIZE) as *const u8, self.layout) }
+    }
+
+    unsafe fn is_name(self, names: &NameBindings) -> bool {
+        unsafe {
+            if read_at::<u8>(self.at, names.role_offset) == names.role {
+                return true;
+            }
+            let has_key = |key: &[u8]| {
+                read_at::<u32>(self.at, 0) == KEY_TEXT
+                    && shared_text(self.at + KEY_TEXT_OFFSET) == Some(key)
+            };
+            let labels = self.part(self.layout.labels);
+            has_key(PROFILE_NAME_KEY)
+                || (labels != 0
+                    && shared_text(labels + self.layout.label)
+                        .is_some_and(|label| label.starts_with(AUTHOR_LABEL)))
+        }
+    }
+
+    unsafe fn find_name(self, names: &NameBindings, path: &mut NamePath, left: &mut usize) -> bool {
+        let count = unsafe { self.children() }.map_or(0, |(_, len)| len);
+        for index in 0..count {
+            let Some(child) = (unsafe { self.child(index) }) else {
+                continue;
+            };
+            let Some(rest) = left.checked_sub(1) else {
+                return false;
+            };
+            *left = rest;
+            path.push(index);
+            let is_found = unsafe {
+                child.is_name(names)
+                    || (path.len() < MAX_NAME_DEPTH && child.find_name(names, path, left))
+            };
+            if is_found {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+
+    /// Whether the children are next to each other.
+    unsafe fn is_row(self, style_slot: usize) -> bool {
+        // As `StyleRefinementPatcher` writes them.
+        const FLEX: u8 = 1;
+        const COLUMN: u8 = 1;
+        let style: usize = unsafe { read_at(self.at, style_slot) };
+        let Some(seams) = global_seam_coordinator().filter(|_| is_plausible_ptr(style)) else {
+            return false;
+        };
+        let Some(patcher) = seams.style_patcher.try_read() else {
+            return false;
+        };
+        let field = |name: &str| -> Option<u8> {
+            let offset = patcher.map().field(name)?;
+            Some(unsafe { read_at(style + COUNTS_SIZE, offset) })
+        };
+        field("display") == Some(FLEX) && field("flex_direction") != Some(COLUMN)
+    }
+
+    /// The line with the name in it, and which place in that line comes after the name.
+    #[inline(never)]
+    unsafe fn after_name(self, bindings: &NodeBindings) -> Option<(Self, usize)> {
+        let names = bindings.names.as_ref()?;
+        let (style_slot, _) = bindings.style?;
+        let mut path = NamePath::new();
+        let mut left = MAX_SEARCHED_NODES;
+        if !unsafe { self.find_name(names, &mut path, &mut left) } {
+            return None;
+        }
+        let mut around = self;
+        let mut line = None;
+        for (depth, &index) in path.iter().enumerate() {
+            if unsafe { around.is_row(style_slot) } {
+                line = Some(depth);
+            }
+            around = unsafe { around.child(index) }?;
+        }
+        let line = line?;
+        let mut parent = self;
+        for &index in &path[..line] {
+            // Discord can keep a row and draw copies of it. What is added must stay in the copy.
+            let own = unsafe { (names.own)(parent.child_slot(index)? as *mut usize) };
+            parent = unsafe { Self::check(own, self.layout) }?;
+        }
+        Some((parent, path[line] + 1))
     }
 }
 
@@ -592,7 +816,7 @@ unsafe fn visit_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
         tracing::warn!("Discord's interface is not built as expected, plugins cannot draw on it");
         return None;
     };
-    if unsafe { this.has_no_name() } {
+    if unsafe { this.has_no_name() } && !is_profile_name(this.at) {
         return None;
     }
     unsafe { visit_named_node(this, bindings, window) }
@@ -605,7 +829,9 @@ unsafe fn visit_named_node(
     bindings: &NodeBindings,
     window: *mut c_void,
 ) -> Option<Visit> {
-    let names = unsafe { this.wanted_names() };
+    let profile = is_profile_name(this.at).then(|| profile_name(this.at)).flatten();
+    let mut names = unsafe { this.wanted_names() };
+    names.extend(profile.as_deref().map(|name| (name, false)));
     if names.is_empty() || CURRENT.load(Ordering::Relaxed) == this.at {
         return None;
     }
