@@ -1082,6 +1082,7 @@ export const jsxDEV = jsx;
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
+        let _click = account::ClickPass::new(plugin_id, event);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
@@ -1432,7 +1433,11 @@ globalThis.__sunrise_start_plugin = function() {
         commands: __sunrise_host.commands,
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
+        account: __sunrise_host.account,
+        media: __sunrise_host.media,
+        messages: __sunrise_host.messages,
         timers: __sunrise_host.timers,
+        voice: __sunrise_host.voice,
         rpc: __sunrise_host.rpc,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,

@@ -58,6 +58,7 @@ use sunrise_abi::{
 use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
 };
+use crate::account_actions;
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
@@ -991,6 +992,8 @@ pub fn resolve_binary_with_report(
         }
     }
 
+    account_actions::add_account_locators(&pe, &mut table);
+
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
     if let Some(theme_upd) = mana_theme_update {
@@ -1405,6 +1408,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
+    caps |= account_actions::resolved_caps(table, caps);
     caps
 }
 
