@@ -2207,6 +2207,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             description: "Suppress outbound typing indicator".to_owned(),
             category: "Privacy".to_owned(),
             enabled: true,
+            asks_for: Vec::new(),
             settings: Vec::new(),
         }],
         marketplace: Vec::new(),
@@ -3784,6 +3785,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
             description: "Strips tracking params".to_owned(),
             category: "Privacy".to_owned(),
             enabled: true,
+            asks_for: Vec::new(),
             settings: Vec::new(),
         }],
         ..Default::default()
@@ -4405,6 +4407,7 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
                 description: "Privacy helper plugin".to_owned(),
                 category: "Privacy".to_owned(),
                 enabled: true,
+                asks_for: Vec::new(),
                 settings: vec![NativePluginSettingItem {
                     key: "strictMode".to_owned(),
                     label: "Strict Mode".to_owned(),
@@ -4421,6 +4424,7 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
                 description: "Utility helper for chat".to_owned(),
                 category: "Utility".to_owned(),
                 enabled: false,
+                asks_for: Vec::new(),
                 settings: Vec::new(),
             },
         ],
@@ -5402,6 +5406,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 description: "Privacy toggle with rich settings".to_owned(),
                 category: "Privacy".to_owned(),
                 enabled: true,
+                asks_for: Vec::new(),
                 settings: vec![
                     NativePluginSettingItem {
                         key: "enabledToggle".to_owned(),
@@ -5437,6 +5442,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
                 description: "Disabled helper".to_owned(),
                 category: "Utility".to_owned(),
                 enabled: false,
+                asks_for: Vec::new(),
                 settings: Vec::new(),
             },
         ],
@@ -6066,6 +6072,7 @@ fn native_settings_modal_slider_drag_secret_input_and_floating_select() {
             description: "Auth test".to_owned(),
             category: "Security".to_owned(),
             enabled: true,
+            asks_for: Vec::new(),
             settings: vec![
                 NativePluginSettingItem {
                     key: "mode".to_owned(),

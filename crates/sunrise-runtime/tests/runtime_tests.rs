@@ -819,6 +819,8 @@ fn commands_of_core_wasm_plugins_run() {
         let broker = PermissionBroker::from_scopes("code-highlight", scopes).expect("broker");
         runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
     };
+    let info = runtime.wasm_host().describe_wasm_plugin(&bytes).expect("describe");
+    assert_eq!((info.id.as_str(), info.permissions.len()), ("code-highlight", 0));
     load(&["ui:slots"]);
     assert!(runtime.find_command("/highlight").is_none(), "it has no permission");
     assert!(bridge.logs.lock().iter().any(|(_, level, text)| level == "warn" && text.contains("COMMANDS")));
@@ -868,6 +870,9 @@ fn commands_of_component_plugins_run() {
         let broker = PermissionBroker::from_scopes("echo", scopes).expect("broker");
         runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes)
     };
+    let info = runtime.wasm_host().describe_wasm_plugin(&bytes).expect("describe");
+    assert_eq!((info.id.as_str(), info.permissions), ("echo", vec!["rest:send".to_owned()]));
+    assert!(runtime.wasm_host().loaded_plugin_ids().is_empty(), "it only had to say what it is");
     let err = load(&["ui:slots"]).err().expect("it has no permission").to_string();
     assert!(err.contains("missing permission"), "{err}");
     assert!(runtime.list_commands().is_empty());

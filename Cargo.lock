@@ -6089,7 +6089,10 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "wat",
  "windows 0.58.0",
+ "wit-component",
+ "wit-parser",
 ]
 
 [[package]]

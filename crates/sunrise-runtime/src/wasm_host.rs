@@ -1030,12 +1030,25 @@ pub fn detect_wasm_format(wasm_bytes: &[u8]) -> Result<WasmArtifactFormat, Runti
     }
 }
 
+type OpenCorePlugin = (
+    Store<StoreLimits>,
+    wasmtime::Instance,
+    sunrise::plugin::types::PluginInfo,
+);
+type OpenComponent = (
+    Store<WasmPluginState>,
+    SunrisePlugin,
+    sunrise::plugin::types::PluginInfo,
+);
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct CorePluginInfoJson {
     id: String,
     name: String,
     version: String,
     description: String,
+    #[serde(default)]
+    permissions: Vec<String>,
 }
 
 struct EngineBundle {
@@ -1220,6 +1233,19 @@ impl WasmHost {
         wasmtime::Module::new(engine, wasm_bytes).map_err(|e| RuntimeError::Wasm(e.to_string()))
     }
 
+    pub fn describe_wasm_plugin(
+        &self,
+        wasm_bytes: &[u8],
+    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+        Ok(match detect_wasm_format(wasm_bytes)? {
+            WasmArtifactFormat::Component => {
+                let broker = PermissionBroker::from_scopes("", &[])?;
+                self.open_component(broker, wasm_bytes)?.2
+            }
+            WasmArtifactFormat::Core => self.open_core_plugin(wasm_bytes)?.2,
+        })
+    }
+
     pub fn load_wasm_plugin_bytes(
         &self,
         broker: PermissionBroker,
@@ -1231,11 +1257,7 @@ impl WasmHost {
         }
     }
 
-    pub fn load_core_plugin_bytes(
-        &self,
-        broker: PermissionBroker,
-        wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+    fn open_core_plugin(&self, wasm_bytes: &[u8]) -> Result<OpenCorePlugin, RuntimeError> {
         let bundle = self.ensure_engine()?;
         let module = self.load_or_compile_core_module(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
@@ -1258,11 +1280,22 @@ impl WasmHost {
             name: parsed.name,
             version: parsed.version,
             description: parsed.description,
+            permissions: parsed.permissions,
         };
+        check_plugin_id(&info)?;
+        Ok((store, instance, info))
+    }
+
+    pub fn load_core_plugin_bytes(
+        &self,
+        broker: PermissionBroker,
+        wasm_bytes: &[u8],
+    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+        let (mut store, instance, info) = self.open_core_plugin(wasm_bytes)?;
         let on_start = instance
             .get_typed_func::<(), i32>(&mut store, "sunrise_on_start")
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let plugin_id = check_plugin_id(&info)?;
+        let plugin_id = info.id.clone();
         let _ = self.unload_plugin(&plugin_id);
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let rc = on_start
@@ -1302,15 +1335,14 @@ impl WasmHost {
         Ok(info)
     }
 
-    pub fn load_component_bytes(
+    fn open_component(
         &self,
         broker: PermissionBroker,
         wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+    ) -> Result<OpenComponent, RuntimeError> {
         let bundle = self.ensure_engine()?;
         let component = self.load_or_compile_component(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
-        let registered_styles = Arc::new(Mutex::new(Vec::new()));
         let tick_ms = self.config.epoch_tick_ms.max(1);
         let state = WasmPluginState {
             plugin_id: broker.plugin_id().to_owned(),
@@ -1320,7 +1352,7 @@ impl WasmHost {
             commands: self.commands.clone(),
             rpc: self.rpc.clone(),
             external_fetch: self.external_fetch.clone(),
-            registered_styles: registered_styles.clone(),
+            registered_styles: Arc::new(Mutex::new(Vec::new())),
             limits,
             plugins: Arc::downgrade(&self.plugins),
             time_limit: Duration::from_millis(tick_ms * self.config.epoch_deadline_ticks),
@@ -1345,10 +1377,21 @@ impl WasmHost {
             .sunrise_plugin_lifecycle()
             .call_describe(&mut store)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let plugin_id = check_plugin_id(&info)?;
+        check_plugin_id(&info)?;
+        Ok((store, bindings, info))
+    }
+
+    pub fn load_component_bytes(
+        &self,
+        broker: PermissionBroker,
+        wasm_bytes: &[u8],
+    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+        let (mut store, bindings, info) = self.open_component(broker, wasm_bytes)?;
+        let plugin_id = info.id.clone();
         let state = store.data_mut();
         state.plugin_id.clone_from(&plugin_id);
         state.broker = state.broker.clone().with_plugin_id(&plugin_id);
+        let registered_styles = state.registered_styles.clone();
         let _ = self.unload_plugin(&plugin_id);
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let started = bindings
@@ -1708,11 +1751,11 @@ fn read_and_free_packed_string(
     Ok(Some(text))
 }
 
-fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<String, RuntimeError> {
+fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<(), RuntimeError> {
     if info.id.trim().is_empty() {
         return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
     }
-    Ok(info.id.clone())
+    Ok(())
 }
 
 fn read_core_commands(
