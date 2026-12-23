@@ -1211,6 +1211,7 @@ pub fn subclass_phoenix_window(hwnd: HWND) -> Result<(), GpuiError> {
     SUBCLASSED_HWND.store(hwnd.0 as isize, Ordering::Release);
     let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
     SUBCLASSED_UI_TID.store(tid, Ordering::Release);
+    crate::share_activity::refresh_shows_activity();
     let _ = cached_or_query_dpi_scale(hwnd, true);
 
     if GETMSG_HOOK.load(Ordering::Acquire) == 0 {
