@@ -199,6 +199,19 @@ pub struct StyleProps {
     pub motion: Option<MotionPreset>,
 }
 
+/// A time that changes by itself: it showed `from_ms` at `at_ms` and moves on from there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClockSpec {
+    pub from_ms: f64,
+    /// Where it stops. It counts down if this is less than `from_ms`.
+    #[serde(default)]
+    pub to_ms: Option<f64>,
+    /// In milliseconds since 1970.
+    pub at_ms: f64,
+    pub rate: f64,
+    pub running: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum WidgetType {
     #[default]
@@ -261,6 +274,13 @@ pub enum WidgetType {
         open: bool,
     },
     Markdown(String),
+    /// The time as text, like `3:07`.
+    Clock(ClockSpec),
+    /// A bar that is full at `length_ms`. It can be dragged if the node has an `on_change`.
+    TimeBar {
+        clock: ClockSpec,
+        length_ms: f64,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

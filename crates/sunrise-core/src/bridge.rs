@@ -438,6 +438,10 @@ impl ShadowStoreReader for SunriseHostBridge {
         self.shadow_store.get_voice_state(user_id)
     }
 
+    fn current_call(&self) -> Option<sunrise_abi::CurrentCall> {
+        self.shadow_store.current_call()
+    }
+
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord> {
         self.shadow_store.get_presence(user_id)
     }

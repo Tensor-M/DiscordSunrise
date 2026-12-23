@@ -63,6 +63,7 @@ struct TestBridge {
     commands: Mutex<Vec<CommandDef>>,
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
+    account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -95,6 +96,7 @@ impl Default for TestBridge {
             commands: Mutex::new(Vec::new()),
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
+            account_actions: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -500,7 +502,12 @@ impl sunrise_abi::MessageBox for TestBridge {
     }
 }
 
-impl sunrise_abi::AccountActions for TestBridge {}
+impl sunrise_abi::AccountActions for TestBridge {
+    fn run_account_action(&self, action: sunrise_abi::AccountAction) -> Result<(), BridgeError> {
+        self.account_actions.lock().push(action);
+        Ok(())
+    }
+}
 
 impl sunrise_abi::RowDecorator for TestBridge {}
 
@@ -578,6 +585,86 @@ fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_run
     )
     .expect("runtime init");
     (runtime, bridge, frames)
+}
+
+const ACCOUNT_PLUGIN: &str = r#"
+export default {
+    id: "account-js",
+    name: "AccountJS",
+    start(ctx) {
+        const change = (where, on) => {
+            try {
+                ctx.host.account.setShowActivity(on);
+                ctx.storage.set(where, "done");
+            } catch (error) {
+                ctx.storage.set(where, String(error));
+            }
+        };
+        change("start", true);
+        ctx.slots.onEvent(1, () => {
+            change("first", false);
+            change("second", true);
+        });
+        ctx.gateway.on("MESSAGE_CREATE", () => change("message", true));
+    }
+};
+"#;
+
+fn load_account_plugin(scopes: &[&str]) -> (SunriseRuntime, Arc<TestBridge>) {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("account-js", scopes).expect("broker");
+    let manifest = manifest("account-js", true, broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(manifest, broker, ACCOUNT_PLUGIN, "account.js")
+        .expect("load account plugin");
+    (runtime, bridge)
+}
+
+#[test]
+fn an_account_action_needs_a_click_of_its_own() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    let result = |key: &str| {
+        let saved = bridge.kv.lock().get(&("account-js".to_owned(), key.to_owned())).cloned();
+        saved.unwrap_or_default()
+    };
+    let is_refused = |key: &str| result(key).contains("once for each click");
+    assert!(is_refused("start"), "{}", result("start"));
+
+    for event in [UiEvent::Dismiss, UiEvent::Input("on".to_owned())] {
+        runtime.dispatch_ui_event("account-js", 1, event).expect("event");
+        assert!(is_refused("first"), "{}", result("first"));
+    }
+    assert!(bridge.account_actions.lock().is_empty());
+
+    for clicks in 1..=2 {
+        runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+        assert_eq!(result("first"), "done");
+        assert!(is_refused("second"), "{}", result("second"));
+        assert_eq!(
+            *bridge.account_actions.lock(),
+            vec![sunrise_abi::AccountAction::ShowActivity(false); clicks]
+        );
+    }
+
+    runtime
+        .dispatch_gateway_event(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: "{}".to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        })
+        .expect("message");
+    assert!(is_refused("message"), "{}", result("message"));
+    assert_eq!(bridge.account_actions.lock().len(), 2);
+}
+
+#[test]
+fn an_account_action_needs_the_permission() {
+    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+    assert!(bridge.account_actions.lock().is_empty());
 }
 
 #[test]
@@ -798,6 +885,35 @@ fn quickjs_watchdog_interrupts_infinite_loop() {
     let elapsed = started.elapsed();
     assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
     assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+}
+
+#[test]
+fn a_call_that_waited_for_another_one_still_has_a_time_limit() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = "globalThis.__sunrise_register({ start() {} });";
+    runtime
+        .load_js_plugin(manifest("busy", false, PluginPermission::empty()), src, "busy.js")
+        .expect("load");
+    let (done, finished) = std::sync::mpsc::channel();
+    let runtime = Arc::new(runtime);
+    for (delay_ms, script) in [
+        (0, "(() => { const end = Date.now() + 35; while (Date.now() < end) {} })()"),
+        (10, "while (true) {}"),
+    ] {
+        let (runtime, done) = (runtime.clone(), done.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let _ = done.send((delay_ms, runtime.js_host().eval_plugin_script("busy", script)));
+        });
+    }
+    for _ in 0..2 {
+        let (delay_ms, result) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the endless loop is never stopped");
+        if delay_ms == 10 {
+            assert!(matches!(result, Err(RuntimeError::Timeout { .. })), "got {result:?}");
+        }
+    }
 }
 
 #[test]
@@ -1436,6 +1552,22 @@ fn settings_form_generator_commands_and_mock_ipc_rpc() {
         .expect("dispatch greet")
         .expect("matched greet");
     assert_eq!(res.reply_text.as_deref(), Some("999|hello world|true"));
+    let replies = [
+        ("/greet target:<@999> note:hello big world loud:true", "999|hello big world|true"),
+        ("/greet target:<@999> loud:true hello", "999|hello|true"),
+        ("/greet note:\"loud:true is text\" target:999 ", "999|loud:true is text|false"),
+        ("/greet NOTE:a 5\" pipe: long TARGET:999", "999|a 5\" pipe: long|false"),
+        ("/greet target:999 note: loud:", "999||false"),
+        ("/greet target:999 note:\"\" loud", "999|\"\" loud|false"),
+        ("/greet 999 note:\"\"", "999||false"),
+        ("/greet 999 https://example.org", "999|https://example.org|false"),
+        ("/greet 999 note:été loud:on", "999|été|true"),
+    ];
+    for (text, want) in replies {
+        let reply = cmds.parse_and_dispatch(text, None, None).unwrap().unwrap().reply_text;
+        assert_eq!(reply.as_deref(), Some(want), "{text}");
+    }
+    assert!(cmds.parse_and_dispatch("/greet target: hello", None, None).is_err());
     assert!(cmds.parse_and_dispatch("/greet", None, None).is_err());
     let found = |text: &str| cmds.find(text).map(|command| command.name);
     assert_eq!(found(" /GREET you").as_deref(), Some("greet"));

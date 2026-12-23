@@ -1,3 +1,4 @@
+pub mod account_actions;
 pub mod animations;
 pub mod assets;
 pub mod chat_reply;
@@ -205,6 +206,7 @@ impl GpuiSubsystem {
         crate::title_bar::install_title_bar_from_locators(module_base, &locators, wrap);
         crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
+        crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
         crate::node_tree::install_nodes_from_locators(module_base, &locators, wrap);
     }
 

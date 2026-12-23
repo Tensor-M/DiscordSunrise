@@ -1,5 +1,6 @@
 import type {
   BindTarget,
+  ClockSpec,
   ColorToken,
   ColorValue,
   Edges,
@@ -310,6 +311,18 @@ function normalizeOptions(
   return opts.map((entry) => (Array.isArray(entry) ? entry : [entry.value, entry.label]));
 }
 
+function clockSpec(props: ClockProps): ClockSpec {
+  const finite = (value: number | null | undefined, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return {
+    from_ms: finite(props.from, 0),
+    to_ms: typeof props.to === "number" && Number.isFinite(props.to) ? props.to : null,
+    at_ms: finite(props.at, Date.now()),
+    rate: finite(props.rate, 1),
+    running: props.running ?? true,
+  };
+}
+
 export const Fragment = Symbol.for("sunrise.fragment");
 
 function collectText(nodes: VNodeChild[]): string {
@@ -586,6 +599,33 @@ export interface SpinnerProps {
   style?: VNodeStyle;
   classes?: string[];
   className?: string;
+}
+
+/** All times are in milliseconds. */
+export interface ClockProps {
+  /** What it shows now, or showed at `at`. */
+  from: number;
+  /** Where it stops. It counts down if this is less than `from`, and has no end without it. */
+  to?: number | null;
+  /** Whether the time moves. Default: true. */
+  running?: boolean;
+  /** 2 is twice as fast. */
+  rate?: number;
+  /** When it showed `from`, as in `Date.now()`. Default: now. */
+  at?: number;
+  id?: NodeId;
+  key?: string;
+  tooltip?: string;
+  style?: VNodeStyle;
+  classes?: string[];
+  className?: string;
+}
+
+export interface TimeBarProps extends ClockProps {
+  /** The time at which the bar is full. Default: the larger one of `from` and `to`. */
+  length?: number;
+  /** Lets the user drag the bar. Gets the time where they let go. */
+  onSeek?: (ms: number) => void;
 }
 
 export interface MarkdownProps {
@@ -873,6 +913,41 @@ export const ui = {
         tooltip: props.tooltip,
         style: { motion: "Spinner", ...props.style },
         classes: ["sunrise-spinner", ...(props.classes ?? [])],
+        className: props.className,
+      },
+    );
+  },
+  /** A time like `3:07` that counts by itself. */
+  clock(props: ClockProps): VNode {
+    return makeNode(
+      { Clock: clockSpec(props) },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        style: props.style,
+        classes: ["sunrise-clock", ...(props.classes ?? [])],
+        className: props.className,
+      },
+    );
+  },
+  /** A bar that fills by itself while the time passes. */
+  timeBar(props: TimeBarProps): VNode {
+    const clock = clockSpec(props);
+    const { onSeek } = props;
+    return makeNode(
+      { TimeBar: { clock, length_ms: props.length ?? Math.max(clock.from_ms, clock.to_ms ?? 0) } },
+      {
+        id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
+        style: props.style,
+        onChange:
+          onSeek &&
+          ((event) => {
+            if (typeof event === "object" && "Slider" in event) onSeek(event.Slider);
+          }),
+        classes: ["sunrise-time-bar", ...(props.classes ?? [])],
         className: props.className,
       },
     );

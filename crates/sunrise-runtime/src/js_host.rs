@@ -78,17 +78,16 @@ struct WatchdogState {
 }
 
 impl WatchdogState {
-    fn arm(&self, timeout_ms: u64) {
+    /// Call this with the plugin's context locked. A thread that still waits for the lock must not
+    /// change how much time the running code has left.
+    fn arm(&self, timeout_ms: u64) -> Deadline<'_> {
         self.tripped.store(false, Ordering::Release);
         let timeout_ns = Duration::from_millis(timeout_ms)
             .as_nanos()
             .min(u64::MAX as u128) as u64;
         let deadline = now_ns().saturating_add(timeout_ns.max(1));
         self.deadline_ns.store(deadline, Ordering::Release);
-    }
-
-    fn disarm(&self) {
-        self.deadline_ns.store(0, Ordering::Release);
+        Deadline(self)
     }
 
     fn is_tripped(&self) -> bool {
@@ -105,6 +104,16 @@ impl WatchdogState {
             return true;
         }
         false
+    }
+}
+
+/// Ends the time limit when dropped.
+#[must_use]
+struct Deadline<'a>(&'a WatchdogState);
+
+impl Drop for Deadline<'_> {
+    fn drop(&mut self) {
+        self.0.deadline_ns.store(0, Ordering::Release);
     }
 }
 
@@ -225,6 +234,7 @@ struct PluginHostState {
     rest_resp_listeners: Mutex<Vec<u32>>,
     registered_styles: Mutex<Vec<String>>,
     next_listener_id: AtomicU32,
+    timers: timers::PluginTimers,
 }
 
 impl PluginHostState {
@@ -237,6 +247,7 @@ impl PluginHostState {
         rpc: Arc<IpcRpcClient>,
         external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
         staging: bool,
+        timers: timers::PluginTimers,
     ) -> Self {
         Self {
             plugin_id,
@@ -253,6 +264,7 @@ impl PluginHostState {
             rest_resp_listeners: Mutex::new(Vec::new()),
             registered_styles: Mutex::new(Vec::new()),
             next_listener_id: AtomicU32::new(1),
+            timers,
         }
     }
 
@@ -485,8 +497,8 @@ impl JsPluginRef {
         let Some(_running) = RunningContext::enter(&self.context) else {
             return Ok(None);
         };
-        self.watchdog.arm(self.timeout_ms);
-        let result = self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
+        self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
+            let _deadline = self.watchdog.arm(self.timeout_ms);
             let globals = ctx.globals();
             let dispatch: Function = globals
                 .get("__sunrise_dispatch")
@@ -520,9 +532,7 @@ impl JsPluginRef {
                     None => Ok(None),
                 }
             }
-        });
-        self.watchdog.disarm();
-        result
+        })
     }
 }
 
@@ -545,14 +555,14 @@ impl LoadedJsPlugin {
         let Some(_running) = RunningContext::enter(&self.context) else {
             return;
         };
-        self.watchdog.arm(self.timeout_ms);
-        let _ = self.context.with(|ctx| {
+        self.context.with(|ctx| {
+            let _deadline = self.watchdog.arm(self.timeout_ms);
             let globals = ctx.globals();
             if let Ok(stop_fn) = globals.get::<_, Function>("__sunrise_stop_plugin") {
                 let _ = stop_fn.call::<_, ()>(());
             }
+            self.host_state.timers.clear_all();
         });
-        self.watchdog.disarm();
     }
 
     fn retire(self) {
@@ -591,6 +601,7 @@ pub struct JsHost {
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     virtual_modules: VirtualModuleStore,
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
+    timer_alarm: Arc<timers::TimerAlarm>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -710,6 +721,7 @@ export const jsxDEV = jsx;
             external_fetch,
             virtual_modules,
             plugins: Mutex::new(FxHashMap::default()),
+            timer_alarm: Arc::default(),
         })
     }
 
@@ -737,6 +749,7 @@ export const jsxDEV = jsx;
         loaded.host_state.promote();
         loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
         self.plugins.lock().insert(manifest.id.clone(), loaded);
+        self.ring_timer_alarm();
         Ok(())
     }
 
@@ -780,6 +793,7 @@ export const jsxDEV = jsx;
             return Err(err);
         }
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
+        self.ring_timer_alarm();
         Ok(started.elapsed())
     }
 
@@ -804,8 +818,8 @@ export const jsxDEV = jsx;
         let Some(_running) = RunningContext::enter(&plugin.context) else {
             return Err(RuntimeError::QuickJs(format!("{plugin_id} is already running")));
         };
-        plugin.watchdog.arm(plugin.timeout_ms);
-        let result = plugin.context.with(|ctx| {
+        plugin.context.with(|ctx| {
+            let _deadline = plugin.watchdog.arm(plugin.timeout_ms);
             let val: Value = ctx
                 .eval(script)
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms))?;
@@ -830,9 +844,7 @@ export const jsxDEV = jsx;
                     plugin.timeout_ms,
                 )),
             }
-        });
-        plugin.watchdog.disarm();
-        result
+        })
     }
 
     pub fn dispatch_gateway_event(
@@ -1073,6 +1085,7 @@ export const jsxDEV = jsx;
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
+        let _click = account::ClickPass::new(plugin_id, event);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
@@ -1165,11 +1178,12 @@ export const jsxDEV = jsx;
             self.rpc.clone(),
             self.external_fetch.clone(),
             true,
+            timers::PluginTimers::new(self.timer_alarm.clone()),
         ));
         let timeout_ms = self.config.watchdog_timeout_ms;
 
-        watchdog.arm(timeout_ms);
-        let init_result = context.with(|ctx| -> Result<(), RuntimeError> {
+        context.with(|ctx| -> Result<(), RuntimeError> {
+            let _deadline = watchdog.arm(timeout_ms);
             install_host_globals(&ctx, host_state.clone())?;
             install_bootstrap_js(&ctx, &watchdog, memory_limit, timeout_ms)?;
 
@@ -1217,9 +1231,7 @@ export const jsxDEV = jsx;
                 .call::<_, ()>(())
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
             Ok(())
-        });
-        watchdog.disarm();
-        init_result?;
+        })?;
 
         Ok(LoadedJsPlugin {
             manifest: manifest.clone(),
@@ -1424,6 +1436,11 @@ globalThis.__sunrise_start_plugin = function() {
         commands: __sunrise_host.commands,
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
+        account: __sunrise_host.account,
+        media: __sunrise_host.media,
+        messages: __sunrise_host.messages,
+        timers: __sunrise_host.timers,
+        voice: __sunrise_host.voice,
         rpc: __sunrise_host.rpc,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
@@ -1984,6 +2001,28 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map(|v| serde_json::to_string(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "currentCall",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.currentCall")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                // JavaScript would round the ids if they were numbers.
+                Ok(st.bridge.current_call().map(|call| {
+                    serde_json::json!({
+                        "channel_id": call.channel_id.to_string(),
+                        "guild_id": call.guild_id.map(|id| id.to_string()),
+                        "since_ms": call.since_ms,
+                    })
+                    .to_string()
+                }))
             })
             .map_err(make_err)?,
         )

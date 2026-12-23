@@ -17,14 +17,16 @@ use sunrise_abi::{
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
-    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
+    OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_FOCUS_MESSAGE, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
-    OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION,
-    RVA_REPLY_CANCEL, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
+    OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,
+    RVA_REPLY_CANCEL, RVA_CHAT_IN_SLOT, RVA_ESCAPE_CHANNELS, RVA_ESCAPE_CHANNELS_ACTION,
+    RVA_REPLY_JUMP, RVA_SCROLL_TO_MESSAGE, RVA_WORKSPACE_CHATS, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
-    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_TOAST_NEW,
+    RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
@@ -54,7 +56,10 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
 };
 
-use crate::chat_commands::{find_command_table, solve_chat_submit, solve_command_list};
+use crate::chat_commands::{
+    find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
+};
+use crate::account_actions;
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
@@ -934,6 +939,15 @@ pub fn resolve_binary_with_report(
     if let Some(commands) = find_command_table(&pe) {
         if let Some(rva) = solve_command_list(&pe, commands) {
             table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
+            if let Some(lookup) = solve_command_lookup(&pe, commands, rva) {
+                for (key, rva) in [
+                    (RVA_TYPED_COMMAND, lookup.typed),
+                    (RVA_COMMAND_BY_ID, lookup.by_id),
+                    (RVA_COMMAND_FROM_ROW, lookup.from_row),
+                ] {
+                    table.rvas.insert(key.to_owned(), rva as u64);
+                }
+            }
         }
         if let Some(chat) = solve_chat_submit(&pe, commands) {
             for (key, rva) in [
@@ -960,11 +974,19 @@ pub fn resolve_binary_with_report(
                     (RVA_EDIT_LAST_ACTION, reply.edit_last_action),
                     (RVA_CHAT_EDIT_LAST, reply.edit_last),
                     (RVA_MESSAGE_ACTION, reply.message_action),
+                    (RVA_LAYER_OPEN, reply.layer_open),
                     (RVA_REPLY_CANCEL, reply.cancel),
+                    (RVA_REPLY_JUMP, reply.jump),
+                    (RVA_SCROLL_TO_MESSAGE, reply.scroll),
+                    (RVA_ESCAPE_CHANNELS_ACTION, reply.escape_action),
+                    (RVA_ESCAPE_CHANNELS, reply.escape),
+                    (RVA_WORKSPACE_CHATS, reply.workspace_chats),
+                    (RVA_CHAT_IN_SLOT, reply.chat_in_slot),
                 ] {
                     table.rvas.insert(key.to_owned(), rva as u64);
                 }
                 for (key, off) in [
+                    (OFF_CHAT_FOCUS_MESSAGE, reply.focus_off),
                     (OFF_CHAT_ITEMS, reply.items.items_off),
                     (OFF_ITEM_LIST, reply.items.list_off),
                     (OFF_ITEM_ID, reply.items.id_off),
@@ -979,6 +1001,8 @@ pub fn resolve_binary_with_report(
             }
         }
     }
+
+    account_actions::add_account_locators(&pe, &mut table);
 
     insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -1366,8 +1390,15 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         RVA_WINDOW_DISPATCH_ACTION,
         RVA_EDIT_LAST_ACTION,
         RVA_CHAT_EDIT_LAST,
+        RVA_LAYER_OPEN,
         RVA_MESSAGE_ACTION,
         RVA_REPLY_CANCEL,
+        RVA_CHAT_IN_SLOT,
+        RVA_ESCAPE_CHANNELS,
+        RVA_ESCAPE_CHANNELS_ACTION,
+        RVA_REPLY_JUMP,
+        RVA_SCROLL_TO_MESSAGE,
+        RVA_WORKSPACE_CHATS,
         RVA_APP_ENTITY,
         RVA_APP_FINISH_UPDATE,
         RVA_APP_BORROW_DROP,
@@ -1377,6 +1408,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         && [
             OFF_APP_ENTITIES,
             OFF_APP_PENDING_UPDATES,
+            OFF_CHAT_FOCUS_MESSAGE,
             OFF_CHAT_ITEMS,
             OFF_ITEM_LIST,
             OFF_ITEM_ID,
@@ -1395,6 +1427,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
+    caps |= account_actions::resolved_caps(table, caps);
     if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::NODE_RENDER;
     }

@@ -8,16 +8,17 @@ use rustc_hash::{FxHashMap, FxHasher};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use sunrise_abi::{
-    AlignValue, BindTarget, HandlerId, JustifyValue, LengthValue, NodeId, StyleProps, UiEvent,
-    UiNode, WidgetType,
+    AlignValue, BindTarget, ClockSpec, HandlerId, JustifyValue, LengthValue, NodeId, StyleProps,
+    UiEvent, UiNode, WidgetType,
 };
 
 use super::{
     MONOSPACE_FONT, RetainedNode, Select, SelectOption, SwitchStyleMode, UiContent, UiStyle, badge,
-    button, card, checkbox, code_block, col, divider, field_label, fill_col, icon_svg,
-    inherited_text, progress_bar, radio, row, slider, spinner, switch, tabs, text_input,
+    button, card, checkbox, clock_text, clock_value, code_block, col, divider, field_label,
+    fill_col, icon_svg, inherited_text, next_clock_change, progress_bar, radio, row, seek_bar,
+    slider, spinner, switch, tabs, text_input, unix_ms,
 };
-use crate::animations::MotionPass;
+use crate::animations::{MotionPass, global_motion_engine};
 use crate::error::GpuiError;
 use crate::interaction::{
     ControlValue, PaintLayer, apply_bind_target_event, emit_owned_ui_event, get_local_bind_bool,
@@ -353,6 +354,14 @@ impl Builder<'_> {
                 .with_style(|s| s.w_full().gap(8.0))
                 .children(crate::markdown::build_markdown_nodes(source)),
             WidgetType::Text(content) => clickable(inherited_text(content), node, children),
+            WidgetType::Clock(clock) => {
+                let now = unix_ms();
+                keep_time(clock, now);
+                clickable(inherited_text(clock_text(clock, now)), node, children)
+            }
+            WidgetType::TimeBar { clock, length_ms } => {
+                time_bar(node, id, route, clock, *length_ms)
+            }
             WidgetType::Tooltip(tip) => clickable(row().with_tooltip(tip), node, children),
             WidgetType::ScrollView => {
                 clickable(col().with_style(|s| s.scroll_y()), node, children)
@@ -413,6 +422,44 @@ impl Builder<'_> {
             .child(trigger)
             .child_opt(list)
     }
+}
+
+/// Has the view drawn again when the clock shows something else.
+fn keep_time(clock: &ClockSpec, now_ms: f64) {
+    if let Some(delay) = next_clock_change(clock, now_ms) {
+        global_motion_engine().lock().wake_after(delay);
+    }
+}
+
+fn time_bar(
+    node: &UiNode,
+    id: &str,
+    route: EventRoute,
+    clock: &ClockSpec,
+    length_ms: f64,
+) -> RetainedNode {
+    let now = unix_ms();
+    keep_time(clock, now);
+    let value = clock_value(clock, now) as f32;
+    let length = length_ms as f32;
+    let has_length = length.is_finite() && length > 0.0;
+    if node.on_change.is_none() || node.disabled || !has_length {
+        let ratio = if has_length { value / length } else { 0.0 };
+        let mut bar = progress_bar(Some(ratio), false, 0.0);
+        if let UiContent::ProgressBar { height, color, .. } = &mut bar.content {
+            *height = node.style.height.unwrap_or(4.0);
+            *color = node.style.fg.clone();
+        }
+        // The bar has no id, because with one it would glide to each new second.
+        return col().with_style(|s| s.w_full()).child(bar);
+    }
+    let mut bar = seek_bar(id, shown_number(id, value), length);
+    if let UiContent::SeekBar { height, color, .. } = &mut bar.content {
+        *height = node.style.height.unwrap_or(*height);
+        *color = node.style.fg.clone();
+    }
+    // Only where the user lets go counts, not every step on the way there.
+    bar.on_change(move |event| route.send(event))
 }
 
 fn send_toggle(route: &EventRoute, was_on: bool) {
@@ -521,7 +568,7 @@ fn apply_style_props(out: &mut RetainedNode, node: &UiNode) {
         taffy.width = None;
         taffy.height = None;
     }
-    if let WidgetType::Progress { .. } = &node.widget_type {
+    if let WidgetType::Progress { .. } | WidgetType::TimeBar { .. } = &node.widget_type {
         taffy.height = None;
         visual.text_color = None;
     }
@@ -534,6 +581,7 @@ fn apply_style_props(out: &mut RetainedNode, node: &UiNode) {
             | WidgetType::ScrollView
             | WidgetType::Spacer
             | WidgetType::Text(_)
+            | WidgetType::Clock(_)
             | WidgetType::Tooltip(_)
     );
     let style = &mut out.style;

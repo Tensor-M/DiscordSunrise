@@ -39,8 +39,8 @@ use sunrise_gpui::prepaint::{
 use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
-    held_messages, hold_messages, is_command_list_hook_installed, is_holding_messages,
-    is_slash_commands_hook_installed, submit_count,
+    are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
+    is_holding_messages, is_slash_commands_hook_installed, submit_count,
 };
 use sunrise_gpui::wndproc::{
     is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
@@ -365,6 +365,7 @@ fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
     json!({
         "can_run": is_slash_commands_hook_installed(),
         "can_list": is_command_list_hook_installed(),
+        "can_fill": are_option_fields_installed(),
         "commands": commands.into_iter().map(|c| c.name).collect::<Vec<_>>(),
         "submit_count": submit_count(),
         "is_holding": is_holding_messages(),
