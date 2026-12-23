@@ -42,6 +42,8 @@ pub enum UiJob {
     OverlayEvents,
     /// Tells the plugins about a request that an endpoint rule dropped.
     DroppedRequest(RestRequest),
+    /// Hands the messages that Discord has loaded to the plugins.
+    LoadedMessages,
     /// Whether others see the activity now.
     ShowsActivity(Option<bool>),
     RefreshSnapshot,
@@ -76,6 +78,7 @@ impl UiJob {
                     )
             }
             (Self::OverlayEvents, Self::OverlayEvents)
+            | (Self::LoadedMessages, Self::LoadedMessages)
             | (Self::RefreshSnapshot, Self::RefreshSnapshot) => true,
             _ => false,
         }

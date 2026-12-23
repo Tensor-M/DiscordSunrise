@@ -8,6 +8,7 @@ pub mod error;
 pub mod gateway;
 pub mod iat;
 mod icon_table;
+mod loaded_messages;
 pub mod manifest;
 pub mod update;
 pub mod net;
@@ -48,6 +49,9 @@ pub use gateway::{
 };
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
+};
+pub use loaded_messages::{
+    install_message_from_json_orig, message_from_json_hook_target, set_loaded_message_callback,
 };
 pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{

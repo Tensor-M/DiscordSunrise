@@ -218,6 +218,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_TYPED_COMMAND, 0x0cb9ea30),
         (RVA_COMMAND_BY_ID, 0x0cc95ec0),
         (RVA_COMMAND_FROM_ROW, 0x0cb9be30),
+        (sunrise_abi::RVA_MESSAGE_FROM_JSON, 0x0c043af0),
         (RVA_COMMAND_SELECTED_EVENT, 0x0c71da10),
         (RVA_CHAT_EDIT_LAST, 0x05fc5df0),
         (RVA_EDIT_LAST_ACTION, 0x14901488),
