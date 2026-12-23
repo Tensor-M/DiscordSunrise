@@ -22,10 +22,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "fa9a8e4fb5d078dd62bcc1465b1437a8f0608608ef5f31b4c46e531092a6dc2f",
+      "sha256": "d5689ac48ce8e4cdc6fdf6c99de25a4d2664c957c244d1cea07489e42ae21ce3",
       "source_path": "plugins/builtin/silent-typing.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/silent-typing/fa9a8e4fb5d078dd.js",
+      "bundle_path_or_url": "packages/silent-typing/d5689ac48ce8e4cd.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     }
