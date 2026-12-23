@@ -1152,7 +1152,7 @@ impl SunriseCoreSession {
         let info = self
             .runtime
             .wasm_host()
-            .load_wasm_plugin_bytes(plugin_id, broker.clone(), &bytes)?;
+            .load_wasm_plugin_bytes(broker.clone(), &bytes)?;
         let manifest = PluginManifest {
             id: info.id.clone(),
             name: info.name.clone(),

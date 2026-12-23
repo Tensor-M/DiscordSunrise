@@ -1,6 +1,8 @@
 (module
   (import "sunrise:plugin/host@0.3.0" "register-command"
     (func $register (param i32 i32 i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "send-rest"
+    (func $send_rest (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
 
@@ -9,6 +11,17 @@
   (data (i32.const 280) "times")
   (data (i32.const 288) "integer")
   (data (i32.const 296) "twice")
+  (data (i32.const 304) "GET")
+  (data (i32.const 312) "/users/@me")
+  (data (i32.const 704) "\00\01\00\00\04\00\00\00")
+
+  (func $ask
+    (call $send_rest
+      (i32.const 304) (i32.const 3)
+      (i32.const 312) (i32.const 10)
+      (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 832)))
 
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
     (local $ptr i32)
@@ -17,7 +30,7 @@
     (local.get $ptr))
 
   (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (i32.const 0))
+    (i32.const 704))
 
   (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
     (i32.store (i32.const 512) (i32.const 280))
@@ -50,6 +63,10 @@
     (result i32)
     (if (i64.eq (local.get $channel) (i64.const 13)) (then unreachable))
     (if (i64.eq (local.get $channel) (i64.const 14)) (then (loop $forever (br $forever))))
+    (if (i64.ge_u (local.get $channel) (i64.const 15)) (then (call $ask)))
+    (if (i64.eq (local.get $channel) (i64.const 16)) (then (loop $forever (br $forever))))
+    (if (i64.eq (local.get $channel) (i64.const 17))
+      (then (loop $again (call $ask) (br $again))))
     (i32.store8 (i32.const 768) (local.get $has_guild))
     (i32.store8 (i32.const 772) (i32.const 1))
     (i32.store (i32.const 776) (local.get $name))
