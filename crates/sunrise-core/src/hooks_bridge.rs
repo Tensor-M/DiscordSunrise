@@ -395,6 +395,7 @@ pub struct ActiveHooksBundle {
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
     pub gateway_login_detours: Vec<InlineDetour>,
+    pub cached_server_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
     pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
@@ -440,6 +441,7 @@ impl Default for ActiveHooksBundle {
             http_typing_poll: None,
             gateway_single: None,
             gateway_login_detours: Vec::new(),
+            cached_server_detours: Vec::new(),
             gateway_fallback: None,
             leyline_menu_detour: None,
             asset_source_detour: None,
@@ -1530,6 +1532,36 @@ impl ActiveHooksBundle {
                 88,
                 login::ready_supplemental_hook_target(),
                 login::install_ready_supplemental_orig_ptr,
+            );
+        }
+
+        if !is_hook_quarantined(quarantined, "cached_servers") {
+            use sunrise_hooks::cached_servers as cached;
+            let mut install = |key: &str, id: u32, target: usize, set_orig: fn(usize)| {
+                let detour = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        target,
+                        id,
+                        "cached_servers",
+                        boot_state,
+                        set_orig,
+                    )
+                });
+                self.cached_server_detours.extend(detour);
+            };
+            install(
+                sunrise_abi::RVA_CACHED_SERVER,
+                89,
+                cached::cached_server_hook_target(),
+                cached::install_cached_server_orig,
+            );
+            install(
+                sunrise_abi::RVA_CACHED_CHANNEL,
+                101,
+                cached::cached_channel_hook_target(),
+                cached::install_cached_channel_orig,
             );
         }
 

@@ -44,6 +44,7 @@ use sunrise_gpui::redraw::redraw_with_new_sizes;
 use sunrise_gpui::slots::MapTemplateContext;
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
 use sunrise_gpui::title_bar_buttons;
+use sunrise_hooks::cached_servers::CachedRow;
 use sunrise_hooks::{
     ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
@@ -356,6 +357,16 @@ impl SunriseHostBridge {
             seq: None,
             synthetic: false,
         });
+    }
+
+    pub fn take_cached_row(&self, row: CachedRow<'_>) {
+        let result = match row {
+            CachedRow::Server { id, json } => self.shadow_store.ingest_cached_server(id, json),
+            CachedRow::Channel { json } => self.shadow_store.ingest_cached_channel(json),
+        };
+        if let Err(err) = result {
+            tracing::debug!(error = %err, "the store cannot read a row of Discord's cache");
+        }
     }
 
     pub fn dispatch_inbound_gateway(

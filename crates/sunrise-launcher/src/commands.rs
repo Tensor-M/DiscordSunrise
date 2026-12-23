@@ -134,6 +134,7 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
             height,
             timeout_ms,
             background,
+            with_store,
             pretty,
         } => {
             let dll_path = match dll {
@@ -148,6 +149,7 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
                 height,
                 timeout_ms,
                 background,
+                with_store,
             })?;
             print_json(&report, pretty)?;
         }

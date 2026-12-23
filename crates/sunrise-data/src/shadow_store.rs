@@ -19,6 +19,7 @@ use crate::presences::{Presences, own_presence, people_in};
 use crate::proto::parse_snowflake_value;
 use crate::server_mutes::ServerMutes;
 
+mod cached;
 mod login;
 
 use login::update_server;
@@ -168,6 +169,7 @@ pub struct ShadowStore {
     relationships: DashMap<Snowflake, RelationshipRecord>,
     read_states: DashMap<Snowflake, ReadStateRecord>,
     server_mutes: ServerMutes,
+    cached: cached::CachedRows,
     typing: DashMap<(Snowflake, Snowflake), TypingRecord>,
     deleted_messages: RwLock<HashSet<Snowflake>>,
     deleted_order: RwLock<std::collections::VecDeque<Snowflake>>,
@@ -205,6 +207,7 @@ impl ShadowStore {
             relationships: DashMap::new(),
             read_states: DashMap::new(),
             server_mutes: ServerMutes::default(),
+            cached: cached::CachedRows::default(),
             typing: DashMap::new(),
             deleted_messages: RwLock::new(HashSet::new()),
             deleted_order: RwLock::new(std::collections::VecDeque::new()),
@@ -577,6 +580,7 @@ impl ShadowStore {
         let Some(rid) = data.get("role_id").and_then(parse_snowflake_value) else {
             return;
         };
+        self.cached.is_gone(rid);
         if let Some(mut guild) = self.guilds.get_mut(&gid) {
             guild.roles.remove(&rid);
         }
@@ -617,6 +621,7 @@ impl ShadowStore {
 
     fn handle_channel_delete(&self, data: &Value) {
         if let Some(cid) = data.get("id").and_then(parse_snowflake_value) {
+            self.cached.is_gone(cid);
             self.channels.remove(&cid);
             self.read_states.remove(&cid);
         }
