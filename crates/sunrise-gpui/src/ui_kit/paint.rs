@@ -47,7 +47,6 @@ const RADIO_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
 };
 const PROGRESS_TIMING: PhoenixTimingSpec =
     PhoenixTimingSpec::both_ways(200.0, MotionCurve::EaseOut);
-const SWING_BACK_MS: f32 = 80.0;
 
 const PICTURE_PLACEHOLDER: &str = "icons/Music.svg";
 
@@ -259,17 +258,13 @@ impl Resolver<'_> {
         node
     }
 
-    /// Once each time the pointer gets on the button. If it leaves early, the icon goes back.
+    /// Once each time the pointer gets on the button. The icon is upright as soon as it leaves.
     fn swing(&self, id: &str, is_over: bool) -> i16 {
-        let mut engine = global_motion_engine().lock();
-        let (angle, back) = if is_over {
-            let progress = engine.enter(&format!("swing:{id}"), SWING_TIMING);
-            (swing_angle_deg(progress), 0.0)
-        } else {
-            (0.0, SWING_BACK_MS)
-        };
-        let timing = PhoenixTimingSpec::both_ways(back, MotionCurve::EaseOut);
-        quantize_svg_angle_deg(engine.drive(&format!("angle:{id}"), angle, timing))
+        if !is_over {
+            return 0;
+        }
+        let progress = global_motion_engine().lock().enter(&format!("swing:{id}"), SWING_TIMING);
+        quantize_svg_angle_deg(swing_angle_deg(progress))
     }
 
     fn register(&self, node: &RetainedNode, scope: &Scope) {

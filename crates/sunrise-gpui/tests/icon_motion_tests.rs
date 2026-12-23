@@ -65,7 +65,7 @@ fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
 
     for _ in 0..2 {
         set_hovered_element(Some(&moving.id));
-        let angles: Vec<i16> = (0..40)
+        let angles: Vec<i16> = (0..50)
             .map(|_| {
                 let (angle, color) = drawn(&moving, "moving");
                 assert_eq!(color, OVER, "the colour has to change at once");
@@ -74,10 +74,10 @@ fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
                 angle
             })
             .collect();
-        let left = angles.iter().position(|angle| *angle <= -8).unwrap_or_else(|| panic!("{angles:?}"));
-        let right = angles.iter().position(|angle| *angle >= 3).expect("then right");
-        assert!(left < right, "{angles:?}");
-        assert!(angles[34..].iter().all(|angle| *angle == 0), "never settles: {angles:?}");
+        let right = angles.iter().position(|angle| *angle >= 5).expect("tips right");
+        let left = angles.iter().position(|angle| *angle <= -4).expect("then left");
+        assert!(right < left, "{angles:?}");
+        assert!(angles[46..].iter().all(|angle| *angle == 0), "never settles: {angles:?}");
 
         // Leaving does not play it again.
         set_hovered_element(None);
@@ -85,6 +85,17 @@ fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
             assert_eq!(drawn(&moving, "moving"), (0, REST));
             frame();
         }
+
+        // It does not finish the swing without the pointer either.
+        set_hovered_element(Some(&moving.id));
+        let angles = [0; 12].map(|_| {
+            let (angle, _) = drawn(&moving, "moving");
+            frame();
+            angle
+        });
+        assert_eq!((angles[0], angles[11]), (0, 5), "{angles:?}");
+        set_hovered_element(None);
+        assert_eq!(drawn(&moving, "moving"), (0, REST));
     }
     sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(None);
 }
@@ -93,5 +104,5 @@ fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
 fn a_swing_starts_and_ends_upright() {
     assert_eq!(swing_angle_deg(0.0), 0.0);
     assert!(swing_angle_deg(1.0).abs() < 0.01);
-    assert!((0..=100).all(|step| swing_angle_deg(step as f32 / 100.0).abs() <= 10.0));
+    assert!((0..=100).all(|step| swing_angle_deg(step as f32 / 100.0).abs() <= 5.0));
 }
