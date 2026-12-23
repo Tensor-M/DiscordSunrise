@@ -55,6 +55,7 @@ use sunrise_runtime::{
 
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
+use crate::plugin_settings;
 use crate::ui_worker::{UiJob, UiWorker};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -908,18 +909,14 @@ impl SunriseCoreSession {
         };
 
         let mut persisted_overrides = Vec::new();
-        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(plugin_id) {
-            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
-                for (k, v) in saved {
-                    if is_button_setting(&defs, &k) {
-                        continue;
-                    }
-                    let differs = values.get(&k) != Some(&v);
-                    values.insert(k.clone(), v.clone());
-                    if differs {
-                        persisted_overrides.push((k, v));
-                    }
-                }
+        for (k, v) in plugin_settings::load(self.bridge.storage(), plugin_id, &defs) {
+            if is_button_setting(&defs, &k) {
+                continue;
+            }
+            let differs = values.get(&k) != Some(&v);
+            values.insert(k.clone(), v.clone());
+            if differs {
+                persisted_overrides.push((k, v));
             }
         }
 
@@ -972,13 +969,26 @@ impl SunriseCoreSession {
         for (key, value) in changed {
             self.bridge.sync_plugin_setting(plugin_id, &key, value);
         }
-        let saved = serde_json::to_string(&self.bridge.get_plugin_settings(plugin_id))
-            .map_err(CoreError::from)
-            .and_then(|json| Ok(self.bridge.storage().configs.set(plugin_id, &json)?));
-        if let Err(err) = saved {
-            tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
-        }
+        self.save_plugin_settings(plugin_id);
         (result, true)
+    }
+
+    fn save_plugin_settings(&self, plugin_id: &str) {
+        let defs = self
+            .read_plugin_settings_from_js(plugin_id)
+            .map(|(defs, _)| defs)
+            .or_else(|| self.bridge.plugin_settings_schemas(plugin_id))
+            .unwrap_or_default();
+        let values = self.bridge.get_plugin_settings(plugin_id);
+        if let Err(err) = plugin_settings::save(self.bridge.storage(), plugin_id, &defs, &values) {
+            tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
+            self.bridge.show_notice(NoticeRequest {
+                plugin_id: plugin_id.to_owned(),
+                level: NoticeLevel::Error,
+                message: "Sunrise could not save this plugin's settings".to_owned(),
+                duration_ms: 0,
+            });
+        }
     }
 
     fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
@@ -1182,16 +1192,12 @@ impl SunriseCoreSession {
                 settings_values.insert(def.key.clone(), v);
             }
         }
-        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(&info.id) {
-            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
-                for (k, v) in saved {
-                    if let Ok(v_json) = serde_json::to_string(&v) {
-                        let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
-                    }
-                    self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
-                    settings_values.insert(k, v);
-                }
+        for (k, v) in plugin_settings::load(self.bridge.storage(), &info.id, &settings_defs) {
+            if let Ok(v_json) = serde_json::to_string(&v) {
+                let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
             }
+            self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
+            settings_values.insert(k, v);
         }
         {
             let mut drawer = self.bridge.gpui().drawer.lock();
@@ -1774,10 +1780,7 @@ impl SunriseCoreSession {
                         .wasm_host()
                         .on_setting_change(plugin_id, key, default_json);
                 }
-                let all = self.bridge.get_plugin_settings(plugin_id);
-                if let Ok(serialized) = serde_json::to_string(&all) {
-                    let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
-                }
+                self.save_plugin_settings(plugin_id);
                 let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
                 let mut drawer = self.bridge.gpui().drawer.lock();
                 if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
@@ -1873,7 +1876,21 @@ impl SunriseCoreSession {
             }
             UiJob::ShowsActivity(state) => self.runtime.js_host().notify_shows_activity(*state),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
+            UiJob::PluginTimers => self.run_plugin_timers(),
         }
+    }
+
+    fn run_plugin_timers(&self) {
+        let host = self.runtime.js_host();
+        for (plugin_id, timer_id) in host.due_timers(Instant::now()) {
+            let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
+                host.run_timer(&plugin_id, timer_id);
+            });
+            if has_changed {
+                self.refresh_plugin_settings_shown(&plugin_id);
+            }
+        }
+        host.ring_timer_alarm();
     }
 
     /// Does `job` in the background, or right away if there is no UI to keep responsive.
@@ -2065,6 +2082,9 @@ impl SunriseCoreSession {
                     tracing::warn!(error = %err, "UI work will run on the UI thread");
                 }
             }
+        }
+        if let Some(worker) = self.ui_worker.get() {
+            self.runtime.js_host().set_timer_alarm(worker.timer_alarm());
         }
         let weak = Arc::downgrade(self);
         register_native_settings_action_callback(move |action| {
@@ -2311,10 +2331,7 @@ impl SunriseCoreSession {
             } => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(value_json) {
                     self.bridge.sync_plugin_setting(plugin_id, key, val);
-                    let all = self.bridge.get_plugin_settings(plugin_id);
-                    if let Ok(serialized) = serde_json::to_string(&all) {
-                        let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
-                    }
+                    self.save_plugin_settings(plugin_id);
                 }
                 let _ = self
                     .runtime

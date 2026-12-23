@@ -92,7 +92,8 @@ pub use sandbox::{
 };
 pub use shortcut::{Shortcut, ShortcutError};
 pub use store::{
-    ActivityRecord, ChannelRecord, GuildRecord, HydrationLevel, MemberRecord, MessageEdit,
+    ActivityRecord, ChannelRecord, CurrentCall, GuildRecord, HydrationLevel, MemberRecord,
+    MessageEdit,
     MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,
     ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord, VoiceStateRecord,
 };

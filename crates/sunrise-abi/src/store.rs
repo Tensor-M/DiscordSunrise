@@ -105,6 +105,15 @@ pub struct VoiceStateRecord {
     pub self_video: bool,
 }
 
+/// The voice call that this Discord is in. Calls on the user's other devices do not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentCall {
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    /// When the user joined this channel, in Unix milliseconds.
+    pub since_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityRecord {
     pub name: String,
@@ -174,6 +183,10 @@ pub trait ShadowStoreReader: Send + Sync {
     fn is_message_deleted(&self, message_id: Snowflake) -> bool;
     fn get_message_edits(&self, message_id: Snowflake) -> Vec<MessageEdit>;
     fn current_user_id(&self) -> Option<Snowflake>;
+
+    fn current_call(&self) -> Option<CurrentCall> {
+        None
+    }
 
     fn get_read_state(&self, _channel_id: Snowflake) -> Option<ReadStateRecord> {
         None

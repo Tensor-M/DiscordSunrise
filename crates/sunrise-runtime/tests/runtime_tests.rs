@@ -932,6 +932,35 @@ fn quickjs_watchdog_interrupts_infinite_loop() {
 }
 
 #[test]
+fn a_call_that_waited_for_another_one_still_has_a_time_limit() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = "globalThis.__sunrise_register({ start() {} });";
+    runtime
+        .load_js_plugin(manifest("busy", false, PluginPermission::empty()), src, "busy.js")
+        .expect("load");
+    let (done, finished) = std::sync::mpsc::channel();
+    let runtime = Arc::new(runtime);
+    for (delay_ms, script) in [
+        (0, "(() => { const end = Date.now() + 35; while (Date.now() < end) {} })()"),
+        (10, "while (true) {}"),
+    ] {
+        let (runtime, done) = (runtime.clone(), done.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let _ = done.send((delay_ms, runtime.js_host().eval_plugin_script("busy", script)));
+        });
+    }
+    for _ in 0..2 {
+        let (delay_ms, result) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the endless loop is never stopped");
+        if delay_ms == 10 {
+            assert!(matches!(result, Err(RuntimeError::Timeout { .. })), "got {result:?}");
+        }
+    }
+}
+
+#[test]
 fn quickjs_third_party_enforces_16mb_memory_limit() {
     let (runtime, _bridge, _frames) = make_runtime();
     let src = r#"
