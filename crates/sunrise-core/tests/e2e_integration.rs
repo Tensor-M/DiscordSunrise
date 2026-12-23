@@ -16,7 +16,7 @@ use std::time::Duration;
 use sunrise_abi::{
     BindTarget, GatewayEvent, GatewayInterceptOutcome, HttpMethod, LayerOrder, OwnedUiEvent,
     RestDispatcher, RestRequest, RestResponse, SettingOptionType, ShadowStoreReader,
-    SlotCommitSink, StorageProvider, StylesheetRegistry, UiEvent, WidgetType,
+    SlotCommitSink, StorageProvider, StylesheetRegistry, UiEvent,
 };
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
