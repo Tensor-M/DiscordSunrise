@@ -45,8 +45,9 @@ use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::wndproc::register_before_exit_callback;
 use sunrise_hooks::{report_dropped_request, set_dropped_request_callback, should_drop_endpoint};
 use sunrise_hooks::telemetry_guard::{
-    blocked_telemetry_count, is_telemetry_guard_enabled,
+    blocked_analytics_count, blocked_telemetry_count, is_telemetry_guard_enabled,
 };
+use sunrise_hooks::unblocked_analytics;
 use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
@@ -1464,6 +1465,8 @@ impl SunriseCoreSession {
     pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
         let locators = self.bridge.gpui().locators.read().clone();
         let tel_stats = self.bridge.telemetry_blocker().stats();
+        let crash_reports = tel_stats.crash_reports + tel_stats.sentry;
+        let analytics_blocks = blocked_analytics_count();
         let guard_blocks = blocked_telemetry_count();
         let slots = self.bridge.gpui().slots.slot_diagnostics();
         let mut drawer = self.bridge.gpui().drawer.lock();
@@ -1476,8 +1479,11 @@ impl SunriseCoreSession {
             allocator_live_bytes: live_bytes,
             build_version: self.build_version.clone(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
-            blocked_telemetry_requests: tel_stats.total,
-            blocked_crash_reports: tel_stats.crash_reports + tel_stats.sentry + guard_blocks,
+            unblocked_analytics: unblocked_analytics(),
+            blocked_telemetry_requests: (tel_stats.total + analytics_blocks)
+                .saturating_sub(crash_reports),
+            blocked_crash_reports: (crash_reports + guard_blocks)
+                .saturating_sub(analytics_blocks),
         };
     }
 
@@ -2266,7 +2272,6 @@ impl SunriseCoreSession {
 
     pub fn apply_drawer_command(&self, cmd: &DrawerCommand) {
         match cmd {
-            DrawerCommand::ToggleTelemetryShield { .. } => {}
             DrawerCommand::ApplyQuickCss { css } => {
                 let sheet = compile_stylesheet_with_options(
                     css,
