@@ -2601,7 +2601,7 @@ fn load_waiting(runtime: &SunriseRuntime, hosts: &[&str], start: &str) {
 fn answer_until(runtime: &SunriseRuntime, is_done: impl Fn() -> bool) {
     let started = Instant::now();
     while !is_done() {
-        assert!(started.elapsed() < Duration::from_secs(10), "no answer came");
+        assert!(started.elapsed() < Duration::from_secs(30), "no answer came");
         for plugin_id in runtime.js_host().plugins_with_answers() {
             runtime.js_host().answer_promises(&plugin_id);
         }

@@ -9,8 +9,8 @@ export const settings = definePluginSettings({
   },
 });
 
-/** The row in Discord's voice panel that says "Voice Connected". */
-const STATUS_LINE = "#rtc-status-line";
+/** Noise suppression and hanging up, across from "Voice Connected". */
+const PLACE = "#rtc-voice-buttons";
 const CLOCK_ID = "call-timer:clock";
 
 /** `3:07`, or `1:02:45` from an hour on, like Discord and `ui.clock` write it. */
@@ -46,7 +46,7 @@ export default definePlugin({
           at: call.since_ms,
           style: { fg: "text-subtle", font_size: 12, font_weight: 500, flex_shrink: 0 },
         });
-        ctx.gui.append(STATUS_LINE, clock, CLOCK_ID);
+        ctx.gui.prepend(PLACE, clock, CLOCK_ID);
       } else {
         ctx.gui.removeRule(CLOCK_ID);
         if (shown && settings.store.notifyOnLeave) {

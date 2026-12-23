@@ -47,7 +47,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     readme_markdown: [
       "# CallTimer",
       "",
-      "Shows how long you have been in a call, next to \"Voice Connected\" at the bottom left.",
+      "Shows how long you have been in a call, in the voice panel at the bottom left.",
       "",
       "## Features",
       "- Works in servers, direct messages and groups.",

@@ -22,7 +22,7 @@ describe("CallTimer", () => {
     const rules = [...host.state.guiRules.values()];
     expect(rules.length).toBeLessThanOrEqual(1);
     if (!rules[0]) return null;
-    expect(rules[0]).toMatchObject({ selector: "#rtc-status-line", mode: "append" });
+    expect(rules[0]).toMatchObject({ selector: "#rtc-voice-buttons", mode: "prepend" });
     return rules[0].payload[0].widget_type.Clock;
   };
 
