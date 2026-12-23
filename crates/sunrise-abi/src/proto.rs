@@ -147,6 +147,7 @@ pub struct CommandOption {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandDef {
+    #[serde(default)]
     pub plugin_id: String,
     pub name: String,
     pub description: String,

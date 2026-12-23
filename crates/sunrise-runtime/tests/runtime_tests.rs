@@ -810,6 +810,160 @@ fn wasm_plugins_can_declare_choices() {
 }
 
 #[test]
+fn commands_of_core_wasm_plugins_run() {
+    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm");
+    let bytes = std::fs::read(&wasm_path).expect("built wasm plugin");
+    let (runtime, bridge, _frames) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("code-highlight", scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
+    };
+    load(&["ui:slots"]);
+    assert!(runtime.find_command("/highlight").is_none(), "it has no permission");
+    assert!(bridge.logs.lock().iter().any(|(_, level, text)| level == "warn" && text.contains("COMMANDS")));
+
+    load(&["ui:slots", "commands"]);
+    let def = runtime.find_command("/highlight").expect("highlight");
+    assert_eq!(def.plugin_id, "code-highlight");
+    assert_eq!(bridge.commands.lock().as_slice(), std::slice::from_ref(&def));
+    let choices: Vec<_> = def.options[1].choices.iter().map(|choice| choice.name.as_str()).collect();
+    assert_eq!(choices, ["Rust", "JavaScript", "TypeScript", "JSON", "Python", "CSS", "Bash"]);
+
+    let run = |text: &str| runtime.execute_command(text, Some(10), None).map(|result| result.expect("a result"));
+    for (text, ok, reply) in [
+        ("/highlight code:let x = 1; language:Rust", true, "highlighted 1 block(s) (Rust: 10 chars)"),
+        ("/highlight language:bash code:echo \"hé\"", true, "highlighted 1 block(s) (Bash: 10 chars)"),
+        ("/highlight code:```py\nx = 1\n```", true, "highlighted 1 block(s) (Python: 5 chars)"),
+        ("/highlight code:let x = 1;", false, "Choose a language or use a code block"),
+    ] {
+        let result = run(text).expect(text);
+        assert_eq!((result.ok, result.reply_text.as_deref()), (ok, Some(reply)), "{text}");
+    }
+    assert!(matches!(run("/highlight code:x language:Cobol"), Err(RuntimeError::Command(_))));
+
+    runtime.unload_plugin("code-highlight").expect("unload");
+    assert!(runtime.find_command("/highlight").is_none());
+    assert!(bridge.commands.lock().is_empty());
+    assert!(runtime.execute_command("/highlight code:x", None, None).expect("no error").is_none());
+}
+
+fn build_command_component() -> Vec<u8> {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(wit).expect("wit");
+    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
+    let mut module = wat::parse_str(include_str!("command_plugin.wat")).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+#[test]
+fn commands_of_component_plugins_run() {
+    let bytes = build_command_component();
+    let (runtime, bridge, _frames) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("echo", scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes)
+    };
+    let err = load(&["ui:slots"]).err().expect("it has no permission").to_string();
+    assert!(err.contains("missing permission"), "{err}");
+    assert!(runtime.list_commands().is_empty());
+
+    load(&["commands"]).expect("load");
+    let run = |channel_id, guild_id| runtime.execute_command("/echo times:Twice", channel_id, guild_id);
+    let result = run(Some(10), Some(1)).expect("run").expect("a result");
+    assert!(result.ok);
+    assert_eq!(result.reply_text.as_deref(), Some("echo"));
+    assert_eq!(result.send_content.as_deref(), Some(r#"{"times":2}"#));
+    assert!(!run(None, None).expect("run").expect("a result").ok);
+    assert!(matches!(runtime.execute_command("/echo", None, None), Err(RuntimeError::Command(_))));
+
+    for (channel_id, cause) in [(13, "unreachable"), (14, "interrupt")] {
+        load(&["commands"]).expect("load again");
+        assert_eq!(bridge.commands.lock().len(), 1);
+        let err = run(Some(channel_id), None).expect_err("it stops");
+        assert!(matches!(&err, RuntimeError::Wasm(text) if text.contains(cause)), "{err}");
+    }
+
+    runtime.unload_plugin("echo").expect("unload");
+    assert!(runtime.find_command("/echo").is_none());
+    assert!(bridge.commands.lock().is_empty());
+}
+
+#[test]
+fn waiting_for_a_request_does_not_stop_a_wasm_plugin() {
+    let bridge = Arc::new(TestBridge::default());
+    let (rpc, _frames) = IpcRpcClient::mock();
+    let config = RuntimeConfig {
+        wasm: WasmHostConfig {
+            max_request_wait_ms: 1000,
+            ..WasmHostConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    let runtime = SunriseRuntime::new(config, bridge.clone(), Arc::new(rpc), None).expect("runtime");
+    let bytes = build_command_component();
+    let load = || {
+        let broker = PermissionBroker::from_scopes("echo", &["commands", "rest:send"]).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
+    };
+    load();
+    *bridge.rest_hook.lock() = Some(Arc::new(|_| std::thread::sleep(std::time::Duration::from_millis(200))));
+    let run = |channel_id| runtime.execute_command("/echo times:Twice", Some(channel_id), Some(1));
+
+    let result = run(15).expect("it only waited").expect("a result");
+    assert!(result.ok);
+    for (channel_id, limit_ms) in [(16, 1000), (17, 3000)] {
+        let started = Instant::now();
+        let err = run(channel_id).expect_err("it never ends").to_string();
+        assert!(err.contains("interrupt"), "{err}");
+        assert!(started.elapsed().as_millis() < limit_ms, "{channel_id}");
+        load();
+    }
+}
+
+#[test]
+fn a_waiting_wasm_plugin_does_not_hold_up_others() {
+    use std::sync::mpsc::channel;
+    let limit = std::time::Duration::from_secs(5);
+    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm");
+    let highlight = std::fs::read(&wasm_path).expect("built wasm plugin");
+    let (runtime, bridge, _frames) = make_runtime();
+    for (id, bytes) in [("echo", build_command_component()), ("code-highlight", highlight)] {
+        let broker = PermissionBroker::from_scopes(id, &["commands", "rest:send"]).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect(id);
+    }
+    let (asked, is_asking) = channel();
+    let (answer, answered) = channel::<()>();
+    let answered = Mutex::new(answered);
+    *bridge.rest_hook.lock() = Some(Arc::new(move |_| {
+        let _ = asked.send(());
+        let _ = answered.lock().recv();
+    }));
+
+    let runtime = &runtime;
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| runtime.execute_command("/echo times:Twice", Some(15), None));
+        is_asking.recv_timeout(limit).expect("a request");
+        let (done, finished) = channel();
+        scope.spawn(move || {
+            let result = runtime.execute_command("/highlight code:x language:CSS", None, None);
+            let _ = done.send((result, runtime.wasm_host().loaded_plugin_ids().len()));
+        });
+        let other = finished.recv_timeout(limit);
+        answer.send(()).expect("answer");
+        let _ = waiting.join().expect("no panic");
+        let (result, count) = other.expect("the other plugin had to wait");
+        assert!(result.expect("run").expect("a result").ok);
+        assert_eq!(count, 2);
+    });
+}
+
+#[test]
 fn choices_reach_a_command_as_their_values() {
     let (runtime, _bridge, _frames) = make_runtime();
     let load = |id: &str, options: &str| {
@@ -1620,7 +1774,7 @@ fn wasm_loads_real_code_highlight_and_aot_caches() {
     let broker = PermissionBroker::from_scopes("code-highlight", &["ui:slots"]).expect("broker");
     let info = runtime
         .wasm_host()
-        .load_wasm_plugin_bytes("code-highlight", broker.clone(), &bytes)
+        .load_wasm_plugin_bytes(broker.clone(), &bytes)
         .expect("load core wasm");
     assert!(runtime.wasm_host().is_initialized());
     assert_eq!(info.id, "code-highlight");
@@ -1644,7 +1798,7 @@ fn wasm_loads_real_code_highlight_and_aot_caches() {
     runtime.unload_plugin("code-highlight").expect("unload");
     let _ = runtime
         .wasm_host()
-        .load_wasm_plugin_bytes("code-highlight", broker, &bytes)
+        .load_wasm_plugin_bytes(broker, &bytes)
         .expect("reload from aot cache");
     assert_eq!(runtime.wasm_host().cache_hits(), 1);
 }
@@ -1987,7 +2141,7 @@ globalThis.__sunrise_register({
     runtime.unload_plugin("slot-target-plug").expect("unload slot-target-plug");
     assert!(!bridge.settings_schemas.lock().contains_key("slot-target-plug"));
 
-    let desc_json = br#"{"id":"c","name":"C","version":"1","description":"u"}"#;
+    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
     let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
         out.push(id);
         out.push(payload.len() as u8);
@@ -2039,7 +2193,7 @@ globalThis.__sunrise_register({
     let wasm_broker = PermissionBroker::from_scopes("core-ui", &["ui:slots"]).expect("broker");
     runtime
         .wasm_host()
-        .load_wasm_plugin_bytes("core-ui", wasm_broker, &core_wasm)
+        .load_wasm_plugin_bytes(wasm_broker, &core_wasm)
         .expect("load core-ui wasm");
     runtime
         .dispatch_owned_ui_event(&OwnedUiEvent {

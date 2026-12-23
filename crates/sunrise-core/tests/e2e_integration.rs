@@ -1883,7 +1883,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     assert!(synced_defs.iter().any(|d| d.key == "customView" && d.option_type == SettingOptionType::Custom));
     assert!(session.bridge().plugin_settings_schemas("owner-a").is_some());
 
-    let desc_json = br#"{"id":"c","name":"C","version":"1","description":"u"}"#;
+    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
     let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
         out.push(id);
         out.push(payload.len() as u8);
@@ -2460,7 +2460,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         repo_root().join(
             "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
         ),
-        wasm_dir.join("code-highlight.wasm"),
+        wasm_dir.join("my_copy.wasm"),
     )
     .expect("built wasm plugin");
     let session = build_default_session(tmp.path(), None, false, None);
@@ -2475,13 +2475,17 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
     };
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
     assert!(is_running());
+    let run = || session.execute_command("/highlight code:x language:CSS", Some(4001), None).expect("run");
+    assert!(run().expect("a result").ok);
     session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {
         plugin_id: "code-highlight".to_owned(),
         next_enabled: false,
     });
     assert!(!is_running());
+    assert!(run().is_none(), "a disabled plugin kept its command");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load again");
     assert!(!is_running(), "a disabled plugin came back");
+    assert!(run().is_none());
     let drawer = session.bridge().gpui().drawer.lock();
     let entry = drawer.plugins.iter().find(|p| p.manifest.id == "code-highlight");
     assert!(!entry.expect("still listed").enabled);

@@ -4,22 +4,23 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     BindTarget, ChatbarAnchor, ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationAction,
     GuiMutationRule, GuiSelector, ModalSize, ModalSpec, MotionPreset, PluginSettingsSectionSpec,
     TabItemSpec, TemplateChildSpec,
 };
 use sunrise_abi::{
-    ColorValue, Edges, EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod,
-    IntrinsicSize, KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission,
-    PluginSettingDef, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
-    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
+    ColorValue, CommandDef, CommandInvocation, CommandResult, Edges, EndpointRuleAction,
+    EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
+    NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef, RestRequest, ScrollPolicy,
+    SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps, TemplateDef, UiEvent,
+    UiNode, UiOp, WidgetType,
 };
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
@@ -40,6 +41,7 @@ pub const DEFAULT_WASM_STORE_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_WASM_TABLE_ELEMENT_LIMIT: usize = 10_000;
 pub const DEFAULT_EPOCH_TICK_MS: u64 = 10;
 pub const DEFAULT_EPOCH_DEADLINE_TICKS: u64 = 5;
+pub const DEFAULT_WASM_MAX_REQUEST_WAIT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone)]
 pub struct WasmHostConfig {
@@ -50,6 +52,7 @@ pub struct WasmHostConfig {
     pub table_elements_limit: usize,
     pub epoch_tick_ms: u64,
     pub epoch_deadline_ticks: u64,
+    pub max_request_wait_ms: u64,
 }
 
 impl Default for WasmHostConfig {
@@ -62,6 +65,7 @@ impl Default for WasmHostConfig {
             table_elements_limit: DEFAULT_WASM_TABLE_ELEMENT_LIMIT,
             epoch_tick_ms: DEFAULT_EPOCH_TICK_MS,
             epoch_deadline_ticks: DEFAULT_EPOCH_DEADLINE_TICKS,
+            max_request_wait_ms: DEFAULT_WASM_MAX_REQUEST_WAIT_MS,
         }
     }
 }
@@ -76,6 +80,29 @@ pub struct WasmPluginState {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub limits: StoreLimits,
+    plugins: Weak<LoadedPlugins>,
+    time_limit: Duration,
+    max_wait: Duration,
+    deadline: Instant,
+    wait_left: Duration,
+}
+
+impl WasmPluginState {
+    fn wait_for<T>(&mut self, run: impl FnOnce(&Self) -> T) -> T {
+        let started = Instant::now();
+        let result = run(self);
+        let waited = started.elapsed().min(self.wait_left);
+        self.wait_left -= waited;
+        self.deadline += waited;
+        result
+    }
+}
+
+fn start_time_limit(store: &mut Store<WasmPluginState>, epoch_deadline_ticks: u64) {
+    store.set_epoch_deadline(epoch_deadline_ticks);
+    let state = store.data_mut();
+    state.deadline = Instant::now() + state.time_limit;
+    state.wait_left = state.max_wait;
 }
 
 impl From<sunrise::plugin::types::CommandOption> for sunrise_abi::CommandOption {
@@ -732,8 +759,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .check_rest_request(&abi_req)
             .map_err(|e| e.to_string())?;
         let resp = self
-            .bridge
-            .dispatch_rest(&self.plugin_id, checked)
+            .wait_for(|state| state.bridge.dispatch_rest(&state.plugin_id, checked))
             .map_err(|e| e.to_string())?
             .scrubbed();
         Ok(sunrise::plugin::types::RestResponse {
@@ -768,12 +794,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .check_network_url(&url)
             .map_err(|e| e.to_string())?;
-        match &self.external_fetch {
+        self.wait_for(|state| match &state.external_fetch {
             Some(handler) => handler
-                .fetch(&self.plugin_id, &url, options_json.as_deref())
+                .fetch(&state.plugin_id, &url, options_json.as_deref())
                 .map_err(|e| e.to_string()),
             None => Err("external fetch transport unavailable".to_owned()),
-        }
+        })
     }
 
     fn register_command(
@@ -783,14 +809,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::COMMANDS, "register-command")
             .map_err(|e| e.to_string())?;
-        let abi_cmd = sunrise_abi::CommandDef {
+        let def = CommandDef {
             plugin_id: self.plugin_id.clone(),
             name: cmd.name,
             description: cmd.description,
             options: cmd.options.into_iter().map(Into::into).collect(),
         };
-        self.bridge
-            .register_command(abi_cmd)
+        add_command(&self.commands, self.bridge.as_ref(), self.plugins.clone(), def)
             .map_err(|e| e.to_string())
     }
 
@@ -889,6 +914,93 @@ enum LoadedWasmPlugin {
     },
 }
 
+type PluginSlot = Arc<Mutex<Option<LoadedWasmPlugin>>>;
+type LoadedPlugins = Mutex<FxHashMap<String, PluginSlot>>;
+
+fn find_plugin(plugins: &LoadedPlugins, plugin_id: &str) -> Result<PluginSlot, RuntimeError> {
+    let plugin = plugins.lock().get(plugin_id).cloned();
+    plugin.ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))
+}
+
+impl LoadedWasmPlugin {
+    fn run_command(&mut self, invocation: &CommandInvocation) -> Result<CommandResult, RuntimeError> {
+        match self {
+            LoadedWasmPlugin::Component {
+                store,
+                bindings,
+                registered_styles: _,
+                epoch_deadline_ticks,
+            } => {
+                start_time_limit(store, *epoch_deadline_ticks);
+                let invocation = sunrise::plugin::types::CommandInvocation {
+                    command_name: invocation.command_name.clone(),
+                    channel_id: invocation.channel_id,
+                    guild_id: invocation.guild_id,
+                    args_json: invocation.args_json.clone(),
+                };
+                let result = bindings
+                    .sunrise_plugin_events()
+                    .call_on_command(store, &invocation)
+                    .map_err(|e| RuntimeError::Wasm(e.root_cause().to_string()))?;
+                Ok(CommandResult {
+                    ok: result.ok,
+                    reply_text: result.reply_text,
+                    send_content: result.send_content,
+                })
+            }
+            LoadedWasmPlugin::Core {
+                store,
+                instance,
+                epoch_deadline_ticks,
+            } => {
+                store.set_epoch_deadline(*epoch_deadline_ticks);
+                let func = instance
+                    .get_typed_func::<(i32, i32, i32, i32, i64, i64), i64>(
+                        &mut *store,
+                        "sunrise_on_command",
+                    )
+                    .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+                let (n_ptr, n_len) =
+                    write_guest_bytes(store, instance, invocation.command_name.as_bytes())?;
+                let (a_ptr, a_len) =
+                    write_guest_bytes(store, instance, invocation.args_json.as_bytes())?;
+                let channel_id = invocation.channel_id.unwrap_or(0) as i64;
+                let guild_id = invocation.guild_id.unwrap_or(0) as i64;
+                let packed = func
+                    .call(&mut *store, (n_ptr, n_len, a_ptr, a_len, channel_id, guild_id))
+                    .map_err(|e| RuntimeError::Wasm(e.root_cause().to_string()))?;
+                free_guest_bytes(store, instance, n_ptr, n_len);
+                free_guest_bytes(store, instance, a_ptr, a_len);
+                let result_json = read_and_free_packed_string(store, instance, packed as u64)?
+                    .ok_or_else(|| RuntimeError::Wasm("sunrise_on_command returned null".to_owned()))?;
+                Ok(serde_json::from_str(&result_json)?)
+            }
+        }
+    }
+}
+
+fn add_command(
+    commands: &CommandRegistry,
+    bridge: &dyn HostBridge,
+    plugins: Weak<LoadedPlugins>,
+    def: CommandDef,
+) -> Result<(), RuntimeError> {
+    let plugin_id = def.plugin_id.clone();
+    let handler = Arc::new(move |invocation: &CommandInvocation| {
+        let not_found = || RuntimeError::PluginNotFound(plugin_id.clone());
+        let plugins = plugins.upgrade().ok_or_else(not_found)?;
+        let plugin = find_plugin(&plugins, &plugin_id)?;
+        let mut plugin = plugin.lock();
+        plugin
+            .as_mut()
+            .ok_or_else(not_found)?
+            .run_command(invocation)
+    });
+    commands.register(def.clone(), handler)?;
+    bridge.register_command(def)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmArtifactFormat {
     Component,
@@ -941,7 +1053,7 @@ pub struct WasmHost {
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     engine: OnceLock<EngineBundle>,
     init_lock: Mutex<()>,
-    plugins: Mutex<FxHashMap<String, LoadedWasmPlugin>>,
+    plugins: Arc<LoadedPlugins>,
     cache_hits: std::sync::atomic::AtomicU64,
     cache_misses: std::sync::atomic::AtomicU64,
 }
@@ -964,7 +1076,7 @@ impl WasmHost {
             external_fetch,
             engine: OnceLock::new(),
             init_lock: Mutex::new(()),
-            plugins: Mutex::new(FxHashMap::default()),
+            plugins: Arc::new(Mutex::new(FxHashMap::default())),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1100,22 +1212,20 @@ impl WasmHost {
 
     pub fn load_wasm_plugin_bytes(
         &self,
-        plugin_id: impl Into<String>,
         broker: PermissionBroker,
         wasm_bytes: &[u8],
     ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
         match detect_wasm_format(wasm_bytes)? {
-            WasmArtifactFormat::Component => self.load_component_bytes(plugin_id, broker, wasm_bytes),
-            WasmArtifactFormat::Core => self.load_core_plugin_bytes(plugin_id, wasm_bytes),
+            WasmArtifactFormat::Component => self.load_component_bytes(broker, wasm_bytes),
+            WasmArtifactFormat::Core => self.load_core_plugin_bytes(broker, wasm_bytes),
         }
     }
 
     pub fn load_core_plugin_bytes(
         &self,
-        plugin_id: impl Into<String>,
+        broker: PermissionBroker,
         wasm_bytes: &[u8],
     ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        let plugin_id = plugin_id.into();
         let bundle = self.ensure_engine()?;
         let module = self.load_or_compile_core_module(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
@@ -1142,6 +1252,9 @@ impl WasmHost {
         let on_start = instance
             .get_typed_func::<(), i32>(&mut store, "sunrise_on_start")
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+        let plugin_id = check_plugin_id(&info)?;
+        let _ = self.unload_plugin(&plugin_id);
+        store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let rc = on_start
             .call(&mut store, ())
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
@@ -1151,30 +1264,46 @@ impl WasmHost {
                 message: format!("sunrise_on_start failed with code {rc}"),
             });
         }
-        self.plugins.lock().insert(
-            plugin_id,
+        let commands = read_core_commands(&mut store, &instance)?;
+        self.add_plugin(
+            &plugin_id,
             LoadedWasmPlugin::Core {
                 store,
                 instance,
                 epoch_deadline_ticks: self.config.epoch_deadline_ticks,
             },
         );
+        if commands.is_empty() {
+            return Ok(info);
+        }
+        let broker = broker.with_plugin_id(&plugin_id);
+        if let Err(err) = broker.require(PluginPermission::COMMANDS, "sunrise_commands") {
+            self.bridge.log_plugin(&plugin_id, "warn", &err.to_string());
+            return Ok(info);
+        }
+        for mut def in commands {
+            def.plugin_id.clone_from(&plugin_id);
+            let plugins = Arc::downgrade(&self.plugins);
+            if let Err(err) = add_command(&self.commands, self.bridge.as_ref(), plugins, def) {
+                let _ = self.unload_plugin(&plugin_id);
+                return Err(err);
+            }
+        }
         Ok(info)
     }
 
     pub fn load_component_bytes(
         &self,
-        plugin_id: impl Into<String>,
         broker: PermissionBroker,
         wasm_bytes: &[u8],
     ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        let plugin_id = plugin_id.into();
         let bundle = self.ensure_engine()?;
         let component = self.load_or_compile_component(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
         let registered_styles = Arc::new(Mutex::new(Vec::new()));
+        let tick_ms = self.config.epoch_tick_ms.max(1);
         let state = WasmPluginState {
-            plugin_id: plugin_id.clone(),
+            plugin_id: broker.plugin_id().to_owned(),
             broker,
             bridge: self.bridge.clone(),
             slots: self.slots.clone(),
@@ -1183,26 +1312,52 @@ impl WasmHost {
             external_fetch: self.external_fetch.clone(),
             registered_styles: registered_styles.clone(),
             limits,
+            plugins: Arc::downgrade(&self.plugins),
+            time_limit: Duration::from_millis(tick_ms * self.config.epoch_deadline_ticks),
+            max_wait: Duration::from_millis(self.config.max_request_wait_ms),
+            deadline: Instant::now(),
+            wait_left: Duration::ZERO,
         };
         let mut store = Store::new(&bundle.engine, state);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline(self.config.epoch_deadline_ticks);
+        store.epoch_deadline_callback(move |store| {
+            let left = store.data().deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            let ticks = left.as_millis() as u64 / tick_ms + 1;
+            Ok(UpdateDeadline::Continue(ticks))
+        });
+        start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let bindings = SunrisePlugin::instantiate(&mut store, &component, &bundle.linker)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
         let info = bindings
             .sunrise_plugin_lifecycle()
             .call_describe(&mut store)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        bindings
+        let plugin_id = check_plugin_id(&info)?;
+        let state = store.data_mut();
+        state.plugin_id.clone_from(&plugin_id);
+        state.broker = state.broker.clone().with_plugin_id(&plugin_id);
+        let _ = self.unload_plugin(&plugin_id);
+        start_time_limit(&mut store, self.config.epoch_deadline_ticks);
+        let started = bindings
             .sunrise_plugin_lifecycle()
             .call_on_start(&mut store)
-            .map_err(|e| RuntimeError::Wasm(e.to_string()))?
-            .map_err(|msg| RuntimeError::Plugin {
-                plugin_id: plugin_id.clone(),
-                message: msg,
-            })?;
-        self.plugins.lock().insert(
-            plugin_id,
+            .map_err(|e| RuntimeError::Wasm(e.to_string()))
+            .and_then(|started| {
+                started.map_err(|msg| RuntimeError::Plugin {
+                    plugin_id: plugin_id.clone(),
+                    message: msg,
+                })
+            });
+        if let Err(err) = started {
+            let styles = std::mem::take(&mut *registered_styles.lock());
+            self.remove_registrations(&plugin_id, styles);
+            return Err(err);
+        }
+        self.add_plugin(
+            &plugin_id,
             LoadedWasmPlugin::Component {
                 store,
                 bindings,
@@ -1213,11 +1368,15 @@ impl WasmHost {
         Ok(info)
     }
 
+    fn add_plugin(&self, plugin_id: &str, plugin: LoadedWasmPlugin) {
+        let slot = Arc::new(Mutex::new(Some(plugin)));
+        self.plugins.lock().insert(plugin_id.to_owned(), slot);
+    }
+
     pub fn unload_plugin(&self, plugin_id: &str) -> Result<(), RuntimeError> {
-        let plugin = self
-            .plugins
-            .lock()
-            .remove(plugin_id)
+        let slot = self.plugins.lock().remove(plugin_id);
+        let plugin = slot
+            .and_then(|slot| slot.lock().take())
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
         let mut styles_to_remove = Vec::new();
         match plugin {
@@ -1227,7 +1386,7 @@ impl WasmHost {
                 registered_styles,
                 epoch_deadline_ticks,
             } => {
-                store.set_epoch_deadline(epoch_deadline_ticks);
+                start_time_limit(&mut store, epoch_deadline_ticks);
                 let _ = bindings.sunrise_plugin_lifecycle().call_on_stop(&mut store);
                 styles_to_remove = std::mem::take(&mut *registered_styles.lock());
             }
@@ -1242,6 +1401,11 @@ impl WasmHost {
                 }
             }
         }
+        self.remove_registrations(plugin_id, styles_to_remove);
+        Ok(())
+    }
+
+    fn remove_registrations(&self, plugin_id: &str, styles: Vec<String>) {
         self.slots.unmount_plugin(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
@@ -1255,10 +1419,9 @@ impl WasmHost {
         self.commands.unregister_plugin(plugin_id);
         let _ = self.bridge.unregister_plugin_commands(plugin_id);
         let _ = self.bridge.unregister_plugin_keybinds(plugin_id);
-        for style_id in styles_to_remove {
+        for style_id in styles {
             let _ = self.bridge.remove_stylesheet(&style_id);
         }
-        Ok(())
     }
 
     pub fn on_setting_change(
@@ -1267,9 +1430,10 @@ impl WasmHost {
         key: &str,
         value_json: &str,
     ) -> Result<(), RuntimeError> {
-        let mut plugins = self.plugins.lock();
-        let plugin = plugins
-            .get_mut(plugin_id)
+        let slot = find_plugin(&self.plugins, plugin_id)?;
+        let mut plugin = slot.lock();
+        let plugin = plugin
+            .as_mut()
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
         match plugin {
             LoadedWasmPlugin::Component {
@@ -1278,7 +1442,7 @@ impl WasmHost {
                 registered_styles: _,
                 epoch_deadline_ticks,
             } => {
-                store.set_epoch_deadline(*epoch_deadline_ticks);
+                start_time_limit(store, *epoch_deadline_ticks);
                 bindings
                     .sunrise_plugin_lifecycle()
                     .call_on_setting_change(store, key, value_json)
@@ -1325,9 +1489,10 @@ impl WasmHost {
         language: &str,
         code: &str,
     ) -> Result<Option<String>, RuntimeError> {
-        let mut plugins = self.plugins.lock();
-        let plugin = plugins
-            .get_mut(plugin_id)
+        let slot = find_plugin(&self.plugins, plugin_id)?;
+        let mut plugin = slot.lock();
+        let plugin = plugin
+            .as_mut()
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
         match plugin {
             LoadedWasmPlugin::Component {
@@ -1336,7 +1501,7 @@ impl WasmHost {
                 registered_styles: _,
                 epoch_deadline_ticks,
             } => {
-                store.set_epoch_deadline(*epoch_deadline_ticks);
+                start_time_limit(store, *epoch_deadline_ticks);
                 bindings
                     .sunrise_plugin_events()
                     .call_transform_code_block(store, language, code)
@@ -1372,9 +1537,10 @@ impl WasmHost {
         handler_id: u32,
         event: &UiEvent,
     ) -> Result<(), RuntimeError> {
-        let mut plugins = self.plugins.lock();
-        let plugin = plugins
-            .get_mut(plugin_id)
+        let slot = find_plugin(&self.plugins, plugin_id)?;
+        let mut plugin = slot.lock();
+        let plugin = plugin
+            .as_mut()
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
         match plugin {
             LoadedWasmPlugin::Component {
@@ -1383,7 +1549,7 @@ impl WasmHost {
                 registered_styles: _,
                 epoch_deadline_ticks,
             } => {
-                store.set_epoch_deadline(*epoch_deadline_ticks);
+                start_time_limit(store, *epoch_deadline_ticks);
                 let wit_event = match event {
                     UiEvent::Click => sunrise::plugin::types::UiEvent::Click,
                     UiEvent::Toggle(b) => sunrise::plugin::types::UiEvent::Toggle(*b),
@@ -1530,6 +1696,30 @@ fn read_and_free_packed_string(
     free_guest_bytes(store, instance, ptr as i32, len as i32);
     let text = String::from_utf8(buf).map_err(|e| RuntimeError::Wasm(e.to_string()))?;
     Ok(Some(text))
+}
+
+fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<String, RuntimeError> {
+    if info.id.trim().is_empty() {
+        return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
+    }
+    Ok(info.id.clone())
+}
+
+fn read_core_commands(
+    store: &mut Store<StoreLimits>,
+    instance: &wasmtime::Instance,
+) -> Result<Vec<CommandDef>, RuntimeError> {
+    let Some(func) = instance.get_func(&mut *store, "sunrise_commands") else {
+        return Ok(Vec::new());
+    };
+    let packed = func
+        .typed::<(), i64>(&*store)
+        .and_then(|func| func.call(&mut *store, ()))
+        .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+    match read_and_free_packed_string(store, instance, packed as u64)? {
+        Some(commands_json) => Ok(serde_json::from_str(&commands_json)?),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn compute_aot_cache_key(wasm_bytes: &[u8]) -> String {
