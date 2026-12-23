@@ -4,7 +4,8 @@ const SHORTEST_INTERVAL: Duration = Duration::from_millis(250);
 const SHORTEST_DELAY: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_millis(i32::MAX as u64);
 const MAX_TIMERS: usize = 32;
-const MAX_TIMEOUTS: u8 = 3;
+/// Not too few, because a busy PC can make a good timer slow for a while.
+const MAX_TIMEOUTS: u8 = 10;
 /// Where a plugin's context keeps the functions of its timers, by timer id.
 const CALLBACKS: &str = "__sunrise_timers";
 

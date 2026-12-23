@@ -118,8 +118,9 @@ fn a_timer_that_is_too_slow_every_time_is_stopped() {
     let t = setup();
     t.load(r#"ctx.timers.every(250, () => { while (true) {} });"#);
     let timer = t.all_timers();
-    t.run(&timer);
-    t.run(&timer);
+    for _ in 0..9 {
+        t.run(&timer);
+    }
     assert_eq!(t.all_timers(), timer);
     t.run(&timer);
     assert_eq!(t.all_timers(), []);
