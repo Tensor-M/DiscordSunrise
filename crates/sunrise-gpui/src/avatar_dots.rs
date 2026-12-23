@@ -85,11 +85,10 @@ impl DotSize {
         self.0
     }
 
-    /// A bit larger than the dot, so that shapes can be told apart. At least half of the ring
-    /// stays.
+    /// A bit larger than the dot, so that shapes can be told apart.
     pub fn width(self) -> f32 {
-        let (dot, ring, _) = DOTS[usize::from(self.0)];
-        dot + 2.0 * (ring - (ring / 2.0).ceil())
+        let (dot, _, _) = DOTS[usize::from(self.0)];
+        dot + 2.0
     }
 
     pub fn style(self) -> TaffyPatch {
@@ -793,6 +792,7 @@ mod tests {
             assert_eq!(center, from_corner + dot / 2.0, "same center as the dot");
         }
         assert_eq!(DotSize::new(3).unwrap().width(), 12.0);
+        assert_eq!(DotSize::new(8).unwrap().width(), 18.0);
         assert_eq!(DotSize::new(13), None);
     }
 }
