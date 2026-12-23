@@ -330,7 +330,6 @@ export function createTranslator(ctx: SunriseClient) {
 const BUTTON_ID = "translate-writing";
 /** Kept in the plugin's storage. */
 const WRITING = "writing";
-const ALLOWED = "allowed";
 
 const LANGUAGE_SHAPE =
   "M11 2a1 1 0 1 0-2 0v1H3a1 1 0 0 0 0 2h9.94a8.04 8.04 0 0 1-2.76 5.11l-.14.12-.2-.16a7.9 7.9 0 0 1-2.38-3.4 1 1 0 1 0-1.88.67 9.9 9.9 0 0 0 2.92 4.21l-3.15 2.69a1 1 0 0 0 1.3 1.52l3.4-2.91 1.31 1.08a1 1 0 1 0 1.28-1.53l-1.04-.87c1.9-1.68 3.1-4.02 3.35-6.53H17a1 1 0 1 0 0-2h-6V2ZM22.77 22H20.5l-.99-2.77H14.3L13.3 22h-2.27l4.72-12.42h2.3L22.77 22ZM16.9 11.87l-1.92 5.43h3.85l-1.93-5.43Z";
@@ -339,7 +338,6 @@ const OFF_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" wi
 const ON_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><g transform="translate(3.8 3.8) scale(.68)"><path fill="#000" fill-rule="evenodd" clip-rule="evenodd" d="M-2.7 3.2a5.9 5.9 0 0 1 5.9-5.9h17.6a5.9 5.9 0 0 1 5.9 5.9v17.6a5.9 5.9 0 0 1-5.9 5.9H3.2a5.9 5.9 0 0 1-5.9-5.9V3.2Z${LANGUAGE_SHAPE}"/></g></svg>`;
 
 const SHORT_BREAK = 60_000;
-const CONFIRM_TIME = 10_000;
 const SLOW = 1200;
 const SETTLE = 500;
 const MAX_WAITING = 40;
@@ -352,7 +350,6 @@ interface Message {
 }
 
 type State =
-  | { kind: "ask" }
   | { kind: "loading" }
   | { kind: "done"; text: string; from: string | null; service: string; source: string }
   | { kind: "same"; from: string }
@@ -362,7 +359,6 @@ type State =
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
 
-const sentence = (text: string) => text[0].toUpperCase() + text.slice(1);
 
 const note = (text: string, fg = "text-muted"): VNode => ui.text(text, { style: { fg, font_size: 12 } });
 
@@ -381,7 +377,8 @@ export default definePlugin({
   id: "translate",
   name: "Translate",
   version: "1.0.0",
-  description: "Translates messages, and what you write before it is sent.",
+  description:
+    "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
   permissions: [
     "EXTERNAL_FETCH",
@@ -403,22 +400,13 @@ export default definePlugin({
     const older = new Map<string, Message>();
     let isRunning = true;
     let isReady = false;
+    let settle = () => {};
+    const settled = new Promise<void>((resolve) => (settle = resolve));
     let isBusy = false;
     let breakUntil = 0;
-    let askedAt = -CONFIRM_TIME;
     let offSend: (() => void) | null = null;
     let isButtonShown = false;
 
-    const serviceName = () => {
-      const service = currentService();
-      return service === "libretranslate" ? "your LibreTranslate server" : SERVICES[service];
-    };
-    /** The user has to know once for each service who gets the text. */
-    const isAllowed = () => (ctx.storage.get<string[]>(ALLOWED) ?? []).includes(currentService());
-    const allow = () => {
-      if (isAllowed()) return;
-      ctx.storage.set(ALLOWED, [...(ctx.storage.get<string[]>(ALLOWED) ?? []), currentService()]);
-    };
 
     const show = (id: string, state: State) => {
       states.delete(id);
@@ -475,8 +463,7 @@ export default definePlugin({
     const press = (id: string) => {
       const state = states.get(id);
       if (state && state.kind !== "hidden" && state.kind !== "failed") show(id, { kind: "hidden" });
-      else if (isAllowed()) translateNow(id);
-      else show(id, { kind: "ask" });
+      else translateNow(id);
     };
 
     const workOff = async () => {
@@ -500,7 +487,7 @@ export default definePlugin({
     };
 
     const considerAuto = (id: string) => {
-      if (!isReady || !settings.store.auto || !isAllowed() || states.has(id) || waiting.includes(id)) return;
+      if (!isReady || !settings.store.auto || states.has(id) || waiting.includes(id)) return;
       if (Date.now() < breakUntil) return;
       const message = findMessage(id);
       if (!message || message.author === ctx.store.currentUserId() || !hasWords(message.content)) return;
@@ -542,20 +529,6 @@ export default definePlugin({
           return box(
             line(note(`${state.why}.`, "text-feedback-critical"), link("Try again", () => translateNow(id)), hide),
           );
-        case "ask":
-          return box(
-            note(`${sentence(serviceName())} gets the text of the messages that you translate.`, "text-default"),
-            ui.row(
-              { style: { gap: 8, padding: [4, 0] } },
-              ui.button("Translate", {
-                onClick: () => {
-                  allow();
-                  translateNow(id);
-                },
-              }),
-              ui.button("Cancel", { variant: "secondary", onClick: () => show(id, { kind: "hidden" }) }),
-            ),
-          );
         case "done": {
           const from = state.from ? ` from ${languageName(state.from)}` : "";
           return box(drawText(state.text), line(note(`Translated${from} by ${state.service}`), hide));
@@ -592,8 +565,10 @@ export default definePlugin({
       if (settings.store.auto) translations.refresh(messages.map(({ id }) => id));
     });
 
+    const isWriting = () => offSend !== null;
     const translateOwn = async (message: OutgoingMessage) => {
-      if (!hasWords(message.content)) return;
+      await settled;
+      if (!isWriting() || !hasWords(message.content)) return;
       const to = settings.store.writeLanguage;
       const offSlow = ctx.timers.after(SLOW, () => ctx.notices.info("Translating your message…", 2000));
       try {
@@ -604,14 +579,20 @@ export default definePlugin({
       }
     };
 
-    const isWriting = () => offSend !== null;
+    const listen = () => {
+      try {
+        offSend ??= ctx.messages.onSend(translateOwn);
+      } catch (err) {
+        ctx.notices.error(`${reason(err)}.`, 6000);
+      }
+    };
     const setWriting = (isOn: boolean) => {
-      if (isOn && !offSend) offSend = ctx.messages.onSend(translateOwn);
-      if (!isOn) {
+      if (isOn) listen();
+      else {
         offSend?.();
         offSend = null;
       }
-      ctx.storage.set(WRITING, isOn);
+      ctx.storage.set(WRITING, isWriting());
       showButton();
     };
 
@@ -620,18 +601,13 @@ export default definePlugin({
       activeIcon: ctx.gui.registerSvgIcon("translate-on", ON_ICON),
     };
     const pressButton = () => {
-      const language = languageName(settings.store.writeLanguage);
-      if (isWriting()) {
-        setWriting(false);
+      const wasWriting = isWriting();
+      setWriting(!wasWriting);
+      if (wasWriting) {
         ctx.notices.info("Your messages are sent as you write them", 2500);
-      } else if (isAllowed() || Date.now() - askedAt < CONFIRM_TIME) {
-        allow();
-        setWriting(true);
+      } else if (isWriting()) {
+        const language = languageName(settings.store.writeLanguage);
         ctx.notices.info(`Your messages are translated into ${language} before they are sent`, 3500);
-      } else {
-        askedAt = Date.now();
-        const who = serviceName();
-        ctx.notices.warning(`What you write will go to ${who} to be translated. Press again to turn it on.`, CONFIRM_TIME);
       }
     };
     const showButton = () => {
@@ -670,11 +646,6 @@ export default definePlugin({
       },
       (_invocation, args) => {
         const text = String(args.text ?? "").trim();
-        if (!isAllowed()) {
-          allow();
-          ctx.notices.warning(`${sentence(serviceName())} gets what you translate. Send the command again to go on.`, 6000);
-          return { ok: false, reply_text: null, send_content: null };
-        }
         translate(text, settings.store.language).then(
           (translation) => ctx.notices.info(translation.text, 10_000),
           (err) => ctx.notices.error(`${reason(err)}.`, 6000),
@@ -684,11 +655,13 @@ export default definePlugin({
     );
 
     // Plugins start with the settings they come with, and get the saved ones one by one right after
-    // that. Until all are here, it is not clear which service the user has chosen.
+    // that. Until all are here, it is not clear which service the user has chosen, so messages wait.
+    if (ctx.storage.get<boolean>(WRITING) === true) listen();
     ctx.timers.after(SETTLE, () => {
       isReady = true;
       remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
-      setWriting(settings.store.button && ctx.storage.get<boolean>(WRITING) === true && isAllowed());
+      setWriting(settings.store.button && isWriting());
+      settle();
       translations.refresh();
     });
 
@@ -696,15 +669,7 @@ export default definePlugin({
       if (key === "key" || !isReady) return;
       if (key === "button" && !settings.store.button) setWriting(false);
       if (key === "button" || key === "writeLanguage") showButton();
-      if (key === "auto" || key === "service") {
-        breakUntil = 0;
-        if (settings.store.auto && !isAllowed()) {
-          allow();
-          ctx.notices.warning(`Every message you see now goes to ${serviceName()}, except your own.`, 6000);
-        } else if (key === "service" && isWriting() && !isAllowed()) {
-          setWriting(false);
-        }
-      }
+      if (key === "auto" || key === "service") breakUntil = 0;
       if (key === "language" || key === "auto" || key === "service") {
         waiting.length = 0;
         states.clear();
