@@ -1,8 +1,3 @@
-//! Finds where Discord sends its own analytics, and answers "sent" there without sending them.
-//!
-//! Each kind has one async function that posts it. Nothing is sent before its first poll, and
-//! whoever waits for it drops it afterwards, so ending it at that poll loses and leaks nothing.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -24,33 +19,28 @@ const VTABLE_POLL_OFF: u32 = 0x18;
 pub(crate) const HOOK_ID: u32 = 70;
 pub(crate) const HOOK_NAME: &str = "telemetry_choke_points";
 
-/// Where one kind of analytics is sent, and where that function keeps how far it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyticsSend {
     pub poll: u64,
     pub state_off: usize,
 }
 
-/// How a send says that it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
-    /// It returns whether it is still waiting.
     Flag,
-    /// It writes this many words, all of them `DONE`, where the caller wants the result.
     Words(u32),
 }
 
-/// `vtables` has every place in `.rdata` that points to a function.
 pub(crate) fn solve_send(
     pe: &PeImage,
     functions: &[u32],
     answer: Answer,
-    vtables: &FxHashMap<u32, Vec<u32>>,
+    pointers_to: &FxHashMap<u32, Vec<u32>>,
 ) -> Option<AnalyticsSend> {
     single(functions.iter().filter_map(|&rva| {
         let f = pe.find_function(rva).filter(|f| f.begin_rva == rva)?;
         let state_off = read_send(&decode(pe, f), answer)?;
-        vtables
+        pointers_to
             .get(&rva)?
             .iter()
             .any(|&slot| is_future_vtable(pe, slot, state_off))
@@ -61,7 +51,6 @@ pub(crate) fn solve_send(
     }))
 }
 
-/// The vtable of a boxed future: drop, size, align, poll. The state is the last thing in it.
 fn is_future_vtable(pe: &PeImage, slot: u32, state_off: usize) -> bool {
     let Some(vtable) = slot.checked_sub(VTABLE_POLL_OFF) else {
         return false;
@@ -74,7 +63,6 @@ fn is_future_vtable(pe: &PeImage, slot: u32, state_off: usize) -> bool {
     has_drop && word(1) == Some(size) && word(2) == Some(8)
 }
 
-/// Where the state is, if the function starts by reading it and answers the way we expect.
 fn read_send(code: &[Instruction], answer: Answer) -> Option<usize> {
     let future = match answer {
         Answer::Flag => Register::RCX,
@@ -166,8 +154,7 @@ impl Blocked {
         }
     }
 
-    /// The function to go on with, or None if the caller gets told that it was sent.
-    unsafe fn original(&self, future: *const u8) -> Option<usize> {
+    unsafe fn let_through(&self, future: *const u8) -> Option<usize> {
         let original = self.original.load(Ordering::Acquire);
         let state_off = self.state_off.load(Ordering::Acquire);
         let is_new = unsafe { *future.add(state_off) } == NOT_STARTED;
@@ -187,7 +174,7 @@ type SendFn = unsafe extern "C" fn(out: *mut u64, future: *mut u8, cx: *mut u8) 
 type SendMetricsFn = unsafe extern "C" fn(future: *mut u8, cx: *mut u8) -> u8;
 
 unsafe extern "C" fn science_detour(out: *mut u64, future: *mut u8, cx: *mut u8) -> *mut u64 {
-    match unsafe { SCIENCE.original(future) } {
+    match unsafe { SCIENCE.let_through(future) } {
         Some(original) => unsafe {
             std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
         },
@@ -203,7 +190,7 @@ unsafe extern "C" fn client_telemetry_detour(
     future: *mut u8,
     cx: *mut u8,
 ) -> *mut u64 {
-    match unsafe { CLIENT_TELEMETRY.original(future) } {
+    match unsafe { CLIENT_TELEMETRY.let_through(future) } {
         Some(original) => unsafe {
             std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
         },
@@ -215,7 +202,7 @@ unsafe extern "C" fn client_telemetry_detour(
 }
 
 unsafe extern "C" fn metrics_detour(future: *mut u8, cx: *mut u8) -> u8 {
-    match unsafe { METRICS.original(future) } {
+    match unsafe { METRICS.let_through(future) } {
         Some(original) => unsafe {
             std::mem::transmute::<usize, SendMetricsFn>(original)(future, cx)
         },
@@ -223,7 +210,6 @@ unsafe extern "C" fn metrics_detour(future: *mut u8, cx: *mut u8) -> u8 {
     }
 }
 
-/// The analytics that Discord still sends, because the place was not found in this version.
 pub fn unblocked_analytics() -> Vec<&'static str> {
     [&SCIENCE, &CLIENT_TELEMETRY, &METRICS]
         .into_iter()
@@ -237,10 +223,6 @@ pub struct AnalyticsBlock {
 }
 
 impl AnalyticsBlock {
-    /// Leaves out what is None.
-    ///
-    /// # Safety
-    /// The places have to come from the solver, for the module that is loaded at `module_base`.
     pub unsafe fn install(
         module_base: usize,
         science: Option<AnalyticsSend>,

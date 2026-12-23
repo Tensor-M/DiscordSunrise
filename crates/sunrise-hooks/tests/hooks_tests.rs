@@ -1140,20 +1140,15 @@ fn analytics_are_answered_as_sent_before_they_start() {
     const STATE_OFF: usize = 0x10;
     const NOT_STARTED: u8 = 0;
     const WAITING: u8 = 3;
-    // Writes 7 to the result and 1 to the state.
-    let send = ExecutableSlab::allocate(&[
+    const ANSWERS_7_AND_SETS_STATE_1: &[u8] = &[
         0x48, 0xC7, 0x01, 0x07, 0x00, 0x00, 0x00, 0xC6, 0x42, 0x10, 0x01, 0x48, 0x89, 0xC8, 0xC3,
-    ])
-    .expect("send stub");
-    let client_send = ExecutableSlab::allocate(&[
-        0x48, 0xC7, 0x01, 0x07, 0x00, 0x00, 0x00, 0xC6, 0x42, 0x10, 0x01, 0x48, 0x89, 0xC8, 0xC3,
-    ])
-    .expect("client send stub");
-    // Writes 3 to the state and says that it is waiting.
-    let send_metrics = ExecutableSlab::allocate(&[
+    ];
+    const WAITS_AND_SETS_STATE_3: &[u8] = &[
         0xC6, 0x41, 0x10, 0x03, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
-    ])
-    .expect("metrics stub");
+    ];
+    let send = ExecutableSlab::allocate(ANSWERS_7_AND_SETS_STATE_1).expect("send stub");
+    let client_send = ExecutableSlab::allocate(ANSWERS_7_AND_SETS_STATE_1).expect("client stub");
+    let send_metrics = ExecutableSlab::allocate(WAITS_AND_SETS_STATE_3).expect("metrics stub");
     type Send = unsafe extern "C" fn(*mut u64, *mut u8, *mut u8) -> *mut u64;
     type SendMetrics = unsafe extern "C" fn(*mut u8, *mut u8) -> u8;
     let science_fn: Send = unsafe { std::mem::transmute(send.address()) };

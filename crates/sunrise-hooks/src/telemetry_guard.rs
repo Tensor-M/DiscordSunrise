@@ -86,7 +86,6 @@ pub fn blocked_telemetry_count() -> u64 {
     TELEMETRY_BLOCKED_COUNT.load(Ordering::Acquire)
 }
 
-/// The part of `blocked_telemetry_count` that is analytics and metrics, not crash reports.
 pub fn blocked_analytics_count() -> u64 {
     ANALYTICS_BLOCKED_COUNT.load(Ordering::Acquire)
 }
