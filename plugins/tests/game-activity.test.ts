@@ -35,7 +35,9 @@ describe("GameActivityToggle", () => {
   });
 
   test("shows the state and follows it, wherever it was changed", () => {
-    expect(drawn().button.tooltip).toContain("not available");
+    const unknown = drawn();
+    expect(unknown.button.tooltip).toContain("not available");
+    expect(unknown.button.style.opacity).toBeLessThan(1);
     host.account.changeShowActivity(true);
     const shown = drawn();
     expect(shown.button.tooltip).toBe("Stop sharing my activity");
@@ -44,7 +46,10 @@ describe("GameActivityToggle", () => {
     expect(hidden.button.tooltip).toBe("Share my activity");
     expect(hidden.icon).not.toBe(shown.icon);
     expect(hidden.button.style.fg).not.toEqual(shown.button.style.fg);
-    for (const { icon } of [shown, hidden]) expect(host.state.svgAssets.has(icon)).toBe(true);
+    for (const { button, icon } of [shown, hidden]) {
+      expect(button.style.opacity).toBe(1);
+      expect(host.state.svgAssets.has(icon)).toBe(true);
+    }
     expect(host.account.actions).toEqual([]);
   });
 

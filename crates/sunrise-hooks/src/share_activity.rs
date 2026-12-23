@@ -5,8 +5,8 @@ use memchr::memmem;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
-    LocatorTable, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED, RVA_APPLY_USER_SETTINGS,
-    RVA_SET_USER_SETTING, RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP,
+    LocatorTable, OFF_ACCOUNT_SESSION, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED,
+    RVA_APPLY_USER_SETTINGS, RVA_SET_USER_SETTING, RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP,
     RVA_USER_SETTINGS_READ,
 };
 
@@ -35,6 +35,7 @@ struct ShareActivity {
     /// Takes over the settings that Discord's server sends, for whatever reason it does.
     apply: u32,
     loaded_off: usize,
+    session_off: usize,
 }
 
 pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
@@ -54,6 +55,7 @@ pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
     for (key, off) in [
         (OFF_USER_SETTINGS, share.settings_off),
         (OFF_USER_SETTINGS_LOADED, share.loaded_off),
+        (OFF_ACCOUNT_SESSION, share.session_off),
     ] {
         table.struct_offsets.insert(key.to_owned(), off);
     }
@@ -72,6 +74,7 @@ pub(crate) fn is_found(table: &LocatorTable) -> bool {
     .all(|key| table.rva(key).is_some())
         && table.offset(OFF_USER_SETTINGS).is_some()
         && table.offset(OFF_USER_SETTINGS_LOADED).is_some()
+        && table.offset(OFF_ACCOUNT_SESSION).is_some()
 }
 
 fn solve(pe: &PeImage) -> Option<ShareActivity> {
@@ -90,6 +93,7 @@ fn solve(pe: &PeImage) -> Option<ShareActivity> {
             .iter()
             .any(|instr| instr.mnemonic() == Mnemonic::Xadd && instr.has_lock_prefix());
     let (apply, loaded_off) = solve_apply(pe, settings_off)?;
+    let session_off = solve_session(pe, loaded_off)?;
     is_found.then_some(ShareActivity {
         switch,
         set_setting,
@@ -99,30 +103,16 @@ fn solve(pe: &PeImage) -> Option<ShareActivity> {
         settings_off,
         apply,
         loaded_off,
+        session_off,
     })
 }
 
 /// Before it replaces the settings, it notes that they are no longer Discord's defaults.
 fn solve_apply(pe: &PeImage, settings_off: usize) -> Option<(u32, usize)> {
     let settings = settings_off.checked_sub(LOCK_SIZE)? as u32;
-    let wanted = settings.to_le_bytes();
-    let text = pe.text_bytes();
-    let functions: FxHashSet<u32> = (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + wanted.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], &wanted)
-                .filter_map(|at| {
-                    let before = &text[(start + at).checked_sub(3)?..start + at];
-                    let is_lea = matches!(*before, [0x48..=0x4F, 0x8D, _]);
-                    let site = pe.text.virtual_address + (start + at) as u32;
-                    is_lea.then(|| pe.find_function(site)).flatten()
-                })
-                .map(|f| f.begin_rva)
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let functions = functions_with_offset(pe, settings, |before| {
+        matches!(*before, [0x48..=0x4F, 0x8D, _])
+    });
     single(functions.into_iter().filter_map(|rva| {
         let code = code_at(pe, rva);
         let takes_a_kind = code.iter().take(24).any(|instr| {
@@ -312,4 +302,62 @@ fn setting_name(pe: &PeImage, names: u32, setting: u8) -> Option<&[u8]> {
     };
     let place = pe.read_u32_rva(places.checked_add(setting * 4)?)?;
     pe.slice_rva(places.wrapping_add(place), len.into())
+}
+
+/// Functions with an instruction that ends in this offset. `is_wanted` gets the bytes before it.
+fn functions_with_offset(
+    pe: &PeImage,
+    offset: u32,
+    is_wanted: impl Fn(&[u8; 3]) -> bool + Sync,
+) -> FxHashSet<u32> {
+    let wanted = offset.to_le_bytes();
+    let text = pe.text_bytes();
+    (0..text.len().div_ceil(CHUNK))
+        .into_par_iter()
+        .flat_map_iter(|chunk| {
+            let start = chunk * CHUNK;
+            let end = (start + CHUNK + wanted.len() - 1).min(text.len());
+            memmem::find_iter(&text[start..end], &wanted)
+                .filter_map(|at| {
+                    let before = text[..start + at].last_chunk()?;
+                    let site = pe.text.virtual_address + (start + at) as u32;
+                    is_wanted(before).then(|| pe.find_function(site)).flatten()
+                })
+                .map(|f| f.begin_rva)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// READY brings the settings as well, but does not note it there. So before Discord looks at that
+/// note, it checks whether there is a session, which READY starts.
+fn solve_session(pe: &PeImage, loaded_off: usize) -> Option<usize> {
+    let loaded = loaded_off.checked_sub(LOCK_SIZE)? as u32;
+    let session = single(
+        functions_with_offset(pe, loaded, |_| true)
+            .into_iter()
+            .flat_map(|rva| {
+                let code = code_at(pe, rva);
+                code.windows(3)
+                    .filter_map(|run| session_check(run, loaded))
+                    .collect::<Vec<_>>()
+            }),
+    )?;
+    Some(session as usize + LOCK_SIZE)
+}
+
+fn session_check(run: &[Instruction], loaded: u32) -> Option<u64> {
+    let [has_session, jump, is_loaded] = run else {
+        return None;
+    };
+    let is_check = has_session.mnemonic() == Mnemonic::Cmp
+        && has_session.op0_kind() == OpKind::Memory
+        && has_session.memory_size().size() == 8
+        && has_session.op1_kind() == OpKind::Immediate8to64
+        && has_session.immediate(1) == u64::MAX
+        && jump.mnemonic() == Mnemonic::Jne
+        && matches!(is_loaded.mnemonic(), Mnemonic::Movzx | Mnemonic::Cmp)
+        && is_loaded.memory_displacement64() == u64::from(loaded)
+        && is_loaded.memory_base() == has_session.memory_base();
+    is_check.then(|| has_session.memory_displacement64())
 }

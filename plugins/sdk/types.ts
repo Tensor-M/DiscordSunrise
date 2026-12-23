@@ -1,5 +1,6 @@
 import type { RawAccount } from "./api/account.ts";
 import type { RawDecorate } from "./api/decorate.ts";
+import type { RawPresences } from "./api/presences.ts";
 import type { RawTitleBar } from "./api/title-bar.ts";
 import type { RawLoaded } from "./api/loaded.ts";
 import type { RawMedia } from "./api/media.ts";
@@ -441,6 +442,8 @@ export interface ChannelRecord {
   parent_id: number | string | null;
   nsfw: boolean;
   last_message_id: number | string | null;
+  /** Who else is in this direct message or group. */
+  recipient_ids: (number | string)[];
 }
 
 export interface MemberRecord {
@@ -513,6 +516,9 @@ export interface PresenceRecord {
   desktop_status: string | null;
   mobile_status: string | null;
   web_status: string | null;
+  /** On a console. */
+  embedded_status: string | null;
+  vr_status: string | null;
   activities: ActivityRecord[];
 }
 
@@ -646,7 +652,7 @@ export interface RawSunriseHost {
     send(method: string, path: string, headersJson?: string, body?: string | null): string;
   };
   fetch(url: string, optionsJson?: string): Promise<string>;
-  store: {
+  store: RawPresences & {
     currentUserId(): string | null;
     getUser(id: string): string | null;
     getGuild(id: string): string | null;

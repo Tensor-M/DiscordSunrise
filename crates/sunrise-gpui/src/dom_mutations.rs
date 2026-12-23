@@ -10,7 +10,9 @@ use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualSt
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
 use crate::narrow::{fill_ruler, is_too_narrow, needed_width};
-use crate::node_tree::{HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes};
+use crate::node_tree::{
+    HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, shared_text,
+};
 use crate::scope_tree::{
     PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
 };
@@ -457,6 +459,7 @@ impl GuiMutationEngine {
 
     pub fn on_frame_end(&self) {
         self.has_colors.store(false, Ordering::Relaxed);
+        crate::node_tree::on_frame_end();
         if let Some(mut drawing) = self.drawing.try_lock() {
             drawing.mutated_divs.clear();
             drawing.on_node.clear();
@@ -823,6 +826,21 @@ pub fn is_div_layout_core_hook_installed() -> bool {
     !ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire).is_null()
 }
 
+/// An element can also go by a name and a number, like the rows of a list. Rules and decorators
+/// see that as `name-number`. Only for names that one of them may want.
+unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
+    const NAME_AND_NUMBER: u8 = 5;
+    if unsafe { *elem_ptr } != NAME_AND_NUMBER {
+        return None;
+    }
+    let name = unsafe { shared_text(elem_ptr.add(16) as usize) }?;
+    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(name))
+        || global_decorations().filter().may_have(name);
+    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
+    let number = unsafe { (elem_ptr.add(8) as *const u64).read_unaligned() };
+    Some(format!("{name}-{number}"))
+}
+
 /// Puts on an element what plugins want there. Both layout hooks can see the same element.
 unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *mut c_void) {
     let (Some(engine), Some(materializer), Some(seams)) = (
@@ -947,6 +965,13 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                 } else if dom_active {
                     unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
                 }
+            } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
+                unsafe {
+                    let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+                    if let Some(name) = numbered_name(elem_id_ptr) {
+                        draw_on_div(div_ptr, &name, window, app_ptr);
+                    }
+                }
             }
         }
     }
@@ -969,8 +994,12 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
         let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
         if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
             let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
-            if let Some(id_str) = unsafe { read_phoenix_element_id_borrowed(elem_id_ptr) } {
-                unsafe { draw_on_div(div_ptr, id_str, window, app) };
+            unsafe {
+                if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr) {
+                    draw_on_div(div_ptr, id_str, window, app);
+                } else if let Some(name) = numbered_name(elem_id_ptr) {
+                    draw_on_div(div_ptr, &name, window, app);
+                }
             }
         }
     }

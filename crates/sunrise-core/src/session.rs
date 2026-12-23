@@ -1445,6 +1445,7 @@ impl SunriseCoreSession {
         if let Err(err) = self.bridge.shadow_store().ingest_event(name, json) {
             tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");
         }
+        self.bridge.tell_changed_presences();
     }
 
     pub fn process_rest_request(

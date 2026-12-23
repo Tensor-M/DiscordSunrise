@@ -159,6 +159,7 @@ impl ShadowStoreReader for TestBridge {
             parent_id: None,
             nsfw: false,
             last_message_id: None,
+            recipient_ids: Vec::new(),
         })
     }
     fn get_member(&self, _guild_id: Snowflake, _user_id: Snowflake) -> Option<MemberRecord> {
@@ -178,6 +179,8 @@ impl ShadowStoreReader for TestBridge {
             desktop_status: Some("online".to_owned()),
             mobile_status: None,
             web_status: None,
+            embedded_status: None,
+            vr_status: None,
             activities: vec![ActivityRecord {
                 name: "Rust".to_owned(),
                 activity_type: 0,
@@ -550,6 +553,8 @@ impl sunrise_abi::AccountActions for TestBridge {
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {}
+
+impl sunrise_abi::PresenceFeed for TestBridge {}
 
 impl sunrise_abi::LoadedMessages for TestBridge {
     fn loaded_messages(&self, channel_id: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> {
