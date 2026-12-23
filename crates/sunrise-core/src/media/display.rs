@@ -10,7 +10,7 @@ const TIME_TOLERANCE_MS: f64 = 1000.0;
 const COMMAND_TIME: Duration = Duration::from_millis(800);
 /// The time of a new song comes up to a quarter of a second before its title.
 const TITLE_DELAY: Duration = Duration::from_millis(300);
-/// Between two songs there may be none for a moment.
+/// Between two songs there may be none for a moment, or even no player.
 const GAP_BETWEEN_SONGS: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +59,9 @@ impl Display {
         self.commanded_until?.checked_duration_since(now)
     }
 
-    /// `is_open` says whether the player is there, even if it reports nothing.
     pub(super) fn update(
         &mut self,
         reported: Option<MediaState>,
-        is_open: bool,
         now: Instant,
         now_ms: f64,
     ) -> Step {
@@ -71,7 +69,7 @@ impl Display {
         let (is_changed, patience) = match (&self.shown, &reported) {
             (None, None) => (false, None),
             (None, Some(_)) => (true, None),
-            (Some(_), None) => (true, is_open.then_some(GAP_BETWEEN_SONGS)),
+            (Some(_), None) => (true, Some(GAP_BETWEEN_SONGS)),
             (Some(old), Some(new)) => {
                 let is_same_song = is_same_song(old, new);
                 if is_commanded && is_same_song && !has_obeyed(old, new, now_ms) {
@@ -169,7 +167,7 @@ mod tests {
 
         fn report(&mut self, state: Option<MediaState>) -> Step {
             let now = self.start + Duration::from_millis(self.ms);
-            self.display.update(state, true, now, self.now_ms())
+            self.display.update(state, now, self.now_ms())
         }
 
         fn command(&mut self, command: MediaCommand) {
@@ -249,10 +247,7 @@ mod tests {
         scene.ms = 1_400;
         assert_eq!(scene.report(None), Step::Changed);
         assert!(scene.display.shown().is_none());
-
-        scene.report(Some(scene.song("Three", 0.0)));
-        let now = scene.start + Duration::from_millis(scene.ms);
-        assert_eq!(scene.display.update(None, false, now, 1_400.0), Step::Changed, "it was closed");
+        assert_eq!(scene.report(None), Step::Same);
     }
 
     #[test]

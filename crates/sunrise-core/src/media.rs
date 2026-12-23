@@ -237,13 +237,12 @@ impl Followed {
         if reading.is_none() {
             self.player = None;
         }
-        let is_open = reading.is_some();
         let state = reading.flatten().map(|mut state| {
             state.cover = self.cover(&state, now, song_changed);
             state.volume = mixer::volume(AppNames::of(self.app).program);
             state
         });
-        let step = self.display.update(state, is_open, now, sunrise_gpui::ui_kit::unix_ms());
+        let step = self.display.update(state, now, sunrise_gpui::ui_kit::unix_ms());
         let is_news = step == Step::Changed;
         let is_unheard = publish(generation, self.app, self.display.shown(), is_news);
         let wait = match step {
