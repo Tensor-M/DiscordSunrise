@@ -19,7 +19,7 @@ export const PLUGIN_SUMMARIES: Record<string, string> = {
   "send-timestamps": "Turns {{ts:in 2h}} into a time that is right in everyone's time zone.",
   "server-info": "Shows a server's owner, age, roles and features.",
   "silent-typing": "Hides that you are typing.",
-  "spotify-controls": "Shows the song you are playing, with buttons to control it.",
+  "spotify-controls": "Shows what Spotify plays above your name, with buttons to control it.",
   "text-replace": "Swaps words you choose for others as you send them.",
   translate: "Translates a message with a service you choose.",
   "typing-indicator": "Shows in the channel list where someone is typing.",
