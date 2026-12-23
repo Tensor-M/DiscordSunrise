@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sunrise_abi::{GatewayEvent, GatewayInterceptOutcome, PluginManifest, PluginPermission, ShadowStoreReader};
-use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
+use sunrise_core::{SunriseCoreSession, SunriseSessionConfig, dispatch_qa_command};
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
     DRAWABLE_DIV_INNER_OFFSET, INTERACTIVITY_ELEMENT_ID_OFFSET,
@@ -193,7 +193,12 @@ fn message_logger_shows_what_a_message_said_before() {
     assert_eq!(drawn(), 1);
     assert_eq!(session.bridge().get_message_edits(id).len(), 1);
 
-    session.runtime().execute_command("/ml-clear", Some(4001), None).expect("run the command");
+    let run = |command: &str| {
+        let request = json!({ "cmd": "run-command", "query": command, "id": "4001" });
+        serde_json::from_str::<Value>(&dispatch_qa_command(&session, None, &request.to_string())).unwrap()
+    };
+    assert_eq!(run("/ml-clear")["data"]["notices"], json!(["Cleared 1 message."]));
+    assert_eq!(run("/not-a-command")["ok"], json!(false));
     assert_eq!(drawn(), 0);
     assert!(session.bridge().get_message_edits(id).is_empty());
     send("MESSAGE_DELETE", json!({ "id": id.to_string(), "channel_id": "4001" }));
