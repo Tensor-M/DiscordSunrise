@@ -916,6 +916,10 @@ unsafe fn record_drawable_div_hitbox(
     let Some(id_str) = (unsafe { read_phoenix_element_id_borrowed(elem_id_ptr) }) else {
         return;
     };
+    let width = unsafe { *(drawable_div.add(DRAWABLE_DIV_BOUNDS_OFFSET + 8) as *const f32) };
+    if crate::tooltip::is_tooltip(id_str) || crate::narrow::measure(id_str, width, window) {
+        return;
+    }
     let is_settings_div = is_settings_modal_presence_id(id_str);
     if is_settings_div {
         SETTINGS_WINDOW.store(window as usize, Ordering::Relaxed);

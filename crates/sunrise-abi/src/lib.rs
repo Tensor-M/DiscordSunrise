@@ -32,6 +32,7 @@ pub use locators::{
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 pub use locators::{
+    OFF_CLICKABLE_DIV, OFF_CLICKABLE_TAB_STOP, RVA_CLICKABLE_NEW, RVA_CLICKABLE_TOOLTIP, RVA_TOOLTIP_INTO_ANY,
     GLOBAL_VOLUME_SLIDERS, RVA_ACCOUNT_BY_ID, RVA_VOLUME_APPLY_PERSON, RVA_VOLUME_APPLY_STREAM,
     RVA_VOLUME_GET_PERSON, RVA_VOLUME_GET_STREAM, RVA_VOLUME_MAX_DRAG, RVA_VOLUME_MAX_FILL,
     RVA_VOLUME_MAX_KEYS, RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT, RVA_VOLUME_QUEUE,
@@ -105,7 +106,7 @@ pub use locators::{
 pub use proto::{
     CommandChoice, CommandChoiceValue, CommandDef, CommandInvocation, CommandOption,
     CommandOptionType, CommandResult, DispatchPhase,
-    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod,
+    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod, is_login_event,
     KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_sensitive_header,
     matches_endpoint_path_pattern, normalize_endpoint_path,
@@ -125,7 +126,7 @@ pub use store::{
 pub use ui::{
     BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ClockSpec, ColorValue,
     ContextMenuItemSpec, Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule,
-    GuiSelector, HandlerId, IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
+    GuiSelector, HandlerId, HoverMotion, IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
     PluginSettingsSectionSpec, SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU,
     SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR, SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR,
     SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME,

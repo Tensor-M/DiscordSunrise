@@ -6,6 +6,7 @@ import type {
   Edges,
   FlexDir,
   HandlerId,
+  HoverMotion,
   MotionPreset,
   NodeId,
   StyleProps,
@@ -65,6 +66,13 @@ export interface VNodeStyle {
   hover?: VNodeStyle;
   focus?: VNodeStyle;
   motion?: MotionPreset;
+  /**
+   * For the outermost element of `gui.append` and `gui.prepend`: it is hidden while the element it
+   * is added to is narrower than this. The selector has to name one element, without `*`.
+   */
+  hideBelow?: number;
+  /** For `ui.icon`: how it moves once when the pointer gets on the button around it. */
+  hoverMotion?: HoverMotion;
 }
 
 export interface VNodeProps {
@@ -246,6 +254,8 @@ export function normalizeStyle(input?: VNodeStyle): StyleProps {
   if (input.hover !== undefined) out.hover = normalizeStyle(input.hover);
   if (input.focus !== undefined) out.focus = normalizeStyle(input.focus);
   if (input.motion !== undefined) out.motion = input.motion;
+  if (input.hideBelow !== undefined) out.hide_below = input.hideBelow;
+  if (input.hoverMotion !== undefined) out.hover_motion = input.hoverMotion;
   return out;
 }
 

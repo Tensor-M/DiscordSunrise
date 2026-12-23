@@ -11,7 +11,8 @@ use sunrise_abi::{
 use crate::allocator::global_allocator;
 use crate::detour::{InlineDetour, make_cfg_call_thunk};
 use crate::error::HooksError;
-use crate::gateway_login::{is_login_event, read_login_event};
+use crate::gateway_login::read_login_event;
+use sunrise_abi::is_login_event;
 
 pub const GW_THUNK_CAPACITY: usize = 512;
 pub const SKIPPED_DISPATCH_SRET: [u64; 4] = [(-2i64) as u64, 0, 8, 0];
@@ -81,7 +82,7 @@ pub type GwRegistryBuilderFn = unsafe extern "C" fn(slot_ptr_ptr: *mut *mut *mut
 pub trait GatewayInterceptor: Send + Sync {
     fn intercept(&self, event: &GatewayEvent) -> GatewayInterceptOutcome;
 
-    /// Gets READY and READY_SUPPLEMENTAL. They must not get to plugins, see `gateway_login`.
+    /// Gets READY and READY_SUPPLEMENTAL. Plugins must not see their content, see `gateway_login`.
     fn read_login(&self, _name: &str, _json: &str) {}
 }
 
