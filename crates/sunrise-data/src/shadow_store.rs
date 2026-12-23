@@ -6,8 +6,9 @@ use parking_lot::RwLock;
 use serde_json::Value;
 use sunrise_abi::{
     ActivityRecord, ChannelRecord, CurrentCall, GatewayEvent, GuildRecord, HydrationLevel,
-    MemberRecord, MessageEdit, MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,
-    ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord, VoiceStateRecord,
+    MemberRecord, MessageEdit, MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord,
+    RoleRecord, ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord,
+    VoiceStateRecord,
 };
 
 use crate::current_call::{CallTracker, now_ms};

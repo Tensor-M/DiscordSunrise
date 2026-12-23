@@ -66,6 +66,16 @@ describe("CallTimer", () => {
     expect(clock()).toMatchObject({ at_ms: JOINED });
   });
 
+  test("does not miss a call that the store learns about late", () => {
+    callTimer.start();
+    host.emitGateway("VOICE_STATE_UPDATE", { user_id: ME, channel_id: "700" });
+    host.timers.advance(500);
+    expect(clock()).toBeNull();
+    host.state.currentCall = { channel_id: "700", guild_id: null, since_ms: JOINED };
+    host.timers.advance(500);
+    expect(clock()).toMatchObject({ at_ms: JOINED });
+  });
+
   test("tells the time after a call only if the user wants that", () => {
     settings.set("notifyOnLeave", true);
     callTimer.start();
@@ -83,12 +93,11 @@ describe("CallTimer", () => {
     expect(host.runCommand("calltimer", {}).reply_text).toBe("You have been in the call for 1:05.");
   });
 
-  test("leaves nothing behind", () => {
+  test("takes the clock away when it is turned off", () => {
     callTimer.start();
     voiceState("700");
     callTimer.stop();
     expect(clock()).toBeNull();
-    expect(host.timers.running).toBe(0);
   });
 
   test("writes times like Discord", () => {

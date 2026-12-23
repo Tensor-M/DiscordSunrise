@@ -92,6 +92,9 @@ fn the_clock_follows_the_call() {
 
     voice_state(&session, "second", Some("8"));
     wait_for(&session, "joining again", |clock| clock.is_some());
+    // It looks at the call once more, a second after the event.
     session.uninstall_marketplace_plugin("call-timer").expect("uninstall");
+    assert_eq!(clock(&session), None);
+    std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(clock(&session), None);
 }

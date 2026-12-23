@@ -58,7 +58,9 @@ export default definePlugin({
 
     refresh();
     const offVoice = ctx.gateway.on("VOICE_STATE_UPDATE", (state) => {
-      if (String(state.user_id) === ctx.store.currentUserId()) ctx.timers.after(0, refresh);
+      if (String(state.user_id) !== ctx.store.currentUserId()) return;
+      // The store knows about it once all plugins have seen the event, and one of them can be slow.
+      for (const ms of [50, 1000]) ctx.timers.after(ms, refresh);
     });
 
     const offCommand = ctx.commands.register(
