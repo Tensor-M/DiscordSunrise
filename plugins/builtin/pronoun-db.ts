@@ -50,15 +50,14 @@ export function formatPronounSets(sets: unknown): string | null {
     .join("/");
 }
 
-export function lookupPronouns(ctx: SunriseClient, userId: string): string | null {
+export async function lookupPronouns(ctx: SunriseClient, userId: string): Promise<string | null> {
   const cached = ctx.storage.get<string>(`${CACHE_PREFIX}${userId}`);
   if (cached) return cached;
 
   const url = `${settings.store.endpoint}?platform=discord&ids=${encodeURIComponent(userId)}`;
-  const resp = ctx.fetch(url, { method: "GET" });
-  if (!resp || resp.status < 200 || resp.status >= 300) return null;
-
   try {
+    const resp = await ctx.fetch(url);
+    if (resp.status < 200 || resp.status >= 300) return null;
     const data = JSON.parse(resp.body) as Record<string, { sets?: unknown }>;
     const formatted = formatPronounSets(data[userId]?.sets);
     if (formatted) {
@@ -81,8 +80,42 @@ export default definePlugin({
   settings,
 
   start(ctx) {
-    const inFlight = new Set<string>();
+    const lookups = new Map<string, Promise<string | null>>();
     const activeRuleIds: string[] = [];
+    let isRunning = true;
+
+    const pronounsOf = async (userId: string): Promise<string | null> => {
+      const known = ctx.meta.get<string>(userId, "pronouns");
+      if (known) return known;
+      const running = lookups.get(userId) ?? lookupPronouns(ctx, userId);
+      lookups.set(userId, running);
+      try {
+        return await running;
+      } finally {
+        lookups.delete(userId);
+      }
+    };
+
+    const showPronouns = async (userId: string, msgId: string) => {
+      const pronouns = await pronounsOf(userId);
+      if (!pronouns || !isRunning) return;
+      ctx.meta.set(userId, "pronouns", pronouns);
+      ctx.meta.set(msgId, "pronouns", pronouns);
+      const ruleId = `pdb-${msgId}`;
+      ctx.gui.append(
+        `#username-badges-${msgId}`,
+        ui.badge(pronouns, {
+          classes: ["pronoundb-badge"],
+          style: { fg: "var(--text-muted)", font_size: 10, padding: [1, 4], radius: 4 },
+        }),
+        ruleId,
+      );
+      activeRuleIds.push(ruleId);
+      while (activeRuleIds.length > 128) {
+        const evicted = activeRuleIds.shift();
+        if (evicted) ctx.gui.removeRule(evicted);
+      }
+    };
 
     const offBadges = ctx.slots.mountTemplate("username.badges", {
       when: expr.meta("pronouns"),
@@ -102,38 +135,12 @@ export default definePlugin({
       const userId = payload.author?.id ? String(payload.author.id) : "";
       const msgId = payload.id ? String(payload.id) : "";
       if (!userId || payload.author?.bot || !msgId) return null;
-
-      let pronouns = ctx.meta.get<string>(userId, "pronouns");
-      if (!pronouns && !inFlight.has(userId)) {
-        inFlight.add(userId);
-        try {
-          pronouns = lookupPronouns(ctx, userId);
-        } finally {
-          inFlight.delete(userId);
-        }
-      }
-      if (pronouns) {
-        ctx.meta.set(userId, "pronouns", pronouns);
-        ctx.meta.set(msgId, "pronouns", pronouns);
-        const ruleId = `pdb-${msgId}`;
-        ctx.gui.append(
-          `#username-badges-${msgId}`,
-          ui.badge(pronouns, {
-            classes: ["pronoundb-badge"],
-            style: { fg: "var(--text-muted)", font_size: 10, padding: [1, 4], radius: 4 },
-          }),
-          ruleId,
-        );
-        activeRuleIds.push(ruleId);
-        while (activeRuleIds.length > 128) {
-          const evicted = activeRuleIds.shift();
-          if (evicted) ctx.gui.removeRule(evicted);
-        }
-      }
+      void showPronouns(userId, msgId);
       return null;
     });
 
     return () => {
+      isRunning = false;
       offBadges();
       offProfile();
       offCreate();

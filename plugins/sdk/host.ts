@@ -1,3 +1,12 @@
+import { createAccount, type AccountClient } from "./api/account.ts";
+import { createDecorate, type DecorateClient } from "./api/decorate.ts";
+import { createLoaded, type LoadedClient } from "./api/loaded.ts";
+import { createMedia, type MediaClient } from "./api/media.ts";
+import { createOutgoing, type OutgoingClient } from "./api/outgoing.ts";
+import { createPresences, type PresencesClient } from "./api/presences.ts";
+import { createTimers, type TimersClient } from "./api/timers.ts";
+import { createTitleBar, type TitleBarClient } from "./api/title-bar.ts";
+import { createVoice, type VoiceClient } from "./api/voice.ts";
 import type {
   ActivityRecord,
   ChannelRecord,
@@ -46,6 +55,7 @@ import type {
   UiEvent,
   UserRecord,
   VoiceStateRecord,
+  CurrentCall,
 } from "./types.ts";
 import { toSnowflake } from "./types.ts";
 import { allocateHandlerId, flattenTree, normalizeStyle, type VNode, type VNodeStyle } from "./ui.ts";
@@ -107,7 +117,7 @@ export interface RestClient {
   delete(path: string, headers?: Record<string, string>): RestResponse;
 }
 
-export interface StoreClient {
+export interface StoreClient extends PresencesClient {
   currentUserId(): Snowflake | null;
   getUser(id: Snowflake | number): UserRecord | null;
   getGuild(id: Snowflake | number): GuildRecord | null;
@@ -115,6 +125,7 @@ export interface StoreClient {
   getMember(guildId: Snowflake | number, userId: Snowflake | number): MemberRecord | null;
   getMessage(id: Snowflake | number): MessageRecord | null;
   getVoiceState(userId: Snowflake | number): VoiceStateRecord | null;
+  currentCall(): CurrentCall | null;
   getPresence(userId: Snowflake | number): PresenceRecord | null;
   getRelationships(): RelationshipRecord[];
   isMessageDeleted(id: Snowflake | number): boolean;
@@ -269,7 +280,7 @@ export interface OpenModalOptions {
   onClose?: HandlerId | ((event: UiEvent) => void);
 }
 
-export interface GuiClient {
+export interface GuiClient extends DecorateClient, TitleBarClient {
   prepend(selector: string, tree: VNode, ruleId?: string): () => void;
   append(selector: string, tree: VNode, ruleId?: string): () => void;
   replaceChildren(selector: string, tree: VNode, ruleId?: string): () => void;
@@ -292,12 +303,29 @@ export interface GuiClient {
   clearAll(): void;
 }
 
+export interface FetchOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface FetchResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
 export interface SunriseClient {
   readonly pluginId: string;
   capabilities(): string[];
   log(level: LogLevel, message: string): void;
-  fetch(url: string, options?: { method?: string; headers?: Record<string, string>; body?: string }): { status: number; headers: Record<string, string>; body: string } | null;
+  fetch(url: string, options?: FetchOptions): Promise<FetchResponse>;
+  account: AccountClient;
   gateway: GatewayClient;
+  media: MediaClient;
+  messages: OutgoingClient & LoadedClient;
+  timers: TimersClient;
+  voice: VoiceClient;
   rest: RestClient;
   net: NetClient;
   store: StoreClient;
@@ -410,13 +438,19 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const store: StoreClient = {
-    currentUserId: () => resolveHost().store.currentUserId(),
+    ...createPresences({
+      raw: () => resolveHost().store,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      after: (ms, run) => void resolveHost().timers.after(ms, run),
+    }),
+    currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),
     getChannel: (id) => parseJsonOrNull<ChannelRecord>(resolveHost().store.getChannel(toSnowflake(id))),
     getMember: (guildId, userId) =>
       parseJsonOrNull<MemberRecord>(resolveHost().store.getMember(toSnowflake(guildId), toSnowflake(userId))),
     getMessage: (id) => parseJsonOrNull<MessageRecord>(resolveHost().store.getMessage(toSnowflake(id))),
+    currentCall: () => parseJsonOrNull<CurrentCall>(resolveHost().store.currentCall()),
     getVoiceState: (userId) => parseJsonOrNull<VoiceStateRecord>(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull<PresenceRecord>(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull<RelationshipRecord[]>(resolveHost().store.getRelationships()) ?? [],
@@ -530,7 +564,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   const applyIconRef = (
     icon: string | number | null | undefined,
     isActiveSlot: boolean,
-    target: ChatbarButtonSpec,
+    target: Pick<
+      ChatbarButtonSpec,
+      "icon_id" | "active_icon_id" | "svg_asset_path" | "active_svg_asset_path"
+    >,
   ) => {
     if (icon === undefined) return;
     if (icon === null) {
@@ -582,6 +619,17 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const gui: GuiClient = {
+    ...createTitleBar(() => resolveHost().gui, {
+      pluginId: pluginIdOf,
+      bindClick: (onClick) => bindClick(resolveHost(), onClick),
+      setIcon: applyIconRef,
+    }),
+    ...createDecorate({
+      raw: () => resolveHost().gui!,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+      logError: (message) => resolveHost().log("error", message),
+    }),
     prepend(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("prepend", ruleId);
@@ -796,7 +844,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const secrets: SecretsClient = {
-    get: (key) => resolveHost().secrets.get(key),
+    get: (key) => resolveHost().secrets.get(key) ?? null,
     set: (key, value) => resolveHost().secrets.set(key, value),
     delete: (key) => resolveHost().secrets.delete(key),
   };
@@ -882,10 +930,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
-    fetch: (url, options) => {
-      const raw = resolveHost().fetch(url, options ? JSON.stringify(options) : undefined);
-      return parseJsonOrNull<{ status: number; headers: Record<string, string>; body: string }>(raw);
-    },
+    fetch: async (url, options) =>
+      JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)) as FetchResponse,
     gateway,
     rest,
     net,
@@ -899,6 +945,14 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
+    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
+    media: createMedia(() => resolveHost().media),
+    messages: {
+      ...createOutgoing(() => resolveHost().messages),
+      ...createLoaded(() => resolveHost().messages),
+    },
+    timers: createTimers(() => resolveHost().timers),
+    voice: createVoice(() => resolveHost().voice),
     rpc,
     notices,
     registerSettingsSchema(defs) {

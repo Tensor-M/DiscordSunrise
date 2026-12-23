@@ -425,7 +425,9 @@ impl MountedSlotTree {
                         let txt = label.as_deref().unwrap_or("");
                         26.0 + measure_text_width_px(txt, n.style.font_size.unwrap_or(12.0), None)
                     }
-                    WidgetType::Progress { .. } => n.style.width.unwrap_or(120.0),
+                    WidgetType::Progress { .. } | WidgetType::TimeBar { .. } => {
+                        n.style.width.unwrap_or(120.0)
+                    }
                     WidgetType::Spinner { size } => size.unwrap_or(20.0),
                     _ => n.style.width.unwrap_or(48.0),
                 })

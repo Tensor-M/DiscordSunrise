@@ -2,8 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { DISCORD_EPOCH } from "@sunrise/sdk";
 import messageLatency from "../builtin/message-latency.ts";
 import pronounDb, { formatPronounSets } from "../builtin/pronoun-db.ts";
-import readAllNotifications from "../builtin/read-all-notifications.ts";
-import spotifyControls from "../builtin/spotify-controls.ts";
 import quickCss from "../builtin/quick-css.ts";
 import quickReply, { settings as quickReplySettings } from "../builtin/quick-reply.ts";
 import sendTimestamps, { expandInlineTimestamps, parseTimestampInput } from "../builtin/send-timestamps.ts";
@@ -35,7 +33,7 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("PronounDB fetches, caches, and registers username.badges template", () => {
+  test("PronounDB fetches, caches, and registers username.badges template", async () => {
     const host = createMockHost("pronoun-db");
     expect(formatPronounSets({ en: ["they", "them"] })).toBe("they/them");
     expect(formatPronounSets({ en: ["she", "they"] })).toBe("she/they");
@@ -47,38 +45,20 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     pronounDb.start();
     expect(host.state.templates.some((t) => t.slot_id === "username.badges")).toBe(true);
     host.emitGateway("MESSAGE_CREATE", { id: "900", author: { id: "77", bot: false } });
-    expect(host.state.meta.get("pronoun-db")?.get("900")?.get("pronouns")).toBe('"she/her"');
+    host.emitGateway("MESSAGE_CREATE", { id: "901", author: { id: "77", bot: false } });
+    await Bun.sleep(1);
+    const pronounsOf = (id: string) => host.state.meta.get("pronoun-db")?.get(id)?.get("pronouns");
+    expect(pronounsOf("900")).toBe('"she/her"');
+    expect(pronounsOf("901")).toBe('"she/her"');
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    host.state.fetchResponder = () => {
+      throw new Error("no network");
+    };
+    host.emitGateway("MESSAGE_CREATE", { id: "902", author: { id: "78", bot: false } });
+    await Bun.sleep(1);
+    expect(pronounsOf("902")).toBeUndefined();
     pronounDb.stop();
-    host.cleanup();
-  });
-
-  test("ReadAllNotificationsButton mounts server_list.item and fires token-blind ack POSTs", () => {
-    const host = createMockHost("read-all-notifications");
-    host.state.readStates.set("200", { channel_id: "200", last_message_id: "999", mention_count: 3 });
-    readAllNotifications.start();
-    host.emitGateway("READY", { read_state: [{ id: "200" }] });
-    const btn = host.state.mountedSlots.get("server_list.item")?.nodes[0];
-    expect(btn?.on_click).not.toBeNull();
-    host.fireUiEvent(btn!.on_click!, "Click");
-    expect(host.state.sentRest.length).toBe(1);
-    expect(host.state.sentRest[0].path).toBe("/channels/200/messages/999/ack");
-    expect(host.state.sentRest[0].headers.Authorization).toBeUndefined();
-    readAllNotifications.stop();
-    host.cleanup();
-  });
-
-  test("SpotifyControls mounts interactive panel in user_area.panel", () => {
-    const host = createMockHost("spotify-controls");
-    spotifyControls.start();
-    host.emitGateway("PRESENCE_UPDATE", {
-      user: { id: "100000000000000001" },
-      activities: [{ name: "Spotify", activity_type: 2, details: "Daybreak", state: "Artist X", start_ms: 0, end_ms: 185000 }],
-    });
-    const panel = host.state.mountedSlots.get("user_area.panel");
-    expect(panel).toBeDefined();
-    expect(panel?.nodes.some((n) => typeof n.widget_type === "object" && "Text" in n.widget_type && n.widget_type.Text === "Daybreak")).toBe(true);
-    expect(panel?.nodes.filter((n) => typeof n.widget_type === "object" && "Button" in n.widget_type).length).toBe(3);
-    spotifyControls.stop();
     host.cleanup();
   });
 

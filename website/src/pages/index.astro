@@ -57,10 +57,6 @@ const FACTS = [
             <a class="button is-outlined" href="/plugins">See the plugins</a>
           </div>
         </div>
-        <label class="sunrise-switch">
-          <span>Sunrise</span>
-          <input class="switch" type="checkbox" role="switch" checked id="sunrise-switch" />
-        </label>
         <MarketplaceWindow />
       </div>
     </section>
@@ -104,17 +100,8 @@ const FACTS = [
   </div>
 </Page>
 
-<script>
-  const input = document.querySelector<HTMLInputElement>("#sunrise-switch")!;
-  const apply = () => (document.documentElement.dataset.sunrise = input.checked ? "on" : "off");
-  input.addEventListener("change", apply);
-  // The browser can remember the switch when someone comes back to this page.
-  if (!input.checked) apply();
-</script>
-
 <style>
   .home {
-    --dawn-time: 900ms;
     color: var(--night);
   }
 
@@ -132,7 +119,6 @@ const FACTS = [
     padding-block: 9.5rem var(--section-bottom);
     background: var(--amber);
     color: var(--moonlight);
-    transition: background-color var(--dawn-time);
   }
 
   .hero :global(.sky) {
@@ -142,13 +128,8 @@ const FACTS = [
   .hero > .page-width {
     position: relative;
     display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: end;
+    grid-template-columns: minmax(0, 1fr);
     gap: 2.5rem;
-  }
-
-  .hero > .page-width > :global(.window) {
-    grid-column: 1 / -1;
   }
 
   .hero-copy {
@@ -170,42 +151,10 @@ const FACTS = [
     margin-top: 1.9rem;
   }
 
-  /* On the sun itself, just above the window. */
-  .sunrise-switch {
-    display: flex;
-    align-items: center;
-    gap: 0.9rem;
-    padding: round(0.55rem, 1px);
-    padding-left: 1.4rem;
-    border-radius: 999px;
-    background: var(--night);
-    font: 800 1.375rem/1 var(--font-display);
-  }
-
-  .sunrise-switch span {
-    text-box: trim-both cap alphabetic;
-  }
-
-  .sunrise-switch .switch {
-    --switch-height: round(2.7rem, 1px);
-    --switch-inset: 5px;
-    --switch-on: var(--plum);
-    --switch-off: #46435c;
-  }
-
-  .sunrise-switch .switch::before {
-    background: #cfcade;
-  }
-
-  .sunrise-switch .switch:checked::before {
-    background: var(--sun);
-  }
-
   .band-section {
     /* No hairline between two sections when the browser rounds their heights. */
     margin-top: -1px;
     padding-block: var(--section-space);
-    transition: background-color var(--dawn-time), color var(--dawn-time);
   }
 
   .band-section h2 {
@@ -223,27 +172,6 @@ const FACTS = [
 
   .is-daylight {
     background: var(--daylight);
-  }
-
-  /* Before sunrise the bands are the last colors of the night. */
-  :global([data-sunrise="off"]) .hero {
-    background: #242139;
-  }
-
-  :global([data-sunrise="off"]) .band-section {
-    color: var(--moonlight);
-  }
-
-  :global([data-sunrise="off"]) .is-sun {
-    background: #201e31;
-  }
-
-  :global([data-sunrise="off"]) .is-morning {
-    background: var(--night);
-  }
-
-  :global([data-sunrise="off"]) .is-daylight {
-    background: #181822;
   }
 
   .facts {
@@ -279,11 +207,6 @@ const FACTS = [
     margin-top: 1.75rem;
   }
 
-  :global([data-sunrise="off"]) .make-a-plugin .button {
-    --button-fill: var(--sun);
-    --button-text: var(--night);
-  }
-
   @media (max-width: 60rem) {
     .make-a-plugin {
       grid-template-columns: minmax(0, 1fr);
@@ -300,14 +223,9 @@ const FACTS = [
       padding-top: 11rem;
     }
 
+    /* The sun shows between the buttons and the window, clear of the text. */
     .hero > .page-width {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 2rem;
-    }
-
-    .sunrise-switch {
-      justify-self: end;
-      margin-top: 1rem;
+      gap: 8.75rem;
     }
   }
 </style>

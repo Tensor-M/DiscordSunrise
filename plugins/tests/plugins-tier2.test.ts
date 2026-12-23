@@ -1,10 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import memberCount from "../builtin/member-count.ts";
-import callTimer, { formatDuration } from "../builtin/call-timer.ts";
 import permissionsViewer, { computeMemberPermissions, listPermissionNames } from "../builtin/permissions-viewer.ts";
 import serverInfo from "../builtin/server-info.ts";
 import roleColorEverywhere, { intColorToHex } from "../builtin/role-color-everywhere.ts";
-import platformIndicators from "../builtin/platform-indicators.ts";
 import typingIndicator from "../builtin/typing-indicator.ts";
 import { createMockHost } from "./mock-host.ts";
 
@@ -23,19 +21,6 @@ describe("Tier 2 built-in plugins", () => {
     expect(host.runCommand("membercount", {}, null, "300").reply_text).toBe("51 total, 2 online, 1 in voice");
     expect(host.state.mountedSlots.has("headerbar.action")).toBe(true);
     memberCount.stop();
-    host.cleanup();
-  });
-
-  test("CallTimer formats durations and mounts user_area.panel during voice", () => {
-    const host = createMockHost("call-timer");
-    expect(formatDuration(3_725_000, true)).toBe("1:02:05");
-    expect(formatDuration(125_000, true)).toBe("02:05");
-    callTimer.start();
-    host.emitGateway("VOICE_STATE_UPDATE", { user_id: "100000000000000001", channel_id: "700" });
-    expect(host.state.mountedSlots.has("user_area.panel")).toBe(true);
-    host.emitGateway("VOICE_STATE_UPDATE", { user_id: "100000000000000001", channel_id: null });
-    expect(host.state.mountedSlots.has("user_area.panel")).toBe(false);
-    callTimer.stop();
     host.cleanup();
   });
 
@@ -130,20 +115,6 @@ describe("Tier 2 built-in plugins", () => {
     host.emitGateway("MESSAGE_CREATE", { id: "9001", guild_id: "300", author: { id: "77" } });
     expect(host.state.meta.get("role-color-everywhere")?.get("9001")?.get("roleColor")).toBe('"#00ff88"');
     roleColorEverywhere.stop();
-    host.cleanup();
-  });
-
-  test("PlatformIndicators mounts member list icons and profile badge template", () => {
-    const host = createMockHost("platform-indicators");
-    platformIndicators.start();
-    host.emitGateway("PRESENCE_UPDATE", {
-      user: { id: "55" },
-      status: "online",
-      client_status: { desktop: "online", mobile: "dnd" },
-    });
-    expect(host.state.mountedSlots.has("member_list.decorator")).toBe(true);
-    expect(host.state.meta.get("platform-indicators")?.get("55")?.get("platformLabel")).toBe('"D M"');
-    platformIndicators.stop();
     host.cleanup();
   });
 

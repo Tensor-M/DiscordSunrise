@@ -197,7 +197,7 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
     discord_server: meta.discord_server,
     bundle_path_or_url: packagePath,
     assets: [],
-    min_sunrise_version: "0.1.0",
+    min_sunrise_version: meta.min_sunrise_version ?? "0.2.0",
   });
 }
 

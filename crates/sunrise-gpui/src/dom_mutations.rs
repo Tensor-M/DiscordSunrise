@@ -1,12 +1,18 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
+use crate::decorate::{HostTree, fill_host_div, global_decorations};
+use crate::narrow::{fill_ruler, is_too_narrow, needed_width};
+use crate::node_tree::{
+    HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, shared_text,
+};
 use crate::scope_tree::{
     PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
 };
@@ -15,7 +21,6 @@ use crate::splicer::{
     PHOENIX_ANY_ELEMENT_SIZE, PHOENIX_DIV_CHILDREN_INLINE_CAP, PHOENIX_DIV_CHILDREN_TAG_OFFSET,
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, VNodeMaterializer,
     global_materializer, patch_div_style_with, push_child_into_phoenix_div,
-    style_props_to_patches,
 };
 
 pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
@@ -40,7 +45,6 @@ static GLOBAL_MUTATION_ENGINE: OnceLock<Arc<GuiMutationEngine>> = OnceLock::new(
 static ORIG_DIV_REQUEST_LAYOUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DIV_LAYOUT_CORE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DOM_MUTATIONS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DOM_HAS_NON_EXACT: AtomicBool = AtomicBool::new(false);
 static DOM_MUTATION_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -50,6 +54,7 @@ pub enum ElementSelector {
     Suffix(String),
     Contains(String),
     Regex { pattern: String, compiled: Regex },
+    Within { parents: Vec<String>, target: String },
 }
 
 impl ElementSelector {
@@ -91,12 +96,26 @@ impl ElementSelector {
             if let Some(prefix) = id.strip_suffix('*') {
                 return Self::Prefix(prefix.to_owned());
             }
-            return Self::Exact(id.to_owned());
+            return Self::exact(id);
         }
         if let Some(prefix) = trimmed.strip_suffix('*') {
             return Self::Prefix(prefix.to_owned());
         }
-        Self::Exact(trimmed.to_owned())
+        Self::exact(trimmed)
+    }
+
+    pub fn exact(name: &str) -> Self {
+        let mut names: Vec<String> = name
+            .split_whitespace()
+            .map(|part| part.strip_prefix('#').unwrap_or(part).to_owned())
+            .collect();
+        match names.pop() {
+            Some(target) if !names.is_empty() => Self::Within {
+                parents: names,
+                target,
+            },
+            _ => Self::Exact(name.to_owned()),
+        }
     }
 
     pub fn matches(&self, element_id: &str) -> bool {
@@ -106,6 +125,21 @@ impl ElementSelector {
             Self::Suffix(suffix) => element_id.ends_with(suffix.as_str()),
             Self::Contains(sub) => element_id.contains(sub.as_str()),
             Self::Regex { compiled, .. } => compiled.is_match(element_id),
+            Self::Within { .. } => false,
+        }
+    }
+
+    fn let_through(&self, filter: &NameFilter) {
+        match self {
+            Self::Exact(name) => filter.add(name, true),
+            Self::Within { parents, target } => {
+                filter.add(target, true);
+                for parent in parents {
+                    filter.add(parent, true);
+                }
+            }
+            Self::Prefix(prefix) => filter.add(prefix, false),
+            Self::Suffix(_) | Self::Contains(_) | Self::Regex { .. } => filter.add("", false),
         }
     }
 
@@ -116,6 +150,10 @@ impl ElementSelector {
             Self::Suffix(s) => format!("[id$=\"{s}\"]"),
             Self::Contains(s) => format!("[id*=\"{s}\"]"),
             Self::Regex { pattern, .. } => format!("regex:{pattern}"),
+            Self::Within { parents, target } => {
+                let parents: String = parents.iter().map(|name| format!("#{name} ")).collect();
+                format!("{parents}#{target}")
+            }
         }
     }
 }
@@ -161,48 +199,150 @@ pub struct GuiMutationRule {
     pub enabled: bool,
 }
 
-#[derive(Default)]
-struct RuleStore {
-    by_id: FxHashMap<String, Arc<GuiMutationRule>>,
-    exact_index: FxHashMap<String, Vec<Arc<GuiMutationRule>>>,
-    non_exact: Vec<Arc<GuiMutationRule>>,
-    mutated_divs_this_frame: FxHashSet<usize>,
-}
-
-impl RuleStore {
-    fn rebuild_indices(&mut self) {
-        self.exact_index.clear();
-        self.non_exact.clear();
-        let mut active_any = false;
-        let mut has_non_exact = false;
-
-        let mut sorted: Vec<Arc<GuiMutationRule>> = self
-            .by_id
-            .values()
-            .filter(|r| r.enabled)
-            .cloned()
-            .collect();
-        sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.rule_id.cmp(&b.rule_id)));
-
-        for rule in sorted {
-            active_any = true;
-            match &rule.selector {
-                ElementSelector::Exact(id) => {
-                    self.exact_index.entry(id.clone()).or_default().push(rule);
-                }
-                _ => {
-                    has_non_exact = true;
-                    self.non_exact.push(rule);
-                }
+impl GuiMutationOp {
+    pub(crate) fn addition(&self) -> Option<(NodeId, &[UiNode], Place)> {
+        match self {
+            Self::Prepend { root, nodes } => Some((*root, nodes, Place::At(0))),
+            Self::Append { root, nodes } => Some((*root, nodes, Place::End)),
+            Self::InsertBefore {
+                anchor_child_index,
+                root,
+                nodes,
+            } => Some((*root, nodes, Place::At(*anchor_child_index))),
+            Self::InsertAfter {
+                anchor_child_index,
+                root,
+                nodes,
+            } => Some((*root, nodes, Place::At(anchor_child_index.saturating_add(1)))),
+            Self::ReplaceChildren { .. } | Self::Remove | Self::Hide | Self::PatchStyle { .. } => {
+                None
             }
         }
-        DOM_MUTATIONS_ACTIVE.store(active_any, Ordering::Release);
-        DOM_HAS_NON_EXACT.store(has_non_exact, Ordering::Release);
+    }
+
+    fn works_on_nodes(&self) -> bool {
+        match self {
+            Self::Hide => true,
+            Self::PatchStyle { .. } => can_style_nodes(),
+            _ => self.addition().is_some(),
+        }
+    }
+}
+
+struct IndexedRule {
+    rule: Arc<GuiMutationRule>,
+    host: u32,
+    parents: SmallVec<[u32; 2]>,
+    style: Option<Arc<StylePatch>>,
+    is_measured: bool,
+}
+
+#[derive(Default)]
+struct RuleIndex {
+    rules: Vec<IndexedRule>,
+    by_name: FxHashMap<String, SmallVec<[usize; 2]>>,
+    by_pattern: Vec<usize>,
+}
+
+impl RuleIndex {
+    fn find(&self, name: &str) -> SmallVec<[usize; 4]> {
+        let mut found = SmallVec::new();
+        if let Some(exact) = self.by_name.get(name) {
+            found.extend_from_slice(exact);
+        }
+        let by_pattern = self.by_pattern.iter().copied();
+        found.extend(by_pattern.filter(|&at| self.rules[at].rule.selector.matches(name)));
+        found.sort_unstable();
+        found
+    }
+}
+
+#[derive(Default)]
+struct Drawing {
+    version: u64,
+    index: RuleIndex,
+    hosts: FxHashMap<String, u32>,
+    trees: FxHashMap<u32, (Arc<GuiMutationRule>, Arc<HostTree>)>,
+    next_host: u32,
+    parent_names: FxHashMap<String, u32>,
+    parents: Vec<SmallVec<[u32; 2]>>,
+    mutated_divs: FxHashSet<usize>,
+    on_node: FxHashSet<Box<str>>,
+}
+
+impl Drawing {
+    fn rebuild(&mut self, rules: &FxHashMap<String, Arc<GuiMutationRule>>) {
+        let mut sorted: Vec<&Arc<GuiMutationRule>> =
+            rules.values().filter(|rule| rule.enabled).collect();
+        sorted.sort_by(|a, b| {
+            (a.priority, &a.rule_id).cmp(&(b.priority, &b.rule_id))
+        });
+        let mut index = RuleIndex::default();
+        let mut old_trees = std::mem::take(&mut self.trees);
+        self.hosts.retain(|rule_id, _| rules.contains_key(rule_id));
+        for (at, rule) in sorted.into_iter().enumerate() {
+            let host = *self.hosts.entry(rule.rule_id.clone()).or_insert_with(|| {
+                self.next_host = self.next_host.wrapping_add(1);
+                self.next_host
+            });
+            if let Some((root, nodes, _)) = rule.op.addition() {
+                let old = old_trees.remove(&host).filter(|(old, _)| Arc::ptr_eq(old, rule));
+                let tree = old.unwrap_or_else(|| {
+                    let owner = rule.plugin_id.as_str().into();
+                    (rule.clone(), Arc::new(HostTree::new(owner, root, nodes.to_vec())))
+                });
+                self.trees.insert(host, tree);
+            }
+            let mut parents = SmallVec::new();
+            match &rule.selector {
+                ElementSelector::Exact(name) => {
+                    index.by_name.entry(name.clone()).or_default().push(at);
+                }
+                ElementSelector::Within {
+                    parents: names,
+                    target,
+                } => {
+                    for name in names {
+                        let next = self.parent_names.len() as u32;
+                        parents.push(*self.parent_names.entry(name.clone()).or_insert(next));
+                    }
+                    index.by_name.entry(target.clone()).or_default().push(at);
+                }
+                ElementSelector::Prefix(_)
+                | ElementSelector::Suffix(_)
+                | ElementSelector::Contains(_)
+                | ElementSelector::Regex { .. } => index.by_pattern.push(at),
+            }
+            let style = match &rule.op {
+                GuiMutationOp::PatchStyle { style } => Some(Arc::new(StylePatch::new(style))),
+                _ => None,
+            };
+            index.rules.push(IndexedRule {
+                rule: rule.clone(),
+                host,
+                parents,
+                style,
+                is_measured: needed_width(rule).is_some(),
+            });
+        }
+        self.index = index;
+    }
+
+    fn is_inside(&self, parents: &[u32]) -> bool {
+        let mut around = self.parents.iter();
+        parents
+            .iter()
+            .all(|parent| around.any(|names| names.contains(parent)))
     }
 }
 
 pub struct GuiMutationEngine {
-    store: RwLock<RuleStore>,
+    rules: RwLock<FxHashMap<String, Arc<GuiMutationRule>>>,
+    version: AtomicU64,
+    has_rules: AtomicBool,
+    filter: NameFilter,
+    has_colors: AtomicBool,
+    drawing: Mutex<Drawing>,
 }
 
 impl Default for GuiMutationEngine {
@@ -214,94 +354,188 @@ impl Default for GuiMutationEngine {
 impl GuiMutationEngine {
     pub fn new() -> Self {
         Self {
-            store: RwLock::new(RuleStore::default()),
+            rules: RwLock::new(FxHashMap::default()),
+            version: AtomicU64::new(0),
+            has_rules: AtomicBool::new(false),
+            filter: NameFilter::default(),
+            has_colors: AtomicBool::new(false),
+            drawing: Mutex::new(Drawing::default()),
         }
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut FxHashMap<String, Arc<GuiMutationRule>>) -> T) -> T {
+        let mut rules = self.rules.write();
+        let result = change(&mut rules);
+        let has_rules = rules.values().any(|rule| rule.enabled);
+        if !has_rules {
+            self.filter.clear();
+        }
+        for rule in rules.values().filter(|rule| rule.enabled) {
+            rule.selector.let_through(&self.filter);
+        }
+        self.has_rules.store(has_rules, Ordering::Release);
+        DOM_MUTATIONS_ACTIVE.store(has_rules, Ordering::Release);
+        self.version.fetch_add(1, Ordering::Release);
+        result
     }
 
     pub fn register_rule(&self, rule: GuiMutationRule) {
-        let mut guard = self.store.write();
-        guard.by_id.insert(rule.rule_id.clone(), Arc::new(rule));
-        guard.rebuild_indices();
+        self.change(|rules| rules.insert(rule.rule_id.clone(), Arc::new(rule)));
     }
 
     pub fn unregister_rule(&self, rule_id: &str) -> bool {
-        let mut guard = self.store.write();
-        let removed = guard.by_id.remove(rule_id).is_some();
-        if removed {
-            guard.rebuild_indices();
-        }
-        removed
+        self.change(|rules| rules.remove(rule_id).is_some())
     }
 
     pub fn unregister_plugin_rules(&self, plugin_id: &str) -> usize {
-        let mut guard = self.store.write();
-        let before = guard.by_id.len();
-        guard.by_id.retain(|_, r| r.plugin_id != plugin_id);
-        let removed = before.saturating_sub(guard.by_id.len());
-        if removed > 0 {
-            guard.rebuild_indices();
-        }
-        removed
+        self.change(|rules| {
+            let before = rules.len();
+            rules.retain(|_, rule| rule.plugin_id != plugin_id);
+            before - rules.len()
+        })
     }
 
     pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> bool {
-        let mut guard = self.store.write();
-        let Some(existing) = guard.by_id.get(rule_id).cloned() else {
-            return false;
-        };
-        let mut updated = (*existing).clone();
-        updated.enabled = enabled;
-        guard.by_id.insert(rule_id.to_owned(), Arc::new(updated));
-        guard.rebuild_indices();
-        true
+        self.change(|rules| {
+            let Some(rule) = rules.get_mut(rule_id) else {
+                return false;
+            };
+            Arc::make_mut(rule).enabled = enabled;
+            true
+        })
     }
 
     pub fn rule_count(&self) -> usize {
-        self.store.read().by_id.len()
+        self.rules.read().len()
     }
 
     pub fn list_rules(&self) -> Vec<Arc<GuiMutationRule>> {
-        self.store.read().by_id.values().cloned().collect()
+        self.rules.read().values().cloned().collect()
+    }
+
+    pub(crate) fn has_rules(&self) -> bool {
+        self.has_rules.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn filter(&self) -> &NameFilter {
+        &self.filter
+    }
+
+    fn drawing(&self) -> Option<parking_lot::MutexGuard<'_, Drawing>> {
+        let mut drawing = self.drawing.try_lock()?;
+        let version = self.version.load(Ordering::Acquire);
+        if drawing.version != version {
+            if let Some(rules) = self.rules.try_read() {
+                drawing.rebuild(&rules);
+                drawing.version = version;
+            }
+        }
+        Some(drawing)
+    }
+
+    pub(crate) fn sync_colors(&self) {
+        if !self.has_colors.swap(true, Ordering::Relaxed) {
+            crate::theme_tokens::sync_live_tokens_if_changed();
+        }
     }
 
     pub fn on_frame_end(&self) {
-        if DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(mut guard) = self.store.try_write() {
-                guard.mutated_divs_this_frame.clear();
-            }
+        self.has_colors.store(false, Ordering::Relaxed);
+        crate::node_tree::on_frame_end();
+        crate::avatar_dots::on_frame_end();
+        if let Some(mut drawing) = self.drawing.try_lock() {
+            drawing.mutated_divs.clear();
+            drawing.on_node.clear();
+            drawing.parents.clear();
         }
-    }
-
-    pub fn mark_div_mutated(&self, div_addr: usize) -> bool {
-        let mut guard = self.store.write();
-        if guard.mutated_divs_this_frame.len() > 8192 {
-            guard.mutated_divs_this_frame.clear();
-        }
-        guard.mutated_divs_this_frame.insert(div_addr)
     }
 
     pub fn match_element_id(&self, element_id: &str) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
-        let mut out = SmallVec::new();
-        if !DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) || element_id.is_empty() {
-            return out;
+        if !self.has_rules() || element_id.is_empty() {
+            return SmallVec::new();
         }
-        let Some(guard) = self.store.try_read() else {
-            return out;
+        let Some(drawing) = self.drawing() else {
+            return SmallVec::new();
         };
-        if let Some(exact) = guard.exact_index.get(element_id) {
-            out.extend(exact.iter().cloned());
+        drawing.matching(element_id)
+    }
+
+    fn take_rules_for_div(
+        &self,
+        name: &str,
+        div_addr: usize,
+    ) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
+        let Some(mut drawing) = self.drawing() else {
+            return SmallVec::new();
+        };
+        let mut rules = drawing.matching(name);
+        if drawing.on_node.contains(name) {
+            rules.retain(|rule| !rule.op.works_on_nodes());
         }
-        if DOM_HAS_NON_EXACT.load(Ordering::Relaxed) {
-            for rule in &guard.non_exact {
-                if rule.selector.matches(element_id) {
-                    out.push(rule.clone());
+        if rules.is_empty() || !drawing.mutated_divs.insert(div_addr) {
+            return SmallVec::new();
+        }
+        rules
+    }
+
+    pub(crate) fn plan_node(&self, names: &[(&str, bool)], plan: &mut NodePlan) -> bool {
+        let Some(mut drawing) = self.drawing() else {
+            return false;
+        };
+        let drawing = &mut *drawing;
+        let mut as_parent: SmallVec<[u32; 2]> = SmallVec::new();
+        for &(name, is_element_name) in names {
+            as_parent.extend(drawing.parent_names.get(name).copied());
+            for at in drawing.index.find(name) {
+                let IndexedRule {
+                    rule,
+                    host,
+                    parents,
+                    style,
+                    is_measured,
+                } = &drawing.index.rules[at];
+                if !rule.op.works_on_nodes() || !drawing.is_inside(parents) {
+                    continue;
+                }
+                if is_element_name {
+                    drawing.on_node.insert(name.into());
+                }
+                match rule.op.addition() {
+                    Some((_, _, place)) => {
+                        let ruler = (HostId::Ruler(*host), Place::End);
+                        let host = (HostId::Rule(*host), place);
+                        if !plan.hosts.contains(&host) {
+                            plan.hosts.extend(is_measured.then_some(ruler));
+                            plan.hosts.push(host);
+                            DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    None => match style {
+                        Some(style) => {
+                            if !plan.styles.iter().any(|known| Arc::ptr_eq(known, style)) {
+                                plan.styles.push(style.clone());
+                            }
+                        }
+                        None => plan.is_hidden = true,
+                    },
                 }
             }
         }
-        if out.len() > 1 {
-            out.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.rule_id.cmp(&b.rule_id)));
+        if as_parent.is_empty() {
+            return false;
         }
-        out
+        drawing.parents.push(as_parent);
+        true
+    }
+
+    pub(crate) fn leave_parent(&self) {
+        if let Some(mut drawing) = self.drawing.try_lock() {
+            drawing.parents.pop();
+        }
+    }
+
+    fn tree(&self, host: u32) -> Option<(Arc<GuiMutationRule>, Arc<HostTree>)> {
+        self.drawing()?.trees.get(&host).cloned()
     }
 
     pub fn apply_rules_to_div(
@@ -334,108 +568,141 @@ impl GuiMutationEngine {
         app: *mut c_void,
     ) -> usize {
         let rules = self.match_element_id(element_id);
-        if rules.is_empty() {
-            return 0;
-        }
-        let host = materializer.host().as_ref();
-        let mut applied = 0usize;
+        apply_rules(&rules, div_buf, materializer, patcher, tokens, window, app)
+    }
+}
 
-        for rule in &rules {
-            let materialize = |nodes: &[UiNode], root: NodeId| {
-                let owner = Some(rule.plugin_id.as_str());
-                materializer.materialize_tree_live(host, nodes, root, owner, tokens, window, app)
-            };
-            match &rule.op {
-                GuiMutationOp::Append { root, nodes } => {
-                    if let Ok(child) =
-                        materialize(nodes, *root)
-                    {
-                        if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
-                            applied += 1;
-                        } else {
-                            materializer.release_element(child);
-                        }
-                    }
-                }
-                GuiMutationOp::Prepend { root, nodes } => {
-                    if let Ok(child) =
-                        materialize(nodes, *root)
-                    {
-                        if insert_child_into_phoenix_div(host, div_buf, 0, child).is_ok() {
-                            applied += 1;
-                        } else {
-                            materializer.release_element(child);
-                        }
-                    }
-                }
-                GuiMutationOp::InsertBefore {
-                    anchor_child_index,
-                    root,
-                    nodes,
-                } => {
-                    if let Ok(child) =
-                        materialize(nodes, *root)
-                    {
-                        if insert_child_into_phoenix_div(host, div_buf, *anchor_child_index, child)
-                            .is_ok()
-                        {
-                            applied += 1;
-                        } else {
-                            materializer.release_element(child);
-                        }
-                    }
-                }
-                GuiMutationOp::InsertAfter {
-                    anchor_child_index,
-                    root,
-                    nodes,
-                } => {
-                    if let Ok(child) =
-                        materialize(nodes, *root)
-                    {
-                        let target_idx = anchor_child_index.saturating_add(1);
-                        if insert_child_into_phoenix_div(host, div_buf, target_idx, child).is_ok() {
-                            applied += 1;
-                        } else {
-                            materializer.release_element(child);
-                        }
-                    }
-                }
-                GuiMutationOp::ReplaceChildren { root, nodes } => {
-                    if let Ok(child) =
-                        materialize(nodes, *root)
-                    {
-                        clear_children_of_phoenix_div(host, div_buf);
-                        if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
-                            applied += 1;
-                        } else {
-                            materializer.release_element(child);
-                        }
-                    }
-                }
-                GuiMutationOp::Remove => {
-                    clear_children_of_phoenix_div(host, div_buf);
-                    if apply_display_none_to_div(host, div_buf, patcher, tokens) {
+impl Drawing {
+    fn matching(&self, name: &str) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
+        self.index
+            .find(name)
+            .into_iter()
+            .map(|at| &self.index.rules[at].rule)
+            .filter(|rule| !matches!(rule.selector, ElementSelector::Within { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
+fn apply_rules(
+    rules: &[Arc<GuiMutationRule>],
+    div_buf: &mut [u8; PHOENIX_DIV_SIZE],
+    materializer: &VNodeMaterializer,
+    patcher: &StyleRefinementPatcher,
+    tokens: &ManaThemeTokens,
+    window: *mut c_void,
+    app: *mut c_void,
+) -> usize {
+    let host = materializer.host().as_ref();
+    let mut applied = 0usize;
+
+    for rule in rules {
+        if needed_width(rule).is_some() {
+            let mut place = [0; PHOENIX_DIV_SIZE];
+            host.gpui_div_new(&mut place);
+            fill_ruler(host, &mut place, patcher, tokens, &rule.rule_id, window);
+            let place = host.gpui_div_into_any(&mut place);
+            if push_child_into_phoenix_div(host, div_buf, place).is_err() {
+                host.release_any_element(place);
+            }
+            if is_too_narrow(rule, window) {
+                continue;
+            }
+        }
+        let materialize = |nodes: &[UiNode], root: NodeId| {
+            let owner = Some(rule.plugin_id.as_str());
+            materializer.materialize_tree_live(host, nodes, root, owner, tokens, window, app)
+        };
+        match &rule.op {
+            GuiMutationOp::Append { root, nodes } => {
+                if let Ok(child) =
+                    materialize(nodes, *root)
+                {
+                    if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
                         applied += 1;
-                    }
-                }
-                GuiMutationOp::Hide => {
-                    if apply_display_none_to_div(host, div_buf, patcher, tokens) {
-                        applied += 1;
-                    }
-                }
-                GuiMutationOp::PatchStyle { style } => {
-                    if apply_style_props_to_div(host, div_buf, style, patcher, tokens) {
-                        applied += 1;
+                    } else {
+                        materializer.release_element(child);
                     }
                 }
             }
+            GuiMutationOp::Prepend { root, nodes } => {
+                if let Ok(child) =
+                    materialize(nodes, *root)
+                {
+                    if insert_child_into_phoenix_div(host, div_buf, 0, child).is_ok() {
+                        applied += 1;
+                    } else {
+                        materializer.release_element(child);
+                    }
+                }
+            }
+            GuiMutationOp::InsertBefore {
+                anchor_child_index,
+                root,
+                nodes,
+            } => {
+                if let Ok(child) =
+                    materialize(nodes, *root)
+                {
+                    if insert_child_into_phoenix_div(host, div_buf, *anchor_child_index, child)
+                        .is_ok()
+                    {
+                        applied += 1;
+                    } else {
+                        materializer.release_element(child);
+                    }
+                }
+            }
+            GuiMutationOp::InsertAfter {
+                anchor_child_index,
+                root,
+                nodes,
+            } => {
+                if let Ok(child) =
+                    materialize(nodes, *root)
+                {
+                    let target_idx = anchor_child_index.saturating_add(1);
+                    if insert_child_into_phoenix_div(host, div_buf, target_idx, child).is_ok() {
+                        applied += 1;
+                    } else {
+                        materializer.release_element(child);
+                    }
+                }
+            }
+            GuiMutationOp::ReplaceChildren { root, nodes } => {
+                if let Ok(child) =
+                    materialize(nodes, *root)
+                {
+                    clear_children_of_phoenix_div(host, div_buf);
+                    if push_child_into_phoenix_div(host, div_buf, child).is_ok() {
+                        applied += 1;
+                    } else {
+                        materializer.release_element(child);
+                    }
+                }
+            }
+            GuiMutationOp::Remove => {
+                clear_children_of_phoenix_div(host, div_buf);
+                if apply_display_none_to_div(host, div_buf, patcher, tokens) {
+                    applied += 1;
+                }
+            }
+            GuiMutationOp::Hide => {
+                if apply_display_none_to_div(host, div_buf, patcher, tokens) {
+                    applied += 1;
+                }
+            }
+            GuiMutationOp::PatchStyle { style } => {
+                if apply_style_props_to_div(host, div_buf, style, patcher, tokens) {
+                    applied += 1;
+                }
+            }
         }
-        if applied > 0 {
-            DOM_MUTATION_HITS.fetch_add(applied as u64, Ordering::Relaxed);
-        }
-        applied
     }
+    if applied > 0 {
+        DOM_MUTATION_HITS.fetch_add(applied as u64, Ordering::Relaxed);
+    }
+    applied
 }
 
 pub fn register_global_mutation_engine(engine: Arc<GuiMutationEngine>) {
@@ -446,8 +713,12 @@ pub fn global_mutation_engine() -> Option<Arc<GuiMutationEngine>> {
     GLOBAL_MUTATION_ENGINE.get().cloned()
 }
 
+pub(crate) fn mutation_engine() -> Option<&'static GuiMutationEngine> {
+    GLOBAL_MUTATION_ENGINE.get().map(Arc::as_ref)
+}
+
 pub fn are_dom_mutations_active() -> bool {
-    DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed)
+    DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) || global_decorations().is_active()
 }
 
 pub fn dom_mutation_hits() -> u64 {
@@ -534,13 +805,101 @@ pub fn is_div_layout_core_hook_installed() -> bool {
     !ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire).is_null()
 }
 
+unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
+    const NAME_AND_NUMBER: u8 = 5;
+    if unsafe { *elem_ptr } != NAME_AND_NUMBER {
+        return None;
+    }
+    let name = unsafe { shared_text(elem_ptr.add(16) as usize) }?;
+    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(name))
+        || global_decorations().filter().may_have(name);
+    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
+    let number = unsafe { (elem_ptr.add(8) as *const u64).read_unaligned() };
+    Some(format!("{name}-{number}"))
+}
+
+unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *mut c_void) {
+    let (Some(engine), Some(materializer), Some(seams)) = (
+        mutation_engine(),
+        global_materializer(),
+        global_seam_coordinator(),
+    ) else {
+        return;
+    };
+    let decorations = global_decorations();
+    let added = HostId::parse(name);
+    let (rules, decorated) = match added {
+        Some(_) => Default::default(),
+        None => (
+            engine.take_rules_for_div(name, div_ptr as usize),
+            decorations.plan_div(name, div_ptr as usize, window),
+        ),
+    };
+    if added.is_none() && rules.is_empty() && decorated.is_empty() {
+        return;
+    }
+    engine.sync_colors();
+    let (Some(patcher), Some(tokens)) =
+        (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
+    else {
+        return;
+    };
+    let host = materializer.host().as_ref();
+    let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+    if let Some(id) = added {
+        if !read_div_children(host, div_buf).is_empty() {
+            return;
+        }
+        let tree = match id {
+            HostId::Rule(number) => engine.tree(number).and_then(|(rule, tree)| {
+                (!is_too_narrow(&rule, window)).then_some(tree)
+            }),
+            HostId::Ruler(number) => {
+                if let Some((rule, _)) = engine.tree(number) {
+                    fill_ruler(host, div_buf, &patcher, &tokens, &rule.rule_id, window);
+                }
+                None
+            }
+            HostId::Decoration(host) | HostId::Dot { host, .. } => decorations.tree(host),
+        };
+        let started = Instant::now();
+        if tree.is_some_and(|tree| {
+            fill_host_div(host, div_buf, &patcher, &tokens, id, &tree, window, app)
+        }) {
+            decorations.count_drawn(started);
+        }
+        return;
+    }
+    apply_rules(&rules, div_buf, &materializer, &patcher, &tokens, window, app);
+    for (id, look) in decorated {
+        let started = Instant::now();
+        if let Some(style) = &look.style {
+            style.apply_to_div(host, div_buf, &patcher, &tokens);
+        }
+        let Some(tree) = &look.tree else {
+            continue;
+        };
+        let mut added = [0; PHOENIX_DIV_SIZE];
+        host.gpui_div_new(&mut added);
+        host.gpui_div_set_id_str(&mut added, id.name().as_str());
+        let is_filled =
+            fill_host_div(host, &mut added, &patcher, &tokens, id, tree, window, app);
+        let element = host.gpui_div_into_any(&mut added);
+        if is_filled && push_child_into_phoenix_div(host, div_buf, element).is_ok() {
+            decorations.count_drawn(started);
+        } else {
+            host.release_any_element(element);
+        }
+    }
+}
+
 pub unsafe extern "C" fn sunrise_div_layout_core_detour(
     window: *mut c_void,
     elem_id_opt: *const u8,
     ctx: *mut u8,
 ) -> u64 {
     let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
-    let dom_active = DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed);
+    let dom_active = are_dom_mutations_active();
     if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
         let div_ptr = unsafe { *(ctx as *const *mut u8) };
         let app_ptr = unsafe { *(ctx.add(0x20) as *const *mut c_void) };
@@ -579,31 +938,13 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                         crate::native_settings::neutralize_settings_frame_div(div_buf);
                     }
                 } else if dom_active {
-                    if let (Some(engine), Some(mat), Some(seams)) = (
-                        global_mutation_engine(),
-                        global_materializer(),
-                        global_seam_coordinator(),
-                    ) {
-                        if !engine.match_element_id(id_str).is_empty()
-                            && engine.mark_div_mutated(div_ptr as usize)
-                        {
-                            crate::theme_tokens::sync_live_tokens_if_changed();
-                            if let (Some(patcher), Some(tokens)) =
-                                (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
-                            {
-                                let div_buf =
-                                    unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                                let _ = engine.apply_rules_to_div_live(
-                                    div_buf,
-                                    id_str,
-                                    mat.as_ref(),
-                                    &patcher,
-                                    &tokens,
-                                    window,
-                                    app_ptr,
-                                );
-                            }
-                        }
+                    unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
+                }
+            } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
+                unsafe {
+                    let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+                    if let Some(name) = numbered_name(elem_id_ptr) {
+                        draw_on_div(div_ptr, &name, window, app_ptr);
                     }
                 }
             }
@@ -623,38 +964,16 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) {
-    if DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed)
-        && (drawable_div as usize) >= MIN_VALID_USER_PTR
-    {
+    if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
         let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
         let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
         if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
             let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
-            if let Some(id_str) = unsafe { read_phoenix_element_id_borrowed(elem_id_ptr) } {
-                if let (Some(engine), Some(mat), Some(seams)) = (
-                    global_mutation_engine(),
-                    global_materializer(),
-                    global_seam_coordinator(),
-                ) {
-                    if !engine.match_element_id(id_str).is_empty()
-                        && engine.mark_div_mutated(div_ptr as usize)
-                    {
-                        crate::theme_tokens::sync_live_tokens_if_changed();
-                        if let (Some(patcher), Some(tokens)) =
-                            (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
-                        {
-                            let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                            let _ = engine.apply_rules_to_div_live(
-                                div_buf,
-                                id_str,
-                                mat.as_ref(),
-                                &patcher,
-                                &tokens,
-                                window,
-                                app,
-                            );
-                        }
-                    }
+            unsafe {
+                if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr) {
+                    draw_on_div(div_ptr, id_str, window, app);
+                } else if let Some(name) = numbered_name(elem_id_ptr) {
+                    draw_on_div(div_ptr, &name, window, app);
                 }
             }
         }
@@ -778,9 +1097,7 @@ fn apply_style_props_to_div(
     patcher: &StyleRefinementPatcher,
     tokens: &ManaThemeTokens,
 ) -> bool {
-    let (mut taffy, visual) = style_props_to_patches(style, &sunrise_abi::WidgetType::Box);
-    taffy.display = None;
-    patch_div_style_refinement(host, div_buf, &taffy, &visual, patcher, tokens)
+    StylePatch::new(style).apply_to_div(host, div_buf, patcher, tokens)
 }
 
 fn patch_div_style_refinement(

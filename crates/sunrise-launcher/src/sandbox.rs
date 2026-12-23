@@ -17,6 +17,8 @@ use crate::watchdog::BootStateFile;
 
 const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
+const NO_STORE_FLAG: &str = "--no-store";
+
 const SANDBOX_PROFILE_GUID: &str = "5e6c858f-0e22-4760-9afe-ea3317b67173";
 
 const REQUIRED_DIR_ENV_KEYS: &[&str] = &[
@@ -84,6 +86,7 @@ pub struct SandboxSmokeOptions {
     pub height: u32,
     pub timeout_ms: u64,
     pub background: bool,
+    pub with_store: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +220,36 @@ pub fn validate_sandbox_launch_contract(
         ));
     }
     Ok(())
+}
+
+pub fn validate_sandbox_launch_with_store(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    dll_path: Option<&Path>,
+    sandbox_root: &Path,
+    forbidden_roots: &[PathBuf],
+) -> Result<(), LauncherError> {
+    if args.iter().any(|arg| arg == NO_STORE_FLAG) {
+        return Err(LauncherError::SandboxViolation(format!(
+            "{NO_STORE_FLAG} and the local store exclude each other"
+        )));
+    }
+    if dll_path.is_none() {
+        return Err(LauncherError::SandboxViolation(
+            "the local store needs the Sunrise DLL, which blocks the credential store and the registry".to_owned(),
+        ));
+    }
+    for name in ["DATA_DIR", "ROAMING_DIR"] {
+        let [ours, discords] = [format!("DISCORD_{name}"), format!("LIBDISCORD_{name}")];
+        if env.get(&ours) != env.get(&discords) {
+            return Err(LauncherError::SandboxViolation(format!(
+                "{ours} and {discords} must be the same folder"
+            )));
+        }
+    }
+    let mut without_store = args.to_vec();
+    without_store.push(NO_STORE_FLAG.to_owned());
+    validate_sandbox_launch_contract(&without_store, env, sandbox_root, forbidden_roots)
 }
 
 fn ensure_sandbox_dirs(paths: &SandboxPaths) -> Result<(), LauncherError> {
@@ -353,7 +386,10 @@ pub fn run_sandbox_smoke(opts: &SandboxSmokeOptions) -> Result<SandboxSmokeRepor
     let forbidden = forbidden_live_roots();
     validate_sandbox_exe_target(&exe_path, &forbidden)?;
 
-    let args = build_isolated_sandbox_args(opts.width, opts.height);
+    let mut args = build_isolated_sandbox_args(opts.width, opts.height);
+    if opts.with_store {
+        args.retain(|arg| arg != NO_STORE_FLAG);
+    }
     let mut env = build_isolated_sandbox_env(&paths);
     if opts.background {
         env.insert("SUNRISE_BACKGROUND".to_owned(), "1".to_owned());
@@ -363,7 +399,12 @@ pub fn run_sandbox_smoke(opts: &SandboxSmokeOptions) -> Result<SandboxSmokeRepor
         "SUNRISE_BOOT_STATE_PATH".to_owned(),
         boot_path.to_string_lossy().into_owned(),
     );
-    validate_sandbox_launch_contract(&args, &env, &paths.root, &forbidden)?;
+    if opts.with_store {
+        let dll = opts.dll_path.as_deref();
+        validate_sandbox_launch_with_store(&args, &env, dll, &paths.root, &forbidden)?;
+    } else {
+        validate_sandbox_launch_contract(&args, &env, &paths.root, &forbidden)?;
+    }
 
     let mut boot_file = BootStateFile::open_or_create(&boot_path, 0, BootStage::NormalBoot, 0, &[])?;
 

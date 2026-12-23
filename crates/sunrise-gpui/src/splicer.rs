@@ -2,15 +2,16 @@ use parking_lot::RwLock;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
     AlignValue, ColorValue, DisplayValue, Edges, FlexDir, GLOBAL_TRACKING_LIVE_BYTES, HandlerId,
     JustifyValue, LengthValue, LocatorTable, NodeId, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
-    OFF_INTERACTIVITY_HITBOX, OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE,
-    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue,
-    RVA_ANY_ELEMENT_DROP, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP, RVA_GPUI_DIV_INTO_ANY,
-    RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT,
+    OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE,
+    OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
+    RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT, OFF_INTERACTIVITY_HITBOX,
+    RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
     RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, StyleProps,
     SunriseCaps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
@@ -49,6 +50,7 @@ pub const PHOENIX_MANA_ICON_INTO_ANY_PROLOGUE: [u8; 16] = [
 ];
 pub const SVG_STYLE_PTR_OFFSET: usize = 0x448;
 pub const SVG_PATH_OFFSET: usize = 0x550;
+pub const PHOENIX_IMAGE_SIZE: usize = 0x568;
 pub const STYLE_FONT_WEIGHT_OFFSET: usize = 0x30;
 pub const STYLE_FONT_SIZE_OFFSET: usize = 0x38;
 pub const STYLE_LINE_HEIGHT_OFFSET: usize = 0x58;
@@ -434,6 +436,25 @@ pub type FnGpuiDivIntoAny = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 pub type FnGpuiStyleDefault = unsafe extern "C" fn(*mut u8) -> *mut u8;
 pub type FnGpuiSvgNew = unsafe extern "C" fn(*mut u8) -> *mut u8;
 pub type FnGpuiSvgIntoAny = unsafe extern "C" fn(*mut PhoenixAnyElement, *mut u8) -> *mut PhoenixAnyElement;
+pub type FnGpuiImageNew =
+    unsafe extern "C" fn(image: *mut u8, source: *mut PhoenixImageSource) -> *mut u8;
+pub type FnGpuiImageIntoAny =
+    unsafe extern "C" fn(*mut PhoenixAnyElement, *mut u8) -> *mut PhoenixAnyElement;
+
+#[repr(C)]
+pub struct PhoenixImageSource {
+    kind: u64,
+    path: PhoenixSharedString24,
+}
+
+impl PhoenixImageSource {
+    fn embedded(path: &str) -> Self {
+        Self {
+            kind: 2,
+            path: make_counted_shared_string_24(path),
+        }
+    }
+}
 pub type FnManaIconIntoAny = unsafe extern "C" fn(
     *mut PhoenixAnyElement,
     *const u8,
@@ -574,6 +595,8 @@ pub struct NativeComponentFns {
     pub mana_icon_into_any: Option<FnManaIconIntoAny>,
     pub gpui_svg_new: Option<FnGpuiSvgNew>,
     pub gpui_svg_into_any: Option<FnGpuiSvgIntoAny>,
+    pub gpui_image_new: Option<FnGpuiImageNew>,
+    pub gpui_image_into_any: Option<FnGpuiImageIntoAny>,
 }
 
 thread_local! {
@@ -688,6 +711,15 @@ pub trait PhoenixHostOps: Send + Sync {
         hsla: [f32; 4],
     ) -> Option<PhoenixAnyElement> {
         let _ = (asset_path, size, hsla);
+        None
+    }
+    fn gpui_picture_into_any(
+        &self,
+        path: &str,
+        size_px: f32,
+        radius_px: f32,
+    ) -> Option<PhoenixAnyElement> {
+        let _ = (path, size_px, radius_px);
         None
     }
     /// Sets the shadows of a new div that has none yet.
@@ -939,6 +971,14 @@ impl LivePhoenixHostOps {
                 self.native_components.gpui_svg_into_any =
                     Some(std::mem::transmute::<usize, FnGpuiSvgIntoAny>(wrap(f as usize)));
             }
+            if let Some(f) = self.native_components.gpui_image_new {
+                self.native_components.gpui_image_new =
+                    Some(std::mem::transmute::<usize, FnGpuiImageNew>(wrap(f as usize)));
+            }
+            if let Some(f) = self.native_components.gpui_image_into_any {
+                self.native_components.gpui_image_into_any =
+                    Some(std::mem::transmute::<usize, FnGpuiImageIntoAny>(wrap(f as usize)));
+            }
             if let Some(f) = self.tier_a.div_set_label {
                 self.tier_a.div_set_label =
                     Some(std::mem::transmute::<usize, FnDivSetLabel>(wrap(f as usize)));
@@ -1129,6 +1169,32 @@ impl PhoenixHostOps for LivePhoenixHostOps {
                 None
             }
         }
+    }
+
+    fn gpui_picture_into_any(
+        &self,
+        path: &str,
+        size_px: f32,
+        radius_px: f32,
+    ) -> Option<PhoenixAnyElement> {
+        let image_new = self.native_components.gpui_image_new?;
+        let image_into_any = self.native_components.gpui_image_into_any?;
+        #[repr(C, align(16))]
+        struct ImageBuf([u8; PHOENIX_IMAGE_SIZE]);
+        let mut image = ImageBuf([0; PHOENIX_IMAGE_SIZE]);
+        let mut source = ManuallyDrop::new(PhoenixImageSource::embedded(path));
+        let mut out = PhoenixAnyElement::empty();
+        unsafe {
+            image_new(image.0.as_mut_ptr(), &mut *source);
+            let style: *mut u8 = *image.0.as_ptr().add(SVG_STYLE_PTR_OFFSET).cast();
+            if (style as usize) >= 0x10000 {
+                style_set_size_px(style, Some(size_px), Some(size_px));
+                style_set_flex_grow_shrink_basis(style, None, Some(0.0), None);
+                style_set_radius(style, radius_px);
+            }
+            image_into_any(&mut out, image.0.as_mut_ptr());
+        }
+        out.is_valid().then_some(out)
     }
 
     fn gpui_div_set_box_shadow(
@@ -1342,6 +1408,7 @@ pub struct SimulatedPhoenixHostOps {
     simulate_tier_a: AtomicBool,
     released_count: AtomicUsize,
     recorded_svgs: RwLock<Vec<(String, LengthValue, [f32; 4])>>,
+    recorded_pictures: RwLock<Vec<(String, f32)>>,
     recorded_mana_icons: RwLock<Vec<(String, u16, f32, bool)>>,
     recorded_texts: RwLock<Vec<String>>,
     recorded_ids: RwLock<Vec<String>>,
@@ -1366,6 +1433,7 @@ impl SimulatedPhoenixHostOps {
             simulate_tier_a: AtomicBool::new(false),
             released_count: AtomicUsize::new(0),
             recorded_svgs: RwLock::new(Vec::new()),
+            recorded_pictures: RwLock::new(Vec::new()),
             recorded_mana_icons: RwLock::new(Vec::new()),
             recorded_texts: RwLock::new(Vec::new()),
             recorded_ids: RwLock::new(Vec::new()),
@@ -1406,6 +1474,10 @@ impl SimulatedPhoenixHostOps {
 
     pub fn recorded_svgs(&self) -> Vec<(String, LengthValue, [f32; 4])> {
         self.recorded_svgs.read().clone()
+    }
+
+    pub fn recorded_pictures(&self) -> Vec<(String, f32)> {
+        self.recorded_pictures.read().clone()
     }
 
     pub fn clear_recorded_svgs(&self) {
@@ -1538,6 +1610,23 @@ impl PhoenixHostOps for SimulatedPhoenixHostOps {
         self.recorded_svgs
             .write()
             .push((asset_path.to_owned(), size, hsla));
+        let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
+        self.gpui_div_new(&mut div_buf);
+        Some(self.gpui_div_into_any(&mut div_buf))
+    }
+
+    fn gpui_picture_into_any(
+        &self,
+        path: &str,
+        size_px: f32,
+        _radius_px: f32,
+    ) -> Option<PhoenixAnyElement> {
+        if !self.simulate_tier_a.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.recorded_pictures
+            .write()
+            .push((path.to_owned(), size_px));
         let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
         self.gpui_div_new(&mut div_buf);
         Some(self.gpui_div_into_any(&mut div_buf))

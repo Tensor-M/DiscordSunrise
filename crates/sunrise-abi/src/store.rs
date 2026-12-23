@@ -54,6 +54,8 @@ pub struct ChannelRecord {
     pub parent_id: Option<Snowflake>,
     pub nsfw: bool,
     pub last_message_id: Option<Snowflake>,
+    #[serde(default)]
+    pub recipient_ids: Vec<Snowflake>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,13 @@ pub struct VoiceStateRecord {
     pub self_video: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentCall {
+    pub channel_id: Snowflake,
+    pub guild_id: Option<Snowflake>,
+    pub since_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityRecord {
     pub name: String,
@@ -123,6 +132,10 @@ pub struct PresenceRecord {
     pub desktop_status: Option<String>,
     pub mobile_status: Option<String>,
     pub web_status: Option<String>,
+    #[serde(default)]
+    pub embedded_status: Option<String>,
+    #[serde(default)]
+    pub vr_status: Option<String>,
     pub activities: Vec<ActivityRecord>,
 }
 
@@ -174,6 +187,14 @@ pub trait ShadowStoreReader: Send + Sync {
     fn is_message_deleted(&self, message_id: Snowflake) -> bool;
     fn get_message_edits(&self, message_id: Snowflake) -> Vec<MessageEdit>;
     fn current_user_id(&self) -> Option<Snowflake>;
+
+    fn current_call(&self) -> Option<CurrentCall> {
+        None
+    }
+
+    fn list_presences(&self) -> Vec<PresenceRecord> {
+        Vec::new()
+    }
 
     fn get_read_state(&self, _channel_id: Snowflake) -> Option<ReadStateRecord> {
         None

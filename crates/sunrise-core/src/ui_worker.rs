@@ -10,12 +10,13 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, UiEvent};
+use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, Snowflake, UiEvent};
 use sunrise_data::MarketplacePackage;
 use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
 use sunrise_gpui::native_settings::{NativeSettingsAction, invalidate_phoenix_window};
 use sunrise_gpui::slash_commands::TypedCommand;
+use sunrise_runtime::MessageVerdict;
 
 use crate::session::SunriseCoreSession;
 
@@ -42,10 +43,46 @@ pub enum UiJob {
     OverlayEvents,
     /// Tells the plugins about a request that an endpoint rule dropped.
     DroppedRequest(RestRequest),
+    LoadedMessages,
+    RemovedMessage {
+        channel_id: Snowflake,
+        id: Snowflake,
+    },
+    ShowsActivity(Option<bool>),
     RefreshSnapshot,
+    PluginTimers,
+    CheckMessage(TypedCommand),
+    MessageVerdict {
+        run: u64,
+        turn: usize,
+        verdict: MessageVerdict,
+    },
+    MessageTimeout(u64),
 }
 
 impl UiJob {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SettingsAction(_) => "settings action",
+            Self::InstallPackage { .. } => "install",
+            Self::DrawerCommand(_) => "drawer command",
+            Self::ChatbarClick { .. } => "chat bar click",
+            Self::PluginClick(_) => "plugin click",
+            Self::RunCommand(_) => "slash command",
+            Self::PluginEvent(_) => "plugin event",
+            Self::OverlayEvents => "overlay events",
+            Self::DroppedRequest(_) => "dropped request",
+            Self::LoadedMessages => "loaded messages",
+            Self::RemovedMessage { .. } => "removed message",
+            Self::ShowsActivity(_) => "activity",
+            Self::RefreshSnapshot => "refresh",
+            Self::PluginTimers => "plugin timers",
+            Self::CheckMessage(_) => "message",
+            Self::MessageVerdict { .. } => "message verdict",
+            Self::MessageTimeout(_) => "message timeout",
+        }
+    }
+
     /// Whether doing `self` right after `previous` makes `previous` pointless. Typing into a
     /// setting would otherwise save every letter.
     fn replaces(&self, previous: &Self) -> bool {
@@ -72,6 +109,7 @@ impl UiJob {
                     )
             }
             (Self::OverlayEvents, Self::OverlayEvents)
+            | (Self::LoadedMessages, Self::LoadedMessages)
             | (Self::RefreshSnapshot, Self::RefreshSnapshot) => true,
             _ => false,
         }
@@ -85,6 +123,7 @@ struct Queue {
     fetches: usize,
     is_busy: bool,
     is_closed: bool,
+    timers_due: Option<Instant>,
 }
 
 impl Queue {
@@ -123,6 +162,15 @@ impl UiWorker {
             _ => queue.jobs.push_back(job),
         }
         self.shared.changed.notify_all();
+    }
+
+    pub fn timer_alarm(&self) -> impl Fn(Instant) + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move |due| {
+            let mut queue = shared.queue.lock();
+            queue.timers_due = Some(queue.timers_due.map_or(due, |earlier| earlier.min(due)));
+            shared.changed.notify_all();
+        }
     }
 
     /// Returns false if the jobs took longer than `timeout`.
@@ -174,7 +222,7 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| session.run_ui_job(&job)));
         if outcome.is_err() {
-            tracing::error!(?job, "a Sunrise UI job panicked");
+            tracing::error!(job = job.name(), "a Sunrise UI job panicked");
         }
         drop(session);
         finish_job(shared, started);
@@ -209,7 +257,17 @@ fn next_job(shared: &Shared) -> Option<UiJob> {
             queue.is_busy = true;
             return Some(job);
         }
-        shared.changed.wait(&mut queue);
+        match queue.timers_due {
+            Some(due) if due <= Instant::now() => {
+                queue.timers_due = None;
+                queue.is_busy = true;
+                return Some(UiJob::PluginTimers);
+            }
+            Some(due) => {
+                shared.changed.wait_until(&mut queue, due);
+            }
+            None => shared.changed.wait(&mut queue),
+        }
     }
 }
 

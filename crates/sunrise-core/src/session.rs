@@ -20,8 +20,8 @@ use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
     MarketplaceConfig, MarketplacePackage, MarketplaceSource, RestHookOutcome,
-    RestResponseHookOutcome, RestTransport, UpstreamOverride, validate_plugin_id,
-    version_satisfies,
+    RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
+    validate_plugin_id, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
@@ -38,6 +38,7 @@ use sunrise_gpui::native_settings::{
     update_native_settings_snapshot,
 };
 use sunrise_gpui::prepaint::register_plugin_click_callback;
+use sunrise_gpui::share_activity::register_shows_activity_callback;
 use sunrise_gpui::slash_commands::{
     AfterCommand, CommandHost, TypedCommand, finish_command, register_command_host,
 };
@@ -54,9 +55,16 @@ use sunrise_runtime::{
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
 
+mod outgoing;
+mod web_requests;
+
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
+use crate::plugin_settings;
+use crate::slow_plugins::SlowPlugins;
 use crate::ui_worker::{UiJob, UiWorker};
+use outgoing::OutgoingMessages;
+use web_requests::{TypedServers, WebRequests};
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistManifestEntry {
@@ -115,6 +123,18 @@ impl CommandHost for SessionCommands {
             .map(|session| session.runtime.list_commands())
             .unwrap_or_default()
     }
+
+    fn wants_messages(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|session| session.runtime.js_host().wants_messages())
+    }
+
+    fn check_message(&self, message: TypedCommand) {
+        if let Some(session) = self.0.upgrade() {
+            session.queue_ui_job(UiJob::CheckMessage(message));
+        }
+    }
 }
 
 fn reading_time_ms(text: &str) -> u32 {
@@ -133,6 +153,7 @@ pub struct SunriseSessionConfig {
     pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
     pub rest_transport: Option<Arc<dyn RestTransport>>,
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
     pub enable_loopback_proxy: bool,
     pub upstream_override: Option<UpstreamOverride>,
@@ -158,6 +179,7 @@ impl SunriseSessionConfig {
             host_ops: None,
             rest_transport: None,
             external_fetch: None,
+            web_requests: false,
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
             enable_loopback_proxy: false,
             upstream_override: None,
@@ -177,6 +199,8 @@ const LOADING_CATALOG: &str = "Loading the list of plugins.";
 /// Opening the Marketplace looks for new plugins if the last look is longer ago.
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// How long Discord may take longer to close so that the last changes get saved.
+const LOADED_MESSAGES_PER_CALL: usize = 50;
+const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
@@ -209,32 +233,9 @@ pub struct SunriseCoreSession {
     boot_stage: BootStage,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
-}
-
-struct DefaultExternalFetchHandler {
-    telemetry_blocker: Arc<sunrise_data::TelemetryBlocker>,
-}
-
-impl ExternalFetchHandler for DefaultExternalFetchHandler {
-    fn fetch(
-        &self,
-        _plugin_id: &str,
-        url: &str,
-        _options_json: Option<&str>,
-    ) -> Result<String, sunrise_runtime::RuntimeError> {
-        let host = url
-            .trim()
-            .strip_prefix("https://")
-            .or_else(|| url.trim().strip_prefix("http://"))
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|hp| hp.split(':').next());
-        if let Some(h) = host {
-            if self.telemetry_blocker.check_connect_host(h).is_some() {
-                return Ok(r#"{"status":403,"headers":{"x-sunrise-blocked":"telemetry"},"body":""}"#.to_owned());
-            }
-        }
-        Ok(r#"{"status":503,"headers":{},"body":""}"#.to_owned())
-    }
+    typed_servers: TypedServers,
+    outgoing: OutgoingMessages,
+    slow_plugins: SlowPlugins,
 }
 
 impl SunriseCoreSession {
@@ -285,9 +286,11 @@ impl SunriseCoreSession {
         };
         let external_fetch: Option<Arc<dyn ExternalFetchHandler>> =
             Some(config.external_fetch.unwrap_or_else(|| {
-                Arc::new(DefaultExternalFetchHandler {
-                    telemetry_blocker: bridge.telemetry_blocker().clone(),
-                })
+                Arc::new(WebRequests::new(
+                    config.web_requests,
+                    tokio_rt.handle().clone(),
+                    bridge.telemetry_blocker().clone(),
+                ))
             }));
         let runtime = Arc::new(SunriseRuntime::new(
             runtime_cfg,
@@ -399,6 +402,7 @@ impl SunriseCoreSession {
         let _ = marketplace.load_saved_index();
         let marketplace_status = describe_catalog(&marketplace, false);
 
+        let typed_servers = TypedServers::load(bridge.storage());
         let session = Arc::new(Self {
             data_dir: config.data_dir,
             bridge,
@@ -418,7 +422,11 @@ impl SunriseCoreSession {
             boot_stage: config.boot_stage,
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
+            typed_servers,
+            outgoing: OutgoingMessages::default(),
+            slow_plugins: SlowPlugins::default(),
         });
+        session.outgoing.set_session(Arc::downgrade(&session));
 
         if let Some(dist_dir) = config.plugins_dist_dir {
             if dist_dir.join("manifest.json").is_file() {
@@ -541,7 +549,7 @@ impl SunriseCoreSession {
                     broker = broker.with_rest_write(true);
                 }
                 if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                    match self.allow_servers(broker, &manifest.id) {
                         Ok(b) => broker = b,
                         Err(err) => {
                             tracing::warn!(plugin = %manifest.id, error = %err, "marketplace plugin allowlist failed");
@@ -549,7 +557,7 @@ impl SunriseCoreSession {
                         }
                     }
                 }
-                match self.runtime.load_js_plugin_with_broker(
+                match self.start_js_plugin(
                     manifest.clone(),
                     broker,
                     &source,
@@ -629,7 +637,7 @@ impl SunriseCoreSession {
             broker = broker.with_rest_write(true);
         }
         if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            broker = broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id))?;
+            broker = self.allow_servers(broker, &manifest.id)?;
         }
         let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         // A new version does not turn a plugin on that was turned off.
@@ -638,9 +646,7 @@ impl SunriseCoreSession {
         let started = if stays_off {
             Ok(())
         } else {
-            self.runtime
-                .load_js_plugin_with_broker(manifest.clone(), broker, &source, &manifest.entry)
-                .map(|_| ())
+            self.start_js_plugin(manifest.clone(), broker, &source, &manifest.entry)
         };
         if started.is_err() {
             // The old version would keep running otherwise.
@@ -678,7 +684,9 @@ impl SunriseCoreSession {
             list.retain(|m| m.id != manifest.id);
             list.push(manifest.clone());
         }
-        started?;
+        if !self.slow_plugins.is_waiting(&manifest.id) {
+            started?;
+        }
         if !stays_off {
             disabled.retain(|d| d != &manifest.id);
             self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
@@ -736,6 +744,7 @@ impl SunriseCoreSession {
 
     pub fn uninstall_marketplace_plugin(&self, plugin_id: &str) -> Result<bool, CoreError> {
         self.wanted_installs.lock().remove(plugin_id);
+        self.slow_plugins.forget(plugin_id);
         let removed = self.marketplace.uninstall(plugin_id)?;
         let _ = self.runtime.unload_plugin(plugin_id);
         self.plugin_sources.write().remove(plugin_id);
@@ -864,7 +873,7 @@ impl SunriseCoreSession {
                     broker = broker.with_rest_write(true);
                 }
                 if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match broker.with_allowed_hosts(default_builtin_fetch_hosts(&manifest.id)) {
+                    match self.allow_servers(broker, &manifest.id) {
                         Ok(b) => broker = b,
                         Err(err) => {
                             tracing::warn!(plugin = %entry.id, error = %err, "failed to configure fetch allowlist");
@@ -872,17 +881,19 @@ impl SunriseCoreSession {
                         }
                     }
                 }
-                if let Err(err) = self.runtime.load_js_plugin_with_broker(
-                    manifest.clone(),
-                    broker,
-                    &source,
-                    &entry.entry,
-                ) {
-                    tracing::warn!(plugin = %entry.id, error = %err, "failed to start js plugin");
-                    continue;
+                match self.start_js_plugin(manifest.clone(), broker, &source, &entry.entry) {
+                    Ok(()) => {
+                        let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
+                        (true, defs, vals)
+                    }
+                    Err(err) => {
+                        tracing::warn!(plugin = %entry.id, error = %err, "failed to start js plugin");
+                        if !self.slow_plugins.is_waiting(&manifest.id) {
+                            continue;
+                        }
+                        (false, Vec::new(), BTreeMap::new())
+                    }
                 }
-                let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
-                (true, defs, vals)
             };
 
             {
@@ -920,18 +931,14 @@ impl SunriseCoreSession {
         };
 
         let mut persisted_overrides = Vec::new();
-        if let Ok(Some(saved_json)) = self.bridge.storage().configs.get(plugin_id) {
-            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
-                for (k, v) in saved {
-                    if is_button_setting(&defs, &k) {
-                        continue;
-                    }
-                    let differs = values.get(&k) != Some(&v);
-                    values.insert(k.clone(), v.clone());
-                    if differs {
-                        persisted_overrides.push((k, v));
-                    }
-                }
+        for (k, v) in plugin_settings::load(self.bridge.storage(), plugin_id, &defs) {
+            if is_button_setting(&defs, &k) {
+                continue;
+            }
+            let differs = values.get(&k) != Some(&v);
+            values.insert(k.clone(), v.clone());
+            if differs {
+                persisted_overrides.push((k, v));
             }
         }
 
@@ -959,9 +966,12 @@ impl SunriseCoreSession {
     /// Sends an event to a plugin. It can change its own settings meanwhile, like the SilentTyping
     /// button does, and that is saved like a change on the settings page. Returns whether it did.
     fn send_event_to_plugin(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) -> bool {
-        let (_, has_changed) = self.saving_plugin_settings(plugin_id, || {
+        let (result, has_changed) = self.saving_plugin_settings(plugin_id, || {
             self.runtime.dispatch_ui_event(plugin_id, handler_id, event)
         });
+        if let Err(err) = result {
+            tracing::warn!(plugin_id, handler_id, error = %err, "a plugin could not handle an event");
+        }
         has_changed
     }
 
@@ -984,13 +994,26 @@ impl SunriseCoreSession {
         for (key, value) in changed {
             self.bridge.sync_plugin_setting(plugin_id, &key, value);
         }
-        let saved = serde_json::to_string(&self.bridge.get_plugin_settings(plugin_id))
-            .map_err(CoreError::from)
-            .and_then(|json| Ok(self.bridge.storage().configs.set(plugin_id, &json)?));
-        if let Err(err) = saved {
-            tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
-        }
+        self.save_plugin_settings(plugin_id);
         (result, true)
+    }
+
+    fn save_plugin_settings(&self, plugin_id: &str) {
+        let defs = self
+            .read_plugin_settings_from_js(plugin_id)
+            .map(|(defs, _)| defs)
+            .or_else(|| self.bridge.plugin_settings_schemas(plugin_id))
+            .unwrap_or_default();
+        let values = self.bridge.get_plugin_settings(plugin_id);
+        if let Err(err) = plugin_settings::save(self.bridge.storage(), plugin_id, &defs, &values) {
+            tracing::warn!(error = %err, plugin_id, "plugin settings were not saved");
+            self.bridge.show_notice(NoticeRequest {
+                plugin_id: plugin_id.to_owned(),
+                level: NoticeLevel::Error,
+                message: "Sunrise could not save this plugin's settings".to_owned(),
+                duration_ms: 0,
+            });
+        }
     }
 
     fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
@@ -1229,17 +1252,16 @@ impl SunriseCoreSession {
                 settings_values.insert(def.key.clone(), v);
             }
         }
-        let saved = self.bridge.storage().configs.get(&info.id);
-        if let Some(saved_json) = saved.ok().flatten().filter(|_| enabled) {
-            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str(&saved_json) {
-                for (k, v) in saved {
-                    if let Ok(v_json) = serde_json::to_string(&v) {
-                        let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
-                    }
-                    self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
-                    settings_values.insert(k, v);
-                }
+        let saved = match enabled {
+            true => plugin_settings::load(self.bridge.storage(), &info.id, &settings_defs),
+            false => Default::default(),
+        };
+        for (k, v) in saved {
+            if let Ok(v_json) = serde_json::to_string(&v) {
+                let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
             }
+            self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
+            settings_values.insert(k, v);
         }
         {
             let mut drawer = self.bridge.gpui().drawer.lock();
@@ -1455,6 +1477,10 @@ impl SunriseCoreSession {
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
         self.bridge.dispatch_inbound_gateway(event)
+    }
+
+    pub fn read_login_event(&self, name: &str, json: &str) {
+        self.bridge.read_login_event(name, json);
     }
 
     pub fn process_rest_request(
@@ -1821,6 +1847,7 @@ impl SunriseCoreSession {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(default_json) {
                         self.bridge.sync_plugin_setting(plugin_id, key, val);
                     }
+                    self.typed_servers.note(self.bridge.storage(), plugin_id, key, default_json);
                     let _ = self
                         .runtime
                         .js_host()
@@ -1830,10 +1857,7 @@ impl SunriseCoreSession {
                         .wasm_host()
                         .on_setting_change(plugin_id, key, default_json);
                 }
-                let all = self.bridge.get_plugin_settings(plugin_id);
-                if let Ok(serialized) = serde_json::to_string(&all) {
-                    let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
-                }
+                self.save_plugin_settings(plugin_id);
                 let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
                 let mut drawer = self.bridge.gpui().drawer.lock();
                 if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == *plugin_id)
@@ -1927,8 +1951,58 @@ impl SunriseCoreSession {
                     tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
                 }
             }
+            UiJob::LoadedMessages => self.dispatch_loaded_messages(),
+            UiJob::RemovedMessage { channel_id, id } => {
+                self.bridge.tell_removed_message(*channel_id, *id);
+            }
+            UiJob::ShowsActivity(state) => self.runtime.js_host().notify_shows_activity(*state),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
+            UiJob::PluginTimers => self.run_plugin_timers(),
+            UiJob::CheckMessage(message) => self.check_message(message),
+            UiJob::MessageVerdict { run, turn, verdict } => {
+                self.take_verdict(*run, *turn, verdict);
+            }
+            UiJob::MessageTimeout(run) => self.end_message_time(*run),
         }
+    }
+
+    pub fn take_loaded_message(&self, json: &str) {
+        if self.bridge.queue_loaded_message(json) {
+            self.queue_ui_job(UiJob::LoadedMessages);
+        }
+    }
+
+    pub fn tell_removed_message(&self, channel_id: Snowflake, id: Snowflake) {
+        self.queue_ui_job(UiJob::RemovedMessage { channel_id, id });
+        self.bridge.wait_for_told_delete(id, TELL_REMOVED_TIMEOUT);
+    }
+
+    fn dispatch_loaded_messages(&self) {
+        for page in self.bridge.take_loaded_messages().chunks(LOADED_MESSAGES_PER_CALL) {
+            self.runtime.js_host().dispatch_loaded_messages(page);
+        }
+    }
+
+    fn run_plugin_timers(&self) {
+        let host = self.runtime.js_host();
+        for (plugin_id, timer_id) in host.due_timers(Instant::now()) {
+            let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
+                host.run_timer(&plugin_id, timer_id);
+            });
+            if has_changed {
+                self.refresh_plugin_settings_shown(&plugin_id);
+            }
+        }
+        for plugin_id in host.plugins_with_answers() {
+            let (_, has_changed) = self.saving_plugin_settings(&plugin_id, || {
+                host.answer_promises(&plugin_id);
+            });
+            if has_changed {
+                self.refresh_plugin_settings_shown(&plugin_id);
+            }
+        }
+        host.ring_timer_alarm();
+        self.retry_slow_plugins(Instant::now());
     }
 
     /// Does `job` in the background, or right away if there is no UI to keep responsive.
@@ -2121,6 +2195,9 @@ impl SunriseCoreSession {
                 }
             }
         }
+        if let Some(worker) = self.ui_worker.get() {
+            self.runtime.js_host().set_timer_alarm(worker.timer_alarm());
+        }
         let weak = Arc::downgrade(self);
         register_native_settings_action_callback(move |action| {
             if let Some(session) = weak.upgrade() {
@@ -2158,6 +2235,30 @@ impl SunriseCoreSession {
                     headers: BTreeMap::new(),
                     body: None,
                 }));
+            }
+        });
+        let weak = Arc::downgrade(&self.bridge);
+        sunrise_hooks::cached_servers::set_cached_row_callback(move |row| {
+            if let Some(bridge) = weak.upgrade() {
+                bridge.take_cached_row(row);
+            }
+        });
+        let weak = Arc::downgrade(self);
+        sunrise_hooks::set_loaded_message_callback(move |json| {
+            if let Some(session) = weak.upgrade() {
+                session.take_loaded_message(json);
+            }
+        });
+        let weak = Arc::downgrade(self);
+        sunrise_hooks::set_removed_message_callback(move |channel_id, id| {
+            if let Some(session) = weak.upgrade() {
+                session.tell_removed_message(channel_id, id);
+            }
+        });
+        let weak = Arc::downgrade(self);
+        register_shows_activity_callback(move |state| {
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::ShowsActivity(state));
             }
         });
         let weak = Arc::downgrade(self);
@@ -2265,6 +2366,46 @@ impl SunriseCoreSession {
         let _ = self.bridge.gpui().sync_post_command_state(false);
     }
 
+    fn start_js_plugin(
+        &self,
+        manifest: PluginManifest,
+        broker: PermissionBroker,
+        source: &str,
+        entry: &str,
+    ) -> Result<(), RuntimeError> {
+        let plugin_id = manifest.id.clone();
+        let started = self
+            .runtime
+            .load_js_plugin_with_broker(manifest, broker, source, entry);
+        if matches!(started, Err(RuntimeError::Timeout { .. })) {
+            let due = self.slow_plugins.plan_retry(&plugin_id, Instant::now());
+            tracing::warn!(plugin = %plugin_id, will_retry = due.is_some(), "the plugin was too slow to start");
+            self.ring_for_slow_plugins();
+        } else {
+            self.slow_plugins.forget(&plugin_id);
+        }
+        started
+    }
+
+    fn ring_for_slow_plugins(&self) {
+        if let (Some(worker), Some(due)) = (self.ui_worker.get(), self.slow_plugins.next_due()) {
+            worker.timer_alarm()(due);
+        }
+    }
+
+    pub fn retry_slow_plugins(&self, now: Instant) {
+        for plugin_id in self.slow_plugins.due(now) {
+            let was_due_at = self.slow_plugins.due_at(&plugin_id);
+            if self.reload_plugin_from_source(&plugin_id) {
+                tracing::info!(plugin = %plugin_id, "the plugin started after all");
+            } else if self.slow_plugins.due_at(&plugin_id) == was_due_at {
+                self.slow_plugins.forget(&plugin_id);
+            }
+            self.sync_native_settings_snapshot();
+        }
+        self.ring_for_slow_plugins();
+    }
+
     fn reload_plugin_from_source(&self, plugin_id: &str) -> bool {
         let Some(src) = self.plugin_sources.read().get(plugin_id).cloned() else {
             return false;
@@ -2295,14 +2436,13 @@ impl SunriseCoreSession {
             broker = broker.with_rest_write(true);
         }
         if src.manifest.permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            let Ok(b) = broker.with_allowed_hosts(default_builtin_fetch_hosts(plugin_id)) else {
+            let Ok(b) = self.allow_servers(broker, plugin_id) else {
                 return false;
             };
             broker = b;
         }
         if self
-            .runtime
-            .load_js_plugin_with_broker(src.manifest.clone(), broker, &code, &src.manifest.entry)
+            .start_js_plugin(src.manifest.clone(), broker, &code, &src.manifest.entry)
             .is_ok()
         {
             let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
@@ -2389,10 +2529,8 @@ impl SunriseCoreSession {
             } => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(value_json) {
                     self.bridge.sync_plugin_setting(plugin_id, key, val);
-                    let all = self.bridge.get_plugin_settings(plugin_id);
-                    if let Ok(serialized) = serde_json::to_string(&all) {
-                        let _ = self.bridge.storage().configs.set(plugin_id, &serialized);
-                    }
+                    self.typed_servers.note(self.bridge.storage(), plugin_id, key, value_json);
+                    self.save_plugin_settings(plugin_id);
                 }
                 let _ = self
                     .runtime
@@ -2418,6 +2556,7 @@ impl SunriseCoreSession {
                 let is_running = *enabled && self.reload_plugin_from_source(plugin_id);
                 if !is_running {
                     if !enabled {
+                        self.slow_plugins.forget(plugin_id);
                         let _ = self.runtime.unload_plugin(plugin_id);
                     }
                     let mut drawer = self.bridge.gpui().drawer.lock();
@@ -2429,7 +2568,8 @@ impl SunriseCoreSession {
                         entry.enabled = false;
                     }
                 }
-                self.save_plugin_disabled(plugin_id, !is_running);
+                let is_waiting = self.slow_plugins.is_waiting(plugin_id);
+                self.save_plugin_disabled(plugin_id, !is_running && !is_waiting);
             }
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);
@@ -2467,23 +2607,14 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
             "EXTERNAL_FETCH" => perms |= PluginPermission::EXTERNAL_FETCH,
             "LOCAL_IPC" => perms |= PluginPermission::LOCAL_IPC,
             "MESSAGE_BOX" => perms |= PluginPermission::MESSAGE_BOX,
+            "MESSAGE_SEND" => perms |= PluginPermission::MESSAGE_SEND,
+            "MEDIA_CONTROL" => perms |= PluginPermission::MEDIA_CONTROL,
+            "ACCOUNT_ACTIONS" => perms |= PluginPermission::ACCOUNT_ACTIONS,
+            "VOICE_VOLUME" => perms |= PluginPermission::VOICE_VOLUME,
             _ => {}
         }
     }
     perms
-}
-
-fn default_builtin_fetch_hosts(plugin_id: &str) -> Vec<String> {
-    match plugin_id {
-        "pronoun-db" => vec!["pronoundb.org".to_owned()],
-        "translate" => vec![
-            "translate.googleapis.com".to_owned(),
-            "api-free.deepl.com".to_owned(),
-            "libretranslate.com".to_owned(),
-        ],
-        "spotify-controls" => vec!["api.spotify.com".to_owned()],
-        _ => Vec::new(),
-    }
 }
 
 /// What a setting without a default starts as.

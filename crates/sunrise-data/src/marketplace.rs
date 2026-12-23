@@ -26,7 +26,7 @@ pub const INSTALLED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADDRESSES: usize = 5;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
-pub const DEFAULT_SUNRISE_VERSION: &str = "0.1.0";
+pub const DEFAULT_SUNRISE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The catalog that GitHub Actions builds from the plugins on the main branch.
 pub const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/index.json";
@@ -310,7 +310,7 @@ pub struct MarketplaceClient {
     catalog: RwLock<Option<Catalog>>,
 }
 
-fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
+pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]

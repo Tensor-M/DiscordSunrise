@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sunrise_abi::{
     BridgeError, GatewayEvent, GatewayInterceptOutcome, Snowflake, SyntheticGatewayInjector,
-    SyntheticReplayRequest,
+    SyntheticReplayRequest, is_login_event,
 };
 
 use crate::error::DataError;
@@ -401,6 +401,17 @@ impl GatewayPipeline {
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
         self.counters.inbound_seen.fetch_add(1, Ordering::Relaxed);
+        if is_login_event(&event.name) {
+            let told = GatewayEvent {
+                name: event.name.clone(),
+                domain_id: event.domain_id,
+                payload_json: "{}".to_owned(),
+                seq: event.seq,
+                synthetic: event.synthetic,
+            };
+            self.run_chain(GatewayDirection::Inbound, &told);
+            return (GatewayInterceptOutcome::Pass, Some(event.clone()));
+        }
         let outcome = self.run_chain(GatewayDirection::Inbound, event);
         match outcome {
             GatewayInterceptOutcome::Pass => (GatewayInterceptOutcome::Pass, Some(event.clone())),

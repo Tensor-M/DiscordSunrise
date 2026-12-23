@@ -94,6 +94,17 @@ thread_local! {
     static SCROLLING_CHAT: Cell<usize> = const { Cell::new(0) };
 }
 
+static IS_SKIPPED: Mutex<Option<fn(u64) -> bool>> = Mutex::new(None);
+
+pub fn skip_messages(is_skipped: fn(u64) -> bool) {
+    *IS_SKIPPED.lock() = Some(is_skipped);
+}
+
+fn is_skipped(id: u64) -> bool {
+    let is_skipped = *IS_SKIPPED.lock();
+    is_skipped.is_some_and(|is_skipped| is_skipped(id))
+}
+
 pub fn edit_last_hook_target() -> *const c_void {
     sunrise_edit_last_detour as *const c_void
 }
@@ -341,6 +352,7 @@ unsafe fn replyable_messages(bindings: Bindings, chat: usize, app: usize) -> Vec
                 let flags: u8 = read_at(message + ARC_HEADER, bindings.flags_off);
                 (REPLYABLE_TYPES.contains(&message_type) && flags & ONLY_YOU_CAN_SEE_THIS == 0)
                     .then(|| read_at(item, bindings.id_off))
+                    .filter(|id| !is_skipped(*id))
             })
             .collect()
     }

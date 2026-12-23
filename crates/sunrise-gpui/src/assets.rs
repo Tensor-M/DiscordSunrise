@@ -4,6 +4,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::pictures::picture;
+use crate::splicer::global_materializer;
+
 pub const PHOENIX_COMPOSITE_ASSET_LOAD_RVA: u32 = 0x0B4B_7D30;
 pub const PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE: [u8; 16] = [
     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00,
@@ -433,6 +436,16 @@ unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
     }
 }
 
+fn owned_cow(bytes: &[u8]) -> Option<[u64; 3]> {
+    let copy = global_materializer()?.host().tracking_alloc(bytes.len(), 1);
+    if copy.is_null() {
+        return None;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len()) };
+    let len = bytes.len() as u64;
+    Some([len, copy as u64, len])
+}
+
 fn borrowed_cow(bytes: &'static [u8]) -> [u64; 3] {
     [
         COW_OPTION_BORROWED_TAG,
@@ -456,6 +469,10 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     {
         let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
         if let Ok(path_str) = std::str::from_utf8(raw) {
+            if let Some(cow) = picture(path_str).and_then(|bytes| owned_cow(&bytes)) {
+                unsafe { *out = cow };
+                return out;
+            }
             edited = split_edited_path(path_str).map(|(base, edit)| (path_str, base, edit));
             let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
                 Some(SUNRISE_ICON_SVG_BYTES)

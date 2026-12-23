@@ -18,6 +18,7 @@ use sunrise_abi::{
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_FOCUS_MESSAGE, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
+    OFF_CHAT_STATE_EDIT, RVA_EDIT_HAS_BLANK, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_CHAT_IN_SLOT, RVA_ESCAPE_CHANNELS, RVA_ESCAPE_CHANNELS_ACTION,
@@ -30,7 +31,7 @@ use sunrise_abi::{
     RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
-    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
@@ -40,6 +41,7 @@ use sunrise_abi::{
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
@@ -63,9 +65,18 @@ use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
     solve_command_selected_event,
 };
+use crate::chat_edits::solve_chat_edits;
+use crate::account_actions;
+use crate::cached_servers::add_cached_server_locators;
+use crate::gateway_login::add_login_locators;
+use crate::read_all;
+use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
+use crate::image_element::solve_image_element;
+use crate::loaded_messages::insert_messages;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
+use crate::node_render::{insert_node_render, resolves_node_render};
 use crate::pe::{PeImage, RuntimeFunction};
 use crate::style_recovery::{
     extract_alloc_size_in_fn, inspect_div_drop_callee, recover_div_layout,
@@ -960,6 +971,9 @@ pub fn resolve_binary_with_report(
         ] {
             table.struct_offsets.insert(key.to_owned(), off);
         }
+        if let Some(icons) = crate::icon_table::solve_icon_table(&pe, title_bar.button) {
+            table.rvas.insert(RVA_ICON_TABLE.to_owned(), icons as u64);
+        }
     }
 
     if let Some(commands) = find_command_table(&pe) {
@@ -1036,11 +1050,37 @@ pub fn resolve_binary_with_report(
                 ] {
                     table.struct_offsets.insert(key.to_owned(), off);
                 }
+                if let Some(edits) = solve_chat_edits(&pe, chat.submit, reply.state_off) {
+                    for (key, rva) in [
+                        (RVA_EDIT_SAVE, edits.save),
+                        (RVA_EDIT_PLAN, edits.plan),
+                        (RVA_EDIT_HAS_BLANK, edits.has_blank),
+                    ] {
+                        table.rvas.insert(key.to_owned(), rva as u64);
+                    }
+                    table.struct_offsets.insert(OFF_CHAT_STATE_EDIT.to_owned(), edits.edit_off);
+                }
             }
         }
     }
 
+    insert_messages(&pe, &mut table);
+
+    account_actions::add_account_locators(&pe, &mut table);
+    read_all::add_read_all_locators(&pe, &mut table);
+    voice_volume::add_volume_locators(&pe, &mut table);
+
+    insert_node_render(&pe, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
+
+    if let Some(image) = solve_image_element(&pe) {
+        for (key, rva) in [
+            (RVA_GPUI_IMAGE_NEW, image.new),
+            (RVA_GPUI_IMAGE_INTO_ANY, image.into_any),
+        ] {
+            table.rvas.insert(key.to_owned(), rva.into());
+        }
+    }
 
     if let Some(theme_upd) = mana_theme_update {
         if let Some(rva) = solve_gpui_app_refresh_windows(&pe, theme_upd) {
@@ -1110,6 +1150,8 @@ pub fn resolve_binary_with_report(
             }
         }
     }
+    add_login_locators(&pe, &mut table);
+    add_cached_server_locators(&pe, &mut table);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage5_start = Instant::now();
@@ -1433,14 +1475,10 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         RVA_REPLY_JUMP,
         RVA_SCROLL_TO_MESSAGE,
         RVA_WORKSPACE_CHATS,
-        RVA_APP_ENTITY,
-        RVA_APP_FINISH_UPDATE,
-        RVA_APP_BORROW_DROP,
     ]
     .iter()
     .all(|key| table.rva(key).is_some())
         && [
-            OFF_APP_ENTITIES,
             OFF_APP_PENDING_UPDATES,
             OFF_CHAT_FOCUS_MESSAGE,
             OFF_CHAT_ITEMS,
@@ -1458,9 +1496,31 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::CHAT_REPLY;
     }
+    if table.rva(sunrise_abi::RVA_MESSAGE_FROM_JSON).is_some() {
+        caps |= SunriseCaps::LOADED_MESSAGES;
+    }
+    if [RVA_EDIT_SAVE, RVA_EDIT_PLAN, RVA_EDIT_HAS_BLANK]
+        .iter()
+        .all(|key| table.rva(key).is_some())
+        && table.offset(OFF_CHAT_STATE_EDIT).is_some()
+        && caps.contains(SunriseCaps::CHAT_COMMANDS)
+    {
+        caps |= SunriseCaps::CHAT_EDITS;
+    }
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
     }
+    caps |= account_actions::resolved_caps(table, caps);
+    if table.rva(sunrise_abi::RVA_GATEWAY_READY).is_some()
+        && caps.contains(SunriseCaps::GATEWAY_DISPATCH)
+    {
+        caps |= SunriseCaps::GATEWAY_LOGIN;
+    }
+    caps |= read_all::resolved_caps(table, caps);
+    if resolves_node_render(table) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+        caps |= SunriseCaps::NODE_RENDER;
+    }
+    caps |= voice_volume::resolved_caps(table, caps);
     caps
 }
 

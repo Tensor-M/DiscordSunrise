@@ -1,9 +1,19 @@
+import { createMockAccount } from "./mock-api/account.ts";
+import { createMockDecorate } from "./mock-api/decorate.ts";
+import { createMockLoaded } from "./mock-api/loaded.ts";
+import { createMockMedia } from "./mock-api/media.ts";
+import { createMockOutgoing } from "./mock-api/outgoing.ts";
+import { createMockPresences } from "./mock-api/presences.ts";
+import { createMockTimers } from "./mock-api/timers.ts";
+import { createMockTitleBar } from "./mock-api/title-bar.ts";
+import { createMockVoice } from "./mock-api/voice.ts";
 import {
   setSunriseHost,
   type ChannelRecord,
   type CommandDef,
   type CommandInvocation,
   type CommandResult,
+  type FetchResponse,
   type GatewayEvent,
   type GuildRecord,
   type KeybindDef,
@@ -26,6 +36,7 @@ import {
   type UiNode,
   type UserRecord,
   type VoiceStateRecord,
+  type CurrentCall,
 } from "@sunrise/sdk";
 
 export interface MountedSlot {
@@ -59,6 +70,7 @@ export interface MockHostState {
   messageEdits: Map<string, MessageEdit[]>;
   deletedMessages: Set<string>;
   voiceStates: Map<string, VoiceStateRecord>;
+  currentCall: CurrentCall | null;
   presences: Map<string, PresenceRecord>;
   relationships: RelationshipRecord[];
   readStates: Map<string, ReadStateRecord>;
@@ -95,7 +107,7 @@ export interface MockHostState {
   logs: { level: string; message: string }[];
 
   restResponder?: (req: RestRequest) => RestResponse;
-  fetchResponder?: (url: string, options: any) => { status: number; headers: Record<string, string>; body: string };
+  fetchResponder?: (url: string, options: any) => FetchResponse | Promise<FetchResponse>;
 }
 
 const ALL_PERMISSIONS = [
@@ -114,6 +126,10 @@ const ALL_PERMISSIONS = [
   "EXTERNAL_FETCH",
   "LOCAL_IPC",
   "MESSAGE_BOX",
+  "MESSAGE_SEND",
+  "MEDIA_CONTROL",
+  "ACCOUNT_ACTIONS",
+  "VOICE_VOLUME",
 ];
 
 /** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
@@ -135,6 +151,12 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   commands: "COMMANDS",
   keybinds: "KEYBINDS",
   chat: "MESSAGE_BOX",
+  account: "ACCOUNT_ACTIONS",
+  media: "MEDIA_CONTROL",
+  messages: "STORE_READ",
+  "messages.onSend": "MESSAGE_SEND",
+  "messages.offSend": "MESSAGE_SEND",
+  voice: "VOICE_VOLUME",
   rpc: "LOCAL_IPC",
 };
 
@@ -156,6 +178,14 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
 
 export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
+  const account = createMockAccount();
+  const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
+  const loaded = createMockLoaded();
+  const media = createMockMedia();
+  const outgoing = createMockOutgoing();
+  const timers = createMockTimers();
+  const titleBar = createMockTitleBar();
+  const voice = createMockVoice();
   const state: MockHostState = {
     currentUserId: "100000000000000001",
     users: new Map(),
@@ -166,6 +196,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     messageEdits: new Map(),
     deletedMessages: new Set(),
     voiceStates: new Map(),
+    currentCall: null,
     presences: new Map(),
     relationships: [],
     readStates: new Map(),
@@ -201,6 +232,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     logs: [],
   };
 
+  const presences = createMockPresences(state.presences, (handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const raw: RawSunriseHost = {
     pluginId,
     capabilities: () => permissions,
@@ -245,15 +277,16 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         return JSON.stringify(resp);
       },
     },
-    fetch(url, optionsJson) {
+    async fetch(url, optionsJson) {
       const options = optionsJson ? JSON.parse(optionsJson) : undefined;
       state.fetchCalls.push({ url, options });
       const resp = state.fetchResponder
-        ? state.fetchResponder(url, options)
+        ? await state.fetchResponder(url, options)
         : { status: 200, headers: {}, body: "{}" };
       return JSON.stringify(resp);
     },
     store: {
+      ...presences.raw,
       currentUserId: () => state.currentUserId,
       getUser: (id) => {
         const r = state.users.get(id);
@@ -275,6 +308,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         const r = state.messages.get(id);
         return r ? JSON.stringify(r) : null;
       },
+      currentCall: () => state.currentCall && JSON.stringify(state.currentCall),
       getVoiceState: (userId) => {
         const r = state.voiceStates.get(userId);
         return r ? JSON.stringify(r) : null;
@@ -386,6 +420,8 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     gui: {
+      ...decorate.raw,
+      ...titleBar.raw,
       prepend(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "prepend", payload: JSON.parse(nodesJson) });
       },
@@ -440,6 +476,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       clearAll() {
         state.guiRules.clear();
         state.chatbarButtons.clear();
+        titleBar.buttons.clear();
         state.contextMenuItems = [];
         state.settingsSections = [];
       },
@@ -519,6 +556,11 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.replyMoves.push(JSON.parse(replyJson) as ReplyMove);
       },
     },
+    account: account.raw,
+    media: media.raw,
+    messages: { ...outgoing.raw, ...loaded.raw },
+    timers: timers.raw,
+    voice: voice.raw,
     rpc: {
       setActivity(activityJson) {
         state.rpcActivity = JSON.parse(activityJson) as Record<string, any>;
@@ -541,6 +583,15 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   return {
     state,
     raw,
+    account,
+    decorate,
+    loaded,
+    media,
+    outgoing,
+    presences,
+    timers,
+    titleBar,
+    voice,
     emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
       const event: GatewayEvent = {
         name,

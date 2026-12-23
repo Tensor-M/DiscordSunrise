@@ -3,6 +3,8 @@
     (func $register (param i32 i32 i32 i32 i32 i32 i32)))
   (import "sunrise:plugin/host@0.3.0" "send-rest"
     (func $send_rest (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "fetch-url"
+    (func $fetch (param i32 i32 i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
 
@@ -15,6 +17,7 @@
   (data (i32.const 312) "/users/@me")
   (data (i32.const 328) "rest:send")
   (data (i32.const 344) "\48\01\00\00\09\00\00\00")
+  (data (i32.const 400) "https://fetch.example/x")
   (data (i32.const 704) "\00\01\00\00\04\00\00\00")
   (data (i32.const 736) "\58\01\00\00\01\00\00\00")
 
@@ -74,6 +77,14 @@
     (i32.store8 (i32.const 772) (i32.const 1))
     (i32.store (i32.const 776) (local.get $name))
     (i32.store (i32.const 780) (local.get $name_len))
+    (if (i64.eq (local.get $channel) (i64.const 18))
+      (then
+        (call $fetch
+          (i32.const 400) (i32.const 23)
+          (i32.const 0) (i32.const 0) (i32.const 0)
+          (i32.const 896))
+        (i32.store (i32.const 776) (i32.load (i32.const 900)))
+        (i32.store (i32.const 780) (i32.load (i32.const 904)))))
     (i32.store8 (i32.const 784) (i32.const 1))
     (i32.store (i32.const 788) (local.get $args))
     (i32.store (i32.const 792) (local.get $args_len))

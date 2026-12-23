@@ -3,13 +3,17 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 18;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 30;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
 pub const GLOBAL_TRACKING_LIVE_BYTES: &str = "tracking_live_bytes";
 
 pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
+pub const RVA_GATEWAY_READY: &str = "gateway_ready";
+pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
+pub const RVA_CACHED_SERVER: &str = "cached_server";
+pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 pub const GLOBAL_GATEWAY_HASHMAP: &str = "gateway_hashmap";
@@ -58,6 +62,10 @@ pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
 pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
+pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
+pub const GLOBAL_NAME_LINE: &str = "name_line";
+pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
+pub const GLOBAL_PERSON_PICTURE: &str = "person_picture";
 
 pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
 pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
@@ -118,6 +126,7 @@ pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
 pub const RVA_TITLE_BAR_BUTTON: &str = "title_bar_button";
 pub const RVA_TITLE_BAR_UPDATE_STATE: &str = "title_bar_update_state";
+pub const RVA_ICON_TABLE: &str = "icon_table";
 pub const RVA_CLICKABLE_OCCLUDE: &str = "clickable_occlude";
 pub const RVA_CLICKABLE_INTO_ANY: &str = "clickable_into_any";
 pub const RVA_CLICKABLE_PUSH_CHILD: &str = "clickable_push_child";
@@ -132,9 +141,18 @@ pub const RVA_CHAT_OPTIONS: &str = "chat_options";
 pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
 pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_GPUI_IMAGE_NEW: &str = "gpui_image_new";
+pub const RVA_GPUI_IMAGE_INTO_ANY: &str = "gpui_image_into_any";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_MESSAGE_FROM_JSON: &str = "message_from_json";
+pub const RVA_MESSAGE_DROP: &str = "message_drop";
+pub const RVA_MESSAGE_SLICES: &str = "message_slices";
+pub const RVA_TIMELINE_ROWS: &str = "timeline_rows";
+pub const RVA_TIMELINE_UPDATE: &str = "timeline_update";
+pub const RVA_CLIENT_NOW: &str = "client_now";
+pub const RVA_REMOVE_MESSAGE: &str = "remove_message";
 pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
@@ -148,6 +166,53 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
+pub const RVA_EDIT_SAVE: &str = "edit_save";
+pub const RVA_EDIT_PLAN: &str = "edit_plan";
+pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
+pub const RVA_ACCOUNTS: &str = "accounts";
+pub const RVA_FIRST_ACCOUNT: &str = "first_account";
+pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
+pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_SHARES_ACTIVITY: &str = "shares_activity";
+pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
+pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
+pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
+pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
+pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
+pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
+pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
+pub const RVA_NODE_RENDER: &str = "node_render";
+pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
+pub const RVA_NODE_SET_NAME: &str = "node_set_name";
+pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
+pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
+pub const RVA_NODE_OWN: &str = "node_own";
+pub const RVA_PROFILE_NAME: &str = "profile_name";
+pub const RVA_PROFILE_NAME_OTHER: &str = "profile_name_other";
+pub const RVA_AVATAR_GPUI: &str = "avatar_gpui";
+pub const RVA_AVATAR_NATIVE: &str = "avatar_native";
+pub const RVA_AVATAR_AS_NODE: &str = "avatar_as_node";
+pub const RVA_AVATAR_IN_PANEL: &str = "avatar_in_panel";
+pub const RVA_PROFILE_AVATAR: &str = "profile_avatar";
+pub const RVA_PROFILE_AVATAR_OTHER: &str = "profile_avatar_other";
+pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
+pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
+pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
+pub const RVA_VOLUME_SET_PERSON: &str = "volume_set_person";
+pub const RVA_VOLUME_SET_STREAM: &str = "volume_set_stream";
+pub const RVA_VOLUME_APPLY_PERSON: &str = "volume_apply_person";
+pub const RVA_VOLUME_APPLY_STREAM: &str = "volume_apply_stream";
+pub const RVA_VOLUME_QUEUE: &str = "volume_queue";
+pub const RVA_VOLUME_SEND: &str = "volume_send";
+pub const RVA_VOLUME_SEND_GAIN: &str = "volume_send_gain";
+pub const RVA_VOLUME_SLIDERS: &str = "volume_sliders";
+pub const RVA_VOLUME_SLIDERS_TAKE: &str = "volume_sliders_take";
+pub const RVA_VOLUME_SLIDERS_DROP: &str = "volume_sliders_drop";
+pub const RVA_VOLUME_MAX_MENU: &str = "volume_max_menu";
+pub const RVA_VOLUME_MAX_PERCENT: &str = "volume_max_percent";
+pub const RVA_VOLUME_MAX_DRAG: &str = "volume_max_drag";
+pub const RVA_VOLUME_MAX_KEYS: &str = "volume_max_keys";
+pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -170,11 +235,34 @@ pub const OFF_CHAT_FOCUS_MESSAGE: &str = "chat_focus_message";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
 pub const OFF_MESSAGE_FLAGS: &str = "message_flags";
 pub const OFF_MESSAGE_TYPE: &str = "message_type";
+pub const OFF_MESSAGE_ID: &str = "message_id";
+pub const OFF_MESSAGE_SIZE: &str = "message_size";
+pub const OFF_TIMELINE_CHANNEL: &str = "timeline_channel";
+pub const OFF_TIMELINE_DUE: &str = "timeline_due";
+pub const OFF_ACCOUNT_COUNT: &str = "account_count";
+pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
+pub const OFF_ACCOUNT_ID: &str = "account_id";
+pub const OFF_USER_SETTINGS: &str = "user_settings";
+pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
+pub const OFF_ACCOUNT_SESSION: &str = "account_session";
+pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
+pub const OFF_NODE_CHILDREN: &str = "node_children";
+pub const OFF_NODE_LABELS: &str = "node_labels";
+pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
+pub const OFF_NODE_RARE: &str = "node_rare";
+pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
+pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
+pub const OFF_NODE_STYLE: &str = "node_style";
+pub const OFF_NODE_ROLE: &str = "node_role";
+pub const OFF_NODE_RARE_LAYOUT: &str = "node_rare_layout";
+pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
+pub const OFF_PROFILE_USER: &str = "profile_user";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_TOOLTIP_OPTIONS_SIZE: &str = "tooltip_options_size";
@@ -193,6 +281,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC,
     RVA_GATEWAY_DISPATCH_SINGLE,
+    RVA_GATEWAY_READY,
+    RVA_GATEWAY_READY_SUPPLEMENTAL,
+    RVA_CACHED_SERVER,
+    RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_HTTP_CLIENT_POLL,
@@ -284,6 +376,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON,
     RVA_TITLE_BAR_UPDATE_STATE,
+    RVA_ICON_TABLE,
     RVA_CLICKABLE_OCCLUDE,
     RVA_CLICKABLE_INTO_ANY,
     RVA_CLICKABLE_PUSH_CHILD,
@@ -298,9 +391,18 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_SHOW_WRONG_OPTION,
     RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
+    RVA_GPUI_IMAGE_NEW,
+    RVA_GPUI_IMAGE_INTO_ANY,
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
+    RVA_MESSAGE_FROM_JSON,
+    RVA_MESSAGE_DROP,
+    RVA_MESSAGE_SLICES,
+    RVA_TIMELINE_ROWS,
+    RVA_TIMELINE_UPDATE,
+    RVA_CLIENT_NOW,
+    RVA_REMOVE_MESSAGE,
     RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
@@ -314,12 +416,63 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
+    RVA_EDIT_SAVE,
+    RVA_EDIT_PLAN,
+    RVA_EDIT_HAS_BLANK,
+    RVA_ACCOUNTS,
+    RVA_FIRST_ACCOUNT,
+    RVA_ACCOUNT_GENERATION,
+    RVA_SHARE_ACTIVITY,
+    RVA_SHARES_ACTIVITY,
+    RVA_USER_SETTINGS_READ,
+    RVA_USER_SETTINGS_DROP,
+    RVA_SET_USER_SETTING,
+    RVA_APPLY_USER_SETTINGS,
+    RVA_SERVERS_UNREAD,
+    RVA_MARK_SERVERS_READ,
+    RVA_MARK_CHANNELS_READ,
+    RVA_NODE_RENDER,
+    RVA_NODE_RENDER_PLAIN,
+    RVA_NODE_SET_NAME,
+    RVA_NODE_PUSH_CHILD,
+    RVA_NODE_OWN_STYLE,
+    RVA_NODE_OWN,
+    RVA_PROFILE_NAME,
+    RVA_PROFILE_NAME_OTHER,
+    RVA_AVATAR_GPUI,
+    RVA_AVATAR_NATIVE,
+    RVA_AVATAR_AS_NODE,
+    RVA_AVATAR_IN_PANEL,
+    RVA_PROFILE_AVATAR,
+    RVA_PROFILE_AVATAR_OTHER,
+    RVA_ACCOUNT_BY_ID,
+    RVA_VOLUME_GET_PERSON,
+    RVA_VOLUME_GET_STREAM,
+    RVA_VOLUME_SET_PERSON,
+    RVA_VOLUME_SET_STREAM,
+    RVA_VOLUME_APPLY_PERSON,
+    RVA_VOLUME_APPLY_STREAM,
+    RVA_VOLUME_QUEUE,
+    RVA_VOLUME_SEND,
+    RVA_VOLUME_SEND_GAIN,
+    RVA_VOLUME_SLIDERS,
+    RVA_VOLUME_SLIDERS_TAKE,
+    RVA_VOLUME_SLIDERS_DROP,
+    RVA_VOLUME_MAX_MENU,
+    RVA_VOLUME_MAX_PERCENT,
+    RVA_VOLUME_MAX_DRAG,
+    RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_FILL,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
     GLOBAL_GATEWAY_HASHMAP,
     GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_VOLUME_SLIDERS,
+    GLOBAL_NAME_LINE,
+    GLOBAL_NAME_LINE_OTHER,
+    GLOBAL_PERSON_PICTURE,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
@@ -350,11 +503,34 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,
     OFF_ITEM_MESSAGE,
     OFF_MESSAGE_FLAGS,
     OFF_MESSAGE_TYPE,
+    OFF_MESSAGE_ID,
+    OFF_MESSAGE_SIZE,
+    OFF_TIMELINE_CHANNEL,
+    OFF_TIMELINE_DUE,
+    OFF_ACCOUNT_COUNT,
+    OFF_ACCOUNT_CLIENT,
+    OFF_ACCOUNT_ID,
+    OFF_USER_SETTINGS,
+    OFF_USER_SETTINGS_LOADED,
+    OFF_ACCOUNT_SESSION,
+    OFF_MARK_CHANNELS_STATE,
+    OFF_NODE_CHILDREN,
+    OFF_NODE_LABELS,
+    OFF_NODE_LABELS_NAME,
+    OFF_NODE_RARE,
+    OFF_NODE_RARE_GROUP,
+    OFF_NODE_RARE_ID,
+    OFF_NODE_STYLE,
+    OFF_NODE_ROLE,
+    OFF_NODE_RARE_LAYOUT,
+    OFF_NODE_ROLE_OF_NAMES,
+    OFF_PROFILE_USER,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_TOOLTIP_OPTIONS_SIZE,

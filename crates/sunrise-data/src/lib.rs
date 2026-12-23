@@ -1,9 +1,13 @@
 pub mod ca;
+mod current_call;
 pub mod error;
+pub mod fetch;
 pub mod marketplace;
 pub mod proto;
 pub mod proxy;
 pub mod rest;
+mod presences;
+mod server_mutes;
 pub mod shadow_store;
 pub mod storage;
 pub mod stream_codec;
@@ -20,6 +24,7 @@ pub use ca::{
     sha256_bytes,
 };
 pub use error::DataError;
+pub use fetch::{FETCH_TIMEOUT, FetchOptions, FetchReply, PluginHttp};
 pub use marketplace::{
     CATALOG_URL, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_SUNRISE_VERSION,
     INSTALLED_SCHEMA_VERSION, InstalledPluginPackage, InstalledPluginRecord, InstalledRegistry,

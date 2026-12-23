@@ -8,16 +8,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_INTERACTIVITY_HITBOX,
-    OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE,
-    OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL, RVA_DIV_SET_TEXT,
-    RVA_DIV_SET_TOOLTIP, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR,
-    RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
-    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps,
-    is_sandbox_isolated,
+    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
+    RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY,
+    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
+    RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
+    RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+    OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
 use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
+use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
+use sunrise_gpui::slash_commands::is_slash_commands_hook_installed;
 use sunrise_gpui::splicer::{
     LivePhoenixHostOps, NativeComponentFns, PhoenixHostOps, TierAComponentFns,
 };
@@ -339,6 +341,7 @@ fn run_entrypoint_bootstrap() {
         host_ops,
         rest_transport: None,
         external_fetch: None,
+        web_requests: true,
         rpc: None,
         enable_loopback_proxy: enable_proxy,
         upstream_override: None,
@@ -387,6 +390,8 @@ fn run_entrypoint_bootstrap() {
             &session,
         );
     }
+    let reaches_messages = is_slash_commands_hook_installed() && is_chat_edits_hook_installed();
+    session.runtime().js_host().set_messages_in_reach(reaches_messages);
 
     tracing::info!(
         rva_count = locators.rvas.len(),
@@ -412,8 +417,15 @@ fn run_entrypoint_bootstrap() {
         command_list = hooks.command_list_detour.is_some(),
         command_options = hooks.command_option_detours.len(),
         title_bar = hooks.title_bar_detours.len(),
+        volume = hooks.volume_detours.len(),
+        drawing_on_nodes = hooks.node_render_detour.is_some(),
+        profile_names = hooks.profile_name_detours.iter().flatten().count(),
+        avatars = hooks.avatar_detours.len(),
+        reaches_messages,
         gateway_single = hooks.gateway_single.is_some(),
         gateway_fallback = hooks.gateway_fallback.is_some(),
+        gateway_login = hooks.gateway_login_detours.len(),
+        cached_servers = hooks.cached_server_detours.len(),
         http_polls = hooks.http_polls.is_some(),
         http_typing_poll = hooks.http_typing_poll.is_some(),
         action_registrar = hooks.action_registrar.is_some(),
@@ -764,6 +776,8 @@ fn resolve_native_component_fns(
         mana_icon_into_any: resolve_host_fn(module_base, locators, RVA_MANA_ICON_INTO_ANY),
         gpui_svg_new: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_NEW),
         gpui_svg_into_any: resolve_host_fn(module_base, locators, RVA_GPUI_SVG_INTO_ANY),
+        gpui_image_new: resolve_host_fn(module_base, locators, RVA_GPUI_IMAGE_NEW),
+        gpui_image_into_any: resolve_host_fn(module_base, locators, RVA_GPUI_IMAGE_INTO_ANY),
     }
 }
 

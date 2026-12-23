@@ -8,18 +8,20 @@
 //! Hover, press, focus and value changes animate on their own as long as the element has an id
 //! and the render runs inside a `MotionPass`.
 
+mod clock;
 mod paint;
 pub(crate) mod select;
 mod vnode;
 
+pub use clock::{clock_text, clock_value, format_clock, next_clock_change, unix_ms};
 pub use paint::{materialize_retained_node, resolve_node_tree};
 pub use select::{Select, SelectOption};
 pub use vnode::{VnodeContext, materialize_vnode_tree, vnode_to_retained};
 
 use std::sync::Arc;
 use sunrise_abi::{
-    AlignValue, BindTarget, ColorValue, DisplayValue, Edges, FlexDir, HandlerId, JustifyValue,
-    LengthValue, MotionPreset, OverflowValue, PositionValue, ShadowSpec, TabItemSpec, TaffyPatch,
+    AlignValue, BindTarget, ColorValue, DisplayValue, Edges, FlexDir, HandlerId, HoverMotion,
+    JustifyValue, LengthValue, MotionPreset, OverflowValue, PositionValue, ShadowSpec, TabItemSpec, TaffyPatch,
     UiEvent, VisualStylePatch,
 };
 
@@ -380,6 +382,11 @@ pub enum UiContent {
         path: String,
         size: f32,
         color: Option<ColorValue>,
+        hover_motion: Option<HoverMotion>,
+    },
+    Picture {
+        path: String,
+        size: f32,
     },
     ManaIcon {
         icon_id: u16,
@@ -418,6 +425,12 @@ pub enum UiContent {
         size: f32,
         color: Option<ColorValue>,
     },
+    ThinSlider {
+        ratio: f32,
+        label: String,
+        height: f32,
+        color: Option<ColorValue>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -432,6 +445,7 @@ pub struct RetainedNode {
     pub hovered: bool,
     /// Takes clicks without reacting to them, so nothing behind the element does.
     pub blocks_clicks: bool,
+    pub show_on_hover: Option<bool>,
     pub handler_id: Option<HandlerId>,
     pub plugin_id: Option<String>,
     pub surface_id: Option<String>,
@@ -524,6 +538,12 @@ impl RetainedNode {
             || self.focus_input.is_some()
     }
 
+    fn has_hover_parts(&self) -> bool {
+        self.children
+            .iter()
+            .any(|child| child.show_on_hover.is_some() || child.has_hover_parts())
+    }
+
     pub fn contains_id(&self, id: &str) -> bool {
         self.id == id || self.children.iter().any(|c| c.contains_id(id))
     }
@@ -566,6 +586,17 @@ pub fn text(content: impl Into<String>) -> RetainedNode {
         style: UiStyle::default()
             .text_md()
             .fg(ColorToken::TextPrimary.to_color_value()),
+        ..Default::default()
+    }
+}
+
+pub fn picture(path: impl Into<String>, size_px: f32) -> RetainedNode {
+    RetainedNode {
+        content: UiContent::Picture {
+            path: path.into(),
+            size: size_px,
+        },
+        style: UiStyle::default().size(size_px, size_px).flex_shrink(0.0),
         ..Default::default()
     }
 }
@@ -631,6 +662,7 @@ pub fn icon_svg(
             path: path.into(),
             size: size_px,
             color,
+            hover_motion: None,
         },
         style: UiStyle::default().flex_shrink(0.0),
         ..Default::default()
@@ -972,6 +1004,7 @@ pub fn text_input(
 
 /// The thumb's centre stops this far from both ends of the track.
 pub(crate) const SLIDER_THUMB_INSET: f32 = 5.0;
+pub(crate) const THIN_SLIDER_HEIGHT: f32 = 12.0;
 
 /// A slider track. The id covers exactly the part that can be dragged.
 pub fn slider(
@@ -1006,6 +1039,24 @@ pub fn slider(
         }),
         ..Default::default()
     }
+}
+
+pub fn seek_bar(id: impl Into<String>, value_ms: f32, length_ms: f32) -> RetainedNode {
+    let label = format_clock(f64::from(value_ms) / 1000.0);
+    thin_slider(slider(id, value_ms, 0.0, length_ms, 1000.0), Some(label))
+}
+
+pub fn thin_slider(mut slider: RetainedNode, label: Option<String>) -> RetainedNode {
+    if let UiContent::ManaSlider { ratio, value_label } = slider.content {
+        slider.content = UiContent::ThinSlider {
+            ratio,
+            label: label.or(value_label).unwrap_or_default(),
+            height: 4.0,
+            color: None,
+        };
+    }
+    slider.style = slider.style.h(THIN_SLIDER_HEIGHT).min_size(Some(24.0), None);
+    slider
 }
 
 /// Shows as many decimals as the step needs.
@@ -1476,6 +1527,9 @@ pub fn render_retained_node_in_egui(
         UiContent::ProgressBar { ratio, indeterminate, .. } => {
             let val = if *indeterminate { 0.5 } else { ratio.unwrap_or(0.0).clamp(0.0, 1.0) };
             ui.add(egui::ProgressBar::new(val));
+        }
+        UiContent::ThinSlider { ratio, .. } => {
+            ui.add(egui::ProgressBar::new(*ratio));
         }
         UiContent::Spinner { .. } => {
             ui.spinner();

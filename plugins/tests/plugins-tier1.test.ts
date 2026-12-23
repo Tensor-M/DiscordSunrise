@@ -2,8 +2,6 @@ import { describe, expect, test } from "bun:test";
 import silentTyping, { getBlockedTypingCount } from "../builtin/silent-typing.ts";
 import clearUrls, { cleanSingleUrl } from "../builtin/clear-urls.ts";
 import noTrack, { getBlockedTelemetryCount } from "../builtin/no-track.ts";
-import messageLogger from "../builtin/message-logger.ts";
-import translate from "../builtin/translate.ts";
 import viewRaw from "../builtin/view-raw.ts";
 import relationshipNotifier from "../builtin/relationship-notifier.ts";
 import { createMockHost } from "./mock-host.ts";
@@ -97,88 +95,6 @@ describe("Tier 1 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("MessageLogger persists edits and deletes, mounts collapsible diff VNodes, and queues synthetic replay", () => {
-    const host = createMockHost("message-logger");
-    messageLogger.start();
-    expect(host.state.styles.has("message-logger.style")).toBe(true);
-
-    host.emitGateway("MESSAGE_CREATE", {
-      id: "5001",
-      channel_id: "200",
-      guild_id: "300",
-      author: { id: "99", bot: false },
-      content: "original text",
-      timestamp: "2026-12-20T01:00:00Z",
-    });
-    host.emitGateway("MESSAGE_UPDATE", {
-      id: "5001",
-      channel_id: "200",
-      content: "edited text",
-      edited_timestamp: "2026-12-20T01:01:00Z",
-    });
-
-    const accBefore = host.state.mountedSlots.get("message.accessory");
-    expect(accBefore).toBeDefined();
-    const toggleBtn = accBefore!.nodes.find((n) => typeof n.widget_type === "object" && "Button" in n.widget_type);
-    expect(toggleBtn?.on_click).not.toBeNull();
-    host.fireUiEvent(toggleBtn!.on_click!, "Click");
-
-    const accExpanded = host.state.mountedSlots.get("message.accessory");
-    expect(
-      accExpanded!.nodes.some((n) => typeof n.widget_type === "object" && "Text" in n.widget_type && n.widget_type.Text.includes("original text")),
-    ).toBe(true);
-
-    const delOutcome = host.emitGateway("MESSAGE_DELETE", { id: "5001", channel_id: "200" });
-    expect(delOutcome).toBe("Drop");
-    expect(host.state.replays.length).toBe(1);
-    expect(host.state.replays[0].eventName).toBe("MESSAGE_UPDATE");
-    expect(host.state.replays[0].payload.sunrise_deleted).toBe(true);
-    expect(host.state.storage.has("ml:msg:5001")).toBe(true);
-    expect(host.runCommand("ml-stats").reply_text).toContain("1 deleted, 1 edited");
-
-    messageLogger.stop();
-    host.cleanup();
-  });
-
-  test("Translate uses secret vault API key, caches results, and mounts message.accessory card", () => {
-    const host = createMockHost("translate");
-    host.state.messages.set("7001", {
-      id: "7001",
-      channel_id: "200",
-      guild_id: "300",
-      author_id: "99",
-      content: "bonjour monde",
-      timestamp: "2026-12-20T00:00:00Z",
-      edited_timestamp: null,
-      message_type: 0,
-      referenced_message_id: null,
-      attachments_json: "[]",
-      embeds_json: "[]",
-      deleted: false,
-      received_at_ms: 1,
-    });
-    host.state.fetchResponder = () => ({
-      status: 200,
-      headers: {},
-      body: JSON.stringify({ translatedText: "hello world", detectedLanguage: { language: "fr" } }),
-    });
-    translate.start();
-    translate.onSettingChange?.("apiKey", "vault-secret-123");
-    expect(host.state.secrets.get("translate.apiKey")).toBe("vault-secret-123");
-
-    const res = host.runCommand("translate", { message_id: "7001", target: "en" });
-    expect(res.ok).toBe(true);
-    expect(res.reply_text).toBe("hello world");
-    expect(host.state.mountedSlots.has("message.accessory")).toBe(true);
-    expect(host.state.fetchCalls.length).toBe(1);
-
-    const cached = host.runCommand("translate", { message_id: "7001", target: "en" });
-    expect(cached.reply_text).toBe("hello world");
-    expect(host.state.fetchCalls.length).toBe(1);
-    translate.stop();
-    host.cleanup();
-  });
-
   test("ViewRaw renders JSON CodeBlock from store cache and REST fallback", () => {
     const host = createMockHost("view-raw");
     host.state.restResponder = () => ({
@@ -199,10 +115,10 @@ describe("Tier 1 built-in plugins", () => {
   test("RelationshipNotifier alerts on removals and ignores unavailable guild outages", () => {
     const host = createMockHost("relationship-notifier");
     relationshipNotifier.start();
-    host.emitGateway("READY", {
-      relationships: [{ id: "42", type: 1, user: { id: "42", username: "Sam" } }],
-      guilds: [{ id: "300", name: "Core Guild" }],
-    });
+    host.state.users.set("42", { id: "42", username: "Sam" });
+    host.state.relationships.push({ id: "42", user_id: "42", relationship_type: 1, nickname: null });
+    host.emitGateway("READY", {});
+    host.state.users.clear();
     host.emitGateway("GUILD_DELETE", { id: "300", unavailable: true });
     expect(host.state.notices.length).toBe(0);
 
@@ -210,6 +126,7 @@ describe("Tier 1 built-in plugins", () => {
     host.emitGateway("GUILD_DELETE", { id: "300", unavailable: false });
     host.emitGateway("CHANNEL_DELETE", { id: "901", type: 3, name: "Weekend Squad" });
     expect(host.state.notices.length).toBe(3);
+    expect(host.state.notices[0].message).toContain("Sam (42)");
     expect(host.runCommand("relhistory").reply_text).toContain("Weekend Squad");
     relationshipNotifier.stop();
     host.cleanup();

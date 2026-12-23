@@ -2,8 +2,11 @@ pub mod bootstrap;
 pub mod bridge;
 pub mod error;
 pub mod hooks_bridge;
+mod media;
+mod plugin_settings;
 pub mod qa_pipe;
 pub mod session;
+mod slow_plugins;
 pub mod ui_worker;
 pub mod updates;
 

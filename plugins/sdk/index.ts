@@ -4,6 +4,9 @@ import { ui as uiCore } from "./ui.ts";
 import { createSunriseClient, type GuiClient } from "./host.ts";
 
 const guiFacade: GuiClient = {
+  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
+  replaceStatusDots: (draw) => createSunriseClient().gui.replaceStatusDots(draw),
+  canReplaceStatusDots: () => createSunriseClient().gui.canReplaceStatusDots(),
   prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
   replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
@@ -18,6 +21,9 @@ const guiFacade: GuiClient = {
   mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
   updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
   unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
   addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),
@@ -42,6 +48,7 @@ export {
   type ButtonProps,
   type CardProps,
   type CheckboxProps,
+  type ClockProps,
   type FlattenedTree,
   type MarkdownProps,
   type ProgressProps,
@@ -53,6 +60,7 @@ export {
   type TabItemDef,
   type TabsProps,
   type TextInputProps,
+  type TimeBarProps,
   type VNode,
   type VNodeChild,
   type VNodeProps,
@@ -78,6 +86,8 @@ export {
   type CommandsClient,
   type ContextMenuItemOptions,
   type EndpointRuleOptions,
+  type FetchOptions,
+  type FetchResponse,
   type GatewayClient,
   type GuiClient,
   type KeybindsClient,
@@ -97,6 +107,15 @@ export {
   type StylesClient,
   type SunriseClient,
 } from "./host.ts";
+export type * from "./api/account.ts";
+export type * from "./api/decorate.ts";
+export type * from "./api/loaded.ts";
+export type * from "./api/media.ts";
+export type * from "./api/outgoing.ts";
+export type * from "./api/presences.ts";
+export type * from "./api/timers.ts";
+export type * from "./api/title-bar.ts";
+export type * from "./api/voice.ts";
 export {
   definePlugin,
   slugifyPluginId,

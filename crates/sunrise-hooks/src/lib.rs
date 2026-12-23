@@ -1,21 +1,37 @@
+mod account_actions;
 pub mod actions;
 pub mod allocator;
 pub mod analytics;
+mod avatars;
 mod chat_commands;
+mod chat_edits;
 mod chat_reply;
 pub mod detour;
 pub mod error;
 pub mod gateway;
+pub mod gateway_login;
+pub mod cached_servers;
 pub mod iat;
+mod icon_table;
+mod kept_messages;
+mod loaded_messages;
+mod image_element;
 pub mod manifest;
 pub mod update;
 pub mod net;
+mod node_render;
 pub mod pe;
+mod read_all;
+mod removed_messages;
 pub mod sandbox_shield;
+mod share_activity;
+mod shared_number;
 pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
+mod timeline;
 pub mod veh;
+mod voice_volume;
 
 pub use actions::{
     ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
@@ -46,6 +62,19 @@ pub use gateway::{
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
 };
+pub use kept_messages::{
+    can_keep_messages, forget_kept_messages, install_kept_messages, install_message_action_orig,
+    install_message_slices_orig, install_timeline_rows_orig, install_timeline_update_orig,
+    is_message_kept, keep_message, message_action_hook_target, message_slices_hook_target,
+    set_shown_change_callback,
+    timeline_rows_hook_target, timeline_update_hook_target,
+};
+pub use loaded_messages::{
+    install_message_from_json_orig, message_from_json_hook_target, set_loaded_message_callback,
+};
+pub use removed_messages::{
+    install_remove_message_orig, remove_message_hook_target, set_removed_message_callback,
+};
 pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{
     CertVerifyPinHook, EndpointRuleRegistry, HttpPollHooks, HttpPollObserver, HttpTypingPollFn,
@@ -64,6 +93,7 @@ pub use sandbox_shield::{
     format_guid_folder_name, is_readonly_system_known_folder, resolve_sandbox_known_folder,
     sandbox_guard_events, sandbox_profile_dir, should_block_hkcu_registry,
 };
+pub use shared_number::SharedNumber;
 pub use solver::{
     ResolveReport, StageTimingsMs, TelemetryChokePoints, resolve_binary,
     resolve_binary_with_report, resolve_telemetry_choke_points,

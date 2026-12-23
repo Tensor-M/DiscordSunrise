@@ -8,21 +8,22 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 use sunrise_abi::{
-    AlignValue, ColorValue, Edges, JustifyValue, LengthValue, OverflowValue, PositionValue,
-    ShadowSpec, SunriseCaps,
+    AlignValue, ColorValue, Edges, HoverMotion, JustifyValue, LengthValue, OverflowValue,
+    PositionValue, ShadowSpec, SunriseCaps,
 };
 
 use super::{
-    InputView, RetainedNode, SLIDER_THUMB_INSET, SwitchStyleMode, UiContent, UiStyle, icon_svg,
-    row, text,
+    InputView, RetainedNode, SLIDER_THUMB_INSET, SwitchStyleMode, THIN_SLIDER_HEIGHT, UiContent,
+    UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
-    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWITCH_TIMING,
-    global_motion_engine, preset_timing,
+    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWING_TIMING, SWITCH_TIMING,
+    global_motion_engine, preset_timing, swing_angle_deg,
 };
+use crate::assets::{quantize_svg_angle_deg, resolve_rotated_svg_asset};
 use crate::error::GpuiError;
 use crate::interaction::{
-    InteractiveTargetSpec, PaintLayer, hovered_element_id, mark_pointer_sensitive, pressed_look,
+    InteractiveTargetSpec, PaintLayer, dragged_slider_id, hovered_element_id, mark_pointer_sensitive, pressed_look,
     register_interactive_target, set_clip_container, set_disabled, set_inert,
 };
 use crate::seams::{StyleRefinementPatcher, srgba_to_hsla};
@@ -46,6 +47,8 @@ const RADIO_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
 };
 const PROGRESS_TIMING: PhoenixTimingSpec =
     PhoenixTimingSpec::both_ways(200.0, MotionCurve::EaseOut);
+
+const PICTURE_PLACEHOLDER: &str = "icons/Music.svg";
 
 const SWITCH_SIZE: (f32, f32) = (48.0, 24.0);
 const SLIDER_HEIGHT: f32 = 24.0;
@@ -84,6 +87,7 @@ pub fn resolve_node_tree(
         native,
         reduced_motion: is_reduced_motion_enabled(),
         hovered: hovered_element_id(),
+        dragged: dragged_slider_id(),
         pressed,
         is_press_over,
     };
@@ -97,7 +101,9 @@ struct Scope {
     disabled: bool,
     /// Something further out changes its look when the pointer is on this element.
     inside_hover_style: bool,
+    is_under_pointer: bool,
     text_color: Option<Rgba>,
+    button: Option<(bool, Option<Rgba>)>,
     /// The closest element around it that crops what does not fit.
     clip: Option<Rc<str>>,
 }
@@ -116,6 +122,7 @@ struct Resolver<'a> {
     native: SunriseCaps,
     reduced_motion: bool,
     hovered: Option<String>,
+    dragged: Option<String>,
     pressed: Option<String>,
     /// The pressed one has been let go of and only still looks pressed.
     is_press_over: bool,
@@ -129,9 +136,17 @@ impl Resolver<'_> {
             inside_hover_style: outer.inside_hover_style
                 || node.style.hover.is_some()
                 || node.style.pressed.is_some(),
+            is_under_pointer: outer.is_under_pointer,
             text_color: outer.text_color,
+            button: outer.button,
             clip: outer.clip.clone(),
         };
+        if node.style.hover.is_some() {
+            scope.is_under_pointer = [&self.hovered, &self.dragged]
+                .into_iter()
+                .flatten()
+                .any(|id| node.contains_id(id));
+        }
         self.register(&node, &scope);
         if crops_children(&node) {
             scope.clip = Some(node.id.as_str().into());
@@ -190,9 +205,20 @@ impl Resolver<'_> {
                 color,
             } => self.build_progress(&mut node, ratio, indeterminate, width, height, color),
             UiContent::Spinner { size, color } => self.build_spinner(&mut node, size, color),
+            UiContent::ThinSlider {
+                ratio,
+                label,
+                height,
+                color,
+            } => self.build_thin_slider(&mut node, ratio, label, height, color, pointer),
             other => node.content = other,
         }
 
+        if let Some(hover) = &node.style.hover {
+            let rest = self.color(node.style.visual.text_color.as_ref()).or(scope.text_color);
+            let over = self.color(hover.visual.text_color.as_ref()).or(rest);
+            scope.button = Some((pointer.is_over, if pointer.is_over { over } else { rest }));
+        }
         self.blend_pointer_styles(&mut node.style, pointer, scope.text_color);
         if node.disabled && !outer.disabled {
             let opacity = node.style.visual.opacity.unwrap_or(1.0);
@@ -200,6 +226,17 @@ impl Resolver<'_> {
         }
         if let Some(rgba) = self.color(node.style.visual.text_color.as_ref()) {
             scope.text_color = Some(rgba);
+        }
+        if let UiContent::Svg {
+            path,
+            color,
+            hover_motion: Some(HoverMotion::Swing),
+            ..
+        } = &mut node.content
+        {
+            let (is_over, button_color) = scope.button.unwrap_or_default();
+            *path = resolve_rotated_svg_asset(path, self.swing(&node.id, is_over));
+            *color = color.take().or(button_color.map(solid));
         }
         if let UiContent::Svg { color, .. } = &mut node.content {
             if color.is_none() {
@@ -211,9 +248,18 @@ impl Resolver<'_> {
         }
         node.children = std::mem::take(&mut node.children)
             .into_iter()
+            .filter(|child| child.show_on_hover.is_none_or(|on| on == scope.is_under_pointer))
             .map(|child| self.resolve(child, scope.clone()))
             .collect();
         node
+    }
+
+    fn swing(&self, id: &str, is_over: bool) -> i16 {
+        if !is_over {
+            return 0;
+        }
+        let progress = global_motion_engine().lock().enter(&format!("swing:{id}"), SWING_TIMING);
+        quantize_svg_angle_deg(swing_angle_deg(progress))
     }
 
     fn register(&self, node: &RetainedNode, scope: &Scope) {
@@ -260,6 +306,7 @@ impl Resolver<'_> {
                 | UiContent::ManaCheckbox { .. }
                 | UiContent::ManaRadio { .. }
                 | UiContent::ManaSlider { .. }
+                | UiContent::ThinSlider { .. }
         );
         if scope.inside_hover_style || is_control {
             mark_pointer_sensitive(&node.id);
@@ -275,6 +322,7 @@ impl Resolver<'_> {
                     | UiContent::ManaCheckbox { .. }
                     | UiContent::ManaRadio { .. }
                     | UiContent::ManaSlider { .. }
+                    | UiContent::ThinSlider { .. }
             );
         if !reacts || scope.disabled {
             return Pointer::default();
@@ -593,95 +641,47 @@ impl Resolver<'_> {
         let ratio = ratio.clamp(0.0, 1.0);
         let rail_h = 4.0 + 2.0 * grow;
         let thumb_d = 16.0 + 4.0 * grow;
-        let rail = row()
-            .with_style(|s| {
-                s.absolute(
-                    Some((SLIDER_HEIGHT - rail_h) * 0.5),
-                    Some(0.0),
-                    None,
-                    Some(0.0),
-                )
-                .h(rail_h)
-                .radius(4.0)
-                .overflow_hidden()
-                .bg(mana("slider_track_background"))
-            })
-            .child(RetainedNode::default().with_style(|mut s| {
-                s = s
-                    .h(rail_h)
-                    .flex_shrink(0.0)
-                    .radius(4.0)
-                    .bg(mana("slider_indicator_background"));
-                s.taffy.width = Some(LengthValue::Percent(ratio * 100.0));
-                s
-            }));
-        // The rail is as wide as the element, but the thumb's centre stays inside it.
-        let on_thumb = |mut s: UiStyle| {
-            s.taffy.position = Some(PositionValue::Absolute);
-            s.taffy.inset = Some([
-                Some(LengthValue::Px(0.0)),
-                None,
-                None,
-                Some(LengthValue::Percent(ratio * 100.0)),
-            ]);
-            s
-        };
-        let thumb = RetainedNode::default().with_style(|s| {
-            let mut s = on_thumb(s)
-                .size(thumb_d, thumb_d)
-                .margin(Edges {
-                    top: (SLIDER_HEIGHT - thumb_d) * 0.5,
-                    left: thumb_d * -0.5,
-                    ..Default::default()
-                })
-                .radius(thumb_d * 0.5)
-                .bg(ColorValue::Rgba(255, 255, 255, 255))
-                .border(1.0, ColorValue::Token("border_normal".to_owned()));
-            s.visual.box_shadow = Some(vec![ShadowSpec {
-                offset_x: 0.0,
-                offset_y: 1.0,
-                blur_radius: 4.0,
-                spread_radius: 0.0,
-                color: Some(ColorValue::Rgba(0, 0, 0, 36)),
-            }]);
-            s
-        });
-        let bubble = value_label.filter(|_| is_dragged).map(|label| {
-            row()
-                .with_style(|s| {
-                    on_thumb(s)
-                        .w(0.0)
-                        .h(0.0)
-                        .justify(JustifyValue::Center)
-                        .align(AlignValue::End)
-                })
-                .child(text(label).with_style(|s| {
-                    s.flex_shrink(0.0)
-                        .margin(Edges {
-                            bottom: 2.0,
-                            ..Default::default()
-                        })
-                        .pad(Edges::symmetric(7.0, 11.0))
-                        .radius(8.0)
-                        .bg(ColorValue::Token("background_surface_highest".to_owned()))
-                        .border(1.0, ColorValue::Token("border_subtle".to_owned()))
-                        .font_weight(500)
-                        .nowrap()
-                }))
-        });
-        let thumb_layer = RetainedNode::default()
-            .with_style(|s| {
-                s.absolute(
-                    Some(0.0),
-                    Some(SLIDER_THUMB_INSET),
-                    Some(0.0),
-                    Some(SLIDER_THUMB_INSET),
-                )
-            })
-            .child(thumb)
-            .child_opt(bubble);
+        let rail = slider_rail(
+            (SLIDER_HEIGHT, rail_h),
+            ratio,
+            mana("slider_track_background"),
+            mana("slider_indicator_background"),
+        );
+        let bubble = value_label.filter(|_| is_dragged);
         node.style.taffy.position = Some(PositionValue::Relative);
-        node.children = vec![rail, thumb_layer];
+        node.children = vec![rail, slider_thumb(SLIDER_HEIGHT, thumb_d, ratio, bubble)];
+    }
+
+    fn build_thin_slider(
+        &self,
+        node: &mut RetainedNode,
+        ratio: f32,
+        label: String,
+        height: f32,
+        color: Option<ColorValue>,
+        pointer: Pointer,
+    ) {
+        let is_dragged = crate::interaction::is_slider_dragged(&node.id);
+        let grow = drive(
+            "slide",
+            &node.id,
+            pointer.is_over || is_dragged,
+            SLIDER_GROW_TIMING,
+        );
+        let rail = slider_rail(
+            (THIN_SLIDER_HEIGHT, height),
+            ratio,
+            mana("progressbar_track_background"),
+            color.unwrap_or_else(|| mana("progressbar_indicator_background")),
+        );
+        let bubble = is_dragged.then_some(label);
+        node.style.taffy.position = Some(PositionValue::Relative);
+        node.children = vec![rail];
+        if grow > 0.0 {
+            let thumb_d = THIN_SLIDER_HEIGHT * grow;
+            node.children
+                .push(slider_thumb(THIN_SLIDER_HEIGHT, thumb_d, ratio, bubble));
+        }
     }
 
     fn build_text_input(&self, node: &mut RetainedNode, view: InputView) {
@@ -852,6 +852,95 @@ impl Resolver<'_> {
     }
 }
 
+fn slider_rail(
+    heights: (f32, f32),
+    ratio: f32,
+    track: ColorValue,
+    fill: ColorValue,
+) -> RetainedNode {
+    let (control_h, rail_h) = heights;
+    row()
+        .with_style(|s| {
+            s.absolute(Some((control_h - rail_h) * 0.5), Some(0.0), None, Some(0.0))
+                .h(rail_h)
+                .radius(4.0)
+                .overflow_hidden()
+                .bg(track)
+        })
+        .child(RetainedNode::default().with_style(|mut s| {
+            s = s.h(rail_h).flex_shrink(0.0).radius(4.0).bg(fill);
+            s.taffy.width = Some(LengthValue::Percent(ratio * 100.0));
+            s
+        }))
+}
+
+fn slider_thumb(control_h: f32, thumb_d: f32, ratio: f32, bubble: Option<String>) -> RetainedNode {
+    let on_thumb = |mut s: UiStyle| {
+        s.taffy.position = Some(PositionValue::Absolute);
+        s.taffy.inset = Some([
+            Some(LengthValue::Px(0.0)),
+            None,
+            None,
+            Some(LengthValue::Percent(ratio * 100.0)),
+        ]);
+        s
+    };
+    let thumb = RetainedNode::default().with_style(|s| {
+        let mut s = on_thumb(s)
+            .size(thumb_d, thumb_d)
+            .margin(Edges {
+                top: (control_h - thumb_d) * 0.5,
+                left: thumb_d * -0.5,
+                ..Default::default()
+            })
+            .radius(thumb_d * 0.5)
+            .bg(ColorValue::Rgba(255, 255, 255, 255))
+            .border(1.0, ColorValue::Token("border_normal".to_owned()));
+        s.visual.box_shadow = Some(vec![ShadowSpec {
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur_radius: 4.0,
+            spread_radius: 0.0,
+            color: Some(ColorValue::Rgba(0, 0, 0, 36)),
+        }]);
+        s
+    });
+    let bubble = bubble.map(|label| {
+        row()
+            .with_style(|s| {
+                on_thumb(s)
+                    .w(0.0)
+                    .h(0.0)
+                    .justify(JustifyValue::Center)
+                    .align(AlignValue::End)
+            })
+            .child(text(label).with_style(|s| {
+                s.flex_shrink(0.0)
+                    .margin(Edges {
+                        bottom: 2.0,
+                        ..Default::default()
+                    })
+                    .pad(Edges::symmetric(7.0, 11.0))
+                    .radius(8.0)
+                    .bg(ColorValue::Token("background_surface_highest".to_owned()))
+                    .border(1.0, ColorValue::Token("border_subtle".to_owned()))
+                    .font_weight(500)
+                    .nowrap()
+            }))
+    });
+    RetainedNode::default()
+        .with_style(|s| {
+            s.absolute(
+                Some(0.0),
+                Some(SLIDER_THUMB_INSET),
+                Some(0.0),
+                Some(SLIDER_THUMB_INSET),
+            )
+        })
+        .child(thumb)
+        .child_opt(bubble)
+}
+
 /// Only elements with an id are measured, so only they can crop what is clickable.
 fn crops_children(node: &RetainedNode) -> bool {
     let crops = |o: &Option<OverflowValue>| matches!(o, Some(v) if *v != OverflowValue::Visible);
@@ -1009,7 +1098,9 @@ impl Emitter<'_> {
                     div.push_child(child)?;
                 }
             }
-            UiContent::Svg { path, size, color } => {
+            UiContent::Svg {
+                path, size, color, ..
+            } => {
                 let rgba = color
                     .as_ref()
                     .and_then(|c| self.tokens.resolve_color(c))
@@ -1019,6 +1110,16 @@ impl Emitter<'_> {
                     .gpui_svg_into_any(path, LengthValue::Px(*size), srgba_to_hsla(rgba))
                 {
                     div.push_child(svg)?;
+                }
+            }
+            UiContent::Picture { path, size } => {
+                let radius = node.style.visual.corner_radii.map_or(0.0, |radii| radii.top);
+                let picture = self
+                    .host
+                    .gpui_picture_into_any(path, *size, radius)
+                    .or_else(|| self.picture_placeholder(*size));
+                if let Some(picture) = picture {
+                    div.push_child(picture)?;
                 }
             }
             UiContent::ManaIcon {
@@ -1040,6 +1141,18 @@ impl Emitter<'_> {
             div.push_child(child)?;
         }
         Ok(div.into_any())
+    }
+
+    fn picture_placeholder(&self, size: f32) -> Option<PhoenixAnyElement> {
+        let color = self
+            .tokens
+            .resolve_color(&mana("icon_muted"))
+            .unwrap_or(self.tokens.interactive_hover);
+        self.host.gpui_svg_into_any(
+            PICTURE_PLACEHOLDER,
+            LengthValue::Px(size),
+            srgba_to_hsla(color),
+        )
     }
 
     fn emit_native_control(&self, node: &RetainedNode) -> Option<PhoenixAnyElement> {

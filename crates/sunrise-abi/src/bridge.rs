@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 use crate::css::CompiledStylesheet;
+use crate::plugin_api::{
+    AccountActions, LoadedMessages, MediaControl, PresenceFeed, RowDecorator, VoiceVolume,
+};
 use crate::proto::{
     CommandDef, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
     SyntheticReplayRequest,
@@ -11,7 +14,7 @@ use crate::proto::{
 use crate::store::{ShadowStoreReader, Snowflake};
 use crate::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, ModalSpec, PluginSettingsSectionSpec,
-    SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef,
+    SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef, TitleBarButtonSpec,
 };
 
 #[derive(Debug, Error)]
@@ -52,6 +55,10 @@ bitflags! {
         const EXTERNAL_FETCH     = 1 << 12;
         const LOCAL_IPC          = 1 << 13;
         const MESSAGE_BOX        = 1 << 14;
+        const MESSAGE_SEND       = 1 << 15;
+        const MEDIA_CONTROL      = 1 << 16;
+        const ACCOUNT_ACTIONS    = 1 << 17;
+        const VOICE_VOLUME       = 1 << 18;
     }
 }
 
@@ -173,6 +180,15 @@ pub trait SlotCommitSink: Send + Sync {
     fn clear_plugin_chatbar_buttons(&self, _plugin_id: &str) -> Result<(), BridgeError> {
         Ok(())
     }
+    fn upsert_title_bar_button(&self, _button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, _plugin_id: &str, _button_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, _plugin_id: &str) -> Result<(), BridgeError> {
+        Ok(())
+    }
     fn add_context_menu_item(&self, _item: ContextMenuItemSpec) -> Result<(), BridgeError> {
         Ok(())
     }
@@ -274,6 +290,12 @@ pub trait HostBridge:
     + RestDispatcher
     + ActionKeybindRegistry
     + MessageBox
+    + AccountActions
+    + RowDecorator
+    + LoadedMessages
+    + MediaControl
+    + PresenceFeed
+    + VoiceVolume
     + SyntheticGatewayInjector
     + PluginNotifier
     + Send
@@ -290,6 +312,12 @@ impl<T> HostBridge for T where
         + RestDispatcher
         + ActionKeybindRegistry
         + MessageBox
+        + AccountActions
+        + RowDecorator
+        + LoadedMessages
+        + MediaControl
+        + PresenceFeed
+        + VoiceVolume
         + SyntheticGatewayInjector
         + PluginNotifier
         + Send

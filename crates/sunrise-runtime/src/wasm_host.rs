@@ -794,11 +794,16 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .check_network_url(&url)
             .map_err(|e| e.to_string())?;
-        self.wait_for(|state| match &state.external_fetch {
-            Some(handler) => handler
-                .fetch(&state.plugin_id, &url, options_json.as_deref())
-                .map_err(|e| e.to_string()),
-            None => Err("external fetch transport unavailable".to_owned()),
+        self.wait_for(|state| {
+            let Some(handler) = &state.external_fetch else {
+                return Err("there is no network here".to_owned());
+            };
+            let (done, answer) = std::sync::mpsc::channel();
+            let done = Box::new(move |reply| drop(done.send(reply)));
+            handler.fetch(&state.plugin_id, &url, options_json.as_deref(), done);
+            answer
+                .recv_timeout(state.wait_left)
+                .unwrap_or_else(|_| Err("there was no answer in time".to_owned()))
         })
     }
 
@@ -1866,10 +1871,13 @@ fn convert_wit_style(s: sunrise::plugin::types::StyleProps) -> StyleProps {
         max_width: s.max_width,
         max_height: s.max_height,
         overflow: s.overflow,
+        show_on_hover: None,
         cursor: s.cursor,
         hover: None,
         focus: None,
         motion: s.motion.map(convert_wit_motion),
+        hide_below: None,
+        hover_motion: None,
     }
 }
 

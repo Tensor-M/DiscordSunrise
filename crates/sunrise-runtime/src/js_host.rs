@@ -1,3 +1,17 @@
+mod account;
+mod decorate;
+mod exact_json;
+mod fetch;
+mod loaded;
+mod media;
+mod outgoing;
+mod presences;
+mod promises;
+mod timers;
+mod title_bar;
+mod voice;
+mod watchdog;
+
 use parking_lot::{Mutex, RwLock};
 use rquickjs::loader::{Loader, Resolver};
 use rquickjs::module::{Declared, Module};
@@ -7,8 +21,8 @@ use rquickjs::{
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationAction, GuiMutationRule, GuiSelector,
@@ -28,19 +42,22 @@ use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
 use crate::permissions::PermissionBroker;
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
+use exact_json::to_exact_json;
+use watchdog::WatchdogState;
 
 pub const DEFAULT_THIRD_PARTY_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
+pub const DEFAULT_LOAD_TIMEOUT_MS: u64 = 2000;
 pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
 
-pub trait ExternalFetchHandler: Send + Sync {
-    fn fetch(&self, plugin_id: &str, url: &str, options_json: Option<&str>) -> Result<String, RuntimeError>;
-}
+pub use fetch::{ExternalFetchHandler, FetchDone};
+pub use outgoing::{MessageVerdict, OnVerdict};
 
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
     pub third_party_memory_limit_bytes: usize,
     pub watchdog_timeout_ms: u64,
+    pub load_timeout_ms: u64,
     pub max_stack_size_bytes: usize,
 }
 
@@ -49,54 +66,9 @@ impl Default for JsHostConfig {
         Self {
             third_party_memory_limit_bytes: DEFAULT_THIRD_PARTY_MEMORY_LIMIT,
             watchdog_timeout_ms: DEFAULT_WATCHDOG_TIMEOUT_MS,
+            load_timeout_ms: DEFAULT_LOAD_TIMEOUT_MS,
             max_stack_size_bytes: DEFAULT_MAX_STACK_SIZE,
         }
-    }
-}
-
-fn monotonic_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
-fn now_ns() -> u64 {
-    monotonic_epoch().elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
-#[derive(Clone, Default)]
-struct WatchdogState {
-    deadline_ns: Arc<AtomicU64>,
-    tripped: Arc<AtomicBool>,
-}
-
-impl WatchdogState {
-    fn arm(&self, timeout_ms: u64) {
-        self.tripped.store(false, Ordering::Release);
-        let timeout_ns = Duration::from_millis(timeout_ms)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let deadline = now_ns().saturating_add(timeout_ns.max(1));
-        self.deadline_ns.store(deadline, Ordering::Release);
-    }
-
-    fn disarm(&self) {
-        self.deadline_ns.store(0, Ordering::Release);
-    }
-
-    fn is_tripped(&self) -> bool {
-        self.tripped.load(Ordering::Acquire)
-    }
-
-    fn should_interrupt(&self) -> bool {
-        let deadline = self.deadline_ns.load(Ordering::Acquire);
-        if deadline == 0 {
-            return false;
-        }
-        if now_ns() >= deadline {
-            self.tripped.store(true, Ordering::Release);
-            return true;
-        }
-        false
     }
 }
 
@@ -155,9 +127,12 @@ struct PendingHostMutations {
     clear_keybinds: bool,
     gui_rules: Vec<GuiMutationRule>,
     removed_gui_rules: Vec<String>,
+    decorators: decorate::Pending,
+    presence_handlers: Vec<sunrise_abi::HandlerId>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
+    title_bar_changes: Vec<title_bar::TitleBarChange>,
     context_menu_items: Vec<ContextMenuItemSpec>,
     settings_sections: Vec<PluginSettingsSectionSpec>,
     settings_schemas: Option<Vec<PluginSettingDef>>,
@@ -184,9 +159,12 @@ impl Default for PendingHostMutations {
             clear_keybinds: false,
             gui_rules: Vec::new(),
             removed_gui_rules: Vec::new(),
+            decorators: decorate::Pending::default(),
+            presence_handlers: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
+            title_bar_changes: Vec::new(),
             context_menu_items: Vec::new(),
             settings_sections: Vec::new(),
             settings_schemas: None,
@@ -215,6 +193,9 @@ struct PluginHostState {
     rest_resp_listeners: Mutex<Vec<u32>>,
     registered_styles: Mutex<Vec<String>>,
     next_listener_id: AtomicU32,
+    timers: timers::PluginTimers,
+    promises: Arc<promises::PluginPromises>,
+    outgoing: outgoing::MessageListeners,
 }
 
 impl PluginHostState {
@@ -227,6 +208,9 @@ impl PluginHostState {
         rpc: Arc<IpcRpcClient>,
         external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
         staging: bool,
+        timers: timers::PluginTimers,
+        promises: Arc<promises::PluginPromises>,
+        outgoing: outgoing::MessageListeners,
     ) -> Self {
         Self {
             plugin_id,
@@ -243,6 +227,9 @@ impl PluginHostState {
             rest_resp_listeners: Mutex::new(Vec::new()),
             registered_styles: Mutex::new(Vec::new()),
             next_listener_id: AtomicU32::new(1),
+            timers,
+            promises,
+            outgoing,
         }
     }
 
@@ -341,6 +328,7 @@ impl PluginHostState {
         if mutations.clear_gui {
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+            let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
             let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
             let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
@@ -351,6 +339,10 @@ impl PluginHostState {
         for rule in mutations.gui_rules {
             self.bridge.upsert_gui_mutation(rule)?;
         }
+        mutations.decorators.commit(&*self.bridge)?;
+        for handler_id in mutations.presence_handlers {
+            self.bridge.watch_presences(&self.plugin_id, handler_id)?;
+        }
         for (asset_path, bytes) in mutations.svg_assets {
             self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
         }
@@ -359,6 +351,9 @@ impl PluginHostState {
         }
         for button in mutations.chatbar_buttons {
             self.bridge.upsert_chatbar_button(button)?;
+        }
+        for change in mutations.title_bar_changes {
+            change.apply(&*self.bridge, &self.plugin_id)?;
         }
         for item in mutations.context_menu_items {
             self.bridge.add_context_menu_item(item)?;
@@ -393,11 +388,13 @@ impl PluginHostState {
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+        let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+        self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
@@ -474,44 +471,54 @@ impl JsPluginRef {
         let Some(_running) = RunningContext::enter(&self.context) else {
             return Ok(None);
         };
-        self.watchdog.arm(self.timeout_ms);
-        let result = self.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
-            let globals = ctx.globals();
-            let dispatch: Function = globals
-                .get("__sunrise_dispatch")
+        self.context.with(|ctx| {
+            let _deadline = self.watchdog.arm(self.timeout_ms);
+            let result = self.dispatch_in(&ctx, event_tag, arg1, arg2);
+            promises::run_jobs(&ctx, &self.watchdog);
+            result
+        })
+    }
+
+    fn dispatch_in(
+        &self,
+        ctx: &Ctx<'_>,
+        event_tag: &str,
+        arg1: &str,
+        arg2: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let globals = ctx.globals();
+        let dispatch: Function = globals
+            .get("__sunrise_dispatch")
+            .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+        let val: Value = match arg2 {
+            Some(a2) => dispatch
+                .call((event_tag, arg1, a2))
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+            None => dispatch
+                .call((event_tag, arg1))
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+        };
+        if val.is_undefined() || val.is_null() {
+            Ok(None)
+        } else if let Some(s) = val.as_string() {
+            let text = s
+                .to_string()
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-            let val: Value = match arg2 {
-                Some(a2) => dispatch
-                    .call((event_tag, arg1, a2))
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-                None => dispatch
-                    .call((event_tag, arg1))
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-            };
-            if val.is_undefined() || val.is_null() {
-                Ok(None)
-            } else if let Some(s) = val.as_string() {
-                let text = s
-                    .to_string()
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-                Ok(Some(text))
-            } else if let Some(b) = val.as_bool() {
-                Ok(Some(if b { "true" } else { "false" }.to_owned()))
-            } else {
-                let json = ctx
-                    .json_stringify(val)
-                    .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-                match json {
-                    Some(s) => Ok(Some(
-                        s.to_string()
-                            .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-                    )),
-                    None => Ok(None),
-                }
+            Ok(Some(text))
+        } else if let Some(b) = val.as_bool() {
+            Ok(Some(if b { "true" } else { "false" }.to_owned()))
+        } else {
+            let json = ctx
+                .json_stringify(val)
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
+            match json {
+                Some(s) => Ok(Some(
+                    s.to_string()
+                        .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+                )),
+                None => Ok(None),
             }
-        });
-        self.watchdog.disarm();
-        result
+        }
     }
 }
 
@@ -534,18 +541,19 @@ impl LoadedJsPlugin {
         let Some(_running) = RunningContext::enter(&self.context) else {
             return;
         };
-        self.watchdog.arm(self.timeout_ms);
-        let _ = self.context.with(|ctx| {
+        self.context.with(|ctx| {
+            let _deadline = self.watchdog.arm(self.timeout_ms);
             let globals = ctx.globals();
             if let Ok(stop_fn) = globals.get::<_, Function>("__sunrise_stop_plugin") {
                 let _ = stop_fn.call::<_, ()>(());
             }
+            self.host_state.timers.clear_all();
         });
-        self.watchdog.disarm();
     }
 
     fn retire(self) {
         self.invoke_stop();
+        self.host_state.outgoing.clear();
         self.host_state.cleanup_bridge_registrations();
         *self.plugin_ref_slot.lock() = None;
     }
@@ -580,6 +588,8 @@ pub struct JsHost {
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     virtual_modules: VirtualModuleStore,
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
+    timer_alarm: Arc<timers::TimerAlarm>,
+    messages_out_of_reach: Arc<AtomicBool>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -699,6 +709,8 @@ export const jsxDEV = jsx;
             external_fetch,
             virtual_modules,
             plugins: Mutex::new(FxHashMap::default()),
+            timer_alarm: Arc::default(),
+            messages_out_of_reach: Arc::default(),
         })
     }
 
@@ -726,6 +738,7 @@ export const jsxDEV = jsx;
         loaded.host_state.promote();
         loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
         self.plugins.lock().insert(manifest.id.clone(), loaded);
+        self.ring_timer_alarm();
         Ok(())
     }
 
@@ -769,6 +782,7 @@ export const jsxDEV = jsx;
             return Err(err);
         }
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
+        self.ring_timer_alarm();
         Ok(started.elapsed())
     }
 
@@ -793,8 +807,8 @@ export const jsxDEV = jsx;
         let Some(_running) = RunningContext::enter(&plugin.context) else {
             return Err(RuntimeError::QuickJs(format!("{plugin_id} is already running")));
         };
-        plugin.watchdog.arm(plugin.timeout_ms);
-        let result = plugin.context.with(|ctx| {
+        plugin.context.with(|ctx| {
+            let _deadline = plugin.watchdog.arm(plugin.timeout_ms);
             let val: Value = ctx
                 .eval(script)
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms))?;
@@ -819,9 +833,7 @@ export const jsxDEV = jsx;
                     plugin.timeout_ms,
                 )),
             }
-        });
-        plugin.watchdog.disarm();
-        result
+        })
     }
 
     pub fn dispatch_gateway_event(
@@ -1062,6 +1074,7 @@ export const jsxDEV = jsx;
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
+        let _click = account::ClickPass::new(plugin_id, event);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
@@ -1141,6 +1154,7 @@ export const jsxDEV = jsx;
             let wd = WatchdogState::default();
             let wd_clone = wd.clone();
             rt.set_interrupt_handler(Some(Box::new(move || wd_clone.should_interrupt())));
+            rt.set_host_promise_rejection_tracker(Some(Box::new(promises::track_rejection)));
             let ctx = Context::full(&rt).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
             (Some(rt), ctx, wd, mem_limit)
         };
@@ -1154,11 +1168,14 @@ export const jsxDEV = jsx;
             self.rpc.clone(),
             self.external_fetch.clone(),
             true,
+            timers::PluginTimers::new(self.timer_alarm.clone()),
+            promises::PluginPromises::new(self.timer_alarm.clone()),
+            outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
         ));
-        let timeout_ms = self.config.watchdog_timeout_ms;
+        let timeout_ms = self.config.load_timeout_ms;
 
-        watchdog.arm(timeout_ms);
-        let init_result = context.with(|ctx| -> Result<(), RuntimeError> {
+        context.with(|ctx| -> Result<(), RuntimeError> {
+            let _deadline = watchdog.arm(timeout_ms);
             install_host_globals(&ctx, host_state.clone())?;
             install_bootstrap_js(&ctx, &watchdog, memory_limit, timeout_ms)?;
 
@@ -1205,10 +1222,9 @@ export const jsxDEV = jsx;
             start_fn
                 .call::<_, ()>(())
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
+            promises::run_jobs(&ctx, &watchdog);
             Ok(())
-        });
-        watchdog.disarm();
-        init_result?;
+        })?;
 
         Ok(LoadedJsPlugin {
             manifest: manifest.clone(),
@@ -1218,7 +1234,7 @@ export const jsxDEV = jsx;
             watchdog,
             host_state,
             memory_limit,
-            timeout_ms,
+            timeout_ms: self.config.watchdog_timeout_ms,
             plugin_ref_slot: Arc::new(Mutex::new(None)),
             last_error: None,
             reload_count: 0,
@@ -1413,7 +1429,13 @@ globalThis.__sunrise_start_plugin = function() {
         commands: __sunrise_host.commands,
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
+        account: __sunrise_host.account,
+        media: __sunrise_host.media,
+        messages: __sunrise_host.messages,
+        timers: __sunrise_host.timers,
+        voice: __sunrise_host.voice,
         rpc: __sunrise_host.rpc,
+        media: __sunrise_host.media,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
         fetch: __sunrise_host.fetch,
@@ -1508,6 +1530,11 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         if (ps && typeof ps.onSettingChange === "function") { ps.onSettingChange(a, parsedVal); }
         return null;
     }
+    if (tag === "shows_activity") {
+        var la = globalThis.__sunrise_activity_listeners;
+        for (var id in la) la[id](JSON.parse(a));
+        return null;
+    }
     return null;
 };
 "#;
@@ -1538,33 +1565,9 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
 
-    {
-        let st = state.clone();
-        let f = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, url: String, options: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<String> {
-                let opts = opt_null_string(options)?;
-                st.broker
-                    .check_network_url(&url)
-                    .map_err(|e| throw_js(&ctx, e))?;
-                match &st.external_fetch {
-                    Some(handler) => handler
-                        .fetch(&st.plugin_id, &url, opts.as_deref())
-                        .map_err(|e| throw_js(&ctx, e)),
-                    None => Err(throw_js(
-                        &ctx,
-                        RuntimeError::Plugin {
-                            plugin_id: st.plugin_id.clone(),
-                            message: "external fetch transport unavailable".to_owned(),
-                        },
-                    )),
-                }
-            },
-        )
+    promises::prepare(ctx)
+        .and_then(|()| fetch::add_to(ctx, &host, state.clone()))
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
-        host.set("fetch", f)
-            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
-    }
 
     let gateway = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     {
@@ -1735,6 +1738,8 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
         host.set("guiCloseModal", close_fn)
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
+    decorate::add_to(ctx, &gui, state.clone())?;
+    title_bar::add_to(ctx, &gui, state.clone())?;
     host.set("gui", gui)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
@@ -1761,6 +1766,20 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     let chat = build_chat_object(ctx, state.clone())?;
     host.set("chat", chat)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let messages = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    outgoing::add_to(ctx, &messages, state.clone())?;
+    loaded::add_to(ctx, &messages, state.clone())?;
+    for (name, part) in [
+        ("account", account::build(ctx, state.clone())?),
+        ("media", media::build(ctx, state.clone())?),
+        ("messages", messages),
+        ("timers", timers::build(ctx, state.clone())?),
+        ("voice", voice::build(ctx, state.clone())?),
+    ] {
+        host.set(name, part)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
 
     let rpc = build_rpc_object(ctx, state.clone())?;
     host.set("rpc", rpc)
@@ -1856,7 +1875,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_user(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1875,7 +1894,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_guild(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1894,7 +1913,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_channel(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1916,7 +1935,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     let u = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                     st.bridge
                         .get_member(g, u)
-                        .map(|v| serde_json::to_string(&v))
+                        .map(|v| to_exact_json(&v))
                         .transpose()
                         .map_err(|e| throw_js(&ctx, e.into()))
                 },
@@ -1936,7 +1955,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_message(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1955,9 +1974,30 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_voice_state(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "currentCall",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.currentCall")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                Ok(st.bridge.current_call().map(|call| {
+                    serde_json::json!({
+                        "channel_id": call.channel_id.to_string(),
+                        "guild_id": call.guild_id.map(|id| id.to_string()),
+                        "since_ms": call.since_ms,
+                    })
+                    .to_string()
+                }))
             })
             .map_err(make_err)?,
         )
@@ -1974,7 +2014,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_presence(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -1990,7 +2030,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 st.broker
                     .require(PluginPermission::STORE_READ, "store.getRelationships")
                     .map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_relationships())
+                to_exact_json(&st.bridge.get_relationships())
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
@@ -2021,7 +2061,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getMessageEdits")
                     .map_err(|e| throw_js(&ctx, e))?;
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_message_edits(sf))
+                to_exact_json(&st.bridge.get_message_edits(sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
@@ -2039,7 +2079,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .get_read_state(sf)
-                    .map(|v| serde_json::to_string(&v))
+                    .map(|v| to_exact_json(&v))
                     .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
@@ -2056,13 +2096,14 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getTyping")
                     .map_err(|e| throw_js(&ctx, e))?;
                 let sf = parse_snowflake(&channel_id).map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.get_typing(sf))
+                to_exact_json(&st.bridge.get_typing(sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
         )
         .map_err(make_err)?;
 
+    presences::add_to(ctx, &store, state.clone())?;
     let st = state;
     store
         .set(
@@ -2071,7 +2112,7 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                 st.broker
                     .require(PluginPermission::STORE_READ, "store.stats")
                     .map_err(|e| throw_js(&ctx, e))?;
-                serde_json::to_string(&st.bridge.stats()).map_err(|e| throw_js(&ctx, e.into()))
+                to_exact_json(&st.bridge.stats()).map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
         )
@@ -3186,6 +3227,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
+                let _ = st.bridge.clear_plugin_title_bar_buttons(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_modals(&st.plugin_id);

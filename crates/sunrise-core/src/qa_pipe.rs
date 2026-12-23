@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use sunrise_abi::BootPhase;
+use sunrise_gpui::avatar_dots::{avatar_counts, avatars_of_strangers, can_replace_dots};
 use sunrise_gpui::animations::request_animation_frame_pace;
 use sunrise_gpui::assets::asset_intercept_hits;
+use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
 use sunrise_gpui::chatbar::{
     chatbar_click_count, chatbar_splice_count, hovered_chatbar_button_id,
     is_any_chatbar_button_hovered, is_chatbar_animation_active, last_spliced_chatbar_angle_deg,
@@ -14,7 +16,9 @@ use sunrise_gpui::chatbar::{
     last_spliced_chatbar_pill_alpha, set_chatbar_hovered_button, trigger_chatbar_button_click,
 };
 use sunrise_gpui::dcomp::set_root_fallback_count;
+use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::drawer::DrawerCommand;
+use sunrise_gpui::node_tree::{can_draw_on_nodes, node_cost};
 use sunrise_gpui::interaction::set_hovered_element;
 use sunrise_gpui::live_overlay::query_hwnd_metrics;
 use sunrise_gpui::native_settings::{
@@ -34,12 +38,14 @@ use sunrise_gpui::prepaint::{
     is_stateful_div_paint_hook_installed, list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
     prepaint_recorded_hits,
 };
+use sunrise_gpui::read_all::{ReadMode, mark_read};
 use sunrise_gpui::scope_tree::is_seam3_active;
 use sunrise_gpui::settings_nav::{settings_sidebar_click_count, settings_sidebar_splice_count};
 use sunrise_gpui::slash_commands::{
     are_option_fields_installed, held_messages, hold_messages, is_command_list_hook_installed,
-    is_holding_messages, is_slash_commands_hook_installed, submit_count,
+    TypedCommand, is_holding_messages, is_slash_commands_hook_installed, last_plan, submit_count,
 };
+use sunrise_gpui::title_bar_buttons::{title_bar_buttons, title_bar_clicks};
 use sunrise_gpui::wndproc::{
     is_chatbar_anim_timer_running, post_ui_thread_task, request_chatbar_anim_timer_start,
     request_overlay_redraw, subclassed_hwnd,
@@ -71,6 +77,7 @@ use windows::core::PCWSTR;
 
 use crate::hooks_bridge::BootStateHandle;
 use crate::session::SunriseCoreSession;
+use crate::ui_worker::UiJob;
 
 pub const QA_CONTROL_PIPE_NAME: &str = r"\\.\pipe\sunrise-qa-control";
 
@@ -79,6 +86,7 @@ const PIPE_BUF_SIZE: u32 = 65536;
 const MAX_REQUEST_BYTES: usize = 65536;
 /// How long a request waits for the click it made to take effect.
 const UI_JOB_TIMEOUT: Duration = Duration::from_secs(5);
+const COUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize)]
 struct QaRequest {
@@ -308,6 +316,8 @@ pub fn dispatch_qa_command(
             QaResponse::ok(build_slash_commands_status(session))
         }
         "slash-commands" => QaResponse::ok(build_slash_commands_status(session)),
+        "run-command" => handle_run_command(session, &req),
+        "count-unread" => handle_count_unread(session),
         "toggle-drawer" => handle_toggle_drawer(session, req.open),
         "toggle-picker" => handle_toggle_picker(session, req.active),
         "close-overlay" => {
@@ -358,6 +368,17 @@ pub fn dispatch_qa_command(
     serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"ok":false,"error":"encode failed"}"#.to_owned())
 }
 
+fn build_outgoing_status(session: &SunriseCoreSession) -> Value {
+    let (listeners, asked) = session.message_listeners();
+    json!({
+        "reaches_messages": is_slash_commands_hook_installed(),
+        "reaches_edits": is_chat_edits_hook_installed(),
+        "listeners": listeners,
+        "asked": asked,
+        "last_plan": last_plan(),
+    })
+}
+
 fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
     let commands = session.runtime().list_commands();
     json!({
@@ -368,6 +389,7 @@ fn build_slash_commands_status(session: &SunriseCoreSession) -> Value {
         "submit_count": submit_count(),
         "is_holding": is_holding_messages(),
         "held": held_messages(),
+        "outgoing": build_outgoing_status(session),
         "notices": session.bridge().notices().into_iter().map(|n| n.message).collect::<Vec<_>>(),
     })
 }
@@ -427,6 +449,7 @@ fn build_status_response(
     data.insert("boot_phase".to_owned(), json!(boot_phase));
     data.insert("silent_typing".to_owned(), json!(typing_dropped));
     data.insert("typing_endpoint_dropped".to_owned(), json!(typing_dropped));
+    data.insert("outgoing".to_owned(), build_outgoing_status(session));
     data.insert("typing_drop_fast_path".to_owned(), json!(is_typing_drop_fast_path_active()));
     data.insert("endpoint_rules_count".to_owned(), json!(endpoint_rules_count));
     data.insert("sunrise_page_active".to_owned(), json!(is_sunrise_settings_page_active()));
@@ -449,6 +472,46 @@ fn build_status_response(
     data.insert("native_action_clicks".to_owned(), json!(native_settings_action_clicks()));
     data.insert("native_nav_unstick_count".to_owned(), json!(native_nav_unstick_count()));
     data.insert("gpui_app_refresh_count".to_owned(), json!(gpui_app_refresh_count()));
+    let ((nodes, ns_per_node), (drawings, ns_per_drawing)) =
+        (node_cost(), global_decorations().cost());
+    let decorators: Vec<Value> = global_decorations()
+        .overview()
+        .into_iter()
+        .map(|(plugin_id, prefix, seen, drawn)| {
+            json!({ "plugin_id": plugin_id, "prefix": prefix, "seen": seen, "drawn": drawn })
+        })
+        .collect();
+    data.insert(
+        "drawing_on_nodes".to_owned(),
+        json!({
+            "can_draw": can_draw_on_nodes(),
+            "nodes": nodes,
+            "ns_per_node": ns_per_node,
+            "drawings": drawings,
+            "ns_per_drawing": ns_per_drawing,
+            "decorators": decorators,
+        }),
+    );
+    let counts: Vec<Value> = avatar_counts()
+        .into_iter()
+        .map(|count| {
+            json!({
+                "function": count.function,
+                "avatars": count.avatars,
+                "with_a_dot": count.dots,
+                "person_known": count.people,
+                "drawn": count.drawn,
+            })
+        })
+        .collect();
+    data.insert(
+        "avatar_dots".to_owned(),
+        json!({
+            "can_replace": can_replace_dots(),
+            "counts": counts,
+            "person_unknown": avatars_of_strangers(),
+        }),
+    );
     data.insert("chatbar_splices".to_owned(), json!(chatbar_splice_count()));
     data.insert("chatbar_clicks".to_owned(), json!(chatbar_click_count()));
     data.insert("chatbar_hovered".to_owned(), json!(is_any_chatbar_button_hovered()));
@@ -476,6 +539,10 @@ fn build_status_response(
     data.insert("installed_marketplace_ids".to_owned(), json!(installed_marketplace_ids));
     data.insert("marketplace_status".to_owned(), json!(session.marketplace_status()));
     data.insert("chatbar_buttons".to_owned(), json!(chatbar_buttons));
+    data.insert("title_bar_buttons".to_owned(), json!(title_bar_buttons()));
+    let [mouse_downs, listener_calls, sent] = title_bar_clicks();
+    let clicks = json!({ "mouse_downs": mouse_downs, "listener_calls": listener_calls, "sent": sent });
+    data.insert("title_bar_clicks".to_owned(), clicks);
     QaResponse::ok(Value::Object(data))
 }
 
@@ -823,6 +890,46 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
     QaResponse::ok(json!({
         "silent_typing": should_drop_endpoint("POST", "/channels/0/typing"),
         "typing_suppressed_count": suppressed_endpoint_count()
+    }))
+}
+
+fn handle_run_command(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
+    let text = req.query.as_deref().unwrap_or_default();
+    let Some(command) = session.runtime().find_command(text) else {
+        return QaResponse::err("run-command needs a plugin's command as query, like /ml-clear");
+    };
+    let channel_id = req.id.as_deref().and_then(|id| id.parse().ok()).unwrap_or_default();
+    let seen = session.bridge().notices().len();
+    session.queue_ui_job(UiJob::RunCommand(TypedCommand::new(text, channel_id)));
+    if !session.wait_for_ui_jobs(UI_JOB_TIMEOUT) {
+        return QaResponse::err("the command is not done yet");
+    }
+    let notices = session.bridge().notices().into_iter().skip(seen);
+    QaResponse::ok(json!({
+        "command": command.name,
+        "notices": notices.map(|notice| notice.message).collect::<Vec<_>>()
+    }))
+}
+
+fn handle_count_unread(session: &SunriseCoreSession) -> QaResponse {
+    let targets = session.bridge().read_targets(true, true);
+    let (servers, dms) = (targets.servers.len(), targets.dms.len());
+    let muted = servers - session.bridge().read_targets(false, false).servers.len();
+    let (tell, told) = std::sync::mpsc::channel();
+    let is_running = mark_read(targets, ReadMode::Count, move |marked| {
+        let _ = tell.send(marked);
+    });
+    if !is_running {
+        return QaResponse::err("this version of Discord cannot mark everything as read");
+    }
+    let Ok(Some(unread)) = told.recv_timeout(COUNT_TIMEOUT) else {
+        return QaResponse::err("Discord is busy, or it is not clear which account this is for");
+    };
+    QaResponse::ok(json!({
+        "servers": servers,
+        "muted_servers": muted,
+        "unread_servers": unread.servers,
+        "possibly_unread_dms": dms
     }))
 }
 

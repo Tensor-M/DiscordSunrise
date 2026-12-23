@@ -127,12 +127,18 @@ function normalizeStyle(input) {
     out.overflow = input.overflow;
   if (input.cursor !== undefined)
     out.cursor = input.cursor;
+  if (input.showOnHover !== undefined)
+    out.show_on_hover = input.showOnHover;
   if (input.hover !== undefined)
     out.hover = normalizeStyle(input.hover);
   if (input.focus !== undefined)
     out.focus = normalizeStyle(input.focus);
   if (input.motion !== undefined)
     out.motion = input.motion;
+  if (input.hideBelow !== undefined)
+    out.hide_below = input.hideBelow;
+  if (input.hoverMotion !== undefined)
+    out.hover_motion = input.hoverMotion;
   return out;
 }
 function collectClasses(props) {
@@ -194,6 +200,16 @@ function normalizeOptions(opts) {
   if (!opts)
     return [];
   return opts.map((entry) => Array.isArray(entry) ? entry : [entry.value, entry.label]);
+}
+function clockSpec(props) {
+  const finite = (value, fallback) => typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return {
+    from_ms: finite(props.from, 0),
+    to_ms: typeof props.to === "number" && Number.isFinite(props.to) ? props.to : null,
+    at_ms: finite(props.at, Date.now()),
+    rate: finite(props.rate, 1),
+    running: props.running ?? true
+  };
 }
 var Fragment = Symbol.for("sunrise.fragment");
 var ui = {
@@ -347,6 +363,32 @@ var ui = {
       tooltip: props.tooltip,
       style: { motion: "Spinner", ...props.style },
       classes: ["sunrise-spinner", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  clock(props) {
+    return makeNode({ Clock: clockSpec(props) }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      style: props.style,
+      classes: ["sunrise-clock", ...props.classes ?? []],
+      className: props.className
+    });
+  },
+  timeBar(props) {
+    const clock = clockSpec(props);
+    const { onSeek } = props;
+    return makeNode({ TimeBar: { clock, length_ms: props.length ?? Math.max(clock.from_ms, clock.to_ms ?? 0) } }, {
+      id: props.id,
+      key: props.key,
+      tooltip: props.tooltip,
+      style: props.style,
+      onChange: typeof onSeek === "function" ? (event) => {
+        if (typeof event === "object" && "Slider" in event)
+          onSeek(event.Slider);
+      } : onSeek,
+      classes: ["sunrise-time-bar", ...props.classes ?? []],
       className: props.className
     });
   },
@@ -537,6 +579,222 @@ function flattenTree(rootNode, startId = 1) {
   return { root, nodes, handlers };
 }
 
+function createAccount(raw, listen) {
+  return {
+    getShowActivity: () => raw().getShowActivity() ?? null,
+    setShowActivity: (on) => raw().setShowActivity(on),
+    onShowActivityChange(listener) {
+      const id = raw().onShowActivityChange(listener);
+      return () => raw().offShowActivityChange(id);
+    },
+    markAllRead({ dms = true, mutedServers = true }, done) {
+      const handlerId = listen((event) => {
+        if (typeof event === "object" && "Input" in event)
+          done?.(JSON.parse(event.Input));
+      });
+      raw().markAllRead(dms, mutedServers, handlerId);
+    }
+  };
+}
+
+var STATUS_DOT = "avatar-status-";
+function createDecorate(host) {
+  const client = {
+    replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
+    canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
+    decorate(prefix, draw, options) {
+      const handlerId = allocateHandlerId();
+      const drawOne = (id) => {
+        try {
+          const drawing = draw(id);
+          const { tree = null, style = null } = drawing && "tag" in drawing ? { tree: drawing } : drawing ?? {};
+          const { root, nodes } = host.flatten(tree);
+          return {
+            id,
+            ...root === null ? {} : { root, nodes },
+            ...style === null ? {} : { style: normalizeStyle(style) }
+          };
+        } catch (error) {
+          host.logError(`could not draw on ${prefix}*: ${error}`);
+          return { id };
+        }
+      };
+      host.onEvent(handlerId, (event) => {
+        if (typeof event !== "object" || !("Submit" in event))
+          return;
+        const ids = JSON.parse(event.Submit);
+        host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+      });
+      host.raw().addDecorator(prefix, handlerId, options?.beside);
+      return {
+        refresh(id) {
+          const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
+          host.raw().refreshDecorations(handlerId, ids);
+        },
+        stop: () => host.raw().removeDecorator(handlerId)
+      };
+    }
+  };
+  return client;
+}
+
+function createLoaded(raw) {
+  return {
+    loaded: (channelId) => JSON.parse(raw().loaded(channelId)),
+    get: (id) => JSON.parse(raw().get(id) ?? "null"),
+    keep: (id) => raw().keep(id),
+    forget: (id) => raw().forget(id),
+    onLoaded(handler) {
+      const host = raw();
+      const id = host.onLoaded((messagesJson) => handler(JSON.parse(messagesJson)));
+      return () => host.offLoaded(id);
+    }
+  };
+}
+
+var REPEAT_MODES = ["off", "one", "all"];
+function createMedia(raw) {
+  const current = (app) => {
+    const json = raw().current(app);
+    return json ? JSON.parse(json) : null;
+  };
+  const control = (command) => (app) => raw().control(app, command);
+  return {
+    current,
+    onChange(app, run) {
+      const id = raw().watch(app, () => {
+        run(current(app));
+        raw().heard(id);
+      });
+      return () => raw().unwatch(id);
+    },
+    play: control("play"),
+    pause: control("pause"),
+    next: control("next"),
+    previous: control("previous"),
+    seek: (app, ms) => raw().control(app, "seek", ms),
+    setShuffle: (app, on) => raw().control(app, "shuffle", on ? 1 : 0),
+    setRepeat: (app, mode) => raw().control(app, "repeat", REPEAT_MODES.indexOf(mode)),
+    setVolume: (app, volume) => raw().control(app, "volume", volume),
+    open: control("open")
+  };
+}
+
+function createOutgoing(raw) {
+  return {
+    onSend(handler) {
+      const id = raw().onSend((messageJson) => {
+        const message = JSON.parse(messageJson);
+        const toRaw = (answer2) => answer2 === null ? false : answer2 ? answer2.content : null;
+        const answer = handler(message);
+        return answer instanceof Promise ? answer.then(toRaw) : toRaw(answer);
+      });
+      return () => raw().offSend(id);
+    }
+  };
+}
+
+var COLLECT_MS = 100;
+function createPresences(host) {
+  return {
+    listPresences: (userIds) => JSON.parse(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))),
+    onPresences(run) {
+      const handlerId = allocateHandlerId();
+      let isWatching = true;
+      const take = () => {
+        const userIds = isWatching ? host.raw().takeChangedPresences(handlerId) : [];
+        if (userIds.length > 0)
+          run(userIds);
+      };
+      host.onEvent(handlerId, () => host.after(COLLECT_MS, take));
+      host.raw().watchPresences(handlerId);
+      return () => {
+        isWatching = false;
+        host.raw().unwatchPresences(handlerId);
+      };
+    }
+  };
+}
+
+function createTimers(raw) {
+  const start = (kind, ms, run) => {
+    const id = raw()[kind](ms, run);
+    return () => raw().clear(id);
+  };
+  return {
+    every: (ms, run) => start("every", ms, run),
+    after: (ms, run) => start("after", ms, run)
+  };
+}
+
+function createTitleBar(raw, tools) {
+  const mounted = new Map;
+  const apply = (button, opts) => {
+    if (opts.tooltip !== undefined)
+      button.tooltip = opts.tooltip;
+    if (opts.active !== undefined)
+      button.active = opts.active;
+    if (opts.danger !== undefined)
+      button.danger = opts.danger;
+    if (opts.onClick !== undefined)
+      button.handler_id = tools.bindClick(opts.onClick);
+    if (opts.onClickOutside !== undefined) {
+      button.outside_handler_id = opts.onClickOutside && tools.bindClick(opts.onClickOutside);
+    }
+    tools.setIcon(opts.icon, false, button);
+    tools.setIcon(opts.activeIcon, true, button);
+    mounted.set(button.button_id, button);
+    raw()?.addTitleBarButton(JSON.stringify(button));
+  };
+  const unmount = (buttonId) => {
+    mounted.delete(buttonId);
+    raw()?.removeTitleBarButton(buttonId);
+  };
+  return {
+    mountTitleBarButton(opts) {
+      const button = {
+        button_id: opts.id,
+        plugin_id: tools.pluginId(),
+        tooltip: opts.tooltip,
+        icon_id: 0,
+        active_icon_id: null,
+        svg_asset_path: null,
+        active_svg_asset_path: null,
+        active: false,
+        danger: false,
+        handler_id: 0,
+        outside_handler_id: null
+      };
+      apply(button, opts);
+      return () => unmount(opts.id);
+    },
+    updateTitleBarButton(opts) {
+      const button = mounted.get(opts.id);
+      if (button)
+        apply({ ...button }, opts);
+    },
+    unmountTitleBarButton: unmount
+  };
+}
+
+function createVoice(raw) {
+  let raises = 0;
+  return {
+    getVolume: (userId, options) => raw().getVolume(userId, options?.stream ?? false) ?? null,
+    setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
+    raiseLimit({ max, saved, onChange }) {
+      raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
+        onChange?.(JSON.parse(raw().boosts()));
+      });
+      const raise = ++raises;
+      return () => {
+        if (raise === raises)
+          raw().restoreLimit();
+      };
+    }
+  };
+}
+
 var hostOverride = null;
 function getRawHost() {
   if (hostOverride)
@@ -652,12 +910,18 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     }
   };
   const store = {
-    currentUserId: () => resolveHost().store.currentUserId(),
+    ...createPresences({
+      raw: () => resolveHost().store,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      after: (ms, run) => void resolveHost().timers.after(ms, run)
+    }),
+    currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull(resolveHost().store.getGuild(toSnowflake(id))),
     getChannel: (id) => parseJsonOrNull(resolveHost().store.getChannel(toSnowflake(id))),
     getMember: (guildId, userId) => parseJsonOrNull(resolveHost().store.getMember(toSnowflake(guildId), toSnowflake(userId))),
     getMessage: (id) => parseJsonOrNull(resolveHost().store.getMessage(toSnowflake(id))),
+    currentCall: () => parseJsonOrNull(resolveHost().store.currentCall()),
     getVoiceState: (userId) => parseJsonOrNull(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull(resolveHost().store.getRelationships()) ?? [],
@@ -812,6 +1076,17 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     }
   };
   const gui = {
+    ...createTitleBar(() => resolveHost().gui, {
+      pluginId: pluginIdOf,
+      bindClick: (onClick) => bindClick(resolveHost(), onClick),
+      setIcon: applyIconRef
+    }),
+    ...createDecorate({
+      raw: () => resolveHost().gui,
+      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+      flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+      logError: (message) => resolveHost().log("error", message)
+    }),
     prepend(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("prepend", ruleId);
@@ -1024,7 +1299,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     bytesUsed: () => resolveHost().storage.bytesUsed()
   };
   const secrets = {
-    get: (key) => resolveHost().secrets.get(key),
+    get: (key) => resolveHost().secrets.get(key) ?? null,
     set: (key, value) => resolveHost().secrets.set(key, value),
     delete: (key) => resolveHost().secrets.delete(key)
   };
@@ -1106,10 +1381,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
-    fetch: (url, options) => {
-      const raw = resolveHost().fetch(url, options ? JSON.stringify(options) : undefined);
-      return parseJsonOrNull(raw);
-    },
+    fetch: async (url, options) => JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)),
     gateway,
     rest,
     net,
@@ -1123,6 +1395,14 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     commands,
     keybinds,
     chat,
+    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
+    media: createMedia(() => resolveHost().media),
+    messages: {
+      ...createOutgoing(() => resolveHost().messages),
+      ...createLoaded(() => resolveHost().messages)
+    },
+    timers: createTimers(() => resolveHost().timers),
+    voice: createVoice(() => resolveHost().voice),
     rpc,
     notices,
     registerSettingsSchema(defs) {
@@ -1348,6 +1628,9 @@ function definePlugin(def) {
 }
 
 var guiFacade = {
+  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
+  replaceStatusDots: (draw) => createSunriseClient().gui.replaceStatusDots(draw),
+  canReplaceStatusDots: () => createSunriseClient().gui.canReplaceStatusDots(),
   prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
   replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
@@ -1362,6 +1645,9 @@ var guiFacade = {
   mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
   updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
   unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
   addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
   openModal: (opts) => createSunriseClient().gui.openModal(opts),

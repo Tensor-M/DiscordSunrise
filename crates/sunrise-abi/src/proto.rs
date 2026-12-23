@@ -27,6 +27,10 @@ pub struct GatewayEvent {
     pub synthetic: bool,
 }
 
+pub fn is_login_event(name: &str) -> bool {
+    name.eq_ignore_ascii_case("READY") || name.eq_ignore_ascii_case("READY_SUPPLEMENTAL")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntheticReplayRequest {
     pub event_name: String,

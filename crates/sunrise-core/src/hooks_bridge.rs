@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sunrise_abi::{
+    DISCORD_MAX_VOLUME, RVA_VOLUME_MAX_DRAG, RVA_VOLUME_MAX_FILL, RVA_VOLUME_MAX_KEYS,
+    RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
+};
+use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
@@ -22,7 +26,10 @@ use sunrise_abi::{
     RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
-    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON,
+    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    RVA_PROFILE_NAME_OTHER,
+    RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
@@ -30,6 +37,12 @@ use sunrise_abi::{
 };
 use sunrise_gpui::assets::{
     composite_asset_load_hook_target, install_composite_asset_load_orig_ptr,
+};
+use sunrise_gpui::avatar_dots::{
+    gpui_avatar_hook_target, install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr,
+    install_node_avatar_orig_ptr, install_panel_avatar_orig_ptr, install_person_picture,
+    install_profile_avatar_orig_ptr, native_avatar_hook_target, node_avatar_hook_target,
+    panel_avatar_hook_target, profile_avatar_hook_targets,
 };
 use sunrise_gpui::chatbar::{
     composer_apps_hook_target, composer_gift_hook_target, install_composer_apps_orig_ptr,
@@ -65,10 +78,24 @@ use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
+use sunrise_gpui::chat_edits::{
+    install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
+    save_edit_hook_target, set_chat_edits_hooked,
+};
 use sunrise_gpui::chat_reply::{
     edit_last_hook_target, escape_channels_hook_target, install_edit_last_orig_ptr,
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
 };
+use sunrise_gpui::share_activity::{
+    account_is_loading, apply_user_settings_hook_target, install_apply_user_settings_orig_ptr,
+    install_set_user_setting_orig_ptr, set_user_setting_hook_target,
+};
+use sunrise_gpui::node_tree::{
+    install_node_render_orig_ptr, install_node_render_plain_orig_ptr,
+    install_profile_name_orig_ptr, node_render_hook_target, node_render_plain_hook_target,
+    profile_name_hook_targets,
+};
+use sunrise_gpui::voice_volume::{set_slider_max, volume_hooks};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
     command_by_id_hook_target, command_list_hook_target, command_selected_hook_target,
@@ -89,10 +116,10 @@ use sunrise_gpui::wndproc::{
 use sunrise_hooks::{
     ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
-    ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
+    ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer, update::get_update_source,
+    set_gateway_interceptor, set_http_poll_observer,
 };
 
 use crate::error::CoreError;
@@ -363,12 +390,19 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
+
+    fn read_login(&self, name: &str, json: &str) {
+        self.session.read_login_event(name, json);
+        account_is_loading();
+    }
 }
 
 pub struct ActiveHooksBundle {
     pub http_polls: Option<HttpPollHooks>,
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
+    pub gateway_login_detours: Vec<InlineDetour>,
+    pub cached_server_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
     pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
@@ -376,14 +410,23 @@ pub struct ActiveHooksBundle {
     pub native_settings_detours: Vec<InlineDetour>,
     pub div_request_layout_detour: Option<InlineDetour>,
     pub div_layout_core_detour: Option<InlineDetour>,
+    pub node_render_detour: Option<InlineDetour>,
+    pub node_render_plain_detour: Option<InlineDetour>,
+    pub profile_name_detours: [Option<InlineDetour>; 2],
+    pub avatar_detours: Vec<InlineDetour>,
     pub div_prepaint_detour: Option<InlineDetour>,
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
     pub composer_apps_detour: Option<InlineDetour>,
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
-    pub command_option_detours: Vec<InlineDetour>,
+    pub loaded_message_detour: Option<InlineDetour>,
+    pub kept_message_detours: Vec<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
+    pub user_setting_detours: Vec<InlineDetour>,
+    pub volume_detours: Vec<InlineDetour>,
+    pub chat_edit_detours: Vec<InlineDetour>,
+    pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
     pub seam1_detours: Vec<InlineDetour>,
@@ -405,6 +448,8 @@ impl Default for ActiveHooksBundle {
             http_polls: None,
             http_typing_poll: None,
             gateway_single: None,
+            gateway_login_detours: Vec::new(),
+            cached_server_detours: Vec::new(),
             gateway_fallback: None,
             leyline_menu_detour: None,
             asset_source_detour: None,
@@ -412,14 +457,23 @@ impl Default for ActiveHooksBundle {
             native_settings_detours: Vec::new(),
             div_request_layout_detour: None,
             div_layout_core_detour: None,
+            node_render_detour: None,
+            node_render_plain_detour: None,
+            profile_name_detours: [None, None],
+            avatar_detours: Vec::new(),
             div_prepaint_detour: None,
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
             composer_apps_detour: None,
             chat_command_detours: Vec::new(),
             command_list_detour: None,
-            command_option_detours: Vec::new(),
+            loaded_message_detour: None,
+            kept_message_detours: Vec::new(),
             chat_reply_detours: Vec::new(),
+            user_setting_detours: Vec::new(),
+            volume_detours: Vec::new(),
+            chat_edit_detours: Vec::new(),
+            command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
             seam1_detours: Vec::new(),
@@ -1253,8 +1307,145 @@ impl ActiveHooksBundle {
                 .extend([edit_last, escape, scroll].into_iter().flatten());
         }
 
+        if caps.contains(SunriseCaps::LOADED_MESSAGES)
+            && !is_hook_quarantined(quarantined, "message_from_json")
+        {
+            self.loaded_message_detour =
+                locators.rva(sunrise_abi::RVA_MESSAGE_FROM_JSON).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        sunrise_hooks::message_from_json_hook_target(),
+                        73,
+                        "message_from_json",
+                        boot_state,
+                        sunrise_hooks::install_message_from_json_orig,
+                    )
+                });
+            if self.loaded_message_detour.is_some() {
+                self.keep_messages(session, module_base, locators, boot_state, quarantined);
+            }
+        }
+
+        if caps.contains(SunriseCaps::SHOW_ACTIVITY)
+            && !is_hook_quarantined(quarantined, "set_user_setting")
+            && !is_hook_quarantined(quarantined, "apply_user_settings")
+        {
+            let set = locators.rva(sunrise_abi::RVA_SET_USER_SETTING).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    set_user_setting_hook_target() as usize,
+                    84,
+                    "set_user_setting",
+                    boot_state,
+                    |tramp| install_set_user_setting_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let apply = locators.rva(sunrise_abi::RVA_APPLY_USER_SETTINGS).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    apply_user_settings_hook_target() as usize,
+                    64,
+                    "apply_user_settings",
+                    boot_state,
+                    |tramp| install_apply_user_settings_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.user_setting_detours.extend([set, apply].into_iter().flatten());
+        }
+
+        if caps.contains(SunriseCaps::NODE_RENDER)
+            && self.div_layout_core_detour.is_some()
+            && !is_hook_quarantined(quarantined, "node_render")
+            && !is_hook_quarantined(quarantined, "node_render_plain")
+        {
+            self.node_render_plain_detour = locators.rva(RVA_NODE_RENDER_PLAIN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    node_render_plain_hook_target() as usize,
+                    82,
+                    "node_render_plain",
+                    boot_state,
+                    |tramp| install_node_render_plain_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.node_render_detour = locators.rva(RVA_NODE_RENDER).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    node_render_hook_target() as usize,
+                    83,
+                    "node_render",
+                    boot_state,
+                    |tramp| install_node_render_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let profile_names = [
+                (RVA_PROFILE_NAME, 85, "profile_name"),
+                (RVA_PROFILE_NAME_OTHER, 86, "profile_name_other"),
+            ];
+            for (which, (key, hook_id, name)) in profile_names.into_iter().enumerate() {
+                if self.node_render_detour.is_none() || is_hook_quarantined(quarantined, name) {
+                    continue;
+                }
+                self.profile_name_detours[which] = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        profile_name_hook_targets()[which] as usize,
+                        hook_id,
+                        name,
+                        boot_state,
+                        |tramp| install_profile_name_orig_ptr(which, tramp as *mut c_void),
+                    )
+                });
+            }
+            self.avatar_detours =
+                install_avatar_hooks(module_base, locators, quarantined, boot_state);
+        }
+
+        if caps.contains(SunriseCaps::VOICE_VOLUME)
+            && !volume_hooks()
+                .iter()
+                .any(|hook| is_hook_quarantined(quarantined, hook.name))
+        {
+            self.volume_detours = install_volume_hooks(module_base, locators, boot_state);
+        }
+
+        if caps.contains(SunriseCaps::CHAT_EDITS)
+            && !is_hook_quarantined(quarantined, "plan_edit")
+            && !is_hook_quarantined(quarantined, "save_edit")
+        {
+            let plan = locators.rva(RVA_EDIT_PLAN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    plan_edit_hook_target() as usize,
+                    58,
+                    "plan_edit",
+                    boot_state,
+                    |tramp| install_plan_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let save = locators.rva(RVA_EDIT_SAVE).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    save_edit_hook_target() as usize,
+                    81,
+                    "save_edit",
+                    boot_state,
+                    |tramp| install_save_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            set_chat_edits_hooked(plan.is_some() && save.is_some());
+            self.chat_edit_detours.extend([plan, save].into_iter().flatten());
+        }
+
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
-            && get_update_source().is_some()
             && !is_hook_quarantined(quarantined, "title_bar")
             && !is_hook_quarantined(quarantined, "title_bar_button")
         {
@@ -1323,6 +1514,68 @@ impl ActiveHooksBundle {
             }
         }
 
+        if caps.contains(SunriseCaps::GATEWAY_LOGIN)
+            && !is_hook_quarantined(quarantined, "gateway_login")
+        {
+            use sunrise_hooks::gateway_login as login;
+            let mut install = |key: &str, id: u32, target: usize, set_orig: fn(usize)| {
+                let detour = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        target,
+                        id,
+                        "gateway_login",
+                        boot_state,
+                        set_orig,
+                    )
+                });
+                self.gateway_login_detours.extend(detour);
+            };
+            install(
+                sunrise_abi::RVA_GATEWAY_READY,
+                87,
+                login::ready_hook_target(),
+                login::install_ready_orig_ptr,
+            );
+            install(
+                sunrise_abi::RVA_GATEWAY_READY_SUPPLEMENTAL,
+                88,
+                login::ready_supplemental_hook_target(),
+                login::install_ready_supplemental_orig_ptr,
+            );
+        }
+
+        if !is_hook_quarantined(quarantined, "cached_servers") {
+            use sunrise_hooks::cached_servers as cached;
+            let mut install = |key: &str, id: u32, target: usize, set_orig: fn(usize)| {
+                let detour = locators.rva(key).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        target,
+                        id,
+                        "cached_servers",
+                        boot_state,
+                        set_orig,
+                    )
+                });
+                self.cached_server_detours.extend(detour);
+            };
+            install(
+                sunrise_abi::RVA_CACHED_SERVER,
+                89,
+                cached::cached_server_hook_target(),
+                cached::install_cached_server_orig,
+            );
+            install(
+                sunrise_abi::RVA_CACHED_CHANNEL,
+                101,
+                cached::cached_channel_hook_target(),
+                cached::install_cached_channel_orig,
+            );
+        }
+
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)
             && !is_hook_quarantined(quarantined, "http_poll_hooks")
         {
@@ -1377,6 +1630,76 @@ impl ActiveHooksBundle {
         clear_active(boot_state);
     }
 
+    fn keep_messages(
+        &mut self,
+        session: &Arc<SunriseCoreSession>,
+        module_base: usize,
+        locators: &LocatorTable,
+        boot_state: Option<&Arc<BootStateHandle>>,
+        quarantined: &[String],
+    ) {
+        let hooks: [(&str, u32, &str, usize, fn(usize)); 4] = [
+            (
+                sunrise_abi::RVA_MESSAGE_SLICES,
+                75,
+                "message_slices",
+                sunrise_hooks::message_slices_hook_target(),
+                sunrise_hooks::install_message_slices_orig,
+            ),
+            (
+                sunrise_abi::RVA_TIMELINE_ROWS,
+                74,
+                "timeline_rows",
+                sunrise_hooks::timeline_rows_hook_target(),
+                sunrise_hooks::install_timeline_rows_orig,
+            ),
+            (
+                sunrise_abi::RVA_TIMELINE_UPDATE,
+                76,
+                "timeline_update",
+                sunrise_hooks::timeline_update_hook_target(),
+                sunrise_hooks::install_timeline_update_orig,
+            ),
+            (
+                sunrise_abi::RVA_MESSAGE_ACTION,
+                100,
+                "message_action",
+                sunrise_hooks::message_action_hook_target(),
+                sunrise_hooks::install_message_action_orig,
+            ),
+        ];
+        let is_off = hooks.iter().any(|(_, _, name, ..)| is_hook_quarantined(quarantined, name));
+        let store = session.bridge().shadow_store().clone();
+        let has_nothing_between =
+            move |channel_id, older, newer| !store.has_message_between(channel_id, older, newer);
+        if is_off || !sunrise_hooks::install_kept_messages(module_base, locators, has_nothing_between) {
+            return;
+        }
+        for (key, id, name, target, install_orig) in hooks {
+            let detour = locators.rva(key).and_then(|rva| {
+                install_tracked_detour(module_base, rva, target, id, name, boot_state, install_orig)
+            });
+            self.kept_message_detours.extend(detour);
+        }
+        let remove = locators
+            .rva(sunrise_abi::RVA_REMOVE_MESSAGE)
+            .filter(|_| !is_hook_quarantined(quarantined, "remove_message"))
+            .and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    sunrise_hooks::remove_message_hook_target(),
+                    102,
+                    "remove_message",
+                    boot_state,
+                    sunrise_hooks::install_remove_message_orig,
+                )
+            });
+        self.kept_message_detours.extend(remove);
+        sunrise_gpui::chat_reply::skip_messages(sunrise_hooks::is_message_kept);
+        sunrise_hooks::set_shown_change_callback(sunrise_gpui::redraw::redraw_with_new_sizes);
+    }
+
     pub fn upgrade_telemetry_choke_points(
         &mut self,
         module_base: usize,
@@ -1424,6 +1747,124 @@ fn install_tracked_detour(
         Some(detour)
     } else {
         None
+    }
+}
+
+fn install_avatar_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    quarantined: &[String],
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let install = |key: &str, target: *const c_void, id: u32, set_orig: fn(*mut c_void)| {
+        if is_hook_quarantined(quarantined, key) {
+            return None;
+        }
+        install_tracked_detour(
+            module_base,
+            locators.rva(key)?,
+            target as usize,
+            id,
+            key,
+            boot_state,
+            |tramp| set_orig(tramp as *mut c_void),
+        )
+    };
+    let hooks = || {
+        locators.rva(RVA_AVATAR_NATIVE)?;
+        let person_picture = locators.global(GLOBAL_PERSON_PICTURE)?;
+        install_person_picture(module_base + person_picture as usize);
+        let gpui = install(
+            RVA_AVATAR_GPUI,
+            gpui_avatar_hook_target(),
+            120,
+            install_gpui_avatar_orig_ptr,
+        )?;
+        let native = install(
+            RVA_AVATAR_NATIVE,
+            native_avatar_hook_target(),
+            121,
+            install_native_avatar_orig_ptr,
+        );
+        let Some(native) = native else {
+            drop(gpui);
+            install_gpui_avatar_orig_ptr(std::ptr::null_mut());
+            install_native_avatar_orig_ptr(std::ptr::null_mut());
+            return None;
+        };
+        let as_node = install(
+            RVA_AVATAR_AS_NODE,
+            node_avatar_hook_target(),
+            122,
+            install_node_avatar_orig_ptr,
+        );
+        let in_panel = install(
+            RVA_AVATAR_IN_PANEL,
+            panel_avatar_hook_target(),
+            123,
+            install_panel_avatar_orig_ptr,
+        );
+        let in_profile = install(
+            RVA_PROFILE_AVATAR,
+            profile_avatar_hook_targets()[0],
+            124,
+            |orig| install_profile_avatar_orig_ptr(0, orig),
+        );
+        let in_other_profile = install(
+            RVA_PROFILE_AVATAR_OTHER,
+            profile_avatar_hook_targets()[1],
+            125,
+            |orig| install_profile_avatar_orig_ptr(1, orig),
+        );
+        let optional = [as_node, in_panel, in_profile, in_other_profile];
+        Some([gpui, native].into_iter().chain(optional.into_iter().flatten()).collect())
+    };
+    hooks().unwrap_or_default()
+}
+
+fn install_volume_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: Option<Vec<_>> = volume_hooks()
+        .iter()
+        .map(|hook| {
+            install_tracked_detour(
+                module_base,
+                locators.rva(hook.rva)?,
+                hook.detour as usize,
+                hook.id,
+                hook.name,
+                boot_state,
+                |tramp| hook.set_orig(tramp as *mut c_void),
+            )
+        })
+        .collect();
+    let places = |keys: &[&str]| -> Option<Vec<usize>> {
+        keys.iter()
+            .map(|key| Some(module_base.wrapping_add(locators.rva(key)? as usize)))
+            .collect()
+    };
+    let floats = places(&[
+        RVA_VOLUME_MAX_MENU,
+        RVA_VOLUME_MAX_DRAG,
+        RVA_VOLUME_MAX_KEYS,
+        RVA_VOLUME_MAX_FILL,
+    ]);
+    let doubles = places(&[RVA_VOLUME_MAX_PERCENT]);
+    let (Some(hooks), Some(floats), Some(doubles)) = (hooks, floats, doubles) else {
+        return Vec::new();
+    };
+    match unsafe { SharedNumber::install(&floats, &doubles, DISCORD_MAX_VOLUME) } {
+        Ok(max) => {
+            set_slider_max(move |percent| max.set(percent));
+            hooks
+        }
+        Err(error) => {
+            tracing::warn!(%error, "volume sliders keep their 200%");
+            Vec::new()
+        }
     }
 }
 

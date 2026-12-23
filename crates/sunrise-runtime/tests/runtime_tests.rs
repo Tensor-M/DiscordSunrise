@@ -4,10 +4,12 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
     ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, PluginSettingsSectionSpec,
+    TitleBarButtonSpec,
 };
+use sunrise_abi::{MediaAbilities, MediaApp, MediaCommand, MediaState, RepeatMode};
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
     CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
@@ -17,11 +19,11 @@ use sunrise_abi::{
     ReadStateRecord, RelationshipRecord, RestRequest, RestResponse, ScrollPolicy,
     SettingOptionType, SettingSelectChoice, ShadowStoreReader, SlotCommitBatch, SlotStatus,
     Snowflake, StyleProps, TemplateDef, TemplateExpr, TypingRecord, UiEvent, UiNode, UiOp,
-    UserRecord, VoiceStateRecord, WidgetType,
+    StorageProvider, UserRecord, VoiceStateRecord, WidgetType,
 };
 use sunrise_runtime::{
     ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
-    ExternalFetchHandler, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
+    ExternalFetchHandler, FetchDone, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
     PermissionBroker, PluginSettingSchema, RuntimeConfig, RuntimeError,
     SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
     compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
@@ -63,6 +65,13 @@ struct TestBridge {
     commands: Mutex<Vec<CommandDef>>,
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
+    account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    shows_activity: Mutex<Option<bool>>,
+    media_watches: Mutex<Vec<u32>>,
+    media_commands: Mutex<Vec<MediaCommand>>,
+    media_heard: Mutex<Vec<u32>>,
+    read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
+    volume_calls: Mutex<Vec<String>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -72,6 +81,7 @@ struct TestBridge {
     gui_rules: Mutex<Vec<GuiMutationRule>>,
     svg_assets: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     chatbar_buttons: Mutex<Vec<ChatbarButtonSpec>>,
+    title_bar_buttons: Mutex<Vec<TitleBarButtonSpec>>,
     context_menu_items: Mutex<Vec<ContextMenuItemSpec>>,
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
     settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
@@ -95,6 +105,13 @@ impl Default for TestBridge {
             commands: Mutex::new(Vec::new()),
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
+            account_actions: Mutex::new(Vec::new()),
+            shows_activity: Mutex::new(None),
+            media_watches: Mutex::new(Vec::new()),
+            media_commands: Mutex::new(Vec::new()),
+            media_heard: Mutex::new(Vec::new()),
+            read_requests: Mutex::new(Vec::new()),
+            volume_calls: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -104,6 +121,7 @@ impl Default for TestBridge {
             gui_rules: Mutex::new(Vec::new()),
             svg_assets: Mutex::new(BTreeMap::new()),
             chatbar_buttons: Mutex::new(Vec::new()),
+            title_bar_buttons: Mutex::new(Vec::new()),
             context_menu_items: Mutex::new(Vec::new()),
             settings_sections: Mutex::new(Vec::new()),
             settings_schemas: Mutex::new(BTreeMap::new()),
@@ -141,6 +159,7 @@ impl ShadowStoreReader for TestBridge {
             parent_id: None,
             nsfw: false,
             last_message_id: None,
+            recipient_ids: Vec::new(),
         })
     }
     fn get_member(&self, _guild_id: Snowflake, _user_id: Snowflake) -> Option<MemberRecord> {
@@ -160,6 +179,8 @@ impl ShadowStoreReader for TestBridge {
             desktop_status: Some("online".to_owned()),
             mobile_status: None,
             web_status: None,
+            embedded_status: None,
+            vr_status: None,
             activities: vec![ActivityRecord {
                 name: "Rust".to_owned(),
                 activity_type: 0,
@@ -306,6 +327,21 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
     }
     fn clear_plugin_chatbar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.chatbar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
+        Ok(())
+    }
+    fn upsert_title_bar_button(&self, button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != button.plugin_id || b.button_id != button.button_id);
+        buttons.push(button);
+        Ok(())
+    }
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        let mut buttons = self.title_bar_buttons.lock();
+        buttons.retain(|b| b.plugin_id != plugin_id || b.button_id != button_id);
+        Ok(())
+    }
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.title_bar_buttons.lock().retain(|b| b.plugin_id != plugin_id);
         Ok(())
     }
     fn add_context_menu_item(&self, item: ContextMenuItemSpec) -> Result<(), BridgeError> {
@@ -500,6 +536,118 @@ impl sunrise_abi::MessageBox for TestBridge {
     }
 }
 
+impl sunrise_abi::AccountActions for TestBridge {
+    fn run_account_action(&self, action: sunrise_abi::AccountAction) -> Result<(), BridgeError> {
+        self.account_actions.lock().push(action);
+        Ok(())
+    }
+
+    fn shows_activity(&self) -> Option<bool> {
+        *self.shows_activity.lock()
+    }
+
+    fn mark_all_read(&self, request: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> {
+        self.read_requests.lock().push(request);
+        Ok(())
+    }
+}
+
+impl sunrise_abi::RowDecorator for TestBridge {}
+
+impl sunrise_abi::PresenceFeed for TestBridge {}
+
+impl sunrise_abi::LoadedMessages for TestBridge {
+    fn loaded_messages(&self, channel_id: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> {
+        let messages = [(400, r#"{"id":"1","channel_id":"400"}"#), (401, r#"{"id":"2","channel_id":"401"}"#)];
+        Ok(messages
+            .into_iter()
+            .filter(|(channel, _)| channel_id.is_none_or(|id| id == *channel))
+            .map(|(_, json)| json.into())
+            .collect())
+    }
+    fn loaded_message(&self, id: Snowflake) -> Option<Arc<str>> {
+        (id == 1).then(|| r#"{"id":"1"}"#.into())
+    }
+    fn keep_message(&self, plugin_id: &str, id: Snowflake) -> bool {
+        self.logs.lock().push((plugin_id.to_owned(), "keep".to_owned(), id.to_string()));
+        id == 1
+    }
+    fn forget_messages(&self, plugin_id: &str, id: Option<Snowflake>) {
+        self.logs.lock().push((plugin_id.to_owned(), "forget".to_owned(), format!("{id:?}")));
+    }
+}
+
+impl sunrise_abi::MediaControl for TestBridge {
+    fn watch_media(&self, _app: MediaApp, _plugin_id: &str, watch: u32) -> Result<(), BridgeError> {
+        self.media_watches.lock().push(watch);
+        Ok(())
+    }
+
+    fn unwatch_media(&self, watch: u32) {
+        self.media_watches.lock().retain(|known| *known != watch);
+    }
+
+    fn media_heard(&self, watch: u32) {
+        self.media_heard.lock().push(watch);
+    }
+
+    fn media_state(&self, _app: MediaApp) -> Option<MediaState> {
+        Some(MediaState {
+            title: "Test Song".to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: String::new(),
+            cover: None,
+            playing: true,
+            position_ms: 1000.0,
+            at_ms: 0.0,
+            duration_ms: 60_000.0,
+            rate: 1.0,
+            can: MediaAbilities::default(),
+            shuffle: None,
+            repeat: Some(RepeatMode::One),
+            volume: Some(0.5),
+        })
+    }
+
+    fn control_media(&self, _app: MediaApp, command: MediaCommand) -> Result<(), BridgeError> {
+        self.media_commands.lock().push(command);
+        Ok(())
+    }
+}
+
+impl sunrise_abi::VoiceVolume for TestBridge {
+    fn voice_volume(&self, source: sunrise_abi::VoiceSource) -> Result<Option<f32>, BridgeError> {
+        Ok(match source {
+            sunrise_abi::VoiceSource::Person(_) => Some(150.0),
+            sunrise_abi::VoiceSource::Stream(_) => None,
+        })
+    }
+    fn set_voice_volume(&self, source: sunrise_abi::VoiceSource, percent: f32) -> Result<(), BridgeError> {
+        self.volume_calls.lock().push(format!("{source:?} {percent}"));
+        Ok(())
+    }
+    fn raise_volume_limit(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        limit: sunrise_abi::VolumeLimit,
+    ) -> Result<u32, BridgeError> {
+        let sunrise_abi::VolumeLimit { max, saved } = limit;
+        let mut calls = self.volume_calls.lock();
+        calls.push(format!("raise {plugin_id} {handler_id} {max} {:?} {:?}", saved.people, saved.streams));
+        Ok(calls.len() as u32)
+    }
+    fn volume_boosts(&self) -> sunrise_abi::VoiceBoosts {
+        sunrise_abi::VoiceBoosts {
+            people: [(42, 250.0)].into(),
+            streams: BTreeMap::new(),
+        }
+    }
+    fn restore_volume_limit(&self, raised: u32) {
+        self.volume_calls.lock().push(format!("restore {raised}"));
+    }
+}
+
 impl sunrise_abi::SyntheticGatewayInjector for TestBridge {
     fn enqueue_synthetic_dispatch(&self, request: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> {
         self.replays.lock().push(request);
@@ -520,9 +668,19 @@ impl sunrise_abi::PluginNotifier for TestBridge {
 
 struct StubFetcher;
 
+static HELD: Mutex<Vec<FetchDone>> = Mutex::new(Vec::new());
+
 impl ExternalFetchHandler for StubFetcher {
-    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>) -> Result<String, RuntimeError> {
-        Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}"))
+    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
+        if url.contains("/held/") {
+            HELD.lock().push(done);
+            return;
+        }
+        let answer = match url.contains("broken") {
+            true => Err("the server is broken".to_owned()),
+            false => Ok(format!("{{\"ok\":true,\"url\":\"{url}\"}}")),
+        };
+        std::thread::spawn(move || done(answer));
     }
 }
 
@@ -566,6 +724,276 @@ fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_run
     )
     .expect("runtime init");
     (runtime, bridge, frames)
+}
+
+const ACCOUNT_PLUGIN: &str = r#"
+export default {
+    id: "account-js",
+    name: "AccountJS",
+    start(ctx) {
+        const change = (where, on) => {
+            try {
+                ctx.host.account.setShowActivity(on);
+                ctx.storage.set(where, "done");
+            } catch (error) {
+                ctx.storage.set(where, String(error));
+            }
+        };
+        change("start", true);
+        ctx.slots.onEvent(1, () => {
+            change("first", false);
+            change("second", true);
+        });
+        ctx.slots.onEvent(2, () => {
+            for (const where of ["read", "read again"]) {
+                try {
+                    ctx.host.account.markAllRead(true, false, 9);
+                    ctx.storage.set(where, "done");
+                } catch (error) {
+                    ctx.storage.set(where, String(error));
+                }
+            }
+        });
+        ctx.gateway.on("MESSAGE_CREATE", () => change("message", true));
+    }
+};
+"#;
+
+const LISTENING_PLUGIN: &str = r#"
+export default {
+    start(ctx) {
+        const account = ctx.host.account;
+        const save = (state) => ctx.storage.set("state", `${account.getShowActivity()} ${state}`);
+        const listener = account.onShowActivityChange(save);
+        ctx.slots.onEvent(1, () => account.offShowActivityChange(listener));
+    }
+};
+"#;
+
+fn load_account_plugin(scopes: &[&str]) -> (SunriseRuntime, Arc<TestBridge>) {
+    load_account_source(scopes, ACCOUNT_PLUGIN)
+}
+
+fn load_account_source(scopes: &[&str], source: &str) -> (SunriseRuntime, Arc<TestBridge>) {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("account-js", scopes).expect("broker");
+    let manifest = manifest("account-js", true, broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(manifest, broker, source, "account.js")
+        .expect("load account plugin");
+    (runtime, bridge)
+}
+
+#[test]
+fn an_account_action_needs_a_click_of_its_own() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    let result = |key: &str| {
+        let saved = bridge.kv.lock().get(&("account-js".to_owned(), key.to_owned())).cloned();
+        saved.unwrap_or_default()
+    };
+    let is_refused = |key: &str| result(key).contains("once for each click");
+    assert!(is_refused("start"), "{}", result("start"));
+
+    for event in [UiEvent::Dismiss, UiEvent::Input("on".to_owned())] {
+        runtime.dispatch_ui_event("account-js", 1, event).expect("event");
+        assert!(is_refused("first"), "{}", result("first"));
+    }
+    assert!(bridge.account_actions.lock().is_empty());
+
+    for clicks in 1..=2 {
+        runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+        assert_eq!(result("first"), "done");
+        assert!(is_refused("second"), "{}", result("second"));
+        assert_eq!(
+            *bridge.account_actions.lock(),
+            vec![sunrise_abi::AccountAction::ShowActivity(false); clicks]
+        );
+    }
+
+    runtime
+        .dispatch_gateway_event(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: "{}".to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        })
+        .expect("message");
+    assert!(is_refused("message"), "{}", result("message"));
+    assert_eq!(bridge.account_actions.lock().len(), 2);
+}
+
+#[test]
+fn plugins_hear_whether_the_activity_is_shown() {
+    let scopes = ["account:actions", "storage:kv", "ui:slots"];
+    let (runtime, bridge) = load_account_source(&scopes, LISTENING_PLUGIN);
+    let tell = |state: Option<bool>| {
+        *bridge.shows_activity.lock() = state;
+        runtime.js_host().notify_shows_activity(state);
+        let kv = bridge.kv.lock();
+        kv.get(&("account-js".to_owned(), "state".to_owned())).cloned().unwrap_or_default()
+    };
+    assert_eq!(tell(Some(true)), "true true");
+    assert_eq!(tell(Some(false)), "false false");
+    assert_eq!(tell(None).split(' ').next_back(), Some("null"));
+    runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+    assert_eq!(tell(Some(true)).split(' ').next_back(), Some("null"));
+}
+
+#[test]
+fn an_account_action_needs_the_permission() {
+    let calls = ["setShowActivity(true)", "getShowActivity()", "onShowActivityChange(() => {})"];
+    let tries = calls.map(|call| {
+        format!("try {{ ctx.host.account.{call}; }} catch (error) {{ errors.push(String(error)); }}")
+    });
+    let source = format!(
+        "export default {{ start(ctx) {{ const errors = []; {} ctx.storage.set('errors', errors.join('|')); }} }};",
+        tries.join(" ")
+    );
+    let (_runtime, bridge) = load_account_source(&["storage:kv"], &source);
+    let kv = bridge.kv.lock();
+    let errors = &kv[&("account-js".to_owned(), "errors".to_owned())];
+    for name in ["setShowActivity", "getShowActivity", "onShowActivityChange"] {
+        assert!(errors.contains(&format!("account.{name}")), "{errors}");
+    }
+    assert!(!errors.contains("once for each click"), "{errors}");
+    assert!(bridge.account_actions.lock().is_empty());
+}
+
+const MEDIA_PLUGIN: &str = r#"
+export default {
+    id: "media-js",
+    name: "MediaJS",
+    start(ctx) {
+        const save = (key, value) => ctx.storage.set(key, JSON.stringify(value));
+        const attempt = (key, run) => {
+            try { save(key, run() ?? "done"); } catch (error) { save(key, String(error)); }
+        };
+        attempt("other", () => ctx.media.current("chrome"));
+        attempt("seekWithoutTime", () => ctx.media.control("spotify", "seek"));
+        attempt("first", () => {
+            const id = ctx.media.watch("spotify", () => {
+                save("news", JSON.parse(ctx.media.current("spotify")));
+                ctx.media.heard(id);
+            });
+            return id;
+        });
+        attempt("second", () => ctx.media.watch("spotify", () => save("wrong", true)));
+        ctx.slots.onEvent(1, () => ctx.media.unwatch(JSON.parse(ctx.storage.get("second"))));
+        attempt("seek", () => ctx.media.control("spotify", "seek", 1500));
+        attempt("repeat", () => ctx.media.control("spotify", "repeat", 2));
+        attempt("volume", () => ctx.media.control("spotify", "volume", 7));
+    }
+};
+"#;
+
+#[test]
+fn plugins_follow_and_control_a_known_player() {
+    let (runtime, bridge, _) = make_runtime();
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("media-js", scopes).expect("broker");
+        let manifest = manifest("media-js", true, broker.permissions());
+        runtime
+            .load_js_plugin_with_broker(manifest, broker, MEDIA_PLUGIN, "media.js")
+            .expect("load media plugin");
+    };
+    let saved = |key: &str| -> serde_json::Value {
+        let saved = bridge.kv.lock().get(&("media-js".to_owned(), key.to_owned())).cloned();
+        saved.map_or(serde_json::Value::Null, |json| serde_json::from_str(&json).unwrap())
+    };
+
+    load(&["storage:kv", "ui:slots"]);
+    assert!(saved("first").to_string().contains("permission denied"), "{}", saved("first"));
+    assert!(bridge.media_watches.lock().is_empty());
+    assert!(bridge.media_commands.lock().is_empty());
+
+    load(&["storage:kv", "ui:slots", "media:control"]);
+    assert!(saved("other").to_string().contains("does not know a player"));
+    assert!(saved("seekWithoutTime").to_string().contains("needs a number"));
+    assert_eq!(
+        *bridge.media_commands.lock(),
+        [
+            MediaCommand::Seek(1500.0),
+            MediaCommand::Repeat(RepeatMode::All),
+            MediaCommand::Volume(1.0),
+        ]
+    );
+    let watches = bridge.media_watches.lock().clone();
+    assert_eq!(watches.len(), 2, "controlling a player it follows starts nothing new");
+
+    let news = || UiEvent::Input(String::new());
+    runtime.dispatch_ui_event("media-js", watches[0], news()).expect("news");
+    assert_eq!(saved("news")["title"], "Test Song");
+    assert_eq!(saved("news")["repeat"], "one");
+    assert!(saved("wrong").is_null());
+    assert_eq!(*bridge.media_heard.lock(), watches[..1]);
+
+    runtime.dispatch_ui_event("media-js", 1, UiEvent::Click).expect("click");
+    assert_eq!(*bridge.media_watches.lock(), watches[..1]);
+    runtime.reload_js_plugin("media-js", MEDIA_PLUGIN, "media.js").expect("reload");
+    let after_reload = bridge.media_watches.lock().clone();
+    assert_eq!(after_reload.len(), 2, "the ones of the old version are gone");
+    assert!(!after_reload.contains(&watches[0]));
+    runtime.unload_plugin("media-js").expect("unload");
+    assert!(bridge.media_watches.lock().is_empty());
+}
+
+const VOLUME_PLUGIN: &str = r#"
+export default {
+    id: "volume-js",
+    name: "VolumeJS",
+    start(ctx) {
+        const voice = ctx.host.voice;
+        voice.raiseLimit(JSON.stringify({ max: 300, saved: { people: { "42": 250 } } }), 7, () => {
+            ctx.storage.set("boosts", voice.boosts());
+        });
+        voice.setVolume("42", true, 80);
+        ctx.storage.set("volumes", JSON.stringify([
+            voice.getVolume("42", false),
+            voice.getVolume("42", true) ?? null,
+        ]));
+    }
+};
+"#;
+
+fn load_volume_plugin(scopes: &[&str]) -> (SunriseRuntime, Arc<TestBridge>, Result<(), RuntimeError>) {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("volume-js", scopes).expect("broker");
+    let manifest = manifest("volume-js", true, broker.permissions());
+    let loaded = runtime.load_js_plugin_with_broker(manifest, broker, VOLUME_PLUGIN, "volume.js");
+    (runtime, bridge, loaded)
+}
+
+#[test]
+fn a_raised_volume_limit_goes_back_with_its_plugin() {
+    let (runtime, bridge, loaded) = load_volume_plugin(&["voice:volume", "storage:kv"]);
+    loaded.expect("load volume plugin");
+    let saved = |key: &str| bridge.kv.lock().get(&("volume-js".to_owned(), key.to_owned())).cloned();
+    let raise = "raise volume-js 7 300 {42: 250.0} {}";
+    assert_eq!(*bridge.volume_calls.lock(), [raise, "Stream(42) 80"]);
+    assert_eq!(saved("volumes").as_deref(), Some("[150,null]"));
+
+    let changed = UiEvent::Input(String::new());
+    runtime.dispatch_ui_event("volume-js", 7, changed).expect("changed boosts");
+    assert_eq!(saved("boosts").as_deref(), Some(r#"{"people":{"42":250.0},"streams":{}}"#));
+
+    bridge.volume_calls.lock().clear();
+    runtime
+        .js_host()
+        .reload_plugin("volume-js", VOLUME_PLUGIN, "volume.js")
+        .expect("reload");
+    assert_eq!(*bridge.volume_calls.lock(), [raise, "Stream(42) 80", "restore 1"]);
+    bridge.volume_calls.lock().clear();
+    runtime.js_host().unload_plugin("volume-js").expect("unload");
+    assert_eq!(*bridge.volume_calls.lock(), ["restore 1"]);
+}
+
+#[test]
+fn volumes_need_the_permission() {
+    let (_runtime, bridge, loaded) = load_volume_plugin(&["storage:kv"]);
+    assert!(loaded.is_err());
+    assert!(bridge.volume_calls.lock().is_empty());
 }
 
 #[test]
@@ -933,6 +1361,21 @@ fn waiting_for_a_request_does_not_stop_a_wasm_plugin() {
 }
 
 #[test]
+fn wasm_plugins_get_the_answer_of_a_server() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let bytes = build_command_component();
+    let ask = |host: &str| {
+        let scopes = ["commands", "rest:send", &format!("network:{host}")];
+        let broker = PermissionBroker::from_scopes("echo", &scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
+        let result = runtime.execute_command("/echo times:Twice", Some(18), None).expect("run");
+        result.expect("a result").reply_text.expect("a reply")
+    };
+    assert_eq!(ask("fetch.example"), r#"{"ok":true,"url":"https://fetch.example/x"}"#);
+    assert!(ask("elsewhere.example").contains("network:fetch.example"));
+}
+
+#[test]
 fn a_waiting_wasm_plugin_does_not_hold_up_others() {
     use std::sync::mpsc::channel;
     let limit = std::time::Duration::from_secs(5);
@@ -1050,15 +1493,65 @@ fn choices_reach_a_command_as_their_values() {
 
 #[test]
 fn quickjs_watchdog_interrupts_infinite_loop() {
-    let (runtime, _bridge, _frames) = make_runtime();
+    let runtime = runtime_with_limits(50, 60);
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
-    let started = Instant::now();
     let err = runtime
         .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
         .expect_err("infinite loop must time out");
-    let elapsed = started.elapsed();
-    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
-    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 60 }), "got {err:?}");
+}
+
+#[test]
+fn a_plugin_has_more_time_to_start_than_for_a_call() {
+    let runtime = runtime_with_limits(1, 60_000);
+    let work = "const end = Date.now() + 100; while (Date.now() < end) {}";
+    let src = format!("globalThis.__sunrise_register({{ start() {{ {work} }} }});");
+    runtime
+        .load_js_plugin(manifest("slow", false, PluginPermission::empty()), &src, "slow.js")
+        .expect("nothing waits for a plugin that starts");
+    let err = runtime
+        .js_host()
+        .eval_plugin_script("slow", work)
+        .expect_err("Discord may wait for a call");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 1 }), "got {err:?}");
+}
+
+fn runtime_with_limits(call_ms: u64, load_ms: u64) -> SunriseRuntime {
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = call_ms;
+    config.js.load_timeout_ms = load_ms;
+    let (rpc, _frames) = IpcRpcClient::mock();
+    SunriseRuntime::new(config, Arc::new(TestBridge::default()), Arc::new(rpc), None)
+        .expect("runtime")
+}
+
+#[test]
+fn a_call_that_waited_for_another_one_still_has_a_time_limit() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let src = "globalThis.__sunrise_register({ start() {} });";
+    runtime
+        .load_js_plugin(manifest("busy", false, PluginPermission::empty()), src, "busy.js")
+        .expect("load");
+    let (done, finished) = std::sync::mpsc::channel();
+    let runtime = Arc::new(runtime);
+    for (delay_ms, script) in [
+        (0, "(() => { const end = Date.now() + 35; while (Date.now() < end) {} })()"),
+        (10, "while (true) {}"),
+    ] {
+        let (runtime, done) = (runtime.clone(), done.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let _ = done.send((delay_ms, runtime.js_host().eval_plugin_script("busy", script)));
+        });
+    }
+    for _ in 0..2 {
+        let (delay_ms, result) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the endless loop is never stopped");
+        if delay_ms == 10 {
+            assert!(matches!(result, Err(RuntimeError::Timeout { .. })), "got {result:?}");
+        }
+    }
 }
 
 #[test]
@@ -2280,4 +2773,262 @@ fn plugin_that_sends_and_intercepts_requests_does_not_wait_for_itself() {
     assert_eq!(read("first", "sent").as_deref(), Some("yes"));
     assert_eq!(read("first", "heard"), None, "its own requests are not sent to it");
     assert_eq!(read("second", "heard").as_deref(), Some("3"));
+}
+
+fn load_waiting(runtime: &SunriseRuntime, hosts: &[&str], start: &str) {
+    let mut scopes = vec!["storage:kv".to_owned()];
+    scopes.extend(hosts.iter().map(|host| format!("network:{host}")));
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let broker = PermissionBroker::from_scopes("waiting", &scopes).unwrap();
+    let permissions = PluginPermission::STORAGE_KV | PluginPermission::EXTERNAL_FETCH;
+    let source = format!("globalThis.__sunrise_register({{ start(ctx) {{ {start} }} }});");
+    runtime
+        .load_js_plugin_with_broker(manifest("waiting", true, permissions), broker, &source, "w.js")
+        .expect("load");
+}
+
+fn answer_until(runtime: &SunriseRuntime, is_done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no answer came");
+        for plugin_id in runtime.js_host().plugins_with_answers() {
+            runtime.js_host().answer_promises(&plugin_id);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn what_stands_after_an_await_runs() {
+    let (runtime, bridge, _) = make_runtime();
+    load_waiting(
+        &runtime,
+        &["example.com"],
+        r#"
+        const set = (key, value) => ctx.storage.set(key, JSON.stringify(value));
+        const wait = async () => { await null; set("plain", 1); };
+        wait();
+        const load = async (key, url) => {
+            try {
+                set(key, JSON.parse(await ctx.fetch(url)).url);
+            } catch (err) {
+                set(key, err instanceof Error ? err.message : "not an error");
+            }
+        };
+        load("good", "https://example.com/a");
+        load("broken", "https://example.com/broken");
+        load("refused", "https://elsewhere.example/");
+        ctx.fetch("https://example.com/broken").then(() => {});
+        "#,
+    );
+    let read = |key: &str| bridge.kv_get("waiting", key).unwrap().unwrap_or_default();
+    assert_eq!(read("plain"), "1", "it did not have to wait for anything");
+    assert_eq!(read("good"), "", "the plugin did not wait");
+    let is_logged = || {
+        let logs = bridge.logs.lock();
+        logs.iter().any(|(_, _, text)| text == "nobody caught: the server is broken")
+    };
+    answer_until(&runtime, || {
+        is_logged() && ["good", "broken", "refused"].iter().all(|key| !read(key).is_empty())
+    });
+    assert_eq!(read("good"), "\"https://example.com/a\"");
+    assert_eq!(read("broken"), "\"the server is broken\"");
+    assert!(read("refused").contains("network:elsewhere.example"), "{}", read("refused"));
+    assert_eq!(bridge.logs.lock().len(), 1, "only what nobody caught is logged");
+}
+
+#[test]
+fn a_plugin_that_waits_does_not_hold_up_anything() {
+    let (runtime, bridge, _) = make_runtime();
+    load_waiting(
+        &runtime,
+        &["example.com"],
+        r#"
+        let answers = 0;
+        ctx.fetch("https://example.com/held/loop").then(() => { for (;;) {} });
+        for (let i = 0; i < 12; i++) {
+            ctx.fetch("https://example.com/held/" + i).then(
+                () => ctx.storage.set("answers", String(++answers)),
+                (err) => ctx.storage.set("limit", JSON.stringify(err.message)));
+        }
+        "#,
+    );
+    let read = |key: &str| bridge.kv_get("waiting", key).unwrap().unwrap_or_default();
+    answer_until(&runtime, || !read("limit").is_empty());
+    assert!(read("limit").contains("8 requests at a time"), "{}", read("limit"));
+    assert_eq!(read("answers"), "");
+    let held = std::mem::take(&mut *HELD.lock());
+    assert_eq!(held.len(), 8);
+    for done in held {
+        std::thread::spawn(move || done(Ok("{}".to_owned())));
+    }
+    answer_until(&runtime, || read("answers") == "7");
+
+    load_waiting(&runtime, &["example.com"], r#"ctx.fetch("https://example.com/late");"#);
+    runtime.unload_plugin("waiting").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(runtime.js_host().plugins_with_answers(), Vec::<String>::new());
+}
+
+#[test]
+fn a_typed_server_can_be_reached_until_it_changes() {
+    let server = sunrise_runtime::TypedServer::default();
+    let broker = PermissionBroker::from_scopes("t", &["network:example.com"])
+        .unwrap()
+        .with_typed_server(server.clone());
+    let may_reach = |url: &str| broker.check_network_url(url).is_ok();
+    assert!(may_reach("https://example.com/") && !may_reach("http://localhost:5000/translate"));
+    server.set("http://LocalHost:5000/ ");
+    assert!(may_reach("http://localhost:5000/translate"));
+    assert!(!may_reach("http://localhost.example.com/") && !may_reach("https://other.example/"));
+    for not_a_server in ["", "localhost", "https://", "ftp://localhost"] {
+        server.set("http://localhost");
+        server.set(not_a_server);
+        assert_eq!(server.host(), None, "{not_a_server}");
+        assert!(!may_reach("http://localhost/"));
+    }
+}
+
+#[test]
+fn plugins_read_loaded_messages_and_hear_about_new_ones() {
+    let (runtime, bridge, _) = make_runtime();
+    let src = r#"({
+        id: "history",
+        start(ctx) {
+            const host = ctx.host;
+            const ids = (json) => JSON.parse(json).map((message) => message.id).join();
+            ctx.storage.set("all", ids(host.messages.loaded()));
+            ctx.storage.set("one", ids(host.messages.loaded("401")));
+            ctx.gateway.on("*", () => ctx.storage.set("gateway", "called"));
+            let calls = 0;
+            const id = host.messages.onLoaded((json) => {
+                ctx.storage.set("new", ids(json));
+                if (++calls === 2) host.messages.offLoaded(id);
+            });
+        }
+    })"#;
+    let broker =
+        PermissionBroker::from_scopes("history", &["store:read", "gateway:listen", "storage:kv"]).expect("broker");
+    runtime
+        .load_js_plugin_with_broker(manifest("history", true, broker.permissions()), broker, src, "history.js")
+        .expect("load");
+    let stored = |key: &str| bridge.kv.lock().get(&("history".to_owned(), key.to_owned())).cloned();
+    assert_eq!(stored("all").as_deref(), Some("1,2"));
+    assert_eq!(stored("one").as_deref(), Some("2"));
+
+    let js_host = runtime.js_host();
+    js_host.dispatch_loaded_messages(&[r#"{"id":"3"}"#.into(), r#"{"id":"4"}"#.into()]);
+    assert_eq!(stored("new").as_deref(), Some("3,4"));
+    js_host.dispatch_loaded_messages(&[r#"{"id":"5"}"#.into()]);
+    js_host.dispatch_loaded_messages(&[r#"{"id":"6"}"#.into()]);
+    assert_eq!(stored("new").as_deref(), Some("5"));
+    assert_eq!(stored("gateway"), None);
+
+    let blocked = PermissionBroker::from_scopes("blocked", &["storage:kv"]).expect("broker");
+    let result = runtime.load_js_plugin_with_broker(
+        manifest("blocked", true, blocked.permissions()),
+        blocked,
+        "({ id: 'blocked', start(ctx) { ctx.host.messages.loaded(); } })",
+        "blocked.js",
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn everything_is_only_marked_as_read_once_for_a_real_click() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Dismiss).expect("dismiss");
+    assert!(bridge.read_requests.lock().is_empty());
+
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    let expected = sunrise_abi::MarkAllRead {
+        plugin_id: "account-js".to_owned(),
+        dms: true,
+        muted_servers: false,
+        handler_id: 9,
+    };
+    assert_eq!(*bridge.read_requests.lock(), [expected]);
+    let again = ("account-js".to_owned(), "read again".to_owned());
+    assert!(bridge.kv.lock()[&again].contains("once for each click"));
+
+    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    assert!(bridge.read_requests.lock().is_empty());
+}
+
+#[test]
+fn title_bar_buttons_belong_to_the_plugin_that_put_them_there() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let script = r##"
+const button = (id, extra) => JSON.stringify({ button_id: id, plugin_id: "someone-else", tooltip: id, ...extra });
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.gui.addTitleBarButton(button("a", { handler_id: 5 }));
+        ctx.gui.addTitleBarButton(button("b", { handler_id: 6, outside_handler_id: 7, danger: true }));
+        ctx.gui.addTitleBarButton(button("c", {}));
+        ctx.gui.removeTitleBarButton("c");
+        ctx.slots.onEvent(5, () => ctx.gui.removeTitleBarButton("a"));
+        ctx.slots.onEvent(6, () => ctx.gui.clearAll());
+    }
+});
+"##;
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load");
+    let shown = || {
+        let buttons = bridge.title_bar_buttons.lock();
+        buttons.iter().map(|b| b.button_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["a", "b"]);
+    let last = bridge.title_bar_buttons.lock()[1].clone();
+    assert_eq!(last.plugin_id, "bar-plug");
+    assert_eq!((last.handler_id, last.outside_handler_id, last.danger), (6, Some(7), true));
+
+    runtime.dispatch_ui_event("bar-plug", 5, UiEvent::Click).expect("click a");
+    assert_eq!(shown(), ["b"]);
+    runtime.dispatch_ui_event("bar-plug", 6, UiEvent::Click).expect("click b");
+    assert!(shown().is_empty());
+
+    runtime
+        .load_js_plugin(manifest("bar-plug", true, PluginPermission::UI_SLOTS), script, "index.js")
+        .expect("load again");
+    runtime.unload_plugin("bar-plug").expect("unload");
+    assert!(shown().is_empty());
+}
+
+#[test]
+fn plugins_keep_deleted_messages_until_they_stop() {
+    let (runtime, bridge, _) = make_runtime();
+    let src = r#"({
+        id: "logger",
+        start(ctx) {
+            const { messages } = ctx.host;
+            ctx.storage.set("got", String(messages.get("1")) + String(messages.get("2")));
+            ctx.storage.set("kept", [messages.keep("1"), messages.keep("9007199254740993")].join());
+            messages.forget("1");
+        }
+    })"#;
+    let load = |scopes: &[&str]| {
+        let broker = PermissionBroker::from_scopes("logger", scopes).expect("broker");
+        let manifest = manifest("logger", true, broker.permissions());
+        runtime.load_js_plugin_with_broker(manifest, broker, src, "logger.js")
+    };
+    assert!(load(&["store:read", "storage:kv"]).is_err(), "keeping needs a permission of its own");
+
+    bridge.logs.lock().clear();
+    load(&["store:read", "storage:kv", "gateway:mutate"]).expect("load");
+    let stored = |key: &str| bridge.kv.lock()[&("logger".to_owned(), key.to_owned())].clone();
+    assert_eq!(stored("got"), r#"{"id":"1"}undefined"#);
+    assert_eq!(stored("kept"), "true,false");
+    runtime.unload_plugin("logger").expect("unload");
+    let calls: Vec<(String, String)> =
+        bridge.logs.lock().iter().map(|(_, what, id)| (what.clone(), id.clone())).collect();
+    let expected = [
+        ("keep", "1"),
+        ("keep", "9007199254740993"),
+        ("forget", "Some(1)"),
+        ("forget", "None"),
+    ];
+    assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }

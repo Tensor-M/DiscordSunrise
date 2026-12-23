@@ -1,9 +1,25 @@
+use parking_lot::RwLock;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use sunrise_abi::{
     HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
 };
 
 use crate::error::RuntimeError;
+
+#[derive(Debug, Clone, Default)]
+pub struct TypedServer(Arc<RwLock<Option<String>>>);
+
+impl TypedServer {
+    pub fn set(&self, url: &str) {
+        let is_url = ["https://", "http://"].iter().any(|scheme| url.trim().starts_with(scheme));
+        *self.0.write() = normalize_host(url).ok().filter(|_| is_url);
+    }
+
+    pub fn host(&self) -> Option<String> {
+        self.0.read().clone()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PermissionBroker {
@@ -11,6 +27,7 @@ pub struct PermissionBroker {
     permissions: PluginPermission,
     rest_write_allowed: bool,
     allowed_hosts: BTreeSet<String>,
+    typed_server: TypedServer,
     declared_scopes: BTreeSet<String>,
 }
 
@@ -28,6 +45,7 @@ impl PermissionBroker {
             permissions: perms,
             rest_write_allowed,
             allowed_hosts: BTreeSet::new(),
+            typed_server: TypedServer::default(),
             declared_scopes,
         }
     }
@@ -125,6 +143,22 @@ impl PermissionBroker {
                     permissions |= PluginPermission::MESSAGE_BOX;
                     declared_scopes.insert("message:box".to_owned());
                 }
+                "message:send" => {
+                    permissions |= PluginPermission::MESSAGE_SEND;
+                    declared_scopes.insert("message:send".to_owned());
+                }
+                "media:control" => {
+                    permissions |= PluginPermission::MEDIA_CONTROL;
+                    declared_scopes.insert("media:control".to_owned());
+                }
+                "account:actions" => {
+                    permissions |= PluginPermission::ACCOUNT_ACTIONS;
+                    declared_scopes.insert("account:actions".to_owned());
+                }
+                "voice:volume" => {
+                    permissions |= PluginPermission::VOICE_VOLUME;
+                    declared_scopes.insert("voice:volume".to_owned());
+                }
                 other => {
                     return Err(RuntimeError::PermissionDenied(format!(
                         "{plugin_id}: unknown capability scope '{other}'"
@@ -138,6 +172,7 @@ impl PermissionBroker {
             permissions,
             rest_write_allowed,
             allowed_hosts,
+            typed_server: TypedServer::default(),
             declared_scopes,
         })
     }
@@ -153,6 +188,11 @@ impl PermissionBroker {
             self.declared_scopes.insert(format!("network:{host}"));
         }
         Ok(self)
+    }
+
+    pub fn with_typed_server(mut self, server: TypedServer) -> Self {
+        self.typed_server = server;
+        self
     }
 
     pub fn with_plugin_id(mut self, plugin_id: impl Into<String>) -> Self {
@@ -307,7 +347,7 @@ impl PermissionBroker {
             )));
         }
         let host = normalize_host(raw_host)?;
-        if self.allowed_hosts.contains(&host) {
+        if self.allowed_hosts.contains(&host) || self.typed_server.host().as_ref() == Some(&host) {
             return Ok(host);
         }
         Err(RuntimeError::PermissionDenied(format!(
@@ -361,6 +401,18 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::MESSAGE_BOX) {
             out.insert("message:box".to_owned());
+        }
+        if perms.contains(PluginPermission::MESSAGE_SEND) {
+            out.insert("message:send".to_owned());
+        }
+        if perms.contains(PluginPermission::MEDIA_CONTROL) {
+            out.insert("media:control".to_owned());
+        }
+        if perms.contains(PluginPermission::ACCOUNT_ACTIONS) {
+            out.insert("account:actions".to_owned());
+        }
+        if perms.contains(PluginPermission::VOICE_VOLUME) {
+            out.insert("voice:volume".to_owned());
         }
     }
 }

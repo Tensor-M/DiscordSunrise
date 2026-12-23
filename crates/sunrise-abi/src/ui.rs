@@ -196,7 +196,29 @@ pub struct StyleProps {
     #[serde(default)]
     pub focus: Option<Box<StyleProps>>,
     #[serde(default)]
+    pub show_on_hover: Option<bool>,
+    #[serde(default)]
     pub motion: Option<MotionPreset>,
+    #[serde(default)]
+    pub hide_below: Option<f32>,
+    #[serde(default)]
+    pub hover_motion: Option<HoverMotion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoverMotion {
+    Swing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClockSpec {
+    pub from_ms: f64,
+    #[serde(default)]
+    pub to_ms: Option<f64>,
+    pub at_ms: f64,
+    pub rate: f64,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -261,6 +283,11 @@ pub enum WidgetType {
         open: bool,
     },
     Markdown(String),
+    Clock(ClockSpec),
+    TimeBar {
+        clock: ClockSpec,
+        length_ms: f64,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -527,6 +554,31 @@ pub struct ChatbarButtonSpec {
     pub active: bool,
     #[serde(default)]
     pub handler_id: HandlerId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleBarButtonSpec {
+    pub button_id: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub tooltip: String,
+    #[serde(default)]
+    pub icon_id: u16,
+    #[serde(default)]
+    pub active_icon_id: Option<u16>,
+    #[serde(default)]
+    pub svg_asset_path: Option<String>,
+    #[serde(default)]
+    pub active_svg_asset_path: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub danger: bool,
+    #[serde(default)]
+    pub handler_id: HandlerId,
+    #[serde(default)]
+    pub outside_handler_id: Option<HandlerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

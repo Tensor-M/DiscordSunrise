@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_abi::{
     ColorValue, Edges, EffectPatch, KeyframeDef, LengthValue, MotionPreset, TaffyPatch,
     TransitionSpec, VisualStylePatch,
@@ -355,6 +355,24 @@ pub const LAYER_SLIDE_TIMING: PhoenixTimingSpec =
 /// Select lists and menus.
 pub const MENU_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(100.0, MotionCurve::Ease);
 
+pub const SWING_TIMING: PhoenixTimingSpec = PhoenixTimingSpec::both_ways(720.0, MotionCurve::Linear);
+const SWING: MotionCurve = MotionCurve::Keyframes(&[
+    (0.0, 0.0),
+    (0.07, 3.6),
+    (0.28, 5.0),
+    (0.37, 4.4),
+    (0.46, 0.0),
+    (0.53, -3.1),
+    (0.63, -4.2),
+    (0.72, -4.8),
+    (0.86, -1.5),
+    (1.0, 0.0),
+]);
+
+pub fn swing_angle_deg(progress: f32) -> f32 {
+    SWING.sample(progress)
+}
+
 pub fn preset_timing(preset: &MotionPreset) -> PhoenixTimingSpec {
     match preset {
         MotionPreset::Switch => SWITCH_TIMING,
@@ -513,6 +531,7 @@ struct RenderPassState {
     id: u64,
     reduced: bool,
     live: bool,
+    wake: Option<Duration>,
 }
 
 /// Animation state for everything Sunrise renders into Phoenix.
@@ -546,6 +565,7 @@ impl MotionTrackEngine {
             id: self.pass_counter,
             reduced: crate::theme_tokens::is_reduced_motion_enabled(),
             live: false,
+            wake: None,
         });
     }
 
@@ -615,6 +635,16 @@ impl MotionTrackEngine {
             pass.live = true;
         }
         self.last_step.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn wake_after(&mut self, delay: Duration) {
+        if let Some(pass) = self.passes.last_mut() {
+            pass.wake = Some(pass.wake.map_or(delay, |wake| wake.min(delay)));
+        }
+    }
+
+    pub(crate) fn next_wake(&self) -> Option<Duration> {
+        self.passes.last()?.wake
     }
 
     /// Follows `target`. An element that was just mounted starts on its target.
@@ -741,9 +771,17 @@ impl MotionPass {
 
 impl Drop for MotionPass {
     fn drop(&mut self) {
-        let still_moving = global_motion_engine().lock().end_pass(self.completed);
-        if still_moving && !crate::redraw::request_next_frame(self.window) {
-            crate::wndproc::request_chatbar_anim_timer_start();
+        let (still_moving, wake) = {
+            let mut engine = global_motion_engine().lock();
+            let wake = engine.next_wake();
+            (engine.end_pass(self.completed), wake)
+        };
+        if still_moving {
+            if !crate::redraw::request_next_frame(self.window) {
+                crate::wndproc::request_chatbar_anim_timer_start();
+            }
+        } else if let Some(delay) = wake {
+            crate::redraw::request_frame_after(self.window, delay);
         }
     }
 }

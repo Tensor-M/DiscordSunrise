@@ -19,9 +19,11 @@ import readAllNotifications from "./read-all-notifications.ts";
 import spotifyControls from "./spotify-controls.ts";
 import quickCss from "./quick-css.ts";
 import quickReply from "./quick-reply.ts";
+import gameActivity from "./game-activity.ts";
 import sendTimestamps from "./send-timestamps.ts";
 import textReplace from "./text-replace.ts";
 import customRpc from "./custom-rpc.ts";
+import volumeBooster from "./volume-booster.ts";
 
 export const builtinPlugins: SunrisePlugin<any>[] = [
   silentTyping,
@@ -44,9 +46,11 @@ export const builtinPlugins: SunrisePlugin<any>[] = [
   spotifyControls,
   quickCss,
   quickReply,
+  gameActivity,
   sendTimestamps,
   textReplace,
   customRpc,
+  volumeBooster,
 ];
 
 export {
@@ -70,7 +74,9 @@ export {
   spotifyControls,
   quickCss,
   quickReply,
+  gameActivity,
   sendTimestamps,
   textReplace,
   customRpc,
+  volumeBooster,
 };

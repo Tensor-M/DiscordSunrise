@@ -1,3 +1,11 @@
+mod account;
+mod decorate;
+mod loaded;
+mod removed;
+mod media;
+mod presences;
+mod voice;
+
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
@@ -14,7 +22,7 @@ use sunrise_abi::{
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
-    SyntheticReplayRequest, TemplateDef, TypingRecord, UiNode, UiOp, UserRecord,
+    SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord,
 };
 use sunrise_data::{
@@ -30,10 +38,14 @@ use sunrise_gpui::dom_mutations::{
 };
 use sunrise_gpui::interaction::register_handler_owner;
 use sunrise_gpui::chat_reply::move_reply;
+use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
+use sunrise_gpui::redraw::redraw_with_new_sizes;
 use sunrise_gpui::slots::MapTemplateContext;
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
+use sunrise_gpui::title_bar_buttons;
+use sunrise_hooks::cached_servers::CachedRow;
 use sunrise_hooks::{
     ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
@@ -98,6 +110,9 @@ impl SunriseBridgeConfig {
 
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
+    loaded: loaded::LoadedMessageQueue,
+    told_deletes: removed::ToldDeletes,
+    presence_watchers: presences::PresenceWatchers,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
     fast_meta: Arc<FastMetaStore>,
     runtime_meta: RwLock<Option<Arc<FastMetaStore>>>,
@@ -151,6 +166,9 @@ impl SunriseHostBridge {
 
         Ok(Self {
             shadow_store,
+            loaded: loaded::LoadedMessageQueue::default(),
+            told_deletes: removed::ToldDeletes::default(),
+            presence_watchers: presences::PresenceWatchers::default(),
             meta_json: DashMap::new(),
             fast_meta,
             runtime_meta: RwLock::new(None),
@@ -329,7 +347,53 @@ impl SunriseHostBridge {
         ctx
     }
 
+    pub fn read_login_event(&self, name: &str, json: &str) {
+        if let Err(err) = self.shadow_store.ingest_event(name, json) {
+            tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");
+        }
+        self.tell_changed_presences();
+        self.gateway_pipeline.process_inbound(&GatewayEvent {
+            name: name.to_owned(),
+            domain_id: 0,
+            payload_json: "{}".to_owned(),
+            seq: None,
+            synthetic: false,
+        });
+    }
+
+    pub fn take_cached_row(&self, row: CachedRow<'_>) {
+        let result = match row {
+            CachedRow::Server { id, json } => self.shadow_store.ingest_cached_server(id, json),
+            CachedRow::Channel { json } => self.shadow_store.ingest_cached_channel(json),
+        };
+        if let Err(err) = result {
+            tracing::debug!(error = %err, "the store cannot read a row of Discord's cache");
+        }
+    }
+
     pub fn dispatch_inbound_gateway(
+        &self,
+        event: &GatewayEvent,
+    ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
+        if sunrise_abi::is_login_event(&event.name) {
+            self.read_login_event(&event.name, &event.payload_json);
+            return (GatewayInterceptOutcome::Pass, Some(event.clone()));
+        }
+        if event.name.starts_with("MESSAGE_") {
+            self.store_loaded_messages();
+        }
+        if event.name == "MESSAGE_DELETE" {
+            let deleted = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
+            let id = deleted.and_then(|deleted| deleted["id"].as_str()?.parse().ok());
+            if let Some(id) = id {
+                let answer = self.told_deletes.once(id, || self.tell_plugins(event));
+                return answer.unwrap_or_else(|| (GatewayInterceptOutcome::Pass, Some(event.clone())));
+            }
+        }
+        self.tell_plugins(event)
+    }
+
+    fn tell_plugins(
         &self,
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
@@ -346,6 +410,7 @@ impl SunriseHostBridge {
                 }
             }
         }
+        self.tell_changed_presences();
         (outcome, effective)
     }
 
@@ -430,8 +495,16 @@ impl ShadowStoreReader for SunriseHostBridge {
         self.shadow_store.get_voice_state(user_id)
     }
 
+    fn current_call(&self) -> Option<sunrise_abi::CurrentCall> {
+        self.shadow_store.current_call()
+    }
+
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord> {
         self.shadow_store.get_presence(user_id)
+    }
+
+    fn list_presences(&self) -> Vec<PresenceRecord> {
+        self.shadow_store.list_presences()
     }
 
     fn get_relationships(&self) -> Vec<RelationshipRecord> {
@@ -553,7 +626,7 @@ impl SlotCommitSink for SunriseHostBridge {
 
     fn upsert_gui_mutation(&self, rule: GuiMutationRule) -> Result<(), BridgeError> {
         let selector = match rule.selector {
-            GuiSelector::Exact(s) => GpuiElementSelector::Exact(s),
+            GuiSelector::Exact(s) => GpuiElementSelector::exact(&s),
             GuiSelector::Prefix(s) => GpuiElementSelector::Prefix(s),
             GuiSelector::Contains(s) => GpuiElementSelector::Contains(s),
         };
@@ -602,6 +675,7 @@ impl SlotCommitSink for SunriseHostBridge {
             priority: 0,
             enabled: true,
         });
+        redraw_with_new_sizes();
         Ok(())
     }
 
@@ -612,14 +686,18 @@ impl SlotCommitSink for SunriseHostBridge {
             .list_rules()
             .into_iter()
             .any(|r| r.rule_id == rule_id && r.plugin_id == plugin_id);
-        if owned {
-            let _ = self.gpui.mutations.unregister_rule(rule_id);
+        if owned && self.gpui.mutations.unregister_rule(rule_id) {
+            redraw_with_new_sizes();
         }
         Ok(())
     }
 
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
-        let _ = self.gpui.mutations.unregister_plugin_rules(plugin_id);
+        global_decorations().remove_plugin(plugin_id);
+        self.presence_watchers.remove_plugin(plugin_id);
+        if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
+            redraw_with_new_sizes();
+        }
         Ok(())
     }
 
@@ -694,6 +772,25 @@ impl SlotCommitSink for SunriseHostBridge {
         if self.gpui.chatbar.unregister_plugin_buttons(plugin_id) > 0 {
             invalidate_phoenix_window();
         }
+        Ok(())
+    }
+
+    fn upsert_title_bar_button(&self, spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        register_handler_owner(spec.handler_id, &spec.plugin_id);
+        if let Some(outside) = spec.outside_handler_id {
+            register_handler_owner(outside, &spec.plugin_id);
+        }
+        title_bar_buttons::upsert_title_bar_button(spec);
+        Ok(())
+    }
+
+    fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
+        title_bar_buttons::remove_title_bar_button(plugin_id, button_id);
+        Ok(())
+    }
+
+    fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        title_bar_buttons::clear_title_bar_buttons(plugin_id);
         Ok(())
     }
 

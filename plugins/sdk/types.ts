@@ -1,3 +1,13 @@
+import type { RawAccount } from "./api/account.ts";
+import type { RawDecorate } from "./api/decorate.ts";
+import type { RawPresences } from "./api/presences.ts";
+import type { RawTitleBar } from "./api/title-bar.ts";
+import type { RawLoaded } from "./api/loaded.ts";
+import type { RawMedia } from "./api/media.ts";
+import type { RawOutgoing } from "./api/outgoing.ts";
+import type { RawTimers } from "./api/timers.ts";
+import type { RawVoice } from "./api/voice.ts";
+
 export type Snowflake = string;
 export type NodeId = number;
 export type HandlerId = number;
@@ -73,6 +83,8 @@ export type MotionPreset =
   | { CustomSpring: { stiffness: number; damping: number; mass: number } }
   | { CustomBezier: { p1x: number; p1y: number; p2x: number; p2y: number; duration_ms: number } };
 
+export type HoverMotion = "swing";
+
 export type BindTarget =
   | { Setting: { plugin_id: string; key: string } }
   | { Local: { surface_id: string; key: string } };
@@ -127,9 +139,20 @@ export interface StyleProps {
   max_height?: number;
   overflow?: string;
   cursor?: string;
+  show_on_hover?: boolean;
   hover?: StyleProps;
   focus?: StyleProps;
   motion?: MotionPreset;
+  hide_below?: number;
+  hover_motion?: HoverMotion;
+}
+
+export interface ClockSpec {
+  from_ms: number;
+  to_ms: number | null;
+  at_ms: number;
+  rate: number;
+  running: boolean;
 }
 
 export type WidgetType =
@@ -156,7 +179,9 @@ export type WidgetType =
   | { Spinner: { size?: number | null } }
   | { Tabs: { active: string; items: TabItemSpec[] } }
   | { Card: { title?: string | null; subtitle?: string | null; collapsible?: boolean; open?: boolean } }
-  | { Markdown: string };
+  | { Markdown: string }
+  | { Clock: ClockSpec }
+  | { TimeBar: { clock: ClockSpec; length_ms: number } };
 
 export interface UiNode {
   id: NodeId;
@@ -417,6 +442,7 @@ export interface ChannelRecord {
   parent_id: number | string | null;
   nsfw: boolean;
   last_message_id: number | string | null;
+  recipient_ids: (number | string)[];
 }
 
 export interface MemberRecord {
@@ -451,6 +477,12 @@ export interface MessageRecord {
   received_at_ms: number | null;
 }
 
+export interface CurrentCall {
+  channel_id: Snowflake;
+  guild_id: Snowflake | null;
+  since_ms: number;
+}
+
 export interface VoiceStateRecord {
   guild_id: number | string | null;
   channel_id: number | string | null;
@@ -480,6 +512,8 @@ export interface PresenceRecord {
   desktop_status: string | null;
   mobile_status: string | null;
   web_status: string | null;
+  embedded_status: string | null;
+  vr_status: string | null;
   activities: ActivityRecord[];
 }
 
@@ -559,6 +593,20 @@ export interface ChatbarButtonSpec {
   handler_id: HandlerId;
 }
 
+export interface TitleBarButtonSpec {
+  button_id: string;
+  plugin_id: string;
+  tooltip: string;
+  icon_id: number;
+  active_icon_id: number | null;
+  svg_asset_path: string | null;
+  active_svg_asset_path?: string | null;
+  active: boolean;
+  danger: boolean;
+  handler_id: HandlerId;
+  outside_handler_id: HandlerId | null;
+}
+
 export interface EndpointRuleSpec {
   rule_id: string;
   plugin_id: string;
@@ -598,8 +646,8 @@ export interface RawSunriseHost {
     onResponse(handler: (reqJson: string, respJson: string) => string | null | undefined): number;
     send(method: string, path: string, headersJson?: string, body?: string | null): string;
   };
-  fetch(url: string, optionsJson?: string): string;
-  store: {
+  fetch(url: string, optionsJson?: string): Promise<string>;
+  store: RawPresences & {
     currentUserId(): string | null;
     getUser(id: string): string | null;
     getGuild(id: string): string | null;
@@ -607,6 +655,7 @@ export interface RawSunriseHost {
     getMember(guildId: string, userId: string): string | null;
     getMessage(id: string): string | null;
     getVoiceState(userId: string): string | null;
+    currentCall(): string | null;
     getPresence(userId: string): string | null;
     getRelationships(): string;
     isMessageDeleted(id: string): boolean;
@@ -636,7 +685,7 @@ export interface RawSunriseHost {
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
   };
-  gui?: {
+  gui?: RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;
     append(ruleId: string, selector: string, nodesJson: string): void;
     replaceChildren(ruleId: string, selector: string, nodesJson: string): void;
@@ -689,6 +738,11 @@ export interface RawSunriseHost {
   chat: {
     moveReply(replyJson: string): void;
   };
+  account: RawAccount;
+  media: RawMedia;
+  messages: RawOutgoing & RawLoaded;
+  timers: RawTimers;
+  voice: RawVoice;
   rpc: {
     setActivity(activityJson: string): void;
     clearActivity(): void;
