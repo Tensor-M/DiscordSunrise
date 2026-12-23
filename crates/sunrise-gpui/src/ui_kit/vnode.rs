@@ -597,6 +597,10 @@ fn apply_style_props(out: &mut RetainedNode, node: &UiNode) {
         visual.text_color = None;
     }
 
+    if let UiContent::Svg { hover_motion, .. } = &mut out.content {
+        *hover_motion = props.hover_motion;
+    }
+
     let is_container = matches!(
         node.widget_type,
         WidgetType::Box

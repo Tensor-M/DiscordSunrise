@@ -26,6 +26,7 @@ pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
 mod timeline;
+mod tooltip;
 pub mod veh;
 mod voice_volume;
 

@@ -1,8 +1,10 @@
 import { definePlugin, ui, type SunriseClient } from "@sunrise/sdk";
 
 const BUTTON_ID = "game-activity-toggle";
-/** Discord's row with mute, deafen and the settings, next to the name. */
-const USER_PANEL_BUTTONS = "#account-row #buttons";
+/** Discord's row with the name, mute, deafen and the settings. */
+const ACCOUNT_ROW = "#account-row";
+/** Below this, less than 60 px of the name would be left next to the button. */
+const MIN_ROW_WIDTH = 320;
 const MAX_WAIT_MS = 5000;
 
 const CONTROLLER_SVG =
@@ -54,7 +56,9 @@ function drawButton(ctx: SunriseClient): void {
       style: {
         width: 32,
         height: 32,
+        margin: { top: 0, right: 0, bottom: 0, left: 8 },
         radius: 8,
+        hideBelow: MIN_ROW_WIDTH,
         alignItems: "center",
         justifyContent: "center",
         opacity: isShown === null ? 0.4 : 1,
@@ -65,11 +69,9 @@ function drawButton(ctx: SunriseClient): void {
         },
       },
     },
-    ui.icon(isHidden ? icons.hidden : icons.shown, { style: { width: 20 } }),
+    ui.icon(isHidden ? icons.hidden : icons.shown, { style: { width: 20, hoverMotion: "swing" } }),
   );
-  // Discord scales its own buttons, so the row can be taller than this one.
-  const place = ui.column({ style: { flexGrow: 1, justifyContent: "center" } }, button);
-  ctx.gui.append(USER_PANEL_BUTTONS, place, BUTTON_ID);
+  ctx.gui.append(ACCOUNT_ROW, button, BUTTON_ID);
 }
 
 export default definePlugin({

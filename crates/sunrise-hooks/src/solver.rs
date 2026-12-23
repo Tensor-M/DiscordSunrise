@@ -1040,6 +1040,7 @@ pub fn resolve_binary_with_report(
     insert_messages(&pe, &mut table);
 
     account_actions::add_account_locators(&pe, &mut table);
+    crate::tooltip::add_locators(&pe, &mut table);
     read_all::add_read_all_locators(&pe, &mut table);
     voice_volume::add_volume_locators(&pe, &mut table);
 

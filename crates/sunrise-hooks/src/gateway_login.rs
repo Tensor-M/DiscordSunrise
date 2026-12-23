@@ -2,7 +2,7 @@
 //!
 //! Discord parses both ahead of time, so they do not go through the function that all other events
 //! go through. Each has a function of its own that still gets the text as well. This only reads
-//! it. READY holds the user's sessions and keys, so it never becomes an event for plugins.
+//! it. READY holds the user's sessions and keys, so plugins never get what is in it.
 
 use memchr::memmem;
 use rustc_hash::FxHashSet;
@@ -22,10 +22,6 @@ const READY: &str = "READY";
 const READY_SUPPLEMENTAL: &str = "READY_SUPPLEMENTAL";
 const READY_TEXT: &[u8] = b"READY's apply panicked in a guard";
 const MAX_JSON_LEN: usize = 256 * 1024 * 1024;
-
-pub fn is_login_event(name: &str) -> bool {
-    matches!(name, READY | READY_SUPPLEMENTAL)
-}
 
 pub(crate) fn add_login_locators(pe: &PeImage, table: &mut LocatorTable) {
     let Some(dispatch) = table.rva(RVA_GATEWAY_DISPATCH_SINGLE) else {

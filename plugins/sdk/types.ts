@@ -83,6 +83,8 @@ export type MotionPreset =
   | { CustomSpring: { stiffness: number; damping: number; mass: number } }
   | { CustomBezier: { p1x: number; p1y: number; p2x: number; p2y: number; duration_ms: number } };
 
+export type HoverMotion = "swing";
+
 export type BindTarget =
   | { Setting: { plugin_id: string; key: string } }
   | { Local: { surface_id: string; key: string } };
@@ -141,6 +143,8 @@ export interface StyleProps {
   hover?: StyleProps;
   focus?: StyleProps;
   motion?: MotionPreset;
+  hide_below?: number;
+  hover_motion?: HoverMotion;
 }
 
 export interface ClockSpec {
