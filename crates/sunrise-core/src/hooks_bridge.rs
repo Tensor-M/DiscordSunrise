@@ -21,7 +21,7 @@ use sunrise_abi::{
     RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
-    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON,
+    RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
@@ -63,6 +63,10 @@ use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
 use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
+};
+use sunrise_gpui::chat_edits::{
+    install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
+    save_edit_hook_target, set_chat_edits_hooked,
 };
 use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
 use sunrise_gpui::slash_commands::{
@@ -373,6 +377,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub edit_last_detour: Option<InlineDetour>,
+    pub chat_edit_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -409,6 +414,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             edit_last_detour: None,
+            chat_edit_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1200,6 +1206,36 @@ impl ActiveHooksBundle {
                     |tramp| install_edit_last_orig_ptr(tramp as *mut c_void),
                 )
             });
+        }
+
+        if caps.contains(SunriseCaps::CHAT_EDITS)
+            && !is_hook_quarantined(quarantined, "plan_edit")
+            && !is_hook_quarantined(quarantined, "save_edit")
+        {
+            let plan = locators.rva(RVA_EDIT_PLAN).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    plan_edit_hook_target() as usize,
+                    60,
+                    "plan_edit",
+                    boot_state,
+                    |tramp| install_plan_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let save = locators.rva(RVA_EDIT_SAVE).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    save_edit_hook_target() as usize,
+                    81,
+                    "save_edit",
+                    boot_state,
+                    |tramp| install_save_edit_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            set_chat_edits_hooked(plan.is_some() && save.is_some());
+            self.chat_edit_detours.extend([plan, save].into_iter().flatten());
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)

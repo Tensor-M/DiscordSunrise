@@ -136,6 +136,9 @@ pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_EDIT_SAVE: &str = "edit_save";
+pub const RVA_EDIT_PLAN: &str = "edit_plan";
+pub const RVA_EDIT_HAS_BLANK: &str = "edit_has_blank";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -157,6 +160,7 @@ pub const OFF_CHAT_LIST_ROW: &str = "chat_list_row";
 pub const OFF_CHAT_ITEMS: &str = "chat_items";
 pub const OFF_CHAT_STATE: &str = "chat_state";
 pub const OFF_CHAT_STATE_REPLY: &str = "chat_state_reply";
+pub const OFF_CHAT_STATE_EDIT: &str = "chat_state_edit";
 pub const OFF_ITEM_ID: &str = "item_id";
 pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
@@ -288,6 +292,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
+    RVA_EDIT_SAVE,
+    RVA_EDIT_PLAN,
+    RVA_EDIT_HAS_BLANK,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -323,6 +330,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CHAT_ITEMS,
     OFF_CHAT_STATE,
     OFF_CHAT_STATE_REPLY,
+    OFF_CHAT_STATE_EDIT,
     OFF_ITEM_ID,
     OFF_ITEM_LIST,
     OFF_ITEM_MESSAGE,

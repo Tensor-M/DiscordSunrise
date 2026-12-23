@@ -57,6 +57,12 @@ pub struct ViewContext {
     entity_type: [u64; 2],
 }
 
+impl ViewContext {
+    pub(crate) fn app(&self) -> usize {
+        self.app
+    }
+}
+
 pub type FnChatSubmit = unsafe extern "C" fn(
     chat: *mut c_void,
     flag: u8,
@@ -73,7 +79,7 @@ pub type FnChatPlan = unsafe extern "C" fn(
 pub type FnChatEnter =
     unsafe extern "C" fn(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext) -> u8;
 type FnPlanDrop = unsafe extern "C" fn(plan: *mut Plan);
-type FnAppEntity =
+pub(crate) type FnAppEntity =
     unsafe extern "C" fn(entities: *mut c_void, index: u32, generation: u32) -> *mut c_void;
 
 static ORIG_CHAT_SUBMIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -82,6 +88,9 @@ static ORIG_CHAT_ENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut())
 static ORIG_COMMAND_LIST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Discord answers with these numbers for messages. The rest is something else, like a command.
+const MESSAGE_PLANS: std::ops::Range<i64> = i64::MIN..PLAN_NOTHING;
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -110,12 +119,25 @@ struct Chat {
     cx: ViewContext,
 }
 
-/// A command as it stands in the message box.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A command as it stands in the message box, or a message that plugins want to see first.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TypedCommand {
     pub text: String,
     pub channel_id: u64,
+    /// The message that this is an edit of.
+    pub edited: Option<u64>,
     chat: Option<Chat>,
+    run: u64,
+}
+
+/// Without the text, because this ends up in logs.
+impl std::fmt::Debug for TypedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedCommand")
+            .field("run", &self.run)
+            .field("is_edit", &self.edited.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TypedCommand {
@@ -124,9 +146,46 @@ impl TypedCommand {
         Self {
             text: text.into(),
             channel_id,
+            edited: None,
             chat: None,
+            run: next_run(),
         }
     }
+
+    pub(crate) fn typed(
+        text: &str,
+        channel_id: u64,
+        window: *mut c_void,
+        flag: u8,
+        cx: ViewContext,
+        edited: Option<u64>,
+    ) -> Self {
+        let chat = Chat {
+            window: window as usize,
+            flag,
+            cx,
+        };
+        Self {
+            edited,
+            chat: Some(chat),
+            ..Self::new(text, channel_id)
+        }
+    }
+
+    /// Different for everything that is typed, even if it is the same text again.
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    fn is_same_text(&self, other: &Self) -> bool {
+        let what = |typed: &Self| (typed.channel_id, typed.edited, typed.chat);
+        self.text == other.text && what(self) == what(other)
+    }
+}
+
+fn next_run() -> u64 {
+    static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+    NEXT_RUN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What happens to the message box when a command is done.
@@ -145,6 +204,13 @@ pub trait CommandHost: Send + Sync {
     /// Called on the UI thread. `finish_command` has to follow, from any thread.
     fn run(&self, command: TypedCommand);
     fn commands(&self) -> Vec<CommandDef>;
+    /// Called on the UI thread for every message, so it has to be quick.
+    fn wants_messages(&self) -> bool {
+        false
+    }
+    /// Called on the UI thread with a message that is not sent yet, or an edit that is not saved
+    /// yet. `finish_command` has to follow, from any thread.
+    fn check_message(&self, _message: TypedCommand) {}
 }
 
 static HOST: Mutex<Option<Arc<dyn CommandHost>>> = Mutex::new(None);
@@ -394,9 +460,8 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     match submitting {
         Submitting::Typed(chat) => {
             let command = TypedCommand {
-                text: typed.to_owned(),
-                channel_id,
                 chat: Some(chat),
+                ..TypedCommand::new(typed, channel_id)
             };
             let tag = plan_for(typed);
             let is_discords = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
@@ -406,6 +471,10 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
                 if start_running(&command) {
                     host.run(command);
                 }
+            } else if MESSAGE_PLANS.contains(&tag) && wants_messages() {
+                unsafe { drop_plan(bindings, plan) };
+                answer(PLAN_NOTHING);
+                hand_to_plugins(command);
             }
             unsafe { hold_message(bindings, plan, typed) };
         }
@@ -492,19 +561,42 @@ unsafe fn drop_plan(bindings: Bindings, plan: *mut Plan) {
     }
 }
 
-/// False if the same command is running in the same chat already.
+pub(crate) fn hold_text(text: &str) {
+    HELD.lock().push(text.to_owned());
+}
+
+pub(crate) fn wants_messages() -> bool {
+    host().is_some_and(|host| host.wants_messages())
+}
+
+/// The text stays where it was typed until `finish_command` is called.
+pub(crate) fn hand_to_plugins(message: TypedCommand) {
+    if let Some(host) = host().filter(|_| start_running(&message)) {
+        host.check_message(message);
+    }
+}
+
+/// False if the same command is running in the same chat already. After `LONGEST_RUN` a new one
+/// takes its place, and what comes of the old one no longer counts.
 fn start_running(command: &TypedCommand) -> bool {
     let mut running = RUNNING.lock();
-    running.retain(|(_, started)| started.elapsed() < LONGEST_RUN);
-    let is_new = running.iter().all(|(other, _)| other != command);
+    running.retain(|(other, started)| {
+        !other.is_same_text(command) || started.elapsed() < LONGEST_RUN
+    });
+    let is_new = running.iter().all(|(other, _)| !other.is_same_text(command));
     if is_new {
         running.push((command.clone(), Instant::now()));
     }
     is_new
 }
 
+fn is_running(command: &TypedCommand) -> bool {
+    let running = RUNNING.lock();
+    running.iter().any(|(other, _)| other.run == command.run)
+}
+
 fn forget_running(command: &TypedCommand) {
-    RUNNING.lock().retain(|(other, _)| other != command);
+    RUNNING.lock().retain(|(other, _)| other.run != command.run);
 }
 
 /// Call when a command is done. `on_unsent` is called if there was something to send, and Discord
@@ -541,6 +633,9 @@ struct Finish {
 impl Finish {
     /// Discord's windows cannot be touched while it is updating them.
     fn run_or_retry(self, retries: u32) {
+        if !is_running(&self.command) {
+            return;
+        }
         match self.submit_again() {
             Some(true) => forget_running(&self.command),
             Some(false) => self.give_up(),
@@ -595,6 +690,12 @@ impl Finish {
         if view.is_null() {
             return false;
         }
+        if let Some(message_id) = self.command.edited {
+            let (text, content) = (&self.command.text, self.content.as_deref());
+            return content.is_some_and(|content| unsafe {
+                crate::chat_edits::save(view, window, &mut cx, message_id, text, content)
+            });
+        }
         let outer = SUBMITTING.replace(Some(Submitting::Finishing {
             command: self.command.clone(),
             content: self.content.clone(),
@@ -642,7 +743,7 @@ struct OptionRow {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct StaticStr {
+pub(crate) struct StaticStr {
     ptr: *const u8,
     len: usize,
 }
@@ -668,7 +769,7 @@ impl StaticStr {
         Self::from(&*Box::leak(text.into_boxed_str()))
     }
 
-    unsafe fn as_str<'a>(self) -> Option<&'a str> {
+    pub(crate) unsafe fn as_str<'a>(self) -> Option<&'a str> {
         if self.ptr.is_null() || self.len > MAX_TEXT_LEN {
             return None;
         }
@@ -1003,12 +1104,12 @@ fn plain_description(description: &str, name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sunrise_abi::CommandOption;
 
     static APP: [u64; 1] = [0];
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    pub(crate) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// What the pretended Discord does.
     #[derive(Default)]
@@ -1169,6 +1270,7 @@ mod tests {
     struct Plugins {
         ran: Mutex<Vec<TypedCommand>>,
         commands: Mutex<Vec<CommandDef>>,
+        wants_messages: AtomicBool,
     }
 
     impl CommandHost for Plugins {
@@ -1185,6 +1287,14 @@ mod tests {
 
         fn commands(&self) -> Vec<CommandDef> {
             self.commands.lock().clone()
+        }
+
+        fn wants_messages(&self) -> bool {
+            self.wants_messages.load(Ordering::Relaxed)
+        }
+
+        fn check_message(&self, message: TypedCommand) {
+            self.ran.lock().push(message);
         }
     }
 
@@ -1224,13 +1334,27 @@ mod tests {
         APP.as_ptr() as *mut c_void
     }
 
-    fn start_discord(names: &[&str]) -> Arc<Plugins> {
+    pub(crate) fn install_orig_ptrs() {
         install_chat_submit_orig_ptr(discord_submit as *mut c_void);
         install_chat_plan_orig_ptr(discord_plan as *mut c_void);
         install_chat_enter_orig_ptr(discord_enter as *mut c_void);
         install_command_list_orig_ptr(discord_list as *mut c_void);
         *BINDINGS.lock() = Some(bindings());
         RUNNING.lock().clear();
+    }
+
+    pub(crate) fn view_context() -> ViewContext {
+        ViewContext {
+            app: app() as usize,
+            entity_index: 7,
+            entity_generation: 3,
+            entity_counts: 0,
+            entity_type: [0; 2],
+        }
+    }
+
+    fn start_discord(names: &[&str]) -> Arc<Plugins> {
+        install_orig_ptrs();
         with_chat(|chat| chat.is_list_open = false);
         DISCORD.set(Discord {
             channel_id: 200,
@@ -1247,13 +1371,7 @@ mod tests {
     }
 
     fn press_enter() {
-        let mut cx = ViewContext {
-            app: app() as usize,
-            entity_index: 7,
-            entity_generation: 3,
-            entity_counts: 0,
-            entity_type: [0; 2],
-        };
+        let mut cx = view_context();
         unsafe {
             sunrise_chat_submit_detour(
                 chat_ptr(),
@@ -1441,6 +1559,88 @@ mod tests {
         hold_messages(false);
         assert_eq!(sent(), Vec::<String>::new());
         assert_eq!(DISCORD.with_borrow(|discord| discord.used_own_command), 0);
+    }
+
+    fn start_with_messages() -> Arc<Plugins> {
+        let plugins = start_discord(&["timestamp"]);
+        plugins.wants_messages.store(true, Ordering::Relaxed);
+        plugins
+    }
+
+    #[test]
+    fn a_message_waits_for_the_plugins_and_is_sent_once() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        type_in_box("grüner Hund");
+        press_enter();
+        press_enter();
+        assert_eq!(sent(), Vec::<String>::new());
+        assert_eq!(message_box(), "grüner Hund");
+        let ran = plugins.ran.lock().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!((ran[0].text.as_str(), ran[0].edited), ("grüner Hund", None));
+
+        assert!(finish(&ran[0], Some("green dog")));
+        assert_eq!(sent(), ["green dog"]);
+        assert_eq!(message_box(), "");
+        assert_eq!(plugins.ran.lock().len(), 1, "what plugins sent went to them again");
+        // The same text again, before anyone pressed Enter.
+        type_in_box("grüner Hund");
+        assert!(!is_running(&ran[0]));
+    }
+
+    #[test]
+    fn plugins_do_not_see_what_is_not_a_message() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        let too_long = "a".repeat(3000);
+        for text in ["", "/shrug oh well", "/bot do something", &too_long] {
+            type_in_box(text);
+            press_enter();
+        }
+        assert!(plugins.ran.lock().is_empty());
+        assert_eq!(DISCORD.with_borrow(|discord| discord.used_own_command), 2);
+        assert_eq!(message_box(), too_long);
+
+        type_in_box("/timestamp now");
+        press_enter();
+        assert_eq!(plugins.ran.lock().len(), 1, "a command is not a message as well");
+    }
+
+    #[test]
+    fn an_answer_that_took_too_long_no_longer_counts() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_with_messages();
+        type_in_box("hi");
+        press_enter();
+        let Some(long_ago) = Instant::now().checked_sub(LONGEST_RUN) else {
+            return;
+        };
+        RUNNING.lock()[0].1 = long_ago;
+        // Something else does not end it, the same text does.
+        type_in_box("other");
+        press_enter();
+        let ran = plugins.ran.lock().clone();
+        assert!(is_running(&ran[0]) && is_running(&ran[1]));
+        type_in_box("hi");
+        press_enter();
+        let ran = plugins.ran.lock().clone();
+        assert_eq!(ran.len(), 3);
+        assert!(!is_running(&ran[0]) && is_running(&ran[2]));
+
+        let late = Finish {
+            command: ran[0].clone(),
+            content: Some("late".to_owned()),
+            on_unsent: Some(Box::new(|| panic!("the new one is still running"))),
+        };
+        late.run_or_retry(0);
+        assert_eq!(sent(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn typed_text_does_not_end_up_in_logs() {
+        let message = TypedCommand::new("something private", 200);
+        assert!(!format!("{message:?}").contains("private"));
     }
 
     #[test]

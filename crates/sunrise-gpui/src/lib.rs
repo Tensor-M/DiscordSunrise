@@ -1,5 +1,6 @@
 pub mod animations;
 pub mod assets;
+pub mod chat_edits;
 pub mod chat_reply;
 pub mod chatbar;
 pub mod d3d11_renderer;
@@ -203,6 +204,7 @@ impl GpuiSubsystem {
         crate::title_bar::install_title_bar_from_locators(module_base, &locators, wrap);
         crate::slash_commands::install_slash_commands_from_locators(module_base, &locators, wrap);
         crate::chat_reply::install_chat_reply_from_locators(module_base, &locators, wrap);
+        crate::chat_edits::install_chat_edits_from_locators(module_base, &locators, wrap);
     }
 
     pub fn sync_fast_path_flags(&self) {

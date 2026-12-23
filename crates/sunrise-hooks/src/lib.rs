@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod allocator;
 mod chat_commands;
+mod chat_edits;
 mod chat_reply;
 pub mod detour;
 pub mod error;

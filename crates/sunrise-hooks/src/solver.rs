@@ -18,6 +18,7 @@ use sunrise_abi::{
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
+    OFF_CHAT_STATE_EDIT, RVA_EDIT_HAS_BLANK, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     OFF_CHAT_STATE_REPLY, OFF_ITEM_ID, OFF_ITEM_LIST, OFF_ITEM_MESSAGE, OFF_MESSAGE_FLAGS,
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
@@ -58,6 +59,7 @@ use sunrise_abi::{
 use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
 };
+use crate::chat_edits::solve_chat_edits;
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
@@ -987,6 +989,16 @@ pub fn resolve_binary_with_report(
                 ] {
                     table.struct_offsets.insert(key.to_owned(), off);
                 }
+                if let Some(edits) = solve_chat_edits(&pe, chat.submit, reply.state_off) {
+                    for (key, rva) in [
+                        (RVA_EDIT_SAVE, edits.save),
+                        (RVA_EDIT_PLAN, edits.plan),
+                        (RVA_EDIT_HAS_BLANK, edits.has_blank),
+                    ] {
+                        table.rvas.insert(key.to_owned(), rva as u64);
+                    }
+                    table.struct_offsets.insert(OFF_CHAT_STATE_EDIT.to_owned(), edits.edit_off);
+                }
             }
         }
     }
@@ -1401,6 +1413,14 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         && caps.contains(SunriseCaps::INVALIDATOR_PACING)
     {
         caps |= SunriseCaps::CHAT_REPLY;
+    }
+    if [RVA_EDIT_SAVE, RVA_EDIT_PLAN, RVA_EDIT_HAS_BLANK]
+        .iter()
+        .all(|key| table.rva(key).is_some())
+        && table.offset(OFF_CHAT_STATE_EDIT).is_some()
+        && caps.contains(SunriseCaps::CHAT_COMMANDS)
+    {
+        caps |= SunriseCaps::CHAT_EDITS;
     }
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;
