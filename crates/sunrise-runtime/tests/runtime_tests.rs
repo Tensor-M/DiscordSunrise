@@ -1406,6 +1406,22 @@ fn settings_form_generator_commands_and_mock_ipc_rpc() {
         .expect("dispatch greet")
         .expect("matched greet");
     assert_eq!(res.reply_text.as_deref(), Some("999|hello world|true"));
+    let replies = [
+        ("/greet target:<@999> note:hello big world loud:true", "999|hello big world|true"),
+        ("/greet target:<@999> loud:true hello", "999|hello|true"),
+        ("/greet note:\"loud:true is text\" target:999 ", "999|loud:true is text|false"),
+        ("/greet NOTE:a 5\" pipe: long TARGET:999", "999|a 5\" pipe: long|false"),
+        ("/greet target:999 note: loud:", "999||false"),
+        ("/greet target:999 note:\"\" loud", "999|\"\" loud|false"),
+        ("/greet 999 note:\"\"", "999||false"),
+        ("/greet 999 https://example.org", "999|https://example.org|false"),
+        ("/greet 999 note:été loud:on", "999|été|true"),
+    ];
+    for (text, want) in replies {
+        let reply = cmds.parse_and_dispatch(text, None, None).unwrap().unwrap().reply_text;
+        assert_eq!(reply.as_deref(), Some(want), "{text}");
+    }
+    assert!(cmds.parse_and_dispatch("/greet target: hello", None, None).is_err());
     assert!(cmds.parse_and_dispatch("/greet", None, None).is_err());
     let found = |text: &str| cmds.find(text).map(|command| command.name);
     assert_eq!(found(" /GREET you").as_deref(), Some("greet"));

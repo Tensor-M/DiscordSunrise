@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 15;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 16;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -128,6 +128,9 @@ pub const RVA_CHAT_PLAN: &str = "chat_plan";
 pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
 pub const RVA_CHAT_ENTER: &str = "chat_enter";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_TYPED_COMMAND: &str = "typed_command";
+pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
+pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -264,6 +267,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_PLAN_DROP,
     RVA_CHAT_ENTER,
     RVA_COMMAND_LIST,
+    RVA_TYPED_COMMAND,
+    RVA_COMMAND_BY_ID,
+    RVA_COMMAND_FROM_ROW,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
