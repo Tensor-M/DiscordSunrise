@@ -10,7 +10,8 @@ use crate::ui::{HandlerId, NodeId, StyleProps, UiNode};
 pub enum DecorationPlace {
     #[default]
     End,
-    /// Right after the name of the person the element is about. At the end if it shows none.
+    /// Right after the name of the person the element is about. Without a name, at the end of the
+    /// element if it is a row, and nowhere if not.
     Name,
 }
 
