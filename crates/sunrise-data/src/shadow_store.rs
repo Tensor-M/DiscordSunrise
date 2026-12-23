@@ -5,11 +5,12 @@ use dashmap::{DashMap, DashSet};
 use parking_lot::RwLock;
 use serde_json::Value;
 use sunrise_abi::{
-    ActivityRecord, ChannelRecord, GatewayEvent, GuildRecord, HydrationLevel, MemberRecord,
-    MessageEdit, MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,
+    ActivityRecord, ChannelRecord, CurrentCall, GatewayEvent, GuildRecord, HydrationLevel,
+    MemberRecord, MessageEdit, MessageRecord, PresenceRecord, ReadStateRecord, RelationshipRecord, RoleRecord,
     ShadowStoreReader, ShadowStoreStats, Snowflake, TypingRecord, UserRecord, VoiceStateRecord,
 };
 
+use crate::current_call::{CallTracker, now_ms};
 use crate::error::DataError;
 use crate::proto::parse_snowflake_value;
 
@@ -146,6 +147,7 @@ pub struct ShadowStore {
     message_edits: RwLock<HashMap<Snowflake, Vec<MessageEdit>>>,
     edit_order: RwLock<std::collections::VecDeque<Snowflake>>,
     message_capacity: usize,
+    call: RwLock<CallTracker>,
 }
 
 impl Default for ShadowStore {
@@ -181,6 +183,7 @@ impl ShadowStore {
             message_edits: RwLock::new(HashMap::new()),
             edit_order: RwLock::new(std::collections::VecDeque::new()),
             message_capacity: cap,
+            call: RwLock::default(),
         }
     }
 
@@ -296,6 +299,7 @@ impl ShadowStore {
             self.current_user_id.store(user.id, Ordering::Release);
             self.users.insert(user.id, user);
         }
+        self.call.write().on_ready(data, now_ms());
         if let Some(users) = data.get("users").and_then(Value::as_array) {
             for user in users.iter().filter_map(parse_user) {
                 self.users.insert(user.id, user);
@@ -799,6 +803,9 @@ impl ShadowStore {
         let Some(vs) = parse_voice_state(data) else {
             return;
         };
+        if self.current_user_id() == Some(vs.user_id) {
+            self.call.write().on_voice_state(&vs, data, now_ms());
+        }
         if vs.channel_id.is_some() {
             self.voice_states.insert(vs.user_id, vs);
         } else {
@@ -914,6 +921,10 @@ impl ShadowStoreReader for ShadowStore {
 
     fn get_voice_state(&self, user_id: Snowflake) -> Option<VoiceStateRecord> {
         self.voice_states.get(&user_id).map(|v| v.clone())
+    }
+
+    fn current_call(&self) -> Option<CurrentCall> {
+        self.call.read().current()
     }
 
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord> {
