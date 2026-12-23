@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use sunrise_abi::{
-    LocatorTable, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_TIMELINE_CHANNEL, OFF_TIMELINE_DUE,
-    RVA_CLIENT_NOW, RVA_MESSAGE_DROP, Snowflake,
+    LocatorTable, OFF_ITEM_ID, OFF_ITEM_MESSAGE, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE,
+    OFF_TIMELINE_CHANNEL, OFF_TIMELINE_DUE, RVA_CLIENT_NOW, RVA_MESSAGE_DROP, Snowflake,
 };
 
 use crate::allocator::global_allocator;
@@ -79,6 +80,15 @@ struct Layout {
     arc_size: usize,
     drop_message: FnDropMessage,
     clock: Option<Clock>,
+    row: Option<RowLayout>,
+}
+
+/// In the `Arc` of a row.
+#[derive(Clone, Copy)]
+struct RowLayout {
+    id: usize,
+    /// Its `Arc<Message>`.
+    message: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +124,24 @@ impl MessageArc {
             };
             (read_id == id).then_some(message)
         }
+    }
+
+    /// The message as Discord last had it, with its reactions and whatever else came after the
+    /// text. `rows` are the rows that the chat had until now.
+    unsafe fn from_rows(layout: Layout, rows: &[usize], id: Snowflake) -> Option<Self> {
+        let row_layout = layout.row?;
+        rows.iter().find_map(|row| unsafe {
+            if ((row + row_layout.id) as *const u64).read() != id {
+                return None;
+            }
+            let message = ((row + row_layout.message) as *const *mut u8).read();
+            let message = ManuallyDrop::new(Self {
+                message: NonNull::new(message)?,
+                drop_message: layout.drop_message,
+            });
+            let message_id = message.message.add(layout.message_id).cast::<u64>().read();
+            (message_id == id).then(|| Self::clone(&message))
+        })
     }
 
     fn strong_count(&self) -> &AtomicUsize {
@@ -238,6 +266,10 @@ fn find_layout(module_base: usize, locators: &LocatorTable) -> Option<Layout> {
         arc_size: ARC_HEADER + locators.offset(OFF_MESSAGE_SIZE)?,
         drop_message: unsafe { std::mem::transmute::<usize, FnDropMessage>(drop_message) },
         clock: find_clock(module_base, locators),
+        row: locators
+            .offset(OFF_ITEM_ID)
+            .zip(locators.offset(OFF_ITEM_MESSAGE))
+            .map(|(id, message)| RowLayout { id, message }),
     };
     (layout.message_id >= ARC_HEADER && layout.message_id + 8 <= layout.arc_size).then_some(layout)
 }
@@ -290,7 +322,7 @@ struct Shown {
     entries: Vec<[usize; 2]>,
 }
 
-fn kept_for(timeline: *const u8) -> Option<Shown> {
+fn kept_for(timeline: *const u8, rows: &[usize]) -> Option<Shown> {
     let layout = (*LAYOUT.read())?;
     let mut kept = KEPT.lock();
     let kept = kept.as_mut().filter(|kept| !kept.channels.is_empty())?;
@@ -301,7 +333,8 @@ fn kept_for(timeline: *const u8) -> Option<Shown> {
         .iter_mut()
         .filter_map(|(&id, kept)| {
             if kept.message.is_none() {
-                kept.message = MessageArc::from_json(layout, id, &kept.json);
+                kept.message = unsafe { MessageArc::from_rows(layout, rows, id) }
+                    .or_else(|| MessageArc::from_json(layout, id, &kept.json));
             }
             Some((id, kept.message.clone()?))
         })
@@ -333,7 +366,15 @@ unsafe extern "C" fn timeline_rows_detour(
 ) -> usize {
     let orig: FnTimelineRows =
         unsafe { std::mem::transmute(ORIG_TIMELINE_ROWS.load(Ordering::Acquire)) };
-    let shown = catch_unwind(AssertUnwindSafe(|| kept_for(timeline))).unwrap_or(None);
+    let shown = catch_unwind(AssertUnwindSafe(|| {
+        let rows = match old_rows {
+            0 => &[],
+            _ if old_len > MAX_WINDOW => &[],
+            _ => unsafe { std::slice::from_raw_parts(old_rows as *const usize, old_len) },
+        };
+        kept_for(timeline, rows)
+    }))
+    .unwrap_or(None);
     let has_kept = shown.is_some();
     if has_kept {
         SHOWN.set(shown);
@@ -669,6 +710,7 @@ mod tests {
             now: test_now,
             due: 16,
         }),
+        row: Some(RowLayout { id: 8, message: 16 }),
     };
     static LIVE_MESSAGES: AtomicUsize = AtomicUsize::new(0);
     static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -818,6 +860,13 @@ mod tests {
             .iter()
             .map(|message| [message.message.as_ptr() as usize, 0])
             .collect();
+        // The chat had a row for each of these when message 30 was deleted.
+        let last_seen = MessageArc::from_json(TEST_LAYOUT, 30, "30").unwrap();
+        let old_rows = [
+            [0, 29, last_seen.message.as_ptr() as usize],
+            [0, 30, last_seen.message.as_ptr() as usize],
+        ];
+        let old_rows = old_rows.each_ref().map(|row| row.as_ptr() as usize);
         let drawn_in = |channel: u64| {
             let timeline = [0, channel];
             let mut rows: Vec<u64> = Vec::new();
@@ -827,8 +876,8 @@ mod tests {
                     timeline.as_ptr().cast(),
                     (&raw const window).cast(),
                     0,
-                    0,
-                    0,
+                    old_rows.as_ptr() as usize,
+                    old_rows.len(),
                     0,
                 )
             };
@@ -860,13 +909,25 @@ mod tests {
             assert_eq!(drawn_in(400), [10, 15, 20, 25]);
         }
         assert_eq!(drawn_in(401), [10, 20]);
-        assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 4);
+        assert_eq!(LIVE_MESSAGES.load(Ordering::SeqCst), 5);
 
         let reply = 0;
         for (action, id) in [(reply, 15), (reply, 20), (COPY_ACTIONS[0], 15)] {
             unsafe { message_action_detour(std::ptr::null(), action, id, 0) };
         }
         assert_eq!(*ACTIONS.lock(), [(reply, 20), (COPY_ACTIONS[0], 15)]);
+
+        keep_message("logger", 402, 30, "30".into());
+        assert_eq!(drawn_in(402), [10, 20, 30]);
+        assert_eq!(
+            LIVE_MESSAGES.load(Ordering::SeqCst),
+            5,
+            "Discord's own message is shown on"
+        );
+        assert_eq!(last_seen.strong_count().load(Ordering::SeqCst), 2);
+        assert_eq!(forget_kept_messages("logger", Some(30)), [30]);
+        assert_eq!(last_seen.strong_count().load(Ordering::SeqCst), 1);
+        drop(last_seen);
 
         assert_eq!(forget_kept_messages("logger", Some(15)), [15]);
         assert_eq!(update(), Some(ALARM_MS));

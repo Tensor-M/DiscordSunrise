@@ -201,6 +201,8 @@ const LOADING_CATALOG: &str = "Loading the list of plugins.";
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// How long Discord may take longer to close so that the last changes get saved.
 const LOADED_MESSAGES_PER_CALL: usize = 50;
+/// How long Discord waits with removing a message until the plugins know.
+const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
@@ -1953,6 +1955,9 @@ impl SunriseCoreSession {
                 }
             }
             UiJob::LoadedMessages => self.dispatch_loaded_messages(),
+            UiJob::RemovedMessage { channel_id, id } => {
+                self.bridge.tell_removed_message(*channel_id, *id);
+            }
             UiJob::ShowsActivity(state) => self.runtime.js_host().notify_shows_activity(*state),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
             UiJob::PluginTimers => self.run_plugin_timers(),
@@ -1969,6 +1974,13 @@ impl SunriseCoreSession {
         if self.bridge.queue_loaded_message(json) {
             self.queue_ui_job(UiJob::LoadedMessages);
         }
+    }
+
+    /// Call it right before Discord removes a message. If the plugins are busy, it does not wait
+    /// long for them.
+    pub fn tell_removed_message(&self, channel_id: Snowflake, id: Snowflake) {
+        self.queue_ui_job(UiJob::RemovedMessage { channel_id, id });
+        self.bridge.wait_for_told_delete(id, TELL_REMOVED_TIMEOUT);
     }
 
     fn dispatch_loaded_messages(&self) {
@@ -2235,6 +2247,12 @@ impl SunriseCoreSession {
         sunrise_hooks::set_loaded_message_callback(move |json| {
             if let Some(session) = weak.upgrade() {
                 session.take_loaded_message(json);
+            }
+        });
+        let weak = Arc::downgrade(self);
+        sunrise_hooks::set_removed_message_callback(move |channel_id, id| {
+            if let Some(session) = weak.upgrade() {
+                session.tell_removed_message(channel_id, id);
             }
         });
         let weak = Arc::downgrade(self);

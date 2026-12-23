@@ -9,12 +9,14 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use parking_lot::RwLock;
 use sunrise_abi::{
     LocatorTable, OFF_ITEM_ID, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_MESSAGE_TYPE, OFF_TIMELINE_CHANNEL,
-    OFF_TIMELINE_DUE, RVA_CLIENT_NOW, RVA_MESSAGE_DROP, RVA_MESSAGE_FROM_JSON, RVA_MESSAGE_SLICES, RVA_TIMELINE_ROWS, RVA_TIMELINE_UPDATE,
+    OFF_TIMELINE_DUE, RVA_CLIENT_NOW, RVA_MESSAGE_DROP, RVA_MESSAGE_FROM_JSON,
+    RVA_MESSAGE_SLICES, RVA_REMOVE_MESSAGE, RVA_TIMELINE_ROWS, RVA_TIMELINE_UPDATE,
 };
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
+use crate::removed_messages::solve_remove_message;
 use crate::timeline::{
     solve_message_size, solve_timeline, solve_timeline_clock, solve_timeline_update,
 };
@@ -105,6 +107,7 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
         (RVA_MESSAGE_DROP, Some(timeline.drop_message)),
         (RVA_TIMELINE_UPDATE, update),
         (RVA_CLIENT_NOW, clock.map(|clock| clock.now)),
+        (RVA_REMOVE_MESSAGE, solve_remove_message(pe)),
     ] {
         if let Some(rva) = rva {
             table.rvas.insert(key.to_owned(), rva.into());

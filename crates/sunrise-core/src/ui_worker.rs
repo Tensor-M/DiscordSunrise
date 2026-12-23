@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, UiEvent};
+use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, Snowflake, UiEvent};
 use sunrise_data::MarketplacePackage;
 use sunrise_gpui::drawer::DrawerCommand;
 use sunrise_gpui::interaction::settle_pending_values;
@@ -45,6 +45,11 @@ pub enum UiJob {
     DroppedRequest(RestRequest),
     /// Hands the messages that Discord has loaded to the plugins.
     LoadedMessages,
+    /// Tells the plugins about a message that Discord is about to remove.
+    RemovedMessage {
+        channel_id: Snowflake,
+        id: Snowflake,
+    },
     /// Whether others see the activity now.
     ShowsActivity(Option<bool>),
     RefreshSnapshot,
@@ -74,6 +79,7 @@ impl UiJob {
             Self::OverlayEvents => "overlay events",
             Self::DroppedRequest(_) => "dropped request",
             Self::LoadedMessages => "loaded messages",
+            Self::RemovedMessage { .. } => "removed message",
             Self::ShowsActivity(_) => "activity",
             Self::RefreshSnapshot => "refresh",
             Self::PluginTimers => "plugin timers",

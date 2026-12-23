@@ -20,6 +20,7 @@ pub mod net;
 mod node_render;
 pub mod pe;
 mod read_all;
+mod removed_messages;
 pub mod sandbox_shield;
 mod share_activity;
 mod shared_number;
@@ -69,6 +70,9 @@ pub use kept_messages::{
 };
 pub use loaded_messages::{
     install_message_from_json_orig, message_from_json_hook_target, set_loaded_message_callback,
+};
+pub use removed_messages::{
+    install_remove_message_orig, remove_message_hook_target, set_removed_message_callback,
 };
 pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{

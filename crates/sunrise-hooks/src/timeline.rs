@@ -45,16 +45,28 @@ fn functions_that_check_type(pe: &PeImage, type_off: u32) -> FxHashSet<u32> {
     // cmp byte ptr [message + type_off], HIDDEN_TYPE
     let mut check = type_off.to_le_bytes().to_vec();
     check.push(HIDDEN_TYPE);
+    functions_with_bytes(pe, &check, |text, at| {
+        at >= 2 && text[at - 2] == 0x80 && text[at - 1] & 0xF8 == 0xB8
+    })
+}
+
+/// The functions that have `bytes` somewhere in their code, at a place that `is_match` agrees to.
+pub(crate) fn functions_with_bytes(
+    pe: &PeImage,
+    bytes: &[u8],
+    is_match: impl Fn(&[u8], usize) -> bool + Sync,
+) -> FxHashSet<u32> {
     let text = pe.text_bytes();
     let text_rva = pe.text.virtual_address;
+    let is_match = &is_match;
     let sites: Vec<u32> = (0..text.len().div_ceil(CHUNK))
         .into_par_iter()
         .flat_map_iter(|chunk| {
             let start = chunk * CHUNK;
-            let end = (start + CHUNK + check.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], &check)
-                .map(|at| start + at)
-                .filter(|&at| at >= 2 && text[at - 2] == 0x80 && text[at - 1] & 0xF8 == 0xB8)
+            let end = (start + CHUNK + bytes.len() - 1).min(text.len());
+            memmem::find_iter(&text[start..end], bytes)
+                .map(move |at| start + at)
+                .filter(move |&at| is_match(text, at))
                 .map(|at| text_rva + at as u32)
                 .collect::<Vec<_>>()
         })

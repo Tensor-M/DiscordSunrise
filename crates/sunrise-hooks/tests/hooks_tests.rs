@@ -244,6 +244,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (sunrise_abi::RVA_TIMELINE_ROWS, 0x0f7f3030),
         (sunrise_abi::RVA_TIMELINE_UPDATE, 0x08197d30),
         (sunrise_abi::RVA_CLIENT_NOW, 0x0c5325f0),
+        (sunrise_abi::RVA_REMOVE_MESSAGE, 0x0c82fb40),
         (RVA_COMMAND_SELECTED_EVENT, 0x0c71da10),
         (RVA_CHAT_EDIT_LAST, 0x05fc5df0),
         (RVA_EDIT_LAST_ACTION, 0x14901488),
