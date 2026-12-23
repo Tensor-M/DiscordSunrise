@@ -11,7 +11,8 @@ use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
-    RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_LIST,
+    RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
+    RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE,
     RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
@@ -64,16 +65,20 @@ use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
-use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
+use sunrise_gpui::chat_reply::{
+    edit_last_hook_target, escape_channels_hook_target, install_edit_last_orig_ptr,
+    install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
+};
 use sunrise_gpui::node_tree::{
     install_node_render_orig_ptr, install_node_render_plain_orig_ptr, node_render_hook_target,
     node_render_plain_hook_target,
 };
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
-    command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
+    command_by_id_hook_target, command_list_hook_target, command_selected_hook_target,
+    install_chat_enter_orig_ptr,
     install_chat_plan_orig_ptr, install_chat_submit_orig_ptr, install_command_by_id_orig_ptr,
-    install_command_list_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
+    install_command_list_orig_ptr, install_command_selected_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
@@ -91,7 +96,7 @@ use sunrise_hooks::{
     ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer, update::get_update_source,
+    set_gateway_interceptor, set_http_poll_observer,
 };
 
 use crate::error::CoreError;
@@ -378,7 +383,7 @@ pub struct ActiveHooksBundle {
     pub composer_apps_detour: Option<InlineDetour>,
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
-    pub edit_last_detour: Option<InlineDetour>,
+    pub chat_reply_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -416,7 +421,7 @@ impl Default for ActiveHooksBundle {
             composer_apps_detour: None,
             chat_command_detours: Vec::new(),
             command_list_detour: None,
-            edit_last_detour: None,
+            chat_reply_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1166,8 +1171,22 @@ impl ActiveHooksBundle {
                 }
                 if !is_hook_quarantined(quarantined, "typed_command")
                     && !is_hook_quarantined(quarantined, "command_by_id")
+                    && !is_hook_quarantined(quarantined, "command_selected")
                 {
-                    let typed = locators.rva(RVA_TYPED_COMMAND).and_then(|rva| {
+                    let selected = locators.rva(RVA_COMMAND_SELECTED_EVENT).and_then(|rva| {
+                        install_tracked_detour(
+                            module_base,
+                            rva,
+                            command_selected_hook_target() as usize,
+                            61,
+                            "command_selected",
+                            boot_state,
+                            |tramp| install_command_selected_orig_ptr(tramp as *mut c_void),
+                        )
+                    });
+                    // Otherwise Discord's servers would get the names of plugins' commands.
+                    let is_private = selected.is_some();
+                    let typed = locators.rva(RVA_TYPED_COMMAND).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
                             module_base,
                             rva,
@@ -1178,7 +1197,7 @@ impl ActiveHooksBundle {
                             |tramp| install_typed_command_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    let by_id = locators.rva(RVA_COMMAND_BY_ID).and_then(|rva| {
+                    let by_id = locators.rva(RVA_COMMAND_BY_ID).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
                             module_base,
                             rva,
@@ -1189,15 +1208,18 @@ impl ActiveHooksBundle {
                             |tramp| install_command_by_id_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    self.command_option_detours.extend([typed, by_id].into_iter().flatten());
+                    self.command_option_detours
+                        .extend([selected, typed, by_id].into_iter().flatten());
                 }
             }
         }
 
         if caps.contains(SunriseCaps::CHAT_REPLY)
             && !is_hook_quarantined(quarantined, "chat_edit_last")
+            && !is_hook_quarantined(quarantined, "escape_channels")
+            && !is_hook_quarantined(quarantined, "scroll_to_message")
         {
-            self.edit_last_detour = locators.rva(RVA_CHAT_EDIT_LAST).and_then(|rva| {
+            let edit_last = locators.rva(RVA_CHAT_EDIT_LAST).and_then(|rva| {
                 install_tracked_detour(
                     module_base,
                     rva,
@@ -1208,6 +1230,30 @@ impl ActiveHooksBundle {
                     |tramp| install_edit_last_orig_ptr(tramp as *mut c_void),
                 )
             });
+            let escape = locators.rva(RVA_ESCAPE_CHANNELS).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    escape_channels_hook_target() as usize,
+                    77,
+                    "escape_channels",
+                    boot_state,
+                    |tramp| install_escape_channels_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            let scroll = locators.rva(RVA_SCROLL_TO_MESSAGE).and_then(|rva| {
+                install_tracked_detour(
+                    module_base,
+                    rva,
+                    scroll_hook_target() as usize,
+                    78,
+                    "scroll_to_message",
+                    boot_state,
+                    |tramp| install_scroll_orig_ptr(tramp as *mut c_void),
+                )
+            });
+            self.chat_reply_detours
+                .extend([edit_last, escape, scroll].into_iter().flatten());
         }
 
         if caps.contains(SunriseCaps::NODE_RENDER)
@@ -1240,7 +1286,6 @@ impl ActiveHooksBundle {
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)
-            && get_update_source().is_some()
             && !is_hook_quarantined(quarantined, "title_bar")
             && !is_hook_quarantined(quarantined, "title_bar_button")
         {

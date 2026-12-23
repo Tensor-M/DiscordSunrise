@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::BridgeError;
 use crate::store::Snowflake;
-use crate::ui::{HandlerId, NodeId, UiNode};
+use crate::ui::{HandlerId, NodeId, StyleProps, UiNode};
 
 /// A plugin that draws on every element whose name is `prefix` and an ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,7 +13,7 @@ pub struct DecoratorSpec {
     pub prefix: String,
 }
 
-/// What a plugin draws for one ID. Nothing if there is no root.
+/// What a plugin draws for one ID. Nothing if there is no root and no style.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Decoration {
     pub id: Snowflake,
@@ -21,6 +21,9 @@ pub struct Decoration {
     pub root: Option<NodeId>,
     #[serde(default)]
     pub nodes: Vec<UiNode>,
+    /// Changes how the element itself looks.
+    #[serde(default)]
+    pub style: Option<StyleProps>,
 }
 
 /// What plugins draw on rows and messages, by element name.

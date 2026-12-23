@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use sunrise_abi::{Decoration, DecoratorSpec, HandlerId, NodeId};
+use sunrise_abi::{Decoration, DecoratorSpec, HandlerId, NodeId, StyleProps};
 
 use super::*;
 
@@ -23,6 +23,8 @@ struct Drawn {
     root: Option<NodeId>,
     #[serde(default)]
     nodes: Vec<UiNode>,
+    #[serde(default)]
+    style: Option<StyleProps>,
 }
 
 fn parse_id(id: &str) -> Result<Snowflake, RuntimeError> {
@@ -79,6 +81,7 @@ pub(super) fn add_to<'js>(
                                 id: parse_id(&drawn.id)?,
                                 root: drawn.root,
                                 nodes: drawn.nodes,
+                                style: drawn.style,
                             })
                         })
                         .collect::<Result<_, RuntimeError>>()?;

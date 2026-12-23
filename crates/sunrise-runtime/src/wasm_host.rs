@@ -78,6 +78,44 @@ pub struct WasmPluginState {
     pub limits: StoreLimits,
 }
 
+impl From<sunrise::plugin::types::CommandOption> for sunrise_abi::CommandOption {
+    fn from(option: sunrise::plugin::types::CommandOption) -> Self {
+        use sunrise::plugin::types::CommandChoiceValue;
+        Self {
+            name: option.name,
+            description: option.description,
+            option_type: match option.option_type.to_ascii_lowercase().as_str() {
+                "integer" => sunrise_abi::CommandOptionType::Integer,
+                "boolean" => sunrise_abi::CommandOptionType::Boolean,
+                "user" => sunrise_abi::CommandOptionType::User,
+                "channel" => sunrise_abi::CommandOptionType::Channel,
+                "role" => sunrise_abi::CommandOptionType::Role,
+                "number" => sunrise_abi::CommandOptionType::Number,
+                _ => sunrise_abi::CommandOptionType::String,
+            },
+            required: option.required,
+            choices: option
+                .choices
+                .into_iter()
+                .map(|choice| sunrise_abi::CommandChoice {
+                    name: choice.name,
+                    value: match choice.value {
+                        CommandChoiceValue::Text(text) => {
+                            sunrise_abi::CommandChoiceValue::String(text)
+                        }
+                        CommandChoiceValue::Integer(value) => {
+                            sunrise_abi::CommandChoiceValue::Integer(value)
+                        }
+                        CommandChoiceValue::Number(value) => {
+                            sunrise_abi::CommandChoiceValue::Number(value)
+                        }
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 impl sunrise::plugin::types::Host for WasmPluginState {}
 
 impl sunrise::plugin::host::Host for WasmPluginState {
@@ -745,29 +783,11 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::COMMANDS, "register-command")
             .map_err(|e| e.to_string())?;
-        let options = cmd
-            .options
-            .into_iter()
-            .map(|o| sunrise_abi::CommandOption {
-                name: o.name,
-                description: o.description,
-                option_type: match o.option_type.to_ascii_lowercase().as_str() {
-                    "integer" => sunrise_abi::CommandOptionType::Integer,
-                    "boolean" => sunrise_abi::CommandOptionType::Boolean,
-                    "user" => sunrise_abi::CommandOptionType::User,
-                    "channel" => sunrise_abi::CommandOptionType::Channel,
-                    "role" => sunrise_abi::CommandOptionType::Role,
-                    "number" => sunrise_abi::CommandOptionType::Number,
-                    _ => sunrise_abi::CommandOptionType::String,
-                },
-                required: o.required,
-            })
-            .collect();
         let abi_cmd = sunrise_abi::CommandDef {
             plugin_id: self.plugin_id.clone(),
             name: cmd.name,
             description: cmd.description,
-            options,
+            options: cmd.options.into_iter().map(Into::into).collect(),
         };
         self.bridge
             .register_command(abi_cmd)
