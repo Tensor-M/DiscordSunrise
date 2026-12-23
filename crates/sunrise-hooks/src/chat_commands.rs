@@ -76,7 +76,7 @@ pub(crate) struct ChatEnter {
     pub row_off: usize,
 }
 
-fn decode(pe: &PeImage, f: RuntimeFunction) -> Vec<Instruction> {
+pub(crate) fn decode(pe: &PeImage, f: RuntimeFunction) -> Vec<Instruction> {
     let Some(code) = pe.function_bytes(f) else {
         return Vec::new();
     };
@@ -85,12 +85,12 @@ fn decode(pe: &PeImage, f: RuntimeFunction) -> Vec<Instruction> {
         .collect()
 }
 
-fn call_target(instr: &Instruction) -> Option<u32> {
+pub(crate) fn call_target(instr: &Instruction) -> Option<u32> {
     (instr.mnemonic() == Mnemonic::Call && instr.op0_kind() == OpKind::NearBranch64)
         .then(|| instr.near_branch64() as u32)
 }
 
-fn rdata_lea(pe: &PeImage, instr: &Instruction) -> Option<u32> {
+pub(crate) fn rdata_lea(pe: &PeImage, instr: &Instruction) -> Option<u32> {
     let target = instr.ip_rel_memory_address() as u32;
     (instr.mnemonic() == Mnemonic::Lea
         && instr.is_ip_rel_memory_operand()
@@ -99,7 +99,7 @@ fn rdata_lea(pe: &PeImage, instr: &Instruction) -> Option<u32> {
 }
 
 /// The only value of an iterator, or None if there are none or they differ.
-fn single<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+pub(crate) fn single<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let first = values.next()?;
     values.all(|value| value == first).then_some(first)
 }

@@ -18,10 +18,10 @@ fn sunrise_caps_roundtrip_and_tiers() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
     let components = SunriseCaps::tier_components();
-    assert_eq!(components.names().len(), 14);
+    assert_eq!(components.names().len(), 15);
     let full = SunriseCaps::all_verified();
     assert_eq!(full, all | components);
-    assert_eq!(full.names().len(), 35);
+    assert_eq!(full.names().len(), 36);
     assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
     assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
@@ -67,9 +67,9 @@ fn locator_table_and_style_map_validation() {
         ("visibility", 1),
     ]));
 
-    assert_eq!(LOCATOR_SCHEMA_VERSION, 16);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 110);
-    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 35);
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 17);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 122);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 44);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {
@@ -377,6 +377,8 @@ fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
     assert_eq!(parse("ctrl-f"), Ok(shortcut(true, false, false, 0x46)));
     assert_eq!(parse("ctrl-f1"), Ok(shortcut(true, false, false, 0x70)));
     assert_eq!(parse("ctrl-alt-f24"), Ok(shortcut(true, false, true, 0x87)));
+    assert_eq!(parse("ctrl-up"), Ok(shortcut(true, false, false, 0x26)));
+    assert_eq!(parse("Ctrl+Down"), Ok(shortcut(true, false, false, 0x28)));
 
     for text in ["", "ctrl", "ctrl-", "ctrl-f0", "ctrl-f25", "ctrl-\u{e9}", "ctrl-qq", "win-q", "q-ctrl"] {
         assert_eq!(parse(text), Err(ShortcutError::UnknownKey), "{text}");

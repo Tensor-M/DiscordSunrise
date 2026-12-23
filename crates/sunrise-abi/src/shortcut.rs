@@ -22,7 +22,7 @@ impl fmt::Display for ShortcutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownKey => f.write_str(
-                "it has to be ctrl, shift or alt and then a letter, a digit or f1 to f24, like ctrl-shift-q",
+                "it has to be ctrl, shift or alt and then a letter, a digit, up, down or f1 to f24, like ctrl-shift-q",
             ),
             Self::NoModifier => f.write_str("without ctrl or alt, typing would trigger it"),
             Self::Taken(by) => write!(f, "it is taken by {by}"),
@@ -32,6 +32,8 @@ impl fmt::Display for ShortcutError {
 
 impl std::error::Error for ShortcutError {}
 
+const KEY_UP: u32 = 0x26;
+const KEY_DOWN: u32 = 0x28;
 const KEY_F1: u32 = 0x70;
 const KEY_F4: u32 = 0x73;
 
@@ -39,6 +41,8 @@ fn key_code(name: &str) -> Option<u32> {
     let number = name.strip_prefix('f').and_then(|number| number.parse::<u32>().ok());
     match (name.as_bytes(), number) {
         ([c], _) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase().into()),
+        (b"up", _) => Some(KEY_UP),
+        (b"down", _) => Some(KEY_DOWN),
         (_, Some(number)) if (1..=24).contains(&number) => Some(KEY_F1 + number - 1),
         _ => None,
     }

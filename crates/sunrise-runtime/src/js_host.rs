@@ -17,8 +17,8 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, RestRequest,
-    RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
+    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, ReplyMove,
+    RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
     UiNode, UiOp,
 };
 
@@ -1412,6 +1412,7 @@ globalThis.__sunrise_start_plugin = function() {
         secrets: __sunrise_host.secrets,
         commands: __sunrise_host.commands,
         keybinds: __sunrise_host.keybinds,
+        chat: __sunrise_host.chat,
         rpc: __sunrise_host.rpc,
         notices: __sunrise_host.notices,
         settings: __sunrise_host.settings,
@@ -1755,6 +1756,10 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
 
     let keybinds = build_keybinds_object(ctx, state.clone())?;
     host.set("keybinds", keybinds)
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let chat = build_chat_object(ctx, state.clone())?;
+    host.set("chat", chat)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
     let rpc = build_rpc_object(ctx, state.clone())?;
@@ -2708,6 +2713,31 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
         .map_err(make_err)?;
 
     Ok(keybinds)
+}
+
+fn build_chat_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
+    let chat = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    chat.set(
+        "moveReply",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, reply_json: String| -> rquickjs::Result<()> {
+            state
+                .broker
+                .require(PluginPermission::MESSAGE_BOX, "chat.moveReply")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let reply: ReplyMove = serde_json::from_str(&reply_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            state
+                .bridge
+                .move_reply(reply)
+                .map_err(|e| throw_js(&ctx, e.into()))
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    Ok(chat)
 }
 
 fn build_rpc_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {

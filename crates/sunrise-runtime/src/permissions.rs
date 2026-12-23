@@ -121,6 +121,10 @@ impl PermissionBroker {
                     permissions |= PluginPermission::LOCAL_IPC;
                     declared_scopes.insert("local:ipc".to_owned());
                 }
+                "message:box" => {
+                    permissions |= PluginPermission::MESSAGE_BOX;
+                    declared_scopes.insert("message:box".to_owned());
+                }
                 other => {
                     return Err(RuntimeError::PermissionDenied(format!(
                         "{plugin_id}: unknown capability scope '{other}'"
@@ -349,6 +353,9 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::LOCAL_IPC) {
             out.insert("local:ipc".to_owned());
+        }
+        if perms.contains(PluginPermission::MESSAGE_BOX) {
+            out.insert("message:box".to_owned());
         }
     }
 }

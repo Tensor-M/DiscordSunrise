@@ -15,6 +15,7 @@ import {
   type RawSunriseHost,
   type ReadStateRecord,
   type RelationshipRecord,
+  type ReplyMove,
   type RestRequest,
   type RestResponse,
   type ScrollPolicy,
@@ -84,6 +85,7 @@ export interface MockHostState {
   restRespHandlers: { id: number; fn: (reqJson: string, respJson: string) => string | null | undefined }[];
   commands: Map<string, { def: CommandDef; fn: (invJson: string) => string }>;
   keybinds: KeybindDef[];
+  replyMoves: ReplyMove[];
   replays: { eventName: string; payload: any }[];
   sentRest: RestRequest[];
   fetchCalls: { url: string; options: any }[];
@@ -111,6 +113,7 @@ const ALL_PERMISSIONS = [
   "KEYBINDS",
   "EXTERNAL_FETCH",
   "LOCAL_IPC",
+  "MESSAGE_BOX",
 ];
 
 /** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
@@ -131,6 +134,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   secrets: "STORAGE_SECRETS",
   commands: "COMMANDS",
   keybinds: "KEYBINDS",
+  chat: "MESSAGE_BOX",
   rpc: "LOCAL_IPC",
 };
 
@@ -187,6 +191,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     restRespHandlers: [],
     commands: new Map(),
     keybinds: [],
+    replyMoves: [],
     replays: [],
     sentRest: [],
     fetchCalls: [],
@@ -507,6 +512,11 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
       unregisterAll() {
         state.keybinds = [];
+      },
+    },
+    chat: {
+      moveReply(replyJson) {
+        state.replyMoves.push(JSON.parse(replyJson) as ReplyMove);
       },
     },
     rpc: {

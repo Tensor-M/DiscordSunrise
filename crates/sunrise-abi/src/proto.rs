@@ -276,3 +276,16 @@ pub struct KeybindDef {
     #[serde(default)]
     pub handler_id: Option<HandlerId>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyTo {
+    Older,
+    Newer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyMove {
+    pub to: ReplyTo,
+    pub ping: bool,
+}

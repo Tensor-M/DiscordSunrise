@@ -5,7 +5,8 @@ use thiserror::Error;
 
 use crate::css::CompiledStylesheet;
 use crate::proto::{
-    CommandDef, EndpointRuleSpec, KeybindDef, RestRequest, RestResponse, SyntheticReplayRequest,
+    CommandDef, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
+    SyntheticReplayRequest,
 };
 use crate::store::{ShadowStoreReader, Snowflake};
 use crate::ui::{
@@ -50,6 +51,7 @@ bitflags! {
         const KEYBINDS           = 1 << 11;
         const EXTERNAL_FETCH     = 1 << 12;
         const LOCAL_IPC          = 1 << 13;
+        const MESSAGE_BOX        = 1 << 14;
     }
 }
 
@@ -250,6 +252,10 @@ pub trait ActionKeybindRegistry: Send + Sync {
     fn list_commands(&self) -> Vec<CommandDef>;
 }
 
+pub trait MessageBox: Send + Sync {
+    fn move_reply(&self, reply: ReplyMove) -> Result<(), BridgeError>;
+}
+
 pub trait SyntheticGatewayInjector: Send + Sync {
     fn enqueue_synthetic_dispatch(&self, request: SyntheticReplayRequest) -> Result<(), BridgeError>;
 }
@@ -267,6 +273,7 @@ pub trait HostBridge:
     + StorageProvider
     + RestDispatcher
     + ActionKeybindRegistry
+    + MessageBox
     + SyntheticGatewayInjector
     + PluginNotifier
     + Send
@@ -282,6 +289,7 @@ impl<T> HostBridge for T where
         + StorageProvider
         + RestDispatcher
         + ActionKeybindRegistry
+        + MessageBox
         + SyntheticGatewayInjector
         + PluginNotifier
         + Send

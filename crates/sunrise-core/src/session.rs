@@ -2391,6 +2391,7 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
             "KEYBINDS" => perms |= PluginPermission::KEYBINDS,
             "EXTERNAL_FETCH" => perms |= PluginPermission::EXTERNAL_FETCH,
             "LOCAL_IPC" => perms |= PluginPermission::LOCAL_IPC,
+            "MESSAGE_BOX" => perms |= PluginPermission::MESSAGE_BOX,
             _ => {}
         }
     }

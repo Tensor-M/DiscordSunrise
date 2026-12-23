@@ -5,6 +5,7 @@ import pronounDb, { formatPronounSets } from "../builtin/pronoun-db.ts";
 import readAllNotifications from "../builtin/read-all-notifications.ts";
 import spotifyControls from "../builtin/spotify-controls.ts";
 import quickCss from "../builtin/quick-css.ts";
+import quickReply, { settings as quickReplySettings } from "../builtin/quick-reply.ts";
 import sendTimestamps, { expandInlineTimestamps, parseTimestampInput } from "../builtin/send-timestamps.ts";
 import textReplace, { applyTextReplacements } from "../builtin/text-replace.ts";
 import customRpc from "../builtin/custom-rpc.ts";
@@ -102,6 +103,23 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     quickCss.stop();
     expect(host.state.styles.has("quick-css.user")).toBe(false);
     expect(host.state.modals.size).toBe(0);
+    expect(host.state.keybinds.length).toBe(0);
+    host.cleanup();
+  });
+
+  test("QuickReply moves the reply up and down with Ctrl+Up and Ctrl+Down", () => {
+    const host = createMockHost("quick-reply", quickReply.permissions);
+    quickReply.start();
+    const press = (shortcut: string) =>
+      host.fireUiEvent(host.state.keybinds.find((keybind) => keybind.shortcut === shortcut)!.handler_id);
+    press("ctrl-up");
+    quickReplySettings.set("ping", false);
+    press("ctrl-down");
+    expect(host.state.replyMoves).toEqual([
+      { to: "older", ping: true },
+      { to: "newer", ping: false },
+    ]);
+    quickReply.stop();
     expect(host.state.keybinds.length).toBe(0);
     host.cleanup();
   });

@@ -1416,6 +1416,12 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       resolveHost().keybinds.unregisterAll();
     }
   };
+  const chat = {
+    moveReply(to, options) {
+      const reply = { to, ping: options?.ping ?? true };
+      resolveHost().chat.moveReply(JSON.stringify(reply));
+    }
+  };
   const rpc = {
     setActivity: (activity) => resolveHost().rpc.setActivity(JSON.stringify(activity)),
     clearActivity: () => resolveHost().rpc.clearActivity()
@@ -1449,6 +1455,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     secrets,
     commands,
     keybinds,
+    chat,
     rpc,
     notices,
     registerSettingsSchema(defs) {

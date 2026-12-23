@@ -62,6 +62,7 @@ struct TestBridge {
     batches: Mutex<Vec<SlotCommitBatch>>,
     commands: Mutex<Vec<CommandDef>>,
     keybinds: Mutex<Vec<KeybindDef>>,
+    reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -93,6 +94,7 @@ impl Default for TestBridge {
             batches: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             keybinds: Mutex::new(Vec::new()),
+            reply_moves: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -491,6 +493,13 @@ impl sunrise_abi::ActionKeybindRegistry for TestBridge {
     }
 }
 
+impl sunrise_abi::MessageBox for TestBridge {
+    fn move_reply(&self, reply: sunrise_abi::ReplyMove) -> Result<(), BridgeError> {
+        self.reply_moves.lock().push(reply);
+        Ok(())
+    }
+}
+
 impl sunrise_abi::SyntheticGatewayInjector for TestBridge {
     fn enqueue_synthetic_dispatch(&self, request: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> {
         self.replays.lock().push(request);
@@ -589,6 +598,7 @@ export default definePlugin({
             label: "Toggle Latency",
             shortcut: "Ctrl+Shift+L"
         }));
+        ctx.chat.moveReply(JSON.stringify({ to: "older", ping: false }));
         ctx.rpc.setActivity(JSON.stringify({
             details: "Testing",
             state: "Sunrise"
@@ -652,6 +662,7 @@ export default definePlugin({
             "commands",
             "keybinds",
             "local:ipc",
+            "message:box",
         ],
     )
     .expect("broker");
@@ -670,6 +681,13 @@ export default definePlugin({
     assert_eq!(bridge.secrets.lock().get(&("latency-js".to_owned(), "apiKey".to_owned())).map(String::as_str), Some("tok-123"));
     assert!(bridge.styles.lock().contains_key("lat-css"));
     assert_eq!(bridge.keybinds.lock().len(), 1);
+    assert_eq!(
+        *bridge.reply_moves.lock(),
+        [sunrise_abi::ReplyMove {
+            to: sunrise_abi::ReplyTo::Older,
+            ping: false,
+        }]
+    );
     assert_eq!(bridge.notices.lock().len(), 1);
     assert_eq!(bridge.replays.lock().len(), 1);
     assert!(frames.lock().len() >= 2);

@@ -349,12 +349,13 @@ type ShortcutModifiers = "ctrl" | "alt" | "ctrl-shift" | "ctrl-alt" | "alt-shift
 type ShortcutLetter =
   | "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m"
   | "n" | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z";
+type ShortcutArrow = "up" | "down";
 type ShortcutDigit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
 type ShortcutFunctionKey = `f${"1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | `1${ShortcutDigit}` | "20" | "21" | "22" | "23" | "24"}`;
 
 /** Keys that Sunrise, text fields and Windows need themselves are left out. */
 export type Shortcut = Exclude<
-  `${ShortcutModifiers}-${ShortcutLetter | ShortcutDigit | ShortcutFunctionKey}`,
+  `${ShortcutModifiers}-${ShortcutLetter | ShortcutDigit | ShortcutArrow | ShortcutFunctionKey}`,
   | "ctrl-shift-s" | "ctrl-shift-i"
   | "ctrl-a" | "ctrl-c" | "ctrl-v" | "ctrl-x" | "ctrl-y" | "ctrl-z"
   | "alt-f4" | "alt-shift-f4"
@@ -366,6 +367,13 @@ export interface KeybindDef {
   label: string;
   shortcut: Shortcut;
   handler_id: HandlerId;
+}
+
+export type ReplyTo = "older" | "newer";
+
+export interface ReplyMove {
+  to: ReplyTo;
+  ping: boolean;
 }
 
 export interface UserRecord {
@@ -677,6 +685,9 @@ export interface RawSunriseHost {
   keybinds: {
     register(keybindDefJson: string): void;
     unregisterAll(): void;
+  };
+  chat: {
+    moveReply(replyJson: string): void;
   };
   rpc: {
     setActivity(activityJson: string): void;
