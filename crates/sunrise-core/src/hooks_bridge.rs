@@ -1176,7 +1176,7 @@ impl ActiveHooksBundle {
                             |tramp| install_command_selected_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    // Otherwise Discord's servers would get the names of plugins' commands.
+                    // Otherwise Discord's servers would get numbers of commands that they do not know.
                     let is_private = selected.is_some();
                     let typed = locators.rva(RVA_TYPED_COMMAND).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
