@@ -2,6 +2,7 @@ use sunrise_abi::{AccountAction, AccountActions, BridgeError, MarkAllRead, UiEve
 use sunrise_gpui::account_actions::run_account_action;
 use sunrise_gpui::interaction::emit_owned_ui_event;
 use sunrise_gpui::read_all::{Marked, ReadMode, ReadTargets, mark_read};
+use sunrise_gpui::share_activity::shows_activity;
 
 use super::SunriseHostBridge;
 
@@ -13,6 +14,10 @@ impl AccountActions for SunriseHostBridge {
         Err(BridgeError::Unavailable(
             "this cannot be changed in this version of Discord".to_owned(),
         ))
+    }
+
+    fn shows_activity(&self) -> Option<bool> {
+        shows_activity()
     }
 
     fn mark_all_read(&self, request: MarkAllRead) -> Result<(), BridgeError> {

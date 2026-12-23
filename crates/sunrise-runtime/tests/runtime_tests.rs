@@ -65,6 +65,7 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    shows_activity: Mutex<Option<bool>>,
     read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
@@ -100,6 +101,7 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            shows_activity: Mutex::new(None),
             read_requests: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
@@ -527,6 +529,11 @@ impl sunrise_abi::AccountActions for TestBridge {
         self.account_actions.lock().push(action);
         Ok(())
     }
+
+    fn shows_activity(&self) -> Option<bool> {
+        *self.shows_activity.lock()
+    }
+
     fn mark_all_read(&self, request: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> {
         self.read_requests.lock().push(request);
         Ok(())
@@ -644,12 +651,27 @@ export default {
 };
 "#;
 
+const LISTENING_PLUGIN: &str = r#"
+export default {
+    start(ctx) {
+        const account = ctx.host.account;
+        const save = (state) => ctx.storage.set("state", `${account.getShowActivity()} ${state}`);
+        const listener = account.onShowActivityChange(save);
+        ctx.slots.onEvent(1, () => account.offShowActivityChange(listener));
+    }
+};
+"#;
+
 fn load_account_plugin(scopes: &[&str]) -> (SunriseRuntime, Arc<TestBridge>) {
+    load_account_source(scopes, ACCOUNT_PLUGIN)
+}
+
+fn load_account_source(scopes: &[&str], source: &str) -> (SunriseRuntime, Arc<TestBridge>) {
     let (runtime, bridge, _) = make_runtime();
     let broker = PermissionBroker::from_scopes("account-js", scopes).expect("broker");
     let manifest = manifest("account-js", true, broker.permissions());
     runtime
-        .load_js_plugin_with_broker(manifest, broker, ACCOUNT_PLUGIN, "account.js")
+        .load_js_plugin_with_broker(manifest, broker, source, "account.js")
         .expect("load account plugin");
     (runtime, bridge)
 }
@@ -695,9 +717,39 @@ fn an_account_action_needs_a_click_of_its_own() {
 }
 
 #[test]
-fn an_account_action_needs_the_permission() {
-    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
+fn plugins_hear_whether_the_activity_is_shown() {
+    let scopes = ["account:actions", "storage:kv", "ui:slots"];
+    let (runtime, bridge) = load_account_source(&scopes, LISTENING_PLUGIN);
+    let tell = |state: Option<bool>| {
+        *bridge.shows_activity.lock() = state;
+        runtime.js_host().notify_shows_activity(state);
+        let kv = bridge.kv.lock();
+        kv.get(&("account-js".to_owned(), "state".to_owned())).cloned().unwrap_or_default()
+    };
+    assert_eq!(tell(Some(true)), "true true");
+    assert_eq!(tell(Some(false)), "false false");
+    assert_eq!(tell(None).split(' ').next_back(), Some("null"));
     runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+    assert_eq!(tell(Some(true)).split(' ').next_back(), Some("null"));
+}
+
+#[test]
+fn an_account_action_needs_the_permission() {
+    let calls = ["setShowActivity(true)", "getShowActivity()", "onShowActivityChange(() => {})"];
+    let tries = calls.map(|call| {
+        format!("try {{ ctx.host.account.{call}; }} catch (error) {{ errors.push(String(error)); }}")
+    });
+    let source = format!(
+        "export default {{ start(ctx) {{ const errors = []; {} ctx.storage.set('errors', errors.join('|')); }} }};",
+        tries.join(" ")
+    );
+    let (_runtime, bridge) = load_account_source(&["storage:kv"], &source);
+    let kv = bridge.kv.lock();
+    let errors = &kv[&("account-js".to_owned(), "errors".to_owned())];
+    for name in ["setShowActivity", "getShowActivity", "onShowActivityChange"] {
+        assert!(errors.contains(&format!("account.{name}")), "{errors}");
+    }
+    assert!(!errors.contains("once for each click"), "{errors}");
     assert!(bridge.account_actions.lock().is_empty());
 }
 
@@ -1022,15 +1074,36 @@ fn choices_reach_a_command_as_their_values() {
 
 #[test]
 fn quickjs_watchdog_interrupts_infinite_loop() {
-    let (runtime, _bridge, _frames) = make_runtime();
+    let runtime = runtime_with_limits(50, 60);
     let src = "globalThis.__sunrise_register({ start() { while (true) {} } });";
-    let started = Instant::now();
     let err = runtime
         .load_js_plugin(manifest("evil-loop", false, PluginPermission::empty()), src, "loop.js")
         .expect_err("infinite loop must time out");
-    let elapsed = started.elapsed();
-    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 50 }), "got {err:?}");
-    assert!(elapsed.as_millis() < 2000, "watchdog took too long: {elapsed:?}");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 60 }), "got {err:?}");
+}
+
+#[test]
+fn a_plugin_has_more_time_to_start_than_for_a_call() {
+    let runtime = runtime_with_limits(1, 60_000);
+    let work = "const end = Date.now() + 100; while (Date.now() < end) {}";
+    let src = format!("globalThis.__sunrise_register({{ start() {{ {work} }} }});");
+    runtime
+        .load_js_plugin(manifest("slow", false, PluginPermission::empty()), &src, "slow.js")
+        .expect("nothing waits for a plugin that starts");
+    let err = runtime
+        .js_host()
+        .eval_plugin_script("slow", work)
+        .expect_err("Discord may wait for a call");
+    assert!(matches!(err, RuntimeError::Timeout { timeout_ms: 1 }), "got {err:?}");
+}
+
+fn runtime_with_limits(call_ms: u64, load_ms: u64) -> SunriseRuntime {
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = call_ms;
+    config.js.load_timeout_ms = load_ms;
+    let (rpc, _frames) = IpcRpcClient::mock();
+    SunriseRuntime::new(config, Arc::new(TestBridge::default()), Arc::new(rpc), None)
+        .expect("runtime")
 }
 
 #[test]

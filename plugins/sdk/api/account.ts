@@ -14,10 +14,17 @@ export interface MarkedRead {
 
 export interface AccountClient {
   /**
-   * Turns "Share my activity" on or off, the same as in Discord's settings.
+   * Whether others see what the user is playing, "Share my activity" in Discord's settings.
+   * `null` while it is not known, and if more than one account is open.
+   */
+  getShowActivity(): boolean | null;
+  /**
+   * Turns "Share my activity" on or off.
    * Everything here that changes the account works once for each click, while the click is handled.
    */
   setShowActivity(on: boolean): void;
+  /** Runs `listener` when it changes, also in Discord's settings or on another device. */
+  onShowActivityChange(listener: (on: boolean | null) => void): () => void;
   /**
    * Marks everything as read, like "Mark As Read" on every server and DM. It cannot be undone.
    * `done` gets how many servers and DMs had something unread, or null if Discord could not do
@@ -27,7 +34,10 @@ export interface AccountClient {
 }
 
 export interface RawAccount {
+  getShowActivity(): boolean | null | undefined;
   setShowActivity(on: boolean): void;
+  onShowActivityChange(listener: (on: boolean | null) => void): number;
+  offShowActivityChange(id: number): void;
   markAllRead(dms: boolean, mutedServers: boolean, handlerId: HandlerId): void;
 }
 
@@ -36,7 +46,12 @@ export function createAccount(
   listen: (run: (event: UiEvent) => void) => HandlerId,
 ): AccountClient {
   return {
+    getShowActivity: () => raw().getShowActivity() ?? null,
     setShowActivity: (on) => raw().setShowActivity(on),
+    onShowActivityChange(listener) {
+      const id = raw().onShowActivityChange(listener);
+      return () => raw().offShowActivityChange(id);
+    },
     markAllRead({ dms = true, mutedServers = true }, done) {
       const handlerId = listen((event) => {
         if (typeof event === "object" && "Input" in event) done?.(JSON.parse(event.Input));
