@@ -15,8 +15,8 @@ use sunrise_gpui::dom_mutations::{
 use sunrise_gpui::interaction::register_owned_ui_event_sink;
 use sunrise_gpui::node_tree::{
     can_draw_on_nodes, install_node_render_orig_ptr, install_node_render_plain_orig_ptr,
-    install_nodes_from_locators, sunrise_node_render_detour, sunrise_node_render_plain_detour,
-    trust_nodes_again_for_tests,
+    install_nodes_from_locators, install_profile_name_orig_ptr, sunrise_node_render_detour,
+    sunrise_node_render_plain_detour, sunrise_profile_name_detour, trust_nodes_again_for_tests,
 };
 use sunrise_gpui::seams::{
     SeamCoordinator, StyleRefinementPatcher, register_global_seam_coordinator,
@@ -32,6 +32,9 @@ const LABELS: usize = 0x70;
 const RARE: usize = 0xA8;
 const CHILDREN: usize = 0xB0;
 const STYLE: usize = 0x68;
+const ROLE: usize = 0xFB;
+const ROLE_OF_NAMES: u8 = 4;
+const PROFILE_USER: usize = 0x258;
 const PART_WORDS: usize = 96;
 const LABEL: usize = 0x198;
 const GROUP: usize = 0x120;
@@ -156,6 +159,26 @@ unsafe extern "C" fn mock_own_style(slot: *mut usize) -> *mut c_void {
     own as *mut c_void
 }
 
+/// Discord's copy on write for nodes. Children are shared between the copies.
+unsafe extern "C" fn mock_own_node(slot: *mut usize) -> *mut u8 {
+    unsafe {
+        let shared = slot.read() as *mut u64;
+        if shared.read() != 1 {
+            shared.write(shared.read() - 1);
+            let own = new_node();
+            std::ptr::copy_nonoverlapping(shared.add(HEADER), own.add(HEADER), WORDS - HEADER);
+            write_children(inner(own), children_of(inner(shared)));
+            for [kind, node, ..] in children_of(inner(own)) {
+                if kind == 0 {
+                    *(node as *mut u64) += 1;
+                }
+            }
+            slot.write(own as usize);
+        }
+        inner(slot.read() as *mut u64)
+    }
+}
+
 /// Whether somebody wrote into this style.
 unsafe fn is_changed(style: *const u8) -> bool {
     let content = unsafe { std::slice::from_raw_parts(style.add(16), 640) };
@@ -193,6 +216,16 @@ fn node(named: Named<'_>) -> *mut u64 {
     node
 }
 
+/// The ID on a node that is short enough to be in place, like the ones Sunrise gives.
+fn short_id(node: *mut u64) -> Option<String> {
+    let rare = unsafe { *word(inner(node), RARE) } as *const u8;
+    if rare.is_null() {
+        return None;
+    }
+    let len = unsafe { *rare.add(ID) } as usize;
+    (len < 24).then(|| unsafe { text_arg(rare.add(ID + 1), len) }.to_owned())
+}
+
 /// The children of a node: numbers for its own, names for the ones Sunrise added.
 fn shown(node: *mut u8) -> Vec<String> {
     unsafe { children_of(node) }
@@ -201,9 +234,7 @@ fn shown(node: *mut u8) -> Vec<String> {
             if kind == 1 {
                 return value.to_string();
             }
-            let rare = unsafe { *word(inner(value as *mut u64), RARE) } as *const u8;
-            let len = unsafe { *rare.add(ID) } as usize;
-            unsafe { text_arg(rare.add(ID + 1), len) }.to_owned()
+            short_id(value as *mut u64).unwrap_or_default()
         })
         .collect()
 }
@@ -257,12 +288,13 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
     let guard = LOCK.lock();
     let discord = DISCORD.get_or_init(|| {
         let mut locators = LocatorTable::default();
-        let functions: [(&str, usize); 5] = [
+        let functions: [(&str, usize); 6] = [
             (RVA_NODE_V_FLEX, mock_new as *const () as usize),
             (RVA_NODE_SET_ID, mock_set_key as *const () as usize),
             (RVA_NODE_SET_NAME, mock_set_name as *const () as usize),
             (RVA_NODE_PUSH_CHILD, mock_push_child as *const () as usize),
             (RVA_NODE_OWN_STYLE, mock_own_style as *const () as usize),
+            (RVA_NODE_OWN, mock_own_node as *const () as usize),
         ];
         for (at, (key, _)) in functions.iter().enumerate() {
             locators.rvas.insert((*key).to_owned(), at as u64 + 1);
@@ -275,6 +307,9 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
             (OFF_NODE_RARE_GROUP, GROUP),
             (OFF_NODE_RARE_ID, ID),
             (OFF_NODE_STYLE, STYLE),
+            (OFF_NODE_ROLE, ROLE),
+            (OFF_NODE_ROLE_OF_NAMES, ROLE_OF_NAMES.into()),
+            (OFF_PROFILE_USER, PROFILE_USER),
         ] {
             locators.struct_offsets.insert(key.to_owned(), offset);
         }
@@ -349,14 +384,27 @@ fn append(text: &str) -> GuiMutationOp {
 
 /// How many children the element with this name has after layout.
 fn lay_out(discord: &Discord, name: &str) -> usize {
+    lay_out_as(discord, name, None)
+}
+
+fn lay_out_as(discord: &Discord, name: &str, number: Option<u64>) -> usize {
     let host = discord.host.as_ref();
     let mut div = [0; PHOENIX_DIV_SIZE];
     host.gpui_div_new(&mut div);
     unsafe {
         let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
         let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        id.write(2);
-        write_text(id.add(8), name);
+        match number {
+            Some(number) => {
+                id.write(5);
+                word(id, 8).write(number);
+                write_text(id.add(16), name);
+            }
+            None => {
+                id.write(2);
+                write_text(id.add(8), name);
+            }
+        }
     }
     let mut drawable = [0u64; 0x22];
     let null = std::ptr::null_mut();
@@ -385,10 +433,15 @@ fn next_frame(discord: &Discord) {
 }
 
 fn decorate(prefix: &str) {
+    decorate_at(prefix, DecorationPlace::End);
+}
+
+fn decorate_at(prefix: &str, place: DecorationPlace) {
     global_decorations().add(DecoratorSpec {
         plugin_id: PLUGIN.to_owned(),
         handler_id: 7,
         prefix: prefix.to_owned(),
+        place,
     });
 }
 
@@ -566,24 +619,23 @@ fn old_rows_are_forgotten() {
 }
 
 #[test]
-fn numbers_are_used_again_but_not_in_the_same_frame() {
-    let (_guard, discord) = discord();
-    next_frame(discord);
-    let start = |id: Snowflake| {
+fn numbers_rest_for_long_before_they_are_used_again() {
+    let (_guard, _) = discord();
+    let mut last_used = std::collections::HashMap::new();
+    let mut shortest_rest = None;
+    for round in 1..=9_000_u64 {
         decorate("member-row-");
-        let name = format!("member-row-{id}");
+        let name = format!("member-row-{round}");
         draw(node(Named { group: Some(&name), ..Default::default() }));
-        answer(id, Some("online"));
-        host_of(&name)
-    };
-    let first = start(1);
-    global_decorations().remove(PLUGIN, 7);
-    let second = start(2);
-    assert_ne!(first, second);
-    global_decorations().remove(PLUGIN, 7);
-    global_decorations().flush();
-    next_frame(discord);
-    assert!([first, second].contains(&start(3)));
+        answer(round, Some("online"));
+        if let Some(before) = last_used.insert(host_of(&name), round) {
+            let rest = round - before;
+            shortest_rest = Some(shortest_rest.map_or(rest, |known: u64| known.min(rest)));
+        }
+        global_decorations().remove(PLUGIN, 7);
+        global_decorations().flush();
+    }
+    assert!(shortest_rest.is_some_and(|rest| rest > 8_000), "{shortest_rest:?}");
 }
 
 #[test]
@@ -655,6 +707,145 @@ fn a_changed_style_never_reaches_other_nodes() {
     assert!(unsafe { !is_changed(styled(new_style(1))) });
 }
 
+fn with_children(node: *mut u64, children: &[*mut u64]) -> *mut u64 {
+    for &child in children {
+        unsafe { mock_push_child(inner(node), &[0, child as u64, 0, 0]) };
+    }
+    node
+}
+
+/// A node that puts its children next to each other.
+fn line(children: &[*mut u64]) -> *mut u64 {
+    let line = with_children(node(Named::default()), children);
+    let style = new_style(1);
+    unsafe {
+        style.add(16 + 631).write(1);
+        style.add(16 + 632).write(0);
+        word(inner(line), STYLE).write(style as u64);
+    }
+    line
+}
+
+fn person() -> *mut u64 {
+    let name = node(Named::default());
+    unsafe { inner(name).add(ROLE).write(ROLE_OF_NAMES) };
+    name
+}
+
+/// Where Sunrise's node is among the children, if there is one.
+fn host_in(node: *mut u64) -> Option<usize> {
+    let hosts = unsafe { children_of(inner(node)) };
+    hosts.iter().position(|&[kind, node, ..]| {
+        kind == 0 && short_id(node as *mut u64).is_some_and(|id| id.starts_with("snr-"))
+    })
+}
+
+/// Has the plugin's answer ready before the row is drawn.
+fn known(prefix: &str, id: Snowflake) {
+    decorate_at(prefix, DecorationPlace::Name);
+    let name = format!("{prefix}{id}");
+    draw(node(Named { group: Some(&name), ..Default::default() }));
+    answer(id, Some("online"));
+}
+
+#[test]
+fn a_drawing_can_go_right_after_the_name() {
+    let (_guard, _) = discord();
+    known("member-row-", 5);
+    let row = |line: *mut u64| {
+        let avatar = node(Named { children: 2, ..Default::default() });
+        let column = with_children(node(Named::default()), &[line]);
+        with_children(
+            node(Named { group: Some("member-row-5"), ..Default::default() }),
+            &[avatar, column],
+        )
+    };
+    let [tag, badge] = [(); 2].map(|()| node(Named::default()));
+    let names = line(&[person(), tag, badge]);
+    let shown = row(names);
+    draw(shown);
+    assert_eq!(host_in(names), Some(1));
+    assert_eq!(host_in(shown), None);
+
+    // Without a line around the name, or without a name, the end has to do.
+    for without in [node(Named::default()), with_children(node(Named::default()), &[person()])] {
+        let shown = row(without);
+        draw(shown);
+        assert_eq!(host_in(shown), Some(2));
+    }
+}
+
+#[test]
+fn a_row_that_discord_keeps_is_not_written_to() {
+    let (_guard, _) = discord();
+    known("member-row-", 5);
+    let names = line(&[person()]);
+    let row = node(Named { group: Some("member-row-5"), ..Default::default() });
+    with_children(row, &[names]);
+    unsafe { names.write(2) };
+    draw(row);
+    let drawn = unsafe { children_of(inner(row)) }[0][1] as *mut u64;
+    assert_ne!(drawn, names);
+    assert_eq!(host_in(drawn), Some(1));
+    assert_eq!(host_in(names), None);
+}
+
+#[test]
+fn messages_and_profiles_have_their_name_elsewhere() {
+    let (_guard, discord) = discord();
+    known("message-header-", 7);
+    let author = node(Named { label: Some("message-author-7"), ..Default::default() });
+    let header = line(&[author, node(Named::default())]);
+    unsafe { write_text(part(header, LABELS).add(LABEL), "message-header-7") };
+    draw(header);
+    assert_eq!(host_in(header), Some(1));
+
+    static BUILT: Mutex<usize> = Mutex::new(0);
+    unsafe extern "C" fn build(
+        _: *const u8,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) -> *mut c_void {
+        *BUILT.lock() as *mut c_void
+    }
+    known("profile-card-", 9);
+    let mut profile = [0u64; 128];
+    profile[PROFILE_USER / 8] = 9;
+    for which in 0..2 {
+        install_profile_name_orig_ptr(which, build as *mut c_void);
+        let block = || line(&[node(Named { key: Some("profile-name"), ..Default::default() })]);
+        let shown = block();
+        *BUILT.lock() = shown as usize;
+        let null = std::ptr::null_mut();
+        let profile = profile.as_ptr() as *const u8;
+        let build = [sunrise_profile_name_detour::<0>, sunrise_profile_name_detour::<1>][which];
+        assert_eq!(unsafe { build(profile, null, null, null) }, shown as *mut c_void);
+        draw(shown);
+        assert_eq!(host_in(shown), Some(1));
+
+        // Something else can be at the same place in the next frame.
+        let other = block();
+        *BUILT.lock() = other as usize;
+        unsafe { build(profile, null, null, null) };
+        next_frame(discord);
+        draw(other);
+        assert_eq!(host_in(other), None);
+    }
+}
+
+#[test]
+fn elements_with_a_number_count_as_named() {
+    let (_guard, discord) = discord();
+    const CHANNEL: u64 = 300_000_000_000_000_003;
+    decorate("dm-name-box-");
+    lay_out_as(discord, "dm-name-box", Some(CHANNEL));
+    assert_eq!(questions(), [format!("[\"{CHANNEL}\"]")]);
+    answer(CHANNEL, Some("online"));
+    assert_eq!(lay_out_as(discord, "dm-name-box", Some(CHANNEL)), 1);
+    assert_eq!(lay_out_as(discord, "dm-name-tip", Some(CHANNEL)), 0);
+}
+
 #[test]
 fn a_node_that_looks_wrong_turns_drawing_off() {
     let (_guard, discord) = discord();
@@ -708,6 +899,21 @@ fn cost() {
         time(&format!("on, {what}"), &mut || render(node));
     }
     let name = shown(inner(nodes[2].1)).pop().unwrap();
+    global_decorations().remove(PLUGIN, 7);
+    global_decorations().flush();
+    next_frame(discord);
+    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
+    known("member-row-", 100_000_000_000_000_001);
+    let plain = |count| -> Vec<*mut u64> { (0..count).map(|_| node(Named::default())).collect() };
+    let avatar = with_children(node(Named::default()), &plain(3));
+    let names = line(&[person(), node(Named::default())]);
+    let column = with_children(node(Named::default()), &[names, line(&plain(2))]);
+    let row = with_children(
+        node(Named { group: Some("member-row-100000000000000001"), ..Default::default() }),
+        &[avatar, column],
+    );
+    time("on, member row, beside the name", &mut || render(row));
+    assert_eq!(host_in(names), Some(1));
     let time_layout = |what: &str, name: &str| {
         let started = Instant::now();
         for _ in 0..20_000 {

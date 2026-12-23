@@ -4,6 +4,16 @@ use crate::bridge::BridgeError;
 use crate::store::Snowflake;
 use crate::ui::{HandlerId, NodeId, StyleProps, UiNode};
 
+/// Where on an element a plugin draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecorationPlace {
+    #[default]
+    End,
+    /// Right after the name of the person the element is about. At the end if it shows none.
+    Name,
+}
+
 /// A plugin that draws on every element whose name is `prefix` and an ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecoratorSpec {
@@ -11,6 +21,8 @@ pub struct DecoratorSpec {
     /// The handler that is asked what to draw. It gets the IDs as a JSON list.
     pub handler_id: HandlerId,
     pub prefix: String,
+    #[serde(default)]
+    pub place: DecorationPlace,
 }
 
 /// What a plugin draws for one ID. Nothing if there is no root and no style.

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 18;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 20;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -174,6 +174,9 @@ pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
 pub const RVA_NODE_PUSH_CHILD: &str = "node_push_child";
 pub const RVA_NODE_OWN_STYLE: &str = "node_own_style";
+pub const RVA_NODE_OWN: &str = "node_own";
+pub const RVA_PROFILE_NAME: &str = "profile_name";
+pub const RVA_PROFILE_NAME_OTHER: &str = "profile_name_other";
 pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
 pub const RVA_VOLUME_GET_PERSON: &str = "volume_get_person";
 pub const RVA_VOLUME_GET_STREAM: &str = "volume_get_stream";
@@ -234,6 +237,10 @@ pub const OFF_NODE_RARE: &str = "node_rare";
 pub const OFF_NODE_RARE_GROUP: &str = "node_rare_group";
 pub const OFF_NODE_RARE_ID: &str = "node_rare_id";
 pub const OFF_NODE_STYLE: &str = "node_style";
+pub const OFF_NODE_ROLE: &str = "node_role";
+/// Not a place but the role that the name of a person has.
+pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
+pub const OFF_PROFILE_USER: &str = "profile_user";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -397,6 +404,9 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_NODE_SET_NAME,
     RVA_NODE_PUSH_CHILD,
     RVA_NODE_OWN_STYLE,
+    RVA_NODE_OWN,
+    RVA_PROFILE_NAME,
+    RVA_PROFILE_NAME_OTHER,
     RVA_ACCOUNT_BY_ID,
     RVA_VOLUME_GET_PERSON,
     RVA_VOLUME_GET_STREAM,
@@ -472,6 +482,9 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID,
     OFF_NODE_STYLE,
+    OFF_NODE_ROLE,
+    OFF_NODE_ROLE_OF_NAMES,
+    OFF_PROFILE_USER,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

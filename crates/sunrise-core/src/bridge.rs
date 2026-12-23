@@ -2,6 +2,7 @@ mod account;
 mod decorate;
 mod loaded;
 mod media;
+mod presences;
 mod voice;
 
 use dashmap::DashMap;
@@ -108,6 +109,7 @@ impl SunriseBridgeConfig {
 pub struct SunriseHostBridge {
     shadow_store: Arc<ShadowStore>,
     loaded: loaded::LoadedMessageQueue,
+    presence_watchers: presences::PresenceWatchers,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
     fast_meta: Arc<FastMetaStore>,
     runtime_meta: RwLock<Option<Arc<FastMetaStore>>>,
@@ -162,6 +164,7 @@ impl SunriseHostBridge {
         Ok(Self {
             shadow_store,
             loaded: loaded::LoadedMessageQueue::default(),
+            presence_watchers: presences::PresenceWatchers::default(),
             meta_json: DashMap::new(),
             fast_meta,
             runtime_meta: RwLock::new(None),
@@ -360,6 +363,7 @@ impl SunriseHostBridge {
                 }
             }
         }
+        self.tell_changed_presences();
         (outcome, effective)
     }
 
@@ -450,6 +454,10 @@ impl ShadowStoreReader for SunriseHostBridge {
 
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord> {
         self.shadow_store.get_presence(user_id)
+    }
+
+    fn list_presences(&self) -> Vec<PresenceRecord> {
+        self.shadow_store.list_presences()
     }
 
     fn get_relationships(&self) -> Vec<RelationshipRecord> {
@@ -639,6 +647,7 @@ impl SlotCommitSink for SunriseHostBridge {
 
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
         global_decorations().remove_plugin(plugin_id);
+        self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();
         }
