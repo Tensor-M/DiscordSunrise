@@ -329,11 +329,19 @@ export type CommandOptionType =
   | "Role"
   | "Number";
 
+/** `name` is what people pick, `value` is what the command gets. */
+export interface CommandChoice {
+  name: string;
+  value: string | number;
+}
+
 export interface CommandOption {
   name: string;
   description: string;
   option_type: CommandOptionType;
   required: boolean;
+  /** Up to 25, for `String`, `Integer` and `Number`. Nothing else is accepted then. */
+  choices?: CommandChoice[];
 }
 
 export interface CommandDef {

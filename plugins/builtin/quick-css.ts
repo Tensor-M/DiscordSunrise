@@ -82,7 +82,18 @@ export default definePlugin({
         name: "quickcss",
         description: "Edit, toggle, clear, or open QuickCSS.",
         options: [
-          { name: "action", description: "set, toggle, clear, or studio", option_type: "String", required: true },
+          {
+            name: "action",
+            description: "What to do with QuickCSS",
+            option_type: "String",
+            required: true,
+            choices: [
+              { name: "set", value: "set" },
+              { name: "toggle", value: "toggle" },
+              { name: "clear", value: "clear" },
+              { name: "studio", value: "studio" },
+            ],
+          },
           { name: "css", description: "SunriseSS source for set action", option_type: "String", required: false },
         ],
       },

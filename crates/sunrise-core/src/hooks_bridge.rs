@@ -11,8 +11,8 @@ use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
-    RVA_CHAT_EDIT_LAST, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
-    RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_LIST,
+    RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
+    RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE,
     RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
@@ -75,9 +75,10 @@ use sunrise_gpui::node_tree::{
 };
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
-    command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
+    command_by_id_hook_target, command_list_hook_target, command_selected_hook_target,
+    install_chat_enter_orig_ptr,
     install_chat_plan_orig_ptr, install_chat_submit_orig_ptr, install_command_by_id_orig_ptr,
-    install_command_list_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
+    install_command_list_orig_ptr, install_command_selected_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
@@ -1170,8 +1171,22 @@ impl ActiveHooksBundle {
                 }
                 if !is_hook_quarantined(quarantined, "typed_command")
                     && !is_hook_quarantined(quarantined, "command_by_id")
+                    && !is_hook_quarantined(quarantined, "command_selected")
                 {
-                    let typed = locators.rva(RVA_TYPED_COMMAND).and_then(|rva| {
+                    let selected = locators.rva(RVA_COMMAND_SELECTED_EVENT).and_then(|rva| {
+                        install_tracked_detour(
+                            module_base,
+                            rva,
+                            command_selected_hook_target() as usize,
+                            61,
+                            "command_selected",
+                            boot_state,
+                            |tramp| install_command_selected_orig_ptr(tramp as *mut c_void),
+                        )
+                    });
+                    // Otherwise Discord's servers would get the names of plugins' commands.
+                    let is_private = selected.is_some();
+                    let typed = locators.rva(RVA_TYPED_COMMAND).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
                             module_base,
                             rva,
@@ -1182,7 +1197,7 @@ impl ActiveHooksBundle {
                             |tramp| install_typed_command_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    let by_id = locators.rva(RVA_COMMAND_BY_ID).and_then(|rva| {
+                    let by_id = locators.rva(RVA_COMMAND_BY_ID).filter(|_| is_private).and_then(|rva| {
                         install_tracked_detour(
                             module_base,
                             rva,
@@ -1193,7 +1208,8 @@ impl ActiveHooksBundle {
                             |tramp| install_command_by_id_orig_ptr(tramp as *mut c_void),
                         )
                     });
-                    self.command_option_detours.extend([typed, by_id].into_iter().flatten());
+                    self.command_option_detours
+                        .extend([selected, typed, by_id].into_iter().flatten());
                 }
             }
         }

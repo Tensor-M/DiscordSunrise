@@ -1,20 +1,22 @@
 import { OptionType, definePlugin, definePluginSettings } from "@sunrise/sdk";
 
+const FORMATS = [
+  { label: "Relative (R)", value: "R", default: true },
+  { label: "Short Time (t)", value: "t" },
+  { label: "Long Time (T)", value: "T" },
+  { label: "Short Date (d)", value: "d" },
+  { label: "Long Date (D)", value: "D" },
+  { label: "Short Date/Time (f)", value: "f" },
+  { label: "Long Date/Time (F)", value: "F" },
+];
+
 export const settings = definePluginSettings({
   defaultFormat: {
     type: OptionType.SELECT,
     title: "Default timestamp style",
     description: "Discord <t:unix:style> flag used when none is specified.",
     default: "R",
-    options: [
-      { label: "Relative (R)", value: "R", default: true },
-      { label: "Short Time (t)", value: "t" },
-      { label: "Long Time (T)", value: "T" },
-      { label: "Short Date (d)", value: "d" },
-      { label: "Long Date (D)", value: "D" },
-      { label: "Short Date/Time (f)", value: "f" },
-      { label: "Long Date/Time (F)", value: "F" },
-    ],
+    options: FORMATS,
   },
 });
 
@@ -67,7 +69,7 @@ export function expandInlineTimestamps(content: string, defaultStyle = "R", nowM
 export default definePlugin({
   id: "send-timestamps",
   name: "SendTimestamps",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Converts relative or natural timestamps into Discord <t:unix:style> tags via /timestamp or {{ts:...}} syntax.",
   authors: ["Sunrise"],
   permissions: ["REST_INTERCEPT", "COMMANDS"],
@@ -93,7 +95,13 @@ export default definePlugin({
         description: "Format a time expression into a Discord timestamp tag.",
         options: [
           { name: "time", description: "e.g. in 15m, 18:30, 2026-12-31, or unix:1700000000", option_type: "String", required: true },
-          { name: "style", description: "R, t, T, d, D, f, or F", option_type: "String", required: false },
+          {
+            name: "style",
+            description: "How Discord shows it",
+            option_type: "String",
+            required: false,
+            choices: FORMATS.map(({ label, value }) => ({ name: label, value })),
+          },
         ],
       },
       (_inv, args) => {

@@ -128,7 +128,14 @@ pub const RVA_CHAT_SUBMIT: &str = "chat_submit";
 pub const RVA_CHAT_PLAN: &str = "chat_plan";
 pub const RVA_CHAT_PLAN_DROP: &str = "chat_plan_drop";
 pub const RVA_CHAT_ENTER: &str = "chat_enter";
+pub const RVA_CHAT_OPTIONS: &str = "chat_options";
+pub const RVA_CHAT_SHOW_WRONG_OPTION: &str = "chat_show_wrong_option";
+pub const RVA_CHAT_OPTIONS_DROP: &str = "chat_options_drop";
 pub const RVA_COMMAND_LIST: &str = "command_list";
+pub const RVA_TYPED_COMMAND: &str = "typed_command";
+pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
+pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
 pub const RVA_LAYER_OPEN: &str = "layer_open";
@@ -141,9 +148,6 @@ pub const RVA_REPLY_JUMP: &str = "reply_jump";
 pub const RVA_SCROLL_TO_MESSAGE: &str = "scroll_to_message";
 pub const RVA_WORKSPACE_CHATS: &str = "workspace_chats";
 pub const RVA_WINDOW_DISPATCH_ACTION: &str = "window_dispatch_action";
-pub const RVA_TYPED_COMMAND: &str = "typed_command";
-pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
-pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
@@ -310,7 +314,14 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CHAT_PLAN,
     RVA_CHAT_PLAN_DROP,
     RVA_CHAT_ENTER,
+    RVA_CHAT_OPTIONS,
+    RVA_CHAT_SHOW_WRONG_OPTION,
+    RVA_CHAT_OPTIONS_DROP,
     RVA_COMMAND_LIST,
+    RVA_TYPED_COMMAND,
+    RVA_COMMAND_BY_ID,
+    RVA_COMMAND_FROM_ROW,
+    RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
     RVA_LAYER_OPEN,
@@ -323,9 +334,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_SCROLL_TO_MESSAGE,
     RVA_WORKSPACE_CHATS,
     RVA_WINDOW_DISPATCH_ACTION,
-    RVA_TYPED_COMMAND,
-    RVA_COMMAND_BY_ID,
-    RVA_COMMAND_FROM_ROW,
     RVA_ACCOUNTS,
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,

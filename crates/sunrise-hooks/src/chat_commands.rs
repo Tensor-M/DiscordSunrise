@@ -23,6 +23,13 @@ const MAX_CALLER_DEPTH: usize = 6;
 const MAX_CALLERS: usize = 2000;
 const MAX_LOOKUP_DEPTH: usize = 4;
 
+const SELECTED_EVENT: &[u8] = b"application_command_selected";
+/// In the table of an event's functions: the one that says its name.
+const EVENT_NAME_OFF: u32 = 0x20;
+
+/// What `read` in `ChatOptions` writes.
+const CHAT_OPTIONS_SIZE: u64 = 0xA8;
+
 /// What `plan` answers for one of Discord's own commands.
 const PLAN_BUILTIN_COMMAND: u64 = 9;
 
@@ -52,6 +59,14 @@ pub(crate) struct ChatSubmit {
     /// In the message box: its text.
     pub text_off: usize,
     pub enter: ChatEnter,
+    pub options: Option<ChatOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatOptions {
+    pub read: u32,
+    pub show_wrong: u32,
+    pub drop: u32,
 }
 
 /// What Enter does while there is a list above the message box.
@@ -213,6 +228,25 @@ pub(crate) fn solve_command_lookup(
         });
     }
     None
+}
+
+/// Discord tells its servers which command someone selected. Returns the function that only does
+/// that.
+pub(crate) fn solve_command_selected_event(pe: &PeImage) -> Option<u32> {
+    let rdata = pe.rdata_bytes();
+    let rdata_rva = pe.rdata.virtual_address;
+    let events = memmem::find_iter(rdata, SELECTED_EVENT)
+        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|name| {
+            let name = (pe.image_base + u64::from(name)).to_le_bytes();
+            memmem::find_iter(rdata, &name).map(|at| at as u32).collect::<Vec<_>>()
+        })
+        .filter_map(|at| (rdata_rva + at).checked_sub(EVENT_NAME_OFF));
+    single(
+        events
+            .flat_map(|event| rdata_lea_sites(pe, event))
+            .filter_map(|site| Some(pe.find_function(site)?.begin_rva)),
+    )
 }
 
 fn find_callers(pe: &PeImage, rva: u32) -> Vec<u32> {
@@ -382,6 +416,51 @@ fn match_chat_submit(pe: &PeImage, f: RuntimeFunction) -> Option<ChatSubmit> {
         box_off,
         text_off,
         enter,
+        options: arm(9).and_then(|at| solve_chat_options(pe, &code[at..])),
+    })
+}
+
+/// ```text
+/// call read(&options, ..)
+/// call show_and_report(&options, ..)
+/// test al, al
+/// jne  ..
+/// call run_builtin_command
+/// ```
+fn solve_chat_options(pe: &PeImage, builtin_command: &[Instruction]) -> Option<ChatOptions> {
+    let function = |rva: u32| {
+        let f = pe.find_function(rva).filter(|f| f.begin_rva == rva)?;
+        let code = decode(pe, f);
+        let calls: Vec<u32> = code.iter().filter_map(call_target).collect();
+        Some((code, calls))
+    };
+    let is_test = |instr: &Instruction| {
+        instr.mnemonic() == Mnemonic::Test && instr.op0_register() == Register::AL
+    };
+    let shown = builtin_command.iter().take(40).position(is_test)?;
+    let mut calls = builtin_command[..shown].iter().rev().filter_map(call_target);
+    let (show_and_drop, read) = (calls.next()?, calls.next()?);
+
+    let (code, calls) = function(show_and_drop)?;
+    let &[_, show_and_report, drop] = &calls[..] else {
+        return None;
+    };
+    let copies_options = code.iter().any(|instr| {
+        instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_register() == Register::R8D
+            && instr.op1_kind() == OpKind::Immediate32
+            && instr.immediate(1) == CHAT_OPTIONS_SIZE
+    });
+    let (code, calls) = function(show_and_report)?;
+    let &[show_wrong, .., _] = &calls[..] else {
+        return None;
+    };
+    let first_call = code.iter().position(|instr| call_target(instr).is_some())?;
+    let reports_if_shown = code[first_call..].iter().take(4).any(is_test);
+    (copies_options && reports_if_shown).then_some(ChatOptions {
+        read,
+        show_wrong,
+        drop,
     })
 }
 
