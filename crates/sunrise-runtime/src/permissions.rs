@@ -125,6 +125,22 @@ impl PermissionBroker {
                     permissions |= PluginPermission::MESSAGE_BOX;
                     declared_scopes.insert("message:box".to_owned());
                 }
+                "message:send" => {
+                    permissions |= PluginPermission::MESSAGE_SEND;
+                    declared_scopes.insert("message:send".to_owned());
+                }
+                "media:control" => {
+                    permissions |= PluginPermission::MEDIA_CONTROL;
+                    declared_scopes.insert("media:control".to_owned());
+                }
+                "account:actions" => {
+                    permissions |= PluginPermission::ACCOUNT_ACTIONS;
+                    declared_scopes.insert("account:actions".to_owned());
+                }
+                "voice:volume" => {
+                    permissions |= PluginPermission::VOICE_VOLUME;
+                    declared_scopes.insert("voice:volume".to_owned());
+                }
                 other => {
                     return Err(RuntimeError::PermissionDenied(format!(
                         "{plugin_id}: unknown capability scope '{other}'"
@@ -356,6 +372,18 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::MESSAGE_BOX) {
             out.insert("message:box".to_owned());
+        }
+        if perms.contains(PluginPermission::MESSAGE_SEND) {
+            out.insert("message:send".to_owned());
+        }
+        if perms.contains(PluginPermission::MEDIA_CONTROL) {
+            out.insert("media:control".to_owned());
+        }
+        if perms.contains(PluginPermission::ACCOUNT_ACTIONS) {
+            out.insert("account:actions".to_owned());
+        }
+        if perms.contains(PluginPermission::VOICE_VOLUME) {
+            out.insert("voice:volume".to_owned());
         }
     }
 }

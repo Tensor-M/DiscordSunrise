@@ -67,7 +67,7 @@ fn locator_table_and_style_map_validation() {
         ("visibility", 1),
     ]));
 
-    assert_eq!(LOCATOR_SCHEMA_VERSION, 16);
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 17);
     assert_eq!(CANONICAL_RVA_KEYS.len(), 109);
     assert_eq!(CANONICAL_OFFSET_KEYS.len(), 43);
 

@@ -1,3 +1,10 @@
+import { createAccount, type AccountClient } from "./api/account.ts";
+import { createDecorate, type DecorateClient } from "./api/decorate.ts";
+import { createLoaded, type LoadedClient } from "./api/loaded.ts";
+import { createMedia, type MediaClient } from "./api/media.ts";
+import { createOutgoing, type OutgoingClient } from "./api/outgoing.ts";
+import { createTimers, type TimersClient } from "./api/timers.ts";
+import { createVoice, type VoiceClient } from "./api/voice.ts";
 import type {
   ActivityRecord,
   ChannelRecord,
@@ -269,7 +276,7 @@ export interface OpenModalOptions {
   onClose?: HandlerId | ((event: UiEvent) => void);
 }
 
-export interface GuiClient {
+export interface GuiClient extends DecorateClient {
   prepend(selector: string, tree: VNode, ruleId?: string): () => void;
   append(selector: string, tree: VNode, ruleId?: string): () => void;
   replaceChildren(selector: string, tree: VNode, ruleId?: string): () => void;
@@ -297,7 +304,12 @@ export interface SunriseClient {
   capabilities(): string[];
   log(level: LogLevel, message: string): void;
   fetch(url: string, options?: { method?: string; headers?: Record<string, string>; body?: string }): { status: number; headers: Record<string, string>; body: string } | null;
+  account: AccountClient;
   gateway: GatewayClient;
+  media: MediaClient;
+  messages: OutgoingClient & LoadedClient;
+  timers: TimersClient;
+  voice: VoiceClient;
   rest: RestClient;
   net: NetClient;
   store: StoreClient;
@@ -899,6 +911,14 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
+    account: createAccount(() => resolveHost().account),
+    media: createMedia(() => resolveHost().media),
+    messages: {
+      ...createOutgoing(() => resolveHost().messages),
+      ...createLoaded(() => resolveHost().messages),
+    },
+    timers: createTimers(() => resolveHost().timers),
+    voice: createVoice(() => resolveHost().voice),
     rpc,
     notices,
     registerSettingsSchema(defs) {

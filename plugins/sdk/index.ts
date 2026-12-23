@@ -97,6 +97,13 @@ export {
   type StylesClient,
   type SunriseClient,
 } from "./host.ts";
+export type * from "./api/account.ts";
+export type * from "./api/decorate.ts";
+export type * from "./api/loaded.ts";
+export type * from "./api/media.ts";
+export type * from "./api/outgoing.ts";
+export type * from "./api/timers.ts";
+export type * from "./api/voice.ts";
 export {
   definePlugin,
   slugifyPluginId,

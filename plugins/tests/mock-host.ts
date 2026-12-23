@@ -1,3 +1,10 @@
+import { createMockAccount } from "./mock-api/account.ts";
+import { createMockDecorate } from "./mock-api/decorate.ts";
+import { createMockLoaded } from "./mock-api/loaded.ts";
+import { createMockMedia } from "./mock-api/media.ts";
+import { createMockOutgoing } from "./mock-api/outgoing.ts";
+import { createMockTimers } from "./mock-api/timers.ts";
+import { createMockVoice } from "./mock-api/voice.ts";
 import {
   setSunriseHost,
   type ChannelRecord,
@@ -114,6 +121,10 @@ const ALL_PERMISSIONS = [
   "EXTERNAL_FETCH",
   "LOCAL_IPC",
   "MESSAGE_BOX",
+  "MESSAGE_SEND",
+  "MEDIA_CONTROL",
+  "ACCOUNT_ACTIONS",
+  "VOICE_VOLUME",
 ];
 
 /** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
@@ -135,6 +146,12 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   commands: "COMMANDS",
   keybinds: "KEYBINDS",
   chat: "MESSAGE_BOX",
+  account: "ACCOUNT_ACTIONS",
+  media: "MEDIA_CONTROL",
+  messages: "STORE_READ",
+  "messages.onSend": "MESSAGE_SEND",
+  "messages.offSend": "MESSAGE_SEND",
+  voice: "VOICE_VOLUME",
   rpc: "LOCAL_IPC",
 };
 
@@ -156,6 +173,13 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
 
 export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
+  const account = createMockAccount();
+  const decorate = createMockDecorate();
+  const loaded = createMockLoaded();
+  const media = createMockMedia();
+  const outgoing = createMockOutgoing();
+  const timers = createMockTimers();
+  const voice = createMockVoice();
   const state: MockHostState = {
     currentUserId: "100000000000000001",
     users: new Map(),
@@ -386,6 +410,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     gui: {
+      ...decorate.raw,
       prepend(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "prepend", payload: JSON.parse(nodesJson) });
       },
@@ -512,6 +537,11 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.replyMoves.push(JSON.parse(replyJson) as ReplyMove);
       },
     },
+    account: account.raw,
+    media: media.raw,
+    messages: { ...outgoing.raw, ...loaded.raw },
+    timers: timers.raw,
+    voice: voice.raw,
     rpc: {
       setActivity(activityJson) {
         state.rpcActivity = JSON.parse(activityJson) as Record<string, any>;
@@ -534,6 +564,13 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   return {
     state,
     raw,
+    account,
+    decorate,
+    loaded,
+    media,
+    outgoing,
+    timers,
+    voice,
     emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
       const event: GatewayEvent = {
         name,

@@ -1,3 +1,11 @@
+mod account;
+mod decorate;
+mod loaded;
+mod media;
+mod outgoing;
+mod timers;
+mod voice;
+
 use parking_lot::{Mutex, RwLock};
 use rquickjs::loader::{Loader, Resolver};
 use rquickjs::module::{Declared, Module};
@@ -1735,6 +1743,7 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
         host.set("guiCloseModal", close_fn)
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
+    decorate::add_to(ctx, &gui, state.clone())?;
     host.set("gui", gui)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
 
@@ -1761,6 +1770,20 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     let chat = build_chat_object(ctx, state.clone())?;
     host.set("chat", chat)
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+
+    let messages = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    outgoing::add_to(ctx, &messages, state.clone())?;
+    loaded::add_to(ctx, &messages, state.clone())?;
+    for (name, part) in [
+        ("account", account::build(ctx, state.clone())?),
+        ("media", media::build(ctx, state.clone())?),
+        ("messages", messages),
+        ("timers", timers::build(ctx, state.clone())?),
+        ("voice", voice::build(ctx, state.clone())?),
+    ] {
+        host.set(name, part)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
 
     let rpc = build_rpc_object(ctx, state.clone())?;
     host.set("rpc", rpc)

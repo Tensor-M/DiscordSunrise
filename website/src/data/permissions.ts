@@ -13,5 +13,9 @@ export const PERMISSION_MEANINGS: Record<string, string> = {
   KEYBINDS: "Add keyboard shortcuts",
   LOCAL_IPC: "Set your activity through Discord on your PC",
   MESSAGE_BOX: "Choose which message you reply to",
+  MESSAGE_SEND: "Change or stop your messages before they are sent",
+  MEDIA_CONTROL: "See what is playing on your PC and control it",
+  ACCOUNT_ACTIONS: "Change your activity sharing and mark messages as read when you click",
+  VOICE_VOLUME: "Change how loud people and streams are for you",
   EXTERNAL_FETCH: "Contact a website other than Discord",
 };

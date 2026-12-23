@@ -500,6 +500,18 @@ impl sunrise_abi::MessageBox for TestBridge {
     }
 }
 
+impl sunrise_abi::AccountActions for TestBridge {}
+
+impl sunrise_abi::RowDecorator for TestBridge {}
+
+impl sunrise_abi::LoadedMessages for TestBridge {}
+
+impl sunrise_abi::MediaControl for TestBridge {}
+
+impl sunrise_abi::OutgoingMessages for TestBridge {}
+
+impl sunrise_abi::VoiceVolume for TestBridge {}
+
 impl sunrise_abi::SyntheticGatewayInjector for TestBridge {
     fn enqueue_synthetic_dispatch(&self, request: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> {
         self.replays.lock().push(request);

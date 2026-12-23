@@ -861,6 +861,37 @@ function replaceTreeOp(tree) {
   return { ReplaceTree: { root: tree.root, nodes: tree.nodes } };
 }
 
+function createAccount(_raw) {
+  return {};
+}
+
+function createLoaded(_raw) {
+  return {};
+}
+
+function createMedia(_raw) {
+  return {};
+}
+
+function createOutgoing(_raw) {
+  return {};
+}
+
+function createTimers(raw) {
+  const start = (kind, ms, run) => {
+    const id = raw()[kind](ms, run);
+    return () => raw().clear(id);
+  };
+  return {
+    every: (ms, run) => start("every", ms, run),
+    after: (ms, run) => start("after", ms, run)
+  };
+}
+
+function createVoice(_raw) {
+  return {};
+}
+
 var hostOverride = null;
 function setSunriseHost(host) {
   hostOverride = host;
@@ -1456,6 +1487,14 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     commands,
     keybinds,
     chat,
+    account: createAccount(() => resolveHost().account),
+    media: createMedia(() => resolveHost().media),
+    messages: {
+      ...createOutgoing(() => resolveHost().messages),
+      ...createLoaded(() => resolveHost().messages)
+    },
+    timers: createTimers(() => resolveHost().timers),
+    voice: createVoice(() => resolveHost().voice),
     rpc,
     notices,
     registerSettingsSchema(defs) {

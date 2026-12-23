@@ -1,3 +1,10 @@
+mod account;
+mod decorate;
+mod loaded;
+mod media;
+mod outgoing;
+mod voice;
+
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;

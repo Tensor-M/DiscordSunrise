@@ -1,3 +1,11 @@
+import type { RawAccount } from "./api/account.ts";
+import type { RawDecorate } from "./api/decorate.ts";
+import type { RawLoaded } from "./api/loaded.ts";
+import type { RawMedia } from "./api/media.ts";
+import type { RawOutgoing } from "./api/outgoing.ts";
+import type { RawTimers } from "./api/timers.ts";
+import type { RawVoice } from "./api/voice.ts";
+
 export type Snowflake = string;
 export type NodeId = number;
 export type HandlerId = number;
@@ -628,7 +636,7 @@ export interface RawSunriseHost {
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
   };
-  gui?: {
+  gui?: RawDecorate & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;
     append(ruleId: string, selector: string, nodesJson: string): void;
     replaceChildren(ruleId: string, selector: string, nodesJson: string): void;
@@ -681,6 +689,11 @@ export interface RawSunriseHost {
   chat: {
     moveReply(replyJson: string): void;
   };
+  account: RawAccount;
+  media: RawMedia;
+  messages: RawOutgoing & RawLoaded;
+  timers: RawTimers;
+  voice: RawVoice;
   rpc: {
     setActivity(activityJson: string): void;
     clearActivity(): void;
