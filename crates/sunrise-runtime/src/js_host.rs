@@ -163,6 +163,7 @@ struct PendingHostMutations {
     clear_keybinds: bool,
     gui_rules: Vec<GuiMutationRule>,
     removed_gui_rules: Vec<String>,
+    decorators: decorate::Pending,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
     removed_chatbar_buttons: Vec<String>,
@@ -192,6 +193,7 @@ impl Default for PendingHostMutations {
             clear_keybinds: false,
             gui_rules: Vec::new(),
             removed_gui_rules: Vec::new(),
+            decorators: decorate::Pending::default(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
             removed_chatbar_buttons: Vec::new(),
@@ -359,6 +361,7 @@ impl PluginHostState {
         for rule in mutations.gui_rules {
             self.bridge.upsert_gui_mutation(rule)?;
         }
+        mutations.decorators.commit(&*self.bridge)?;
         for (asset_path, bytes) in mutations.svg_assets {
             self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
         }

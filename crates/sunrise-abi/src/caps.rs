@@ -43,6 +43,7 @@ bitflags! {
         const COMMAND_LIST        = 1 << 40;
         const TITLE_BAR_UPDATE    = 1 << 41;
         const CHAT_REPLY          = 1 << 42;
+        const NODE_RENDER         = 1 << 49;
     }
 }
 
@@ -93,6 +94,7 @@ impl SunriseCaps {
             | Self::COMMAND_LIST
             | Self::TITLE_BAR_UPDATE
             | Self::CHAT_REPLY
+            | Self::NODE_RENDER
     }
 
     pub fn all_verified() -> Self {

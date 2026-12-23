@@ -14,7 +14,9 @@ use sunrise_gpui::chatbar::{
     last_spliced_chatbar_pill_alpha, set_chatbar_hovered_button, trigger_chatbar_button_click,
 };
 use sunrise_gpui::dcomp::set_root_fallback_count;
+use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::drawer::DrawerCommand;
+use sunrise_gpui::node_tree::{can_draw_on_nodes, node_cost};
 use sunrise_gpui::interaction::set_hovered_element;
 use sunrise_gpui::live_overlay::query_hwnd_metrics;
 use sunrise_gpui::native_settings::{
@@ -448,6 +450,18 @@ fn build_status_response(
     data.insert("native_action_clicks".to_owned(), json!(native_settings_action_clicks()));
     data.insert("native_nav_unstick_count".to_owned(), json!(native_nav_unstick_count()));
     data.insert("gpui_app_refresh_count".to_owned(), json!(gpui_app_refresh_count()));
+    let ((nodes, ns_per_node), (drawings, ns_per_drawing)) =
+        (node_cost(), global_decorations().cost());
+    data.insert(
+        "drawing_on_nodes".to_owned(),
+        json!({
+            "can_draw": can_draw_on_nodes(),
+            "nodes": nodes,
+            "ns_per_node": ns_per_node,
+            "drawings": drawings,
+            "ns_per_drawing": ns_per_drawing,
+        }),
+    );
     data.insert("chatbar_splices".to_owned(), json!(chatbar_splice_count()));
     data.insert("chatbar_clicks".to_owned(), json!(chatbar_click_count()));
     data.insert("chatbar_hovered".to_owned(), json!(is_any_chatbar_button_hovered()));

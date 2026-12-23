@@ -54,7 +54,7 @@ pub enum RedrawSurface {
 const SURFACE_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HostView {
+pub(crate) struct HostView {
     window: usize,
     index: u32,
     generation: u32,
@@ -424,12 +424,28 @@ pub fn forget_surface_views(surface: RedrawSurface) {
     SURFACE_VIEWS.lock()[surface as usize].clear();
 }
 
-fn notify_surface_now(surface: RedrawSurface) -> bool {
-    if !is_window_redraw_installed() || !crate::wndproc::is_on_ui_thread() {
-        return false;
+/// Call while a view is rendering, with the window that view got.
+pub(crate) fn view_being_drawn(window: *mut c_void) -> Option<HostView> {
+    current_view(window)
+}
+
+/// Re-renders these views on the next frame, or everything if that is not possible.
+pub(crate) fn redraw_views(views: &[HostView]) {
+    if !views.is_empty() && !notify_views_now(views) {
+        crate::settings_shell::invalidate_phoenix_window();
     }
+}
+
+fn notify_surface_now(surface: RedrawSurface) -> bool {
     let views = SURFACE_VIEWS.lock()[surface as usize].clone();
-    if views.is_empty() {
+    notify_views_now(&views)
+}
+
+fn notify_views_now(views: &[HostView]) -> bool {
+    if views.is_empty()
+        || !is_window_redraw_installed()
+        || !crate::wndproc::is_on_ui_thread()
+    {
         return false;
     }
     let open = live_windows();
@@ -439,7 +455,7 @@ fn notify_surface_now(surface: RedrawSurface) -> bool {
     let mut notified = false;
     for view in views {
         if open.contains(&view.window) {
-            notify_on_next_frame(view);
+            notify_on_next_frame(*view);
             notified = true;
         }
     }
