@@ -10,11 +10,21 @@ export interface PluginCatalogMeta {
   authors: MarketplaceAuthorMeta[];
   discord_server: string | null;
   readme_markdown: string;
-  /** The first Sunrise version that has everything the plugin uses. 0.2.0 if you leave it out. */
   min_sunrise_version?: string;
 }
 
-export const TESTED_IDS = new Set(["silent-typing"]);
+export const TESTED_IDS = new Set([
+  "call-timer",
+  "game-activity",
+  "message-logger",
+  "platform-indicators",
+  "quick-reply",
+  "read-all-notifications",
+  "silent-typing",
+  "spotify-controls",
+  "translate",
+  "volume-booster",
+]);
 
 export const SILENT_TYPING_META: PluginCatalogMeta = {
   min_sunrise_version: "0.1.0",
