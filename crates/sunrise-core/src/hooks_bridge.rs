@@ -373,6 +373,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub edit_last_detour: Option<InlineDetour>,
+    pub loaded_message_detour: Option<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -409,6 +410,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             edit_last_detour: None,
+            loaded_message_detour: None,
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1200,6 +1202,23 @@ impl ActiveHooksBundle {
                     |tramp| install_edit_last_orig_ptr(tramp as *mut c_void),
                 )
             });
+        }
+
+        if caps.contains(SunriseCaps::LOADED_MESSAGES)
+            && !is_hook_quarantined(quarantined, "message_from_json")
+        {
+            self.loaded_message_detour =
+                locators.rva(sunrise_abi::RVA_MESSAGE_FROM_JSON).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        sunrise_hooks::message_from_json_hook_target(),
+                        73,
+                        "message_from_json",
+                        boot_state,
+                        sunrise_hooks::install_message_from_json_orig,
+                    )
+                });
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)

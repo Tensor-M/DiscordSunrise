@@ -168,6 +168,7 @@ const LOADING_CATALOG: &str = "Loading the list of plugins.";
 /// Opening the Marketplace looks for new plugins if the last look is longer ago.
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 /// How long Discord may take longer to close so that the last changes get saved.
+const LOADED_MESSAGES_PER_CALL: usize = 50;
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
@@ -1870,7 +1871,21 @@ impl SunriseCoreSession {
                     tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
                 }
             }
+            UiJob::LoadedMessages => self.dispatch_loaded_messages(),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
+        }
+    }
+
+    /// Call it with every message that Discord reads.
+    pub fn take_loaded_message(&self, json: &str) {
+        if self.bridge.queue_loaded_message(json) {
+            self.queue_ui_job(UiJob::LoadedMessages);
+        }
+    }
+
+    fn dispatch_loaded_messages(&self) {
+        for page in self.bridge.take_loaded_messages().chunks(LOADED_MESSAGES_PER_CALL) {
+            self.runtime.js_host().dispatch_loaded_messages(page);
         }
     }
 
@@ -2101,6 +2116,12 @@ impl SunriseCoreSession {
                     headers: BTreeMap::new(),
                     body: None,
                 }));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        sunrise_hooks::set_loaded_message_callback(move |json| {
+            if let Some(session) = weak.upgrade() {
+                session.take_loaded_message(json);
             }
         });
         let weak = Arc::downgrade(self);

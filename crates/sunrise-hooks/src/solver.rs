@@ -59,6 +59,7 @@ use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
 };
 use crate::chat_reply::solve_chat_reply;
+use crate::loaded_messages::solve_message_from_json;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::pe::{PeImage, RuntimeFunction};
@@ -991,6 +992,10 @@ pub fn resolve_binary_with_report(
         }
     }
 
+    if let Some(rva) = solve_message_from_json(&pe) {
+        table.rvas.insert(sunrise_abi::RVA_MESSAGE_FROM_JSON.to_owned(), rva as u64);
+    }
+
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
     if let Some(theme_upd) = mana_theme_update {
@@ -1401,6 +1406,9 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         && caps.contains(SunriseCaps::INVALIDATOR_PACING)
     {
         caps |= SunriseCaps::CHAT_REPLY;
+    }
+    if table.rva(sunrise_abi::RVA_MESSAGE_FROM_JSON).is_some() {
+        caps |= SunriseCaps::LOADED_MESSAGES;
     }
     if table.rva(RVA_TITLE_BAR).is_some() && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
         caps |= SunriseCaps::TITLE_BAR_UPDATE;

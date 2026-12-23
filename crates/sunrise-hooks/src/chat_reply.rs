@@ -186,7 +186,7 @@ fn closure_call(pe: &PeImage, closure: u32) -> Option<u32> {
     (is_closure && pe.text.contains_rva(call)).then_some(call)
 }
 
-fn functions_with_text(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
+pub(crate) fn functions_with_text(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
     let rdata_rva = pe.rdata.virtual_address;
     let texts: FxHashSet<u32> = memmem::find_iter(pe.rdata_bytes(), text)
         .map(|at| rdata_rva + at as u32)

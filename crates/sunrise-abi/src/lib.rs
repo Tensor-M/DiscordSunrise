@@ -25,6 +25,7 @@ pub use css::{
     VisualStylePatch, WallpaperSpec,
 };
 pub use plugin_api::*;
+pub use locators::RVA_MESSAGE_FROM_JSON;
 pub use locators::{
     BuildFingerprint, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS, CANONICAL_RVA_KEYS,
     GLOBAL_ACTION_LIST_HEAD, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
