@@ -6,10 +6,11 @@ use std::ffi::c_void;
 use std::time::Duration;
 use sunrise_abi::{
     AccountAction, LocatorTable, OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID,
-    RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
+    RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT,
 };
 
 use crate::redraw::{AppUpdateBindings, read_at, with_app_update};
+use crate::share_activity::{ShareActivity, refresh_shows_activity};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
@@ -18,12 +19,6 @@ const MAX_RETRIES: u32 = 10;
 type FnAccounts = unsafe extern "C" fn(app: *mut c_void) -> usize;
 type FnFirstAccount = unsafe extern "C" fn(accounts: usize) -> usize;
 type FnAccountGeneration = unsafe extern "C" fn(client: usize) -> u64;
-type FnShareActivity = unsafe extern "C" fn(
-    switch: *const ShareSwitch,
-    on: u8,
-    window: *mut c_void,
-    app: *mut c_void,
-);
 
 #[derive(Clone, Copy)]
 pub(crate) struct AccountBindings {
@@ -40,7 +35,7 @@ pub(crate) struct AccountBindings {
 struct Bindings {
     account: AccountBindings,
     /// Each action is off by itself if its function was not found.
-    share_activity: Option<FnShareActivity>,
+    share_activity: Option<ShareActivity>,
 }
 
 /// The account that is signed in. Only good until the update it came with is over.
@@ -49,13 +44,6 @@ pub(crate) struct Account {
     /// What Discord's `Arc` of the client points to. Discord's functions take their own count.
     pub client: usize,
     pub id: [u64; 2],
-}
-
-/// What Discord's own "Share my activity" switch remembers.
-#[repr(C)]
-struct ShareSwitch {
-    account: [u64; 3],
-    changes_status: u8,
 }
 
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
@@ -85,7 +73,7 @@ fn find_bindings(
     let accounts = function(RVA_ACCOUNTS)?;
     let first_account = function(RVA_FIRST_ACCOUNT)?;
     let generation = function(RVA_ACCOUNT_GENERATION)?;
-    let share_activity = function(RVA_SHARE_ACTIVITY);
+    let share_activity = ShareActivity::find(locators, &function);
     Some(Bindings {
         account: AccountBindings {
             app: AppUpdateBindings::from_locators(module_base, locators, &wrap)?,
@@ -96,8 +84,7 @@ fn find_bindings(
             client_off: locators.offset(OFF_ACCOUNT_CLIENT)?,
             id_off: locators.offset(OFF_ACCOUNT_ID)?,
         },
-        share_activity: share_activity
-            .map(|share| unsafe { std::mem::transmute::<usize, FnShareActivity>(share) }),
+        share_activity,
     })
 }
 
@@ -120,11 +107,8 @@ impl Bindings {
                 let Some(share_activity) = self.share_activity else {
                     return;
                 };
-                let switch = ShareSwitch {
-                    account: [account.client as u64, account.id[0], account.id[1]],
-                    changes_status: 0,
-                };
-                unsafe { share_activity(&switch, on.into(), window, app) };
+                unsafe { share_activity.set(on, account, window, app) };
+                refresh_shows_activity();
             }
         }
     }
@@ -157,6 +141,20 @@ fn run_or_retry(action: AccountAction, retries: u32) {
     if let Some(hwnd) = subclassed_hwnd().filter(|_| !is_done && retries > 0) {
         post_ui_thread_task_after(hwnd, RETRY_INTERVAL, move |_| run_or_retry(action, retries - 1));
     }
+}
+
+/// The inner value is None if it is not clear which account it is for. None while Discord is busy.
+pub(crate) fn read_shares_activity() -> Option<Option<bool>> {
+    let bindings = *BINDINGS.lock();
+    let Some((bindings, share_activity)) = bindings.and_then(|b| Some((b, b.share_activity?)))
+    else {
+        return Some(None);
+    };
+    let mut state = None;
+    with_account(bindings.account, |account, _window, _app| {
+        state = account.map(|account| unsafe { share_activity.is_on(account) });
+    })
+    .then_some(state)
 }
 
 /// Runs `update` with the account that is signed in, Discord's window and its App. There is no
@@ -258,38 +256,6 @@ mod tests {
         assert_eq!(
             unsafe { only_account(bindings(), std::ptr::null_mut()) },
             None
-        );
-    }
-
-    #[test]
-    fn the_switch_gets_the_account_and_leaves_the_status_alone() {
-        use std::sync::Mutex;
-        static SEEN: Mutex<Vec<([u64; 3], u8, u8)>> = Mutex::new(Vec::new());
-        unsafe extern "C" fn share(
-            switch: *const ShareSwitch,
-            on: u8,
-            _window: *mut c_void,
-            _app: *mut c_void,
-        ) {
-            let switch = unsafe { &*switch };
-            let seen = (switch.account, switch.changes_status, on);
-            SEEN.lock().unwrap().push(seen);
-        }
-        let bindings = Bindings {
-            account: bindings(),
-            share_activity: Some(share),
-        };
-        let account = Account {
-            client: 0x5000,
-            id: [42, 7],
-        };
-        let null = std::ptr::null_mut();
-        for on in [true, false] {
-            unsafe { bindings.run(AccountAction::ShowActivity(on), account, null, null) };
-        }
-        assert_eq!(
-            *SEEN.lock().unwrap(),
-            [([0x5000, 42, 7], 0, 1), ([0x5000, 42, 7], 0, 0)]
         );
     }
 

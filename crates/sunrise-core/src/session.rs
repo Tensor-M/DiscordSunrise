@@ -37,6 +37,7 @@ use sunrise_gpui::native_settings::{
     update_native_settings_snapshot,
 };
 use sunrise_gpui::prepaint::register_plugin_click_callback;
+use sunrise_gpui::share_activity::register_shows_activity_callback;
 use sunrise_gpui::slash_commands::{
     AfterCommand, CommandHost, TypedCommand, finish_command, register_command_host,
 };
@@ -1885,6 +1886,7 @@ impl SunriseCoreSession {
                     tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
                 }
             }
+            UiJob::ShowsActivity(state) => self.runtime.js_host().notify_shows_activity(*state),
             UiJob::RefreshSnapshot => self.sync_native_settings_snapshot(),
             UiJob::PluginTimers => self.run_plugin_timers(),
         }
@@ -2134,6 +2136,12 @@ impl SunriseCoreSession {
                     headers: BTreeMap::new(),
                     body: None,
                 }));
+            }
+        });
+        let weak = Arc::downgrade(self);
+        register_shows_activity_callback(move |state| {
+            if let Some(session) = weak.upgrade() {
+                session.queue_ui_job(UiJob::ShowsActivity(state));
             }
         });
         let weak = Arc::downgrade(self);
