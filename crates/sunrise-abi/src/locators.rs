@@ -136,6 +136,10 @@ pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
 pub const RVA_MESSAGE_FROM_JSON: &str = "message_from_json";
+pub const RVA_MESSAGE_DROP: &str = "message_drop";
+pub const RVA_MESSAGE_SLICES: &str = "message_slices";
+pub const RVA_TIMELINE_ROWS: &str = "timeline_rows";
+pub const RVA_TIMELINE_UPDATE: &str = "timeline_update";
 pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
@@ -192,6 +196,9 @@ pub const OFF_ITEM_LIST: &str = "item_list";
 pub const OFF_ITEM_MESSAGE: &str = "item_message";
 pub const OFF_MESSAGE_FLAGS: &str = "message_flags";
 pub const OFF_MESSAGE_TYPE: &str = "message_type";
+pub const OFF_MESSAGE_ID: &str = "message_id";
+pub const OFF_MESSAGE_SIZE: &str = "message_size";
+pub const OFF_TIMELINE_CHANNEL: &str = "timeline_channel";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
@@ -330,6 +337,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
     RVA_MESSAGE_FROM_JSON,
+    RVA_MESSAGE_DROP,
+    RVA_MESSAGE_SLICES,
+    RVA_TIMELINE_ROWS,
+    RVA_TIMELINE_UPDATE,
     RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
@@ -400,6 +411,9 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ITEM_MESSAGE,
     OFF_MESSAGE_FLAGS,
     OFF_MESSAGE_TYPE,
+    OFF_MESSAGE_ID,
+    OFF_MESSAGE_SIZE,
+    OFF_TIMELINE_CHANNEL,
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,

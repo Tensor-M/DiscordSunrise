@@ -2,8 +2,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use sunrise_abi::{BridgeError, LoadedMessages, Snowflake};
+use sunrise_abi::{BridgeError, LoadedMessages, ShadowStoreReader, Snowflake};
 use sunrise_data::ShadowStore;
+use sunrise_hooks::{can_keep_messages, forget_kept_messages, keep_message};
 
 use super::SunriseHostBridge;
 
@@ -80,5 +81,31 @@ impl LoadedMessages for SunriseHostBridge {
         Ok(self
             .shadow_store
             .loaded_messages(channel_id, MAX_LOADED_MESSAGES))
+    }
+
+    fn loaded_message(&self, id: Snowflake) -> Option<Arc<str>> {
+        self.store_loaded_messages();
+        (!self.shadow_store.is_message_deleted(id))
+            .then(|| self.shadow_store.message_json(id))
+            .flatten()
+    }
+
+    fn keep_message(&self, plugin_id: &str, id: Snowflake) -> bool {
+        self.store_loaded_messages();
+        let message = self
+            .shadow_store
+            .get_message(id)
+            .zip(self.shadow_store.message_json(id));
+        let Some((message, json)) = message.filter(|_| can_keep_messages()) else {
+            return false;
+        };
+        keep_message(plugin_id, message.channel_id, id, json);
+        true
+    }
+
+    fn forget_messages(&self, plugin_id: &str, id: Option<Snowflake>) {
+        for id in forget_kept_messages(plugin_id, id) {
+            self.shadow_store.forget_message(id);
+        }
     }
 }

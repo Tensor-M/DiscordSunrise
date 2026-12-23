@@ -7,10 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use parking_lot::RwLock;
+use sunrise_abi::{
+    LocatorTable, OFF_ITEM_ID, OFF_MESSAGE_ID, OFF_MESSAGE_SIZE, OFF_MESSAGE_TYPE, OFF_TIMELINE_CHANNEL,
+    RVA_MESSAGE_DROP, RVA_MESSAGE_FROM_JSON, RVA_MESSAGE_SLICES, RVA_TIMELINE_ROWS, RVA_TIMELINE_UPDATE,
+};
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
+use crate::timeline::{solve_message_size, solve_timeline, solve_timeline_update};
 
 const READING_FAILED: &[u8] = b"bot message didn't parse";
 /// What the first field of the answer is if the JSON was not a message.
@@ -39,6 +44,20 @@ pub fn install_message_from_json_orig(orig: usize) {
     ORIG_MESSAGE_FROM_JSON.store(orig, Ordering::Release);
 }
 
+/// Reads `json` into `message`, which needs room for one of Discord's messages. False if it is not a
+/// message. Then there is nothing in `message` that has to be dropped.
+pub(crate) unsafe fn read_message(message: *mut u8, json: &str) -> bool {
+    let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
+    if orig == 0 {
+        return false;
+    }
+    let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
+    unsafe {
+        orig(message, json.as_ptr(), json.len());
+        message.cast::<u32>().read_unaligned() != NOT_A_MESSAGE
+    }
+}
+
 unsafe extern "C" fn message_from_json_detour(
     message: *mut u8,
     json: *const u8,
@@ -61,13 +80,47 @@ unsafe extern "C" fn message_from_json_detour(
     answer
 }
 
+pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
+    let Some(message_from_json) = solve_message_from_json(pe) else {
+        return;
+    };
+    table.rvas.insert(RVA_MESSAGE_FROM_JSON.to_owned(), message_from_json.into());
+    let timeline = table
+        .offset(OFF_MESSAGE_TYPE)
+        .zip(table.offset(OFF_ITEM_ID))
+        .and_then(|(type_off, item_id_off)| solve_timeline(pe, type_off, item_id_off));
+    let Some(timeline) = timeline else {
+        return;
+    };
+    let Some(message_size) = solve_message_size(pe, message_from_json, timeline.message_id_off) else {
+        return;
+    };
+    for (key, rva) in [
+        (RVA_TIMELINE_ROWS, Some(timeline.rows)),
+        (RVA_MESSAGE_SLICES, Some(timeline.slices)),
+        (RVA_MESSAGE_DROP, Some(timeline.drop_message)),
+        (RVA_TIMELINE_UPDATE, solve_timeline_update(pe, timeline.rows)),
+    ] {
+        if let Some(rva) = rva {
+            table.rvas.insert(key.to_owned(), rva.into());
+        }
+    }
+    for (key, off) in [
+        (OFF_TIMELINE_CHANNEL, timeline.channel_off),
+        (OFF_MESSAGE_ID, timeline.message_id_off),
+        (OFF_MESSAGE_SIZE, message_size),
+    ] {
+        table.struct_offsets.insert(key.to_owned(), off);
+    }
+}
+
 /// ```text
 /// match Message::from_json(json) {
 ///     Err(err) => log("bot message didn't parse"),
 ///     ..
 /// }
 /// ```
-pub(crate) fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
+fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
     let [functions] = functions_with_texts(pe, [READING_FAILED]);
     let readers = functions.iter().filter_map(|&rva| {
         let code = decode(pe, pe.find_function(rva)?);

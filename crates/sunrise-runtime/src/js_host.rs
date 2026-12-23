@@ -381,6 +381,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
+        self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_commands(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
