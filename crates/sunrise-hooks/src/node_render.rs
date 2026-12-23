@@ -14,6 +14,7 @@ use sunrise_abi::{
     RVA_SETTINGS_SECTION_APPEND,
 };
 
+use crate::avatars::{PICTURE_TABLE, picture_tables};
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::{PeImage, RuntimeFunction};
 use crate::solver::{find_direct_callers_batch, lea_sites};
@@ -74,6 +75,7 @@ pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
         table.globals.insert(GLOBAL_NAME_LINE_OTHER.to_owned(), other.into());
         table.struct_offsets.insert(OFF_NODE_RARE_LAYOUT.to_owned(), layout_off + RC_HEADER);
     }
+    crate::avatars::insert_avatars(pe, &texts, table);
     let append = table.rva(RVA_SETTINGS_SECTION_APPEND).map(|rva| rva as u32);
     let Some(found) = append.and_then(|append| solve_node_render(pe, &texts, append)) else {
         return;
@@ -315,7 +317,7 @@ fn solve_node_render(
 }
 
 /// Where the code uses the texts above.
-struct TextUsers {
+pub(crate) struct TextUsers {
     sites: FxHashMap<&'static [u8], Vec<(u32, RuntimeFunction)>>,
 }
 
@@ -325,6 +327,7 @@ impl TextUsers {
             .into_iter()
             .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT, STYLED_NAME_TEXT, PROFILE_NAME_TEXT])
             .chain([INLINE_NAME_TEXT])
+            .chain(crate::avatars::texts())
             .chain(LABEL_TEXTS)
             .chain(GROUP_TEXTS)
             .collect();
@@ -335,6 +338,7 @@ impl TextUsers {
                 memmem::find_iter(pe.rdata_bytes(), text)
                     .map(move |at| (rdata_rva + at as u32, text))
             })
+            .chain(picture_tables(pe).into_iter().map(|table| (table, PICTURE_TABLE)))
             .collect();
         let mut sites: FxHashMap<&'static [u8], Vec<(u32, RuntimeFunction)>> = FxHashMap::default();
         for (site, target) in lea_sites(pe, |target| texts.contains_key(&target)) {
@@ -345,15 +349,15 @@ impl TextUsers {
         Self { sites }
     }
 
-    fn sites(&self, text: &[u8]) -> &[(u32, RuntimeFunction)] {
+    pub(crate) fn sites(&self, text: &[u8]) -> &[(u32, RuntimeFunction)] {
         self.sites.get(text).map_or(&[], Vec::as_slice)
     }
 
-    fn functions(&self, text: &[u8]) -> FxHashSet<u32> {
+    pub(crate) fn functions(&self, text: &[u8]) -> FxHashSet<u32> {
         self.sites(text).iter().map(|(_, f)| f.begin_rva).collect()
     }
 
-    fn functions_with_all(&self, texts: &[&[u8]]) -> FxHashSet<u32> {
+    pub(crate) fn functions_with_all(&self, texts: &[&[u8]]) -> FxHashSet<u32> {
         let mut found = self.functions(texts[0]);
         for text in &texts[1..] {
             let others = self.functions(text);

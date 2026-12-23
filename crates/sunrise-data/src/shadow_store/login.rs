@@ -145,10 +145,22 @@ impl<'de> Visitor<'de> for List {
     }
 }
 
-/// The error says only where it is, because serde may repeat a value in it.
 pub(super) fn read_login_fields(json: &str) -> Result<Value, DataError> {
+    read_fields(json, is_login_field)
+}
+
+pub(super) fn read_server_fields(json: &str) -> Result<Value, DataError> {
+    read_fields(json, is_server_field)
+}
+
+pub(super) fn read_channel_fields(json: &str) -> Result<Value, DataError> {
+    read_fields(json, is_channel_field)
+}
+
+/// The error says only where it is, because serde may repeat a value in it.
+fn read_fields(json: &str, is_wanted: IsWanted) -> Result<Value, DataError> {
     let mut deserializer = serde_json::Deserializer::from_str(json);
-    Fields(is_login_field)
+    Fields(is_wanted)
         .deserialize(&mut deserializer)
         .map_err(|err| {
             let (line, column) = (err.line(), err.column());
@@ -179,7 +191,7 @@ fn is_unavailable(server: &Value) -> bool {
     server.get("unavailable").and_then(Value::as_bool) == Some(true)
 }
 
-fn unknown_server(id: Snowflake) -> GuildRecord {
+pub(super) fn unknown_server(id: Snowflake) -> GuildRecord {
     GuildRecord {
         id,
         name: String::new(),
@@ -192,12 +204,26 @@ fn unknown_server(id: Snowflake) -> GuildRecord {
     }
 }
 
+/// The network has a list of roles.
+pub(super) fn roles_of(server: &Value, id: Snowflake) -> BTreeMap<Snowflake, RoleRecord> {
+    let roles = match server.get("roles") {
+        Some(Value::Array(roles)) => roles.iter().collect(),
+        Some(Value::Object(roles)) => roles.values().collect(),
+        _ => Vec::new(),
+    };
+    let roles = roles.into_iter().filter_map(|role| parse_role(role, id));
+    roles.map(|role| (role.id, role)).collect()
+}
+
 impl ShadowStore {
     /// Discord also gets READY when it has to log in again. Then the store already knows a lot,
     /// and what is not in READY any more is gone.
     pub(super) fn handle_ready(&self, data: &Value) {
         if let Some(user) = data.get("user").and_then(parse_user) {
-            self.current_user_id.store(user.id, Ordering::Release);
+            let before = self.current_user_id.swap(user.id, Ordering::AcqRel);
+            if before != 0 && before != user.id {
+                self.forget_other_account();
+            }
             self.users.insert(user.id, user);
         }
         self.call.write().on_ready(data, now_ms());
@@ -235,8 +261,18 @@ impl ShadowStore {
         if let Some(sessions) = data.get("sessions") {
             self.handle_own_sessions(sessions);
         }
+        self.cached.login_is_over(&self.unavailable_guilds);
         self.ready_seen.store(true, Ordering::Release);
         self.recalculate_hydration();
+    }
+
+    /// Both can be in the same server and see different channels there.
+    fn forget_other_account(&self) {
+        self.guilds.clear();
+        self.channels.clear();
+        self.members.clear();
+        self.read_states.clear();
+        self.cached.is_another_account();
     }
 
     fn forget_old_servers(&self, data: &Value) {
@@ -336,6 +372,7 @@ impl ShadowStore {
         if has_only_changes(server) {
             self.handle_server_changes(id, server);
         } else {
+            self.cached.came_whole(id);
             self.ingest_full_guild(server);
         }
     }
@@ -344,10 +381,12 @@ impl ShadowStore {
     fn handle_server_changes(&self, id: Snowflake, server: &Value) {
         let nothing = Value::Null;
         let changes = server.get("partial_updates").unwrap_or(&nothing);
-        {
-            let mut record = self.guilds.entry(id).or_insert_with(|| unknown_server(id));
+        self.guilds.entry(id).or_insert_with(|| unknown_server(id));
+        self.fill_from_cache(id);
+        if let Some(mut record) = self.guilds.get_mut(&id) {
             update_server(&mut record, server);
             for role in list(changes, "deleted_role_ids").filter_map(parse_snowflake_value) {
+                self.cached.is_gone(role);
                 record.roles.remove(&role);
             }
             for role in list(changes, "roles").filter_map(|v| parse_role(v, id)) {
@@ -355,6 +394,7 @@ impl ShadowStore {
             }
         }
         for channel in list(changes, "deleted_channel_ids").filter_map(parse_snowflake_value) {
+            self.cached.is_gone(channel);
             self.channels.remove(&channel);
         }
         let channels = list(changes, "channels").chain(list(server, "threads"));

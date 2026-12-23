@@ -460,6 +460,7 @@ impl GuiMutationEngine {
     pub fn on_frame_end(&self) {
         self.has_colors.store(false, Ordering::Relaxed);
         crate::node_tree::on_frame_end();
+        crate::avatar_dots::on_frame_end();
         if let Some(mut drawing) = self.drawing.try_lock() {
             drawing.mutated_divs.clear();
             drawing.on_node.clear();
@@ -885,7 +886,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
                 }
                 None
             }
-            HostId::Decoration(number) => decorations.tree(number),
+            HostId::Decoration(host) | HostId::Dot { host, .. } => decorations.tree(host),
         };
         let started = Instant::now();
         if tree.is_some_and(|tree| {

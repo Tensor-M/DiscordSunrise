@@ -2243,6 +2243,12 @@ impl SunriseCoreSession {
                 }));
             }
         });
+        let weak = Arc::downgrade(&self.bridge);
+        sunrise_hooks::cached_servers::set_cached_row_callback(move |row| {
+            if let Some(bridge) = weak.upgrade() {
+                bridge.take_cached_row(row);
+            }
+        });
         let weak = Arc::downgrade(self);
         sunrise_hooks::set_loaded_message_callback(move |json| {
             if let Some(session) = weak.upgrade() {

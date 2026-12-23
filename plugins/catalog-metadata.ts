@@ -10,11 +10,14 @@ export interface PluginCatalogMeta {
   authors: MarketplaceAuthorMeta[];
   discord_server: string | null;
   readme_markdown: string;
+  /** The first Sunrise version that has everything the plugin uses. 0.2.0 if you leave it out. */
+  min_sunrise_version?: string;
 }
 
 export const TESTED_IDS = new Set(["silent-typing"]);
 
 export const SILENT_TYPING_META: PluginCatalogMeta = {
+  min_sunrise_version: "0.1.0",
   category: "Privacy",
   authors: [{ name: "Sunrise Team", role: "Maintainer" }],
   discord_server: null,
@@ -205,15 +208,16 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "Shows which devices people are on: computer, browser, phone, console or VR headset.",
       "",
       "## Features",
-      "- Icons next to names in the member list, in chat, in the list of direct messages and in profiles.",
-      "- Each icon has the color of the status on that device, and is purple while the person streams.",
-      "- Point at an icon to read it, like `Phone: Idle`.",
-      "- You can turn off each place in the settings.",
+      "- A small device takes the place of the status dot on avatars, in the color of the status.",
+      "- In chat, where avatars have no dot, the devices are next to the name.",
+      "- Purple while someone streams.",
+      "- Point at a device to read it, like `Phone: Idle`. If someone uses several, the avatar shows the most active one and names all.",
+      "- You can have the devices next to all names instead, or in both places.",
       "",
-      "> People who are offline and bots have no icons.",
+      "> People who are offline and bots keep the dot from Discord.",
       "",
       "```text",
-      "maya  [computer: green] [phone: yellow]",
+      "maya  [phone: red]  Do Not Disturb",
       "```",
     ].join("\n"),
   },

@@ -28,6 +28,17 @@ export interface DecorateClient {
    * `null` for nothing, until `refresh` is called.
    */
   decorate(prefix: string, draw: (id: Snowflake) => Drawing | null, options?: DecorateOptions): Decorator;
+  /**
+   * Draws in place of the dot on avatars that shows whether someone is online. The ring around it
+   * stays, and an icon without a width gets the size that fits. Discord keeps its dot where `draw`
+   * returns `null`, and always for people who are offline or typing, or for whom it shows a phone
+   * or a VR headset itself.
+   *
+   * `draw` gets the ID of the person, or of the direct message if Discord only knows that.
+   */
+  replaceStatusDots(draw: (id: Snowflake) => VNode | null): Decorator;
+  /** Whether `replaceStatusDots` works in this version of Discord. */
+  canReplaceStatusDots(): boolean;
 }
 
 export interface DrawnDecoration {
@@ -38,6 +49,7 @@ export interface DrawnDecoration {
 }
 
 export interface RawDecorate {
+  canReplaceStatusDots(): boolean;
   addDecorator(prefix: string, handlerId: HandlerId, beside?: string): void;
   setDecorations(handlerId: HandlerId, drawnJson: string): void;
   refreshDecorations(handlerId: HandlerId, idsJson?: string): void;
@@ -51,8 +63,13 @@ interface DecorateHost {
   logError(message: string): void;
 }
 
+/** What Sunrise calls the dot on an avatar. */
+const STATUS_DOT = "avatar-status-";
+
 export function createDecorate(host: DecorateHost): DecorateClient {
-  return {
+  const client: DecorateClient = {
+    replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
+    canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
     decorate(prefix, draw, options) {
       const handlerId = allocateHandlerId();
       const drawOne = (id: Snowflake): DrawnDecoration => {
@@ -85,4 +102,5 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       };
     },
   };
+  return client;
 }
