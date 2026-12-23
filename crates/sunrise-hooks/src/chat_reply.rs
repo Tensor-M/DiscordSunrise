@@ -24,7 +24,7 @@ const SEND_IN_THREADS: u64 = 0x40_0000_0800;
 const ACTION_TYPE_OFF: u32 = 0x18;
 const ACTION_NAME_OFF: u32 = 0x30;
 const ARC_HEADER: usize = 0x10;
-const PCMPEQB: [u8; 4] = [0x66, 0x0F, 0x74, 0x05];
+pub(crate) const PCMPEQB: [u8; 4] = [0x66, 0x0F, 0x74, 0x05];
 const MOVUPS: [u8; 3] = [0x0F, 0x10, 0x05];
 const MAX_DEPTH: usize = 14;
 const MAX_KNOWN: usize = 4000;
@@ -198,7 +198,7 @@ fn solve_listener(pe: &PeImage, action: u32) -> Option<u32> {
     })
 }
 
-fn type_sites(pe: &PeImage, load: &[u8], wanted: &[u8]) -> Vec<u32> {
+pub(crate) fn type_sites(pe: &PeImage, load: &[u8], wanted: &[u8]) -> Vec<u32> {
     let text = pe.text_bytes();
     let text_rva = pe.text.virtual_address;
     (0..text.len().div_ceil(CHUNK))
@@ -328,7 +328,7 @@ fn closure_call(pe: &PeImage, closure: u32) -> Option<u32> {
     (is_closure && pe.text.contains_rva(call)).then_some(call)
 }
 
-fn functions_with_texts<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet<u32>; N] {
+pub(crate) fn functions_with_texts<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet<u32>; N] {
     let rdata_rva = pe.rdata.virtual_address;
     let places: FxHashMap<u32, usize> = texts
         .par_iter()

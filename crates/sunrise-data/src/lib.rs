@@ -5,6 +5,7 @@ pub mod marketplace;
 pub mod proto;
 pub mod proxy;
 pub mod rest;
+mod server_mutes;
 pub mod shadow_store;
 pub mod storage;
 pub mod stream_codec;
