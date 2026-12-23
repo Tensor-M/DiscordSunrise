@@ -2,7 +2,7 @@
 //!
 //! Discord parses both ahead of time, so they do not go through the function that all other events
 //! go through. Each has a function of its own that still gets the text as well. This only reads
-//! it. READY holds the user's sessions and keys, so it never becomes an event for plugins.
+//! it. READY holds the user's sessions and keys, so plugins never get what is in it.
 
 use memchr::memmem;
 use rustc_hash::FxHashSet;
