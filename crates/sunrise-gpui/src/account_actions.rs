@@ -21,7 +21,7 @@ type FnFirstAccount = unsafe extern "C" fn(accounts: usize) -> usize;
 type FnAccountGeneration = unsafe extern "C" fn(client: usize) -> u64;
 
 #[derive(Clone, Copy)]
-struct AccountBindings {
+pub(crate) struct AccountBindings {
     app: AppUpdateBindings,
     accounts: FnAccounts,
     first_account: FnFirstAccount,
@@ -114,6 +114,10 @@ impl Bindings {
     }
 }
 
+pub(crate) fn account_bindings() -> Option<AccountBindings> {
+    BINDINGS.lock().map(|bindings| bindings.account)
+}
+
 /// Runs `action` on Discord's UI thread. False if this version of Discord cannot do it.
 ///
 /// Every caller has to make sure that the user asked for it with a click.
@@ -156,7 +160,7 @@ pub(crate) fn read_shares_activity() -> Option<Option<bool>> {
 /// Runs `update` with the account that is signed in, Discord's window and its App. There is no
 /// account while nobody is signed in, and while several accounts have a window. False while
 /// Discord is busy with an update of its own.
-fn with_account(
+pub(crate) fn with_account(
     bindings: AccountBindings,
     update: impl FnOnce(Option<Account>, *mut c_void, *mut c_void),
 ) -> bool {

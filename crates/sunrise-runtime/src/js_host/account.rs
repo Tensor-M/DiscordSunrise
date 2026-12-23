@@ -1,5 +1,5 @@
 use super::*;
-use sunrise_abi::AccountAction;
+use sunrise_abi::{AccountAction, MarkAllRead};
 
 const ACTIVITY_LISTENERS: &str = "__sunrise_activity_listeners";
 
@@ -57,17 +57,22 @@ impl JsHost {
     }
 }
 
+fn check_click<'js>(ctx: &Ctx<'js>, state: &PluginHostState, name: &str) -> rquickjs::Result<()> {
+    require(ctx, state, name)?;
+    if !use_click(&state.plugin_id) {
+        let message = format!("{name} only works once for each click, while the click is handled");
+        return Err(throw_js(ctx, RuntimeError::PermissionDenied(message)));
+    }
+    Ok(())
+}
+
 fn run<'js>(
     ctx: &Ctx<'js>,
     state: &PluginHostState,
     name: &str,
     action: AccountAction,
 ) -> rquickjs::Result<()> {
-    require(ctx, state, name)?;
-    if !use_click(&state.plugin_id) {
-        let message = format!("{name} only works once for each click, while the click is handled");
-        return Err(throw_js(ctx, RuntimeError::PermissionDenied(message)));
-    }
+    check_click(ctx, state, name)?;
     state
         .bridge
         .run_account_action(action)
@@ -84,6 +89,24 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     })
     .map_err(make_err)?;
     account.set("setShowActivity", set_show_activity).map_err(make_err)?;
+
+    let st = state.clone();
+    let mark_all_read = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, dms: bool, muted_servers: bool, handler_id: u32| {
+            check_click(&ctx, &st, "account.markAllRead")?;
+            let request = MarkAllRead {
+                plugin_id: st.plugin_id.clone(),
+                dms,
+                muted_servers,
+                handler_id,
+            };
+            let asked = st.bridge.mark_all_read(request);
+            asked.map_err(|e| throw_js(&ctx, e.into()))
+        },
+    )
+    .map_err(make_err)?;
+    account.set("markAllRead", mark_all_read).map_err(make_err)?;
 
     let st = state.clone();
     let get_show_activity = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {

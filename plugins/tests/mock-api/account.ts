@@ -1,6 +1,8 @@
 import type { RawAccount } from "@sunrise/sdk";
 
-export type AccountAction = { showActivity: boolean };
+export type AccountAction =
+  | { showActivity: boolean }
+  | { markAllRead: { dms: boolean; mutedServers: boolean; handlerId: number } };
 
 export function createMockAccount() {
   let nextId = 1;
@@ -15,6 +17,8 @@ export function createMockAccount() {
       return nextId++;
     },
     offShowActivityChange: (id) => void listeners.delete(id),
+    markAllRead: (dms, mutedServers, handlerId) =>
+      void actions.push({ markAllRead: { dms, mutedServers, handlerId } }),
   };
   return {
     raw,

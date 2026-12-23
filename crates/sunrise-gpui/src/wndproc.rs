@@ -883,6 +883,7 @@ pub fn handle_native_pointer_message(
             LAST_REAL_MOUSE_LPARAM.store(lparam.0, Ordering::Release);
             let (x, y) = unpack_xy(lparam);
             crate::prepaint::note_click();
+            crate::title_bar_buttons::note_mouse_button(true);
             let hit = press_native_element_at(hwnd, x, y, dpi_scale);
             if hit {
                 CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
@@ -890,6 +891,7 @@ pub fn handle_native_pointer_message(
             hit
         }
         WM_LBUTTONUP => {
+            crate::title_bar_buttons::note_mouse_button(false);
             let (x, y) = unpack_xy(lparam);
             release_native_element_at(hwnd, x, y, dpi_scale)
         }
