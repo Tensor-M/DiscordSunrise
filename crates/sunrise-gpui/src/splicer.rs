@@ -10,7 +10,8 @@ use sunrise_abi::{
     JustifyValue, LengthValue, LocatorTable, NodeId, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE,
     OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
-    RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT,
+    RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT, OFF_INTERACTIVITY_HITBOX,
+    RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
     RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, StyleProps,
     SunriseCaps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
@@ -33,6 +34,7 @@ use crate::settings_shell::{
 pub const PHOENIX_DIV_SIZE: usize = 136;
 pub const MAX_PHOENIX_DIV_SIZE: usize = 512;
 pub const PHOENIX_SVG_SIZE: usize = 0x5A8;
+const BLOCK_MOUSE_EXCEPT_SCROLL: u8 = 2;
 pub const PHOENIX_INTERACTIVITY_SIZE: usize = 1272;
 pub const PHOENIX_ANY_ELEMENT_SIZE: usize = 32;
 pub const PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET: usize = 64;
@@ -90,14 +92,16 @@ pub const ALIGN_ITEMS_START: u8 = 0;
 pub const ALIGN_ITEMS_CENTER: u8 = 4;
 pub const ALIGN_ITEMS_STRETCH: u8 = 6;
 
+unsafe fn div_interactivity_ptr(div_buf: &mut [u8; PHOENIX_DIV_SIZE]) -> Option<*mut u8> {
+    let inter_ptr = unsafe { *(div_buf.as_ptr().add(8) as *const *mut u8) };
+    (inter_ptr as usize >= 0x10000).then_some(inter_ptr)
+}
+
 pub unsafe fn div_style_ptr(
     host: &dyn PhoenixHostOps,
     div_buf: &mut [u8; PHOENIX_DIV_SIZE],
 ) -> Option<*mut u8> {
-    let inter_ptr = unsafe { *(div_buf.as_ptr().add(8) as *const *mut u8) };
-    if (inter_ptr as usize) < 0x10000 {
-        return None;
-    }
+    let inter_ptr = unsafe { div_interactivity_ptr(div_buf)? };
     let style_ptr =
         unsafe { *(inter_ptr.add(host.interactivity_style_ptr_offset()) as *const *mut u8) };
     if (style_ptr as usize) < 0x10000 {
@@ -495,6 +499,30 @@ pub type FnManaRadio = unsafe extern "C" fn(
     *mut c_void,
 ) -> *mut PhoenixAnyElement;
 pub type FnAnyElementDrop = unsafe extern "C" fn(*mut PhoenixAnyElement, usize);
+pub type FnDivSetLabel =
+    unsafe extern "C" fn(*mut u8, *mut u8, *const PhoenixSharedString24) -> *mut u8;
+pub type FnDivSetTooltip = unsafe extern "C" fn(
+    *mut u8,
+    *mut u8,
+    *const PhoenixSharedString24,
+    *const TooltipOptions264,
+) -> *mut u8;
+
+const TOOLTIP_DEFAULTS: [(usize, u8); 5] =
+    [(0x38, 2), (0x40, 0xFF), (0x58, 0xFF), (0x81, 1), (0xA8, 2)];
+
+#[repr(C, align(8))]
+pub struct TooltipOptions264([u8; 264]);
+
+impl Default for TooltipOptions264 {
+    fn default() -> Self {
+        let mut options = [0; 264];
+        for (off, value) in TOOLTIP_DEFAULTS {
+            options[off] = value;
+        }
+        Self(options)
+    }
+}
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
@@ -539,6 +567,9 @@ const _: () = assert!(std::mem::size_of::<ManaRadioDesc88>() == 0x58);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TierAComponentFns {
+    pub div_set_label: Option<FnDivSetLabel>,
+    pub div_set_tooltip: Option<FnDivSetTooltip>,
+    pub div_hitbox_off: Option<usize>,
     pub any_element_drop: Option<FnAnyElementDrop>,
     pub mana_switch: Option<FnManaSwitch>,
     pub mana_checkbox: Option<FnManaCheckbox>,
@@ -703,6 +734,9 @@ pub trait PhoenixHostOps: Send + Sync {
     fn gpui_div_set_tooltip(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
         let _ = (div_buf, text);
     }
+    fn gpui_div_block_hover(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE]) {
+        let _ = div_buf;
+    }
     fn mana_switch_into_any(
         &self,
         id: &str,
@@ -838,6 +872,9 @@ impl LivePhoenixHostOps {
             .unwrap_or(0);
 
         let tier_a = TierAComponentFns {
+            div_set_label: resolve_tier_a_fn(module_base, locators, RVA_DIV_SET_LABEL),
+            div_set_tooltip: resolve_tier_a_fn(module_base, locators, RVA_DIV_SET_TOOLTIP),
+            div_hitbox_off: locators.offset(OFF_INTERACTIVITY_HITBOX),
             any_element_drop: resolve_tier_a_fn(module_base, locators, RVA_ANY_ELEMENT_DROP),
             mana_switch: resolve_tier_a_fn(module_base, locators, RVA_MANA_SWITCH),
             mana_checkbox: resolve_tier_a_fn(module_base, locators, RVA_MANA_CHECKBOX),
@@ -941,6 +978,14 @@ impl LivePhoenixHostOps {
             if let Some(f) = self.native_components.gpui_image_into_any {
                 self.native_components.gpui_image_into_any =
                     Some(std::mem::transmute::<usize, FnGpuiImageIntoAny>(wrap(f as usize)));
+            }
+            if let Some(f) = self.tier_a.div_set_label {
+                self.tier_a.div_set_label =
+                    Some(std::mem::transmute::<usize, FnDivSetLabel>(wrap(f as usize)));
+            }
+            if let Some(f) = self.tier_a.div_set_tooltip {
+                self.tier_a.div_set_tooltip =
+                    Some(std::mem::transmute::<usize, FnDivSetTooltip>(wrap(f as usize)));
             }
             if let Some(f) = self.tier_a.any_element_drop {
                 self.tier_a.any_element_drop =
@@ -1181,9 +1226,35 @@ impl PhoenixHostOps for LivePhoenixHostOps {
         }
     }
 
+    fn gpui_div_block_hover(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE]) {
+        let Some(hitbox_off) = self.tier_a.div_hitbox_off else {
+            return;
+        };
+        if let Some(interactivity) = unsafe { div_interactivity_ptr(div_buf) } {
+            unsafe { *interactivity.add(hitbox_off) = BLOCK_MOUSE_EXCEPT_SCROLL };
+        }
+    }
+
     fn gpui_div_set_tooltip(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
-        if !text.is_empty() {
-            crate::tooltip::add_tooltip(self, div_buf, text);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(set_label) = self.tier_a.div_set_label {
+            let ss = make_counted_shared_string_24(text);
+            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            unsafe {
+                set_label(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss);
+            }
+            *div_buf = out_div;
+        }
+        if let Some(set_tooltip) = self.tier_a.div_set_tooltip {
+            let ss = make_counted_shared_string_24(text);
+            let options = TooltipOptions264::default();
+            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            unsafe {
+                set_tooltip(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss, &options);
+            }
+            *div_buf = out_div;
         }
     }
 

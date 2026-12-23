@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 29;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 30;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -113,6 +113,7 @@ pub const RVA_MANA_PALETTE_GET_TOKEN: &str = "mana_palette_get_token";
 pub const RVA_ANY_ELEMENT_DROP: &str = "any_element_drop";
 pub const RVA_WINDOW_REFRESH: &str = "window_refresh";
 pub const RVA_WINDOW_NOTIFY_NEXT_FRAME: &str = "window_notify_next_frame";
+pub const RVA_DIV_SET_LABEL: &str = "div_set_label";
 pub const RVA_DIV_SET_TOOLTIP: &str = "div_set_tooltip";
 pub const RVA_MANA_CHECKBOX: &str = "mana_checkbox";
 pub const RVA_MANA_RADIO: &str = "mana_radio";
@@ -177,9 +178,6 @@ pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
 pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
 pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
 pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
-pub const RVA_CLICKABLE_NEW: &str = "clickable_new";
-pub const RVA_CLICKABLE_TOOLTIP: &str = "clickable_tooltip";
-pub const RVA_TOOLTIP_INTO_ANY: &str = "tooltip_into_any";
 pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
 pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
@@ -219,7 +217,7 @@ pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
 pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
-pub const OFF_INTERACTIVITY_TOOLTIP: &str = "interactivity_tooltip";
+pub const OFF_INTERACTIVITY_HITBOX: &str = "interactivity_hitbox";
 pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
 pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
 pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
@@ -252,8 +250,6 @@ pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
 pub const OFF_USER_SETTINGS: &str = "user_settings";
 pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
-pub const OFF_CLICKABLE_DIV: &str = "clickable_div";
-pub const OFF_CLICKABLE_TAB_STOP: &str = "clickable_tab_stop";
 pub const OFF_ACCOUNT_SESSION: &str = "account_session";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
@@ -269,6 +265,7 @@ pub const OFF_NODE_ROLE_OF_NAMES: &str = "node_role_of_names";
 pub const OFF_PROFILE_USER: &str = "profile_user";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
+pub const OFF_TOOLTIP_OPTIONS_SIZE: &str = "tooltip_options_size";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
 pub const OFF_CLICKABLE_ON_CLICK: &str = "clickable_on_click";
 pub const OFF_CLICKABLE_NO_DRAG: &str = "clickable_no_drag";
@@ -366,6 +363,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_ANY_ELEMENT_DROP,
     RVA_WINDOW_REFRESH,
     RVA_WINDOW_NOTIFY_NEXT_FRAME,
+    RVA_DIV_SET_LABEL,
     RVA_DIV_SET_TOOLTIP,
     RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO,
@@ -430,9 +428,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_USER_SETTINGS_DROP,
     RVA_SET_USER_SETTING,
     RVA_APPLY_USER_SETTINGS,
-    RVA_CLICKABLE_NEW,
-    RVA_CLICKABLE_TOOLTIP,
-    RVA_TOOLTIP_INTO_ANY,
     RVA_SERVERS_UNREAD,
     RVA_MARK_SERVERS_READ,
     RVA_MARK_CHANNELS_READ,
@@ -490,7 +485,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_STYLE_SIZE,
     OFF_INTERACTIVITY_STYLE_PTR,
     OFF_INTERACTIVITY_ELEMENT_ID,
-    OFF_INTERACTIVITY_TOOLTIP,
+    OFF_INTERACTIVITY_HITBOX,
     OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY,
     OFF_WINDOW_INVALIDATOR,
@@ -523,8 +518,6 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_ID,
     OFF_USER_SETTINGS,
     OFF_USER_SETTINGS_LOADED,
-    OFF_CLICKABLE_DIV,
-    OFF_CLICKABLE_TAB_STOP,
     OFF_ACCOUNT_SESSION,
     OFF_MARK_CHANNELS_STATE,
     OFF_NODE_CHILDREN,
@@ -540,6 +533,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_PROFILE_USER,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
+    OFF_TOOLTIP_OPTIONS_SIZE,
     OFF_CLICKABLE_SIZE,
     OFF_CLICKABLE_ON_CLICK,
     OFF_CLICKABLE_NO_DRAG,

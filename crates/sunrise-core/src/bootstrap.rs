@@ -10,11 +10,11 @@ use std::time::Duration;
 use sunrise_abi::{
     BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
-    RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY,
-    RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
-    RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX,
-    RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT,
-    RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+    RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY,
+    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
+    RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
+    RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
+    OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
 use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
@@ -788,6 +788,17 @@ fn resolve_tier_a_component_fns(
     let caps = locators.caps();
     let component_caps = caps & SunriseCaps::tier_components();
     TierAComponentFns {
+        div_set_label: if caps.contains(SunriseCaps::NATIVE_DIV_SPLICE) {
+            resolve_host_fn(module_base, locators, RVA_DIV_SET_LABEL)
+        } else {
+            None
+        },
+        div_set_tooltip: if component_caps.contains(SunriseCaps::LEY_TOOLTIP) {
+            resolve_host_fn(module_base, locators, RVA_DIV_SET_TOOLTIP)
+        } else {
+            None
+        },
+        div_hitbox_off: locators.offset(OFF_INTERACTIVITY_HITBOX),
         any_element_drop: if caps.contains(SunriseCaps::ANY_ELEMENT_DROP) {
             resolve_host_fn(module_base, locators, RVA_ANY_ELEMENT_DROP)
         } else {

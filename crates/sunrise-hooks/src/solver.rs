@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use sunrise_abi::{
     BuildFingerprint, GLOBAL_ACTION_LIST_HEAD, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
     LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
-    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_SIZE,
-    OFF_INTERACTIVITY_STYLE_PTR, OFF_INTERACTIVITY_TOOLTIP, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
+    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
+    OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
     OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
@@ -23,7 +23,7 @@ use sunrise_abi::{
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_CHAT_IN_SLOT, RVA_ESCAPE_CHANNELS, RVA_ESCAPE_CHANNELS_ACTION,
     RVA_REPLY_JUMP, RVA_SCROLL_TO_MESSAGE, RVA_WORKSPACE_CHATS, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
-    OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_TOAST_KIND, OFF_TOOLTIP_OPTIONS_SIZE, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP, RVA_CHAT_SHOW_WRONG_OPTION,
@@ -35,8 +35,9 @@ use sunrise_abi::{
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
-    RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT,
-    RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE, RVA_ELEM_ID_GUARD_DROP,
+    RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
+    RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
+    RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
@@ -183,6 +184,7 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"UPDATE_DOWNLOADED",
     b"/science",
     b"/beaker",
+    b"mana-tooltip-hover",
 ];
 
 const TAG_STR_BASE: u16 = 0;
@@ -244,6 +246,7 @@ const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 52;
 const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
 const STR_SCIENCE: u16 = TAG_STR_BASE + 54;
 const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 55;
+const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 56;
 
 const BLOOM_WORDS: usize = 1024;
 const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
@@ -637,6 +640,7 @@ pub fn resolve_binary_with_report(
         table.rvas.insert(RVA_US_CONTENT_HDR.to_owned(), rva as u64);
     }
     let us_frame_candidates = funcs_for_tag(&pe, &xrefs_by_tag, STR_US_TOOLS_ROOM);
+    let tooltip_hover_fns = funcs_for_tag(&pe, &xrefs_by_tag, STR_TOOLTIP_HOVER);
 
     let mut caller_query_targets: Vec<u32> = Vec::new();
     caller_query_targets.extend_from_slice(&div_new_candidates);
@@ -646,6 +650,7 @@ pub fn resolve_binary_with_report(
     caller_query_targets.extend_from_slice(&mana_cx_candidates);
     caller_query_targets.extend_from_slice(&cat_illocon_candidates);
     caller_query_targets.extend_from_slice(&us_frame_candidates);
+    caller_query_targets.extend_from_slice(&tooltip_hover_fns);
     if let Some(rva) = us_content {
         caller_query_targets.push(rva);
     }
@@ -877,12 +882,17 @@ pub fn resolve_binary_with_report(
             table.rvas.insert(RVA_DIV_SET_TEXT.to_owned(), rva as u64);
         }
         if let (Some(text_rva), Some(set_txt_rva)) = (mana_text, div_set_text) {
-            if let Some((tip_rva, tip_off)) = solve_div_set_tooltip(&pe, text_rva, set_txt_rva) {
-                table.rvas.insert(RVA_DIV_SET_TOOLTIP.to_owned(), tip_rva as u64);
-                table
-                    .struct_offsets
-                    .insert(OFF_INTERACTIVITY_TOOLTIP.to_owned(), tip_off);
+            if let Some(rva) = solve_div_set_label(&pe, text_rva, set_txt_rva) {
+                table.rvas.insert(RVA_DIV_SET_LABEL.to_owned(), rva as u64);
             }
+        }
+        if let Some((rva, options_size)) =
+            solve_div_set_tooltip(&pe, &tooltip_hover_fns, &batch_callers)
+        {
+            table.rvas.insert(RVA_DIV_SET_TOOLTIP.to_owned(), rva as u64);
+            table
+                .struct_offsets
+                .insert(OFF_TOOLTIP_OPTIONS_SIZE.to_owned(), options_size);
         }
         let (svg_new, svg_into_any) =
             solve_gpui_svg_helpers(&pe, &xrefs_by_tag, div_new, div_set_id_str);
@@ -938,6 +948,11 @@ pub fn resolve_binary_with_report(
     }
 
     if let Some(title_bar) = solve_title_bar(&pe, &xrefs_by_tag) {
+        if let Some(off) = solve_hitbox_offset(&pe, title_bar.occlude) {
+            table
+                .struct_offsets
+                .insert(OFF_INTERACTIVITY_HITBOX.to_owned(), off);
+        }
         for (key, rva) in [
             (RVA_TITLE_BAR, title_bar.render),
             (RVA_TITLE_BAR_BUTTON, title_bar.button),
@@ -1052,7 +1067,6 @@ pub fn resolve_binary_with_report(
     insert_messages(&pe, &mut table);
 
     account_actions::add_account_locators(&pe, &mut table);
-    crate::tooltip::add_locators(&pe, &mut table);
     read_all::add_read_all_locators(&pe, &mut table);
     voice_volume::add_volume_locators(&pe, &mut table);
 
@@ -1412,9 +1426,8 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::LEY_SPINNER;
     }
-    if (table.rva(RVA_DIV_SET_TOOLTIP).is_some()
-        && table.offset(OFF_INTERACTIVITY_TOOLTIP).is_some())
-        || table.rva(RVA_LEY_TOOLTIP).is_some()
+    if table.rva(RVA_DIV_SET_TOOLTIP).is_some()
+        && table.offset(OFF_TOOLTIP_OPTIONS_SIZE) == Some(264)
     {
         caps |= SunriseCaps::LEY_TOOLTIP;
     }
@@ -4262,9 +4275,47 @@ fn extract_nonstack_lea_disp(pe: &PeImage, fn_rva: u32, min_d: usize, max_d: usi
 
 fn solve_div_set_tooltip(
     pe: &PeImage,
+    tooltip_hover_fns: &[u32],
+    batch_callers: &FxHashMap<u32, Vec<u32>>,
+) -> Option<(u32, usize)> {
+    let mut found = tooltip_hover_fns
+        .iter()
+        .filter_map(|hover| batch_callers.get(hover))
+        .flatten()
+        .filter_map(|&rva| {
+            let callees = direct_callees_ordered(pe, pe.find_function(rva)?);
+            let &[_, read_options, hover] = callees.as_slice() else {
+                return None;
+            };
+            let is_tooltip = tooltip_hover_fns.contains(&hover);
+            is_tooltip.then_some((rva, read_options))
+        });
+    let (set_tooltip, read_options) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some((set_tooltip, r8_struct_size(pe, read_options)?))
+}
+
+fn r8_struct_size(pe: &PeImage, rva: u32) -> Option<usize> {
+    let code = pe.function_bytes(pe.find_function(rva)?)?;
+    let mut dec = Decoder::with_ip(64, code, rva as u64, DecoderOptions::NONE);
+    let mut end = 0;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.memory_base() == Register::R8 {
+            let disp = instr.memory_displacement64() as usize;
+            end = end.max(disp + instr.memory_size().size());
+        }
+    }
+    (end > 0).then_some(end.next_multiple_of(8))
+}
+
+fn solve_div_set_label(
+    pe: &PeImage,
     mana_text_rva: u32,
     div_set_text_rva: u32,
-) -> Option<(u32, usize)> {
+) -> Option<u32> {
     let f = pe.find_function(mana_text_rva)?;
     let text_disp = extract_nonstack_lea_disp(pe, div_set_text_rva, 0x80, 0x300);
     for callee in direct_callees(pe, f) {
@@ -4277,10 +4328,9 @@ fn solve_div_set_tooltip(
         if !(130..=190).contains(&cf.len()) || !is_div_set_text_like(pe, cf) {
             continue;
         }
-        if let Some(disp) = extract_nonstack_lea_disp(pe, callee, 0x80, 0x200) {
-            if Some(disp) != text_disp {
-                return Some((callee, disp));
-            }
+        let label_disp = extract_nonstack_lea_disp(pe, callee, 0x80, 0x200);
+        if label_disp.is_some() && label_disp != text_disp {
+            return Some(callee);
         }
     }
     None
@@ -4716,6 +4766,23 @@ fn solve_title_bar(
         no_drag_off: ready.no_drag_off,
         update_icon: ready.icon,
     })
+}
+
+fn solve_hitbox_offset(pe: &PeImage, occlude: u32) -> Option<usize> {
+    let code = pe.function_bytes(pe.find_function(occlude)?)?;
+    let mut dec = Decoder::with_ip(64, code, occlude as u64, DecoderOptions::NONE);
+    let mut found = None;
+    while dec.can_decode() {
+        let instr = dec.decode();
+        if instr.mnemonic() == Mnemonic::Mov
+            && instr.memory_base() == Register::RAX
+            && instr.op1_kind() == OpKind::Immediate8
+            && found.replace(instr.memory_displacement64() as usize).is_some()
+        {
+            return None;
+        }
+    }
+    found
 }
 
 fn solve_update_state(pe: &PeImage, f: RuntimeFunction, before: u32) -> Option<u32> {
@@ -5345,7 +5412,7 @@ mod tests {
         table.struct_offsets.insert(OFF_INVALIDATOR_DIRTY.to_owned(), 0x71);
         table.struct_offsets.insert(OFF_WINDOW_VIEW_STACK_LEN.to_owned(), 0x2e40);
         table.struct_offsets.insert(OFF_APP_WINDOWS.to_owned(), 0x108);
-        table.struct_offsets.insert(OFF_INTERACTIVITY_TOOLTIP.to_owned(), 0xe8);
+        table.struct_offsets.insert(OFF_TOOLTIP_OPTIONS_SIZE.to_owned(), 256);
         table.struct_offsets.insert(OFF_MANA_PALETTE_SIZE.to_owned(), 3012);
         table.struct_offsets.insert(OFF_MANA_SWITCH_DESC_SIZE.to_owned(), 48);
         table.struct_offsets.insert(OFF_MANA_CHECKBOX_DESC_SIZE.to_owned(), 56);
@@ -5361,6 +5428,7 @@ mod tests {
         let caps = compute_resolved_caps(&table);
         assert!(caps.contains(SunriseCaps::MANA_SWITCH));
         assert!(!caps.contains(SunriseCaps::MANA_CHECKBOX));
+        assert!(!caps.contains(SunriseCaps::LEY_TOOLTIP));
         assert!(caps.contains(SunriseCaps::SETTINGS_PAGE));
 
         table.struct_offsets.insert(OFF_DIV_SIZE.to_owned(), 1024);
