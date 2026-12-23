@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_abi::{
     ColorValue, Edges, EffectPatch, KeyframeDef, LengthValue, MotionPreset, TaffyPatch,
     TransitionSpec, VisualStylePatch,
@@ -513,6 +513,8 @@ struct RenderPassState {
     id: u64,
     reduced: bool,
     live: bool,
+    /// How long until something in it looks different.
+    wake: Option<Duration>,
 }
 
 /// Animation state for everything Sunrise renders into Phoenix.
@@ -546,6 +548,7 @@ impl MotionTrackEngine {
             id: self.pass_counter,
             reduced: crate::theme_tokens::is_reduced_motion_enabled(),
             live: false,
+            wake: None,
         });
     }
 
@@ -615,6 +618,18 @@ impl MotionTrackEngine {
             pass.live = true;
         }
         self.last_step.get_or_insert_with(Instant::now);
+    }
+
+    /// Asks for a frame after `delay`, for something that stands still until then.
+    pub(crate) fn wake_after(&mut self, delay: Duration) {
+        if let Some(pass) = self.passes.last_mut() {
+            pass.wake = Some(pass.wake.map_or(delay, |wake| wake.min(delay)));
+        }
+    }
+
+    /// The time until the next wake-up that the current pass asked for.
+    pub(crate) fn next_wake(&self) -> Option<Duration> {
+        self.passes.last()?.wake
     }
 
     /// Follows `target`. An element that was just mounted starts on its target.
@@ -741,9 +756,17 @@ impl MotionPass {
 
 impl Drop for MotionPass {
     fn drop(&mut self) {
-        let still_moving = global_motion_engine().lock().end_pass(self.completed);
-        if still_moving && !crate::redraw::request_next_frame(self.window) {
-            crate::wndproc::request_chatbar_anim_timer_start();
+        let (still_moving, wake) = {
+            let mut engine = global_motion_engine().lock();
+            let wake = engine.next_wake();
+            (engine.end_pass(self.completed), wake)
+        };
+        if still_moving {
+            if !crate::redraw::request_next_frame(self.window) {
+                crate::wndproc::request_chatbar_anim_timer_start();
+            }
+        } else if let Some(delay) = wake {
+            crate::redraw::request_frame_after(self.window, delay);
         }
     }
 }

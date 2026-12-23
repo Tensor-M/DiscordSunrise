@@ -11,8 +11,8 @@ use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
-    RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_COMPOSER_APPS,
-    RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
+    RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_LIST,
+    RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
     RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
@@ -25,7 +25,7 @@ use sunrise_abi::{
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
     RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
-    RVA_US_SIDEBAR_ROW_WRAP, SunriseCaps,
+    RVA_US_SIDEBAR_ROW_WRAP, RVA_TYPED_COMMAND, SunriseCaps,
 };
 use sunrise_gpui::assets::{
     composite_asset_load_hook_target, install_composite_asset_load_orig_ptr,
@@ -66,9 +66,10 @@ use sunrise_gpui::settings_nav::{
 };
 use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
 use sunrise_gpui::slash_commands::{
-    chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target, command_list_hook_target,
-    install_chat_enter_orig_ptr, install_chat_plan_orig_ptr, install_chat_submit_orig_ptr,
-    install_command_list_orig_ptr,
+    chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
+    command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
+    install_chat_plan_orig_ptr, install_chat_submit_orig_ptr, install_command_by_id_orig_ptr,
+    install_command_list_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
@@ -372,6 +373,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub edit_last_detour: Option<InlineDetour>,
+    pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
     pub seam1_detours: Vec<InlineDetour>,
@@ -407,6 +409,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             edit_last_detour: None,
+            command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
             seam1_detours: Vec::new(),
@@ -1152,6 +1155,33 @@ impl ActiveHooksBundle {
                         boot_state,
                         |tramp| install_command_list_orig_ptr(tramp as *mut c_void),
                     );
+                }
+                if !is_hook_quarantined(quarantined, "typed_command")
+                    && !is_hook_quarantined(quarantined, "command_by_id")
+                {
+                    let typed = locators.rva(RVA_TYPED_COMMAND).and_then(|rva| {
+                        install_tracked_detour(
+                            module_base,
+                            rva,
+                            typed_command_hook_target() as usize,
+                            62,
+                            "typed_command",
+                            boot_state,
+                            |tramp| install_typed_command_orig_ptr(tramp as *mut c_void),
+                        )
+                    });
+                    let by_id = locators.rva(RVA_COMMAND_BY_ID).and_then(|rva| {
+                        install_tracked_detour(
+                            module_base,
+                            rva,
+                            command_by_id_hook_target() as usize,
+                            63,
+                            "command_by_id",
+                            boot_state,
+                            |tramp| install_command_by_id_orig_ptr(tramp as *mut c_void),
+                        )
+                    });
+                    self.command_option_detours.extend([typed, by_id].into_iter().flatten());
                 }
             }
         }

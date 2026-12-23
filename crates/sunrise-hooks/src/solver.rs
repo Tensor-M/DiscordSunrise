@@ -24,7 +24,8 @@ use sunrise_abi::{
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
-    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_LIST, RVA_TOAST_NEW, RVA_TOAST_SHOW_FOR,
+    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_TOAST_NEW,
+    RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE,
@@ -54,7 +55,9 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
 };
 
-use crate::chat_commands::{find_command_table, solve_chat_submit, solve_command_list};
+use crate::chat_commands::{
+    find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
+};
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
@@ -933,6 +936,15 @@ pub fn resolve_binary_with_report(
     if let Some(commands) = find_command_table(&pe) {
         if let Some(rva) = solve_command_list(&pe, commands) {
             table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
+            if let Some(lookup) = solve_command_lookup(&pe, commands, rva) {
+                for (key, rva) in [
+                    (RVA_TYPED_COMMAND, lookup.typed),
+                    (RVA_COMMAND_BY_ID, lookup.by_id),
+                    (RVA_COMMAND_FROM_ROW, lookup.from_row),
+                ] {
+                    table.rvas.insert(key.to_owned(), rva as u64);
+                }
+            }
         }
         if let Some(chat) = solve_chat_submit(&pe, commands) {
             for (key, rva) in [
