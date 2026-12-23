@@ -14,8 +14,8 @@ use sunrise_abi::{
     RVA_VOLUME_SLIDERS_DROP, RVA_VOLUME_SLIDERS_TAKE, SunriseCaps,
 };
 
-use crate::account_actions::has_account;
-use crate::chat_commands::{call_target, decode, rdata_lea, single};
+use crate::account_actions::{calls, code_at, has_account};
+use crate::chat_commands::{call_target, rdata_lea, single};
 use crate::pe::PeImage;
 use crate::solver::{find_direct_callers_batch, lea_sites};
 
@@ -119,17 +119,6 @@ fn solve(pe: &PeImage, table: &LocatorTable) -> Option<(u32, [u32; RVA_KEYS.len(
         hover.fill_max,
     ];
     Some((menu.sliders_slot, rvas))
-}
-
-fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
-    pe.find_function(rva)
-        .filter(|f| f.begin_rva == rva)
-        .map(|f| decode(pe, f))
-        .unwrap_or_default()
-}
-
-fn calls(code: &[Instruction]) -> impl Iterator<Item = u32> + '_ {
-    code.iter().filter_map(call_target)
 }
 
 fn next_call(code: &[Instruction]) -> Option<u32> {

@@ -15,6 +15,7 @@ mod node_render;
 pub mod pe;
 mod read_all;
 pub mod sandbox_shield;
+mod share_activity;
 mod shared_number;
 pub mod solver;
 pub mod style_recovery;

@@ -7,19 +7,15 @@ use rustc_hash::FxHashSet;
 use sunrise_abi::{
     LocatorTable, OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_APP_PENDING_UPDATES,
     RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE,
-    RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY, SunriseCaps,
+    RVA_FIRST_ACCOUNT, SunriseCaps,
 };
 
-use crate::chat_commands::{call_target, decode, rdata_lea, single};
+use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
+use crate::share_activity;
 use crate::solver::rdata_lea_sites;
 
 const NO_WINDOW_WARNING: &[u8] = b"call isn't bound to an account window; using the first account";
-const SHARE_SWITCH: &[u8] = b"sharing-popout-switch";
-const SHARE_SETTING: &[u8] = b"status.show_current_game";
-const SHARE_CLOSURE_SIZE: u64 = 0x20;
-const FUTURE_SIZE: u64 = 0x10;
-const MAX_CALLS_AFTER_SWITCH: usize = 24;
 const CHUNK: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +45,7 @@ pub(crate) fn add_account_locators(pe: &PeImage, table: &mut LocatorTable) {
             table.struct_offsets.insert(key.to_owned(), off);
         }
     }
-    if let Some(rva) = solve_share_activity(pe) {
-        table.rvas.insert(RVA_SHARE_ACTIVITY.to_owned(), rva.into());
-    }
+    share_activity::add_locators(pe, table);
 }
 
 /// Whether Sunrise can reach the account that is signed in.
@@ -77,14 +71,14 @@ pub(crate) fn has_account(table: &LocatorTable, caps: SunriseCaps) -> bool {
 }
 
 pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseCaps {
-    if has_account(table, caps) && table.rva(RVA_SHARE_ACTIVITY).is_some() {
+    if has_account(table, caps) && share_activity::is_found(table) {
         SunriseCaps::SHOW_ACTIVITY
     } else {
         SunriseCaps::empty()
     }
 }
 
-fn functions_with(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
+pub(crate) fn functions_with(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
     let rdata_rva = pe.rdata.virtual_address;
     memmem::find_iter(pe.rdata_bytes(), text)
         .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
@@ -92,14 +86,14 @@ fn functions_with(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
         .collect()
 }
 
-fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
+pub(crate) fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
     pe.find_function(rva)
         .filter(|f| f.begin_rva == rva)
         .map(|f| decode(pe, f))
         .unwrap_or_default()
 }
 
-fn calls(code: &[Instruction]) -> impl Iterator<Item = u32> + '_ {
+pub(crate) fn calls(code: &[Instruction]) -> impl Iterator<Item = u32> + '_ {
     code.iter().filter_map(call_target)
 }
 
@@ -179,104 +173,4 @@ fn solve_account_id(pe: &PeImage) -> Option<(u32, usize, usize)> {
         })
         .collect();
     single(found.into_iter())
-}
-
-/// A trait object starts with how to drop it, its size and its alignment.
-fn vtable_functions<const N: usize>(pe: &PeImage, vtable: u32, size: u64) -> Option<[u32; N]> {
-    let word = |at: u32| pe.read_u64_rva(vtable + at * 8);
-    let is_vtable = vtable % 8 == 0 && word(1)? == size && word(2)? == 8;
-    let mut functions = [0; N];
-    for (at, function) in functions.iter_mut().enumerate() {
-        let rva = pe.va_to_rva(word(3 + at as u32)?)?;
-        *function = pe.text.contains_rva(rva).then_some(rva)?;
-    }
-    is_vtable.then_some(functions)
-}
-
-fn rdata_leas(pe: &PeImage, rva: u32) -> Vec<u32> {
-    code_at(pe, rva)
-        .iter()
-        .filter_map(|instr| rdata_lea(pe, instr))
-        .collect()
-}
-
-/// What runs when "Share my activity" is flipped in the activity panel. None unless the setting
-/// it changes has the right name.
-fn solve_share_activity(pe: &PeImage) -> Option<u32> {
-    let popout = single(functions_with(pe, SHARE_SWITCH).into_iter())?;
-    let code = code_at(pe, popout);
-    let switch = code.iter().position(|instr| {
-        rdata_lea(pe, instr).and_then(|rva| pe.slice_rva(rva, SHARE_SWITCH.len()))
-            == Some(SHARE_SWITCH)
-    })?;
-    single(
-        calls(&code[switch..])
-            .take(MAX_CALLS_AFTER_SWITCH)
-            .flat_map(|rva| rdata_leas(pe, rva))
-            .filter_map(|vtable| {
-                let [_, call_mut, call] = vtable_functions(pe, vtable, SHARE_CLOSURE_SIZE)?;
-                (call_mut == call && is_share_switch(pe, call)).then_some(call)
-            }),
-    )
-}
-
-/// The closure holds the client, both parts of the account id, and whether the status changes too.
-fn is_share_switch(pe: &PeImage, rva: u32) -> bool {
-    let code = code_at(pe, rva);
-    let reads: Vec<(u64, usize)> = code
-        .iter()
-        .take_while(|instr| call_target(instr).is_none())
-        .filter(|instr| instr.mnemonic() == Mnemonic::Mov && instr.memory_base() == Register::RCX)
-        .map(|instr| (instr.memory_displacement64(), instr.memory_size().size()))
-        .collect();
-    let Some(spawn) = calls(&code).next() else {
-        return false;
-    };
-    reads == [(0, 8), (0x8, 8), (0x10, 8), (0x18, 1)]
-        && calls(&code_at(pe, spawn))
-            .flat_map(|rva| rdata_leas(pe, rva))
-            .filter_map(|vtable| vtable_functions(pe, vtable, FUTURE_SIZE))
-            .any(|[poll]| changes_share_setting(pe, poll) == Some(true))
-}
-
-fn changes_share_setting(pe: &PeImage, poll: u32) -> Option<bool> {
-    let code = code_at(pe, poll);
-    let at = code.iter().position(|instr| call_target(instr).is_some())?;
-    let setting = code[..at].iter().rev().find(|instr| {
-        instr.mnemonic() == Mnemonic::Mov
-            && instr.op0_kind() == OpKind::Register
-            && instr.op0_register().full_register() == Register::R8
-    })?;
-    if setting.op1_kind() != OpKind::Immediate8 {
-        return None;
-    }
-    let set_bool = code_at(pe, call_target(&code[at])?);
-    let is_named = calls(&set_bool)
-        .flat_map(|rva| calls(&code_at(pe, rva)).collect::<FxHashSet<_>>())
-        .any(|names| setting_name(pe, names, setting.immediate8()) == Some(SHARE_SETTING));
-    Some(is_named)
-}
-
-/// Discord names a setting with a list of lengths and a list of where the names are.
-fn setting_name(pe: &PeImage, names: u32, setting: u8) -> Option<&[u8]> {
-    let [
-        0x0F, 0xB6, 0xC1, // movzx eax, cl
-        0x48, 0x8D, 0x0D, l0, l1, l2, l3, // lea rcx, [lengths]
-        0x0F, 0xB6, 0x14, 0x08, // movzx edx, byte [rax + rcx]
-        0x48, 0x8D, 0x0D, p0, p1, p2, p3, // lea rcx, [places]
-        0x48, 0x63, 0x04, 0x81, // movsxd rax, dword [rcx + rax * 4]
-        0x48, 0x01, 0xC8, // add rax, rcx
-        0xC3,
-    ] = *pe.slice_rva(names, 29)?
-    else {
-        return None;
-    };
-    let setting = u32::from(setting);
-    let lengths = (names + 10).wrapping_add_signed(i32::from_le_bytes([l0, l1, l2, l3]));
-    let places = (names + 21).wrapping_add_signed(i32::from_le_bytes([p0, p1, p2, p3]));
-    let [len] = *pe.slice_rva(lengths.checked_add(setting)?, 1)? else {
-        return None;
-    };
-    let place = pe.read_u32_rva(places.checked_add(setting * 4)?)?;
-    pe.slice_rva(places.wrapping_add(place), len.into())
 }

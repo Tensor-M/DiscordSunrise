@@ -60,9 +60,10 @@ use sunrise_abi::{
     SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 use sunrise_abi::{
-    OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
-    RVA_FIRST_ACCOUNT, RVA_SHARE_ACTIVITY,
-    OFF_MARK_CHANNELS_STATE, RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD,
+    OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_MARK_CHANNELS_STATE,
+    OFF_USER_SETTINGS, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT,
+    RVA_MARK_CHANNELS_READ, RVA_MARK_SERVERS_READ, RVA_SERVERS_UNREAD, RVA_SET_USER_SETTING,
+    RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 use sunrise_abi::{
     GLOBAL_VOLUME_SLIDERS, RVA_ACCOUNT_BY_ID, RVA_VOLUME_APPLY_PERSON, RVA_VOLUME_APPLY_STREAM,
@@ -240,6 +241,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_FIRST_ACCOUNT, 0x0a406d59),
         (RVA_ACCOUNT_GENERATION, 0x0c943660),
         (RVA_SHARE_ACTIVITY, 0x04a1fa20),
+        (RVA_SHARES_ACTIVITY, 0x0fd63544),
+        (RVA_USER_SETTINGS_READ, 0x0c845b20),
+        (RVA_USER_SETTINGS_DROP, 0x000040ff),
+        (RVA_SET_USER_SETTING, 0x0c9d7bc0),
         (RVA_SERVERS_UNREAD, 0x07994650),
         (RVA_MARK_SERVERS_READ, 0x079942e2),
         (RVA_MARK_CHANNELS_READ, 0x03c5e2a0),
@@ -337,6 +342,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_ACCOUNT_COUNT, 0xc8),
         (OFF_ACCOUNT_CLIENT, 0x20),
         (OFF_ACCOUNT_ID, 0x30),
+        (OFF_USER_SETTINGS, 0x6808),
         (OFF_MARK_CHANNELS_STATE, 0x1c0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
@@ -726,7 +732,12 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
                 _ => GatewayInterceptOutcome::Pass,
             }
         }
+
+        fn handled(&self, name: &str) {
+            HANDLED.lock().unwrap().push((name.to_owned(), ORIG_CALLS.load(Ordering::Acquire)));
+        }
     }
+    static HANDLED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
     reset_gw_thunk_slots();
     let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
@@ -840,6 +851,12 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(phase, sunrise_abi::DispatchPhase::InOrig);
     assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
     set_gateway_interceptor(None);
+    // Only what Discord really handled, and after it did.
+    let after_one_call = ("MESSAGE_CREATE".to_owned(), 1);
+    assert_eq!(
+        std::mem::take(&mut *HANDLED.lock().unwrap()),
+        [after_one_call.clone(), after_one_call]
+    );
 
     let queue = SyntheticReplayQueue::global();
     queue
@@ -967,6 +984,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
     assert_eq!(mut_bridge.read_live_bytes(), 0);
     set_gateway_interceptor(None);
+    assert_eq!(HANDLED.lock().unwrap().len(), 2);
 }
 
 #[test]

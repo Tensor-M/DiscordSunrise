@@ -23,6 +23,7 @@ pub mod redraw;
 pub mod scope_tree;
 pub mod seams;
 pub mod settings_nav;
+pub mod share_activity;
 pub mod settings_shell;
 pub mod slash_commands;
 pub mod slots;

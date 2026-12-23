@@ -27,6 +27,11 @@ pub trait AccountActions: Send + Sync {
         ))
     }
 
+    /// Whether "Share my activity" is on. None while it is not known.
+    fn shows_activity(&self) -> Option<bool> {
+        None
+    }
+
     fn mark_all_read(&self, _request: MarkAllRead) -> Result<(), BridgeError> {
         Err(BridgeError::Unavailable(
             "this version of Discord cannot mark everything as read".to_owned(),

@@ -73,6 +73,9 @@ use sunrise_gpui::chat_reply::{
     edit_last_hook_target, escape_channels_hook_target, install_edit_last_orig_ptr,
     install_escape_channels_orig_ptr, install_scroll_orig_ptr, scroll_hook_target,
 };
+use sunrise_gpui::share_activity::{
+    gateway_event_handled, install_set_user_setting_orig_ptr, set_user_setting_hook_target,
+};
 use sunrise_gpui::node_tree::{
     install_node_render_orig_ptr, install_node_render_plain_orig_ptr, node_render_hook_target,
     node_render_plain_hook_target,
@@ -367,6 +370,10 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
+
+    fn handled(&self, name: &str) {
+        gateway_event_handled(name);
+    }
 }
 
 pub struct ActiveHooksBundle {
@@ -389,6 +396,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
+    pub set_user_setting_detour: Option<InlineDetour>,
     pub volume_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
@@ -428,6 +436,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             chat_reply_detours: Vec::new(),
+            set_user_setting_detour: None,
             volume_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
@@ -1261,6 +1270,23 @@ impl ActiveHooksBundle {
             });
             self.chat_reply_detours
                 .extend([edit_last, escape, scroll].into_iter().flatten());
+        }
+
+        if caps.contains(SunriseCaps::SHOW_ACTIVITY)
+            && !is_hook_quarantined(quarantined, "set_user_setting")
+        {
+            self.set_user_setting_detour =
+                locators.rva(sunrise_abi::RVA_SET_USER_SETTING).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        set_user_setting_hook_target() as usize,
+                        84,
+                        "set_user_setting",
+                        boot_state,
+                        |tramp| install_set_user_setting_orig_ptr(tramp as *mut c_void),
+                    )
+                });
         }
 
         if caps.contains(SunriseCaps::NODE_RENDER)
