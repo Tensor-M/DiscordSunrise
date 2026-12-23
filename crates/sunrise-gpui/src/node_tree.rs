@@ -7,23 +7,28 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use smallvec::SmallVec;
 use sunrise_abi::{
-    DisplayValue, FlexDir, LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME,
-    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID,
-    RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, TaffyPatch, VisualStylePatch,
+    DisplayValue, FlexDir, JustifyValue, LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME,
+    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
+    RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, StyleProps,
+    TaffyPatch, VisualStylePatch, WidgetType,
 };
 
 use crate::decorate::{HOST_PREFIX, global_decorations};
 use crate::dom_mutations::{are_dom_mutations_active, mutation_engine};
 use crate::redraw::read_at;
 use crate::scope_tree::{PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG};
-use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
+use crate::seams::{
+    MAX_STYLE_REFINEMENT_SIZE, ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
+    global_seam_coordinator,
+};
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, global_materializer, patch_div_style_with,
+    style_props_to_patches,
 };
 
 const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -48,6 +53,8 @@ const MAX_CHILDREN: usize = 1 << 16;
 type Node = *mut c_void;
 type FnNodeNew = unsafe extern "C" fn() -> Node;
 type FnNodeSetText = unsafe extern "C" fn(node: Node, text: *const u8, len: usize) -> Node;
+/// Gives a node a style that it does not share with others. Takes where the node keeps it.
+type FnNodeOwnStyle = unsafe extern "C" fn(slot: *mut usize) -> *mut c_void;
 type FnNodePushChild = unsafe extern "C" fn(node: *mut u8, child: *const NodeChild);
 
 /// Turns a node into an element. `flag` and the ones after `node` are Discord's own.
@@ -99,6 +106,7 @@ struct NodeBindings {
     set_key: FnNodeSetText,
     set_name: FnNodeSetText,
     push_child: FnNodePushChild,
+    style: Option<(usize, FnNodeOwnStyle)>,
 }
 
 static BINDINGS: OnceLock<NodeBindings> = OnceLock::new();
@@ -139,6 +147,10 @@ pub fn install_nodes_from_locators(
         Some(unsafe {
             NodeBindings {
                 layout,
+                style: locators
+                    .offset(OFF_NODE_STYLE)
+                    .zip(function(RVA_NODE_OWN_STYLE))
+                    .map(|(slot, own)| (slot, std::mem::transmute::<usize, FnNodeOwnStyle>(own))),
                 new: std::mem::transmute::<usize, FnNodeNew>(function(RVA_NODE_V_FLEX)?),
                 set_key: std::mem::transmute::<usize, FnNodeSetText>(function(RVA_NODE_SET_ID)?),
                 set_name: std::mem::transmute::<usize, FnNodeSetText>(function(RVA_NODE_SET_NAME)?),
@@ -180,12 +192,83 @@ pub fn trust_nodes_again_for_tests() {
     IS_BROKEN.store(false, Ordering::Release);
 }
 
+/// Which names somebody asked for, by how they start. Discord names thousands of nodes per frame,
+/// and nearly all of them stop here. It can say yes too often, never no by mistake.
+#[derive(Default)]
+pub(crate) struct NameFilter([AtomicU64; 4]);
+
+impl NameFilter {
+    const START: usize = 4;
+
+    fn slot(name: &[u8]) -> (usize, u64) {
+        let mut start = [0; Self::START];
+        let len = name.len().min(Self::START);
+        start[..len].copy_from_slice(&name[..len]);
+        let hash = u32::from_le_bytes(start).wrapping_mul(0x9E37_79B9) >> 24;
+        ((hash >> 6) as usize, 1 << (hash & 63))
+    }
+
+    /// Lets this name through, or every name that starts like this.
+    pub fn add(&self, start: &str, is_whole_name: bool) {
+        if !is_whole_name && start.len() < Self::START {
+            for word in &self.0 {
+                word.store(u64::MAX, Ordering::Relaxed);
+            }
+            return;
+        }
+        let (word, bit) = Self::slot(start.as_bytes());
+        self.0[word].fetch_or(bit, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        for word in &self.0 {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn may_have(&self, name: &[u8]) -> bool {
+        let (word, bit) = Self::slot(name);
+        self.0[word].load(Ordering::Relaxed) & bit != 0
+    }
+}
+
 /// How many nodes Discord drew while a plugin had something to add somewhere, and how many
 /// nanoseconds that took for one of them.
 pub fn node_cost() -> (u64, u64) {
     let visits = VISITS.load(Ordering::Relaxed);
     let timed = visits / TIMED_VISITS;
     (visits, TIMED_NANOS.load(Ordering::Relaxed) / timed.max(1))
+}
+
+/// Whether the look of a node can be changed. The look of an element always can.
+pub(crate) fn can_style_nodes() -> bool {
+    BINDINGS.get().is_some_and(|bindings| bindings.style.is_some())
+}
+
+/// A change to how an element looks.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StylePatch {
+    taffy: TaffyPatch,
+    visual: VisualStylePatch,
+}
+
+impl StylePatch {
+    pub fn new(style: &StyleProps) -> Self {
+        let (mut taffy, visual) = style_props_to_patches(style, &WidgetType::Box);
+        // Only hiding may change this.
+        taffy.display = None;
+        Self { taffy, visual }
+    }
+
+    pub fn apply_to_div(
+        &self,
+        host: &dyn PhoenixHostOps,
+        div: &mut [u8; PHOENIX_DIV_SIZE],
+        patcher: &StyleRefinementPatcher,
+        tokens: &ManaThemeTokens,
+    ) -> bool {
+        patch_div_style_with(host, div, patcher, tokens, &self.taffy, &self.visual, None)
+    }
 }
 
 /// Where Sunrise puts something among the children of a node.
@@ -200,6 +283,7 @@ pub(crate) enum Place {
 #[derive(Default)]
 pub(crate) struct NodePlan {
     pub hosts: SmallVec<[(HostId, Place); 4]>,
+    pub styles: SmallVec<[Arc<StylePatch>; 2]>,
     pub is_hidden: bool,
 }
 
@@ -210,7 +294,7 @@ pub(crate) enum HostId {
     Decoration(u32),
 }
 
-struct HostName {
+pub(crate) struct HostName {
     text: [u8; 24],
     len: usize,
 }
@@ -219,7 +303,7 @@ impl HostId {
     const RULE: u8 = b'r';
     const DECORATION: u8 = b'd';
 
-    fn name(self) -> HostName {
+    pub fn name(self) -> HostName {
         let (kind, number) = match self {
             Self::Rule(number) => (Self::RULE, number),
             Self::Decoration(number) => (Self::DECORATION, number),
@@ -259,6 +343,10 @@ impl HostName {
     fn bytes(&self) -> &[u8] {
         &self.text[..self.len]
     }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.bytes()).unwrap_or_default()
+    }
 }
 
 fn is_plausible_ptr(addr: usize) -> bool {
@@ -266,7 +354,7 @@ fn is_plausible_ptr(addr: usize) -> bool {
 }
 
 /// Text the way GPUI keeps it: in place if it is short, else borrowed or counted.
-unsafe fn shared_text<'a>(at: usize) -> Option<&'a str> {
+unsafe fn shared_text<'a>(at: usize) -> Option<&'a [u8]> {
     let tag: u8 = unsafe { read_at(at, 0) };
     let (start, len) = match tag {
         PHOENIX_SHARED_STRING_STATIC_FLAG | PHOENIX_SHARED_STRING_ARC_FLAG => {
@@ -285,10 +373,8 @@ unsafe fn shared_text<'a>(at: usize) -> Option<&'a str> {
         _ if tag < PHOENIX_SHARED_STRING_STATIC_FLAG => (at + 1, tag.into()),
         _ => return None,
     };
-    if len == 0 || len > MAX_NAME_LEN {
-        return None;
-    }
-    std::str::from_utf8(unsafe { std::slice::from_raw_parts(start as *const u8, len) }).ok()
+    (len != 0 && len <= MAX_NAME_LEN)
+        .then(|| unsafe { std::slice::from_raw_parts(start as *const u8, len) })
 }
 
 /// A node that looks like one.
@@ -319,21 +405,42 @@ impl<'a> NodeRef<'a> {
         unsafe { read_at(self.at, offset) }
     }
 
-    /// The names of a node, and whether its element will have that name too.
-    unsafe fn names(self) -> SmallVec<[(&'a str, bool); 4]> {
+    unsafe fn has_no_name(self) -> bool {
+        unsafe {
+            read_at::<u32>(self.at, 0) != KEY_TEXT
+                && self.part(self.layout.rare) == 0
+                && self.part(self.layout.labels) == 0
+        }
+    }
+
+    /// The names of a node that somebody may have asked for, and whether its element will have
+    /// that name too.
+    unsafe fn wanted_names(self) -> SmallVec<[(&'a str, bool); 4]> {
         let mut names = SmallVec::new();
+        let rules = mutation_engine().filter(|engine| engine.has_rules());
+        let decorations = global_decorations();
+        let mut add = |at: usize, is_element_name: bool| {
+            let Some(name) = (unsafe { shared_text(at) }) else {
+                return;
+            };
+            let is_wanted = rules.is_some_and(|engine| engine.filter().may_have(name))
+                || decorations.filter().may_have(name);
+            if is_wanted {
+                names.extend(std::str::from_utf8(name).ok().map(|name| (name, is_element_name)));
+            }
+        };
         unsafe {
             if read_at::<u32>(self.at, 0) == KEY_TEXT {
-                names.extend(shared_text(self.at + KEY_TEXT_OFFSET).map(|name| (name, false)));
+                add(self.at + KEY_TEXT_OFFSET, false);
             }
             let rare = self.part(self.layout.rare);
             if rare != 0 {
-                names.extend(shared_text(rare + self.layout.id).map(|name| (name, true)));
-                names.extend(shared_text(rare + self.layout.group).map(|name| (name, false)));
+                add(rare + self.layout.id, true);
+                add(rare + self.layout.group, false);
             }
             let labels = self.part(self.layout.labels);
             if labels != 0 {
-                names.extend(shared_text(labels + self.layout.label).map(|name| (name, false)));
+                add(labels + self.layout.label, false);
             }
         }
         names
@@ -368,7 +475,7 @@ impl<'a> NodeRef<'a> {
             }
             let rare: usize = read_at(node + COUNTS_SIZE, self.layout.rare);
             is_plausible_ptr(rare)
-                && shared_text(rare + self.layout.id).is_some_and(|id| id.as_bytes() == name)
+                && shared_text(rare + self.layout.id).is_some_and(|id| id == name)
         })
     }
 
@@ -406,6 +513,53 @@ impl<'a> NodeRef<'a> {
     }
 }
 
+impl NodeRef<'_> {
+    /// Discord made the node for this frame, so nothing has to be undone later.
+    #[inline(never)]
+    unsafe fn change_style(self, bindings: &NodeBindings, styles: &[Arc<StylePatch>]) {
+        let Some((slot, own_style)) = bindings.style else {
+            return;
+        };
+        let (Some(materializer), Some(seams)) = (global_materializer(), global_seam_coordinator())
+        else {
+            return;
+        };
+        let slot = (self.at + slot) as *mut usize;
+        let is_own = |style: usize| unsafe {
+            is_plausible_ptr(style)
+                && read_at::<[usize; 2]>(style, 0) == [1, 1]
+        };
+        let mut style = unsafe { slot.read() };
+        if !is_own(style) {
+            if style != 0 && !is_plausible_ptr(style) {
+                return;
+            }
+            unsafe { own_style(slot) };
+            style = unsafe { slot.read() };
+            if !is_own(style) {
+                return;
+            }
+        }
+        if let Some(engine) = mutation_engine() {
+            engine.sync_colors();
+        }
+        let (Some(patcher), Some(tokens)) =
+            (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
+        else {
+            return;
+        };
+        let size = materializer
+            .host()
+            .style_size()
+            .clamp(STYLE_REFINEMENT_SIZE, MAX_STYLE_REFINEMENT_SIZE);
+        let content = (style + COUNTS_SIZE) as *mut u8;
+        let content = unsafe { std::slice::from_raw_parts_mut(content, size) };
+        for patch in styles {
+            let _ = patcher.patch_buffer(content, &patch.taffy, &patch.visual, &tokens, true);
+        }
+    }
+}
+
 struct Visit {
     before: usize,
     is_inside_parent: bool,
@@ -413,45 +567,62 @@ struct Visit {
 }
 
 /// None if there is nothing to do for this node.
+#[inline]
 unsafe fn enter_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
-    if !are_dom_mutations_active()
-        || IS_BROKEN.load(Ordering::Relaxed)
-        || CURRENT.load(Ordering::Relaxed) == node as usize
-    {
+    if !are_dom_mutations_active() || IS_BROKEN.load(Ordering::Relaxed) {
         return None;
     }
-    if (VISITS.fetch_add(1, Ordering::Relaxed) + 1) % TIMED_VISITS != 0 {
-        return unsafe { plan_visit(node, window) };
+    // Only the UI thread counts, so this does not have to be one step.
+    let visits = VISITS.load(Ordering::Relaxed) + 1;
+    VISITS.store(visits, Ordering::Relaxed);
+    if visits % TIMED_VISITS != 0 {
+        return unsafe { visit_node(node, window) };
     }
     let started = Instant::now();
-    let visit = unsafe { plan_visit(node, window) };
+    let visit = unsafe { visit_node(node, window) };
     TIMED_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     visit
 }
 
-/// Nodes are drawn inside each other, so what this needs must not stay on the stack.
-#[inline(never)]
-unsafe fn plan_visit(node: *mut u8, window: *mut c_void) -> Option<Visit> {
+#[inline]
+unsafe fn visit_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
     let bindings = BINDINGS.get()?;
     let Some(this) = (unsafe { NodeRef::check(node, &bindings.layout) }) else {
         IS_BROKEN.store(true, Ordering::Release);
         tracing::warn!("Discord's interface is not built as expected, plugins cannot draw on it");
         return None;
     };
-    let before = CURRENT.swap(node as usize, Ordering::Relaxed);
+    if unsafe { this.has_no_name() } {
+        return None;
+    }
+    unsafe { visit_named_node(this, bindings, window) }
+}
 
-    let names = unsafe { this.names() };
+/// Nodes are drawn inside each other, so what this needs must not stay on the stack.
+#[inline(never)]
+unsafe fn visit_named_node(
+    this: NodeRef<'_>,
+    bindings: &NodeBindings,
+    window: *mut c_void,
+) -> Option<Visit> {
+    let names = unsafe { this.wanted_names() };
+    if names.is_empty() || CURRENT.load(Ordering::Relaxed) == this.at {
+        return None;
+    }
     let mut plan = NodePlan::default();
     let mut is_inside_parent = false;
-    if !names.is_empty() {
-        if let Some(engine) = mutation_engine().filter(|engine| engine.has_rules()) {
-            is_inside_parent = engine.plan_node(&names, &mut plan);
-        }
-        global_decorations().plan_node(&names, window, &mut plan);
+    if let Some(engine) = mutation_engine().filter(|engine| engine.has_rules()) {
+        is_inside_parent = engine.plan_node(&names, &mut plan);
     }
+    global_decorations().plan_node(&names, window, &mut plan);
     for &(id, place) in &plan.hosts {
         unsafe { this.add_host(bindings, id, place) };
     }
+    if !plan.styles.is_empty() {
+        unsafe { this.change_style(bindings, &plan.styles) };
+    }
+    let before = CURRENT.load(Ordering::Relaxed);
+    CURRENT.store(this.at, Ordering::Relaxed);
     Some(Visit {
         before,
         is_inside_parent,
@@ -496,6 +667,7 @@ fn hidden_element() -> Option<PhoenixAnyElement> {
 }
 
 /// The box Sunrise's node became. What a plugin draws goes in here, as wide as the place allows.
+/// Discord stretches the box to the height of a row, so the content goes in the middle of it.
 pub(crate) fn style_host_div(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
@@ -505,6 +677,7 @@ pub(crate) fn style_host_div(
     let taffy = TaffyPatch {
         display: Some(DisplayValue::Flex),
         flex_direction: Some(FlexDir::Column),
+        justify_content: Some(JustifyValue::Center),
         flex_shrink: Some(0.0),
         ..Default::default()
     };
@@ -573,5 +746,37 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
         render_node(out, node, window, || {
             orig(out, node, limits, path, scope, window, app)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filter_never_stops_a_name_somebody_asked_for() {
+        let filter = NameFilter::default();
+        filter.add("buttons", true);
+        filter.add("mb", true);
+        filter.add("member-row-", false);
+        for wanted in ["buttons", "mb", "member-row-5"] {
+            assert!(filter.may_have(wanted.as_bytes()), "{wanted}");
+        }
+        assert!(!filter.may_have(b"control"));
+        filter.add("us", false);
+        assert!(filter.may_have(b"control"));
+        filter.clear();
+        assert!(!filter.may_have(b"buttons"));
+    }
+
+    #[test]
+    fn hosts_are_found_by_their_name() {
+        for id in [HostId::Rule(0), HostId::Decoration(7), HostId::Rule(u32::MAX)] {
+            let name = id.name();
+            assert_eq!(HostId::parse(name.as_str()), Some(id));
+        }
+        for other in ["snr-", "snr-r", "snr-x5", "snr-r5x", "member-row-5"] {
+            assert_eq!(HostId::parse(other), None, "{other}");
+        }
     }
 }

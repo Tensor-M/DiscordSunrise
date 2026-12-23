@@ -56,7 +56,7 @@ use sunrise_abi::{
     RVA_WINDOW_NOTIFY_NEXT_FRAME, SunriseCaps,
     OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME, OFF_NODE_RARE, OFF_NODE_RARE_GROUP,
     OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    RVA_NODE_SET_NAME,
+    RVA_NODE_SET_NAME, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
     SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 use sunrise_abi::{
@@ -166,6 +166,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_NODE_RENDER_PLAIN, 0x0af1e310),
         (RVA_NODE_SET_NAME, 0x000441c0),
         (RVA_NODE_PUSH_CHILD, 0x0ae2e1a0),
+        (RVA_NODE_OWN_STYLE, 0x0a6fda10),
         (RVA_ANY_DIV_REQUEST_LAYOUT, 0x0cf945e0),
         (RVA_ANY_DIV_PREPAINT, 0x0cf940d0),
         (RVA_ANY_STATEFUL_DIV_PAINT, 0x0cf907c0),
@@ -274,6 +275,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_NODE_RARE, 0xA8),
         (OFF_NODE_RARE_GROUP, 0x120),
         (OFF_NODE_RARE_ID, 0x198),
+        (OFF_NODE_STYLE, 0x68),
         (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),
         (OFF_WINDOW_ELEM_HASH_STACK, 0x4168),
         (OFF_WINDOW_LAYOUT_FRAME_STACK, 0x18e0),

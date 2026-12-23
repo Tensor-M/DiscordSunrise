@@ -1,16 +1,16 @@
-import type { DrawnDecoration, RawDecorate, UiNode } from "@sunrise/sdk";
+import type { DrawnDecoration, RawDecorate, StyleProps, UiNode } from "@sunrise/sdk";
 
 /** Keeps what plugins draw. `show` stands for a row that comes on screen. */
 export function createMockDecorate(send: (handlerId: number, eventJson: string) => void) {
-  const decorators = new Map<number, { prefix: string; drawn: Map<string, UiNode[] | null> }>();
+  const decorators = new Map<number, { prefix: string; drawn: Map<string, DrawnDecoration> }>();
   const ask = (handlerId: number, ids: string[]) => {
     if (ids.length > 0) send(handlerId, JSON.stringify({ Submit: JSON.stringify(ids) }));
   };
   const raw: RawDecorate = {
     addDecorator: (prefix, handlerId) => void decorators.set(handlerId, { prefix, drawn: new Map() }),
     setDecorations(handlerId, drawnJson) {
-      for (const { id, root, nodes } of JSON.parse(drawnJson) as DrawnDecoration[]) {
-        decorators.get(handlerId)?.drawn.set(id, root == null ? null : (nodes ?? []));
+      for (const drawing of JSON.parse(drawnJson) as DrawnDecoration[]) {
+        decorators.get(handlerId)?.drawn.set(drawing.id, drawing);
       }
     },
     refreshDecorations(handlerId, idsJson) {
@@ -20,6 +20,13 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     },
     removeDecorator: (handlerId) => void decorators.delete(handlerId),
   };
+  const drawings = (name: string): DrawnDecoration[] =>
+    [...decorators].flatMap(([handlerId, { prefix, drawn }]) => {
+      if (!name.startsWith(prefix)) return [];
+      const id = name.slice(prefix.length).split("-").at(-1)!;
+      if (!drawn.has(id)) ask(handlerId, [id]);
+      return drawn.get(id) ?? [];
+    });
   return {
     raw,
     get prefixes() {
@@ -27,13 +34,11 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     },
     /** What is on the element with this name now, one entry per decorator that drew something. */
     show(name: string): UiNode[][] {
-      return [...decorators].flatMap(([handlerId, { prefix, drawn }]) => {
-        if (!name.startsWith(prefix)) return [];
-        const id = name.slice(prefix.length).split("-").at(-1)!;
-        if (!drawn.has(id)) ask(handlerId, [id]);
-        const nodes = drawn.get(id);
-        return nodes ? [nodes] : [];
-      });
+      return drawings(name).flatMap(({ root, nodes }) => (root == null ? [] : [nodes ?? []]));
+    },
+    /** How plugins changed the element with this name. */
+    styles(name: string): StyleProps[] {
+      return drawings(name).flatMap(({ style }) => (style ? [style] : []));
     },
   };
 }
