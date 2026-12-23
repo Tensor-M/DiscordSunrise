@@ -181,15 +181,19 @@ const FACTS = [
     display: flex;
     align-items: center;
     gap: 0.9rem;
-    margin-bottom: 0.1rem;
-    padding: 0.55rem 0.6rem 0.55rem 1.4rem;
+    padding: round(0.55rem, 1px);
+    padding-left: 1.4rem;
     border-radius: 999px;
     background: var(--night);
     font: 800 1.375rem/1 var(--font-display);
   }
 
+  .sunrise-switch span {
+    text-box: trim-both cap alphabetic;
+  }
+
   .sunrise-switch .switch {
-    --switch-height: 2.75rem;
+    --switch-height: round(2.7rem, 1px);
     --switch-inset: 5px;
     --switch-on: var(--plum);
     --switch-off: #46435c;

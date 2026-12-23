@@ -1,15 +1,15 @@
 .button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.6rem;
-  min-height: 3.25rem;
+  display: inline-block;
+  align-content: center;
+  min-height: round(3.25rem, 1px);
   padding: 0.5rem 1.6rem;
   border: 2px solid transparent;
   border-radius: 999px;
   background: var(--button-fill);
   color: var(--button-text);
-  font: 700 1.125rem/1.2 var(--font-display);
+  font: 700 var(--size-button)/1.2 var(--font-display);
+  text-align: center;
+  text-box: trim-both cap alphabetic;
   text-decoration: none;
   transition: background-color 160ms, scale 160ms var(--ease-out);
 }
@@ -33,12 +33,14 @@
 }
 
 .chip {
-  min-height: 2.5rem;
+  min-height: round(2.6rem, 1px);
   padding: 0.3rem 1.1rem;
   border: 2px solid var(--line);
   border-radius: 999px;
   background: transparent;
+  font-size: var(--size-label-11);
   font-weight: 500;
+  text-box: trim-both cap alphabetic;
   transition: background-color 160ms, border-color 160ms;
 }
 
@@ -60,12 +62,13 @@
 
 /* A switch is a checkbox: the box is the track and ::before is the thumb. */
 .switch {
-  --switch-height: 1.5rem;
+  --switch-height: round(1.5rem, 1px);
+  --switch-width: round(calc(var(--switch-height) * 5 / 3), 1px);
   --switch-inset: 3px;
   appearance: none;
   flex: none;
   position: relative;
-  width: calc(var(--switch-height) * 5 / 3);
+  width: var(--switch-width);
   height: var(--switch-height);
   border-radius: 999px;
   background: var(--switch-off, #8a86a3);
@@ -90,5 +93,5 @@
 }
 
 .switch:checked::before {
-  translate: calc(var(--switch-height) * 2 / 3) 0;
+  translate: calc(var(--switch-width) - var(--switch-height)) 0;
 }

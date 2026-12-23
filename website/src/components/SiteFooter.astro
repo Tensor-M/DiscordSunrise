@@ -5,7 +5,7 @@ import SunriseMark from "./SunriseMark.astro";
 
 <footer>
   <div class="page-width">
-    <a class="home-link" href="/" aria-label="Sunrise, home"><SunriseMark size={2.75} /></a>
+    <a class="home-link" href="/" aria-label="Sunrise, home"><SunriseMark size={2.6} /></a>
     <nav aria-label="Pages in the footer">
       {NAV_LINKS.map(({ href, label }) => <a href={href}>{label}</a>)}
       <a href={REPOSITORY_URL}>GitHub</a>
@@ -36,7 +36,10 @@ import SunriseMark from "./SunriseMark.astro";
   }
 
   nav a {
-    padding-block: 0.4rem;
+    align-content: center;
+    height: round(2.6rem, 1px);
+    font-size: var(--size-label-11);
+    text-box: trim-both cap alphabetic;
     text-decoration-color: transparent;
   }
 

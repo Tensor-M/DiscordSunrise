@@ -32,13 +32,15 @@
 }
 
 .discord .d-button {
-  min-height: 2rem;
+  min-height: round(2rem, 1px);
   padding: 0.25rem 0.9rem;
   border: 1px solid #ffffff14;
   border-radius: 0.5rem;
   background: var(--d-brand);
   color: #fff;
+  font-size: var(--size-label-9);
   font-weight: 500;
+  text-box: trim-both cap alphabetic;
 }
 
 .discord .d-button:hover {

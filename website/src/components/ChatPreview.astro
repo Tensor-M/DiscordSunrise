@@ -100,7 +100,7 @@ const SAMPLE =
   }
 
   .plugins .switch {
-    --switch-height: 2rem;
+    --switch-height: round(2rem, 1px);
     --switch-inset: 4px;
     --switch-on: var(--night);
     --switch-off: #1c1b2870;
@@ -124,10 +124,14 @@ const SAMPLE =
   }
 
   .channel-name {
-    padding: 0.75rem 1.1rem;
+    align-content: center;
+    height: round(3rem, 1px);
+    padding-inline: 1.1rem;
     border-bottom: 1px solid var(--d-subtle);
     color: var(--d-text-strong);
+    font-size: var(--size-label-10);
     font-weight: 600;
+    text-box: trim-both cap alphabetic;
   }
 
   .channel-name::before {
@@ -176,8 +180,9 @@ const SAMPLE =
   .chatbar-buttons :global(button) {
     display: grid;
     place-items: center;
-    width: 2.25rem;
-    height: 2.25rem;
+    width: round(2.25rem, 2px);
+    height: round(2.25rem, 2px);
+    padding: 0;
     border: 0;
     border-radius: 0.5rem;
     background: none;
@@ -193,11 +198,14 @@ const SAMPLE =
     position: absolute;
     right: 0.75rem;
     bottom: calc(100% + 0.5rem);
+    align-content: center;
+    min-height: round(2.125rem, 1px);
     padding: 0.45rem 0.9rem;
     border-radius: 0.5rem;
     background: #3a3b42;
     color: var(--d-text-strong);
-    font-size: 0.875rem;
+    font-size: var(--size-label-9);
+    text-box: trim-both cap alphabetic;
     opacity: 0;
     translate: 0 0.4rem;
     transition: opacity 180ms, translate 260ms var(--ease-out);
@@ -257,10 +265,10 @@ const SAMPLE =
     display: flex;
     align-items: center;
     gap: 0.6rem;
-    min-height: 2rem;
+    min-height: round(2rem, 1px);
     padding-inline: 1.1rem;
     color: var(--d-text-subtle);
-    font-size: 0.875rem;
+    font-size: 0.8855rem;
     visibility: hidden;
     opacity: 0;
     transition: opacity 160ms, visibility 0s 160ms;
@@ -270,6 +278,10 @@ const SAMPLE =
     visibility: visible;
     opacity: 1;
     transition: opacity 160ms;
+  }
+
+  .typing > :last-child {
+    text-box: trim-both cap alphabetic;
   }
 
   .dots {

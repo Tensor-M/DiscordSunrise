@@ -42,10 +42,13 @@
   background: var(--tint);
   font: 400 0.88em/1.4 var(--font-code);
   overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .prose blockquote {
-  padding: 1rem 1.25rem;
+  padding: calc(1rem + var(--trimmed-space)) 1.25rem;
   border-radius: 1rem;
   background: var(--tint);
+  text-box: trim-both cap alphabetic;
 }

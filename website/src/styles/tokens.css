@@ -30,6 +30,12 @@
   --size-title: clamp(2.75rem, 1.4rem + 5.2vw, 5.75rem);
   --size-heading: clamp(2rem, 1.35rem + 2.6vw, 3.25rem);
   --size-subheading: 1.375rem;
+  --size-button: 1.1015rem;
+  --size-window-field: 0.9375rem;
+  --size-label-8: 0.796rem;
+  --size-label-9: 0.8955rem;
+  --size-label-10: 0.973rem;
+  --size-label-11: 1.0625rem;
 
   --page-width: 77.5rem;
   --reading-width: 44rem;
@@ -37,6 +43,23 @@
   --heading-columns: minmax(15rem, 1fr) minmax(0, var(--reading-width));
   --page-margin: clamp(1.25rem, 5vw, 4rem);
   --section-space: clamp(4.5rem, 9vw, 8rem);
+  --trimmed-space: 0rem;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (min-width: 60rem) {
+  :root {
+    --size-button: 1.1225rem;
+    --size-window-field: 0.97rem;
+    --size-label-8: 0.787rem;
+    --size-label-10: 0.9825rem;
+    --size-label-11: 1.0815rem;
+  }
+}
+
+@supports (text-box: trim-both cap alphabetic) {
+  :root {
+    --trimmed-space: 0.45rem;
+  }
 }

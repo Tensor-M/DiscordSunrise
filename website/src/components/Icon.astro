@@ -18,7 +18,7 @@ const { name, size = 1.25 } = Astro.props;
 ---
 
 <svg
-  style={`width:${size}rem;height:${size}rem`}
+  style={`width:round(${size}rem,1px);height:round(${size}rem,1px)`}
   viewBox="0 0 24 24"
   fill="none"
   stroke="currentColor"

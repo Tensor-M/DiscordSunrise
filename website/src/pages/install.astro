@@ -48,21 +48,21 @@ const safeModeCommand = '& "$env:LOCALAPPDATA\\DiscordSunrise\\sunrise.exe" laun
         {!DOWNLOAD_URL && (
           <Fragment>
             <li>
-              <h3>Get the source</h3>
+              <h3><span>Get the source</span></h3>
               <Command code={`git clone ${REPOSITORY_URL}.git\ncd DiscordSunrise`} />
             </li>
             <li>
-              <h3>Build it in PowerShell</h3>
+              <h3><span>Build it in PowerShell</span></h3>
               <Command code={buildCommands} />
             </li>
           </Fragment>
         )}
         <li>
-          <h3>Open Sunrise</h3>
+          <h3><span>Open Sunrise</span></h3>
           {!DOWNLOAD_URL && <Command code={openCommand} />}
         </li>
         <li>
-          <h3>Press Install</h3>
+          <h3><span>Press Install</span></h3>
           <p>
             Discord's usual shortcuts now open it with Sunrise. The plugins are in Discord's settings,
             in Sunrise's Marketplace.
@@ -116,10 +116,11 @@ const safeModeCommand = '& "$env:LOCALAPPDATA\\DiscordSunrise\\sunrise.exe" laun
 
   .warning {
     margin-bottom: 1rem;
-    padding: 1.25rem 1.5rem;
+    padding: calc(1.25rem + var(--trimmed-space)) 1.5rem;
     border-radius: 1rem;
     background: var(--sun);
     color: var(--night);
+    text-box: trim-both cap alphabetic;
   }
 
   section {
@@ -163,21 +164,27 @@ const safeModeCommand = '& "$env:LOCALAPPDATA\\DiscordSunrise\\sunrise.exe" laun
 
   h3 {
     display: grid;
-    grid-template-columns: 2.75rem 1fr;
+    grid-template-columns: round(2.8rem, 1px) 1fr;
     gap: 1rem;
     align-items: center;
     align-self: start;
+    font-size: 1.43rem;
+  }
+
+  h3 span {
+    text-box: trim-both cap alphabetic;
   }
 
   h3::before {
     content: counter(step);
-    display: grid;
-    place-items: center;
-    height: 2.75rem;
+    align-content: center;
+    height: round(2.8rem, 1px);
     border-radius: 50%;
     background: var(--button-fill);
     color: var(--button-text);
-    font: 800 1.25rem/1 var(--font-display);
+    font: 800 1.226rem/1 var(--font-display);
+    text-align: center;
+    text-box: trim-both cap alphabetic;
   }
 
   div > p + p,
@@ -189,6 +196,14 @@ const safeModeCommand = '& "$env:LOCALAPPDATA\\DiscordSunrise\\sunrise.exe" laun
     .row,
     ol li {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    h3 {
+      font-size: 1.377rem;
+    }
+
+    h3::before {
+      font-size: 1.194rem;
     }
   }
 </style>

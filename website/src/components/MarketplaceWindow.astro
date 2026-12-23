@@ -8,7 +8,9 @@ import { CATEGORIES, marketplacePlugins, preinstalledPlugins, type Plugin } from
 import { readRepoFile } from "../lib/repo-docs.ts";
 import Icon from "./Icon.astro";
 
-const sunriseIcon = readRepoFile("assets/sunrise-icon.svg").replace('fill="#000"', 'fill="currentColor"');
+const sunriseIcon = readRepoFile("assets/sunrise-icon.svg")
+  .replace('fill="#000"', 'fill="currentColor"')
+  .replace('viewBox="0 0 24 24"', 'viewBox="1 0.375 22 22"');
 
 const SETTINGS_PAGES = ["My Account", "Privacy", "Connections", "Appearance", "Voice & Video", "Notifications"];
 
@@ -21,14 +23,14 @@ const authorsLine = (plugin: Plugin) =>
 <div class="discord window" id="marketplace-window">
   <div class="titlebar" aria-hidden="true">
     <span>Discord</span>
-    <svg style="width:6rem;height:0.75rem" viewBox="0 0 96 12" fill="none" stroke="currentColor" stroke-width="1.25">
+    <svg style="height:round(0.8rem,1px);aspect-ratio:95/12" viewBox="0 0 95 12" fill="none" stroke="currentColor" stroke-width="1.25">
       <path d="M2 6h9M43 1.5h9v9h-9zM85 1.5l9 9m0-9-9 9"></path>
     </svg>
   </div>
 
   <ul class="sidebar" aria-hidden="true">
-    {SETTINGS_PAGES.map((page) => <li class:list={{ "is-first": page === "My Account" }}>{page}</li>)}
-    <li class="sunrise-entry"><Fragment set:html={sunriseIcon} />Sunrise</li>
+    {SETTINGS_PAGES.map((page) => <li class:list={{ "is-first": page === "My Account" }}><span>{page}</span></li>)}
+    <li class="sunrise-entry"><Fragment set:html={sunriseIcon} /><span>Sunrise</span></li>
   </ul>
 
   <div class="pane account-page" aria-hidden="true">
@@ -127,7 +129,7 @@ const authorsLine = (plugin: Plugin) =>
   .window {
     container-type: inline-size;
     display: grid;
-    grid-template: 2.25rem 1fr / 14.5rem 1fr;
+    grid-template: round(2.2rem, 1px) 1fr / 14.5rem 1fr;
     height: var(--window-height);
     overflow: hidden;
     border: 1px solid #ffffff1f;
@@ -140,10 +142,16 @@ const authorsLine = (plugin: Plugin) =>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 1.1rem 0 1rem;
+    padding: 0 1rem;
     background: var(--d-lowest);
     color: var(--d-text-subtle);
-    font-size: 0.8125rem;
+    font-size: var(--size-label-8);
+  }
+
+  .titlebar span,
+  .sidebar span,
+  .name-line > * {
+    text-box: trim-both cap alphabetic;
   }
 
   .sidebar {
@@ -156,10 +164,11 @@ const authorsLine = (plugin: Plugin) =>
     display: flex;
     align-items: center;
     gap: 0.6rem;
-    min-height: 2.25rem;
+    min-height: round(2.2rem, 1px);
     padding: 0 0.75rem;
     border-radius: 0.5rem;
     color: var(--d-text-subtle);
+    font-size: var(--size-label-10);
   }
 
   .sunrise-entry {
@@ -170,8 +179,8 @@ const authorsLine = (plugin: Plugin) =>
   }
 
   .sunrise-entry :global(svg) {
-    width: 1.25rem;
-    height: 1.25rem;
+    width: round(1.15rem, 2px);
+    height: round(1.15rem, 2px);
   }
 
   .pane {
@@ -289,8 +298,9 @@ const authorsLine = (plugin: Plugin) =>
 
   .search :global(svg) {
     position: absolute;
-    top: 0.75rem;
+    inset-block: 0;
     left: 0.75rem;
+    margin-block: auto;
     color: var(--d-text-subtle);
     pointer-events: none;
   }
@@ -303,6 +313,8 @@ const authorsLine = (plugin: Plugin) =>
     border: 1px solid var(--d-strong);
     border-radius: 0.5rem;
     background: #151518;
+    font-size: var(--size-window-field);
+    line-height: normal;
   }
 
   .search input {
@@ -370,10 +382,13 @@ const authorsLine = (plugin: Plugin) =>
   }
 
   .badge {
-    padding: 0.1rem 0.5rem;
+    align-content: center;
+    min-height: round(1.42rem, 1px);
+    padding-inline: 0.5rem;
     border-radius: 0.5rem;
     background: var(--d-normal);
-    font-size: 0.8125rem;
+    font-size: var(--size-label-8);
+    text-box: trim-both cap alphabetic;
   }
 
   .card-footer {

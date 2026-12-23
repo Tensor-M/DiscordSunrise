@@ -13,9 +13,10 @@
   --code-token-link: #a9d8f5;
 
   overflow-x: auto;
-  padding: 1.25rem 1.5rem;
+  padding: calc(1.25rem + var(--trimmed-space)) 1.5rem;
   border-radius: 1rem;
-  font: 400 0.9rem/1.65 var(--font-code);
+  font: 400 0.9rem/round(1.65em, 1px) var(--font-code);
+  text-box: trim-both cap alphabetic;
   tab-size: 2;
   scrollbar-color: #6d6788 transparent;
 }

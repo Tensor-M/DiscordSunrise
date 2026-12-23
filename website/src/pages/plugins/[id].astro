@@ -48,8 +48,8 @@ const { plugin } = Astro.props;
           {plugin.authors.length > 0 && <div><dt>Made by</dt><dd>{plugin.authors.join(", ")}</dd></div>}
         </dl>
         <p class="links">
-          <a href={repositoryFile(plugin.sourcePath)}>Read its code <Icon name="external" size={1} /></a>
-          {plugin.discordServer && <a href={plugin.discordServer}>Discord server <Icon name="external" size={1} /></a>}
+          <a href={repositoryFile(plugin.sourcePath)}><span>Read its code</span> <Icon name="external" size={1} /></a>
+          {plugin.discordServer && <a href={plugin.discordServer}><span>Discord server</span> <Icon name="external" size={1} /></a>}
         </p>
       </section>
     </aside>
@@ -112,6 +112,10 @@ const { plugin } = Astro.props;
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
+  }
+
+  .links span {
+    text-box: trim-both cap alphabetic;
   }
 
   @media (max-width: 60rem) {

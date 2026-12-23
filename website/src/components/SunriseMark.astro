@@ -7,7 +7,7 @@ interface Props {
 const { size = 2 } = Astro.props;
 ---
 
-<svg style={`width:${size}rem;height:${size}rem`} viewBox="0 0 24 24" fill="url(#sunrise-mark)" aria-hidden="true">
+<svg style={`width:round(${size}rem,1px);height:round(${size}rem,1px)`} viewBox="1 0.375 22 22" fill="url(#sunrise-mark)" aria-hidden="true">
   <defs>
     <linearGradient id="sunrise-mark" x1="12" y1="1.95" x2="12" y2="20.8" gradientUnits="userSpaceOnUse">
       <stop stop-color="#ffd466"></stop>

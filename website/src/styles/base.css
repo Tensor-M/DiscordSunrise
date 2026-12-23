@@ -138,10 +138,14 @@ svg {
   z-index: 10;
   top: 0.75rem;
   left: 0.75rem;
-  padding: 0.5rem 1rem;
+  align-content: center;
+  height: round(2.6rem, 1px);
+  padding-inline: 1rem;
   border-radius: 999px;
   background: var(--sun);
   color: var(--night);
+  font-size: var(--size-label-11);
+  text-box: trim-both cap alphabetic;
   translate: 0 -200%;
 }
 

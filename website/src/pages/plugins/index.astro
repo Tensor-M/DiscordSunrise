@@ -13,7 +13,7 @@ import Page from "../../layouts/Page.astro";
   <div class="page-width content" id="plugin-list">
     <form role="search">
       <label class="search">
-        <Icon name="search" size={1.375} />
+        <Icon name="search" size={1.35} />
         <span class="visually-hidden">Search plugins</span>
         <input type="search" name="q" placeholder="Search plugins" autocomplete="off" />
       </label>
@@ -101,19 +101,21 @@ import Page from "../../layouts/Page.astro";
 
   .search :global(svg) {
     position: absolute;
-    top: 1rem;
+    inset-block: 0;
     left: 1.25rem;
+    margin-block: auto;
     pointer-events: none;
   }
 
   .search input {
     width: 100%;
-    height: 3.375rem;
+    height: round(3.375rem, 1px);
     padding: 0 1.25rem 0 3.25rem;
     border: 2px solid var(--text);
     border-radius: 999px;
     background: transparent;
-    font-size: 1.125rem;
+    font-size: 1.13rem;
+    line-height: normal;
   }
 
   .search input::placeholder {
