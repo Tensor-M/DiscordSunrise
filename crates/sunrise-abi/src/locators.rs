@@ -140,6 +140,10 @@ pub const RVA_ACCOUNTS: &str = "accounts";
 pub const RVA_FIRST_ACCOUNT: &str = "first_account";
 pub const RVA_ACCOUNT_GENERATION: &str = "account_generation";
 pub const RVA_SHARE_ACTIVITY: &str = "share_activity";
+pub const RVA_SHARES_ACTIVITY: &str = "shares_activity";
+pub const RVA_USER_SETTINGS_READ: &str = "user_settings_read";
+pub const RVA_USER_SETTINGS_DROP: &str = "user_settings_drop";
+pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -169,6 +173,7 @@ pub const OFF_MESSAGE_TYPE: &str = "message_type";
 pub const OFF_ACCOUNT_COUNT: &str = "account_count";
 pub const OFF_ACCOUNT_CLIENT: &str = "account_client";
 pub const OFF_ACCOUNT_ID: &str = "account_id";
+pub const OFF_USER_SETTINGS: &str = "user_settings";
 pub const OFF_TOAST_KIND: &str = "toast_kind";
 pub const OFF_TOAST_ID: &str = "toast_id";
 pub const OFF_CLICKABLE_SIZE: &str = "clickable_size";
@@ -299,6 +304,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_FIRST_ACCOUNT,
     RVA_ACCOUNT_GENERATION,
     RVA_SHARE_ACTIVITY,
+    RVA_SHARES_ACTIVITY,
+    RVA_USER_SETTINGS_READ,
+    RVA_USER_SETTINGS_DROP,
+    RVA_SET_USER_SETTING,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
@@ -342,6 +351,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_ACCOUNT_COUNT,
     OFF_ACCOUNT_CLIENT,
     OFF_ACCOUNT_ID,
+    OFF_USER_SETTINGS,
     OFF_TOAST_KIND,
     OFF_TOAST_ID,
     OFF_CLICKABLE_SIZE,

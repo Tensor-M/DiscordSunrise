@@ -42,6 +42,8 @@ pub enum UiJob {
     OverlayEvents,
     /// Tells the plugins about a request that an endpoint rule dropped.
     DroppedRequest(RestRequest),
+    /// Whether others see the activity now.
+    ShowsActivity(Option<bool>),
     RefreshSnapshot,
 }
 

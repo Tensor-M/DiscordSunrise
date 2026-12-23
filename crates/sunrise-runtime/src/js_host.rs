@@ -1517,6 +1517,11 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         if (ps && typeof ps.onSettingChange === "function") { ps.onSettingChange(a, parsedVal); }
         return null;
     }
+    if (tag === "shows_activity") {
+        var la = globalThis.__sunrise_activity_listeners;
+        for (var id in la) la[id](JSON.parse(a));
+        return null;
+    }
     return null;
 };
 "#;

@@ -65,6 +65,9 @@ use sunrise_gpui::settings_nav::{
     settings_sidebar_hook_target, settings_sidebar_splice_count,
 };
 use sunrise_gpui::chat_reply::{edit_last_hook_target, install_edit_last_orig_ptr};
+use sunrise_gpui::share_activity::{
+    gateway_event_handled, install_set_user_setting_orig_ptr, set_user_setting_hook_target,
+};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
     command_by_id_hook_target, command_list_hook_target, install_chat_enter_orig_ptr,
@@ -353,6 +356,10 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
         self.session.process_gateway_event(event).0
     }
+
+    fn handled(&self, name: &str) {
+        gateway_event_handled(name);
+    }
 }
 
 pub struct ActiveHooksBundle {
@@ -373,6 +380,7 @@ pub struct ActiveHooksBundle {
     pub chat_command_detours: Vec<InlineDetour>,
     pub command_list_detour: Option<InlineDetour>,
     pub edit_last_detour: Option<InlineDetour>,
+    pub set_user_setting_detour: Option<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
@@ -409,6 +417,7 @@ impl Default for ActiveHooksBundle {
             chat_command_detours: Vec::new(),
             command_list_detour: None,
             edit_last_detour: None,
+            set_user_setting_detour: None,
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
@@ -1200,6 +1209,23 @@ impl ActiveHooksBundle {
                     |tramp| install_edit_last_orig_ptr(tramp as *mut c_void),
                 )
             });
+        }
+
+        if caps.contains(SunriseCaps::SHOW_ACTIVITY)
+            && !is_hook_quarantined(quarantined, "set_user_setting")
+        {
+            self.set_user_setting_detour =
+                locators.rva(sunrise_abi::RVA_SET_USER_SETTING).and_then(|rva| {
+                    install_tracked_detour(
+                        module_base,
+                        rva,
+                        set_user_setting_hook_target() as usize,
+                        61,
+                        "set_user_setting",
+                        boot_state,
+                        |tramp| install_set_user_setting_orig_ptr(tramp as *mut c_void),
+                    )
+                });
         }
 
         if caps.contains(SunriseCaps::TITLE_BAR_UPDATE)

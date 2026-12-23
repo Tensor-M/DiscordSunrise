@@ -68,8 +68,8 @@ fn locator_table_and_style_map_validation() {
     ]));
 
     assert_eq!(LOCATOR_SCHEMA_VERSION, 17);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 116);
-    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 46);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 120);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 47);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {

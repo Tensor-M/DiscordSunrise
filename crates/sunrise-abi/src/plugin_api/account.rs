@@ -14,4 +14,9 @@ pub trait AccountActions: Send + Sync {
             "this cannot be changed in this version of Discord".to_owned(),
         ))
     }
+
+    /// Whether "Share my activity" is on. None while it is not known.
+    fn shows_activity(&self) -> Option<bool> {
+        None
+    }
 }

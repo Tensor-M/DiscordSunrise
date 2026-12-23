@@ -64,6 +64,7 @@ struct TestBridge {
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
+    shows_activity: Mutex<Option<bool>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -97,6 +98,7 @@ impl Default for TestBridge {
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
             account_actions: Mutex::new(Vec::new()),
+            shows_activity: Mutex::new(None),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -507,6 +509,10 @@ impl sunrise_abi::AccountActions for TestBridge {
         self.account_actions.lock().push(action);
         Ok(())
     }
+
+    fn shows_activity(&self) -> Option<bool> {
+        *self.shows_activity.lock()
+    }
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {}
@@ -601,6 +607,10 @@ export default {
             }
         };
         change("start", true);
+        const account = ctx.host.account;
+        const save = (state) => ctx.storage.set("state", `${account.getShowActivity()} ${state}`);
+        const listener = account.onShowActivityChange(save);
+        ctx.slots.onEvent(2, () => account.offShowActivityChange(listener));
         ctx.slots.onEvent(1, () => {
             change("first", false);
             change("second", true);
@@ -661,9 +671,43 @@ fn an_account_action_needs_a_click_of_its_own() {
 }
 
 #[test]
+fn plugins_hear_whether_the_activity_is_shown() {
+    let (runtime, bridge) = load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    let tell = |state: Option<bool>| {
+        *bridge.shows_activity.lock() = state;
+        runtime.js_host().notify_shows_activity(state);
+        let kv = bridge.kv.lock();
+        kv.get(&("account-js".to_owned(), "state".to_owned())).cloned().unwrap_or_default()
+    };
+    assert_eq!(tell(Some(true)), "true true");
+    assert_eq!(tell(Some(false)), "false false");
+    assert_eq!(tell(None).split(' ').next_back(), Some("null"));
+    runtime.dispatch_ui_event("account-js", 2, UiEvent::Click).expect("click");
+    assert_eq!(tell(Some(true)).split(' ').next_back(), Some("null"));
+}
+
+#[test]
 fn an_account_action_needs_the_permission() {
-    let (runtime, bridge) = load_account_plugin(&["storage:kv", "ui:slots", "gateway:listen"]);
-    runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("account-js", &["storage:kv"]).expect("broker");
+    let manifest = manifest("account-js", true, broker.permissions());
+    let calls = ["setShowActivity(true)", "getShowActivity()", "onShowActivityChange(() => {})"];
+    let tries = calls.map(|call| {
+        format!("try {{ ctx.host.account.{call}; }} catch (error) {{ errors.push(String(error)); }}")
+    });
+    let source = format!(
+        "export default {{ start(ctx) {{ const errors = []; {} ctx.storage.set('errors', errors.join('|')); }} }};",
+        tries.join(" ")
+    );
+    runtime
+        .load_js_plugin_with_broker(manifest, broker, &source, "account.js")
+        .expect("load account plugin");
+    let kv = bridge.kv.lock();
+    let errors = &kv[&("account-js".to_owned(), "errors".to_owned())];
+    for name in ["setShowActivity", "getShowActivity", "onShowActivityChange"] {
+        assert!(errors.contains(&format!("account.{name}")), "{errors}");
+    }
+    assert!(!errors.contains("once for each click"), "{errors}");
     assert!(bridge.account_actions.lock().is_empty());
 }
 

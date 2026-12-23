@@ -70,10 +70,10 @@ type FnClickablePushChild =
 struct Clickable([u8; MAX_CLICKABLE_SIZE]);
 
 #[repr(C)]
-struct SourceLocation {
-    file: &'static str,
-    line: u32,
-    column: u32,
+pub(crate) struct SourceLocation {
+    pub file: &'static str,
+    pub line: u32,
+    pub column: u32,
 }
 
 #[repr(C)]
