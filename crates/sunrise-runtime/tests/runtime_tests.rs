@@ -67,6 +67,7 @@ struct TestBridge {
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     media_watches: Mutex<Vec<u32>>,
     media_commands: Mutex<Vec<MediaCommand>>,
+    media_heard: Mutex<Vec<u32>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
     replays: Mutex<Vec<sunrise_abi::SyntheticReplayRequest>>,
@@ -102,6 +103,7 @@ impl Default for TestBridge {
             account_actions: Mutex::new(Vec::new()),
             media_watches: Mutex::new(Vec::new()),
             media_commands: Mutex::new(Vec::new()),
+            media_heard: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             replays: Mutex::new(Vec::new()),
@@ -528,6 +530,10 @@ impl sunrise_abi::MediaControl for TestBridge {
         self.media_watches.lock().retain(|known| *known != watch);
     }
 
+    fn media_heard(&self, watch: u32) {
+        self.media_heard.lock().push(watch);
+    }
+
     fn media_state(&self, _app: MediaApp) -> Option<MediaState> {
         Some(MediaState {
             title: "Test Song".to_owned(),
@@ -716,8 +722,11 @@ export default {
         attempt("other", () => ctx.media.current("chrome"));
         attempt("seekWithoutTime", () => ctx.media.control("spotify", "seek"));
         attempt("first", () => {
-            const tell = () => save("news", JSON.parse(ctx.media.current("spotify")));
-            return ctx.media.watch("spotify", tell);
+            const id = ctx.media.watch("spotify", () => {
+                save("news", JSON.parse(ctx.media.current("spotify")));
+                ctx.media.heard(id);
+            });
+            return id;
         });
         attempt("second", () => ctx.media.watch("spotify", () => save("wrong", true)));
         ctx.slots.onEvent(1, () => ctx.media.unwatch(JSON.parse(ctx.storage.get("second"))));
@@ -767,6 +776,7 @@ fn plugins_follow_and_control_a_known_player() {
     assert_eq!(saved("news")["title"], "Test Song");
     assert_eq!(saved("news")["repeat"], "one");
     assert!(saved("wrong").is_null());
+    assert_eq!(*bridge.media_heard.lock(), watches[..1]);
 
     runtime.dispatch_ui_event("media-js", 1, UiEvent::Click).expect("click");
     assert_eq!(*bridge.media_watches.lock(), watches[..1]);

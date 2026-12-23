@@ -11,7 +11,7 @@
 
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
     LocatorTable, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_INVALIDATOR_DIRTY,
@@ -30,6 +30,8 @@ const MAX_WINDOWS: usize = 256;
 const MAX_VIEW_STACK: usize = 4096;
 const MAX_CONTENT_MASKS: usize = 4096;
 const MAX_VIEWS_PER_SURFACE: usize = 32;
+/// Long enough for the first redraw to be over.
+const SECOND_REDRAW: Duration = Duration::from_millis(50);
 /// How long to wait if Discord is busy when a view is due.
 const WAKE_RETRY: Duration = Duration::from_millis(50);
 /// A wake-up this late got lost, for example with the window that was to run it.
@@ -68,6 +70,7 @@ pub(crate) struct HostView {
 static SURFACE_VIEWS: Mutex<[Vec<HostView>; SURFACE_COUNT]> =
     Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
+static SECOND_REDRAW_IS_PLANNED: AtomicBool = AtomicBool::new(false);
 /// Views to re-render later, each at most once.
 static WAKE_UPS: Mutex<Vec<(HostView, Instant)>> = Mutex::new(Vec::new());
 
@@ -479,6 +482,25 @@ pub fn record_surface_view(surface: RedrawSurface, window: *mut c_void) {
         views.remove(0);
     }
     views.push(view);
+}
+
+/// Re-renders everything now and once more after that. Discord makes room for the panel at the
+/// bottom left with the height that the panel had in the last frame.
+pub fn redraw_with_new_sizes() {
+    crate::settings_shell::invalidate_phoenix_window();
+    let Some(hwnd) = crate::wndproc::subclassed_hwnd() else {
+        return;
+    };
+    if SECOND_REDRAW_IS_PLANNED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let is_planned = crate::wndproc::post_ui_thread_task_after(hwnd, SECOND_REDRAW, |_| {
+        SECOND_REDRAW_IS_PLANNED.store(false, Ordering::Release);
+        crate::settings_shell::invalidate_phoenix_window();
+    });
+    if !is_planned {
+        SECOND_REDRAW_IS_PLANNED.store(false, Ordering::Release);
+    }
 }
 
 pub fn forget_surface_views(surface: RedrawSurface) {

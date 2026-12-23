@@ -12,6 +12,10 @@ impl MediaControl for SunriseHostBridge {
         media::unwatch(watch);
     }
 
+    fn media_heard(&self, watch: u32) {
+        media::heard(watch);
+    }
+
     fn media_state(&self, app: MediaApp) -> Option<MediaState> {
         media::state(app)
     }

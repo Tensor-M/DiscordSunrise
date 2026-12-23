@@ -24,6 +24,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Players may share the cover later than the title.
 const COVER_CHECKS: [Duration; 2] = [Duration::from_millis(1000), Duration::from_millis(3000)];
 
+const TELL_AGAIN: Duration = Duration::from_secs(1);
+const MAX_TIMES_TOLD: u8 = 4;
+
 /// Names of an app in Windows: as a player and as a program.
 struct AppNames {
     /// In lower case. A name that ends with a star is the start of one.
@@ -69,6 +72,34 @@ struct Watch {
     app: MediaApp,
     plugin_id: String,
     id: u32,
+    news: News,
+}
+
+/// Whether the plugin knows what changed last. It can miss that while it is still loading, or if
+/// its code is stopped because the PC is busy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct News {
+    times_left: u8,
+    told_at: Option<Instant>,
+}
+
+impl News {
+    fn fresh() -> Self {
+        Self {
+            times_left: MAX_TIMES_TOLD,
+            told_at: None,
+        }
+    }
+
+    fn is_due(&mut self, now: Instant) -> bool {
+        let is_waiting = self.told_at.is_some_and(|at| now < at + TELL_AGAIN);
+        if self.times_left == 0 || is_waiting {
+            return false;
+        }
+        self.times_left -= 1;
+        self.told_at = Some(now);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -106,6 +137,7 @@ pub(crate) fn watch(app: MediaApp, plugin_id: &str, id: u32) -> std::io::Result<
         app,
         plugin_id: plugin_id.to_owned(),
         id,
+        news: News::default(),
     });
     send(&hub, Wake::Players);
     Ok(())
@@ -119,6 +151,13 @@ pub(crate) fn unwatch(id: u32) {
         hub.worker = None;
         hub.states.clear();
         hub.generation += 1;
+    }
+}
+
+pub(crate) fn heard(id: u32) {
+    let mut hub = HUB.lock();
+    if let Some(watch) = hub.watches.iter_mut().find(|watch| watch.id == id) {
+        watch.news = News::default();
     }
 }
 
@@ -138,27 +177,34 @@ fn send(hub: &Hub, wake: Wake) {
     }
 }
 
-/// False if this worker is no longer needed.
-fn publish(generation: u64, app: MediaApp, state: Option<&MediaState>, tell_plugins: bool) -> bool {
-    let listeners: Vec<(String, u32)> = {
+/// Returns whether a plugin may have to be told again.
+fn publish(generation: u64, app: MediaApp, state: Option<&MediaState>, is_news: bool) -> bool {
+    let now = Instant::now();
+    let (listeners, is_unheard) = {
         let mut hub = HUB.lock();
         if hub.generation != generation {
             return false;
         }
         hub.states.retain(|(known, _)| *known != app);
         hub.states.extend(state.map(|state| (app, state.clone())));
-        hub.watches
-            .iter()
-            .filter(|watch| tell_plugins && watch.app == app)
-            .map(|watch| (watch.plugin_id.clone(), watch.id))
-            .collect()
+        let mut listeners = Vec::new();
+        for watch in hub.watches.iter_mut().filter(|watch| watch.app == app) {
+            if is_news {
+                watch.news = News::fresh();
+            }
+            if watch.news.is_due(now) {
+                listeners.push((watch.plugin_id.clone(), watch.id));
+            }
+        }
+        let is_unheard = hub.watches.iter().any(|watch| watch.news.times_left > 0);
+        (listeners, is_unheard)
     };
     for (plugin_id, watch) in listeners {
         // Not a click, because plugins may do things with the account while they handle one.
         let news = UiEvent::Input(String::new());
         emit_owned_ui_event(Some(&plugin_id), watch, None, None, news);
     }
-    true
+    is_unheard
 }
 
 /// What is known about one app.
@@ -198,7 +244,8 @@ impl Followed {
             state
         });
         let step = self.display.update(state, is_open, now, sunrise_gpui::ui_kit::unix_ms());
-        publish(generation, self.app, self.display.shown(), step == Step::Changed);
+        let is_news = step == Step::Changed;
+        let is_unheard = publish(generation, self.app, self.display.shown(), is_news);
         let wait = match step {
             Step::Wait(wait) => Some(wait),
             Step::Same | Step::Changed => None,
@@ -206,6 +253,7 @@ impl Followed {
         let until_cover = self.cover_checks.iter().min();
         [
             wait,
+            is_unheard.then_some(TELL_AGAIN),
             until_cover.map(|at| at.saturating_duration_since(now)),
             self.display.command_time_left(now).filter(|left| !left.is_zero()),
         ]
@@ -368,6 +416,21 @@ mod tests {
         for id in ["Chrome", "msedge.exe", "NotSpotify.exe", "spotify.exe.other", ""] {
             assert!(!SPOTIFY.is_session(id), "{id}");
         }
+    }
+
+    #[test]
+    fn news_come_again_until_they_are_heard() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut news = News::default();
+        assert!(!news.is_due(start), "nothing happened yet");
+        news = News::fresh();
+        assert!(news.is_due(start));
+        assert!(!news.is_due(after(999)));
+        assert!(news.is_due(after(1_000)));
+        assert!(news.is_due(after(2_000)));
+        assert!(news.is_due(after(3_000)));
+        assert!(!news.is_due(after(9_000)), "it does not go on forever");
     }
 
     #[test]

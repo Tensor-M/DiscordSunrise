@@ -22,8 +22,21 @@ impl Watches {
         })
     }
 
-    fn start<'js>(&self, ctx: &Ctx<'js>, app: MediaApp, run: Function<'js>) -> rquickjs::Result<u32> {
+    /// Without `run`, nobody is told of the news.
+    fn start<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        app: MediaApp,
+        run: Option<Function<'js>>,
+    ) -> rquickjs::Result<u32> {
         let watch = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
+        let run = match run {
+            Some(run) => run,
+            None => {
+                let bridge = self.state.bridge.clone();
+                Function::new(ctx.clone(), move || bridge.media_heard(watch))?
+            }
+        };
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
         handlers.set(watch.to_string(), run)?;
         self.state
@@ -39,8 +52,7 @@ impl Watches {
         if self.started.lock().iter().any(|(known, _)| *known == app) {
             return Ok(());
         }
-        let nothing = Function::new(ctx.clone(), || {})?;
-        self.start(ctx, app, nothing).map(|_| ())
+        self.start(ctx, app, None).map(|_| ())
     }
 
     fn stop(&self, ctx: &Ctx<'_>, watch: u32) -> rquickjs::Result<()> {
@@ -101,7 +113,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     let all = watches.clone();
     let watch = Function::new(ctx.clone(), move |ctx: Ctx<'js>, app: String, run: Function<'js>| {
         let app = all.app(&ctx, &app, "onChange")?;
-        all.start(&ctx, app, run)
+        all.start(&ctx, app, Some(run))
     })
     .map_err(make_err)?;
     media.set("watch", watch).map_err(make_err)?;
@@ -113,6 +125,13 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     })
     .map_err(make_err)?;
     media.set("unwatch", unwatch).map_err(make_err)?;
+
+    let all = watches.clone();
+    let heard = Function::new(ctx.clone(), move |watch: u32| {
+        all.state.bridge.media_heard(watch);
+    })
+    .map_err(make_err)?;
+    media.set("heard", heard).map_err(make_err)?;
 
     let all = watches;
     let control = Function::new(

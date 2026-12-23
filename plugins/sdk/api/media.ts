@@ -45,7 +45,9 @@ export interface MediaClient {
 
 export interface RawMedia {
   current(app: string): string | null | undefined;
+  /** `run` has to end with `heard`, or it runs again. */
   watch(app: string, run: () => void): number;
+  heard(id: number): void;
   unwatch(id: number): void;
   control(app: string, command: string, value?: number): void;
 }
@@ -61,7 +63,10 @@ export function createMedia(raw: () => RawMedia): MediaClient {
   return {
     current,
     onChange(app, run) {
-      const id = raw().watch(app, () => run(current(app)));
+      const id = raw().watch(app, () => {
+        run(current(app));
+        raw().heard(id);
+      });
       return () => raw().unwatch(id);
     },
     play: control("play"),

@@ -26,17 +26,16 @@ pub(super) fn program_of(process: u32) -> Option<String> {
     Some(path.rsplit('\\').next()?.to_owned())
 }
 
-/// Brings the program to the front. If it has no window, `link` starts it or gets it out of the
-/// notification area.
+/// Brings the program to the front. Windows allows that because the user has just clicked in
+/// Discord. If the program has no window, `link` starts it or gets it out of the notification area.
 pub(super) fn open(program: &str, link: &str) {
     unsafe {
         if let Some(window) = main_window(program) {
             if IsIconic(window).as_bool() {
                 let _ = ShowWindow(window, SW_RESTORE);
             }
-            if SetForegroundWindow(window).as_bool() {
-                return;
-            }
+            let _ = SetForegroundWindow(window);
+            return;
         }
         let link = HSTRING::from(link);
         ShellExecuteW(None, w!("open"), &link, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);

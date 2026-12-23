@@ -90,12 +90,15 @@ pub enum MediaCommand {
 /// The song that is playing on this PC, and its controls.
 pub trait MediaControl: Send + Sync {
     /// Follows `app` until `unwatch_media` is called with the same `watch`, which no other plugin
-    /// uses. The plugin's handler of that number runs when something has changed.
+    /// uses. The plugin's handler of that number runs when something has changed, and again if
+    /// `media_heard` does not follow.
     fn watch_media(&self, _app: MediaApp, _plugin_id: &str, _watch: u32) -> Result<(), BridgeError> {
         Err(unavailable())
     }
 
     fn unwatch_media(&self, _watch: u32) {}
+
+    fn media_heard(&self, _watch: u32) {}
 
     /// None if the player is closed, plays nothing or is not watched.
     fn media_state(&self, _app: MediaApp) -> Option<MediaState> {
