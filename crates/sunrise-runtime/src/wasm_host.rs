@@ -1603,6 +1603,7 @@ fn convert_wit_style(s: sunrise::plugin::types::StyleProps) -> StyleProps {
         max_width: s.max_width,
         max_height: s.max_height,
         overflow: s.overflow,
+        show_on_hover: None,
         cursor: s.cursor,
         hover: None,
         focus: None,

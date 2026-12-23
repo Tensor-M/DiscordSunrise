@@ -13,7 +13,7 @@ use sunrise_abi::{
 };
 
 use super::{
-    InputView, RetainedNode, SEEK_BAR_HEIGHT, SLIDER_THUMB_INSET, SwitchStyleMode, UiContent,
+    InputView, RetainedNode, SLIDER_THUMB_INSET, SwitchStyleMode, THIN_SLIDER_HEIGHT, UiContent,
     UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
@@ -22,7 +22,7 @@ use crate::animations::{
 };
 use crate::error::GpuiError;
 use crate::interaction::{
-    InteractiveTargetSpec, PaintLayer, hovered_element_id, mark_pointer_sensitive, pressed_look,
+    InteractiveTargetSpec, PaintLayer, dragged_slider_id, hovered_element_id, mark_pointer_sensitive, pressed_look,
     register_interactive_target, set_clip_container, set_disabled, set_inert,
 };
 use crate::seams::{StyleRefinementPatcher, srgba_to_hsla};
@@ -86,6 +86,7 @@ pub fn resolve_node_tree(
         native,
         reduced_motion: is_reduced_motion_enabled(),
         hovered: hovered_element_id(),
+        dragged: dragged_slider_id(),
         pressed,
         is_press_over,
     };
@@ -99,6 +100,8 @@ struct Scope {
     disabled: bool,
     /// Something further out changes its look when the pointer is on this element.
     inside_hover_style: bool,
+    /// Whether the pointer is over the closest element around it with a hover style.
+    is_under_pointer: bool,
     text_color: Option<Rgba>,
     /// The closest element around it that crops what does not fit.
     clip: Option<Rc<str>>,
@@ -118,6 +121,7 @@ struct Resolver<'a> {
     native: SunriseCaps,
     reduced_motion: bool,
     hovered: Option<String>,
+    dragged: Option<String>,
     pressed: Option<String>,
     /// The pressed one has been let go of and only still looks pressed.
     is_press_over: bool,
@@ -131,9 +135,17 @@ impl Resolver<'_> {
             inside_hover_style: outer.inside_hover_style
                 || node.style.hover.is_some()
                 || node.style.pressed.is_some(),
+            is_under_pointer: outer.is_under_pointer,
             text_color: outer.text_color,
             clip: outer.clip.clone(),
         };
+        if node.style.hover.is_some() {
+            // A drag goes on when the pointer leaves the element.
+            scope.is_under_pointer = [&self.hovered, &self.dragged]
+                .into_iter()
+                .flatten()
+                .any(|id| node.contains_id(id));
+        }
         self.register(&node, &scope);
         if crops_children(&node) {
             scope.clip = Some(node.id.as_str().into());
@@ -192,12 +204,12 @@ impl Resolver<'_> {
                 color,
             } => self.build_progress(&mut node, ratio, indeterminate, width, height, color),
             UiContent::Spinner { size, color } => self.build_spinner(&mut node, size, color),
-            UiContent::SeekBar {
+            UiContent::ThinSlider {
                 ratio,
                 label,
                 height,
                 color,
-            } => self.build_seek_bar(&mut node, ratio, label, height, color, pointer),
+            } => self.build_thin_slider(&mut node, ratio, label, height, color, pointer),
             other => node.content = other,
         }
 
@@ -219,6 +231,7 @@ impl Resolver<'_> {
         }
         node.children = std::mem::take(&mut node.children)
             .into_iter()
+            .filter(|child| child.show_on_hover.is_none_or(|on| on == scope.is_under_pointer))
             .map(|child| self.resolve(child, scope.clone()))
             .collect();
         node
@@ -268,7 +281,7 @@ impl Resolver<'_> {
                 | UiContent::ManaCheckbox { .. }
                 | UiContent::ManaRadio { .. }
                 | UiContent::ManaSlider { .. }
-                | UiContent::SeekBar { .. }
+                | UiContent::ThinSlider { .. }
         );
         if scope.inside_hover_style || is_control {
             mark_pointer_sensitive(&node.id);
@@ -284,7 +297,7 @@ impl Resolver<'_> {
                     | UiContent::ManaCheckbox { .. }
                     | UiContent::ManaRadio { .. }
                     | UiContent::ManaSlider { .. }
-                    | UiContent::SeekBar { .. }
+                    | UiContent::ThinSlider { .. }
             );
         if !reacts || scope.disabled {
             return Pointer::default();
@@ -614,7 +627,7 @@ impl Resolver<'_> {
         node.children = vec![rail, slider_thumb(SLIDER_HEIGHT, thumb_d, ratio, bubble)];
     }
 
-    fn build_seek_bar(
+    fn build_thin_slider(
         &self,
         node: &mut RetainedNode,
         ratio: f32,
@@ -631,7 +644,7 @@ impl Resolver<'_> {
             SLIDER_GROW_TIMING,
         );
         let rail = slider_rail(
-            (SEEK_BAR_HEIGHT, height),
+            (THIN_SLIDER_HEIGHT, height),
             ratio,
             mana("progressbar_track_background"),
             color.unwrap_or_else(|| mana("progressbar_indicator_background")),
@@ -640,9 +653,9 @@ impl Resolver<'_> {
         node.style.taffy.position = Some(PositionValue::Relative);
         node.children = vec![rail];
         if grow > 0.0 {
-            let thumb_d = SEEK_BAR_HEIGHT * grow;
+            let thumb_d = THIN_SLIDER_HEIGHT * grow;
             node.children
-                .push(slider_thumb(SEEK_BAR_HEIGHT, thumb_d, ratio, bubble));
+                .push(slider_thumb(THIN_SLIDER_HEIGHT, thumb_d, ratio, bubble));
         }
     }
 

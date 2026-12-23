@@ -187,6 +187,7 @@ pub struct StyleProps {
     pub max_width: Option<f32>,
     #[serde(default)]
     pub max_height: Option<f32>,
+    /// `hidden`, `scroll`, `clip`, `visible`, or `ellipsis` for a text that stays on one line.
     #[serde(default)]
     pub overflow: Option<String>,
     #[serde(default)]
@@ -195,6 +196,10 @@ pub struct StyleProps {
     pub hover: Option<Box<StyleProps>>,
     #[serde(default)]
     pub focus: Option<Box<StyleProps>>,
+    /// Only there while the pointer is over the closest element around it that has a `hover`
+    /// style, or with `false` only while it is not.
+    #[serde(default)]
+    pub show_on_hover: Option<bool>,
     #[serde(default)]
     pub motion: Option<MotionPreset>,
 }

@@ -135,6 +135,7 @@ export interface StyleProps {
   max_height?: number;
   overflow?: string;
   cursor?: string;
+  show_on_hover?: boolean;
   hover?: StyleProps;
   focus?: StyleProps;
   motion?: MotionPreset;
