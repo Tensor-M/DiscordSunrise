@@ -21,7 +21,8 @@ use sunrise_abi::{
     OFF_TOAST_KIND, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
-    RVA_CHAT_PLAN_DROP, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_TOAST_NEW,
+    RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP, RVA_CHAT_SHOW_WRONG_OPTION,
+    RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_TOAST_NEW,
     RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
@@ -951,6 +952,15 @@ pub fn resolve_binary_with_report(
                 (RVA_APP_ENTITY, chat.entity),
             ] {
                 table.rvas.insert(key.to_owned(), rva as u64);
+            }
+            if let Some(options) = chat.options {
+                for (key, rva) in [
+                    (RVA_CHAT_OPTIONS, options.read),
+                    (RVA_CHAT_SHOW_WRONG_OPTION, options.show_wrong),
+                    (RVA_CHAT_OPTIONS_DROP, options.drop),
+                ] {
+                    table.rvas.insert(key.to_owned(), rva as u64);
+                }
             }
             for (key, off) in [
                 (OFF_APP_ENTITIES, chat.entities_off),

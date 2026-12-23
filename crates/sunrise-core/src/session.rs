@@ -95,6 +95,12 @@ impl CommandHost for SessionCommands {
             .is_some_and(|session| session.runtime.find_command(text).is_some())
     }
 
+    fn is_complete(&self, text: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|session| session.runtime.is_command_complete(text))
+    }
+
     fn run(&self, command: TypedCommand) {
         if let Some(session) = self.0.upgrade() {
             session.queue_ui_job(UiJob::RunCommand(command));

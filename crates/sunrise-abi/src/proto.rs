@@ -121,15 +121,31 @@ pub enum CommandOptionType {
     Number,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandChoiceValue {
+    Integer(i64),
+    Number(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    pub name: String,
+    pub value: CommandChoiceValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandOption {
     pub name: String,
     pub description: String,
     pub option_type: CommandOptionType,
     pub required: bool,
+    #[serde(default)]
+    pub choices: Vec<CommandChoice>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandDef {
     pub plugin_id: String,
     pub name: String,

@@ -1,4 +1,4 @@
-package sunrise:plugin@0.2.0;
+package sunrise:plugin@0.3.0;
 
 interface types {
     type snowflake = u64;
@@ -470,11 +470,23 @@ interface types {
         deleted: bool,
     }
 
+    variant command-choice-value {
+        text(string),
+        integer(s64),
+        number(f64),
+    }
+
+    record command-choice {
+        name: string,
+        value: command-choice-value,
+    }
+
     record command-option {
         name: string,
         description: string,
         option-type: string,
         required: bool,
+        choices: list<command-choice>,
     }
 
     record command-def {
