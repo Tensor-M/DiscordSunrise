@@ -1765,8 +1765,6 @@ fn funcs_for_tag(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>, tag: u16)
     v
 }
 
-/// Like `funcs_for_tag`, but only where the text has the length of the anchor, so not where it is
-/// the start of a longer one.
 fn funcs_for_whole_text(
     pe: &PeImage,
     xrefs: &FxHashMap<u16, Vec<RdataXref>>,

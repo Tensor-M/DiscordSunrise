@@ -79,7 +79,6 @@ pub struct DiagnosticsSnapshot {
     pub allocator_live_bytes: i64,
     pub build_version: String,
     pub telemetry_shield_enabled: bool,
-    /// What Discord still sends, because this version of it does that in a place we don't know.
     pub unblocked_analytics: Vec<&'static str>,
     pub blocked_telemetry_requests: u64,
     pub blocked_crash_reports: u64,
