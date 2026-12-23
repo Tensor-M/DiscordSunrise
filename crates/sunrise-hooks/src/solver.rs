@@ -26,7 +26,7 @@ use sunrise_abi::{
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP, RVA_CHAT_SHOW_WRONG_OPTION,
-    RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_TOAST_NEW,
+    RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID, RVA_COMMAND_FROM_ROW, RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_TOAST_NEW,
     RVA_TOAST_SHOW_FOR, RVA_TYPED_COMMAND,
     OFF_CLICKABLE_NO_DRAG, OFF_CLICKABLE_ON_CLICK, OFF_CLICKABLE_SIZE, OFF_TITLE_BAR_UPDATE_ICON,
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
@@ -59,6 +59,7 @@ use sunrise_abi::{
 
 use crate::chat_commands::{
     find_command_table, solve_chat_submit, solve_command_list, solve_command_lookup,
+    solve_command_selected_event,
 };
 use crate::chat_reply::solve_chat_reply;
 use crate::error::HooksError;
@@ -947,6 +948,9 @@ pub fn resolve_binary_with_report(
                     table.rvas.insert(key.to_owned(), rva as u64);
                 }
             }
+        }
+        if let Some(rva) = solve_command_selected_event(&pe) {
+            table.rvas.insert(RVA_COMMAND_SELECTED_EVENT.to_owned(), rva as u64);
         }
         if let Some(chat) = solve_chat_submit(&pe, commands) {
             for (key, rva) in [

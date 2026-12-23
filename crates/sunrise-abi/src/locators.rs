@@ -134,6 +134,7 @@ pub const RVA_COMMAND_LIST: &str = "command_list";
 pub const RVA_TYPED_COMMAND: &str = "typed_command";
 pub const RVA_COMMAND_BY_ID: &str = "command_by_id";
 pub const RVA_COMMAND_FROM_ROW: &str = "command_from_row";
+pub const RVA_COMMAND_SELECTED_EVENT: &str = "command_selected_event";
 pub const RVA_CHAT_EDIT_LAST: &str = "chat_edit_last";
 pub const RVA_EDIT_LAST_ACTION: &str = "edit_last_action";
 pub const RVA_LAYER_OPEN: &str = "layer_open";
@@ -297,6 +298,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TYPED_COMMAND,
     RVA_COMMAND_BY_ID,
     RVA_COMMAND_FROM_ROW,
+    RVA_COMMAND_SELECTED_EVENT,
     RVA_CHAT_EDIT_LAST,
     RVA_EDIT_LAST_ACTION,
     RVA_LAYER_OPEN,

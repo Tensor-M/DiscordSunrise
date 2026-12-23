@@ -23,6 +23,10 @@ const MAX_CALLER_DEPTH: usize = 6;
 const MAX_CALLERS: usize = 2000;
 const MAX_LOOKUP_DEPTH: usize = 4;
 
+const SELECTED_EVENT: &[u8] = b"application_command_selected";
+/// In the table of an event's functions: the one that says its name.
+const EVENT_NAME_OFF: u32 = 0x20;
+
 /// What `read` in `ChatOptions` writes.
 const CHAT_OPTIONS_SIZE: u64 = 0xA8;
 
@@ -224,6 +228,25 @@ pub(crate) fn solve_command_lookup(
         });
     }
     None
+}
+
+/// Discord tells its servers which command someone selected. Returns the function that only does
+/// that.
+pub(crate) fn solve_command_selected_event(pe: &PeImage) -> Option<u32> {
+    let rdata = pe.rdata_bytes();
+    let rdata_rva = pe.rdata.virtual_address;
+    let events = memmem::find_iter(rdata, SELECTED_EVENT)
+        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|name| {
+            let name = (pe.image_base + u64::from(name)).to_le_bytes();
+            memmem::find_iter(rdata, &name).map(|at| at as u32).collect::<Vec<_>>()
+        })
+        .filter_map(|at| (rdata_rva + at).checked_sub(EVENT_NAME_OFF));
+    single(
+        events
+            .flat_map(|event| rdata_lea_sites(pe, event))
+            .filter_map(|site| Some(pe.find_function(site)?.begin_rva)),
+    )
 }
 
 fn find_callers(pe: &PeImage, rva: u32) -> Vec<u32> {

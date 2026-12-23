@@ -12,6 +12,7 @@
 //! in the message box in the fixed table again, by its name and by its number. Where it finds
 //! nothing, it gets the plugin's command, and shows fields for the options like for its own.
 //! If one is missing or wrong when a command is sent, Discord shows which, and nothing runs.
+//! Discord also reports to its servers which command was selected, except for the plugins' ones.
 
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
@@ -100,6 +101,7 @@ static ORIG_CHAT_ENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut())
 static ORIG_COMMAND_LIST: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_TYPED_COMMAND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMMAND_BY_ID: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_COMMAND_SELECTED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 #[derive(Clone, Copy)]
 struct Bindings {
@@ -230,6 +232,10 @@ pub fn command_by_id_hook_target() -> *const c_void {
     sunrise_command_by_id_detour as *const c_void
 }
 
+pub fn command_selected_hook_target() -> *const c_void {
+    sunrise_command_selected_detour as *const c_void
+}
+
 pub fn install_chat_submit_orig_ptr(orig: *mut c_void) {
     ORIG_CHAT_SUBMIT.store(orig, Ordering::Release);
 }
@@ -252,6 +258,10 @@ pub fn install_typed_command_orig_ptr(orig: *mut c_void) {
 
 pub fn install_command_by_id_orig_ptr(orig: *mut c_void) {
     ORIG_COMMAND_BY_ID.store(orig, Ordering::Release);
+}
+
+pub fn install_command_selected_orig_ptr(orig: *mut c_void) {
+    ORIG_COMMAND_SELECTED.store(orig, Ordering::Release);
 }
 
 pub fn is_slash_commands_hook_installed() -> bool {
@@ -951,6 +961,15 @@ pub type FnCommandById = unsafe extern "C" fn(
     language: *mut c_void,
     language_vtable: *const c_void,
 ) -> *mut Command;
+pub type FnCommandSelected = unsafe extern "C" fn(
+    state: *mut c_void,
+    command: *const Command,
+    source: *const u8,
+    source_len: usize,
+    section: u8,
+    list_len: u64,
+    query_len: u64,
+);
 type FnCommandFromRow = unsafe extern "C" fn(
     command: *mut Command,
     state: *mut c_void,
@@ -1032,11 +1051,46 @@ pub unsafe extern "C" fn sunrise_command_by_id_detour(
             ptr: id,
             len: id_len,
         };
-        let id = id.as_str().and_then(|id| id.strip_prefix('-')?.parse::<u8>().ok());
-        let row = id.and_then(|id| find_plugin_row(|row| row.id == id));
+        let row = own_command_id(id).and_then(|id| find_plugin_row(|row| row.id == id));
         make_command(command, state, row, language, language_vtable);
     }
     command
+}
+
+pub unsafe extern "C" fn sunrise_command_selected_detour(
+    state: *mut c_void,
+    command: *const Command,
+    source: *const u8,
+    source_len: usize,
+    section: u8,
+    list_len: u64,
+    query_len: u64,
+) {
+    let orig = ORIG_COMMAND_SELECTED.load(Ordering::Acquire);
+    if orig.is_null() {
+        return;
+    }
+    let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
+    let [_, id, id_len, ..] = unsafe { *command };
+    let id = StaticStr {
+        ptr: id as *const u8,
+        len: id_len as usize,
+    };
+    if !own_command_id(id).is_some_and(is_plugins_id) {
+        unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
+    }
+}
+
+/// Commands that do not belong to a bot have negative numbers.
+fn own_command_id(id: StaticStr) -> Option<u8> {
+    unsafe { id.as_str() }?.strip_prefix('-')?.parse().ok()
+}
+
+fn is_plugins_id(id: u8) -> bool {
+    TABLES
+        .lock()
+        .iter()
+        .any(|table| table.rows[table.discords_len..].iter().any(|row| row.id == id))
 }
 
 fn command_from_row() -> Option<FnCommandFromRow> {
@@ -1303,6 +1357,7 @@ mod tests {
         sent: Vec<String>,
         used_own_command: usize,
         dropped: usize,
+        reported: Vec<String>,
         shown_options: Vec<String>,
         dropped_options: usize,
         picked: usize,
@@ -1866,6 +1921,20 @@ mod tests {
         command as *mut c_void
     }
 
+    unsafe extern "C" fn discord_reports(
+        _state: *mut c_void,
+        _command: *const Command,
+        source: *const u8,
+        source_len: usize,
+        section: u8,
+        _list_len: u64,
+        query_len: u64,
+    ) {
+        assert_eq!((section, query_len), (255, 3));
+        let source = unsafe { std::str::from_utf8(std::slice::from_raw_parts(source, source_len)) };
+        DISCORD.with_borrow_mut(|discord| discord.reported.push(source.unwrap().to_owned()));
+    }
+
     fn look_up(text: &str) -> Option<(u64, String)> {
         let mut found = std::mem::MaybeUninit::<FoundCommand>::zeroed();
         let nobody = std::ptr::null_mut();
@@ -1934,6 +2003,16 @@ mod tests {
         }
         for id in ["", "-", "-7", "-253", "255", "-511", "1234567890"] {
             assert_eq!(look_up_id(id), None, "{id}");
+        }
+
+        install_command_selected_orig_ptr(discord_reports as *mut c_void);
+        for (id, is_reported) in [("-255", false), ("-254", false), ("-1", true), ("1234567890", true)] {
+            let mut command = [0; 20];
+            (command[1], command[2]) = (id.as_ptr() as u64, id.len() as u64);
+            let nobody = std::ptr::null_mut();
+            unsafe { sunrise_command_selected_detour(nobody, &command, id.as_ptr(), id.len(), 255, 0, 3) };
+            let reported = DISCORD.with_borrow_mut(|discord| std::mem::take(&mut discord.reported));
+            assert_eq!(reported, is_reported.then_some(id).into_iter().collect::<Vec<_>>());
         }
 
         IS_PLANNING.set(true);
