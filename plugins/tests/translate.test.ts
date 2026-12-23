@@ -44,13 +44,19 @@ function start(values: Record<string, unknown> = {}, isAllowed = true) {
   host = createMockHost("translate");
   host.state.currentUserId = ME;
   settings.reset();
-  settings.load(values);
-  if (isAllowed) host.state.storage.set("allowed", JSON.stringify([settings.store.service]));
+  if (isAllowed) host.state.storage.set("allowed", JSON.stringify([values.service ?? "google"]));
   addMessage(HELLO, "hallo welt");
   addMessage(OWN, "mein text", ME);
   addMessage(LINK_ONLY, "https://example.com/abc :wave:");
   answerLikeGoogle();
+  begin(values);
+}
+
+/** Like Sunrise does it: the saved settings come after the start. */
+function begin(values: Record<string, unknown>) {
   translate.start();
+  for (const key of Object.keys(values).sort()) change(key, values[key]);
+  host.timers.advance(500);
 }
 
 afterEach(() => {
@@ -143,17 +149,54 @@ describe("reading", () => {
     expect(below(HELLO)[0]).toBe("HALLO WELT");
   });
 
-  test("a text in the right language and one without words are left alone", async () => {
+  test("a text in the right language is left alone", async () => {
     start();
     answerLikeGoogle("en-GB");
-    for (const id of [HELLO, LINK_ONLY]) {
-      host.decorate.show(`message-content-${id}`);
-      pressBar(id);
-      await settle();
-    }
+    host.decorate.show(`message-content-${HELLO}`);
+    pressBar(HELLO);
+    await settle();
     expect(below(HELLO)).toEqual(["This is already in English.", "Hide"]);
-    expect(below(LINK_ONLY)).toEqual([]);
-    expect(host.state.fetchCalls.length).toBe(1);
+  });
+
+  test("messages from before Discord was open are translated too", async () => {
+    start({ auto: true });
+    const old = "250000000000000001";
+    const page = (id: string, content: string) => ({
+      id,
+      channel_id: "200",
+      author: { id: FRIEND, username: "madeup" },
+      content,
+      timestamp: "2026-12-01T00:00:00Z",
+      edited_timestamp: null,
+      type: 0,
+      attachments: [],
+    });
+    // It is on screen before the plugin gets to know it.
+    expect(below(old)).toEqual([]);
+    host.loaded.load([page(old, "alter text")]);
+    await settle();
+    expect(below(old)[0]).toBe("ALTER TEXT");
+    host.emitGateway("MESSAGE_UPDATE", { id: old, content: "neuer text" });
+    await settle();
+    expect(below(old)[0]).toBe("NEUER TEXT");
+
+    translate.stop();
+    expect(host.loaded.listening).toBe(0);
+    begin({ auto: false });
+    host.decorate.show(`message-content-${old}`);
+    pressBar(old);
+    await settle();
+    expect(below(old)[0]).toBe("ALTER TEXT");
+  });
+
+  test("a click always has an answer", async () => {
+    start();
+    const unknown = "260000000000000001";
+    host.decorate.show(`message-content-${unknown}`);
+    pressBar(unknown);
+    expect(below(unknown)[0]).toBe("Sunrise does not know the text of this message.");
+    expect(host.decorate.show(`msg-bar-${LINK_ONLY}`)).toEqual([]);
+    expect(host.state.fetchCalls).toEqual([]);
   });
 
   test("an edited message loses its old translation", async () => {
@@ -202,6 +245,17 @@ describe("reading automatically", () => {
     click(`message-content-${HELLO}`, "Hide");
     await settle();
     expect(below(HELLO)).toEqual([]);
+  });
+
+  test("only ever asks the service that the user chose", async () => {
+    start({ auto: true, service: "deepl", key: "made-up" });
+    host.state.fetchResponder = () => json({ translations: [{ text: "hello", detected_source_language: "DE" }] });
+    host.decorate.show(`message-content-${HELLO}`);
+    await settle();
+    expect(below(HELLO)[0]).toBe("hello");
+    expect(host.state.fetchCalls.map(({ url }) => new URL(url).host)).toEqual(["api.deepl.com"]);
+    expect(host.state.notices).toEqual([]);
+    expect(JSON.parse(host.state.storage.get("allowed")!)).toEqual(["deepl"]);
   });
 
   test("says who gets the messages before it starts", async () => {
@@ -286,7 +340,7 @@ describe("writing", () => {
     translate.stop();
     expect(host.outgoing.listening).toBe(0);
     expect(host.state.chatbarButtons.size).toBe(0);
-    translate.start();
+    begin({});
     expect(host.outgoing.listening).toBe(1);
     change("button", false);
     expect(host.outgoing.listening).toBe(0);

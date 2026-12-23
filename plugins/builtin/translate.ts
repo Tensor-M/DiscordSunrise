@@ -4,6 +4,7 @@ import {
   definePluginSettings,
   ui,
   type FetchResponse,
+  type LoadedMessage,
   type OutgoingMessage,
   type SunriseClient,
   type VNode,
@@ -340,8 +341,15 @@ const ON_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" wid
 const SHORT_BREAK = 60_000;
 const CONFIRM_TIME = 10_000;
 const SLOW = 1200;
+const SETTLE = 500;
 const MAX_WAITING = 40;
 const MAX_STATES = 1000;
+const MAX_OLDER = 3000;
+
+interface Message {
+  content: string;
+  author: string;
+}
 
 type State =
   | { kind: "ask" }
@@ -391,7 +399,10 @@ export default definePlugin({
     const translate = createTranslator(ctx);
     const states = new Map<string, State>();
     const waiting: string[] = [];
+    /** What was in a chat before Discord started. The store only knows what came in since then. */
+    const older = new Map<string, Message>();
     let isRunning = true;
+    let isReady = false;
     let isBusy = false;
     let breakUntil = 0;
     let askedAt = -CONFIRM_TIME;
@@ -438,16 +449,27 @@ export default definePlugin({
       if (isRunning && states.get(id) === loading) show(id, state);
     };
 
-    const findMessage = (id: string) => ctx.store.getMessage(id);
+    const remember = (messages: LoadedMessage[]) => {
+      for (const { id, content, author } of messages) {
+        older.delete(id);
+        older.set(id, { content, author: author.id });
+      }
+      for (const id of older.keys()) {
+        if (older.size <= MAX_OLDER) break;
+        older.delete(id);
+      }
+    };
 
-    const textOf = (id: string): string | null => {
-      const message = findMessage(id);
-      return message && hasWords(message.content) ? message.content : null;
+    const findMessage = (id: string): Message | null => {
+      const live = ctx.store.getMessage(id);
+      return live ? { content: live.content, author: String(live.author_id) } : (older.get(id) ?? null);
     };
 
     const translateNow = (id: string) => {
-      const text = textOf(id);
-      if (text) void translateMessage(id, text, false);
+      const message = findMessage(id);
+      if (!message) show(id, { kind: "failed", why: "Sunrise does not know the text of this message" });
+      else if (!hasWords(message.content)) show(id, { kind: "failed", why: "There is nothing to translate here" });
+      else void translateMessage(id, message.content, false);
     };
 
     const press = (id: string) => {
@@ -464,8 +486,8 @@ export default definePlugin({
         while (isRunning && settings.store.auto && waiting.length > 0) {
           // What came on screen last is what the user is looking at.
           const id = waiting.pop()!;
-          const text = states.has(id) ? null : textOf(id);
-          if (text) await translateMessage(id, text, true);
+          const message = states.has(id) ? null : findMessage(id);
+          if (message) await translateMessage(id, message.content, true);
         }
       } catch (err) {
         waiting.length = 0;
@@ -478,10 +500,10 @@ export default definePlugin({
     };
 
     const considerAuto = (id: string) => {
-      if (!settings.store.auto || !isAllowed() || states.has(id) || waiting.includes(id)) return;
+      if (!isReady || !settings.store.auto || !isAllowed() || states.has(id) || waiting.includes(id)) return;
       if (Date.now() < breakUntil) return;
       const message = findMessage(id);
-      if (!message || String(message.author_id) === ctx.store.currentUserId() || !hasWords(message.content)) return;
+      if (!message || message.author === ctx.store.currentUserId() || !hasWords(message.content)) return;
       waiting.push(id);
       if (waiting.length > MAX_WAITING) waiting.shift();
       void workOff();
@@ -544,8 +566,10 @@ export default definePlugin({
     const translations = ctx.gui.decorate("message-content-", draw);
 
     // The bar with Discord's buttons that comes up when the mouse is on a message.
-    const barButtons = ctx.gui.decorate("msg-bar-", (id) =>
-      ui.row(
+    const barButtons = ctx.gui.decorate("msg-bar-", (id) => {
+      const message = findMessage(id);
+      if (message && !hasWords(message.content)) return null;
+      return ui.row(
         {
           tooltip: `Translate into ${languageName(settings.store.language)}`,
           onClick: () => press(id),
@@ -559,8 +583,14 @@ export default definePlugin({
           },
         },
         ui.icon("Language", { style: { width: 20, fg: "interactive-text-default" } }),
-      ),
-    );
+      );
+    });
+
+    const offLoaded = ctx.messages.onLoaded((messages) => {
+      remember(messages);
+      // They can be on screen already.
+      if (settings.store.auto) translations.refresh(messages.map(({ id }) => id));
+    });
 
     const translateOwn = async (message: OutgoingMessage) => {
       if (!hasWords(message.content)) return;
@@ -617,14 +647,17 @@ export default definePlugin({
       else ctx.gui.mountChatbarButton({ ...look, onClick: pressButton });
       isButtonShown = true;
     };
-    setWriting(settings.store.button && ctx.storage.get<boolean>(WRITING) === true && isAllowed());
 
     const offUpdate = ctx.gateway.on("MESSAGE_UPDATE", (message) => {
       const id = String(message.id);
+      if (typeof message.content !== "string") return null;
+      const known = older.get(id);
+      if (known) older.set(id, { ...known, content: message.content });
       const state = states.get(id);
-      if (state?.kind === "done" && typeof message.content === "string" && message.content !== state.source) {
+      if (state?.kind === "done" && message.content !== state.source) {
         states.delete(id);
         translations.refresh(id);
+        barButtons.refresh(id);
       }
       return null;
     });
@@ -650,8 +683,17 @@ export default definePlugin({
       },
     );
 
+    // Plugins start with the settings they come with, and get the saved ones one by one right after
+    // that. Until all are here, it is not clear which service the user has chosen.
+    ctx.timers.after(SETTLE, () => {
+      isReady = true;
+      remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
+      setWriting(settings.store.button && ctx.storage.get<boolean>(WRITING) === true && isAllowed());
+      translations.refresh();
+    });
+
     changed = (key) => {
-      if (key === "key") return;
+      if (key === "key" || !isReady) return;
       if (key === "button" && !settings.store.button) setWriting(false);
       if (key === "button" || key === "writeLanguage") showButton();
       if (key === "auto" || key === "service") {
@@ -676,6 +718,7 @@ export default definePlugin({
       changed = () => {};
       offSend?.();
       offUpdate();
+      offLoaded();
       offCommand();
       translations.stop();
       barButtons.stop();
