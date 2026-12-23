@@ -383,6 +383,11 @@ pub enum UiContent {
         size: f32,
         color: Option<ColorValue>,
     },
+    /// One of Sunrise's pictures, see [`crate::pictures`].
+    Picture {
+        path: String,
+        size: f32,
+    },
     ManaIcon {
         icon_id: u16,
         size: f32,
@@ -576,6 +581,17 @@ pub fn text(content: impl Into<String>) -> RetainedNode {
         style: UiStyle::default()
             .text_md()
             .fg(ColorToken::TextPrimary.to_color_value()),
+        ..Default::default()
+    }
+}
+
+pub fn picture(path: impl Into<String>, size_px: f32) -> RetainedNode {
+    RetainedNode {
+        content: UiContent::Picture {
+            path: path.into(),
+            size: size_px,
+        },
+        style: UiStyle::default().size(size_px, size_px).flex_shrink(0.0),
         ..Default::default()
     }
 }

@@ -47,6 +47,8 @@ const RADIO_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
 const PROGRESS_TIMING: PhoenixTimingSpec =
     PhoenixTimingSpec::both_ways(200.0, MotionCurve::EaseOut);
 
+const PICTURE_PLACEHOLDER: &str = "icons/Music.svg";
+
 const SWITCH_SIZE: (f32, f32) = (48.0, 24.0);
 const SLIDER_HEIGHT: f32 = 24.0;
 
@@ -1069,6 +1071,16 @@ impl Emitter<'_> {
                     div.push_child(svg)?;
                 }
             }
+            UiContent::Picture { path, size } => {
+                let radius = node.style.visual.corner_radii.map_or(0.0, |radii| radii.top);
+                let picture = self
+                    .host
+                    .gpui_picture_into_any(path, *size, radius)
+                    .or_else(|| self.picture_placeholder(*size));
+                if let Some(picture) = picture {
+                    div.push_child(picture)?;
+                }
+            }
             UiContent::ManaIcon {
                 icon_id,
                 size,
@@ -1088,6 +1100,18 @@ impl Emitter<'_> {
             div.push_child(child)?;
         }
         Ok(div.into_any())
+    }
+
+    fn picture_placeholder(&self, size: f32) -> Option<PhoenixAnyElement> {
+        let color = self
+            .tokens
+            .resolve_color(&mana("icon_muted"))
+            .unwrap_or(self.tokens.interactive_hover);
+        self.host.gpui_svg_into_any(
+            PICTURE_PLACEHOLDER,
+            LengthValue::Px(size),
+            srgba_to_hsla(color),
+        )
     }
 
     fn emit_native_control(&self, node: &RetainedNode) -> Option<PhoenixAnyElement> {

@@ -15,7 +15,7 @@ use sunrise_abi::{
 use super::{
     MONOSPACE_FONT, RetainedNode, Select, SelectOption, SwitchStyleMode, UiContent, UiStyle, badge,
     button, card, checkbox, clock_text, clock_value, code_block, col, divider, field_label,
-    fill_col, icon_svg, inherited_text, next_clock_change, progress_bar, radio, row, seek_bar,
+    fill_col, icon_svg, inherited_text, next_clock_change, picture, progress_bar, radio, row, seek_bar,
     slider, spinner, switch, tabs, text_input, unix_ms,
 };
 use crate::animations::{MotionPass, global_motion_engine};
@@ -25,6 +25,7 @@ use crate::interaction::{
     get_local_bind_number, get_local_bind_string, open_select_overlay_id, set_open_select_overlay,
     set_pending_value, shown_bool, shown_number, shown_text,
 };
+use crate::pictures::is_picture_path;
 use crate::redraw::{RedrawSurface, record_surface_view};
 use crate::seams::StyleRefinementPatcher;
 use crate::splicer::{PhoenixAnyElement, PhoenixHostOps, style_props_to_patches};
@@ -348,7 +349,11 @@ impl Builder<'_> {
             ),
             WidgetType::Image { url, width, .. } => {
                 let size = node.style.width.or(*width).unwrap_or(24.0);
-                icon_svg(id, url, size, None)
+                if is_picture_path(url) {
+                    picture(url, size)
+                } else {
+                    icon_svg(id, url, size, None)
+                }
             }
             WidgetType::Markdown(source) => col()
                 .with_style(|s| s.w_full().gap(8.0))

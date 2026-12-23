@@ -14,6 +14,7 @@ pub mod live_overlay;
 pub mod markdown;
 pub mod native_settings;
 pub mod picker;
+pub mod pictures;
 pub mod prepaint;
 pub mod redraw;
 pub mod scope_tree;
