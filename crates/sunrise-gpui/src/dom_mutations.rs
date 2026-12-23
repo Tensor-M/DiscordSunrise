@@ -9,7 +9,7 @@ use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
-use crate::node_tree::{HostId, NameFilter, NodePlan, Place};
+use crate::node_tree::{HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes};
 use crate::scope_tree::{
     PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
 };
@@ -18,7 +18,6 @@ use crate::splicer::{
     PHOENIX_ANY_ELEMENT_SIZE, PHOENIX_DIV_CHILDREN_INLINE_CAP, PHOENIX_DIV_CHILDREN_TAG_OFFSET,
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, VNodeMaterializer,
     global_materializer, patch_div_style_with, push_child_into_phoenix_div,
-    style_props_to_patches,
 };
 
 pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
@@ -225,7 +224,11 @@ impl GuiMutationOp {
 
     /// Whether a node can do this. The rest needs the element.
     fn works_on_nodes(&self) -> bool {
-        matches!(self, Self::Hide) || self.addition().is_some()
+        match self {
+            Self::Hide => true,
+            Self::PatchStyle { .. } => can_style_nodes(),
+            _ => self.addition().is_some(),
+        }
     }
 }
 
@@ -234,6 +237,7 @@ struct IndexedRule {
     /// Number of the node that shows what the rule adds.
     host: u32,
     parents: SmallVec<[u32; 2]>,
+    style: Option<Arc<StylePatch>>,
 }
 
 /// What the rules look like to someone who has a name. Sorted, so a lower number goes first.
@@ -318,10 +322,15 @@ impl Drawing {
                 | ElementSelector::Contains(_)
                 | ElementSelector::Regex { .. } => index.by_pattern.push(at),
             }
+            let style = match &rule.op {
+                GuiMutationOp::PatchStyle { style } => Some(Arc::new(StylePatch::new(style))),
+                _ => None,
+            };
             index.rules.push(IndexedRule {
                 rule: rule.clone(),
                 host,
                 parents,
+                style,
             });
         }
         self.index = index;
@@ -436,9 +445,11 @@ impl GuiMutationEngine {
         Some(drawing)
     }
 
-    /// Whether this is the first time someone asks since the last frame ended.
-    fn is_new_frame(&self) -> bool {
-        !self.has_colors.swap(true, Ordering::Relaxed)
+    /// Looks up the theme's colours, once per frame.
+    pub(crate) fn sync_colors(&self) {
+        if !self.has_colors.swap(true, Ordering::Relaxed) {
+            crate::theme_tokens::sync_live_tokens_if_changed();
+        }
     }
 
     pub fn on_frame_end(&self) {
@@ -494,6 +505,7 @@ impl GuiMutationEngine {
                     rule,
                     host,
                     parents,
+                    style,
                 } = &drawing.index.rules[at];
                 if !rule.op.works_on_nodes() || !drawing.is_inside(parents) {
                     continue;
@@ -509,7 +521,14 @@ impl GuiMutationEngine {
                             DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    None => plan.is_hidden = true,
+                    None => match style {
+                        Some(style) => {
+                            if !plan.styles.iter().any(|known| Arc::ptr_eq(known, style)) {
+                                plan.styles.push(style.clone());
+                            }
+                        }
+                        None => plan.is_hidden = true,
+                    },
                 }
             }
         }
@@ -807,9 +826,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
     if added.is_none() && rules.is_empty() && decorated.is_empty() {
         return;
     }
-    if engine.is_new_frame() {
-        crate::theme_tokens::sync_live_tokens_if_changed();
-    }
+    engine.sync_colors();
     let (Some(patcher), Some(tokens)) =
         (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
     else {
@@ -835,13 +852,19 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
         return;
     }
     apply_rules(&rules, div_buf, &materializer, &patcher, &tokens, window, app);
-    for (id, tree) in decorated {
+    for (id, look) in decorated {
         let started = Instant::now();
+        if let Some(style) = &look.style {
+            style.apply_to_div(host, div_buf, &patcher, &tokens);
+        }
+        let Some(tree) = &look.tree else {
+            continue;
+        };
         let mut added = [0; PHOENIX_DIV_SIZE];
         host.gpui_div_new(&mut added);
         host.gpui_div_set_id_str(&mut added, id.name().as_str());
         let is_filled =
-            fill_host_div(host, &mut added, &patcher, &tokens, id, &tree, window, app);
+            fill_host_div(host, &mut added, &patcher, &tokens, id, tree, window, app);
         let element = host.gpui_div_into_any(&mut added);
         if is_filled && push_child_into_phoenix_div(host, div_buf, element).is_ok() {
             decorations.count_drawn(started);
@@ -1044,9 +1067,7 @@ fn apply_style_props_to_div(
     patcher: &StyleRefinementPatcher,
     tokens: &ManaThemeTokens,
 ) -> bool {
-    let (mut taffy, visual) = style_props_to_patches(style, &sunrise_abi::WidgetType::Box);
-    taffy.display = None;
-    patch_div_style_refinement(host, div_buf, &taffy, &visual, patcher, tokens)
+    StylePatch::new(style).apply_to_div(host, div_buf, patcher, tokens)
 }
 
 fn patch_div_style_refinement(

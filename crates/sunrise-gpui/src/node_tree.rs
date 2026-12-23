@@ -7,23 +7,28 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use smallvec::SmallVec;
 use sunrise_abi::{
     DisplayValue, FlexDir, JustifyValue, LocatorTable, OFF_NODE_CHILDREN, OFF_NODE_LABELS, OFF_NODE_LABELS_NAME,
-    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID,
-    RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, TaffyPatch, VisualStylePatch,
+    OFF_NODE_RARE, OFF_NODE_RARE_GROUP, OFF_NODE_RARE_ID, OFF_NODE_STYLE, RVA_NODE_OWN_STYLE,
+    RVA_NODE_PUSH_CHILD, RVA_NODE_SET_ID, RVA_NODE_SET_NAME, RVA_NODE_V_FLEX, StyleProps,
+    TaffyPatch, VisualStylePatch, WidgetType,
 };
 
 use crate::decorate::{HOST_PREFIX, global_decorations};
 use crate::dom_mutations::{are_dom_mutations_active, mutation_engine};
 use crate::redraw::read_at;
 use crate::scope_tree::{PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG};
-use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
+use crate::seams::{
+    MAX_STYLE_REFINEMENT_SIZE, ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
+    global_seam_coordinator,
+};
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, global_materializer, patch_div_style_with,
+    style_props_to_patches,
 };
 
 const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -48,6 +53,8 @@ const MAX_CHILDREN: usize = 1 << 16;
 type Node = *mut c_void;
 type FnNodeNew = unsafe extern "C" fn() -> Node;
 type FnNodeSetText = unsafe extern "C" fn(node: Node, text: *const u8, len: usize) -> Node;
+/// Gives a node a style that it does not share with others. Takes where the node keeps it.
+type FnNodeOwnStyle = unsafe extern "C" fn(slot: *mut usize) -> *mut c_void;
 type FnNodePushChild = unsafe extern "C" fn(node: *mut u8, child: *const NodeChild);
 
 /// Turns a node into an element. `flag` and the ones after `node` are Discord's own.
@@ -99,6 +106,7 @@ struct NodeBindings {
     set_key: FnNodeSetText,
     set_name: FnNodeSetText,
     push_child: FnNodePushChild,
+    style: Option<(usize, FnNodeOwnStyle)>,
 }
 
 static BINDINGS: OnceLock<NodeBindings> = OnceLock::new();
@@ -139,6 +147,10 @@ pub fn install_nodes_from_locators(
         Some(unsafe {
             NodeBindings {
                 layout,
+                style: locators
+                    .offset(OFF_NODE_STYLE)
+                    .zip(function(RVA_NODE_OWN_STYLE))
+                    .map(|(slot, own)| (slot, std::mem::transmute::<usize, FnNodeOwnStyle>(own))),
                 new: std::mem::transmute::<usize, FnNodeNew>(function(RVA_NODE_V_FLEX)?),
                 set_key: std::mem::transmute::<usize, FnNodeSetText>(function(RVA_NODE_SET_ID)?),
                 set_name: std::mem::transmute::<usize, FnNodeSetText>(function(RVA_NODE_SET_NAME)?),
@@ -228,6 +240,37 @@ pub fn node_cost() -> (u64, u64) {
     (visits, TIMED_NANOS.load(Ordering::Relaxed) / timed.max(1))
 }
 
+/// Whether the look of a node can be changed. The look of an element always can.
+pub(crate) fn can_style_nodes() -> bool {
+    BINDINGS.get().is_some_and(|bindings| bindings.style.is_some())
+}
+
+/// A change to how an element looks.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StylePatch {
+    taffy: TaffyPatch,
+    visual: VisualStylePatch,
+}
+
+impl StylePatch {
+    pub fn new(style: &StyleProps) -> Self {
+        let (mut taffy, visual) = style_props_to_patches(style, &WidgetType::Box);
+        // Only hiding may change this.
+        taffy.display = None;
+        Self { taffy, visual }
+    }
+
+    pub fn apply_to_div(
+        &self,
+        host: &dyn PhoenixHostOps,
+        div: &mut [u8; PHOENIX_DIV_SIZE],
+        patcher: &StyleRefinementPatcher,
+        tokens: &ManaThemeTokens,
+    ) -> bool {
+        patch_div_style_with(host, div, patcher, tokens, &self.taffy, &self.visual, None)
+    }
+}
+
 /// Where Sunrise puts something among the children of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -240,6 +283,7 @@ pub(crate) enum Place {
 #[derive(Default)]
 pub(crate) struct NodePlan {
     pub hosts: SmallVec<[(HostId, Place); 4]>,
+    pub styles: SmallVec<[Arc<StylePatch>; 2]>,
     pub is_hidden: bool,
 }
 
@@ -469,6 +513,53 @@ impl<'a> NodeRef<'a> {
     }
 }
 
+impl NodeRef<'_> {
+    /// Discord made the node for this frame, so nothing has to be undone later.
+    #[inline(never)]
+    unsafe fn change_style(self, bindings: &NodeBindings, styles: &[Arc<StylePatch>]) {
+        let Some((slot, own_style)) = bindings.style else {
+            return;
+        };
+        let (Some(materializer), Some(seams)) = (global_materializer(), global_seam_coordinator())
+        else {
+            return;
+        };
+        let slot = (self.at + slot) as *mut usize;
+        let is_own = |style: usize| unsafe {
+            is_plausible_ptr(style)
+                && read_at::<[usize; 2]>(style, 0) == [1, 1]
+        };
+        let mut style = unsafe { slot.read() };
+        if !is_own(style) {
+            if style != 0 && !is_plausible_ptr(style) {
+                return;
+            }
+            unsafe { own_style(slot) };
+            style = unsafe { slot.read() };
+            if !is_own(style) {
+                return;
+            }
+        }
+        if let Some(engine) = mutation_engine() {
+            engine.sync_colors();
+        }
+        let (Some(patcher), Some(tokens)) =
+            (seams.style_patcher.try_read(), seams.theme_tokens.try_read())
+        else {
+            return;
+        };
+        let size = materializer
+            .host()
+            .style_size()
+            .clamp(STYLE_REFINEMENT_SIZE, MAX_STYLE_REFINEMENT_SIZE);
+        let content = (style + COUNTS_SIZE) as *mut u8;
+        let content = unsafe { std::slice::from_raw_parts_mut(content, size) };
+        for patch in styles {
+            let _ = patcher.patch_buffer(content, &patch.taffy, &patch.visual, &tokens, true);
+        }
+    }
+}
+
 struct Visit {
     before: usize,
     is_inside_parent: bool,
@@ -526,6 +617,9 @@ unsafe fn visit_named_node(
     global_decorations().plan_node(&names, window, &mut plan);
     for &(id, place) in &plan.hosts {
         unsafe { this.add_host(bindings, id, place) };
+    }
+    if !plan.styles.is_empty() {
+        unsafe { this.change_style(bindings, &plan.styles) };
     }
     let before = CURRENT.load(Ordering::Relaxed);
     CURRENT.store(this.at, Ordering::Relaxed);

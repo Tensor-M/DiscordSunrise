@@ -24,7 +24,9 @@ use sunrise_abi::{
 use crate::animations::MotionPass;
 use crate::interaction::emit_owned_ui_event;
 use crate::native_settings::invalidate_phoenix_window;
-use crate::node_tree::{HostId, NameFilter, NodePlan, Place, style_host_div};
+use crate::node_tree::{
+    HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, style_host_div,
+};
 use crate::redraw::{HostView, RedrawSurface, record_surface_view, redraw_views, view_being_drawn};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher};
 use crate::splicer::{
@@ -68,6 +70,19 @@ impl HostTree {
             nodes,
             still,
         }
+    }
+}
+
+/// What a plugin answered for one ID.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Look {
+    pub tree: Option<Arc<HostTree>>,
+    pub style: Option<Arc<StylePatch>>,
+}
+
+impl Look {
+    fn is_empty(&self) -> bool {
+        self.tree.is_none() && self.style.is_none()
     }
 }
 
@@ -123,7 +138,7 @@ enum Change {
     Drawn {
         plugin_id: String,
         handler_id: HandlerId,
-        drawn: Vec<(Snowflake, Option<Arc<HostTree>>)>,
+        drawn: Vec<(Snowflake, Look)>,
     },
     Refresh {
         plugin_id: String,
@@ -139,7 +154,7 @@ enum Change {
 
 struct Entry {
     host: u32,
-    tree: Option<Arc<HostTree>>,
+    look: Look,
     /// Goes up when the plugin says that something changed.
     wanted: u32,
     /// What the plugin was asked for last, and when.
@@ -252,7 +267,8 @@ impl Decorations {
                 let tree = decoration.root.map(|root| {
                     self.trees.lock().share(owner.clone(), root, decoration.nodes)
                 });
-                (decoration.id, tree)
+                let style = decoration.style.as_ref().map(|style| Arc::new(StylePatch::new(style)));
+                (decoration.id, Look { tree, style })
             })
             .collect();
         self.change(Change::Drawn {
@@ -375,14 +391,18 @@ impl Decorations {
                 let Some(id) = state.decorators[index].id_of(name) else {
                     continue;
                 };
-                let host = state.see(index, id, window, &mut is_asking);
+                let seen = state.see(index, id, window, &mut is_asking);
                 if is_element_name {
                     state.on_node.insert(name.into());
                 }
-                let host = host.map(|host| (HostId::Decoration(host), Place::End));
-                if let Some(host) = host.filter(|host| !plan.hosts.contains(host)) {
+                let Some((host, look)) = seen else {
+                    continue;
+                };
+                let host = (HostId::Decoration(host), Place::End);
+                if look.tree.is_some() && !plan.hosts.contains(&host) {
                     plan.hosts.push(host);
                 }
+                plan.styles.extend(look.style);
             }
         }
         drop(state);
@@ -398,7 +418,7 @@ impl Decorations {
         name: &str,
         div_addr: usize,
         window: *mut c_void,
-    ) -> SmallVec<[(HostId, Arc<HostTree>); 2]> {
+    ) -> SmallVec<[(HostId, Look); 2]> {
         let mut found = SmallVec::new();
         if !self.is_active() {
             return found;
@@ -412,12 +432,15 @@ impl Decorations {
             let Some(id) = state.decorators[index].id_of(name) else {
                 continue;
             };
-            if state.on_node.contains(name) || state.divs.contains(&div_addr) {
+            let was_node = state.on_node.contains(name);
+            if state.divs.contains(&div_addr) || (was_node && can_style_nodes()) {
                 break;
             }
-            if let Some(host) = state.see(index, id, window, &mut is_asking) {
-                let tree = state.decorators[index].entries[&id].tree.clone();
-                found.extend(tree.map(|tree| (HostId::Decoration(host), tree)));
+            if let Some((host, mut look)) = state.see(index, id, window, &mut is_asking) {
+                if was_node {
+                    look.tree = None;
+                }
+                found.push((HostId::Decoration(host), look));
             }
         }
         if !found.is_empty() {
@@ -433,7 +456,7 @@ impl Decorations {
     pub(crate) fn tree(&self, host: u32) -> Option<Arc<HostTree>> {
         let state = self.state.try_lock()?;
         let (index, id) = state.hosts.get(&host)?;
-        state.decorators.get(*index)?.entries.get(id)?.tree.clone()
+        state.decorators.get(*index)?.entries.get(id)?.look.tree.clone()
     }
 
     pub(crate) fn count_drawn(&self, started: Instant) {
@@ -460,14 +483,15 @@ impl State {
             .find(|decorator| decorator.is(plugin_id, handler_id))
     }
 
-    /// The row with this ID is being drawn. Returns the node to add if there is something in it.
+    /// The row with this ID is being drawn. Returns what is known about it, and the number of the
+    /// node to add if there is something to put in it.
     fn see(
         &mut self,
         index: usize,
         id: Snowflake,
         window: *mut c_void,
         is_asking: &mut bool,
-    ) -> Option<u32> {
+    ) -> Option<(u32, Look)> {
         let view = view_being_drawn(window);
         let decorator = &mut self.decorators[index];
         if !decorator.entries.contains_key(&id) {
@@ -486,7 +510,7 @@ impl State {
                 id,
                 Entry {
                     host,
-                    tree: None,
+                    look: Look::default(),
                     wanted: 1,
                     asked: 0,
                     asked_at: None,
@@ -510,7 +534,7 @@ impl State {
             decorator.questions.push(id);
         }
         *is_asking |= !decorator.questions.is_empty();
-        entry.tree.is_some().then_some(entry.host)
+        (!entry.look.is_empty()).then(|| (entry.host, entry.look.clone()))
     }
 
     fn apply(&mut self, change: Change) {
@@ -532,13 +556,13 @@ impl State {
                     return;
                 };
                 let mut outdated = Vec::new();
-                for (id, tree) in drawn {
+                for (id, look) in drawn {
                     let Some(entry) = decorator.entries.get_mut(&id) else {
                         continue;
                     };
                     entry.asked_at = None;
-                    if entry.tree != tree {
-                        entry.tree = tree;
+                    if entry.look != look {
+                        entry.look = look;
                         outdated.extend_from_slice(&entry.views);
                     }
                 }

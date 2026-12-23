@@ -31,6 +31,7 @@ const HEADER: usize = 2;
 const LABELS: usize = 0x70;
 const RARE: usize = 0xA8;
 const CHILDREN: usize = 0xB0;
+const STYLE: usize = 0x68;
 const PART_WORDS: usize = 96;
 const LABEL: usize = 0x198;
 const GROUP: usize = 0x120;
@@ -140,6 +141,27 @@ unsafe fn children_of(node: *mut u8) -> Vec<Child> {
     }
 }
 
+/// 640 bytes like GPUI's, behind the counts of an `Rc`.
+fn new_style(owners: u64) -> *mut u8 {
+    let style = Box::leak(Box::new([0u64; HEADER + 80]));
+    style[0] = owners;
+    style[1] = 1;
+    style.as_mut_ptr() as *mut u8
+}
+
+/// Discord's copy on write.
+unsafe extern "C" fn mock_own_style(slot: *mut usize) -> *mut c_void {
+    let own = new_style(1);
+    unsafe { slot.write(own as usize) };
+    own as *mut c_void
+}
+
+/// Whether somebody wrote into this style.
+unsafe fn is_changed(style: *const u8) -> bool {
+    let content = unsafe { std::slice::from_raw_parts(style.add(16), 640) };
+    content.iter().any(|byte| *byte != 0)
+}
+
 #[derive(Default)]
 struct Named<'a> {
     key: Option<&'a str>,
@@ -235,11 +257,12 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
     let guard = LOCK.lock();
     let discord = DISCORD.get_or_init(|| {
         let mut locators = LocatorTable::default();
-        let functions: [(&str, usize); 4] = [
+        let functions: [(&str, usize); 5] = [
             (RVA_NODE_V_FLEX, mock_new as *const () as usize),
             (RVA_NODE_SET_ID, mock_set_key as *const () as usize),
             (RVA_NODE_SET_NAME, mock_set_name as *const () as usize),
             (RVA_NODE_PUSH_CHILD, mock_push_child as *const () as usize),
+            (RVA_NODE_OWN_STYLE, mock_own_style as *const () as usize),
         ];
         for (at, (key, _)) in functions.iter().enumerate() {
             locators.rvas.insert((*key).to_owned(), at as u64 + 1);
@@ -251,6 +274,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
             (OFF_NODE_LABELS_NAME, LABEL),
             (OFF_NODE_RARE_GROUP, GROUP),
             (OFF_NODE_RARE_ID, ID),
+            (OFF_NODE_STYLE, STYLE),
         ] {
             locators.struct_offsets.insert(key.to_owned(), offset);
         }
@@ -281,6 +305,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
     global_decorations().remove_plugin(PLUGIN);
     global_decorations().flush();
     QUESTIONS.lock().clear();
+    next_frame(discord);
     (guard, discord)
 }
 
@@ -372,6 +397,7 @@ fn answer(id: Snowflake, text: Option<&str>) {
         id,
         root: text.map(|_| 1),
         nodes: text.map(text_node).unwrap_or_default(),
+        style: None,
     };
     global_decorations().set_drawn(PLUGIN, 7, vec![decoration]);
     global_decorations().flush();
@@ -589,6 +615,47 @@ fn buttons_keep_their_id_and_pictures_have_none() {
 }
 
 #[test]
+fn a_changed_style_never_reaches_other_nodes() {
+    let (_guard, discord) = discord();
+    const MESSAGE: Snowflake = 200_000_000_000_000_002;
+    let name = format!("message-content-{MESSAGE}");
+    let faded = StyleProps { opacity: Some(0.5), ..Default::default() };
+    let styled = |style: *mut u8| {
+        let node = node(Named { id: Some(&name), ..Default::default() });
+        unsafe { word(inner(node), STYLE).write(style as u64) };
+        assert_eq!(draw(node).unwrap().len(), 0);
+        unsafe { *word(inner(node), STYLE) as *mut u8 }
+    };
+    decorate("message-content-");
+    assert!(styled(std::ptr::null_mut()).is_null());
+    questions();
+    global_decorations().set_drawn(
+        PLUGIN,
+        7,
+        vec![Decoration { id: MESSAGE, style: Some(faded.clone()), ..Default::default() }],
+    );
+    global_decorations().flush();
+
+    let own = new_style(1);
+    assert_eq!(styled(own), own, "a style of its own does not need a copy");
+    assert!(unsafe { is_changed(own) });
+    let shared = new_style(2);
+    let copy = styled(shared);
+    assert_ne!(copy, shared);
+    assert!(unsafe { is_changed(copy) && !is_changed(shared) });
+    assert!(unsafe { is_changed(styled(std::ptr::null_mut())) });
+    assert_eq!(lay_out(discord, &name), 0);
+
+    global_decorations().remove(PLUGIN, 7);
+    global_decorations().flush();
+    let op = GuiMutationOp::PatchStyle { style: faded };
+    discord.engine.register_rule(rule("fade", "[id^=\"message-content-\"]", op));
+    assert!(unsafe { is_changed(styled(new_style(1))) });
+    discord.engine.unregister_rule("fade");
+    assert!(unsafe { !is_changed(styled(new_style(1))) });
+}
+
+#[test]
 fn a_node_that_looks_wrong_turns_drawing_off() {
     let (_guard, discord) = discord();
     discord.engine.register_rule(rule("add", "#account-row", append("A")));
@@ -661,6 +728,7 @@ fn cost() {
         id: 100_000_000_000_000_001,
         root: Some(4),
         nodes: vec![icon(1), icon(2), icon(3), row],
+        style: None,
     };
     global_decorations().set_drawn(PLUGIN, 7, vec![icons]);
     global_decorations().flush();
