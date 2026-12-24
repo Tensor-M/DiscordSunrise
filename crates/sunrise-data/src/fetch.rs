@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,15 +9,17 @@ use futures_util::future::select_ok;
 use http::{HeaderName, HeaderValue, Method, Uri, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sunrise_abi::is_forbidden_plugin_header;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tower_service::Service;
 
 use crate::error::DataError;
+use crate::http_client::{
+    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, send_request,
+};
 use crate::marketplace::default_tls_config;
 
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,7 +124,7 @@ impl Target {
         })
     }
 
-    fn follow(&self, location: &str, allow_private_ips: bool) -> Option<Self> {
+    fn follow(&self, location: &str) -> Option<Self> {
         if location.starts_with('/') && !location.starts_with("//") {
             if location
                 .chars()
@@ -139,10 +142,7 @@ impl Target {
         let is_same = |next: &Self| {
             (next.is_https, &next.host, next.port) == (self.is_https, &self.host, self.port)
         };
-        Self::parse(location)
-            .ok()
-            .filter(|next| next.is_https || allow_private_ips)
-            .filter(is_same)
+        Self::parse(location).ok().filter(is_same)
     }
 
     fn host_header(&self) -> String {
@@ -156,26 +156,25 @@ impl Target {
         }
     }
 
-    async fn addresses(&self, allow_private_ips: bool) -> Result<Vec<SocketAddr>, DataError> {
-        if !allow_private_ips && !self.is_https {
-            return Err(DataError::DisallowedHost(format!(
-                "{} needs an address that starts with https://",
-                self.host
-            )));
-        }
-        let found = tokio::net::lookup_host((self.host.as_str(), self.port))
-            .await
-            .map_err(|_| DataError::Proxy(format!("{} was not found", self.host)))?;
-        let addresses: Vec<SocketAddr> = found
-            .filter(|address| self.is_https || is_at_home(address.ip()))
-            .collect();
-        match addresses.is_empty() {
-            true => Err(DataError::DisallowedHost(format!(
-                "{} needs an address that starts with https://",
-                self.host
-            ))),
-            false => Ok(addresses),
-        }
+    fn full_uri(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
+        let authority = self.host_header();
+        format!("{scheme}://{authority}{}", self.path)
+    }
+}
+
+async fn resolve_addresses(host: &str, port: u16, is_https: bool) -> Result<Vec<SocketAddr>, DataError> {
+    let found = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| DataError::Proxy(format!("{host} was not found")))?;
+    let addresses: Vec<SocketAddr> = found
+        .filter(|address| is_https || is_at_home(address.ip()))
+        .collect();
+    match addresses.is_empty() {
+        true => Err(DataError::DisallowedHost(format!(
+            "{host} needs an address that starts with https://"
+        ))),
+        false => Ok(addresses),
     }
 }
 
@@ -188,15 +187,74 @@ fn is_at_home(ip: IpAddr) -> bool {
     }
 }
 
-pub struct PluginHttp {
+#[derive(Clone)]
+struct PluginConnector {
     tls_config: Arc<rustls::ClientConfig>,
+}
+
+impl Service<Uri> for PluginConnector {
+    type Response = MaybeTlsStream;
+    type Error = DataError;
+    type Future = BoxConnectFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls_config = Arc::clone(&self.tls_config);
+        Box::pin(async move {
+            let is_https = match uri.scheme_str() {
+                Some("https") => true,
+                Some("http") => false,
+                _ => {
+                    return Err(DataError::InvalidArgument(
+                        "this is not a web address".to_owned(),
+                    ));
+                }
+            };
+            let host = uri
+                .host()
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| DataError::InvalidArgument("this is not a web address".to_owned()))?
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+            let addresses = resolve_addresses(&host, port, is_https).await?;
+            let (v4, v6): (Vec<_>, Vec<_>) = addresses.into_iter().partition(SocketAddr::is_ipv4);
+            let attempts = [v4, v6].map(|addresses| {
+                Box::pin(async move { TcpStream::connect(&addresses[..]).await })
+            });
+            let (tcp, _) = select_ok(attempts)
+                .await
+                .map_err(|_| DataError::Proxy(format!("{host} cannot be reached")))?;
+            if is_https {
+                let name = ServerName::try_from(host)
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                let tls = TlsConnector::from(tls_config)
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                Ok(MaybeTlsStream::tls(tls))
+            } else {
+                Ok(MaybeTlsStream::plain(tcp))
+            }
+        })
+    }
+}
+
+pub struct PluginHttp {
+    client: PooledClient<PluginConnector>,
     timeout: Duration,
 }
 
 impl PluginHttp {
     pub fn new(timeout: Duration) -> Result<Self, DataError> {
-        Ok(Self {
+        let connector = PluginConnector {
             tls_config: default_tls_config()?,
+        };
+        Ok(Self {
+            client: build_pooled_client(connector),
             timeout,
         })
     }
@@ -209,17 +267,22 @@ impl PluginHttp {
     ) -> Result<FetchReply, DataError> {
         let mut target = Target::parse(url)?;
         let host = target.host.clone();
+        if !target.is_https && !allow_private_ips {
+            return Err(DataError::DisallowedHost(format!(
+                "{host} needs an address that starts with https://"
+            )));
+        }
         let method = options.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|_| DataError::InvalidArgument("unknown method".to_owned()))?;
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
-                let reply = self.send_once(&target, &method, options, allow_private_ips).await?;
+                let reply = self.send_once(&target, &method, options).await?;
                 let next = reply
                     .headers
                     .get("location")
                     .filter(|_| (300..400).contains(&reply.status) && method == Method::GET)
-                    .and_then(|location| target.follow(location, allow_private_ips));
+                    .and_then(|location| target.follow(location));
                 match next {
                     Some(next) => target = next,
                     None => return Ok(reply),
@@ -240,38 +303,10 @@ impl PluginHttp {
         target: &Target,
         method: &Method,
         options: &FetchOptions,
-        allow_private_ips: bool,
     ) -> Result<FetchReply, DataError> {
-        let failed = |_| DataError::Proxy(format!("the connection to {} broke", target.host));
-        let (v4, v6): (Vec<_>, Vec<_>) = target
-            .addresses(allow_private_ips)
-            .await?
-            .into_iter()
-            .partition(SocketAddr::is_ipv4);
-        let attempts = [v4, v6].map(|addresses| {
-            Box::pin(async move { TcpStream::connect(&addresses[..]).await })
-        });
-        let (tcp, _) = select_ok(attempts)
-            .await
-            .map_err(|_| DataError::Proxy(format!("{} cannot be reached", target.host)))?;
-        let (mut sender, connection) = if target.is_https {
-            let name = ServerName::try_from(target.host.clone())
-                .map_err(|err| DataError::Tls(err.to_string()))?;
-            let tls = TlsConnector::from(self.tls_config.clone())
-                .connect(name, tcp)
-                .await
-                .map_err(|err| DataError::Tls(err.to_string()))?;
-            let (sender, connection) = http1::handshake(TokioIo::new(tls)).await.map_err(failed)?;
-            (sender, tokio::spawn(async move { connection.await.is_ok() }))
-        } else {
-            let (sender, connection) = http1::handshake(TokioIo::new(tcp)).await.map_err(failed)?;
-            (sender, tokio::spawn(async move { connection.await.is_ok() }))
-        };
-        let _connection = AbortOnDrop(connection);
-
         let mut request = hyper::Request::builder()
             .method(method)
-            .uri(&target.path)
+            .uri(target.full_uri())
             .header(header::HOST, target.host_header())
             .header(header::USER_AGENT, concat!("Sunrise/", env!("CARGO_PKG_VERSION")));
         for (name, value) in &options.headers {
@@ -288,16 +323,11 @@ impl PluginHttp {
         let request = request
             .body(Full::new(body))
             .map_err(|err| DataError::InvalidArgument(err.to_string()))?;
-        let response = sender.send_request(request).await.map_err(failed)?;
+        let response = send_request(&self.client, request, |_| {
+            DataError::Proxy(format!("the connection to {} broke", target.host))
+        })
+        .await?;
         read_reply(&target.host, response).await
-    }
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<bool>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -440,6 +470,184 @@ mod tests {
         let err = http().send(&url, &FetchOptions::default(), false).await.unwrap_err();
         assert!(matches!(err, DataError::DisallowedHost(_)), "{err}");
         assert!(!server.is_finished(), "the server was asked");
+        server.abort();
+    }
+
+    async fn serve_keep_alive() -> (u16, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: hyper::Request<Incoming>| async move {
+                        let resp = match req.uri().path() {
+                            "/first" => hyper::Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"one")))
+                                .unwrap(),
+                            "/second" => hyper::Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"two")))
+                                .unwrap(),
+                            "/redirect" => hyper::Response::builder()
+                                .status(302)
+                                .header(header::LOCATION, "/final")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            "/final" => hyper::Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"landed")))
+                                .unwrap(),
+                            _ => hyper::Response::builder()
+                                .status(404)
+                                .body(Full::new(Bytes::from_static(b"missing")))
+                                .unwrap(),
+                        };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, accepts, server)
+    }
+
+    #[tokio::test]
+    async fn reuses_connection_across_sequential_requests_and_same_origin_redirect() {
+        use std::sync::atomic::Ordering;
+
+        let (port, accepts, server) = serve_keep_alive().await;
+        let client = PluginHttp::new(Duration::from_secs(2)).unwrap();
+        let get = FetchOptions::default();
+
+        let r1 = client
+            .send(&format!("http://127.0.0.1:{port}/first"), &get, true)
+            .await
+            .unwrap();
+        assert_eq!((r1.status, r1.body.as_str()), (200, "one"));
+
+        let r2 = client
+            .send(&format!("http://127.0.0.1:{port}/second"), &get, true)
+            .await
+            .unwrap();
+        assert_eq!((r2.status, r2.body.as_str()), (200, "two"));
+
+        let r3 = client
+            .send(&format!("http://127.0.0.1:{port}/redirect"), &get, true)
+            .await
+            .unwrap();
+        assert_eq!((r3.status, r3.body.as_str()), (200, "landed"));
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "expected a single TCP connection to be reused across requests and same-origin redirect"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recovers_from_stale_closed_pooled_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            for body in ["first", "second"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let reply = ok(body);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let client = PluginHttp::new(Duration::from_secs(2)).unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let get = FetchOptions::default();
+
+        let r1 = client.send(&url, &get, true).await.unwrap();
+        assert_eq!(r1.body, "first");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let r2 = client.send(&url, &get, true).await.unwrap();
+        assert_eq!(r2.body, "second");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_server_could_have_done_already_is_not_sent_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 4096]).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for (method, times) in [("POST", 1), ("GET", 2)] {
+            let options = FetchOptions {
+                method: Some(method.to_owned()),
+                ..FetchOptions::default()
+            };
+            http().send(&url, &options, true).await.unwrap_err();
+            assert_eq!(asked.swap(0, Ordering::SeqCst), times, "{method}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn regression_per_request_connections_fail_reuse_assertion() {
+        use std::sync::atomic::Ordering;
+        use crate::http_client::build_pooled_client_with_pool;
+
+        let (port, accepts, server) = serve_keep_alive().await;
+        let unpooled = PluginHttp {
+            client: build_pooled_client_with_pool(
+                PluginConnector {
+                    tls_config: default_tls_config().unwrap(),
+                },
+                0,
+                Some(Duration::ZERO),
+            ),
+            timeout: Duration::from_secs(2),
+        };
+        let get = FetchOptions::default();
+        for path in ["/first", "/second", "/first"] {
+            let reply = unpooled
+                .send(&format!("http://127.0.0.1:{port}{path}"), &get, true)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200);
+        }
+        let total_accepts = accepts.load(Ordering::SeqCst);
+        assert_eq!(total_accepts, 3);
+        assert_ne!(
+            total_accepts, 1,
+            "unpooled per-request connections must fail the single-connection reuse check"
+        );
         server.abort();
     }
 }

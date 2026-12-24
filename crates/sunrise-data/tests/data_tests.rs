@@ -22,13 +22,15 @@ use sunrise_abi::{
     SyntheticReplayRequest,
 };
 use sunrise_data::{
-    DataError, EphemeralCa, EventPredicate, GatewayCompression, GatewayPipeline,
-    GatewayStreamRelay, JsonConfigStore, LoopbackProxy, LoopbackProxyConfig, PlatformSecretVault,
-    RateLimitTracker, RedbKvStore, RestAllowlist, RestHookOutcome, RestPipeline,
-    RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker,
-    TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX, ZlibStreamCompressor,
-    ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor, is_allowed_proxy_host,
-    is_scrubbed_header, is_valid_dns_hostname, route_bucket_key, sha256_bytes,
+    DEFAULT_MAX_CONFIG_BYTES, DEFAULT_MAX_SECRET_VALUE_BYTES, DataError, EphemeralCa,
+    EventPredicate, GatewayCompression, GatewayPipeline, GatewayStreamRelay, JsonConfigStore,
+    LoopbackProxy, LoopbackProxyConfig, MAX_SECRET_KEY_BYTES, MAX_SEGMENT_BYTES,
+    PlatformSecretVault, RateLimitTracker, RedbKvStore, RestAllowlist, RestHookOutcome,
+    RestPipeline, RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle,
+    TelemetryBlocker, TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX,
+    ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor,
+    is_allowed_proxy_host, is_scrubbed_header, is_valid_dns_hostname, route_bucket_key,
+    sha256_bytes, validate_plugin_id, validate_segment,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -1761,6 +1763,237 @@ fn the_store_knows_which_servers_and_dms_could_be_unread() {
     store.ingest_event("USER_GUILD_SETTINGS_UPDATE", unmuted).unwrap();
     assert_eq!(sorted(store.unread_dm_ids()), [32, 34]);
     assert_eq!(sorted(store.server_ids(false)), [10, 20]);
+}
+
+#[test]
+fn validate_segment_and_plugin_id_reject_windows_reserved_and_unsafe_names() {
+    let invalid_names = [
+        "",
+        ".",
+        "..",
+        "foo..bar",
+        "CON",
+        "con",
+        "Con",
+        "NUL",
+        "nul",
+        "AUX",
+        "aux",
+        "PRN",
+        "prn",
+        "COM1",
+        "com1",
+        "COM9",
+        "LPT1",
+        "lpt1",
+        "LPT9",
+        "con.json",
+        "NUL.txt",
+        "COM\u{00B9}",
+        "LPT\u{00B2}",
+        "victim:ads",
+        "C:foo",
+        " plugin  ",
+        "plugin ",
+        " plugin",
+        "\tplugin",
+        "plugin.",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a/b",
+        "a\\b",
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\0b",
+        "a\nb",
+        "a\x1fb",
+        "a\x7fb",
+    ];
+    for name in invalid_names {
+        assert!(
+            matches!(
+                validate_segment("plugin_id", name),
+                Err(DataError::InvalidArgument(_))
+            ),
+            "validate_segment should reject {name:?}"
+        );
+        assert!(
+            matches!(validate_plugin_id(name), Err(DataError::InvalidArgument(_))),
+            "validate_plugin_id should reject {name:?}"
+        );
+    }
+
+    let too_long_segment = "a".repeat(MAX_SEGMENT_BYTES + 1);
+    assert!(matches!(
+        validate_segment("plugin_id", &too_long_segment),
+        Err(DataError::InvalidArgument(_))
+    ));
+    let max_segment = "a".repeat(MAX_SEGMENT_BYTES);
+    assert!(validate_segment("plugin_id", &max_segment).is_ok());
+
+    for valid_plugin in ["silent-typing", "plugin_2", "MyPlugin123", "console", "null-check"] {
+        assert!(validate_segment("plugin_id", valid_plugin).is_ok());
+        assert!(validate_plugin_id(valid_plugin).is_ok());
+    }
+
+    let internal_keys = [
+        "_sunrise_disabled_plugins",
+        "_sunrise_allowed_permissions",
+        "_sunrise_enabled_themes",
+        "_sunrise_typed_servers",
+    ];
+    let temp = TempDir::new().unwrap();
+    let cfg = JsonConfigStore::new(temp.path().join("config")).unwrap();
+    for key in internal_keys {
+        assert!(validate_segment("plugin_id", key).is_ok());
+        assert!(matches!(
+            validate_plugin_id(key),
+            Err(DataError::InvalidArgument(_))
+        ));
+        cfg.set(key, r#"{"ok":true}"#).unwrap();
+        assert_eq!(cfg.get(key).unwrap().as_deref(), Some(r#"{"ok":true}"#));
+    }
+}
+
+#[test]
+fn json_config_store_enforces_size_quota_and_segment_validation() {
+    let temp = TempDir::new().unwrap();
+    let cfg = JsonConfigStore::with_max_bytes(temp.path().join("small-config"), 64).unwrap();
+    assert_eq!(cfg.max_config_bytes(), 64);
+
+    cfg.set("demo", r#"{"enabled":true}"#).unwrap();
+    let oversized = format!(r#"{{"data":"{}"}}"#, "x".repeat(64));
+    assert!(oversized.len() > 64);
+    assert!(matches!(
+        cfg.set("demo", &oversized),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert_eq!(cfg.get("demo").unwrap().as_deref(), Some(r#"{"enabled":true}"#));
+
+    for bad_id in ["CON", "victim:ads", ".", "plugin ", "plugin."] {
+        assert!(matches!(
+            cfg.set(bad_id, "{}"),
+            Err(DataError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cfg.get(bad_id),
+            Err(DataError::InvalidArgument(_))
+        ));
+    }
+
+    let default_cfg = JsonConfigStore::new(temp.path().join("default-config")).unwrap();
+    assert_eq!(default_cfg.max_config_bytes(), DEFAULT_MAX_CONFIG_BYTES);
+    let over_default = format!(r#"{{"blob":"{}"}}"#, "a".repeat(DEFAULT_MAX_CONFIG_BYTES));
+    assert!(matches!(
+        default_cfg.set("demo", &over_default),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(default_cfg.get("demo").unwrap().is_none());
+}
+
+#[test]
+fn secret_vault_enforces_key_length_value_cap_and_namespace_quotas() {
+    let temp = TempDir::new().unwrap();
+    let vault = PlatformSecretVault::sandbox(temp.path().join("default-vault")).unwrap();
+
+    let max_key = "k".repeat(MAX_SECRET_KEY_BYTES);
+    vault.set("demo", &max_key, "ok").unwrap();
+    assert_eq!(vault.get("demo", &max_key).unwrap().as_deref(), Some("ok"));
+
+    let too_long_key = "k".repeat(MAX_SECRET_KEY_BYTES + 1);
+    assert!(matches!(
+        vault.set("demo", &too_long_key, "ok"),
+        Err(DataError::InvalidArgument(_))
+    ));
+
+    let over_value_cap = "v".repeat(DEFAULT_MAX_SECRET_VALUE_BYTES + 1);
+    assert!(matches!(
+        vault.set("demo", "big", &over_value_cap),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(vault.get("demo", "big").unwrap().is_none());
+
+    for bad_ns in ["CON", "victim:ads", ".", "plugin ", "plugin."] {
+        assert!(matches!(
+            vault.set(bad_ns, "k", "v"),
+            Err(DataError::InvalidArgument(_))
+        ));
+    }
+
+    let count_vault = PlatformSecretVault::sandbox(temp.path().join("count-vault"))
+        .unwrap()
+        .with_quotas(128, 3, 4096);
+    assert!(matches!(
+        count_vault.set("ns1", "big", &"x".repeat(129)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    count_vault.set("ns1", "k1", "v1").unwrap();
+    count_vault.set("ns1", "k2", "v2").unwrap();
+    count_vault.set("ns1", "k3", "v3").unwrap();
+    assert!(matches!(
+        count_vault.set("ns1", "k4", "v4"),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    // Overwriting an existing key does not consume an additional entry slot.
+    count_vault.set("ns1", "k2", "v2-updated").unwrap();
+    assert_eq!(
+        count_vault.get("ns1", "k2").unwrap().as_deref(),
+        Some("v2-updated")
+    );
+    // Independent namespaces have independent quotas.
+    count_vault.set("ns2", "k1", "other").unwrap();
+    // Deleting an entry reclaims its slot.
+    count_vault.delete("ns1", "k1").unwrap();
+    count_vault.set("ns1", "k4", "v4").unwrap();
+    assert_eq!(count_vault.get("ns1", "k4").unwrap().as_deref(), Some("v4"));
+
+    // Sandbox encryption adds 52 bytes of overhead per secret, so a 100-byte value is 152 bytes.
+    let byte_dir = temp.path().join("byte-vault");
+    let byte_vault = PlatformSecretVault::sandbox(&byte_dir)
+        .unwrap()
+        .with_quotas(256, 128, 220);
+    byte_vault.set("ns1", "a", &"a".repeat(100)).unwrap();
+    assert!(matches!(
+        byte_vault.set("ns1", "b", &"b".repeat(100)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(byte_vault.get("ns1", "b").unwrap().is_none());
+
+    // Reopening the vault preserves per-namespace byte accounting.
+    let reopened = PlatformSecretVault::sandbox(&byte_dir)
+        .unwrap()
+        .with_quotas(256, 128, 220);
+    assert!(matches!(
+        reopened.set("ns1", "b", &"b".repeat(100)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    reopened.delete("ns1", "a").unwrap();
+    reopened.set("ns1", "b", &"b".repeat(100)).unwrap();
+    assert_eq!(
+        reopened.get("ns1", "b").unwrap().as_deref(),
+        Some("b".repeat(100).as_str())
+    );
+}
+
+#[test]
+fn a_damaged_vault_index_does_not_stop_saving() {
+    let temp = TempDir::new().unwrap();
+    let vault = PlatformSecretVault::sandbox(temp.path()).unwrap();
+    vault.set("p", "k", "1").unwrap();
+    let index = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(".ns-"))
+        .unwrap();
+    for damaged in [&b""[..], &b"\0\0\0"[..], &b"\xff\xfe\x80"[..]] {
+        std::fs::write(&index, damaged).unwrap();
+        vault.set("p", "k", "2").unwrap();
+        std::fs::write(&index, damaged).unwrap();
+        vault.delete("p", "k").unwrap();
+        assert!(vault.get("p", "k").unwrap().is_none());
+    }
 }
 
 #[tokio::test]
