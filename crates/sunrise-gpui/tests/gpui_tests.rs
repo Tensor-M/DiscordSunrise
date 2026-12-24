@@ -1874,13 +1874,16 @@ fn settings_sidebar_native_splice_inserts_sunrise_directly_under_phoenix_and_fir
 }
 
 #[test]
-fn composite_asset_source_serves_sunrise_svg_and_custom_plugin_assets_as_borrowed_cow() {
+fn composite_asset_source_serves_sunrise_plugin_and_rotated_svgs() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;
     use sunrise_gpui::assets::{
         COW_OPTION_BORROWED_TAG, COW_OPTION_NONE_TAG, SUNRISE_ICON_ASSET_PATH,
         SUNRISE_ICON_SVG_BYTES, asset_intercept_hits, install_composite_asset_load_orig_ptr,
-        register_custom_asset, set_sunrise_icon_alias_path, sunrise_composite_asset_load_detour,
+        normalize_plugin_svg_asset_path, register_custom_asset, register_plugin_svg_asset,
+        resolve_rotated_svg_asset, set_sunrise_icon_alias_path,
+        sunrise_composite_asset_load_detour, unregister_plugin_assets,
+        wrap_svg_with_center_rotation,
     };
 
     assert!(SUNRISE_ICON_SVG_BYTES.len() > 200);
@@ -1949,6 +1952,47 @@ fn composite_asset_source_serves_sunrise_svg_and_custom_plugin_assets_as_borrowe
     assert_eq!(out_alias[0], COW_OPTION_BORROWED_TAG);
     assert_eq!(out_alias[1], SUNRISE_ICON_SVG_BYTES.as_ptr() as u64);
     set_sunrise_icon_alias_path(None);
+
+    let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
+    let (plugin_path, _) = register_plugin_svg_asset("asset-test-plugin", "glyph.svg", svg_src.to_vec());
+    assert_eq!(
+        plugin_path,
+        normalize_plugin_svg_asset_path("asset-test-plugin", "glyph.svg")
+    );
+    assert_eq!(plugin_path, "sunrise/icons/asset-test-plugin/glyph.svg");
+
+    let rot_bytes = wrap_svg_with_center_rotation(svg_src, -12).expect("wrapped svg");
+    let rot_str = std::str::from_utf8(&rot_bytes).expect("utf8");
+    assert!(rot_str.contains("translate(12.00 12.00) rotate(-12)"));
+    assert!(rot_str.contains("translate(-12.00 -12.00)"));
+
+    let rot_path = resolve_rotated_svg_asset(&plugin_path, -12);
+    assert_eq!(rot_path, format!("{plugin_path}#rot=-12"));
+    assert_eq!(resolve_rotated_svg_asset(&plugin_path, 0), plugin_path);
+
+    let mut out_rot = [0u64; 3];
+    unsafe {
+        sunrise_composite_asset_load_detour(
+            &mut out_rot,
+            std::ptr::null(),
+            rot_path.as_ptr(),
+            rot_path.len(),
+        );
+    }
+    assert_eq!(out_rot[0], COW_OPTION_BORROWED_TAG);
+    assert_eq!(out_rot[2], rot_bytes.len() as u64);
+
+    assert!(unregister_plugin_assets("asset-test-plugin") >= 2);
+    let mut out_after_unreg = [0u64; 3];
+    unsafe {
+        sunrise_composite_asset_load_detour(
+            &mut out_after_unreg,
+            std::ptr::null(),
+            plugin_path.as_ptr(),
+            plugin_path.len(),
+        );
+    }
+    assert_eq!(out_after_unreg[0], COW_OPTION_NONE_TAG);
 
     let passthrough = "icons/Fire.svg";
     let mut out_pass = [0u64; 3];
@@ -2093,21 +2137,18 @@ fn universal_gui_mutation_engine_prepend_append_insert_replace_hide_and_patch_st
 #[test]
 fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_actions() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use sunrise_gpui::native_settings::{
-        BADGE_DESC_ICON_OFFSET, BADGE_DESC_SIZE, DEFAULT_SETTINGS_FRAME_MAX_WIDTH,
-        NAV_ENTRY_ELEMENT_ID_OFFSET, NativePluginRow, NativeSettingsAction, NativeSettingsBindings,
-        NativeSettingsPageSnapshot, NativeThemeRow, PhoenixSharedString24, RawVecRcNode,
+        DEFAULT_SETTINGS_FRAME_MAX_WIDTH, NAV_ENTRY_ELEMENT_ID_OFFSET, NativePluginRow,
+        NativeSettingsAction, NativeSettingsPageSnapshot, NativeThemeRow,
         activate_sunrise_settings_page, deactivate_sunrise_settings_page,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
-        install_us_nav_item_on_click_orig_ptr, is_native_settings_page_ready,
-        is_sunrise_settings_page_active, make_phoenix_shared_string_24,
-        native_settings_page_renders, register_native_settings_action_callback,
-        sunrise_us_item_click_detour, sunrise_us_nav_item_on_click_detour,
-        sunrise_us_pane_dispatch_detour, sunrise_us_render_nav_item_detour,
-        update_native_settings_snapshot,
+        install_native_settings_detour_orig_ptrs, install_us_nav_item_on_click_orig_ptr,
+        is_native_settings_page_ready, is_sunrise_settings_page_active,
+        make_phoenix_shared_string_24, native_settings_page_renders,
+        register_native_settings_action_callback, sunrise_us_item_click_detour,
+        sunrise_us_nav_item_on_click_detour, sunrise_us_pane_dispatch_detour,
+        sunrise_us_render_nav_item_detour, update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::{
         DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
@@ -2129,8 +2170,6 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
     assert_eq!(unsafe { read_phoenix_shared_string_24(long_ss.0.as_ptr()) }, Some(long_text));
 
     static LAST_SELECTED: AtomicU8 = AtomicU8::new(99);
-    static ROW_COUNT: AtomicUsize = AtomicUsize::new(0);
-    static LAST_FRAME_WIDTH_BITS: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn mock_nav_item(
         _entry: *const u8,
@@ -2159,112 +2198,8 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
         0x33330usize as *mut c_void
     }
 
-    unsafe extern "C" fn mock_us_content(
-        _id: *const u8,
-        _len: usize,
-        elem: *mut c_void,
-        _flag: u8,
-    ) -> *mut c_void {
-        elem
-    }
-
-    unsafe extern "C" fn mock_us_frame(
-        elem: *mut c_void,
-        max_w: f32,
-        _pad: f32,
-        _flag: u8,
-    ) -> *mut c_void {
-        LAST_FRAME_WIDTH_BITS.store(max_w.to_bits() as usize, Ordering::Release);
-        elem
-    }
-
-    unsafe extern "C" fn mock_text(
-        _s: *const PhoenixSharedString24,
-        _theme: *const c_void,
-    ) -> *mut c_void {
-        0x44440usize as *mut c_void
-    }
-
-    unsafe extern "C" fn mock_row_build(
-        _t: *const PhoenixSharedString24,
-        _s: *const PhoenixSharedString24,
-        _ctrl: *mut c_void,
-        _theme: *const c_void,
-    ) -> *mut c_void {
-        ROW_COUNT.fetch_add(1, Ordering::AcqRel);
-        0x55550usize as *mut c_void
-    }
-
-    unsafe extern "C" fn mock_row_wrap(
-        _id: *const u8,
-        _len: usize,
-        row: *mut c_void,
-    ) -> *mut c_void {
-        row
-    }
-
-    unsafe extern "C" fn mock_section(vec_hdr: *const RawVecRcNode) -> *mut c_void {
-        unsafe {
-            let v = *vec_hdr;
-            if !v.ptr.is_null() && v.cap > 0 {
-                let layout = Layout::from_size_align(v.cap * 8, 8).unwrap();
-                dealloc(v.ptr as *mut u8, layout);
-            }
-        }
-        0x66660usize as *mut c_void
-    }
-
-    unsafe extern "C" fn mock_append(parent: *mut c_void, _child: *mut c_void) -> *mut c_void {
-        parent
-    }
-
-    unsafe extern "C" fn mock_badge_a(
-        out: *mut [u8; BADGE_DESC_SIZE],
-        _id: *const u8,
-        _len: usize,
-        _label: *const PhoenixSharedString24,
-    ) -> *mut [u8; BADGE_DESC_SIZE] {
-        unsafe {
-            std::ptr::write_bytes(out, 0, 1);
-            *((*out).as_mut_ptr().add(BADGE_DESC_ICON_OFFSET) as *mut u16) = 0xFFFF;
-        }
-        out
-    }
-
-    unsafe extern "C" fn mock_badge_b(
-        _desc: *const [u8; BADGE_DESC_SIZE],
-        _theme: *const c_void,
-    ) -> *mut c_void {
-        0x77770usize as *mut c_void
-    }
-
-    unsafe extern "C" fn mock_v_flex() -> *mut c_void {
-        0x88880usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_alloc(size: usize, align: usize) -> *mut u8 {
-        let layout = Layout::from_size_align(size.max(1), align.max(8)).unwrap();
-        unsafe { alloc_zeroed(layout) }
-    }
-
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_content: Some(mock_us_content),
-        us_frame: Some(mock_us_frame),
-        settings_page_title: Some(mock_text),
-        settings_page_desc: Some(mock_text),
-        settings_row_build: Some(mock_row_build),
-        settings_row_wrap: Some(mock_row_wrap),
-        settings_page_section: Some(mock_section),
-        settings_section_append: Some(mock_append),
-        native_badge_a: Some(mock_badge_a),
-        native_badge_b: Some(mock_badge_b),
-        settings_secondary_btn_a: None,
-        settings_secondary_btn_b: None,
-        node_v_flex: Some(mock_v_flex),
-        node_h_flex: None,
-        node_set_id: None,
-        node_push_any: None,
-        tracking_alloc: Some(mock_alloc),
-    });
+    open_settings_page_for_tests();
+    deactivate_sunrise_settings_page();
     install_native_settings_detour_orig_ptrs(
         mock_nav_item as *mut c_void,
         mock_orig_item_click as *mut c_void,
@@ -2350,8 +2285,6 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
     }
 
     let renders_before = native_settings_page_renders();
-    ROW_COUNT.store(0, Ordering::Release);
-    let _ = mock_row_build;
     unsafe {
         let pane_res = sunrise_us_pane_dispatch_detour(
             native_tab_a.as_ptr() as *const u8,
@@ -2359,9 +2292,9 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             1,
             std::ptr::null_mut(),
         );
-        assert_eq!(pane_res as usize, 0x88880);
+        assert_eq!(pane_res as usize, TEST_SETTINGS_V_FLEX_PTR);
         assert_eq!(
-            f32::from_bits(LAST_FRAME_WIDTH_BITS.load(Ordering::Acquire) as u32),
+            f32::from_bits(TEST_SETTINGS_LAST_FRAME_WIDTH_BITS.load(Ordering::Acquire) as u32),
             DEFAULT_SETTINGS_FRAME_MAX_WIDTH
         );
 
@@ -2370,7 +2303,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        assert_eq!(item_res as usize, 0x88880);
+        assert_eq!(item_res as usize, TEST_SETTINGS_V_FLEX_PTR);
     }
     assert_eq!(native_settings_page_renders(), renders_before + 2);
     let sim_page_host = sunrise_gpui::splicer::SimulatedPhoenixHostOps::default();
@@ -2488,12 +2421,9 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
         register_global_mutation_engine, sunrise_div_request_layout_detour,
     };
     use sunrise_gpui::native_settings::{
-        NativeSettingsBindings, PhoenixSharedString24, RawVecRcNode, US_CONTENT_HDR_COPY_SIZE,
-        US_CONTENT_HDR_CRUMBS_NONE, US_CONTENT_HDR_CRUMBS_OFFSET, US_CONTENT_HDR_TITLE_OFFSET,
-        activate_sunrise_settings_page, deactivate_sunrise_settings_page,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
-        install_us_content_hdr_orig_ptr, record_wrapped_cx_theme, sunrise_us_content_hdr_detour,
-        unwrap_mana_cx_theme,
+        US_CONTENT_HDR_COPY_SIZE, US_CONTENT_HDR_CRUMBS_NONE, US_CONTENT_HDR_CRUMBS_OFFSET,
+        US_CONTENT_HDR_TITLE_OFFSET, deactivate_sunrise_settings_page,
+        install_us_content_hdr_orig_ptr, sunrise_us_content_hdr_detour, unwrap_mana_cx_theme,
     };
     use sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
     use sunrise_gpui::seams::{SeamCoordinator, register_global_seam_coordinator};
@@ -2540,72 +2470,7 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
         0x99990usize as *mut c_void
     }
 
-    unsafe extern "C" fn mock_hdr_pane(_a: *const u8, _w: *mut c_void, _f: u8, _app: *mut c_void) -> *mut c_void {
-        0x12340usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_hdr_frame(elem: *mut c_void, _w: f32, _p: f32, _f: u8) -> *mut c_void {
-        elem
-    }
-    unsafe extern "C" fn mock_hdr_text(_s: *const PhoenixSharedString24, _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_hdr_row(
-        _t: *const PhoenixSharedString24,
-        _s: *const PhoenixSharedString24,
-        _c: *mut c_void,
-        _th: *const c_void,
-    ) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_hdr_wrap(_id: *const u8, _len: usize, row: *mut c_void) -> *mut c_void {
-        row
-    }
-    unsafe extern "C" fn mock_hdr_sec(_v: *const RawVecRcNode) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_hdr_app(p: *mut c_void, _c: *mut c_void) -> *mut c_void {
-        p
-    }
-    unsafe extern "C" fn mock_hdr_ba(
-        out: *mut [u8; 0x50],
-        _id: *const u8,
-        _l: usize,
-        _s: *const PhoenixSharedString24,
-    ) -> *mut [u8; 0x50] {
-        out
-    }
-    unsafe extern "C" fn mock_hdr_bb(_d: *const [u8; 0x50], _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_hdr_alloc(_sz: usize, _al: usize) -> *mut u8 {
-        0x10000usize as *mut u8
-    }
-
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_content: None,
-        us_frame: Some(mock_hdr_frame),
-        settings_page_title: Some(mock_hdr_text),
-        settings_page_desc: Some(mock_hdr_text),
-        settings_row_build: Some(mock_hdr_row),
-        settings_row_wrap: Some(mock_hdr_wrap),
-        settings_page_section: Some(mock_hdr_sec),
-        settings_section_append: Some(mock_hdr_app),
-        native_badge_a: Some(mock_hdr_ba),
-        native_badge_b: Some(mock_hdr_bb),
-        settings_secondary_btn_a: None,
-        settings_secondary_btn_b: None,
-        node_v_flex: None,
-        node_h_flex: None,
-        node_set_id: None,
-        node_push_any: None,
-        tracking_alloc: Some(mock_hdr_alloc),
-    });
-    install_native_settings_detour_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_hdr_pane as *mut c_void,
-    );
-    unsafe { record_wrapped_cx_theme(wrapped0.as_ptr() as *const u8) };
+    open_settings_page_for_tests();
 
     install_us_content_hdr_orig_ptr(mock_hdr as *mut c_void);
     let mut hdr_buf = [0u8; US_CONTENT_HDR_COPY_SIZE];
@@ -2613,7 +2478,6 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
     unsafe {
         write_inline_shared_string_24(hdr_buf.as_mut_ptr().add(US_CONTENT_HDR_TITLE_OFFSET), "Phoenix");
     }
-    assert!(activate_sunrise_settings_page());
     let title_hits_before = HDR_TITLE_OK.load(Ordering::Acquire);
     unsafe {
         let _ = sunrise_us_content_hdr_detour(
@@ -2846,14 +2710,11 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
 fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use parking_lot::Mutex;
-    use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use sunrise_gpui::native_settings::{
-        NAV_SECTION_ID_CUSTOM_TAG, NavSectionIdCustom, NativeSettingsBindings,
-        PhoenixSharedString24, RawVecRcNode, WRAP_CTX_SELECTED_ID_OFFSET, WRAP_CTX_SIZE,
+        NAV_SECTION_ID_CUSTOM_TAG, NavSectionIdCustom, WRAP_CTX_SELECTED_ID_OFFSET, WRAP_CTX_SIZE,
         WRAP_CTX_THEME_OFFSET, activate_sunrise_settings_page, deactivate_sunrise_settings_page,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
         install_us_nav_item_on_click_orig_ptr, install_us_sidebar_row_wrap_orig_ptr,
         is_sunrise_settings_page_active, native_nav_unstick_count,
         sunrise_us_nav_item_on_click_detour, sunrise_us_sidebar_row_wrap_detour,
@@ -2876,81 +2737,8 @@ fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
 
-    unsafe extern "C" fn mock_noop_pane(
-        _a: *const u8,
-        _w: *mut c_void,
-        _f: u8,
-        _app: *mut c_void,
-    ) -> *mut c_void {
-        0x12340usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_noop_frame(
-        elem: *mut c_void,
-        _w: f32,
-        _p: f32,
-        _f: u8,
-    ) -> *mut c_void {
-        elem
-    }
-    unsafe extern "C" fn mock_text(_s: *const PhoenixSharedString24, _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_row(
-        _t: *const PhoenixSharedString24,
-        _s: *const PhoenixSharedString24,
-        _c: *mut c_void,
-        _th: *const c_void,
-    ) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_wrap(_id: *const u8, _len: usize, row: *mut c_void) -> *mut c_void {
-        row
-    }
-    unsafe extern "C" fn mock_sec(_v: *const RawVecRcNode) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_app(p: *mut c_void, _c: *mut c_void) -> *mut c_void {
-        p
-    }
-    unsafe extern "C" fn mock_ba(
-        out: *mut [u8; 0x50],
-        _id: *const u8,
-        _l: usize,
-        _s: *const PhoenixSharedString24,
-    ) -> *mut [u8; 0x50] {
-        out
-    }
-    unsafe extern "C" fn mock_bb(_d: *const [u8; 0x50], _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_alloc(sz: usize, al: usize) -> *mut u8 {
-        unsafe { alloc_zeroed(Layout::from_size_align(sz.max(1), al.max(8)).unwrap()) }
-    }
-
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_content: None,
-        us_frame: Some(mock_noop_frame),
-        settings_page_title: Some(mock_text),
-        settings_page_desc: Some(mock_text),
-        settings_row_build: Some(mock_row),
-        settings_row_wrap: Some(mock_wrap),
-        settings_page_section: Some(mock_sec),
-        settings_section_append: Some(mock_app),
-        native_badge_a: Some(mock_ba),
-        native_badge_b: Some(mock_bb),
-        settings_secondary_btn_a: None,
-        settings_secondary_btn_b: None,
-        node_v_flex: None,
-        node_h_flex: None,
-        node_set_id: None,
-        node_push_any: None,
-        tracking_alloc: Some(mock_alloc),
-    });
-    install_native_settings_detour_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_noop_pane as *mut c_void,
-    );
+    open_settings_page_for_tests();
+    deactivate_sunrise_settings_page();
 
     static WRAP_SELECTED_TAG: AtomicU8 = AtomicU8::new(0);
     static WRAP_SELECTED_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -3111,19 +2899,15 @@ fn settings_sidebar_selection_unstick_breadcrumb_and_close_reset() {
 
     clear_committed_hitboxes();
     deactivate_sunrise_settings_page();
-    let _ = dealloc;
 }
 
 #[test]
-fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
+fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use sunrise_gpui::assets::{
-        COW_OPTION_BORROWED_TAG, COW_OPTION_NONE_TAG, install_composite_asset_load_orig_ptr,
-        normalize_plugin_svg_asset_path, register_plugin_svg_asset,
-        sunrise_composite_asset_load_detour, unregister_plugin_assets,
-    };
+    use sunrise_abi::ChatbarAnchor;
+    use sunrise_gpui::assets::{register_plugin_svg_asset, unregister_plugin_assets};
     use sunrise_gpui::chatbar::{
         COMPOSER_ICON_SIZE_PX, ChatbarButtonRegistry, ChatbarButtonSpec, ICON_EYE,
         ICON_EYE_SLASH, chatbar_splice_count, clear_composer_gift_orig_ptr,
@@ -3134,55 +2918,21 @@ fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
         sunrise_composer_gift_detour,
     };
     use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, dispatch_native_hitbox_by_id, list_committed_hitboxes,
-        record_native_hitbox_for_frame,
+        clear_committed_hitboxes, clear_settings_hitboxes, dispatch_native_hitbox_by_id,
+        list_committed_hitboxes, record_native_hitbox_for_frame,
     };
     use sunrise_gpui::seams::{SeamCoordinator, register_global_seam_coordinator};
-    use sunrise_gpui::splicer::{
-        PhoenixAnyElement, register_global_materializer,
-    };
-
-    unsafe extern "C" fn mock_orig_load(
-        out: *mut [u64; 3],
-        _self_ptr: *const u8,
-        _path_ptr: *const u8,
-        path_len: usize,
-    ) -> *mut [u64; 3] {
-        unsafe {
-            (*out)[0] = COW_OPTION_NONE_TAG;
-            (*out)[1] = 0xCAFE;
-            (*out)[2] = path_len as u64;
-        }
-        out
-    }
-    install_composite_asset_load_orig_ptr(mock_orig_load as *mut c_void);
+    use sunrise_gpui::splicer::{PhoenixAnyElement, register_global_materializer};
 
     let idle_svg = b"<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"8\" fill=\"currentColor\"/></svg>";
     let active_svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 4L20 20\" stroke=\"currentColor\" stroke-width=\"2\"/></svg>";
-    let (idle_path, _idle_ref) =
+    let right_svg = b"<svg viewBox=\"0 0 24 24\"><rect width=\"20\" height=\"20\"/></svg>";
+    let (idle_path, _) =
         register_plugin_svg_asset("sample-chat-plugin", "idle.svg", idle_svg.to_vec());
-    let (active_path, _active_ref) =
+    let (active_path, _) =
         register_plugin_svg_asset("sample-chat-plugin", "active.svg", active_svg.to_vec());
-    assert_eq!(idle_path, normalize_plugin_svg_asset_path("sample-chat-plugin", "idle.svg"));
-    assert_eq!(idle_path, "sunrise/icons/sample-chat-plugin/idle.svg");
-    assert_eq!(active_path, "sunrise/icons/sample-chat-plugin/active.svg");
-
-    for (path, expected_len) in [
-        (idle_path.as_str(), idle_svg.len()),
-        (active_path.as_str(), active_svg.len()),
-    ] {
-        let mut out = [0u64; 3];
-        unsafe {
-            sunrise_composite_asset_load_detour(
-                &mut out,
-                std::ptr::null(),
-                path.as_ptr(),
-                path.len(),
-            );
-        }
-        assert_eq!(out[0], COW_OPTION_BORROWED_TAG);
-        assert_eq!(out[2], expected_len as u64);
-    }
+    let (right_path, _) =
+        register_plugin_svg_asset("sample-chat-plugin", "right.svg", right_svg.to_vec());
 
     let host = Arc::new(SimulatedPhoenixHostOps::new(
         PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET,
@@ -3261,6 +3011,23 @@ fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
         }
         out
     }
+    unsafe extern "C" fn mock_apps_valid(
+        out: *mut PhoenixAnyElement,
+        _c: *const c_void,
+        _f: *const u8,
+        _w: *const c_void,
+        _a: *mut c_void,
+    ) -> *mut PhoenixAnyElement {
+        unsafe {
+            *out = PhoenixAnyElement {
+                arena_token: 1,
+                element_ptr: 0xAABB_CC00,
+                vtable_ptr: 0x157f_7b980,
+                reserved: 0,
+            };
+        }
+        out
+    }
 
     install_composer_gift_orig_ptr(mock_gift_none as *mut c_void);
     let splices_none_before = chatbar_splice_count();
@@ -3300,11 +3067,31 @@ fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
     );
     assert_eq!(COMPOSER_ICON_SIZE_PX, 20.0);
 
+    install_composer_apps_orig_ptr(mock_apps_valid as *mut c_void);
+    let splices_before_apps = chatbar_splice_count();
+    let mut apps_pass_out = PhoenixAnyElement::empty();
+    unsafe {
+        sunrise_composer_apps_detour(
+            &mut apps_pass_out,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+    }
+    assert_eq!(chatbar_splice_count(), splices_before_apps);
+    assert_eq!(apps_pass_out.element_ptr, 0xAABB_CC00);
+
     clear_committed_hitboxes();
     record_native_hitbox_for_frame(
         "sunrise-chatbar-sample-chat-toggle",
         ClipRectF::new(920.0, 960.0, 952.0, 992.0),
     );
+    record_native_hitbox_for_frame(
+        "sunrise-market-open-old-card",
+        ClipRectF::new(400.0, 300.0, 700.0, 420.0),
+    );
+    clear_settings_hitboxes();
     let listed = list_committed_hitboxes();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].element_id, "sunrise-chatbar-sample-chat-toggle");
@@ -3328,51 +3115,44 @@ fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
         Some(active_path.as_str())
     );
 
-    unsafe extern "C" fn mock_apps_passthrough(
-        out: *mut PhoenixAnyElement,
-        _c: *const c_void,
-        _f: *const u8,
-        _w: *const c_void,
-        _a: *mut c_void,
-    ) -> *mut PhoenixAnyElement {
-        unsafe {
-            *out = PhoenixAnyElement {
-                arena_token: 1,
-                element_ptr: 0xAABB_CC00,
-                vtable_ptr: 0x157f_7b980,
-                reserved: 0,
-            };
-        }
-        out
-    }
-    install_composer_apps_orig_ptr(mock_apps_passthrough as *mut c_void);
-    let splices_before_apps = chatbar_splice_count();
-    let mut apps_out = PhoenixAnyElement::empty();
+    let mut right_spec = ChatbarButtonSpec::custom_svg(
+        "sample-chat-right",
+        "sample-chat-plugin",
+        "Right Anchor Action",
+        right_path.clone(),
+        None,
+        false,
+        Some(78),
+    );
+    right_spec.anchor = ChatbarAnchor::RightOfEmoji;
+    chatbar_reg.upsert_button(right_spec);
+    let splices_before_right = chatbar_splice_count();
+    let mut apps_spliced_out = PhoenixAnyElement::empty();
     unsafe {
         sunrise_composer_apps_detour(
-            &mut apps_out,
+            &mut apps_spliced_out,
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            std::ptr::null_mut(),
+            fake_app_ctx.as_mut_ptr() as *mut c_void,
         );
     }
-    assert_eq!(chatbar_splice_count(), splices_before_apps);
-    assert_eq!(apps_out.element_ptr, 0xAABB_CC00);
+    assert!(apps_spliced_out.is_valid());
+    assert_ne!(apps_spliced_out.element_ptr, 0xAABB_CC00);
+    assert_eq!(chatbar_splice_count(), splices_before_right + 1);
+    assert_eq!(
+        last_spliced_chatbar_icon_path().as_deref(),
+        Some(right_path.as_str())
+    );
 
     clear_composer_gift_orig_ptr();
-    assert_eq!(chatbar_reg.unregister_plugin_buttons("sample-chat-plugin"), 1);
-    assert_eq!(unregister_plugin_assets("sample-chat-plugin"), 2);
-    let mut out_after_unreg = [0u64; 3];
-    unsafe {
-        sunrise_composite_asset_load_detour(
-            &mut out_after_unreg,
-            std::ptr::null(),
-            idle_path.as_ptr(),
-            idle_path.len(),
-        );
-    }
-    assert_eq!(out_after_unreg[0], COW_OPTION_NONE_TAG);
+    assert_eq!(chatbar_reg.unregister_plugin_buttons("sample-chat-plugin"), 2);
+    assert!(
+        !list_committed_hitboxes()
+            .iter()
+            .any(|h| h.element_id == "sunrise-chatbar-sample-chat-toggle")
+    );
+    assert_eq!(unregister_plugin_assets("sample-chat-plugin"), 3);
     clear_committed_hitboxes();
 }
 
@@ -3488,12 +3268,11 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use sunrise_gpui::native_settings::{
-        NativeSettingsBindings, PhoenixSharedString24, RawVecRcNode,
         activate_sunrise_settings_page, clear_gpui_app_refresh_windows_fn,
         deactivate_sunrise_settings_page, gpui_app_refresh_count,
-        install_gpui_app_refresh_windows_fn, install_native_settings_bindings,
-        install_native_settings_detour_orig_ptrs, install_us_nav_item_on_click_orig_ptr,
-        invalidate_phoenix_window, is_gpui_app_refresh_installed, is_gpui_app_refresh_pending,
+        install_gpui_app_refresh_windows_fn, install_native_settings_detour_orig_ptrs,
+        install_us_nav_item_on_click_orig_ptr, invalidate_phoenix_window,
+        is_gpui_app_refresh_installed, is_gpui_app_refresh_pending,
         is_sunrise_settings_page_active, sunrise_us_nav_item_on_click_detour,
         sunrise_us_render_nav_item_detour,
     };
@@ -3517,58 +3296,6 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
         LAST_REFRESH_APP.store(app as usize, Ordering::Release);
     }
 
-    unsafe extern "C" fn mock_noop_pane(
-        _a: *const u8,
-        _w: *mut c_void,
-        _f: u8,
-        _app: *mut c_void,
-    ) -> *mut c_void {
-        0x12340usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_noop_frame(
-        elem: *mut c_void,
-        _w: f32,
-        _p: f32,
-        _f: u8,
-    ) -> *mut c_void {
-        elem
-    }
-    unsafe extern "C" fn mock_text(_s: *const PhoenixSharedString24, _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_row(
-        _t: *const PhoenixSharedString24,
-        _s: *const PhoenixSharedString24,
-        _c: *mut c_void,
-        _th: *const c_void,
-    ) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_wrap(_id: *const u8, _len: usize, row: *mut c_void) -> *mut c_void {
-        row
-    }
-    unsafe extern "C" fn mock_sec(_v: *const RawVecRcNode) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_app_fn(p: *mut c_void, _c: *mut c_void) -> *mut c_void {
-        p
-    }
-    unsafe extern "C" fn mock_ba(
-        out: *mut [u8; 0x50],
-        _id: *const u8,
-        _l: usize,
-        _s: *const PhoenixSharedString24,
-    ) -> *mut [u8; 0x50] {
-        out
-    }
-    unsafe extern "C" fn mock_bb(_d: *const [u8; 0x50], _t: *const c_void) -> *mut c_void {
-        0x10000usize as *mut c_void
-    }
-    unsafe extern "C" fn mock_alloc(sz: usize, al: usize) -> *mut u8 {
-        unsafe {
-            std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(sz.max(1), al.max(8)).unwrap())
-        }
-    }
     unsafe extern "C" fn mock_nav_render(
         _e: *const u8,
         _s: u8,
@@ -3587,29 +3314,12 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
         sret
     }
 
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_content: None,
-        us_frame: Some(mock_noop_frame),
-        settings_page_title: Some(mock_text),
-        settings_page_desc: Some(mock_text),
-        settings_row_build: Some(mock_row),
-        settings_row_wrap: Some(mock_wrap),
-        settings_page_section: Some(mock_sec),
-        settings_section_append: Some(mock_app_fn),
-        native_badge_a: Some(mock_ba),
-        native_badge_b: Some(mock_bb),
-        settings_secondary_btn_a: None,
-        settings_secondary_btn_b: None,
-        node_v_flex: None,
-        node_h_flex: None,
-        node_set_id: None,
-        node_push_any: None,
-        tracking_alloc: Some(mock_alloc),
-    });
+    open_settings_page_for_tests();
+    deactivate_sunrise_settings_page();
     install_native_settings_detour_orig_ptrs(
         mock_nav_render as *mut c_void,
         std::ptr::null_mut(),
-        mock_noop_pane as *mut c_void,
+        0x52000 as *mut c_void,
     );
     install_us_nav_item_on_click_orig_ptr(mock_nav_click as *mut c_void);
     install_div_prepaint_orig_ptr(mock_prepaint as *mut c_void);
@@ -3762,7 +3472,6 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
 #[test]
 fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use sunrise_gpui::chatbar::{
         ChatbarButtonRegistry, ChatbarButtonSpec, ICON_EYE, ICON_EYE_SLASH,
@@ -3771,11 +3480,9 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
         reset_chatbar_anim_state_for_tests,
     };
     use sunrise_gpui::native_settings::{
-        NativeSettingsAction, NativeSettingsBindings, NativeSettingsPageSnapshot,
-        NativePluginRow, activate_sunrise_settings_page, build_native_sunrise_settings_section,
-        clear_gpui_app_refresh_windows_fn, deactivate_sunrise_settings_page,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
-        native_settings_action_clicks, record_wrapped_cx_theme,
+        NativePluginRow, NativeSettingsAction, NativeSettingsPageSnapshot,
+        build_native_sunrise_settings_section, clear_gpui_app_refresh_windows_fn,
+        deactivate_sunrise_settings_page, native_settings_action_clicks,
         register_native_settings_action_callback, update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::{
@@ -3853,43 +3560,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     assert_eq!(chatbar_click_count(), clicks_before + 10);
     assert!(is_chatbar_animation_active());
 
-    unsafe extern "C" fn mock_ptr1(_: *const sunrise_gpui::native_settings::PhoenixSharedString24, _: *const c_void) -> *mut c_void { 0x41000 as *mut c_void }
-    unsafe extern "C" fn mock_row(_: *const sunrise_gpui::native_settings::PhoenixSharedString24, _: *const sunrise_gpui::native_settings::PhoenixSharedString24, _: *mut c_void, _: *const c_void) -> *mut c_void { 0x42000 as *mut c_void }
-    unsafe extern "C" fn mock_wrap(_: *const u8, _: usize, _: *mut c_void) -> *mut c_void { 0x43000 as *mut c_void }
-    unsafe extern "C" fn mock_sec(_: *const sunrise_gpui::native_settings::RawVecRcNode) -> *mut c_void { 0x44000 as *mut c_void }
-    unsafe extern "C" fn mock_app(_: *mut c_void, _: *mut c_void) -> *mut c_void { 0x45000 as *mut c_void }
-    unsafe extern "C" fn mock_ba(out: *mut [u8; 0x50], _: *const u8, _: usize, _: *const sunrise_gpui::native_settings::PhoenixSharedString24) -> *mut [u8; 0x50] { out }
-    unsafe extern "C" fn mock_bb(_: *const [u8; 0x50], _: *const c_void) -> *mut c_void { 0x46000 as *mut c_void }
-    unsafe extern "C" fn mock_frame(_: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void { 0x47000 as *mut c_void }
-    unsafe extern "C" fn mock_vflex() -> *mut c_void { 0x48000 as *mut c_void }
-    unsafe extern "C" fn mock_alloc(sz: usize, _al: usize) -> *mut u8 {
-        let layout = std::alloc::Layout::from_size_align(sz.max(8), 8).unwrap();
-        unsafe { std::alloc::alloc_zeroed(layout) }
-    }
-    let mut wrapped_theme = [0u8; 32];
-    let mut fake_theme = [0u8; 64];
-    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
-    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
-    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
-    install_native_settings_detour_orig_ptrs(
-        0x50000 as *mut c_void,
-        0x51000 as *mut c_void,
-        0x52000 as *mut c_void,
-    );
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_frame: Some(mock_frame),
-        settings_page_title: Some(mock_ptr1),
-        settings_page_desc: Some(mock_ptr1),
-        settings_row_build: Some(mock_row),
-        settings_row_wrap: Some(mock_wrap),
-        settings_page_section: Some(mock_sec),
-        settings_section_append: Some(mock_app),
-        native_badge_a: Some(mock_ba),
-        native_badge_b: Some(mock_bb),
-        node_v_flex: Some(mock_vflex),
-        tracking_alloc: Some(mock_alloc),
-        ..Default::default()
-    });
+    open_settings_page_for_tests();
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
         plugins: vec![NativePluginRow {
@@ -3912,7 +3583,6 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
         }
     });
     assert!(unsafe { build_native_sunrise_settings_section() }.is_some());
-    assert!(activate_sunrise_settings_page());
     record_native_hitbox_for_frame(
         "sunrise-plugin-toggle-clear-urls",
         ClipRectF::new(600.0, 400.0, 960.0, 448.0),
@@ -3952,18 +3622,20 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
 }
 
 #[test]
-fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
+fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;
+    use sunrise_gpui::assets::{register_plugin_svg_asset, unregister_plugin_assets};
     use sunrise_gpui::chatbar::{
-        COMPOSER_BUTTON_RADIUS_PX, COMPOSER_ICON_HOVER_RGB, COMPOSER_ICON_RESTING_RGB,
-        COMPOSER_ICON_SIZE_PX, ChatbarButtonRegistry, ChatbarButtonSpec,
-        chatbar_button_visual_snapshot, clear_composer_gift_orig_ptr, global_chatbar_registry,
-        hovered_chatbar_button_id, install_composer_gift_orig_ptr, is_any_chatbar_button_hovered,
-        is_chatbar_animation_active, last_spliced_chatbar_angle_deg,
-        last_spliced_chatbar_icon_size_px, last_spliced_chatbar_pill_alpha,
-        register_global_chatbar_registry, reset_chatbar_anim_state_for_tests,
-        sunrise_composer_gift_detour, tick_chatbar_animations_dt, trigger_chatbar_click_animation,
+        COMPOSER_BUTTON_RADIUS_PX, COMPOSER_BUTTON_SIZE_PX, COMPOSER_ICON_HOVER_RGB,
+        COMPOSER_ICON_RESTING_RGB, COMPOSER_ICON_SIZE_PX, ChatbarButtonRegistry,
+        ChatbarButtonSpec, chatbar_button_visual_snapshot, clear_composer_gift_orig_ptr,
+        global_chatbar_registry, hovered_chatbar_button_id, install_composer_gift_orig_ptr,
+        is_any_chatbar_button_hovered, is_chatbar_animation_active, last_spliced_chatbar_angle_deg,
+        last_spliced_chatbar_icon_path, last_spliced_chatbar_icon_size_px,
+        last_spliced_chatbar_pill_alpha, register_global_chatbar_registry,
+        reset_chatbar_anim_state_for_tests, sunrise_composer_gift_detour,
+        tick_chatbar_animations_dt, trigger_chatbar_click_animation,
     };
     use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
     use sunrise_gpui::seams::{
@@ -3972,7 +3644,7 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
     use sunrise_gpui::splicer::{
         CURSOR_STYLE_POINTING_HAND, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PHOENIX_DIV_SIZE,
         PhoenixAnyElement, STYLE_BACKGROUND_OFFSET, STYLE_MOUSE_CURSOR_OFFSET,
-        SimulatedPhoenixHostOps, VNodeMaterializer, global_materializer,
+        STYLE_PADDING_OFFSET, SimulatedPhoenixHostOps, VNodeMaterializer, global_materializer,
         register_global_materializer,
     };
     use sunrise_gpui::wndproc::{
@@ -4010,11 +3682,13 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
         register_global_chatbar_registry(r.clone());
         r
     });
+    let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
+    let (base_path, _) = register_plugin_svg_asset("hover-plugin", "icon.svg", svg_src.to_vec());
     let spec = ChatbarButtonSpec::custom_svg(
         "hover-chat-toggle",
         "hover-plugin",
         "Hover Toggle",
-        "sunrise/plugins/hover-plugin/icon.svg",
+        base_path,
         None,
         false,
         Some(91),
@@ -4056,6 +3730,21 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
         };
         unsafe { std::slice::from_raw_parts(style_ptr, STYLE_REFINEMENT_SIZE).to_vec() }
     };
+
+    let resting_off = chatbar_button_visual_snapshot("hover-chat-toggle", false);
+    let resting_on = chatbar_button_visual_snapshot("hover-chat-toggle", true);
+    assert_eq!(resting_off.icon_rgba, resting_on.icon_rgba);
+    assert_eq!(
+        resting_on.icon_rgba,
+        [
+            COMPOSER_ICON_RESTING_RGB[0],
+            COMPOSER_ICON_RESTING_RGB[1],
+            COMPOSER_ICON_RESTING_RGB[2],
+            0xFF,
+        ]
+    );
+    assert_eq!(resting_on.lift_px, 0.0);
+    assert_eq!(resting_on.angle_deg_quantized, 0);
 
     let mut out = PhoenixAnyElement::empty();
     unsafe {
@@ -4114,9 +3803,73 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
     assert!(is_any_chatbar_button_hovered());
     assert_eq!(last_real_mouse_lparam(), lp_inside);
 
-    for _ in 0..45 {
+    let mut hover_min_deg = 0.0f32;
+    let mut hover_max_deg = 0.0f32;
+    let mut saw_rotated_path = false;
+    for step in 0..45 {
         let _ = tick_chatbar_animations_dt(1.0 / 60.0);
+        let vis = chatbar_button_visual_snapshot("hover-chat-toggle", false);
+        assert_eq!(vis.lift_px, 0.0);
+        hover_min_deg = hover_min_deg.min(vis.angle_deg);
+        hover_max_deg = hover_max_deg.max(vis.angle_deg);
+        if step == 3 {
+            let mut out_mid = PhoenixAnyElement::empty();
+            unsafe {
+                sunrise_composer_gift_detour(
+                    &mut out_mid,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    app_ptr,
+                );
+            }
+            assert!(out_mid.is_valid());
+            assert_ne!(last_spliced_chatbar_angle_deg(), 0);
+            if let Some(p) = last_spliced_chatbar_icon_path() {
+                if p.contains("#rot=") {
+                    saw_rotated_path = true;
+                }
+            }
+            let mid_style = read_btn_style(out_mid);
+            let pad_t = u64::from_le_bytes(
+                mid_style[STYLE_PADDING_OFFSET..STYLE_PADDING_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let pad_r = u64::from_le_bytes(
+                mid_style[STYLE_PADDING_OFFSET + 8..STYLE_PADDING_OFFSET + 16]
+                    .try_into()
+                    .unwrap(),
+            );
+            let pad_b = u64::from_le_bytes(
+                mid_style[STYLE_PADDING_OFFSET + 16..STYLE_PADDING_OFFSET + 24]
+                    .try_into()
+                    .unwrap(),
+            );
+            let pad_l = u64::from_le_bytes(
+                mid_style[STYLE_PADDING_OFFSET + 24..STYLE_PADDING_OFFSET + 32]
+                    .try_into()
+                    .unwrap(),
+            );
+            let expected_pad = encode_gpui_length(LengthValue::Px(
+                (COMPOSER_BUTTON_SIZE_PX - vis.icon_size_px) * 0.5,
+            ));
+            assert_eq!(pad_t, expected_pad);
+            assert_eq!(pad_r, expected_pad);
+            assert_eq!(pad_b, expected_pad);
+            assert_eq!(pad_l, expected_pad);
+            mat.release_element(out_mid);
+        }
     }
+    assert!(saw_rotated_path);
+    assert!(
+        hover_min_deg < -8.0,
+        "hover teeter must rock left (got {hover_min_deg})"
+    );
+    assert!(
+        hover_max_deg > 6.0,
+        "hover teeter must rock right (got {hover_max_deg})"
+    );
     assert!(!is_chatbar_animation_active());
     let hovered_vis = chatbar_button_visual_snapshot("hover-chat-toggle", false);
     assert!(hovered_vis.hovered);
@@ -4131,18 +3884,6 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
             COMPOSER_ICON_HOVER_RGB[0],
             COMPOSER_ICON_HOVER_RGB[1],
             COMPOSER_ICON_HOVER_RGB[2],
-            0xFF,
-        ]
-    );
-    let resting_off = chatbar_button_visual_snapshot("unhovered-check", false);
-    let resting_on = chatbar_button_visual_snapshot("unhovered-check", true);
-    assert_eq!(resting_off.icon_rgba, resting_on.icon_rgba);
-    assert_eq!(
-        resting_on.icon_rgba,
-        [
-            COMPOSER_ICON_RESTING_RGB[0],
-            COMPOSER_ICON_RESTING_RGB[1],
-            COMPOSER_ICON_RESTING_RGB[2],
             0xFF,
         ]
     );
@@ -4230,186 +3971,9 @@ fn wave43_chatbar_hover_pill_fill_spring_animation_and_resync_preservation() {
 
     clear_composer_gift_orig_ptr();
     chatbar_reg.unregister_plugin_buttons("hover-plugin");
+    assert!(unregister_plugin_assets("hover-plugin") >= 2);
     reset_chatbar_anim_state_for_tests();
     clear_committed_hitboxes();
-}
-
-#[test]
-fn wave5_pure_generic_chatbar_multi_anchor_and_plugin_svg_lifecycle() {
-    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use std::ffi::c_void;
-    use sunrise_abi::ChatbarAnchor;
-    use sunrise_gpui::assets::{
-        COW_OPTION_BORROWED_TAG, COW_OPTION_NONE_TAG, install_composite_asset_load_orig_ptr,
-        register_plugin_svg_asset, sunrise_composite_asset_load_detour, unregister_plugin_assets,
-    };
-    use sunrise_gpui::chatbar::{
-        ChatbarButtonRegistry, ChatbarButtonSpec, chatbar_splice_count,
-        clear_composer_gift_orig_ptr, global_chatbar_registry, install_composer_apps_orig_ptr,
-        install_composer_gift_orig_ptr, last_spliced_chatbar_icon_path,
-        register_global_chatbar_registry, sunrise_composer_apps_detour,
-        sunrise_composer_gift_detour,
-    };
-    use sunrise_gpui::seams::{
-        SeamCoordinator, global_seam_coordinator, register_global_seam_coordinator,
-    };
-    use sunrise_gpui::splicer::{
-        PHOENIX_DIV_SIZE, PhoenixAnyElement, SimulatedPhoenixHostOps, VNodeMaterializer,
-        global_materializer, register_global_materializer,
-    };
-
-    unsafe extern "C" fn mock_orig_asset(
-        out: *mut [u64; 3],
-        _self_ptr: *const u8,
-        _path_ptr: *const u8,
-        path_len: usize,
-    ) -> *mut [u64; 3] {
-        unsafe {
-            (*out)[0] = COW_OPTION_NONE_TAG;
-            (*out)[1] = 0;
-            (*out)[2] = path_len as u64;
-        }
-        out
-    }
-    install_composite_asset_load_orig_ptr(mock_orig_asset as *mut c_void);
-
-    let seams = global_seam_coordinator().unwrap_or_else(|| {
-        let s = Arc::new(SeamCoordinator::from_locators(&LocatorTable::default()));
-        register_global_seam_coordinator(s.clone());
-        s
-    });
-    let mat = global_materializer().unwrap_or_else(|| {
-        let host = Arc::new(SimulatedPhoenixHostOps::default());
-        let m = Arc::new(VNodeMaterializer::new(host, seams.style_patcher.read().clone()));
-        register_global_materializer(m.clone());
-        m
-    });
-    let reg = global_chatbar_registry().unwrap_or_else(|| {
-        let r = Arc::new(ChatbarButtonRegistry::new());
-        register_global_chatbar_registry(r.clone());
-        r
-    });
-
-    let (left_svg, _) = register_plugin_svg_asset(
-        "multi-anchor-plugin",
-        "left-icon.svg",
-        b"<svg viewBox=\"0 0 24 24\"><rect width=\"20\" height=\"20\"/></svg>".to_vec(),
-    );
-    let (right_svg, _) = register_plugin_svg_asset(
-        "multi-anchor-plugin",
-        "right-icon.svg",
-        b"<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"6\"/></svg>".to_vec(),
-    );
-
-    let mut out_check = [0u64; 3];
-    unsafe {
-        sunrise_composite_asset_load_detour(
-            &mut out_check,
-            std::ptr::null(),
-            left_svg.as_ptr(),
-            left_svg.len(),
-        );
-    }
-    assert_eq!(out_check[0], COW_OPTION_BORROWED_TAG);
-
-    let left_spec = ChatbarButtonSpec::custom_svg(
-        "multi-left-btn",
-        "multi-anchor-plugin",
-        "Left Anchor Button",
-        left_svg.clone(),
-        None,
-        false,
-        Some(101),
-    );
-    let mut right_spec = ChatbarButtonSpec::custom_svg(
-        "multi-right-btn",
-        "multi-anchor-plugin",
-        "Right Anchor Button",
-        right_svg.clone(),
-        None,
-        false,
-        Some(102),
-    );
-    right_spec.anchor = ChatbarAnchor::RightOfEmoji;
-    reg.upsert_button(left_spec);
-    reg.upsert_button(right_spec);
-
-    unsafe extern "C" fn mock_gift_elem(
-        out: *mut PhoenixAnyElement,
-        _s: *const c_void,
-        _c: *const c_void,
-        _w: *mut c_void,
-        _a: *mut c_void,
-    ) -> *mut PhoenixAnyElement {
-        if let Some(m) = global_materializer() {
-            let mut d = [0u8; PHOENIX_DIV_SIZE];
-            m.host().gpui_div_new(&mut d);
-            unsafe { *out = m.host().gpui_div_into_any(&mut d) };
-        }
-        out
-    }
-    unsafe extern "C" fn mock_apps_elem(
-        out: *mut PhoenixAnyElement,
-        _c: *const c_void,
-        _f: *const u8,
-        _w: *const c_void,
-        _a: *mut c_void,
-    ) -> *mut PhoenixAnyElement {
-        if let Some(m) = global_materializer() {
-            let mut d = [0u8; PHOENIX_DIV_SIZE];
-            m.host().gpui_div_new(&mut d);
-            unsafe { *out = m.host().gpui_div_into_any(&mut d) };
-        }
-        out
-    }
-    install_composer_gift_orig_ptr(mock_gift_elem as *mut c_void);
-    install_composer_apps_orig_ptr(mock_apps_elem as *mut c_void);
-
-    let mut fake_app = [0u8; 64];
-    let splices_0 = chatbar_splice_count();
-    let mut out_left = PhoenixAnyElement::empty();
-    unsafe {
-        sunrise_composer_gift_detour(
-            &mut out_left,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            fake_app.as_mut_ptr() as *mut c_void,
-        );
-    }
-    assert!(out_left.is_valid());
-    assert_eq!(chatbar_splice_count(), splices_0 + 1);
-    assert_eq!(last_spliced_chatbar_icon_path().as_deref(), Some(left_svg.as_str()));
-    mat.release_element(out_left);
-
-    let mut out_right = PhoenixAnyElement::empty();
-    unsafe {
-        sunrise_composer_apps_detour(
-            &mut out_right,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            fake_app.as_mut_ptr() as *mut c_void,
-        );
-    }
-    assert!(out_right.is_valid());
-    assert_eq!(chatbar_splice_count(), splices_0 + 2);
-    assert_eq!(last_spliced_chatbar_icon_path().as_deref(), Some(right_svg.as_str()));
-    mat.release_element(out_right);
-
-    clear_composer_gift_orig_ptr();
-    assert_eq!(reg.unregister_plugin_buttons("multi-anchor-plugin"), 2);
-    assert_eq!(unregister_plugin_assets("multi-anchor-plugin"), 2);
-    let mut out_gone = [0u64; 3];
-    unsafe {
-        sunrise_composite_asset_load_detour(
-            &mut out_gone,
-            std::ptr::null(),
-            right_svg.as_ptr(),
-            right_svg.len(),
-        );
-    }
-    assert_eq!(out_gone[0], COW_OPTION_NONE_TAG);
 }
 
 #[test]
@@ -4423,17 +3987,15 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
         install_div_layout_core_orig_ptr, read_div_children, sunrise_div_layout_core_detour,
     };
     use sunrise_gpui::native_settings::{
-        NativePluginRow, NativePluginSettingItem, NativeSettingsAction, NativeSettingsBindings,
+        NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
         NativeSettingsPageSnapshot, NativeThemeRow, SUNRISE_NATIVE_PAGE_HOST_ID,
-        SunriseSettingsTab, activate_sunrise_settings_page, active_settings_tab,
-        build_native_sunrise_settings_section, clear_gpui_app_refresh_windows_fn,
-        deactivate_sunrise_settings_page, dispatch_native_settings_hit,
-        handle_settings_text_char, handle_settings_text_key_down,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
+        SunriseSettingsTab, active_settings_tab, build_native_sunrise_settings_section,
+        clear_gpui_app_refresh_windows_fn, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, handle_settings_text_char, handle_settings_text_key_down,
         is_settings_animation_active, is_settings_text_input_focused,
-        populate_sunrise_native_page_div_with_host, record_wrapped_cx_theme,
-        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
-        settings_search_query, tick_settings_animations_dt, update_native_settings_snapshot,
+        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, settings_search_query, tick_settings_animations_dt,
+        update_native_settings_snapshot,
     };
     use sunrise_gpui::scope_tree::{
         PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG,
@@ -4458,28 +4020,8 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     ));
     register_global_materializer(local_mat.clone());
 
-    static WRAPPED_HOST_ID: Mutex<String> = Mutex::new(String::new());
     static DIV_CORE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    unsafe extern "C" fn mock_v_flex() -> *mut c_void {
-        0x31000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_row_wrap(id: *const u8, len: usize, node: *mut c_void) -> *mut c_void {
-        let s = unsafe { std::str::from_utf8(std::slice::from_raw_parts(id, len)).unwrap_or("") };
-        *WRAPPED_HOST_ID.lock() = s.to_owned();
-        node
-    }
-    unsafe extern "C" fn mock_us_frame(e: *mut c_void, _w: f32, _p: f32, _f: u8) -> *mut c_void {
-        e
-    }
-    unsafe extern "C" fn mock_orig_pane(
-        _a: *const u8,
-        _w: *mut c_void,
-        _f: u8,
-        _app: *mut c_void,
-    ) -> *mut c_void {
-        0x32000 as *mut c_void
-    }
     unsafe extern "C" fn mock_div_layout_core(
         _win: *mut c_void,
         _eid: *const u8,
@@ -4489,24 +4031,8 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
         77
     }
 
-    let mut wrapped_theme = [0u8; 32];
-    let mut fake_theme = [0u8; 64];
-    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
-    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
-    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
-
+    open_settings_page_for_tests();
     install_div_layout_core_orig_ptr(mock_div_layout_core as *mut c_void);
-    install_native_settings_detour_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_orig_pane as *mut c_void,
-    );
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_frame: Some(mock_us_frame),
-        settings_row_wrap: Some(mock_row_wrap),
-        node_v_flex: Some(mock_v_flex),
-        ..Default::default()
-    });
 
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
@@ -4568,8 +4094,10 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
 
     let section = unsafe { build_native_sunrise_settings_section() };
     assert!(section.is_some());
-    assert_eq!(WRAPPED_HOST_ID.lock().as_str(), SUNRISE_NATIVE_PAGE_HOST_ID);
-    assert!(activate_sunrise_settings_page());
+    assert_eq!(
+        TEST_SETTINGS_LAST_WRAPPED_HOST_ID.lock().as_str(),
+        SUNRISE_NATIVE_PAGE_HOST_ID
+    );
 
     let active_mat = global_materializer().expect("materializer");
     let mut host_div = [0u8; PHOENIX_DIV_SIZE];
@@ -4750,16 +4278,13 @@ fn wave5_marketplace_detail_markdown_overflow_menu_and_strict_discord_invite_sec
         InlineSpan, MarkdownBlock, parse_inline_spans, parse_markdown_blocks, render_markdown_card,
     };
     use sunrise_gpui::native_settings::{
-        NativeAuthorBadge, NativeMarketplaceEntry, NativeSettingsAction, NativeSettingsBindings,
-        NativeSettingsPageSnapshot, SunriseSettingsTab, activate_sunrise_settings_page,
-        active_settings_tab, close_marketplace_detail, deactivate_sunrise_settings_page,
-        dispatch_native_settings_hit, handle_settings_text_char,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
-        last_copied_manifest_summary, open_marketplace_detail,
-        populate_sunrise_native_page_div_with_host, record_wrapped_cx_theme,
-        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
-        selected_marketplace_detail_id, update_native_settings_snapshot,
-        validate_discord_invite_url,
+        NativeAuthorBadge, NativeMarketplaceEntry, NativeSettingsAction,
+        NativeSettingsPageSnapshot, SunriseSettingsTab, active_settings_tab,
+        close_marketplace_detail, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        handle_settings_text_char, last_copied_manifest_summary, open_marketplace_detail,
+        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, selected_marketplace_detail_id,
+        update_native_settings_snapshot, validate_discord_invite_url,
     };
     use sunrise_gpui::splicer::{
         PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps,
@@ -4843,50 +4368,7 @@ const ok = true;
     reset_settings_ui_state_for_tests();
     block_browser();
     let sim_host = SimulatedPhoenixHostOps::default();
-
-    unsafe extern "C" fn mock_mkt_vflex() -> *mut std::ffi::c_void {
-        0x35000 as *mut std::ffi::c_void
-    }
-    unsafe extern "C" fn mock_mkt_wrap(
-        _: *const u8,
-        _: usize,
-        node: *mut std::ffi::c_void,
-    ) -> *mut std::ffi::c_void {
-        node
-    }
-    unsafe extern "C" fn mock_mkt_frame(
-        e: *mut std::ffi::c_void,
-        _: f32,
-        _: f32,
-        _: u8,
-    ) -> *mut std::ffi::c_void {
-        e
-    }
-    unsafe extern "C" fn mock_mkt_pane(
-        _: *const u8,
-        _: *mut std::ffi::c_void,
-        _: u8,
-        _: *mut std::ffi::c_void,
-    ) -> *mut std::ffi::c_void {
-        0x36000 as *mut std::ffi::c_void
-    }
-    let mut wrapped_theme = [0u8; 32];
-    let mut fake_theme = [0u8; 64];
-    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
-    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
-    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
-    install_native_settings_detour_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_mkt_pane as *mut std::ffi::c_void,
-    );
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_frame: Some(mock_mkt_frame),
-        settings_row_wrap: Some(mock_mkt_wrap),
-        node_v_flex: Some(mock_mkt_vflex),
-        ..Default::default()
-    });
-    assert!(activate_sunrise_settings_page());
+    open_settings_page_for_tests();
 
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
@@ -5043,285 +4525,12 @@ const ok = true;
 }
 
 #[test]
-fn wave51_chatbar_resting_gray_dead_center_and_left_right_teeter_animation() {
-    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use std::ffi::c_void;
-    use sunrise_gpui::assets::{
-        COW_OPTION_BORROWED_TAG, register_plugin_svg_asset, resolve_rotated_svg_asset,
-        sunrise_composite_asset_load_detour, unregister_plugin_assets,
-        wrap_svg_with_center_rotation,
-    };
-    use sunrise_gpui::chatbar::{
-        COMPOSER_BUTTON_SIZE_PX, COMPOSER_ICON_RESTING_RGB, COMPOSER_ICON_SIZE_PX,
-        ChatbarButtonRegistry, ChatbarButtonSpec, chatbar_button_visual_snapshot,
-        clear_composer_gift_orig_ptr, global_chatbar_registry, install_composer_gift_orig_ptr,
-        is_chatbar_animation_active, last_spliced_chatbar_angle_deg,
-        last_spliced_chatbar_icon_path, register_global_chatbar_registry,
-        reset_chatbar_anim_state_for_tests, set_chatbar_hovered_button,
-        sunrise_composer_gift_detour, tick_chatbar_animations_dt,
-    };
-    use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, clear_settings_hitboxes, hit_test_native_clickable,
-        list_committed_hitboxes, on_prepaint_frame_committed, record_native_hitbox_for_frame,
-    };
-    use sunrise_gpui::seams::{
-        SeamCoordinator, global_seam_coordinator, register_global_seam_coordinator,
-    };
-    use sunrise_gpui::splicer::{
-        PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PHOENIX_DIV_SIZE, PhoenixAnyElement,
-        STYLE_PADDING_OFFSET, SimulatedPhoenixHostOps, VNodeMaterializer, global_materializer,
-        register_global_materializer,
-    };
-
-    reset_chatbar_anim_state_for_tests();
-    clear_committed_hitboxes();
-
-    let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
-    let (base_path, _) = register_plugin_svg_asset("teeter-plugin", "glyph.svg", svg_src.to_vec());
-
-    let rot_bytes = wrap_svg_with_center_rotation(svg_src, -12).expect("wrapped svg");
-    let rot_str = std::str::from_utf8(&rot_bytes).expect("utf8");
-    assert!(rot_str.contains("translate(12.00 12.00) rotate(-12)"));
-    assert!(rot_str.contains("translate(-12.00 -12.00)"));
-
-    let rot_path = resolve_rotated_svg_asset(&base_path, -12);
-    assert_eq!(rot_path, format!("{base_path}#rot=-12"));
-    assert_eq!(resolve_rotated_svg_asset(&base_path, 0), base_path);
-
-    let mut out_rot = [0u64; 3];
-    unsafe {
-        sunrise_composite_asset_load_detour(
-            &mut out_rot,
-            std::ptr::null(),
-            rot_path.as_ptr(),
-            rot_path.len(),
-        );
-    }
-    assert_eq!(out_rot[0], COW_OPTION_BORROWED_TAG);
-    assert_eq!(out_rot[2], rot_bytes.len() as u64);
-
-    let resting_active = chatbar_button_visual_snapshot("teeter-btn", true);
-    let resting_inactive = chatbar_button_visual_snapshot("teeter-btn", false);
-    assert_eq!(resting_active.icon_rgba, resting_inactive.icon_rgba);
-    assert_eq!(
-        resting_active.icon_rgba,
-        [
-            COMPOSER_ICON_RESTING_RGB[0],
-            COMPOSER_ICON_RESTING_RGB[1],
-            COMPOSER_ICON_RESTING_RGB[2],
-            0xFF,
-        ]
-    );
-    assert_eq!(resting_active.lift_px, 0.0);
-    assert_eq!(resting_active.angle_deg_quantized, 0);
-
-    assert!(set_chatbar_hovered_button(Some("teeter-btn")));
-    assert!(is_chatbar_animation_active());
-
-    let seams = global_seam_coordinator().unwrap_or_else(|| {
-        let s = Arc::new(SeamCoordinator::from_locators(&LocatorTable::default()));
-        register_global_seam_coordinator(s.clone());
-        s
-    });
-    let mat = global_materializer().unwrap_or_else(|| {
-        let host = Arc::new(SimulatedPhoenixHostOps::default());
-        let m = Arc::new(VNodeMaterializer::new(host, seams.style_patcher.read().clone()));
-        register_global_materializer(m.clone());
-        m
-    });
-    let reg = global_chatbar_registry().unwrap_or_else(|| {
-        let r = Arc::new(ChatbarButtonRegistry::new());
-        register_global_chatbar_registry(r.clone());
-        r
-    });
-    reg.upsert_button(ChatbarButtonSpec::custom_svg(
-        "teeter-btn",
-        "teeter-plugin",
-        "Teeter Demo",
-        base_path.clone(),
-        None,
-        true,
-        Some(55),
-    ));
-
-    unsafe extern "C" fn mock_gift_teeter(
-        out: *mut PhoenixAnyElement,
-        _s: *const c_void,
-        _c: *const c_void,
-        _w: *mut c_void,
-        _a: *mut c_void,
-    ) -> *mut PhoenixAnyElement {
-        if let Some(m) = global_materializer() {
-            let mut d = [0u8; PHOENIX_DIV_SIZE];
-            m.host().gpui_div_new(&mut d);
-            unsafe { *out = m.host().gpui_div_into_any(&mut d) };
-        }
-        out
-    }
-    install_composer_gift_orig_ptr(mock_gift_teeter as *mut c_void);
-
-    let mut min_deg = 0.0f32;
-    let mut max_deg = 0.0f32;
-    let mut saw_rotated_path = false;
-    let mut fake_app = [0u8; 64];
-    for step in 0..45 {
-        let _ = tick_chatbar_animations_dt(1.0 / 60.0);
-        let vis = chatbar_button_visual_snapshot("teeter-btn", true);
-        assert_eq!(vis.lift_px, 0.0);
-        min_deg = min_deg.min(vis.angle_deg);
-        max_deg = max_deg.max(vis.angle_deg);
-        if step == 3 {
-            let mut out_elem = PhoenixAnyElement::empty();
-            unsafe {
-                sunrise_composer_gift_detour(
-                    &mut out_elem,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    fake_app.as_mut_ptr() as *mut c_void,
-                );
-            }
-            assert!(out_elem.is_valid());
-            assert_ne!(last_spliced_chatbar_angle_deg(), 0);
-            if let Some(p) = last_spliced_chatbar_icon_path() {
-                if p.contains("#rot=") {
-                    saw_rotated_path = true;
-                }
-            }
-            let wrapper_ptr = out_elem.element_ptr as *const u8;
-            let btn_elem = unsafe {
-                *(wrapper_ptr.add(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET) as *const PhoenixAnyElement)
-            };
-            let btn_div_ptr = btn_elem.element_ptr as *const u8;
-            let inter_ptr = unsafe { *(btn_div_ptr.add(8) as *const *const u8) };
-            let style_ptr = unsafe {
-                *(inter_ptr.add(mat.host().interactivity_style_ptr_offset()) as *const *const u8)
-            };
-            let pad_t = unsafe { *(style_ptr.add(STYLE_PADDING_OFFSET) as *const u64) };
-            let pad_r = unsafe { *(style_ptr.add(STYLE_PADDING_OFFSET + 8) as *const u64) };
-            let pad_b = unsafe { *(style_ptr.add(STYLE_PADDING_OFFSET + 16) as *const u64) };
-            let pad_l = unsafe { *(style_ptr.add(STYLE_PADDING_OFFSET + 24) as *const u64) };
-            let expected_pad = encode_gpui_length(LengthValue::Px(
-                (COMPOSER_BUTTON_SIZE_PX - vis.icon_size_px) * 0.5,
-            ));
-            assert_eq!(pad_t, expected_pad);
-            assert_eq!(pad_r, expected_pad);
-            assert_eq!(pad_b, expected_pad);
-            assert_eq!(pad_l, expected_pad);
-            mat.release_element(out_elem);
-        }
-    }
-    assert!(saw_rotated_path);
-    assert!(min_deg < -8.0, "hover teeter must rock left (got {min_deg})");
-    assert!(max_deg > 6.0, "hover teeter must rock right (got {max_deg})");
-    assert!(!is_chatbar_animation_active());
-    let settled = chatbar_button_visual_snapshot("teeter-btn", true);
-    assert_eq!(settled.angle_deg_quantized, 0);
-    assert!((settled.icon_size_px - COMPOSER_ICON_SIZE_PX).abs() < 0.05);
-
-    clear_committed_hitboxes();
-    record_native_hitbox_for_frame(
-        "sunrise-chatbar-teeter-btn",
-        ClipRectF::new(1000.0, 700.0, 1032.0, 732.0),
-    );
-    record_native_hitbox_for_frame(
-        "sunrise-market-open-old-card",
-        ClipRectF::new(400.0, 300.0, 700.0, 420.0),
-    );
-    clear_settings_hitboxes();
-    let after_clear = list_committed_hitboxes();
-    assert_eq!(after_clear.len(), 1);
-    assert_eq!(after_clear[0].element_id, "sunrise-chatbar-teeter-btn");
-
-    record_native_hitbox_for_frame(
-        "sunrise-market-open-ghost",
-        ClipRectF::new(400.0, 300.0, 700.0, 420.0),
-    );
-    sunrise_gpui::prepaint::record_settings_close_hitbox_for_frame(
-        "us-close",
-        ClipRectF::new(1180.0, 40.0, 1216.0, 76.0),
-    );
-    on_prepaint_frame_committed();
-    for _ in 0..200 {
-        record_native_hitbox_for_frame(
-            "sunrise-chatbar-teeter-btn",
-            ClipRectF::new(1000.0, 700.0, 1032.0, 732.0),
-        );
-        sunrise_gpui::prepaint::note_settings_modal_div_painted(false);
-        on_prepaint_frame_committed();
-    }
-    assert!(
-        list_committed_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "sunrise-market-open-ghost")
-    );
-    assert!(
-        sunrise_gpui::prepaint::list_committed_close_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "us-close")
-    );
-
-    record_native_hitbox_for_frame(
-        "sunrise-tab-plugins",
-        ClipRectF::new(260.0, 120.0, 360.0, 152.0),
-    );
-    on_prepaint_frame_committed();
-    assert!(
-        !list_committed_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "sunrise-market-open-ghost")
-    );
-    assert!(
-        list_committed_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "sunrise-tab-plugins")
-    );
-    assert!(
-        list_committed_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "sunrise-chatbar-teeter-btn")
-    );
-
-    let _ = hit_test_native_clickable(1016.0, 716.0);
-    clear_composer_gift_orig_ptr();
-    reg.unregister_plugin_buttons("teeter-plugin");
-    assert!(
-        !list_committed_hitboxes()
-            .iter()
-            .any(|h| h.element_id == "sunrise-chatbar-teeter-btn")
-    );
-    assert!(unregister_plugin_assets("teeter-plugin") >= 2);
-    reset_chatbar_anim_state_for_tests();
-    clear_committed_hitboxes();
-
-    for i in 0..74 {
-        record_native_hitbox_for_frame(
-            &format!("sunrise-market-open-pkg-{i}"),
-            ClipRectF::new(200.0, 100.0 + i as f32 * 4.0, 500.0, 140.0 + i as f32 * 4.0),
-        );
-    }
-    sunrise_gpui::prepaint::record_settings_close_hitbox_for_frame(
-        "us-close",
-        ClipRectF::new(1180.0, 40.0, 1216.0, 76.0),
-    );
-    on_prepaint_frame_committed();
-    assert_eq!(list_committed_hitboxes().len(), 74);
-    for _ in 0..100 {
-        sunrise_gpui::prepaint::note_settings_modal_div_painted(false);
-        on_prepaint_frame_committed();
-    }
-    assert_eq!(list_committed_hitboxes().len(), 74);
-    assert_eq!(sunrise_gpui::prepaint::list_committed_close_hitboxes().len(), 1);
-    clear_committed_hitboxes();
-}
-
-#[test]
 fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::interaction::{begin_slider_drag_at, end_active_slider_drag};
     use parking_lot::Mutex;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use sunrise_abi::{ModalSize, ModalSpec, SlotCommitSink, StyleProps, UiNode, WidgetType};
     use sunrise_gpui::dom_mutations::{
         INTERACTIVITY_ELEMENT_ID_OFFSET, clear_div_layout_core_orig_ptr,
@@ -5329,17 +4538,15 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     };
     use sunrise_gpui::native_settings::{
         NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
-        NativeSettingsBindings, NativeSettingsPageSnapshot, PluginFilterMode,
-        activate_sunrise_settings_page, active_custom_modal_id, active_filter_mode,
+        NativeSettingsPageSnapshot, PluginFilterMode, active_custom_modal_id, active_filter_mode,
         active_modal_id, active_plugin_settings_modal_id, current_settings_grid_columns,
-        deactivate_sunrise_settings_page, dispatch_native_settings_hit,
-        install_native_settings_bindings, install_native_settings_detour_orig_ptrs,
+        deactivate_sunrise_settings_page, dispatch_native_settings_hit, finish_marketplace_install,
         is_filter_dropdown_open, is_settings_animation_active, is_sunrise_settings_page_active,
         marketplace_install_progress, open_select_id, populate_sunrise_native_page_div_with_host,
-        record_live_settings_pane_width, record_wrapped_cx_theme,
-        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
-        responsive_grid_columns, finish_marketplace_install, sunrise_us_pane_dispatch_detour,
-        tick_settings_animations_dt, update_native_settings_snapshot,
+        record_live_settings_pane_width, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, responsive_grid_columns,
+        sunrise_us_pane_dispatch_detour, tick_settings_animations_dt,
+        update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
@@ -5385,30 +4592,6 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     register_global_materializer(local_mat.clone());
     let active_mat = global_materializer().expect("materializer");
 
-    static US_FRAME_CALLS: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "C" fn mock_w52_vflex() -> *mut c_void {
-        0x41000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_w52_wrap(_: *const u8, _: usize, node: *mut c_void) -> *mut c_void {
-        node
-    }
-    unsafe extern "C" fn mock_w52_frame(
-        elem: *mut c_void,
-        _: f32,
-        _: f32,
-        _: u8,
-    ) -> *mut c_void {
-        US_FRAME_CALLS.fetch_add(1, Ordering::AcqRel);
-        elem
-    }
-    unsafe extern "C" fn mock_w52_pane(
-        _: *const u8,
-        _: *mut c_void,
-        _: u8,
-        _: *mut c_void,
-    ) -> *mut c_void {
-        0x42000 as *mut c_void
-    }
     unsafe extern "C" fn mock_w52_div_core(
         _w: *mut c_void,
         _a: *const c_void,
@@ -5417,26 +4600,10 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
         11
     }
 
-    let mut wrapped_theme = [0u8; 32];
-    let mut fake_theme = [0u8; 64];
-    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
-    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
-    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
+    open_settings_page_for_tests();
     install_div_layout_core_orig_ptr(mock_w52_div_core as *mut c_void);
-    install_native_settings_detour_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_w52_pane as *mut c_void,
-    );
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_frame: Some(mock_w52_frame),
-        settings_row_wrap: Some(mock_w52_wrap),
-        node_v_flex: Some(mock_w52_vflex),
-        ..Default::default()
-    });
-    assert!(activate_sunrise_settings_page());
 
-    let frame_calls_before = US_FRAME_CALLS.load(Ordering::Acquire);
+    let frame_calls_before = TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire);
     let dispatched = unsafe {
         sunrise_us_pane_dispatch_detour(
             std::ptr::null(),
@@ -5445,8 +4612,11 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(dispatched as usize, 0x41000);
-    assert_eq!(US_FRAME_CALLS.load(Ordering::Acquire), frame_calls_before);
+    assert_eq!(dispatched as usize, TEST_SETTINGS_V_FLEX_PTR);
+    assert_eq!(
+        TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire),
+        frame_calls_before
+    );
 
     let check_neutralized = |elem_id: &str, expect_neutralized: bool| {
         let mut d = [0u8; PHOENIX_DIV_SIZE];
@@ -6094,89 +5264,18 @@ fn native_settings_modal_slider_drag_secret_input_and_floating_select() {
         handle_focused_input_char, layer_for_element, record_measured_anchor,
         set_focused_input_key, update_active_slider_drag,
     };
-    use std::ffi::c_void;
     use sunrise_gpui::native_settings::{
-        NativePluginRow, NativePluginSettingItem, NativeSettingsAction, NativeSettingsBindings,
-        NativeSettingsPageSnapshot, PhoenixSharedString24, RawVecRcNode,
-        activate_sunrise_settings_page, active_modal_id, deactivate_sunrise_settings_page,
-        dispatch_native_settings_hit, install_native_settings_bindings,
-        install_native_settings_detour_orig_ptrs, open_plugin_settings_modal,
-        populate_sunrise_native_page_div_with_host, record_wrapped_cx_theme,
-        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
-        update_native_settings_snapshot,
+        NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
+        NativeSettingsPageSnapshot, active_modal_id, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, open_plugin_settings_modal,
+        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::clear_committed_hitboxes;
-    unsafe extern "C" fn mock_ptr1(
-        _: *const PhoenixSharedString24,
-        _: *const c_void,
-    ) -> *mut c_void {
-        0x41000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_row(
-        _: *const PhoenixSharedString24,
-        _: *const PhoenixSharedString24,
-        _: *mut c_void,
-        _: *const c_void,
-    ) -> *mut c_void {
-        0x42000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_wrap(_: *const u8, _: usize, _: *mut c_void) -> *mut c_void {
-        0x43000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_sec(_: *const RawVecRcNode) -> *mut c_void {
-        0x44000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_app(_: *mut c_void, _: *mut c_void) -> *mut c_void {
-        0x45000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_ba(
-        out: *mut [u8; 0x50],
-        _: *const u8,
-        _: usize,
-        _: *const PhoenixSharedString24,
-    ) -> *mut [u8; 0x50] {
-        out
-    }
-    unsafe extern "C" fn mock_bb(_: *const [u8; 0x50], _: *const c_void) -> *mut c_void {
-        0x46000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_frame(_: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void {
-        0x47000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_vflex() -> *mut c_void {
-        0x48000 as *mut c_void
-    }
-    unsafe extern "C" fn mock_alloc(sz: usize, _al: usize) -> *mut u8 {
-        let layout = std::alloc::Layout::from_size_align(sz.max(8), 8).unwrap();
-        unsafe { std::alloc::alloc_zeroed(layout) }
-    }
 
     reset_settings_ui_state_for_tests();
     clear_committed_hitboxes();
-    let mut wrapped_theme = [0u8; 32];
-    let mut fake_theme = [0u8; 64];
-    wrapped_theme[0x10..0x18].copy_from_slice(&0usize.to_le_bytes());
-    wrapped_theme[0x18..0x20].copy_from_slice(&(fake_theme.as_mut_ptr() as usize).to_le_bytes());
-    unsafe { record_wrapped_cx_theme(wrapped_theme.as_ptr()) };
-    install_native_settings_detour_orig_ptrs(
-        0x50000 as *mut c_void,
-        0x51000 as *mut c_void,
-        0x52000 as *mut c_void,
-    );
-    install_native_settings_bindings(NativeSettingsBindings {
-        us_frame: Some(mock_frame),
-        settings_page_title: Some(mock_ptr1),
-        settings_page_desc: Some(mock_ptr1),
-        settings_row_build: Some(mock_row),
-        settings_row_wrap: Some(mock_wrap),
-        settings_page_section: Some(mock_sec),
-        settings_section_append: Some(mock_app),
-        native_badge_a: Some(mock_ba),
-        native_badge_b: Some(mock_bb),
-        node_v_flex: Some(mock_vflex),
-        tracking_alloc: Some(mock_alloc),
-        ..Default::default()
-    });
+    open_settings_page_for_tests();
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
         plugins: vec![NativePluginRow {
@@ -6214,7 +5313,6 @@ fn native_settings_modal_slider_drag_secret_input_and_floating_select() {
         }],
         ..Default::default()
     });
-    assert!(activate_sunrise_settings_page());
     assert!(open_plugin_settings_modal("auth-helper"));
     assert_eq!(active_modal_id().as_deref(), Some("plugin-settings:auth-helper"));
 
@@ -6683,21 +5781,41 @@ fn block_browser() {
     unsafe { std::env::set_var("SUNRISE_BACKGROUND", "1") };
 }
 
+const TEST_SETTINGS_V_FLEX_PTR: usize = 0x48000;
+static TEST_SETTINGS_US_FRAME_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static TEST_SETTINGS_LAST_FRAME_WIDTH_BITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static TEST_SETTINGS_LAST_WRAPPED_HOST_ID: parking_lot::Mutex<String> =
+    parking_lot::Mutex::new(String::new());
+
 /// Stands in for the parts of Discord that the settings page needs before it can open.
 fn open_settings_page_for_tests() {
     use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
     use sunrise_gpui::native_settings::{
         NativeSettingsBindings, activate_sunrise_settings_page, install_native_settings_bindings,
         install_native_settings_detour_orig_ptrs, record_wrapped_cx_theme,
     };
-    unsafe extern "C" fn frame(section: *mut c_void, _: f32, _: f32, _: u8) -> *mut c_void {
+    unsafe extern "C" fn content(_: *const u8, _: usize, elem: *mut c_void, _: u8) -> *mut c_void {
+        elem
+    }
+    unsafe extern "C" fn frame(section: *mut c_void, max_w: f32, _: f32, _: u8) -> *mut c_void {
+        TEST_SETTINGS_US_FRAME_CALLS.fetch_add(1, Ordering::AcqRel);
+        TEST_SETTINGS_LAST_FRAME_WIDTH_BITS.store(max_w.to_bits() as usize, Ordering::Release);
         section
     }
-    unsafe extern "C" fn row_wrap(_: *const u8, _: usize, row: *mut c_void) -> *mut c_void {
+    unsafe extern "C" fn row_wrap(id: *const u8, len: usize, row: *mut c_void) -> *mut c_void {
+        if !id.is_null() && len > 0 {
+            let s = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(id, len)).unwrap_or("")
+            };
+            *TEST_SETTINGS_LAST_WRAPPED_HOST_ID.lock() = s.to_owned();
+        }
         row
     }
     unsafe extern "C" fn v_flex() -> *mut c_void {
-        0x48000 as *mut c_void
+        TEST_SETTINGS_V_FLEX_PTR as *mut c_void
     }
 
     let theme: &'static [u64] = vec![0u64; 0x2000].leak();
@@ -6709,10 +5827,10 @@ fn open_settings_page_for_tests() {
         0x52000 as *mut c_void,
     );
     install_native_settings_bindings(NativeSettingsBindings {
+        us_content: Some(content),
         us_frame: Some(frame),
         settings_row_wrap: Some(row_wrap),
         node_v_flex: Some(v_flex),
-        ..Default::default()
     });
     assert!(activate_sunrise_settings_page());
 }
@@ -6750,6 +5868,40 @@ fn the_page_is_closed_once_discord_renders_everything_without_its_settings() {
     assert!(!is_sunrise_settings_page_active());
     clear_committed_hitboxes();
     reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn settings_buttons_stay_while_only_the_chat_redraws() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, list_committed_close_hitboxes, list_committed_hitboxes,
+        note_settings_modal_div_painted, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame, record_settings_close_hitbox_for_frame,
+    };
+
+    clear_committed_hitboxes();
+    let paint = |id: &str| {
+        record_native_hitbox_for_frame(id, ClipRectF::new(400.0, 300.0, 700.0, 420.0));
+    };
+    let is_there = |id: &str| list_committed_hitboxes().iter().any(|h| h.element_id == id);
+
+    paint("sunrise-market-open-card");
+    record_settings_close_hitbox_for_frame("us-close", ClipRectF::new(1180.0, 40.0, 1216.0, 76.0));
+    on_prepaint_frame_committed();
+    for _ in 0..200 {
+        paint("sunrise-chatbar-button");
+        note_settings_modal_div_painted(false);
+        on_prepaint_frame_committed();
+    }
+    assert!(is_there("sunrise-market-open-card"));
+    assert_eq!(list_committed_close_hitboxes().len(), 1);
+
+    paint("sunrise-tab-plugins");
+    on_prepaint_frame_committed();
+    assert!(!is_there("sunrise-market-open-card"));
+    assert!(is_there("sunrise-tab-plugins"));
+    assert!(is_there("sunrise-chatbar-button"));
+    clear_committed_hitboxes();
 }
 
 #[test]
@@ -7583,6 +6735,189 @@ fn github_links_only_contain_what_belongs_in_them() {
     for path in ["", "crates", "plugins/../crates", "plugins/a?b", "https://example.com"] {
         assert_eq!(plugin_source_url(&package("a", path)), None, "{path}");
     }
+}
+
+#[test]
+fn live_phoenix_host_ops_resolve_rejects_oversized_div_and_style_structs() {
+    use sunrise_abi::{
+        OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_STYLE_SIZE, RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW,
+        RVA_GPUI_STYLE_DEFAULT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC,
+    };
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::splicer::{LivePhoenixHostOps, PHOENIX_DIV_SIZE};
+
+    let base_locators = || {
+        let mut locators = LocatorTable::default();
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_CHILDREN.to_owned(), PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_SIZE.to_owned(), PHOENIX_DIV_SIZE);
+        locators
+            .struct_offsets
+            .insert(OFF_STYLE_SIZE.to_owned(), STYLE_REFINEMENT_SIZE);
+        locators.rvas.insert(RVA_GPUI_DIV_NEW.to_owned(), 0x1000);
+        locators.rvas.insert(RVA_GPUI_DIV_INTO_ANY.to_owned(), 0x2000);
+        locators
+            .rvas
+            .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), 0x3000);
+        locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x4000);
+        locators
+            .rvas
+            .insert(RVA_TRACKING_DEALLOC.to_owned(), 0x5000);
+        locators
+    };
+
+    assert!(LivePhoenixHostOps::resolve(0x1000_0000, &base_locators()).is_ok());
+
+    for bad_div_size in [PHOENIX_DIV_SIZE - 8, PHOENIX_DIV_SIZE + 8, 512] {
+        let mut locators = base_locators();
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_SIZE.to_owned(), bad_div_size);
+        let err = LivePhoenixHostOps::resolve(0x1000_0000, &locators)
+            .err()
+            .expect("must reject mismatched Div size");
+        assert!(
+            matches!(err, GpuiError::MissingLocator(_)),
+            "expected MissingLocator for div_size={bad_div_size}, got {err:?}"
+        );
+    }
+
+    for bad_style_size in [STYLE_REFINEMENT_SIZE - 8, STYLE_REFINEMENT_SIZE + 8, 1024] {
+        let mut locators = base_locators();
+        locators
+            .struct_offsets
+            .insert(OFF_STYLE_SIZE.to_owned(), bad_style_size);
+        let err = LivePhoenixHostOps::resolve(0x1000_0000, &locators)
+            .err()
+            .expect("must reject mismatched StyleRefinement size");
+        assert!(
+            matches!(err, GpuiError::MissingLocator(_)),
+            "expected MissingLocator for style_size={bad_style_size}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn unaligned_div_buf_supports_inline_rotation_spill_and_clear() {
+    use sunrise_gpui::dom_mutations::{
+        clear_children_of_phoenix_div, insert_child_into_phoenix_div, read_div_children,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixAnyElement};
+
+    let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    #[repr(C, align(8))]
+    struct PaddedUnalignedBuf([u8; PHOENIX_DIV_SIZE + 1]);
+    let mut backing = PaddedUnalignedBuf([0u8; PHOENIX_DIV_SIZE + 1]);
+    let div_buf: &mut [u8; PHOENIX_DIV_SIZE] = (&mut backing.0[1..]).try_into().unwrap();
+    assert_ne!((div_buf.as_ptr() as usize) % 8, 0, "buffer must be unaligned");
+
+    host.gpui_div_new(div_buf);
+
+    let mk_child = |tag: usize| PhoenixAnyElement {
+        arena_token: tag,
+        element_ptr: 0,
+        vtable_ptr: 0,
+        reserved: 0,
+    };
+
+    insert_child_into_phoenix_div(&host, div_buf, 0, mk_child(10)).expect("insert first inline");
+    insert_child_into_phoenix_div(&host, div_buf, 0, mk_child(20)).expect("rotate inline to front");
+    let inline_children = read_div_children(&host, div_buf);
+    assert_eq!(
+        inline_children
+            .iter()
+            .map(|c| c.arena_token)
+            .collect::<Vec<_>>(),
+        vec![20, 10]
+    );
+
+    insert_child_into_phoenix_div(&host, div_buf, 1, mk_child(30)).expect("spill and insert mid");
+    let spilled_children = read_div_children(&host, div_buf);
+    assert_eq!(
+        spilled_children
+            .iter()
+            .map(|c| c.arena_token)
+            .collect::<Vec<_>>(),
+        vec![20, 30, 10]
+    );
+
+    clear_children_of_phoenix_div(&host, div_buf);
+    assert!(read_div_children(&host, div_buf).is_empty());
+
+    let elem = host.gpui_div_into_any(div_buf);
+    host.release_any_element(elem);
+    assert_eq!(host.read_live_bytes(), 0);
+}
+
+#[test]
+fn spilled_smallvec_null_and_bounds_corruption_are_rejected_safely() {
+    use sunrise_gpui::dom_mutations::{clear_children_of_phoenix_div, read_div_children};
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::splicer::{
+        PHOENIX_DIV_CHILDREN_TAG_OFFSET, PHOENIX_DIV_SIZE, PhoenixAnyElement,
+        push_child_into_phoenix_div,
+    };
+
+    let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    let off = PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET;
+    let write_spilled_header = |div_buf: &mut [u8; PHOENIX_DIV_SIZE], ptr: usize, len: usize, tag: usize| {
+        div_buf.fill(0);
+        unsafe {
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off) as *mut usize, ptr);
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off + 8) as *mut usize, len);
+            std::ptr::write_unaligned(
+                div_buf.as_mut_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *mut usize,
+                tag,
+            );
+        }
+    };
+
+    // 1. Null spilled pointer with len < cap must error without writing or allocating.
+    let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
+    write_spilled_header(&mut div_buf, 0, 1, 4);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("null spilled ptr must fail");
+    assert!(matches!(err, GpuiError::Slot(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+    let len_after =
+        unsafe { std::ptr::read_unaligned(div_buf.as_ptr().add(off + 8) as *const usize) };
+    assert_eq!(len_after, 1);
+
+    // 2. Non-null spilled pointer with len > cap must error without writing or allocating.
+    let mut dummy_slots = [PhoenixAnyElement::empty(); 4];
+    let dummy_ptr = dummy_slots.as_mut_ptr() as usize;
+    write_spilled_header(&mut div_buf, dummy_ptr, 5, 4);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("len > cap must fail");
+    assert!(matches!(err, GpuiError::Slot(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    // 3. Capacity growth overflow must fail cleanly without allocating.
+    write_spilled_header(&mut div_buf, dummy_ptr, usize::MAX, usize::MAX);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("capacity overflow must fail");
+    assert!(matches!(err, GpuiError::AllocatorUnavailable(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+
+    // 4. clear_children_of_phoenix_div skips corrupted spilled headers without OOB reads.
+    write_spilled_header(&mut div_buf, 0, 2, 4);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    write_spilled_header(&mut div_buf, dummy_ptr, 10, 4);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    write_spilled_header(&mut div_buf, dummy_ptr, 5000, 5000);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
 }
 
 fn collect_shape_colors(shape: &epaint::Shape, out: &mut Vec<egui::Color32>) {

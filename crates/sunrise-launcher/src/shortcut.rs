@@ -65,11 +65,14 @@ pub fn read_shortcut(path: &Path) -> Result<Shortcut, LauncherError> {
     let mut buf = vec![0u16; TEXT_CAP];
     let mut icon_index = 0;
     unsafe {
+        buf[0] = 0;
         link.GetPath(&mut buf, std::ptr::null_mut(), 0)
             .map_err(com_error("GetPath"))?;
         let target = PathBuf::from(text_from(&buf));
+        buf[0] = 0;
         link.GetArguments(&mut buf).map_err(com_error("GetArguments"))?;
         let args = text_from(&buf);
+        buf[0] = 0;
         link.GetIconLocation(&mut buf, &mut icon_index)
             .map_err(com_error("GetIconLocation"))?;
         Ok(Shortcut {
