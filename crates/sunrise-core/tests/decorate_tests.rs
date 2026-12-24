@@ -187,9 +187,30 @@ fn message_logger_shows_what_a_message_said_before() {
     assert_eq!(drawn(), 1);
     assert_eq!(session.bridge().get_message_edits(id).len(), 1);
 
+    let test_token = "decorate-test-token";
+    let unauth = serde_json::from_str::<Value>(&dispatch_qa_command(
+        &session,
+        None,
+        test_token,
+        &json!({ "cmd": "run-command", "query": "/ml-clear", "id": "4001" }).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(unauth["ok"], json!(false));
+
     let run = |command: &str| {
-        let request = json!({ "cmd": "run-command", "query": command, "id": "4001" });
-        serde_json::from_str::<Value>(&dispatch_qa_command(&session, None, &request.to_string())).unwrap()
+        let request = json!({
+            "cmd": "run-command",
+            "token": test_token,
+            "query": command,
+            "id": "4001"
+        });
+        serde_json::from_str::<Value>(&dispatch_qa_command(
+            &session,
+            None,
+            test_token,
+            &request.to_string(),
+        ))
+        .unwrap()
     };
     assert_eq!(run("/ml-clear")["data"]["notices"], json!(["Cleared 1 message."]));
     assert_eq!(run("/not-a-command")["ok"], json!(false));

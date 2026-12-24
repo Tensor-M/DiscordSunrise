@@ -1440,10 +1440,39 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
         "re-enabling SilentTyping via native settings must restore its chatbar button"
     );
 
+    assert!(
+        !sunrise_core::should_enable_qa_pipe_for_config(false, None),
+        "default release bootstrap must leave QA pipe disabled"
+    );
+    assert!(
+        !sunrise_core::should_enable_qa_pipe_for_config(false, Some("1")),
+        "standard release build must leave QA pipe disabled even when env var is set"
+    );
+    assert!(
+        !sunrise_core::should_enable_qa_pipe_for_config(true, None),
+        "debug/qa-pipe build must leave QA pipe disabled without explicit opt-in"
+    );
+    assert!(
+        !sunrise_core::should_enable_qa_pipe_for_config(true, Some("0")),
+        "debug/qa-pipe build must leave QA pipe disabled when opt-in env is 0"
+    );
+    assert!(
+        sunrise_core::should_enable_qa_pipe_for_config(true, Some("1")),
+        "debug/qa-pipe build must enable QA pipe when explicitly opted in"
+    );
+
     let pipe_name = format!(r"\\.\pipe\sunrise-qa-test-{}", std::process::id());
-    let mut qa_server = sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None);
+    let mut qa_server =
+        sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None)
+            .expect("start qa test pipe server");
+    let auth_token = qa_server.auth_token().to_owned();
+    assert!(!auth_token.is_empty(), "qa pipe server must have a non-empty auth token");
+    assert!(
+        sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None).is_err(),
+        "pre-existing pipe instance must cause QaPipeServer startup to fail closed"
+    );
     std::thread::sleep(Duration::from_millis(80));
-    let roundtrip = |req: &str| -> Value {
+    let roundtrip_raw = |req: &str| -> Value {
         use std::io::{BufRead, BufReader, Write};
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -1457,6 +1486,29 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
         reader.read_line(&mut line).expect("read qa resp");
         serde_json::from_str(&line).expect("parse qa resp json")
     };
+    let roundtrip = |req: &str| -> Value {
+        let mut obj: Value = serde_json::from_str(req).expect("parse qa req json");
+        obj.as_object_mut()
+            .expect("qa req must be json object")
+            .insert("token".to_owned(), Value::String(auth_token.clone()));
+        roundtrip_raw(&obj.to_string())
+    };
+
+    let unauth_ping = roundtrip_raw(r#"{"cmd":"ping"}"#);
+    assert_eq!(unauth_ping["ok"], false);
+    assert!(
+        unauth_ping["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unauthorized"),
+        "missing token must be rejected as unauthorized"
+    );
+
+    let unauth_status = roundtrip_raw(r#"{"cmd":"status"}"#);
+    assert_eq!(unauth_status["ok"], false);
+
+    let wrong_token = roundtrip_raw(r#"{"cmd":"status","token":"invalid-token"}"#);
+    assert_eq!(wrong_token["ok"], false);
 
     let pong = roundtrip(r#"{"cmd":"ping"}"#);
     assert_eq!(pong["ok"], true);
