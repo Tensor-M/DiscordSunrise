@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -54,11 +55,18 @@ use sunrise_hooks::{
     blocked_analytics_count, is_typing_drop_fast_path_active, list_endpoint_rules,
     should_drop_endpoint, suppressed_endpoint_count, unblocked_analytics,
 };
+use sunrise_hooks::update::get_update_source;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, WPARAM,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -68,6 +76,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BOTTOM, IsIconic, PostMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SetWindowPos, ShowWindow, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
@@ -80,13 +89,19 @@ use crate::session::SunriseCoreSession;
 use crate::ui_worker::UiJob;
 
 pub const QA_CONTROL_PIPE_NAME: &str = r"\\.\pipe\sunrise-qa-control";
+pub const QA_PIPE_ENABLE_ENV: &str = "SUNRISE_ENABLE_QA_PIPE";
 
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 const MK_LBUTTON_WPARAM: usize = 0x0001;
 const PIPE_BUF_SIZE: u32 = 65536;
 const MAX_REQUEST_BYTES: usize = 65536;
 /// How long a request waits for the click it made to take effect.
 const UI_JOB_TIMEOUT: Duration = Duration::from_secs(5);
 const COUNT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn should_enable_qa_pipe() -> bool {
+    get_update_source().is_none() || std::env::var(QA_PIPE_ENABLE_ENV).is_ok_and(|value| value == "1")
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct QaRequest {
@@ -163,21 +178,50 @@ impl QaPipeServer {
         pipe_name: String,
         session: Arc<SunriseCoreSession>,
         boot_state: Option<Arc<BootStateHandle>>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
+        let wide = to_wide_null(&pipe_name);
+        let first_pipe = match create_pipe_instance(&wide, true, &sd) {
+            Ok(h) => h,
+            Err(err) => {
+                tracing::error!(
+                    pipe = %pipe_name,
+                    error = %err,
+                    "aborting QA pipe startup: failed to create first pipe instance"
+                );
+                return Err(err);
+            }
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let name_bg = pipe_name.clone();
-        let thread = std::thread::Builder::new()
+        let first_pipe_send = SendHandle(first_pipe);
+        let thread = match std::thread::Builder::new()
             .name("sunrise-qa-pipe".to_owned())
             .spawn(move || {
-                run_pipe_loop(&name_bg, &session, boot_state.as_ref(), &stop_bg);
-            })
-            .ok();
-        Self {
+                run_pipe_loop(
+                    &name_bg,
+                    first_pipe_send,
+                    sd,
+                    &session,
+                    boot_state.as_ref(),
+                    &stop_bg,
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                unsafe {
+                    let _ = CloseHandle(first_pipe);
+                }
+                return Err(format!("failed to spawn QA pipe thread: {err}"));
+            }
+        };
+        Ok(Self {
             pipe_name,
             stop,
-            thread,
-        }
+            thread: Some(thread),
+        })
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -1196,12 +1240,139 @@ fn handle_open_plugin_modal(session: &SunriseCoreSession, req: &QaRequest) -> Qa
     }))
 }
 
-fn create_pipe_instance(wide: &[u16], first_instance: bool) -> HANDLE {
+struct SendHandle(HANDLE);
+
+// SAFETY: Win32 named pipe HANDLEs are process-wide kernel handles and can be transferred
+// safely to the dedicated QA pipe worker thread.
+unsafe impl Send for SendHandle {}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Heap-backed Windows `SECURITY_DESCRIPTOR` with a protected, owner-only DACL.
+///
+/// Grants `GENERIC_READ | GENERIC_WRITE` exclusively to the current user's SID and omits
+/// all other principals, implicitly denying `FILE_CREATE_PIPE_INSTANCE` and all other pipe
+/// access to other users.
+struct OwnerOnlySecurityDescriptor {
+    _token_buf: Vec<usize>,
+    _dacl_buf: Vec<u32>,
+    sd: Box<SECURITY_DESCRIPTOR>,
+}
+
+// SAFETY: `OwnerOnlySecurityDescriptor` exclusively owns its backing heap allocations
+// (`_token_buf`, `_dacl_buf`, `sd`) and is moved into the single QA pipe worker thread.
+unsafe impl Send for OwnerOnlySecurityDescriptor {}
+
+impl OwnerOnlySecurityDescriptor {
+    fn for_current_user() -> Result<Self, String> {
+        let mut raw_token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
+            .map_err(|err| format!("OpenProcessToken failed: {err}"))?;
+        let token = OwnedHandle(raw_token);
+
+        let mut needed = 0u32;
+        let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+        if needed == 0 {
+            return Err("GetTokenInformation(TokenUser) returned 0 length".to_owned());
+        }
+
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut token_buf = vec![0usize; word_len];
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(token_buf.as_mut_ptr().cast()),
+                (word_len * std::mem::size_of::<usize>()) as u32,
+                &mut needed,
+            )
+        }
+        .map_err(|err| format!("GetTokenInformation(TokenUser) failed: {err}"))?;
+
+        let user_sid: PSID = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        if user_sid.is_invalid() || !unsafe { IsValidSid(user_sid) }.as_bool() {
+            return Err("current process token returned an invalid user SID".to_owned());
+        }
+
+        let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+        if sid_len == 0 {
+            return Err("GetLengthSid returned 0".to_owned());
+        }
+
+        let acl_bytes = std::mem::size_of::<ACL>()
+            + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let acl_words = acl_bytes.div_ceil(std::mem::size_of::<u32>());
+        let mut dacl_buf = vec![0u32; acl_words];
+        let dacl_ptr = dacl_buf.as_mut_ptr() as *mut ACL;
+
+        unsafe {
+            InitializeAcl(
+                dacl_ptr,
+                (acl_words * std::mem::size_of::<u32>()) as u32,
+                ACL_REVISION,
+            )
+            .map_err(|err| format!("InitializeAcl failed: {err}"))?;
+            AddAccessAllowedAce(
+                dacl_ptr,
+                ACL_REVISION,
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                user_sid,
+            )
+            .map_err(|err| format!("AddAccessAllowedAce failed: {err}"))?;
+        }
+
+        let mut sd = Box::new(SECURITY_DESCRIPTOR::default());
+        let psd = PSECURITY_DESCRIPTOR((&mut *sd as *mut SECURITY_DESCRIPTOR).cast());
+        unsafe {
+            InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION)
+                .map_err(|err| format!("InitializeSecurityDescriptor failed: {err}"))?;
+            SetSecurityDescriptorOwner(psd, user_sid, false)
+                .map_err(|err| format!("SetSecurityDescriptorOwner failed: {err}"))?;
+            SetSecurityDescriptorDacl(psd, true, Some(dacl_ptr as *const ACL), false)
+                .map_err(|err| format!("SetSecurityDescriptorDacl failed: {err}"))?;
+            SetSecurityDescriptorControl(psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                .map_err(|err| format!("SetSecurityDescriptorControl failed: {err}"))?;
+        }
+
+        Ok(Self {
+            _token_buf: token_buf,
+            _dacl_buf: dacl_buf,
+            sd,
+        })
+    }
+
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&*self.sd as *const SECURITY_DESCRIPTOR) as *mut c_void,
+            bInheritHandle: FALSE,
+        }
+    }
+}
+
+fn create_pipe_instance(
+    wide: &[u16],
+    first_instance: bool,
+    sd: &OwnerOnlySecurityDescriptor,
+) -> Result<HANDLE, String> {
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    unsafe {
+    let sa = sd.security_attributes();
+    let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             open_mode,
@@ -1210,22 +1381,26 @@ fn create_pipe_instance(wide: &[u16], first_instance: bool) -> HANDLE {
             PIPE_BUF_SIZE,
             PIPE_BUF_SIZE,
             0,
-            None,
+            Some(&sa),
         )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("CreateNamedPipeW failed: {err}"));
     }
+    Ok(handle)
 }
 
 fn run_pipe_loop(
     pipe_name: &str,
+    first_pipe: SendHandle,
+    sd: OwnerOnlySecurityDescriptor,
     session: &Arc<SunriseCoreSession>,
     boot_state: Option<&Arc<BootStateHandle>>,
     stop: &AtomicBool,
 ) {
     let wide = to_wide_null(pipe_name);
-    let mut next_pipe = create_pipe_instance(&wide, true);
-    if next_pipe == INVALID_HANDLE_VALUE {
-        next_pipe = create_pipe_instance(&wide, false);
-    }
+    let mut next_pipe = first_pipe.0;
 
     while !stop.load(Ordering::Acquire) {
         let pipe = if next_pipe != INVALID_HANDLE_VALUE {
@@ -1233,12 +1408,14 @@ fn run_pipe_loop(
             next_pipe = INVALID_HANDLE_VALUE;
             h
         } else {
-            let h = create_pipe_instance(&wide, false);
-            if h == INVALID_HANDLE_VALUE {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
+            match create_pipe_instance(&wide, false, &sd) {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::warn!(pipe = %pipe_name, error = %err, "failed to create subsequent QA pipe instance");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
             }
-            h
         };
 
         let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
@@ -1253,7 +1430,13 @@ fn run_pipe_loop(
             continue;
         }
 
-        next_pipe = create_pipe_instance(&wide, false);
+        next_pipe = match create_pipe_instance(&wide, false, &sd) {
+            Ok(h) => h,
+            Err(err) => {
+                tracing::warn!(pipe = %pipe_name, error = %err, "failed to pre-create next QA pipe instance");
+                INVALID_HANDLE_VALUE
+            }
+        };
 
         handle_pipe_client(pipe, session, boot_state, stop);
 

@@ -969,7 +969,7 @@ export const jsxDEV = jsx;
         }
     }
 
-    fn change_request(&self, plugin_id: &str, current: &mut RestRequest, next: RestRequest) -> bool {
+    fn change_request(&self, plugin_id: &str, current: &mut RestRequest, next: RestRequest) {
         if next.method != current.method || next.path != current.path {
             let message = format!(
                 "permission violation: a plugin cannot turn {} {} into {} {}",
@@ -978,15 +978,13 @@ export const jsxDEV = jsx;
                 next.method.as_str(),
                 next.path
             );
-            self.bridge.log_plugin(plugin_id, "warn", &message);
-            return false;
+            return self.bridge.log_plugin(plugin_id, "warn", &message);
         }
         let mut next = next.scrubbed();
         next.headers.retain(|name, _| !name.eq_ignore_ascii_case("host"));
         let host = current.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host"));
         next.headers.extend(host.map(|(name, value)| (name.clone(), value.clone())));
         *current = next;
-        true
     }
 
     pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
@@ -1038,9 +1036,8 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        if self.change_request(&plugin_id, &mut current, next) {
-                            cached_req_json = None;
-                        }
+                        self.change_request(&plugin_id, &mut current, next);
+                        cached_req_json = None;
                     }
                 }
             }
@@ -1066,9 +1063,8 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        if self.change_request(&plugin_id, &mut current, next) {
-                            cached_req_json = None;
-                        }
+                        self.change_request(&plugin_id, &mut current, next);
+                        cached_req_json = None;
                     }
                 }
             }
@@ -3825,7 +3821,7 @@ mod dispatch_tests {
                     return { MutateJson: JSON.stringify(p) };
                 },
                 onRestRequest(req) {
-                    return { ...req, body: (req.body || "") + ":a" };
+                    return { ...req, body: req.body + "?a=1" };
                 },
                 onRestResponse(_req, resp) {
                     return { ...resp, body: resp.body + ":a" };
@@ -3850,7 +3846,7 @@ mod dispatch_tests {
                     return { MutateJson: JSON.stringify(p) };
                 },
                 onRestRequest(req) {
-                    return { ...req, body: (req.body || "") + ":b" };
+                    return { ...req, body: req.body + "&b=2" };
                 },
                 onRestResponse(_req, resp) {
                     return { ...resp, body: resp.body + ":b" };
@@ -3878,14 +3874,14 @@ mod dispatch_tests {
         assert_eq!(dispatch_metrics::snapshot(), (2, 2, 1));
 
         let req = RestRequest {
-            method: HttpMethod::Post,
+            method: HttpMethod::Get,
             path: "/test".to_owned(),
             headers: BTreeMap::new(),
-            body: Some("req".to_owned()),
+            body: Some("/test".to_owned()),
         };
         dispatch_metrics::reset();
         let req_out = host.dispatch_rest_request(&req).expect("req").expect("some");
-        assert_eq!(req_out.body.as_deref(), Some("req:a:b"));
+        assert_eq!(req_out.body.as_deref(), Some("/test?a=1&b=2"));
         assert_eq!(dispatch_metrics::snapshot(), (2, 2, 0));
 
         let resp = RestResponse {

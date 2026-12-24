@@ -1312,7 +1312,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
 
     let pipe_name = format!(r"\\.\pipe\sunrise-qa-test-{}", std::process::id());
     let mut qa_server =
-        sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None);
+        sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None).unwrap();
     std::thread::sleep(Duration::from_millis(80));
     let roundtrip = |req: &str| -> Value {
         use std::io::{BufRead, BufReader, Write};
