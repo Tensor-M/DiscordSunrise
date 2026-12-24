@@ -34,6 +34,8 @@ pub use marketplace::{
     compute_sha256_hex, download, filter_entries, parse_sha256_hex, sanitize_discord_invite,
     validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
 };
+#[doc(hidden)]
+pub use marketplace::download_with_loopback_http;
 pub use proto::{
     DEFAULT_SYNTHETIC_QUEUE_CAP, EventPredicate, GatewayDirection, GatewayHook, GatewayMeta,
     GatewayPipeline, GatewayPipelineMetrics, HIGH_FREQUENCY_EVENTS, HookRegistrationId,

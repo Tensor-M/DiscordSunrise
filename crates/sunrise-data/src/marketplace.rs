@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ pub const DEFAULT_SUNRISE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The catalog that GitHub Actions builds from the plugins on the main branch.
 pub const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/index.json";
+const TRUSTED_CATALOG_HOSTS: &[&str] = &["raw.githubusercontent.com", "github.com"];
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -283,17 +285,36 @@ struct ParsedUrl {
     is_https: bool,
 }
 
-pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
+fn download_inner(
+    url: &str,
+    tls_config: Arc<rustls::ClientConfig>,
+    max_bytes: usize,
+    timeout: Duration,
+    allow_loopback_http: bool,
+) -> Result<Vec<u8>, DataError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(MarketplaceClient::http_get_bytes(
         url.to_owned(),
-        default_tls_config()?,
+        tls_config,
         max_bytes,
         timeout,
-        true,
+        allow_loopback_http,
     ))
+}
+
+pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
+    download_inner(url, default_tls_config()?, max_bytes, timeout, false)
+}
+
+#[doc(hidden)]
+pub fn download_with_loopback_http(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, DataError> {
+    download_inner(url, default_tls_config()?, max_bytes, timeout, true)
 }
 
 pub struct MarketplaceClient {
@@ -518,11 +539,90 @@ fn is_loopback_host(host: &str) -> bool {
     cleaned.eq_ignore_ascii_case("localhost") || cleaned == "127.0.0.1" || cleaned == "::1"
 }
 
+fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    let canonical = ip.to_canonical();
+    if allow_loopback && canonical.is_loopback() {
+        return false;
+    }
+    crate::fetch::is_at_home(canonical)
+        || canonical.is_unspecified()
+        || canonical.is_multicast()
+        || matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast())
+}
+
+async fn resolve_validated_addrs(
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, DataError> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(DataError::Io)?
+        .collect();
+    if resolved.is_empty() {
+        return Err(DataError::Proxy(format!("could not resolve host: {host}")));
+    }
+    if let Some(bad) = resolved
+        .iter()
+        .find(|addr| is_disallowed_ip(addr.ip(), allow_loopback))
+    {
+        return Err(DataError::DisallowedHost(format!(
+            "disallowed target IP {} for host {host}",
+            bad.ip()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn format_authority_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn resolve_redirect_url(
+    current: &ParsedUrl,
+    location: &str,
+    allow_loopback_http: bool,
+) -> Result<String, DataError> {
+    let trimmed = location.trim().split('#').next().unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Err(DataError::InvalidArgument(
+            "empty redirect location".to_owned(),
+        ));
+    }
+    let candidate = if trimmed.starts_with("//") {
+        format!("{}:{trimmed}", current.scheme)
+    } else if trimmed.starts_with('/') {
+        let host = format_authority_host(&current.host);
+        format!("{}://{host}:{}{trimmed}", current.scheme, current.port)
+    } else {
+        trimmed.to_owned()
+    };
+    let next = parse_remote_url(&candidate, allow_loopback_http)?;
+    if current.is_https && !next.is_https {
+        return Err(DataError::DisallowedHost(format!(
+            "redirect scheme downgrade disallowed: {candidate}"
+        )));
+    }
+    Ok(candidate)
+}
+
 fn parse_remote_url(raw: &str, allow_loopback_http: bool) -> Result<ParsedUrl, DataError> {
     let uri: Uri = raw
         .trim()
         .parse()
         .map_err(|err| DataError::InvalidArgument(format!("invalid url {raw}: {err}")))?;
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(DataError::InvalidArgument(format!(
+            "url userinfo disallowed: {raw}"
+        )));
+    }
     let scheme = uri
         .scheme_str()
         .ok_or_else(|| DataError::InvalidArgument(format!("url missing scheme: {raw}")))?
@@ -766,7 +866,9 @@ impl MarketplaceClient {
     ) -> Result<Reply, DataError> {
         let parsed = parse_remote_url(&url, allow_loopback_http)?;
         let fetch_fut = async move {
-            let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+            let addrs =
+                resolve_validated_addrs(&parsed.host, parsed.port, allow_loopback_http).await?;
+            let tcp = TcpStream::connect(&addrs[..]).await?;
             let (mut sender, conn_handle) = if parsed.is_https {
                 let server_name = ServerName::try_from(parsed.host.clone())
                     .map_err(|err| DataError::Tls(err.to_string()))?;
@@ -794,12 +896,13 @@ impl MarketplaceClient {
                 (sender, handle)
             };
 
+            let authority_host = format_authority_host(&parsed.host);
             let host_header = if (parsed.is_https && parsed.port == 443)
                 || (!parsed.is_https && parsed.port == 80)
             {
-                parsed.host.clone()
+                authority_host
             } else {
-                format!("{}:{}", parsed.host, parsed.port)
+                format!("{authority_host}:{}", parsed.port)
             };
 
             let req = hyper::Request::builder()
@@ -825,13 +928,7 @@ impl MarketplaceClient {
                 .and_then(|location| location.to_str().ok());
             if let Some(location) = moved_to.filter(|_| status.is_redirection()) {
                 conn_handle.abort();
-                let next = match location.strip_prefix('/') {
-                    Some(path) => {
-                        let (scheme, host, port) = (parsed.scheme, parsed.host, parsed.port);
-                        format!("{scheme}://{host}:{port}/{path}")
-                    }
-                    None => location.to_owned(),
-                };
+                let next = resolve_redirect_url(&parsed, location, allow_loopback_http)?;
                 return Ok(Reply::Moved(next));
             }
             if !status.is_success() {
@@ -1021,6 +1118,27 @@ impl MarketplaceClient {
         })
     }
 
+    fn validate_catalog_resource_url(&self, raw: &str) -> Result<String, DataError> {
+        let trimmed = raw.trim();
+        let parsed = parse_remote_url(trimmed, false)?;
+        let matches_registry = self
+            .registry_url()
+            .and_then(|registry| parse_remote_url(registry, self.allow_loopback_http).ok())
+            .is_some_and(|registry| {
+                parsed.host.eq_ignore_ascii_case(&registry.host) && parsed.port == registry.port
+            });
+        let matches_trusted_host = parsed.port == 443
+            && TRUSTED_CATALOG_HOSTS
+                .iter()
+                .any(|allowed| parsed.host.eq_ignore_ascii_case(allowed));
+        if !matches_registry && !matches_trusted_host {
+            return Err(DataError::DisallowedHost(format!(
+                "untrusted catalog resource host: {trimmed}"
+            )));
+        }
+        Ok(trimmed.to_owned())
+    }
+
     /// Where a file of a package is downloaded from. None if it can only be in the local catalog.
     fn resource_url(
         &self,
@@ -1028,7 +1146,7 @@ impl MarketplaceClient {
         source: MarketplaceSource,
     ) -> Result<Option<String>, DataError> {
         if is_url_like(loc) {
-            return Ok(Some(loc.trim().to_owned()));
+            return Ok(Some(self.validate_catalog_resource_url(loc)?));
         }
         let registry = self
             .registry_url()
@@ -1296,5 +1414,157 @@ impl MarketplaceClient {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_classification_blocks_non_public_targets() {
+        for ip in [
+            "127.0.0.1",
+            "127.0.1.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(
+                is_disallowed_ip(ip.parse().unwrap(), false),
+                "expected {ip} to be disallowed in production"
+            );
+        }
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(
+                !is_disallowed_ip(ip.parse().unwrap(), true),
+                "expected loopback {ip} to be allowed when allow_loopback is true"
+            );
+        }
+        for ip in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                is_disallowed_ip(ip.parse().unwrap(), true),
+                "expected non-loopback private/special IP {ip} to remain disallowed even when allow_loopback is true"
+            );
+        }
+        for ip in ["140.82.114.4", "185.199.108.133", "2606:50c0:8000::154"] {
+            assert!(
+                !is_disallowed_ip(ip.parse().unwrap(), false),
+                "expected public IP {ip} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_validation_allows_https_release_hosts_and_blocks_downgrades() {
+        let current = parse_remote_url(
+            "https://github.com/Tensor-M/DiscordSunrise/releases/latest/download/update.json",
+            false,
+        )
+        .unwrap();
+
+        let to_objects = resolve_redirect_url(
+            &current,
+            "https://objects.githubusercontent.com/github-production-release-asset/update.json",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            to_objects,
+            "https://objects.githubusercontent.com/github-production-release-asset/update.json"
+        );
+
+        let to_release_assets = resolve_redirect_url(
+            &current,
+            "https://release-assets.githubusercontent.com/update.json",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            to_release_assets,
+            "https://release-assets.githubusercontent.com/update.json"
+        );
+
+        let relative = resolve_redirect_url(&current, "/v2/update.json#frag", false).unwrap();
+        assert_eq!(relative, "https://github.com:443/v2/update.json");
+
+        let proto_relative = resolve_redirect_url(
+            &current,
+            "//objects.githubusercontent.com/update.json",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            proto_relative,
+            "https://objects.githubusercontent.com/update.json"
+        );
+
+        for downgrade in [
+            "http://127.0.0.1/secret",
+            "http://localhost/secret",
+            "http://[::1]/secret",
+            "http://objects.githubusercontent.com/update.json",
+        ] {
+            for allow_loopback in [false, true] {
+                let err = resolve_redirect_url(&current, downgrade, allow_loopback).unwrap_err();
+                assert!(
+                    matches!(err, DataError::DisallowedHost(_)),
+                    "expected DisallowedHost for {downgrade} (allow_loopback={allow_loopback}), got {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_resource_url_restricts_to_registry_and_trusted_hosts() {
+        let mut cfg = MarketplaceConfig::new(".");
+        cfg.registry_url = Some(CATALOG_URL.to_owned());
+        let client = MarketplaceClient::new(cfg).unwrap();
+
+        assert!(
+            client
+                .validate_catalog_resource_url(
+                    "https://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/p.js"
+                )
+                .is_ok()
+        );
+        assert!(
+            client
+                .validate_catalog_resource_url(
+                    "https://github.com/Tensor-M/DiscordSunrise/releases/download/v1/p.js"
+                )
+                .is_ok()
+        );
+        for bad in [
+            "http://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/p.js",
+            "https://evil.example.com/p.js",
+            "https://127.0.0.1/p.js",
+            "http://127.0.0.1/p.js",
+            "https://github.com:8443/p.js",
+        ] {
+            let err = client.validate_catalog_resource_url(bad).unwrap_err();
+            assert!(
+                matches!(err, DataError::DisallowedHost(_)),
+                "expected DisallowedHost for {bad}, got {err}"
+            );
+        }
     }
 }

@@ -115,7 +115,7 @@ impl Target {
     }
 }
 
-fn is_at_home(ip: IpAddr) -> bool {
+pub(crate) fn is_at_home(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => {

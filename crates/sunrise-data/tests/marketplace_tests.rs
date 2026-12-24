@@ -432,6 +432,7 @@ async fn reads_the_catalog_from_the_registry_and_keeps_it_for_later() {
         let mut cfg = MarketplaceConfig::new(&data_dir);
         cfg.registry_url = Some(url(branch));
         cfg.tls_config = Some(tls.clone());
+        cfg.allow_loopback_http = true;
         cfg.request_timeout = Duration::from_secs(5);
         MarketplaceClient::new(cfg).unwrap()
     };
@@ -515,4 +516,280 @@ fn the_built_catalog_loads_and_installs() {
     assert_eq!(client.list_installed().unwrap().len(), count);
     assert!(client.uninstall("clear-urls").unwrap());
     assert_eq!(client.list_installed().unwrap().len(), count - 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_https_redirect_downgrades_and_private_ip_redirects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der.into())
+            .unwrap(),
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    // Local plaintext HTTP server that must never be reached via an HTTPS downgrade redirect.
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_hit = Arc::new(AtomicBool::new(false));
+    let http_hit_clone = Arc::clone(&http_hit);
+    let http_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = http_listener.accept().await {
+            http_hit_clone.store(true, Ordering::SeqCst);
+        }
+    });
+
+    // Second HTTPS server to verify valid HTTPS -> HTTPS redirects still work.
+    let target_index = MarketplaceIndex {
+        schema_version: MARKETPLACE_SCHEMA_VERSION,
+        registry_name: "Redirect Target".to_owned(),
+        plugins: vec![],
+    };
+    let target_body = serde_json::to_vec(&target_index).unwrap();
+    let target_listener = TcpListener::bind("localhost:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_acceptor = TlsAcceptor::from(Arc::clone(&server_cfg));
+    let target_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = target_listener.accept().await {
+            let Ok(tls_stream) = target_acceptor.accept(stream).await else {
+                continue;
+            };
+            let body = target_body.clone();
+            let service = service_fn(move |_req: Request<Incoming>| {
+                let answer = Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from(body.clone())))
+                    .unwrap();
+                std::future::ready(Ok::<_, hyper::Error>(answer))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        }
+    });
+
+    // Primary HTTPS server issuing 302 redirects.
+    let primary_listener = TcpListener::bind("localhost:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_acceptor = TlsAcceptor::from(server_cfg);
+    let primary_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            let Ok(tls_stream) = primary_acceptor.accept(stream).await else {
+                continue;
+            };
+            let service = service_fn(move |req: Request<Incoming>| {
+                let location = match req.uri().path() {
+                    "/to-http-loopback" => format!("http://127.0.0.1:{http_port}/secret"),
+                    "/to-http-localhost" => format!("http://localhost:{http_port}/secret"),
+                    "/to-http-ipv6" => format!("http://[::1]:{http_port}/secret"),
+                    "/to-private-ip" => "https://10.0.0.1/secret".to_owned(),
+                    "/to-link-local" => "https://169.254.169.254/latest/meta-data".to_owned(),
+                    "/to-unspecified" => "https://0.0.0.0/secret".to_owned(),
+                    "/to-valid-https" => {
+                        format!("https://localhost:{target_port}/target/index.json")
+                    }
+                    _ => "https://10.0.0.1/unknown".to_owned(),
+                };
+                let answer = Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(http::header::LOCATION, location)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                std::future::ready(Ok::<_, hyper::Error>(answer))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let make_client = |path: &str| {
+        let mut cfg = MarketplaceConfig::new(tmp.path().join("data"));
+        cfg.registry_url = Some(format!("https://localhost:{primary_port}{path}"));
+        cfg.tls_config = Some(Arc::clone(&client_tls));
+        cfg.allow_loopback_http = true;
+        cfg.request_timeout = Duration::from_secs(5);
+        MarketplaceClient::new(cfg).unwrap()
+    };
+
+    for blocked_path in [
+        "/to-http-loopback",
+        "/to-http-localhost",
+        "/to-http-ipv6",
+        "/to-private-ip",
+        "/to-link-local",
+        "/to-unspecified",
+    ] {
+        let err = make_client(blocked_path).load_index().unwrap_err();
+        assert!(
+            matches!(err, DataError::DisallowedHost(_)),
+            "expected DisallowedHost for {blocked_path}, got {err}"
+        );
+    }
+    assert!(
+        !http_hit.load(Ordering::SeqCst),
+        "plaintext HTTP loopback server must never be contacted via HTTPS downgrade redirect"
+    );
+
+    let ok_client = make_client("/to-valid-https");
+    let index = ok_client.load_index().unwrap();
+    assert_eq!(index.registry_name, "Redirect Target");
+    assert_eq!(ok_client.last_source(), Some(MarketplaceSource::Remote));
+
+    http_task.abort();
+    target_task.abort();
+    primary_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_untrusted_remote_catalog_resource_urls() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let bundle = b"export default { ok: true };";
+    let icon = b"<svg></svg>";
+
+    // Start HTTPS server first so we know its actual bound port.
+    let (addr, tls) = {
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der.into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("localhost:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bound_port = addr.port();
+
+        let remote_index = MarketplaceIndex {
+            schema_version: MARKETPLACE_SCHEMA_VERSION,
+            registry_name: "Untrusted URL Test".to_owned(),
+            plugins: vec![
+                make_entry(
+                    "untrusted-bundle",
+                    "UntrustedBundle",
+                    MarketplaceCategory::Utility,
+                    bundle,
+                    vec![],
+                    "https://evil.example.com/plugin.js",
+                ),
+                make_entry(
+                    "http-bundle",
+                    "HttpBundle",
+                    MarketplaceCategory::Utility,
+                    bundle,
+                    vec![],
+                    &format!("http://localhost:{bound_port}/repo/catalog/good.js"),
+                ),
+                make_entry(
+                    "untrusted-asset",
+                    "UntrustedAsset",
+                    MarketplaceCategory::Utility,
+                    bundle,
+                    vec![MarketplaceAsset {
+                        path: "assets/icon.svg".to_owned(),
+                        sha256: compute_sha256_hex(icon),
+                        source: "https://evil.example.com/icon.svg".to_owned(),
+                    }],
+                    "good.js",
+                ),
+                make_entry(
+                    "trusted-same-host",
+                    "TrustedSameHost",
+                    MarketplaceCategory::Utility,
+                    bundle,
+                    vec![],
+                    &format!("https://localhost:{bound_port}/repo/catalog/good.js"),
+                ),
+            ],
+        };
+        let index_bytes = serde_json::to_vec(&remote_index).unwrap();
+        let files: Vec<(&'static str, Vec<u8>)> = vec![
+            ("/repo/catalog/index.json", index_bytes),
+            ("/repo/catalog/good.js", bundle.to_vec()),
+        ];
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let files_ref = files.clone();
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let file = files_ref.iter().find(|(path, _)| *path == req.uri().path());
+                    let (status, body) = match file {
+                        Some((_, body)) => (StatusCode::OK, body.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    };
+                    let answer = Response::builder()
+                        .status(status)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap();
+                    std::future::ready(Ok::<_, hyper::Error>(answer))
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls_stream), service)
+                    .await;
+            }
+        });
+        (addr, Arc::new(client_tls))
+    };
+
+    let mut cfg = MarketplaceConfig::new(&data_dir);
+    cfg.registry_url = Some(format!(
+        "https://localhost:{}/repo/catalog/index.json",
+        addr.port()
+    ));
+    cfg.tls_config = Some(tls);
+    cfg.allow_loopback_http = true;
+    cfg.request_timeout = Duration::from_secs(5);
+    let client = MarketplaceClient::new(cfg).unwrap();
+
+    client.load_index().unwrap();
+    assert_eq!(client.last_source(), Some(MarketplaceSource::Remote));
+
+    for bad_id in ["untrusted-bundle", "http-bundle", "untrusted-asset"] {
+        let err = client.fetch_package(bad_id).unwrap_err();
+        assert!(
+            matches!(err, DataError::DisallowedHost(_)),
+            "expected DisallowedHost for {bad_id}, got {err}"
+        );
+    }
+
+    let ok_pkg = client.fetch_package("trusted-same-host").unwrap();
+    let installed = client.install_package(&ok_pkg).unwrap();
+    assert_eq!(fs::read(installed.entry_path).unwrap(), bundle);
 }

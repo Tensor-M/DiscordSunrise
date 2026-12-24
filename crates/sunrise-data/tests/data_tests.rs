@@ -1521,13 +1521,41 @@ fn download_follows_redirects_and_stops_at_the_limit() {
         }
     });
     let get = |path: &str, limit| {
-        sunrise_data::download(&format!("{address}{path}"), limit, Duration::from_secs(5))
+        sunrise_data::download_with_loopback_http(
+            &format!("{address}{path}"),
+            limit,
+            Duration::from_secs(5),
+        )
     };
     assert_eq!(get("/app", 4).unwrap(), b"done");
     assert_eq!(get("/old", 4).unwrap(), b"done");
     assert!(get("/app", 3).is_err());
     assert!(get("/loop", 4).is_err());
     assert!(get("/away", 4).is_err());
+}
+
+#[test]
+fn download_rejects_loopback_and_private_targets() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let loopback_http = format!("http://{}/app", listener.local_addr().unwrap());
+    for url in [
+        loopback_http.as_str(),
+        "http://127.0.0.1:80/app",
+        "http://localhost:80/app",
+        "http://[::1]:80/app",
+        "https://127.0.0.1:443/app",
+        "https://localhost:443/app",
+        "https://[::1]:443/app",
+        "https://10.0.0.1/app",
+        "https://169.254.169.254/latest/meta-data",
+        "https://0.0.0.0/app",
+    ] {
+        let err = sunrise_data::download(url, 1024, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            matches!(err, DataError::DisallowedHost(_)),
+            "expected DisallowedHost for {url}, got {err}"
+        );
+    }
 }
 
 fn loaded_message(id: u64, content: &str, edited: Option<&str>) -> String {
