@@ -112,6 +112,7 @@ pub use proto::{
     CommandChoice, CommandChoiceValue, CommandDef, CommandInvocation, CommandOption,
     CommandOptionType, CommandResult, DispatchPhase,
     EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod, is_login_event,
+    is_sensitive_rest_path,
     KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_forbidden_plugin_header, is_sensitive_header,
     matches_endpoint_path_pattern, normalize_endpoint_path,

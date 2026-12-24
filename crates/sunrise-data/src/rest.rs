@@ -14,7 +14,7 @@ use rustls::pki_types::ServerName;
 use serde_json::Value;
 use sunrise_abi::{
     BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse,
-    is_forbidden_plugin_header, is_sensitive_header,
+    is_forbidden_plugin_header, is_sensitive_header, is_sensitive_rest_path,
 };
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -491,6 +491,9 @@ impl RestPipeline {
         ) {
             return RestHookOutcome::Cancel(blocked_resp);
         }
+        if is_sensitive_rest_path(&raw_request.path) {
+            return RestHookOutcome::Pass;
+        }
         let mut current = scrub_request_for_plugin(raw_request);
         let mut mutated = false;
         let hooks: Vec<RequestHookFn> = self
@@ -503,6 +506,9 @@ impl RestPipeline {
             match hook(caller, &current) {
                 RestHookOutcome::Pass => {}
                 RestHookOutcome::MutateRequest(next) => {
+                    if is_sensitive_rest_path(&next.path) {
+                        continue;
+                    }
                     current = scrub_request_for_plugin(&next);
                     current
                         .headers
@@ -535,6 +541,9 @@ impl RestPipeline {
         raw_request: &RestRequest,
         raw_response: &RestResponse,
     ) -> RestResponse {
+        if is_sensitive_rest_path(&raw_request.path) {
+            return raw_response.clone();
+        }
         let scrubbed_req = scrub_request_for_plugin(raw_request);
         let mut current = scrub_response_for_plugin(raw_response);
         let hooks: Vec<ResponseHookFn> = self
@@ -643,9 +652,10 @@ impl TokenBlindRestClient {
             &raw_response.body,
             Instant::now(),
         );
-        Ok(self
+        let response = self
             .pipeline
-            .run_response_hooks(plugin_id, &effective_req, &raw_response))
+            .run_response_hooks(plugin_id, &effective_req, &raw_response);
+        Ok(scrub_response_for_plugin(&response))
     }
 }
 

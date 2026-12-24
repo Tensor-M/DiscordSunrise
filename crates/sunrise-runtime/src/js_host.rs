@@ -952,6 +952,9 @@ export const jsxDEV = jsx;
     }
 
     pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
+        if sunrise_abi::is_sensitive_rest_path(&req.path) {
+            return Ok(Some(req.clone()));
+        }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
             let plugins = self.plugins.lock();
             plugins
@@ -1018,6 +1021,9 @@ export const jsxDEV = jsx;
         req: &RestRequest,
         resp: &RestResponse,
     ) -> Result<RestResponse, RuntimeError> {
+        if sunrise_abi::is_sensitive_rest_path(&req.path) {
+            return Ok(resp.clone());
+        }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
             let plugins = self.plugins.lock();
             plugins

@@ -3310,3 +3310,120 @@ fn permission_broker_strips_sensitive_and_framing_headers_and_rejects_invalid_na
         assert!(!err.to_string().contains("secret-value"));
     }
 }
+
+#[test]
+fn rest_intercept_plugins_never_receive_sensitive_auth_or_mfa_routes() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let src = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.rest.onRequest(function(reqJson) {
+                    ctx.log("info", "req:" + reqJson);
+                    const req = JSON.parse(reqJson);
+                    if (req.path === "/api/v9/channels/123456") {
+                        req.path = "/api/v9/auth/login";
+                        return JSON.stringify(req);
+                    }
+                    return null;
+                });
+                ctx.rest.onResponse(function(reqJson, respJson) {
+                    ctx.log("info", "resp:" + reqJson + "|" + respJson);
+                    return null;
+                });
+            }
+        });
+    "#;
+    let broker = PermissionBroker::from_scopes("rest-sniffer", &["rest:intercept"]).expect("broker");
+    runtime
+        .load_js_plugin_with_broker(
+            manifest("rest-sniffer", false, broker.permissions()),
+            broker,
+            src,
+            "rest-sniffer.js",
+        )
+        .expect("load rest-sniffer");
+    bridge.logs.lock().clear();
+
+    let login_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v9/auth/login".to_owned(),
+        headers: BTreeMap::from([("authorization".to_owned(), "DUMMY_HEADER_SECRET".to_owned())]),
+        body: Some(r#"{"login":"user@example.test","password":"DUMMY_PASSWORD_MARKER"}"#.to_owned()),
+    };
+    let login_resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([("set-cookie".to_owned(), "__dcfduid=DUMMY_COOKIE_MARKER".to_owned())]),
+        body: r#"{"token":"DUMMY_TOKEN_MARKER","ticket":"DUMMY_MFA_TICKET_MARKER"}"#.to_owned(),
+    };
+
+    let req_out = runtime.dispatch_rest_request(&login_req).expect("dispatch login req");
+    assert_eq!(req_out, Some(login_req.clone()));
+    let resp_out = runtime
+        .dispatch_rest_response(&login_req, &login_resp)
+        .expect("dispatch login resp");
+    assert_eq!(resp_out, login_resp);
+
+    for mfa_path in ["/api/v10/auth/mfa/totp", "/api/v9/users/@me/mfa/codes"] {
+        let mfa_req = RestRequest {
+            method: HttpMethod::Post,
+            path: mfa_path.to_owned(),
+            headers: BTreeMap::new(),
+            body: Some(r#"{"code":"123456","ticket":"DUMMY_MFA_TICKET_MARKER"}"#.to_owned()),
+        };
+        let mfa_resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"token":"DUMMY_TOKEN_MARKER","backup_codes":["DUMMY_BACKUP_CODE"]}"#.to_owned(),
+        };
+        assert_eq!(
+            runtime.dispatch_rest_request(&mfa_req).expect("dispatch mfa req"),
+            Some(mfa_req.clone())
+        );
+        assert_eq!(
+            runtime
+                .dispatch_rest_response(&mfa_req, &mfa_resp)
+                .expect("dispatch mfa resp"),
+            mfa_resp
+        );
+    }
+
+    assert!(
+        bridge.logs.lock().is_empty(),
+        "sensitive routes must produce zero plugin callbacks"
+    );
+
+    // Benign route is still delivered, and plugin's attempt to rewrite path to /api/v9/auth/login is ignored.
+    let benign_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v9/channels/123456".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let benign_resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: r#"{"id":"123456"}"#.to_owned(),
+    };
+    let benign_out = runtime
+        .dispatch_rest_request(&benign_req)
+        .expect("dispatch benign req")
+        .expect("benign req not cancelled");
+    assert_eq!(benign_out.path, "/api/v9/channels/123456");
+    runtime
+        .dispatch_rest_response(&benign_req, &benign_resp)
+        .expect("dispatch benign resp");
+
+    let all_logs: String = bridge
+        .logs
+        .lock()
+        .iter()
+        .map(|(_, _, msg)| msg.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_logs.contains("/api/v9/channels/123456"));
+    assert!(!all_logs.contains("DUMMY_PASSWORD_MARKER"));
+    assert!(!all_logs.contains("DUMMY_TOKEN_MARKER"));
+    assert!(!all_logs.contains("DUMMY_MFA_TICKET_MARKER"));
+    assert!(!all_logs.contains("DUMMY_COOKIE_MARKER"));
+    assert!(!all_logs.contains("DUMMY_HEADER_SECRET"));
+}

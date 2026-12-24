@@ -31,6 +31,81 @@ pub fn is_login_event(name: &str) -> bool {
     name.eq_ignore_ascii_case("READY") || name.eq_ignore_ascii_case("READY_SUPPLEMENTAL")
 }
 
+pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('\\')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return true;
+    }
+
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or("");
+    if path_only.is_empty() {
+        return true;
+    }
+
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return true;
+    }
+
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| *s == "." || *s == "..") {
+        return true;
+    }
+
+    let rest = if segments.first() == Some(&"api") {
+        match segments.get(1) {
+            Some(ver)
+                if ver.starts_with('v')
+                    && ver.len() >= 2
+                    && ver[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                &segments[2..]
+            }
+            _ => &segments[1..],
+        }
+    } else {
+        &segments[..]
+    };
+
+    match rest.first().copied() {
+        Some(
+            "auth" | "oauth2" | "remote-auth" | "mfa" | "phone-verifications" | "billing"
+            | "connections",
+        ) => true,
+        Some("users") => {
+            matches!(rest.get(1).copied(), Some("@me" | "%40me"))
+                && matches!(
+                    rest.get(2).copied(),
+                    None | Some(
+                        "mfa"
+                            | "tokens"
+                            | "billing"
+                            | "connections"
+                            | "sessions"
+                            | "phone"
+                            | "email"
+                            | "delete"
+                            | "disable"
+                            | "harvest"
+                            | "remote-auth"
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntheticReplayRequest {
     pub event_name: String,
