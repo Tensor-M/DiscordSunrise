@@ -11,10 +11,11 @@ use sunrise_abi::css::{
 };
 use sunrise_abi::ui::{ColorValue, Edges, FlexDir};
 use sunrise_css::{
-    AliasMap, CompileOptions, CssError, FontFormat, INFINITE_ITERATIONS, MatchNode, SelectorIndex,
-    StylesheetWatcher, WatchSource, compile_stylesheet, compile_stylesheet_with_options,
-    decode_font_spec, decode_font_to_sfnt, eval_calc, eval_color_mix, extract_theme_metadata,
-    import_legacy_theme, merge_stylesheets, parse_nth_child, state_flags,
+    AliasMap, CompileOptions, CssError, FontFormat, INFINITE_ITERATIONS,
+    MAX_DECOMPRESSED_FONT_BYTES, MatchNode, SelectorIndex, StylesheetWatcher, WatchSource,
+    compile_stylesheet, compile_stylesheet_with_options, decode_font_spec, decode_font_to_sfnt,
+    eval_calc, eval_color_mix, extract_theme_metadata, import_legacy_theme, load_font_src,
+    merge_stylesheets, parse_nth_child, state_flags,
 };
 use tempfile::TempDir;
 use ttf_parser::Face;
@@ -907,6 +908,240 @@ fn hot_reload_watcher_debounces_and_swaps_atomically() {
     assert!(evt.error.is_none());
     assert!(evt.compile_us < 10_000, "compile_us too slow: {}", evt.compile_us);
     assert_eq!(watcher.index().rule_count(), 1);
+}
+
+#[test]
+fn font_face_files_only_load_from_base_dir() {
+    let root = TempDir::new().expect("temp root");
+    let themes_dir = root.path().join("themes");
+    let nested_dir = themes_dir.join("fonts");
+    let outside_dir = root.path().join("outside");
+    fs::create_dir_all(&nested_dir).expect("create themes/fonts dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let canary_abs = outside_dir.join("canary.txt");
+    fs::write(&canary_abs, b"TOP_SECRET_CANARY_PAYLOAD").expect("write canary");
+
+    let (ttf, tables) = build_minimal_ttf();
+    let woff2 = pack_woff2(&tables);
+    let inside_font = nested_dir.join("valid.ttf");
+    fs::write(&inside_font, &ttf).expect("write valid font inside base_dir");
+
+    let outside_font = outside_dir.join("escaped.ttf");
+    fs::write(&outside_font, &ttf).expect("write valid font outside base_dir");
+
+    let oversized_font = themes_dir.join("oversized.ttf");
+    {
+        let f = fs::File::create(&oversized_font).expect("create oversized file");
+        f.set_len((MAX_DECOMPRESSED_FONT_BYTES as u64) + 1)
+            .expect("set oversized len");
+    }
+
+    // 1. import_legacy_theme must not read outside files (traversal or absolute)
+    let rel_css = "@font-face { font-family: \"CanaryRel\"; src: url(\"../outside/canary.txt\"); }";
+    let rel_sheet = import_legacy_theme(rel_css, "traversal-rel", None, Some(&themes_dir));
+    assert!(rel_sheet.fonts.is_empty());
+    assert!(
+        !rel_sheet
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unrecognized font magic header")),
+        "relative traversal unexpectedly read canary file: {:?}",
+        rel_sheet.diagnostics
+    );
+
+    let abs_css = format!(
+        "@font-face {{ font-family: \"CanaryAbs\"; src: url(\"{}\"); }}",
+        canary_abs.display()
+    );
+    let abs_sheet = import_legacy_theme(&abs_css, "traversal-abs", None, Some(&themes_dir));
+    assert!(abs_sheet.fonts.is_empty());
+    assert!(
+        !abs_sheet
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unrecognized font magic header")),
+        "absolute path unexpectedly read canary file: {:?}",
+        abs_sheet.diagnostics
+    );
+
+    // Embedded data: URI font still works in import_legacy_theme and compile_stylesheet
+    let data_uri = format!("data:font/woff2;base64,{}", encode_base64(&woff2));
+    let data_css = format!(
+        "@font-face {{ font-family: \"EmbeddedLegacy\"; src: url(\"{data_uri}\"); }}"
+    );
+    let legacy_data_sheet = import_legacy_theme(&data_css, "legacy-data", None, Some(&themes_dir));
+    assert_eq!(legacy_data_sheet.fonts.len(), 1);
+    assert_eq!(legacy_data_sheet.fonts[0].family, "EmbeddedLegacy");
+
+    // 2. StylesheetWatcher::start must not read outside files for legacy or non-legacy sources
+    let watched_legacy = themes_dir.join("evil.theme.css");
+    fs::write(&watched_legacy, format!("{rel_css}\n{abs_css}\n")).expect("write watched legacy");
+    let watched_modern = themes_dir.join("evil.sunrise.css");
+    fs::write(&watched_modern, format!("{rel_css}\n{abs_css}\n{data_css}\n"))
+        .expect("write watched modern");
+
+    let watcher = StylesheetWatcher::start(
+        vec![
+            WatchSource {
+                id: "evil-legacy".to_owned(),
+                path: watched_legacy,
+                layer: LayerOrder::Theme,
+                is_legacy_theme: true,
+                alias_map: None,
+            },
+            WatchSource {
+                id: "evil-modern".to_owned(),
+                path: watched_modern,
+                layer: LayerOrder::User,
+                is_legacy_theme: false,
+                alias_map: None,
+            },
+        ],
+        Duration::from_millis(50),
+        None,
+    )
+    .expect("start watcher");
+    let snap = watcher.snapshot();
+    assert_eq!(snap.fonts.len(), 1, "only embedded data: URI font should load");
+    assert_eq!(snap.fonts[0].family, "EmbeddedLegacy");
+    assert!(
+        !snap
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unrecognized font magic header")),
+        "watcher unexpectedly read canary file: {:?}",
+        snap.diagnostics
+    );
+    drop(watcher);
+
+    // 3. Direct load_font_src confinement and bounds checks
+    let assert_generic_io_err = |res: Result<_, CssError>, label: &str| {
+        match res {
+            Err(CssError::Io(msg)) => {
+                assert!(
+                    !msg.contains("canary.txt")
+                        && !msg.contains("escaped.ttf")
+                        && !msg.contains(&root.path().display().to_string()),
+                    "{label}: error message leaked path: {msg}"
+                );
+            }
+            other => panic!("{label}: expected Err(CssError::Io(_)), got {other:?}"),
+        }
+    };
+
+    // base_dir = None rejected for filesystem paths, allowed for data: URIs
+    assert_generic_io_err(
+        load_font_src("fonts/valid.ttf", None, None, None, None),
+        "none base_dir",
+    );
+    let data_spec = load_font_src(&data_uri, None, Some("DataDirect"), None, None)
+        .expect("data: URI succeeds with base_dir=None");
+    assert_eq!(data_spec.family, "DataDirect");
+
+    // Traversal, absolute, UNC, and drive-prefixed paths rejected
+    assert_generic_io_err(
+        load_font_src("../outside/canary.txt", Some(&themes_dir), None, None, None),
+        "unix traversal",
+    );
+    assert_generic_io_err(
+        load_font_src("..\\outside\\canary.txt", Some(&themes_dir), None, None, None),
+        "windows backslash traversal",
+    );
+    assert_generic_io_err(
+        load_font_src("fonts/../../outside/canary.txt", Some(&themes_dir), None, None, None),
+        "nested traversal",
+    );
+    assert_generic_io_err(
+        load_font_src(&canary_abs.display().to_string(), Some(&themes_dir), None, None, None),
+        "absolute path",
+    );
+    assert_generic_io_err(
+        load_font_src(r"\\host\share\font.ttf", Some(&themes_dir), None, None, None),
+        "windows UNC path",
+    );
+    assert_generic_io_err(
+        load_font_src(r"C:\Windows\Fonts\arial.ttf", Some(&themes_dir), None, None, None),
+        "windows drive path",
+    );
+
+    // Non-regular file (directory) and oversized file rejected
+    assert_generic_io_err(
+        load_font_src("fonts", Some(&themes_dir), None, None, None),
+        "directory as font",
+    );
+    assert_generic_io_err(
+        load_font_src("oversized.ttf", Some(&themes_dir), None, None, None),
+        "oversized font file",
+    );
+
+    // Symlink escaping base_dir rejected
+    #[cfg(unix)]
+    {
+        let escape_link = themes_dir.join("escape_link.ttf");
+        std::os::unix::fs::symlink(&outside_font, &escape_link).expect("create escaping symlink");
+        assert_generic_io_err(
+            load_font_src("escape_link.ttf", Some(&themes_dir), None, None, None),
+            "escaping symlink",
+        );
+    }
+
+    // Valid regular font inside base_dir succeeds via load_font_src and opt-in CompileOptions
+    let loaded = load_font_src("fonts/valid.ttf", Some(&themes_dir), Some("LocalValid"), None, None)
+        .expect("regular font inside base_dir loads");
+    assert_eq!(loaded.family, "LocalValid");
+    assert!(Face::parse(&loaded.ttf_bytes, 0).is_ok());
+
+    let local_css = "@font-face { font-family: \"OptInFont\"; src: url(\"fonts/valid.ttf\"); }";
+    let disabled_sheet = compile_stylesheet_with_options(
+        local_css,
+        &CompileOptions {
+            base_dir: Some(&themes_dir),
+            load_fonts: false,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(disabled_sheet.fonts.is_empty());
+
+    let legacy_sheet = import_legacy_theme(local_css, "legacy-local", None, Some(&themes_dir));
+    assert_eq!(legacy_sheet.fonts.len(), 1, "diagnostics: {:?}", legacy_sheet.diagnostics);
+
+    let non_ascii = "@font-face { font-family: \"X\"; src: url(\"fonté.ttf\"); }";
+    assert!(import_legacy_theme(non_ascii, "non-ascii", None, Some(&themes_dir)).fonts.is_empty());
+
+    let protocol_relative = "@font-face { font-family: \"X\"; src: url(//host/share/f.ttf); }";
+    let sheet = import_legacy_theme(protocol_relative, "unc", None, Some(&themes_dir));
+    assert!(sheet.diagnostics.iter().any(|d| d.message.contains("invalid font path")), "{:?}", sheet.diagnostics);
+
+    let enabled_sheet = compile_stylesheet_with_options(
+        local_css,
+        &CompileOptions {
+            base_dir: Some(&themes_dir),
+            load_fonts: true,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(enabled_sheet.fonts.len(), 1, "diagnostics: {:?}", enabled_sheet.diagnostics);
+    assert_eq!(enabled_sheet.fonts[0].family, "OptInFont");
+
+    // Opt-in load_fonts: true still blocks traversal and absolute paths via load_font_src
+    let enabled_traversal = compile_stylesheet_with_options(
+        &format!("{rel_css}\n{abs_css}\n"),
+        &CompileOptions {
+            base_dir: Some(&themes_dir),
+            load_fonts: true,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(enabled_traversal.fonts.is_empty());
+    assert!(
+        !enabled_traversal
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unrecognized font magic header")),
+        "opt-in load_fonts unexpectedly read canary file: {:?}",
+        enabled_traversal.diagnostics
+    );
 }
 
 #[test]
