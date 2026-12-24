@@ -128,15 +128,8 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("PronounDB negatively caches empty 2xx responses with a non-null sentinel and shorter TTL", async () => {
+  test("PronounDB remembers in memory who has no pronouns", async () => {
     const host = createMockHost("pronoun-db");
-    const recordedTtls = new Map<string, number | undefined>();
-    const origSet = host.raw.storage.set;
-    host.raw.storage.set = (key, valueJson, ttlSecs) => {
-      recordedTtls.set(key, ttlSecs);
-      origSet(key, valueJson, ttlSecs);
-    };
-
     host.state.fetchResponder = () => ({
       status: 200,
       headers: {},
@@ -163,22 +156,8 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     expect(host.state.fetchCalls.length).toBe(1);
     expect(host.state.meta.get("pronoun-db")?.get("e1")?.get("pronouns")).toBeUndefined();
 
-    // Non-null JSON sentinel stored in ctx.storage with a shorter TTL than positive results.
-    const rawNegative = host.state.storage.get("pdb:u:empty-user");
-    expect(rawNegative).toBeDefined();
-    expect(JSON.parse(rawNegative!)).not.toBeNull();
-    const posTtl = recordedTtls.get("pdb:u:pos-user")!;
-    const negTtl = recordedTtls.get("pdb:u:empty-user")!;
-    expect(negTtl).toBeGreaterThan(0);
-    expect(negTtl).toBeLessThan(posTtl);
-
-    // Restarting the plugin still respects the persisted negative cache entry in ctx.storage.
-    pronounDb.stop();
-    pronounDb.start();
-    host.emitGateway("MESSAGE_CREATE", { id: "e6", author: { id: "empty-user", bot: false } });
-    host.timers.advance(50);
-    await Bun.sleep(1);
-    expect(host.state.fetchCalls.length).toBe(1);
+    expect(host.state.storage.has("pdb:u:pos-user")).toBe(true);
+    expect(host.state.storage.has("pdb:u:empty-user")).toBe(false);
 
     pronounDb.stop();
     host.cleanup();

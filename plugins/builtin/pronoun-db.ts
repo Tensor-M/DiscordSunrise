@@ -33,7 +33,6 @@ const PRONOUN_MAP: Record<string, string> = {
 const CACHE_PREFIX = "pdb:u:";
 const CACHE_TTL_SECS = 86_400;
 const NEGATIVE_CACHE_TTL_SECS = 3_600;
-const EMPTY_CACHE_SENTINEL = "";
 const MAX_BATCH_SIZE = 50;
 const BATCH_DELAY_MS = 50;
 const MAX_SESSION_CACHE_ENTRIES = 4_096;
@@ -60,11 +59,9 @@ export function formatPronounSets(sets: unknown): string | null {
     .join("/");
 }
 
-function readStorageCache(ctx: SunriseClient, userId: string): { hit: true; value: string | null } | { hit: false } {
+function readStorageCache(ctx: SunriseClient, userId: string): { hit: true; value: string } | { hit: false } {
   const cached = ctx.storage.get<string>(`${CACHE_PREFIX}${userId}`);
-  if (cached === EMPTY_CACHE_SENTINEL) return { hit: true, value: null };
-  if (typeof cached === "string") return { hit: true, value: cached };
-  return { hit: false };
+  return cached ? { hit: true, value: cached } : { hit: false };
 }
 
 export async function lookupPronounsBatch(
@@ -102,7 +99,6 @@ export async function lookupPronounsBatch(
           ctx.storage.set(`${CACHE_PREFIX}${userId}`, formatted, CACHE_TTL_SECS);
           results.set(userId, formatted);
         } else {
-          ctx.storage.set(`${CACHE_PREFIX}${userId}`, EMPTY_CACHE_SENTINEL, NEGATIVE_CACHE_TTL_SECS);
           results.set(userId, null);
         }
       }
