@@ -49,3 +49,24 @@ pub use wasm_host::{
 pub fn crate_name() -> &'static str {
     "sunrise-runtime"
 }
+
+pub const PLUGIN_STYLESHEET_PREFIX: &str = "plugin:";
+
+/// Deterministically scopes a plugin stylesheet ID to `plugin:<plugin_id>:<style_id>`,
+/// rejecting empty, reserved, or separator-colliding identifiers.
+pub fn scoped_style_id(plugin_id: &str, style_id: &str) -> Result<String, RuntimeError> {
+    if plugin_id.trim().is_empty() || plugin_id.contains(':') || plugin_id.contains('\0') {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid plugin id for stylesheet: {plugin_id:?}"
+        )));
+    }
+    if style_id.trim().is_empty()
+        || style_id.contains('\0')
+        || style_id.starts_with(PLUGIN_STYLESHEET_PREFIX)
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid stylesheet id: {style_id:?}"
+        )));
+    }
+    Ok(format!("{PLUGIN_STYLESHEET_PREFIX}{plugin_id}:{style_id}"))
+}

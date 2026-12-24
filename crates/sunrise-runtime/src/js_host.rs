@@ -1334,12 +1334,8 @@ fn parse_notice_level(raw: &str) -> NoticeLevel {
     }
 }
 
-fn parse_layer_order(raw: Option<u8>) -> LayerOrder {
-    match raw.unwrap_or(1) {
-        0 => LayerOrder::Theme,
-        2 => LayerOrder::User,
-        _ => LayerOrder::Plugin,
-    }
+fn parse_layer_order(_raw: Option<u8>) -> LayerOrder {
+    LayerOrder::Plugin
 }
 
 fn build_basic_stylesheet(id: &str, source: &str, layer: LayerOrder) -> sunrise_abi::CompiledStylesheet {
@@ -2121,6 +2117,16 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
     Ok(store)
 }
 
+fn resolve_meta_scope<'a>(plugin_id: &'a str, scope: &str) -> Result<&'a str, RuntimeError> {
+    if scope.is_empty() || scope == plugin_id {
+        Ok(plugin_id)
+    } else {
+        Err(RuntimeError::InvalidArgument(format!(
+            "meta scope '{scope}' is outside plugin '{plugin_id}'"
+        )))
+    }
+}
+
 fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
     let meta = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
@@ -2132,7 +2138,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<Option<String>> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope).map_err(|e| throw_js(&ctx, e))?;
                 Ok(st.bridge.get_meta(eff_scope, sf, &key))
             },
         )
@@ -2147,7 +2153,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String, value_json: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .set_meta(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2166,7 +2172,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope).map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .remove_meta(eff_scope, sf, &key)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2185,7 +2191,7 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String| -> rquickjs::Result<String> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope).map_err(|e| throw_js(&ctx, e))?;
                 serde_json::to_string(&st.bridge.snapshot_meta(eff_scope, sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             },
@@ -2197,11 +2203,10 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
     let st = state;
     meta.set(
         "clear",
-        Function::new(ctx.clone(), move |scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
-            let eff_scope = opt_null_string(scope)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| st.plugin_id.clone());
-            st.slots.meta_store().clear_scope(&eff_scope);
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+            let raw_scope = opt_null_string(scope)?.unwrap_or_default();
+            let eff_scope = resolve_meta_scope(&st.plugin_id, &raw_scope).map_err(|e| throw_js(&ctx, e))?;
+            st.slots.meta_store().clear_scope(eff_scope);
             Ok(())
         })
         .map_err(make_err)?,
@@ -2421,18 +2426,20 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.add")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     let layer_order = parse_layer_order(opt_null_u8(layer));
                     if st.is_staging() {
-                        st.pending.lock().stylesheets.push((style_id, css, layer_order));
+                        st.pending.lock().stylesheets.push((scoped_id, css, layer_order));
                         Ok(())
                     } else {
-                        let sheet = build_basic_stylesheet(&style_id, &css, layer_order);
+                        let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
                         st.bridge
                             .upsert_stylesheet(sheet)
                             .map_err(|e| throw_js(&ctx, e.into()))?;
                         let mut reg = st.registered_styles.lock();
-                        if !reg.contains(&style_id) {
-                            reg.push(style_id);
+                        if !reg.contains(&scoped_id) {
+                            reg.push(scoped_id);
                         }
                         Ok(())
                     }
@@ -2450,14 +2457,16 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                 st.broker
                     .require(PluginPermission::STYLESHEETS, "styles.remove")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                    .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().removed_stylesheets.push(style_id);
+                    st.pending.lock().removed_stylesheets.push(scoped_id);
                     Ok(())
                 } else {
                     st.bridge
-                        .remove_stylesheet(&style_id)
+                        .remove_stylesheet(&scoped_id)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    st.registered_styles.lock().retain(|s| s != &style_id);
+                    st.registered_styles.lock().retain(|s| s != &scoped_id);
                     Ok(())
                 }
             })
@@ -2475,12 +2484,14 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.setEnabled")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     if st.is_staging() {
-                        st.pending.lock().toggled_stylesheets.push((style_id, enabled));
+                        st.pending.lock().toggled_stylesheets.push((scoped_id, enabled));
                         Ok(())
                     } else {
                         st.bridge
-                            .set_stylesheet_enabled(&style_id, enabled)
+                            .set_stylesheet_enabled(&scoped_id, enabled)
                             .map_err(|e| throw_js(&ctx, e.into()))
                     }
                 },

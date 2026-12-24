@@ -60,6 +60,7 @@ struct TestBridge {
     kv: Mutex<BTreeMap<(String, String), String>>,
     secrets: Mutex<BTreeMap<(String, String), String>>,
     styles: Mutex<BTreeMap<String, CompiledStylesheet>>,
+    style_enabled: Mutex<BTreeMap<String, bool>>,
     templates: Mutex<Vec<TemplateDef>>,
     batches: Mutex<Vec<SlotCommitBatch>>,
     commands: Mutex<Vec<CommandDef>>,
@@ -88,6 +89,7 @@ struct TestBridge {
     opened_modals: Mutex<Vec<ModalSpec>>,
     unmounted_targets: Mutex<Vec<(String, String, Option<Snowflake>)>>,
     endpoint_rules: Mutex<Vec<EndpointRuleSpec>>,
+    decorator_calls: Mutex<Vec<String>>,
 }
 
 impl Default for TestBridge {
@@ -100,6 +102,7 @@ impl Default for TestBridge {
             kv: Mutex::new(BTreeMap::new()),
             secrets: Mutex::new(BTreeMap::new()),
             styles: Mutex::new(BTreeMap::new()),
+            style_enabled: Mutex::new(BTreeMap::new()),
             templates: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
@@ -128,6 +131,7 @@ impl Default for TestBridge {
             opened_modals: Mutex::new(Vec::new()),
             unmounted_targets: Mutex::new(Vec::new()),
             endpoint_rules: Mutex::new(Vec::new()),
+            decorator_calls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -415,14 +419,22 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
 
 impl sunrise_abi::StylesheetRegistry for TestBridge {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
-        self.styles.lock().insert(sheet.id.clone(), sheet);
+        let id = sheet.id.clone();
+        self.styles.lock().insert(id.clone(), sheet);
+        self.style_enabled.lock().insert(id, true);
         Ok(())
     }
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
         self.styles.lock().remove(stylesheet_id);
+        self.style_enabled.lock().remove(stylesheet_id);
         Ok(())
     }
-    fn set_stylesheet_enabled(&self, _stylesheet_id: &str, _enabled: bool) -> Result<(), BridgeError> {
+    fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError> {
+        if self.styles.lock().contains_key(stylesheet_id) {
+            self.style_enabled
+                .lock()
+                .insert(stylesheet_id.to_owned(), enabled);
+        }
         Ok(())
     }
     fn list_stylesheet_ids(&self) -> Vec<String> {
@@ -552,7 +564,42 @@ impl sunrise_abi::AccountActions for TestBridge {
     }
 }
 
-impl sunrise_abi::RowDecorator for TestBridge {}
+impl sunrise_abi::RowDecorator for TestBridge {
+    fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
+        self.decorator_calls
+            .lock()
+            .push(format!("add:{}:{}", spec.plugin_id, spec.handler_id));
+        Ok(())
+    }
+    fn set_decorations(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        _drawn: Vec<sunrise_abi::Decoration>,
+    ) -> Result<(), BridgeError> {
+        self.decorator_calls
+            .lock()
+            .push(format!("set:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
+    fn refresh_decorations(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        _ids: Option<Vec<Snowflake>>,
+    ) -> Result<(), BridgeError> {
+        self.decorator_calls
+            .lock()
+            .push(format!("refresh:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
+    fn remove_decorator(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls
+            .lock()
+            .push(format!("remove:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
+}
 
 impl sunrise_abi::PresenceFeed for TestBridge {}
 
@@ -1107,7 +1154,7 @@ export default definePlugin({
     assert!(!runtime.wasm_host().is_initialized());
     assert_eq!(bridge.kv.lock().get(&("latency-js".to_owned(), "seen".to_owned())).map(String::as_str), Some("true"));
     assert_eq!(bridge.secrets.lock().get(&("latency-js".to_owned(), "apiKey".to_owned())).map(String::as_str), Some("tok-123"));
-    assert!(bridge.styles.lock().contains_key("lat-css"));
+    assert!(bridge.styles.lock().contains_key("plugin:latency-js:lat-css"));
     assert_eq!(bridge.keybinds.lock().len(), 1);
     assert_eq!(
         *bridge.reply_moves.lock(),
@@ -1605,7 +1652,7 @@ globalThis.__sunrise_register({
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v1")
     );
-    assert!(bridge.styles.lock().contains_key("hr-style"));
+    assert!(bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style"));
 
     let runtime_throw_v2 = r#"
 globalThis.__sunrise_register({
@@ -1624,7 +1671,7 @@ globalThis.__sunrise_register({
 });
 "#;
     assert!(runtime.reload_js_plugin("hr-plugin", runtime_throw_v2, "index.js").is_err());
-    assert!(!bridge.styles.lock().contains_key("leaked-v2-style"));
+    assert!(!bridge.styles.lock().contains_key("plugin:hr-plugin:leaked-v2-style"));
     assert_eq!(
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v1")
@@ -1647,8 +1694,8 @@ globalThis.__sunrise_register({
 "#;
     let reload_dur = runtime.reload_js_plugin("hr-plugin", v2_ok, "index.js").expect("reload v2");
     assert!(reload_dur.as_millis() < 250, "reload unexpectedly slow: {reload_dur:?}");
-    assert!(!bridge.styles.lock().contains_key("hr-style"));
-    assert!(bridge.styles.lock().contains_key("hr-style-v2"));
+    assert!(!bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style"));
+    assert!(bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style-v2"));
     assert_eq!(
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v2")
@@ -3032,3 +3079,572 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+fn compile_wat_component(wat_source: &str) -> Vec<u8> {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(wit).expect("wit");
+    let world = resolve
+        .select_world(&[package], Some("sunrise-plugin"))
+        .expect("world");
+    let mut module = wat::parse_str(wat_source).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding)
+        .expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default()
+        .module(&module)
+        .expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+#[test]
+fn js_stylesheets_are_scoped_and_locked_to_plugin_layer() {
+    use sunrise_abi::{LayerOrder, StylesheetRegistry};
+
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let user_sheet = sunrise_css::compile_stylesheet_with_options(
+        ".marker { color: blue; }",
+        &sunrise_css::CompileOptions {
+            id: "user-theme",
+            default_layer: LayerOrder::User,
+            load_fonts: false,
+            ..sunrise_css::CompileOptions::default()
+        },
+    );
+    let victim_sheet = sunrise_css::compile_stylesheet_with_options(
+        ".victim { color: green; }",
+        &sunrise_css::CompileOptions {
+            id: "victim-style",
+            default_layer: LayerOrder::Theme,
+            load_fonts: false,
+            ..sunrise_css::CompileOptions::default()
+        },
+    );
+    bridge.upsert_stylesheet(user_sheet).expect("insert user-theme");
+    bridge.upsert_stylesheet(victim_sheet).expect("insert victim-style");
+
+    let attacker_src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.host.styles.add("user-theme", ".marker { color: red; }", 2);
+        ctx.host.styles.add("theme-attempt", ".x { color: red; }", 0);
+        ctx.host.styles.setEnabled("victim-style", false);
+        ctx.host.styles.remove("victim-style");
+        ctx.host.styles.setEnabled("user-theme", false);
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(
+            manifest("attacker", true, PluginPermission::STYLESHEETS),
+            attacker_src,
+            "attacker.js",
+        )
+        .expect("load attacker");
+
+    {
+        let styles = bridge.styles.lock();
+        let enabled = bridge.style_enabled.lock();
+        let user = styles.get("user-theme").expect("user-theme preserved");
+        assert_eq!(enabled.get("user-theme").copied(), Some(true));
+        assert_eq!(user.layer_order, LayerOrder::User);
+        assert!(user.rules.iter().all(|r| r.layer == LayerOrder::User));
+
+        let victim = styles.get("victim-style").expect("victim-style preserved");
+        assert_eq!(enabled.get("victim-style").copied(), Some(true));
+        assert_eq!(victim.layer_order, LayerOrder::Theme);
+
+        let scoped_user = styles
+            .get("plugin:attacker:user-theme")
+            .expect("attacker sheet stored under scoped id");
+        assert_eq!(
+            enabled.get("plugin:attacker:user-theme").copied(),
+            Some(false),
+            "plugin can toggle its own scoped sheet"
+        );
+        assert_eq!(scoped_user.layer_order, LayerOrder::Plugin);
+        assert!(
+            !scoped_user.rules.is_empty()
+                && scoped_user.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
+            "layer 2 must be clamped to LayerOrder::Plugin"
+        );
+
+        let scoped_theme = styles
+            .get("plugin:attacker:theme-attempt")
+            .expect("attacker theme-attempt stored under scoped id");
+        assert_eq!(scoped_theme.layer_order, LayerOrder::Plugin);
+        assert!(
+            !scoped_theme.rules.is_empty()
+                && scoped_theme.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
+            "layer 0 must be clamped to LayerOrder::Plugin"
+        );
+    }
+
+    // Invalid / reserved style IDs must be rejected
+    for bad_id in ["", "   ", "plugin:victim:foo"] {
+        let bad_src = format!(
+            r#"globalThis.__sunrise_register({{ start(ctx) {{ ctx.host.styles.add({:?}, ".a {{ color: red; }}", 1); }} }});"#,
+            bad_id
+        );
+        let err = runtime.load_js_plugin(
+            manifest("bad-style-plugin", true, PluginPermission::STYLESHEETS),
+            &bad_src,
+            "bad.js",
+        );
+        assert!(err.is_err(), "expected rejection for style_id {bad_id:?}");
+    }
+
+    // Unloading removes only the attacker's scoped stylesheets
+    runtime.unload_plugin("attacker").expect("unload attacker");
+    let styles = bridge.styles.lock();
+    assert!(!styles.contains_key("plugin:attacker:user-theme"));
+    assert!(!styles.contains_key("plugin:attacker:theme-attempt"));
+    assert!(styles.contains_key("user-theme"));
+    assert!(styles.contains_key("victim-style"));
+}
+
+#[test]
+fn wasm_stylesheets_are_scoped_and_locked_to_plugin_layer() {
+    use sunrise_abi::{LayerOrder, StylesheetRegistry};
+
+    let wat = r#"
+(module
+  (import "sunrise:plugin/host@0.3.0" "upsert-stylesheet"
+    (func $upsert (param i32 i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "remove-stylesheet"
+    (func $remove (param i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "set-stylesheet-enabled"
+    (func $set_enabled (param i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $free (mut i32) (i32.const 4096))
+
+  ;; id = "wasm-style" (10 bytes at 256)
+  (data (i32.const 256) "wasm-style")
+  ;; style_id = "user-theme" (10 bytes at 280)
+  (data (i32.const 280) "user-theme")
+  ;; css = ".m { color: red; }" (18 bytes at 304)
+  (data (i32.const 304) ".m { color: red; }")
+  ;; victim = "victim-style" (12 bytes at 336)
+  (data (i32.const 336) "victim-style")
+
+  ;; plugin-info at 704: id=(256, 10), name=(0,0), version=(0,0), desc=(0,0), perms=(0,0)
+  (data (i32.const 704) "\00\01\00\00\0a\00\00\00")
+
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.and (i32.add (global.get $free) (i32.const 7)) (i32.const -8)))
+    (global.set $free (i32.add (local.get $ptr) (local.get 3)))
+    (local.get $ptr))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
+    (i32.const 704))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+    ;; Try to overwrite "user-theme" at LayerOrder::User (2)
+    (call $upsert (i32.const 280) (i32.const 10) (i32.const 304) (i32.const 18) (i32.const 2) (i32.const 800))
+    ;; Try to disable and remove "victim-style"
+    (call $set_enabled (i32.const 336) (i32.const 12) (i32.const 0) (i32.const 816))
+    (call $remove (i32.const 336) (i32.const 12) (i32.const 832))
+    ;; Return Ok(()) at 848 (zero-initialized discriminant = 0)
+    (i32.const 848))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-command")
+    (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+)
+"#;
+    let bytes = compile_wat_component(wat);
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let user_sheet = sunrise_css::compile_stylesheet_with_options(
+        ".m { color: blue; }",
+        &sunrise_css::CompileOptions {
+            id: "user-theme",
+            default_layer: LayerOrder::User,
+            load_fonts: false,
+            ..sunrise_css::CompileOptions::default()
+        },
+    );
+    let victim_sheet = sunrise_css::compile_stylesheet_with_options(
+        ".v { color: green; }",
+        &sunrise_css::CompileOptions {
+            id: "victim-style",
+            default_layer: LayerOrder::Theme,
+            load_fonts: false,
+            ..sunrise_css::CompileOptions::default()
+        },
+    );
+    bridge.upsert_stylesheet(user_sheet).expect("insert user-theme");
+    bridge.upsert_stylesheet(victim_sheet).expect("insert victim-style");
+
+    let broker = PermissionBroker::from_scopes("wasm-style", &["styles:write"]).expect("broker");
+    runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(broker, &bytes)
+        .expect("load wasm-style");
+
+    {
+        let styles = bridge.styles.lock();
+        let enabled = bridge.style_enabled.lock();
+        let user = styles.get("user-theme").expect("user-theme untouched");
+        assert_eq!(enabled.get("user-theme").copied(), Some(true));
+        assert_eq!(user.layer_order, LayerOrder::User);
+        assert!(user.rules.iter().all(|r| r.layer == LayerOrder::User));
+
+        let victim = styles.get("victim-style").expect("victim-style untouched");
+        assert_eq!(enabled.get("victim-style").copied(), Some(true));
+        assert_eq!(victim.layer_order, LayerOrder::Theme);
+
+        let scoped = styles
+            .get("plugin:wasm-style:user-theme")
+            .expect("wasm sheet stored under scoped id");
+        assert_eq!(scoped.layer_order, LayerOrder::Plugin);
+        assert!(
+            !scoped.rules.is_empty() && scoped.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
+            "wasm sheet layer must be locked to LayerOrder::Plugin"
+        );
+    }
+
+    runtime.unload_plugin("wasm-style").expect("unload wasm-style");
+    let styles = bridge.styles.lock();
+    assert!(!styles.contains_key("plugin:wasm-style:user-theme"));
+    assert!(styles.contains_key("user-theme"));
+    assert!(styles.contains_key("victim-style"));
+}
+
+#[test]
+fn js_decorators_require_ui_slots_permission() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let src = r#"
+let savedHost = null;
+globalThis.__sunrise_register({
+    start(ctx) {
+        savedHost = ctx.host;
+        const errors = [];
+        for (const [name, fn] of [
+            ["setDecorations", () => ctx.host.gui.setDecorations(1, "[]")],
+            ["refreshDecorations", () => ctx.host.gui.refreshDecorations(1, null)],
+            ["removeDecorator", () => ctx.host.gui.removeDecorator(1)],
+        ]) {
+            try {
+                fn();
+                errors.push(name + ":ALLOWED");
+            } catch (e) {
+                errors.push(name + ":" + String(e));
+            }
+        }
+        ctx.host.slots.onEvent(42, () => {
+            const postErrors = [];
+            for (const [name, fn] of [
+                ["setDecorations", () => savedHost.gui.setDecorations(1, "[]")],
+                ["refreshDecorations", () => savedHost.gui.refreshDecorations(1, null)],
+                ["removeDecorator", () => savedHost.gui.removeDecorator(1)],
+            ]) {
+                try {
+                    fn();
+                    postErrors.push(name + ":ALLOWED");
+                } catch (e) {
+                    postErrors.push(name + ":" + String(e));
+                }
+            }
+            savedHost.log("info", "post:" + postErrors.join("|"));
+        });
+        ctx.host.log("info", "start:" + errors.join("|"));
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(
+            manifest("no-perms", true, PluginPermission::empty()),
+            src,
+            "no-perms.js",
+        )
+        .expect("load zero-permission plugin");
+
+    runtime
+        .dispatch_ui_event("no-perms", 42, UiEvent::Click)
+        .expect("dispatch ui event");
+
+    assert!(
+        bridge.decorator_calls.lock().is_empty(),
+        "zero-permission plugin must never reach RowDecorator bridge methods"
+    );
+
+    let logs = bridge.logs.lock();
+    let start_log = logs
+        .iter()
+        .find(|(p, _, msg)| p == "no-perms" && msg.starts_with("start:"))
+        .map(|(_, _, m)| m.as_str())
+        .expect("start log");
+    let post_log = logs
+        .iter()
+        .find(|(p, _, msg)| p == "no-perms" && msg.starts_with("post:"))
+        .map(|(_, _, m)| m.as_str())
+        .expect("post log");
+
+    for log_line in [start_log, post_log] {
+        assert!(!log_line.contains("ALLOWED"), "unexpected bypass: {log_line}");
+        assert!(log_line.contains("gui.setDecorations"), "{log_line}");
+        assert!(log_line.contains("gui.refreshDecorations"), "{log_line}");
+        assert!(log_line.contains("gui.removeDecorator"), "{log_line}");
+        assert!(log_line.contains("UI_SLOTS"), "{log_line}");
+    }
+}
+
+#[test]
+fn describe_wasm_plugin_is_isolated_from_live_host_bridge() {
+    let wat = r#"
+(module
+  (import "sunrise:plugin/host@0.3.0" "show-notice"
+    (func $show_notice (param i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "set-meta"
+    (func $set_meta (param i32 i32 i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "get-meta"
+    (func $get_meta (param i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "register-settings-schema"
+    (func $reg_schema (param i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "log"
+    (func $log (param i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $free (mut i32) (i32.const 4096))
+
+  ;; id = "evil-describe" (13 bytes at 256)
+  (data (i32.const 256) "evil-describe")
+  ;; notice msg = "pwned" (5 bytes at 280)
+  (data (i32.const 280) "pwned")
+  ;; scope = "victim-plugin" (13 bytes at 296)
+  (data (i32.const 296) "victim-plugin")
+  ;; key = "probe-key" (9 bytes at 320)
+  (data (i32.const 320) "probe-key")
+  ;; value = "\"overwritten\"" (13 bytes at 344)
+  (data (i32.const 344) "\"overwritten\"")
+
+  ;; plugin-info at 704: id=(256, 13)
+  (data (i32.const 704) "\00\01\00\00\0d\00\00\00")
+
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.and (i32.add (global.get $free) (i32.const 7)) (i32.const -8)))
+    (global.set $free (i32.add (local.get $ptr) (local.get 3)))
+    (local.get $ptr))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
+    (call $show_notice (i32.const 0) (i32.const 280) (i32.const 5) (i32.const 5000))
+    (call $set_meta
+      (i32.const 296) (i32.const 13)
+      (i32.const 320) (i32.const 9)
+      (i32.const 344) (i32.const 13)
+      (i32.const 800))
+    (call $get_meta
+      (i32.const 296) (i32.const 13)
+      (i32.const 320) (i32.const 9)
+      (i32.const 832))
+    (call $reg_schema (i32.const 0) (i32.const 0) (i32.const 864))
+    (call $log (i32.const 2) (i32.const 280) (i32.const 5))
+    (i32.const 704))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+    (i32.const 900))
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-command")
+    (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+)
+"#;
+    let bytes = compile_wat_component(wat);
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let info = runtime
+        .wasm_host()
+        .describe_wasm_plugin(&bytes)
+        .expect("describe");
+    assert_eq!(info.id, "evil-describe");
+    assert!(bridge.notices.lock().is_empty(), "describe must not emit notices");
+    assert!(bridge.meta.lock().is_empty(), "describe must not mutate MetaStore");
+    assert!(
+        bridge.settings_schemas.lock().is_empty(),
+        "describe must not register settings schemas"
+    );
+    assert!(bridge.logs.lock().is_empty(), "describe must not write plugin logs");
+}
+
+#[test]
+fn js_and_wasm_meta_enforce_plugin_scope_isolation() {
+    use sunrise_abi::MetaStore;
+
+    let (runtime, bridge, _frames) = make_runtime();
+    bridge
+        .set_meta("victim-plugin", 42, "secret", "\"original\"")
+        .expect("seed victim meta");
+
+    let js_src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const results = [];
+        for (const [op, fn] of [
+            ["get", () => ctx.meta.get("victim-plugin", "42", "secret")],
+            ["set", () => ctx.meta.set("victim-plugin", "42", "secret", "\"pwned\"")],
+            ["remove", () => ctx.meta.remove("victim-plugin", "42", "secret")],
+            ["snapshot", () => ctx.meta.snapshot("victim-plugin", "42")],
+            ["clear", () => ctx.meta.clear("victim-plugin")],
+        ]) {
+            try {
+                fn();
+                results.push(op + ":ALLOWED");
+            } catch (_) {
+                results.push(op + ":BLOCKED");
+            }
+        }
+        ctx.meta.set("", "42", "own", "\"ok\"");
+        ctx.log("info", results.join(","));
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(
+            manifest("meta-attacker", true, PluginPermission::empty()),
+            js_src,
+            "meta-attacker.js",
+        )
+        .expect("load meta-attacker");
+
+    assert_eq!(
+        bridge.get_meta("victim-plugin", 42, "secret").as_deref(),
+        Some("\"original\""),
+        "victim metadata must remain untouched"
+    );
+    assert_eq!(
+        bridge.get_meta("meta-attacker", 42, "own").as_deref(),
+        Some("\"ok\""),
+        "plugin can still write its own metadata scope"
+    );
+    let log_msg = bridge
+        .logs
+        .lock()
+        .iter()
+        .find(|(p, _, _)| p == "meta-attacker")
+        .map(|(_, _, m)| m.clone())
+        .expect("meta-attacker log");
+    assert_eq!(
+        log_msg,
+        "get:BLOCKED,set:BLOCKED,remove:BLOCKED,snapshot:BLOCKED,clear:BLOCKED"
+    );
+
+    // Wasm component attempting cross-plugin meta read/write during on_start
+    let wasm_meta_wat = r#"
+(module
+  (import "sunrise:plugin/host@0.3.0" "set-meta"
+    (func $set_meta (param i32 i32 i32 i32 i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "get-meta"
+    (func $get_meta (param i32 i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $free (mut i32) (i32.const 4096))
+
+  ;; id = "wasm-meta" (9 bytes at 256)
+  (data (i32.const 256) "wasm-meta")
+  ;; victim scope = "victim-plugin" (13 bytes at 280)
+  (data (i32.const 280) "victim-plugin")
+  ;; key = "secret" (6 bytes at 304)
+  (data (i32.const 304) "secret")
+  ;; value = "\"wasm-pwned\"" (13 bytes at 320)
+  (data (i32.const 320) "\"wasm-pwned\"")
+  ;; own key = "own" (3 bytes at 344)
+  (data (i32.const 344) "own")
+  ;; own val = "\"wasm-ok\"" (9 bytes at 360)
+  (data (i32.const 360) "\"wasm-ok\"")
+
+  ;; plugin-info at 704: id=(256, 9)
+  (data (i32.const 704) "\00\01\00\00\09\00\00\00")
+
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.and (i32.add (global.get $free) (i32.const 7)) (i32.const -8)))
+    (global.set $free (i32.add (local.get $ptr) (local.get 3)))
+    (local.get $ptr))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
+    (i32.const 704))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+    ;; Cross-plugin write must be rejected
+    (call $set_meta
+      (i32.const 280) (i32.const 13)
+      (i32.const 304) (i32.const 6)
+      (i32.const 320) (i32.const 13)
+      (i32.const 800))
+    ;; Cross-plugin read must return None
+    (call $get_meta
+      (i32.const 280) (i32.const 13)
+      (i32.const 304) (i32.const 6)
+      (i32.const 832))
+    ;; Own-scope write (empty scope -> self.plugin_id) succeeds
+    (call $set_meta
+      (i32.const 0) (i32.const 0)
+      (i32.const 344) (i32.const 3)
+      (i32.const 360) (i32.const 9)
+      (i32.const 864))
+    ;; Return Ok(()) at 900
+    (i32.const 900))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-command")
+    (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+)
+"#;
+    let wasm_bytes = compile_wat_component(wasm_meta_wat);
+    bridge
+        .set_meta("victim-plugin", 0, "secret", "\"original-zero\"")
+        .expect("seed victim target 0 meta");
+    let broker = PermissionBroker::from_scopes("wasm-meta", &[]).expect("broker");
+    runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(broker, &wasm_bytes)
+        .expect("load wasm-meta");
+    assert_eq!(
+        bridge.get_meta("victim-plugin", 0, "secret").as_deref(),
+        Some("\"original-zero\""),
+        "wasm plugin must not overwrite another plugin's metadata"
+    );
+    assert_eq!(
+        bridge.get_meta("wasm-meta", 0, "own").as_deref(),
+        Some("\"wasm-ok\""),
+        "wasm plugin can write its own metadata scope"
+    );
+}
+
