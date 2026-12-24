@@ -279,6 +279,75 @@ fn rest_header_scrubbing_and_sandbox_helpers() {
 }
 
 #[test]
+fn sandbox_path_and_registry_canonicalization_blocks_bypasses() {
+    let forbidden_root = Path::new(r"C:\Users\alice\AppData\Roaming\discord");
+    let sandbox_root = Path::new(r"C:\sandbox");
+
+    // Verified bypass cases: NT prefixes, .. traversal, repeated separators, double-backslash registry
+    assert!(is_path_inside(
+        Path::new(r"\\?\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"C:\safe\..\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(!is_path_inside(
+        Path::new(r"C:\sandbox\..\Users\alice\AppData\Roaming\discord"),
+        sandbox_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"C:\\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_blocked_registry_subkey(r"SOFTWARE\\Classes\Discord"));
+
+    // Additional NT/device prefixes and UNC paths
+    assert!(is_path_inside(
+        Path::new(r"\\.\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"\??\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(
+            r"\\?\UNC\server\share\dir\..\discord\Local Storage\"
+        )),
+        r"\\server\share\discord\local storage"
+    );
+    assert!(is_path_inside(
+        Path::new(r"\\?\UNC\server\share\dir\..\discord\Local Storage"),
+        Path::new(r"\\server\share\discord"),
+    ));
+    assert!(is_path_inside(
+        Path::new(r"\\server\\share\\\discord\.\sub\..\Local Storage"),
+        Path::new(r"\\server\share\discord"),
+    ));
+    // Clamping .. at drive and UNC roots
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(r"C:\..\..\Users\.\alice\")),
+        r"c:\users\alice"
+    );
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(r"\\server\share\..\..\foo")),
+        r"\\server\share\foo"
+    );
+
+    // Registry subkey normalization and component boundary matching
+    assert!(is_blocked_registry_subkey(r"SOFTWARE/\Classes\Discord"));
+    assert!(is_blocked_registry_subkey(r"\SOFTWARE\\Classes\Discord\"));
+    assert!(is_blocked_registry_subkey(
+        r"Software\Microsoft\Windows\\Windows Error Reporting//RuntimeExceptionHelperModules"
+    ));
+    assert!(is_blocked_registry_subkey(r"///Windows Error Reporting///"));
+    assert!(!is_blocked_registry_subkey(r"Software\ClassesExtra\Discord"));
+    assert!(!is_blocked_registry_subkey(r"Software\MyWindows Error Reporting"));
+    assert!(!is_blocked_registry_subkey(""));
+}
+
+#[test]
 fn boot_state_pod_layout_and_atomic_fault_recording() {
     let mut state = BootState::new(4242, 1_000_000);
     state.set_active_hook(3, "gateway_dispatch_single");

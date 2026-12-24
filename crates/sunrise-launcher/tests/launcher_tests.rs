@@ -294,7 +294,17 @@ fn sandbox_prepare_and_guard_enforcement() {
         "LIBDISCORD_DATA_DIR".to_owned(),
         live_root.join("data").to_string_lossy().into_owned(),
     );
-    assert!(validate_sandbox_launch_contract(&args, &escaped_env, &sb, &[live_root]).is_err());
+    assert!(validate_sandbox_launch_contract(&args, &escaped_env, &sb, &[live_root.clone()]).is_err());
+
+    let mut traversal_env = env.clone();
+    traversal_env.insert(
+        "LIBDISCORD_DATA_DIR".to_owned(),
+        format!(r"{}\..\escaped", sb.display()),
+    );
+    assert!(validate_sandbox_launch_contract(&args, &traversal_env, &sb, &[live_root.clone()]).is_err());
+
+    let prefixed_live_exe = PathBuf::from(format!(r"\\?\{}", live_exe.display()));
+    assert!(validate_sandbox_exe_target(&prefixed_live_exe, &[live_root]).is_err());
 }
 
 #[test]
