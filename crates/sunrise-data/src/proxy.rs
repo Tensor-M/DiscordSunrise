@@ -397,7 +397,7 @@ async fn forward_http_request(
         method: http_method,
         path: path_and_query.clone(),
         headers: headers_to_btree(&original_headers),
-        body: body_opt.clone(),
+        body: body_opt,
     };
 
     let out_method = method_str;
@@ -433,7 +433,9 @@ async fn forward_http_request(
                     "discarding proxied REST request mutation that attempted to change method or path"
                 );
             } else {
-                out_body = mutated.body.map(Bytes::from).unwrap_or_default();
+                if mutated.body != raw_req.body {
+                    out_body = mutated.body.map(Bytes::from).unwrap_or_default();
+                }
                 let mut merged = HeaderMap::new();
                 for (name, val) in &mutated.headers {
                     if is_scrubbed_header(name.as_str())

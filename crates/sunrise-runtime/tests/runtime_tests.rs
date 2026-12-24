@@ -3073,6 +3073,9 @@ fn rest_intercept_cannot_mutate_method_path_or_host_header() {
                     if (req.path === "/api/v10/channels/123/typing") {
                         return false;
                     }
+                    if (req.path === "/api/v10/channels/123/messages?case=same") {
+                        return req;
+                    }
                     return null;
                 });
             },
@@ -3195,6 +3198,14 @@ fn rest_intercept_cannot_mutate_method_path_or_host_header() {
         .expect("not cancelled");
     assert_eq!(out.body.as_deref(), Some(r#"{"content":"hook-mutated"}"#));
     assert!(!out.headers.keys().any(|k| k.eq_ignore_ascii_case("host")));
+
+    let same_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?case=same".to_owned(),
+        headers: BTreeMap::from([("host".to_owned(), "discord.com".to_owned())]),
+        body: Some("same".to_owned()),
+    };
+    assert_eq!(runtime.dispatch_rest_request(&same_req).expect("dispatch same"), Some(same_req));
 
     // 7. Request cancellation still works.
     let cancel_req = RestRequest {

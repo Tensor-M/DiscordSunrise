@@ -1770,7 +1770,7 @@ async fn loopback_proxy_locks_method_path_host_and_rechecks_telemetry_on_mutatio
                 .insert("Host".to_string(), "evil.example".to_string());
             mutated
                 .headers
-                .insert("hOsT".to_string(), "evil2.example".to_string());
+                .insert("host".to_string(), "evil2.example".to_string());
             mutated.body = Some(r#"{"content":"safe-body-edit"}"#.to_string());
             return RestHookOutcome::MutateRequest(mutated);
         }
@@ -1900,4 +1900,29 @@ async fn loopback_proxy_locks_method_path_host_and_rechecks_telemetry_on_mutatio
 
     proxy.shutdown().await;
     upstream_task.abort();
+}
+
+#[test]
+fn rest_allowlist_rejects_traversal_and_absolute_urls() {
+    let allowlist = RestAllowlist::discord_standard();
+    for bad_path in [
+        "/api/v10/channels/123/../../users/@me",
+        "/api/v10/channels/123/%2e%2e/users/@me",
+        "/api/v10/channels/123/.%2e/users/@me",
+        "/api/v10/channels/123/%2e./users/@me",
+        "/api/v10/channels/123%2f..%2fusers/@me",
+        "/api/v10/channels/123%5cusers/@me",
+        "/channels/1/messages/2/reactions/.%2e/.%2e/.%2e/.%2e/.%2e/users/@me/billing",
+        "//evil.com/api/v10/channels/123/messages",
+        "https://evil.com/api/v10/channels/123/messages",
+    ] {
+        assert!(
+            RestAllowlist::normalize_api_path(bad_path).is_err(),
+            "expected normalize_api_path to reject {bad_path}"
+        );
+        assert!(
+            !allowlist.is_allowed(HttpMethod::Get, bad_path),
+            "expected allowlist to reject {bad_path}"
+        );
+    }
 }
