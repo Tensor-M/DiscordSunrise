@@ -127,14 +127,25 @@ pub fn terminate_and_wait(process: HANDLE, exit_code: u32, wait_ms: u32) -> Resu
     if process.is_invalid() {
         return Ok(false);
     }
-    let term_res = unsafe { TerminateProcess(process, exit_code) };
+    let term_err = match unsafe { TerminateProcess(process, exit_code) } {
+        Ok(()) => None,
+        Err(err) => {
+            let last_err = unsafe { GetLastError().0 };
+            Some(if last_err != 0 {
+                last_err
+            } else {
+                err.code().0 as u32
+            })
+        }
+    };
     let waited = unsafe { WaitForSingleObject(process, wait_ms) };
-    if term_res.is_err() && waited != WAIT_OBJECT_0 {
-        let code = unsafe { GetLastError().0 };
-        return Err(LauncherError::Win32 {
-            api: "TerminateProcess",
-            code,
-        });
+    if waited != WAIT_OBJECT_0 {
+        if let Some(code) = term_err {
+            return Err(LauncherError::Win32 {
+                api: "TerminateProcess",
+                code,
+            });
+        }
     }
     Ok(waited == WAIT_OBJECT_0)
 }

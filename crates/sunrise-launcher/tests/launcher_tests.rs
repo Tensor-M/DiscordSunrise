@@ -6,6 +6,7 @@ use sunrise_abi::{
     BootPhase, BootStage, BootState, FORBIDDEN_SANDBOX_FILES, SANDBOX_ENV_VAR, SandboxPaths,
 };
 use sunrise_launcher::cli::{Cli, Command};
+use sunrise_launcher::error::LauncherError;
 use sunrise_launcher::injector::{
     SpawnRequest, build_startup_info, build_unicode_env_block, build_windows_command_line,
     spawn_process,
@@ -86,13 +87,90 @@ fn command_line_and_env_block_formatting() {
     overrides.insert("libdiscord_data_dir".to_owned(), r"C:\Sandbox\data".to_owned());
     overrides.insert(SANDBOX_ENV_VAR.to_owned(), "1".to_owned());
 
-    let block = build_unicode_env_block(&base, &overrides);
+    let block = build_unicode_env_block(&base, &overrides).unwrap();
     assert!(block.ends_with(&[0, 0]));
     let text = String::from_utf16(&block[..block.len() - 2]).unwrap();
     let entries: Vec<&str> = text.split('\0').collect();
     assert_eq!(entries.len(), 3);
     assert!(entries.iter().any(|e| e.eq_ignore_ascii_case(r"libdiscord_data_dir=C:\Sandbox\data")));
     assert!(entries.iter().any(|e| *e == "SUNRISE_SANDBOX_ISOLATE=1"));
+}
+
+#[test]
+fn env_block_validation_and_edge_cases() {
+    // Empty environment block must still be double-NUL terminated for CreateProcessW.
+    let empty = BTreeMap::new();
+    let empty_block = build_unicode_env_block(&empty, &empty).unwrap();
+    assert_eq!(empty_block, vec![0u16, 0u16]);
+
+    // Windows hidden drive-letter keys starting with '=' at index 0 must be preserved.
+    let mut base = BTreeMap::new();
+    base.insert("=C:".to_owned(), r"C:\Windows".to_owned());
+    base.insert("=D:".to_owned(), r"D:\Work".to_owned());
+    let mut overrides = BTreeMap::new();
+    overrides.insert("=c:".to_owned(), r"C:\Users".to_owned());
+    let drive_block = build_unicode_env_block(&base, &overrides).unwrap();
+    assert!(drive_block.ends_with(&[0, 0]));
+    let drive_text = String::from_utf16(&drive_block[..drive_block.len() - 2]).unwrap();
+    let drive_entries: Vec<&str> = drive_text.split('\0').collect();
+    assert_eq!(drive_entries.len(), 2);
+    assert!(drive_entries.contains(&r"=c:=C:\Users"));
+    assert!(drive_entries.contains(&r"=D:=D:\Work"));
+
+    // Empty keys are rejected.
+    let mut empty_key = BTreeMap::new();
+    empty_key.insert(String::new(), "value".to_owned());
+    assert!(matches!(
+        build_unicode_env_block(&empty_key, &empty),
+        Err(LauncherError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        build_unicode_env_block(&empty, &empty_key),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    // Embedded NULs in keys or values are rejected.
+    let mut nul_key = BTreeMap::new();
+    nul_key.insert("BAD\0KEY".to_owned(), "value".to_owned());
+    assert!(matches!(
+        build_unicode_env_block(&nul_key, &empty),
+        Err(LauncherError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        build_unicode_env_block(&empty, &nul_key),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    let mut nul_val = BTreeMap::new();
+    nul_val.insert("GOOD_KEY".to_owned(), "bad\0value".to_owned());
+    assert!(matches!(
+        build_unicode_env_block(&nul_val, &empty),
+        Err(LauncherError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        build_unicode_env_block(&empty, &nul_val),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    // Non-leading '=' in keys is rejected.
+    for bad_key in ["FOO=BAR", "=C:=D", "A="] {
+        let mut bad = BTreeMap::new();
+        bad.insert(bad_key.to_owned(), "1".to_owned());
+        assert!(
+            matches!(
+                build_unicode_env_block(&bad, &empty),
+                Err(LauncherError::InvalidArg(_))
+            ),
+            "expected key {bad_key:?} to be rejected in base"
+        );
+        assert!(
+            matches!(
+                build_unicode_env_block(&empty, &bad),
+                Err(LauncherError::InvalidArg(_))
+            ),
+            "expected key {bad_key:?} to be rejected in overrides"
+        );
+    }
 }
 
 #[test]
@@ -294,7 +372,17 @@ fn sandbox_prepare_and_guard_enforcement() {
         "LIBDISCORD_DATA_DIR".to_owned(),
         live_root.join("data").to_string_lossy().into_owned(),
     );
-    assert!(validate_sandbox_launch_contract(&args, &escaped_env, &sb, &[live_root]).is_err());
+    assert!(validate_sandbox_launch_contract(&args, &escaped_env, &sb, &[live_root.clone()]).is_err());
+
+    let mut traversal_env = env.clone();
+    traversal_env.insert(
+        "LIBDISCORD_DATA_DIR".to_owned(),
+        format!(r"{}\..\escaped", sb.display()),
+    );
+    assert!(validate_sandbox_launch_contract(&args, &traversal_env, &sb, &[live_root.clone()]).is_err());
+
+    let prefixed_live_exe = PathBuf::from(format!(r"\\?\{}", live_exe.display()));
+    assert!(validate_sandbox_exe_target(&prefixed_live_exe, &[live_root]).is_err());
 }
 
 #[test]
