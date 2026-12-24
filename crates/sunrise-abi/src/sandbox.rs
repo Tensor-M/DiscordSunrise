@@ -93,10 +93,109 @@ pub fn is_sandbox_isolated() -> bool {
 }
 
 pub fn normalize_win_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let replaced = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let owned;
+    let s: &str = if let Some(rest) = replaced
+        .strip_prefix(r"\\?\unc\")
+        .or_else(|| replaced.strip_prefix(r"\\.\unc\"))
+        .or_else(|| replaced.strip_prefix(r"\??\unc\"))
+    {
+        owned = format!(r"\\{rest}");
+        &owned
+    } else if let Some(rest) = replaced
+        .strip_prefix(r"\\?\")
+        .or_else(|| replaced.strip_prefix(r"\\.\"))
+        .or_else(|| replaced.strip_prefix(r"\??\"))
+    {
+        rest
+    } else {
+        &replaced
+    };
+
+    if s.starts_with(r"\\") {
+        let mut parts = s
+            .trim_start_matches('\\')
+            .split('\\')
+            .filter(|seg| !seg.is_empty());
+        let Some(server) = parts.next() else {
+            return String::new();
+        };
+        let Some(share) = parts.next() else {
+            return format!(r"\\{server}");
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in parts {
+            match seg {
+                "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                _ => stack.push(seg),
+            }
+        }
+        if stack.is_empty() {
+            format!(r"\\{server}\{share}")
+        } else {
+            format!(r"\\{server}\{share}\{}", stack.join("\\"))
+        }
+    } else if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        let drive = &s[..2];
+        let rest = &s[2..];
+        let is_rooted = rest.starts_with('\\');
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\').filter(|seg| !seg.is_empty()) {
+            match seg {
+                "." => {}
+                ".." => {
+                    if is_rooted || stack.last().is_some_and(|last| *last != "..") {
+                        stack.pop();
+                    } else {
+                        stack.push("..");
+                    }
+                }
+                _ => stack.push(seg),
+            }
+        }
+        if stack.is_empty() {
+            drive.to_owned()
+        } else if is_rooted {
+            format!("{drive}\\{}", stack.join("\\"))
+        } else {
+            format!("{drive}{}", stack.join("\\"))
+        }
+    } else if s.starts_with('\\') {
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in s.split('\\').filter(|seg| !seg.is_empty()) {
+            match seg {
+                "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                _ => stack.push(seg),
+            }
+        }
+        if stack.is_empty() {
+            String::new()
+        } else {
+            format!("\\{}", stack.join("\\"))
+        }
+    } else {
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in s.split('\\').filter(|seg| !seg.is_empty()) {
+            match seg {
+                "." => {}
+                ".." => {
+                    if stack.last().is_some_and(|last| *last != "..") {
+                        stack.pop();
+                    } else {
+                        stack.push("..");
+                    }
+                }
+                _ => stack.push(seg),
+            }
+        }
+        stack.join("\\")
+    }
 }
 
 pub fn is_path_inside(candidate: &Path, forbidden_root: &Path) -> bool {
@@ -114,9 +213,40 @@ pub fn is_path_inside(candidate: &Path, forbidden_root: &Path) -> bool {
     }
 }
 
+fn normalize_registry_subkey(subkey: &str) -> String {
+    let mut normalized = String::with_capacity(subkey.len());
+    let mut prev_sep = false;
+    for ch in subkey.chars() {
+        if ch == '\\' || ch == '/' {
+            if !normalized.is_empty() && !prev_sep {
+                normalized.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    while normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
 pub fn is_blocked_registry_subkey(subkey: &str) -> bool {
-    let lower = subkey.replace('/', "\\").to_ascii_lowercase();
-    BLOCKED_HKCU_SUBKEYS.iter().any(|needle| lower.contains(needle))
+    let normalized = normalize_registry_subkey(subkey);
+    if normalized.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = normalized.split('\\').collect();
+    BLOCKED_HKCU_SUBKEYS.iter().any(|needle| {
+        let needle_parts: Vec<&str> = needle.split('\\').collect();
+        !needle_parts.is_empty()
+            && parts.len() >= needle_parts.len()
+            && parts
+                .windows(needle_parts.len())
+                .any(|window| window == needle_parts.as_slice())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

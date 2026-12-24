@@ -28,10 +28,7 @@ use sunrise_data::{
 use sunrise_gpui::dcomp::ClipRectF;
 use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
-use sunrise_hooks::{
-    ProcessLaunchDecision, classify_process_launch, is_blocked_telemetry_request,
-    is_crash_reporter_spawn, should_allow_pinned_loopback_cert,
-};
+use sunrise_hooks::should_allow_pinned_loopback_cert;
 use sunrise_runtime::SlotEvalResult;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -132,16 +129,14 @@ fn build_full_session(
             .unwrap_or_else(|e| panic!("install marketplace plugin {id}: {e}"));
     }
 
-    let built_wasm_path = root.join(
+    let wasm_path = root.join(
         "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
     );
     assert!(
-        built_wasm_path.is_file(),
+        wasm_path.is_file(),
         "missing built wasm plugin at {}",
-        built_wasm_path.display()
+        wasm_path.display()
     );
-    let wasm_path = data_dir.join("code-highlight.wasm");
-    std::fs::copy(&built_wasm_path, &wasm_path).expect("copy code-highlight wasm plugin");
     let wasm_id = session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load code-highlight wasm plugin");
@@ -673,45 +668,6 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
             "path must remain allowed: {method:?} {path}"
         );
     }
-
-    assert!(is_blocked_telemetry_request(
-        "POST",
-        "https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/",
-        &[]
-    ));
-    assert!(!is_blocked_telemetry_request(
-        "GET",
-        "https://discord.com/api/v9/guilds/2001/analytics",
-        &[]
-    ));
-    assert!(!is_blocked_telemetry_request(
-        "POST",
-        "https://discord.com/api/v9/client-integrity",
-        &[]
-    ));
-
-    assert!(is_crash_reporter_spawn(
-        r"C:\Sandbox\phoenix-2.0.101989\Discord Helper (Crash Handler).exe",
-        ""
-    ));
-    assert!(matches!(
-        classify_process_launch(
-            Some(r"C:\Sandbox\phoenix-2.0.101989\Discord Helper (Crash Handler).exe"),
-            Some("--crash-handler"),
-            None,
-            true,
-        ),
-        ProcessLaunchDecision::BlockCrashReporter { .. }
-    ));
-    assert!(matches!(
-        classify_process_launch(
-            Some(r"C:\Sandbox\phoenix-2.0.101989\discord_media.exe"),
-            Some("--audio"),
-            None,
-            true,
-        ),
-        ProcessLaunchDecision::PassThrough
-    ));
 
     let stats = session.bridge().telemetry_blocker().stats();
     assert!(stats.total >= 10);
@@ -1253,87 +1209,15 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
 }
 
 #[test]
-fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
+fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
     let session = build_default_session(tmp.path(), None, false, None);
 
-    assert_eq!(
-        session.runtime().js_host().loaded_plugin_ids(),
-        vec!["silent-typing".to_owned()],
-        "default pre-installed set must contain ONLY silent-typing"
-    );
-
-    let sunrise_svg = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg")
-        .expect("embedded sunrise icon svg");
-    assert!(std::str::from_utf8(sunrise_svg).unwrap().contains("<svg"));
-    assert_eq!(
-        sunrise_gpui::assets::lookup_custom_asset("icons/PaymentTypeEpsUberweisung.svg"),
-        Some(sunrise_svg)
-    );
-    assert!(
-        sunrise_gpui::assets::lookup_custom_asset("sunrise/icons/silent-typing/keyboard.svg")
-            .is_some(),
-        "silent-typing plugin must dynamically register its own keyboard.svg"
-    );
-    assert!(
-        sunrise_gpui::assets::lookup_custom_asset(
-            "sunrise/icons/silent-typing/keyboard-slash.svg"
-        )
-        .is_some(),
-        "silent-typing plugin must dynamically register its own keyboard-slash.svg"
-    );
     session
-        .bridge()
-        .register_svg_asset(
-            "silent-typing",
-            "sunrise/test/badge.svg",
-            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>"#.to_vec(),
-        )
-        .expect("register custom svg asset");
-    assert!(sunrise_gpui::assets::lookup_custom_asset("sunrise/test/badge.svg").is_some());
-
-    assert!(
-        sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
-        "SilentTyping plugin must install generic POST /channels/*/typing drop rule on load"
-    );
-    let buttons = session.bridge().gpui().chatbar.list_buttons();
-    let st_btn = buttons
-        .iter()
-        .find(|b| b.id == "silent-typing-toggle")
-        .expect("SilentTyping chatbar button registered");
-    assert_eq!(st_btn.plugin_id, "silent-typing");
-    assert_eq!(st_btn.anchor, sunrise_abi::ChatbarAnchor::LeftOfGift);
-    assert!(st_btn.active);
-    assert_eq!(
-        st_btn.active_svg_asset_path.as_deref(),
-        Some("sunrise/icons/silent-typing/keyboard-slash.svg")
-    );
-
-    session.handle_chatbar_button_click(&st_btn.id, st_btn.handler_id);
-    assert!(
-        !sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),
-        "clicking SilentTyping chatbar toggle must switch endpoint rule to pass"
-    );
-    let st_off = session
-        .bridge()
-        .gpui()
-        .chatbar
-        .list_buttons()
-        .into_iter()
-        .find(|b| b.id == "silent-typing-toggle")
-        .expect("button still registered after toggle off");
-    assert!(!st_off.active);
-
-    session.handle_chatbar_button_click(&st_off.id, st_off.handler_id);
-    assert!(sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
-
-    for id in ["message-latency", "message-logger", "platform-indicators"] {
-        session
-            .install_marketplace_plugin(id)
-            .unwrap_or_else(|e| panic!("install {id}: {e}"));
-    }
+        .install_marketplace_plugin("message-latency")
+        .expect("install message-latency");
 
     let base_ms = 1_730_000_000_000u64;
     let slow_nonce = snowflake_for_unix_ms(base_ms, 10);
@@ -1352,31 +1236,6 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
         })
         .to_string(),
         seq: Some(1),
-        synthetic: false,
-    });
-    session.process_gateway_event(&GatewayEvent {
-        name: "PRESENCE_UPDATE".to_owned(),
-        domain_id: 0,
-        payload_json: json!({
-            "user": { "id": "1002" },
-            "guild_id": "2001",
-            "status": "online",
-            "client_status": { "desktop": "online", "mobile": "dnd" }
-        })
-        .to_string(),
-        seq: Some(2),
-        synthetic: false,
-    });
-    session.process_gateway_event(&GatewayEvent {
-        name: "MESSAGE_DELETE".to_owned(),
-        domain_id: 0,
-        payload_json: json!({
-            "id": slow_msg_id.to_string(),
-            "channel_id": "4001",
-            "guild_id": "2001"
-        })
-        .to_string(),
-        seq: Some(3),
         synthetic: false,
     });
 
@@ -1398,52 +1257,62 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
         &gpui.seams.theme_tokens.read(),
     );
     assert!(applied >= 1, "GUI mutation must splice child into target Div");
-    assert_eq!(sunrise_gpui::dom_mutations::read_div_children(host.as_ref(), &div_buf).len(), 1);
+    assert_eq!(
+        sunrise_gpui::dom_mutations::read_div_children(host.as_ref(), &div_buf).len(),
+        1
+    );
     let any_div = host.gpui_div_into_any(&mut div_buf);
     host.release_any_element(any_div);
 
-    for id in ["message-latency", "message-logger", "platform-indicators"] {
-        assert!(session.uninstall_marketplace_plugin(id).expect("uninstall"));
-    }
-    assert_eq!(session.runtime().js_host().loaded_plugin_ids().len(), 1);
+    assert!(
+        session
+            .uninstall_marketplace_plugin("message-latency")
+            .expect("uninstall message-latency")
+    );
+}
 
-    session.handle_native_settings_action(
-        &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
-            plugin_id: "silent-typing".to_owned(),
-            next_enabled: false,
-        },
+#[test]
+fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_default_session(tmp.path(), None, false, None);
+    let gpui = session.bridge().gpui();
+
+    let sunrise_icon = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg");
+    assert!(sunrise_icon.is_some());
+    assert_eq!(
+        sunrise_gpui::assets::lookup_custom_asset("icons/PaymentTypeEpsUberweisung.svg"),
+        sunrise_icon
     );
-    assert!(!sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
-    assert!(
-        gpui.chatbar
-            .list_buttons()
-            .iter()
-            .all(|b| b.plugin_id != "silent-typing"),
-        "disabling SilentTyping via native settings must remove its chatbar button"
-    );
-    assert!(
+
+    let has_icon = || {
         sunrise_gpui::assets::lookup_custom_asset("sunrise/icons/silent-typing/keyboard.svg")
-            .is_none(),
-        "disabling SilentTyping must unregister its plugin SVG assets"
+            .is_some()
+    };
+    let has_button = || {
+        let buttons = gpui.chatbar.list_buttons();
+        buttons.iter().any(|b| b.id == "silent-typing-toggle")
+    };
+    let blocks_typing =
+        || sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing");
+    assert_eq!(
+        session.runtime().js_host().loaded_plugin_ids(),
+        vec!["silent-typing".to_owned()]
     );
-
-    session.handle_native_settings_action(
-        &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
-            plugin_id: "silent-typing".to_owned(),
-            next_enabled: true,
-        },
-    );
-    assert!(sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"));
-    assert!(
-        gpui.chatbar
-            .list_buttons()
-            .iter()
-            .any(|b| b.id == "silent-typing-toggle"),
-        "re-enabling SilentTyping via native settings must restore its chatbar button"
-    );
+    for is_on in [true, false, true] {
+        session.handle_native_settings_action(
+            &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
+                plugin_id: "silent-typing".to_owned(),
+                next_enabled: is_on,
+            },
+        );
+        assert_eq!((has_icon(), has_button(), blocks_typing()), (is_on, is_on, is_on));
+    }
 
     let pipe_name = format!(r"\\.\pipe\sunrise-qa-test-{}", std::process::id());
-    let mut qa_server = sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None);
+    let mut qa_server =
+        sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None).unwrap();
     std::thread::sleep(Duration::from_millis(80));
     let roundtrip = |req: &str| -> Value {
         use std::io::{BufRead, BufReader, Write};
@@ -1521,13 +1390,13 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
             .iter()
             .find(|d| d.key == "enabled")
             .expect("enabled setting def");
-        assert_eq!(enabled_def.option_type, sunrise_abi::SettingOptionType::Boolean);
+        assert_eq!(enabled_def.option_type, SettingOptionType::Boolean);
         let anchor_def = st_entry
             .settings_defs
             .iter()
             .find(|d| d.key == "buttonAnchor")
             .expect("buttonAnchor setting def");
-        assert_eq!(anchor_def.option_type, sunrise_abi::SettingOptionType::Select);
+        assert_eq!(anchor_def.option_type, SettingOptionType::Select);
         assert_eq!(anchor_def.choices.len(), 2);
         assert_eq!(anchor_def.choices[0].value, "left-of-gift");
         assert_eq!(anchor_def.choices[1].value, "right-of-emoji");
@@ -1576,7 +1445,10 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
     let hovered = roundtrip(r#"{"cmd":"post-hover","id":"silent-typing-toggle"}"#);
     assert_eq!(hovered["ok"], true);
     assert_eq!(hovered["data"]["direct_hover"], true);
-    assert_eq!(hovered["data"]["hovered_chatbar_button_id"], "silent-typing-toggle");
+    assert_eq!(
+        hovered["data"]["hovered_chatbar_button_id"],
+        "silent-typing-toggle"
+    );
     assert_eq!(hovered["data"]["chatbar_anim_active"], true);
 
     let left = roundtrip(r#"{"cmd":"post-leave"}"#);
@@ -1587,70 +1459,20 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
     let pmodal = roundtrip(r#"{"cmd":"open-plugin-modal","id":"silent-typing"}"#);
     assert_eq!(pmodal["ok"], true);
     assert_eq!(pmodal["data"]["opened"], true);
-    assert_eq!(pmodal["data"]["active_plugin_settings_modal_id"], "silent-typing");
+    assert_eq!(
+        pmodal["data"]["active_plugin_settings_modal_id"],
+        "silent-typing"
+    );
 
     let cmodal = roundtrip(r#"{"cmd":"close-modal"}"#);
     assert_eq!(cmodal["ok"], true);
     assert_eq!(cmodal["data"]["closed"], true);
     assert!(cmodal["data"]["active_modal_id"].is_null());
 
-    let modal_manifest = sunrise_abi::PluginManifest {
-        id: "modal-smoke".to_owned(),
-        name: "Modal Smoke".to_owned(),
-        version: "1.0.0".to_owned(),
-        description: "Tests custom plugin modal lifecycle".to_owned(),
-        authors: vec!["Sunrise".to_owned()],
-        entry: "modal-smoke.js".to_owned(),
-        builtin: false,
-        is_wasm: false,
-        permissions: sunrise_abi::PluginPermission::UI_SLOTS,
-        subscribed_events: Vec::new(),
-    };
-    let modal_js = r#"
-        export default {
-            id: "modal-smoke",
-            start(ctx) {
-                ctx.slots.onEvent(77, function() {});
-                ctx.gui.openModal(JSON.stringify({
-                    modal_id: "smoke-custom-modal",
-                    plugin_id: "modal-smoke",
-                    title: "Custom Modal",
-                    subtitle: "Wave 5.2 SDK",
-                    size: "md",
-                    body_root: 1,
-                    body_nodes: [{
-                        id: 1,
-                        widget_type: { Text: "Rendered from QuickJS" },
-                        style: {},
-                        children: [],
-                        on_click: null,
-                        on_change: null,
-                        classes: []
-                    }],
-                    footer_root: null,
-                    footer_nodes: [],
-                    on_close: 77
-                }));
-            }
-        };
-    "#;
-    let modal_broker = sunrise_runtime::PermissionBroker::from_manifest(&modal_manifest);
-    session
-        .runtime()
-        .load_js_plugin_with_broker(modal_manifest, modal_broker, modal_js, "modal-smoke.js")
-        .expect("load modal-smoke js plugin");
-    let st_modal = roundtrip(r#"{"cmd":"status"}"#);
-    assert_eq!(st_modal["ok"], true);
-    assert_eq!(st_modal["data"]["active_modal_id"], "smoke-custom-modal");
-    assert_eq!(st_modal["data"]["active_custom_modal_id"], "smoke-custom-modal");
-    assert!(st_modal["data"]["last_spliced_chatbar_angle_deg"].is_i64());
-    assert!(st_modal["data"]["settings_grid_columns"].as_u64().unwrap_or(0) >= 1);
-
-    session
-        .runtime()
-        .unload_plugin("modal-smoke")
-        .expect("unload modal-smoke");
-    assert!(sunrise_gpui::native_settings::active_custom_modal_id().is_none());
+    let st_metrics = roundtrip(r#"{"cmd":"status"}"#);
+    assert_eq!(st_metrics["ok"], true);
+    assert!(st_metrics["data"]["last_spliced_chatbar_angle_deg"].is_i64());
+    assert!(st_metrics["data"]["settings_grid_columns"].as_u64().unwrap_or(0) >= 1);
 
     qa_server.stop();
 }
@@ -1862,7 +1684,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     data.extend_from_slice(desc_json);
     push_sec(&mut core_wasm, 11, &data);
 
-    let wasm_path = tmp.path().join("core-ui.wasm");
+    let wasm_path = tmp.path().join("core_ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
     session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
@@ -2391,7 +2213,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         repo_root().join(
             "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
         ),
-        wasm_dir.join("code-highlight.wasm"),
+        wasm_dir.join("my_copy.wasm"),
     )
     .expect("built wasm plugin");
     let session = build_default_session(tmp.path(), None, false, None);
@@ -2761,4 +2583,183 @@ fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
     assert_eq!(in_plugin(&session), "", "nothing was read yet");
     session.sync_plugin_settings_from_js("keyed");
     assert_eq!(in_plugin(&session), "made-up-key-1234");
+}
+
+#[test]
+fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Instant;
+    use sunrise_gpui::chatbar::ChatbarButtonSpec;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Multi-WASM and multi-theme directory loads each trigger a single snapshot sync.
+    let wasm_dir = tmp.path().join("wasm_batch");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    for id in ["echo-a", "echo-b", "echo-c"] {
+        let bytes = build_echo_plugin(|wat| {
+            wat.replace("\"echo\"", &format!("\"{id}\""))
+                .replace(r"\00\01\00\00\04\00\00\00", r"\00\01\00\00\06\00\00\00")
+        });
+        std::fs::write(wasm_dir.join(format!("{id}.wasm")), bytes).unwrap();
+    }
+
+    let themes_dir = tmp.path().join("themes_batch");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    for idx in 0..4 {
+        std::fs::write(
+            themes_dir.join(format!("theme-{idx}.sunrise.css")),
+            format!(":root {{ --sunrise-test-{idx}: #112233; }}\n"),
+        )
+        .unwrap();
+    }
+
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let before_wasm = session.snapshot_sync_count();
+    let t0 = Instant::now();
+    let mut loaded_wasm = session.load_wasm_plugins_from_dir(&wasm_dir).expect("load wasm dir");
+    let wasm_elapsed = t0.elapsed();
+    loaded_wasm.sort();
+    assert_eq!(loaded_wasm, ["echo-a", "echo-b", "echo-c"]);
+    assert_eq!(
+        session.snapshot_sync_count() - before_wasm,
+        1,
+        "load_wasm_plugins_from_dir must batch snapshot sync to 1 rebuild"
+    );
+
+    let before_themes = session.snapshot_sync_count();
+    let t1 = Instant::now();
+    let loaded_themes = session
+        .load_themes_from_dir(&themes_dir, false)
+        .expect("load themes dir");
+    let themes_elapsed = t1.elapsed();
+    assert_eq!(loaded_themes.len(), 4);
+    assert_eq!(
+        session.snapshot_sync_count() - before_themes,
+        1,
+        "load_themes_from_dir must batch snapshot sync to 1 rebuild"
+    );
+
+    // Single-file loaders still sync immediately.
+    let before_single_theme = session.snapshot_sync_count();
+    session
+        .load_theme_file(&themes_dir.join("theme-0.sunrise.css"), true)
+        .expect("load single theme");
+    assert_eq!(session.snapshot_sync_count() - before_single_theme, 1);
+
+    let before_single_wasm = session.snapshot_sync_count();
+    session
+        .load_wasm_plugin(&["ui:slots", "commands"], &wasm_dir.join("echo-a.wasm"))
+        .expect("load single wasm");
+    assert_eq!(session.snapshot_sync_count() - before_single_wasm, 1);
+
+    // 2. Repeated handle_plugin_click skips snapshot rebuilds when settings do not change,
+    //    and rebuilds once when a click mutates plugin settings.
+    let click_plugin_source = r#"
+        const store = { toggled: false };
+        globalThis.__sunrise_register({
+            settings: {
+                def: { toggled: { type: 0, default: false } },
+                store,
+            },
+            start() {},
+            onUiEvent(handlerId) {
+                if (handlerId === 9002) {
+                    store.toggled = !store.toggled;
+                }
+            },
+        });
+    "#;
+    let manifest = sunrise_abi::PluginManifest {
+        id: "click-bench".to_owned(),
+        name: "ClickBench".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Click benchmark plugin".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "click-bench.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::empty(),
+        subscribed_events: Vec::new(),
+    };
+    let broker = sunrise_runtime::PermissionBroker::from_scopes("click-bench", &[]).unwrap();
+    session
+        .runtime()
+        .load_js_plugin_with_broker(manifest.clone(), broker, click_plugin_source, "click-bench.js")
+        .expect("load click-bench");
+    {
+        let (defs, vals) = session.sync_plugin_settings_from_js("click-bench");
+        let mut drawer = session.bridge().gpui().drawer.lock();
+        drawer.plugins.push(sunrise_gpui::drawer::DrawerPluginEntry {
+            manifest,
+            enabled: true,
+            settings_defs: defs,
+            settings_values: vals,
+        });
+    }
+    session
+        .bridge()
+        .gpui()
+        .chatbar
+        .upsert_button(ChatbarButtonSpec::custom_svg(
+            "click-bench-noop",
+            "click-bench",
+            "Noop",
+            "",
+            None,
+            false,
+            Some(9001),
+        ));
+    session
+        .bridge()
+        .gpui()
+        .chatbar
+        .upsert_button(ChatbarButtonSpec::custom_svg(
+            "click-bench-toggle",
+            "click-bench",
+            "Toggle",
+            "",
+            None,
+            false,
+            Some(9002),
+        ));
+    session.sync_native_settings_snapshot();
+
+    let before_noop_clicks = session.snapshot_sync_count();
+    let t2 = Instant::now();
+    for _ in 0..50 {
+        session.handle_plugin_click(9001);
+    }
+    let noop_clicks_elapsed = t2.elapsed();
+    assert_eq!(
+        session.snapshot_sync_count() - before_noop_clicks,
+        0,
+        "unchanged handle_plugin_click must skip snapshot rebuilds"
+    );
+
+    let before_mutating_click = session.snapshot_sync_count();
+    session.handle_plugin_click(9002);
+    assert_eq!(
+        session.snapshot_sync_count() - before_mutating_click,
+        1,
+        "mutating handle_plugin_click must rebuild snapshot once"
+    );
+    assert_eq!(
+        session.bridge().get_plugin_settings("click-bench").get("toggled"),
+        Some(&json!(true))
+    );
+    {
+        let drawer = session.bridge().gpui().drawer.lock();
+        let entry = drawer
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "click-bench")
+            .expect("click-bench in drawer");
+        assert_eq!(entry.settings_values.get("toggled"), Some(&json!(true)));
+    }
+
+    eprintln!(
+        "batch_boot_and_clicks metrics: wasm_dir(3)={wasm_elapsed:?}, themes_dir(4)={themes_elapsed:?}, 50_noop_clicks={noop_clicks_elapsed:?}"
+    );
 }

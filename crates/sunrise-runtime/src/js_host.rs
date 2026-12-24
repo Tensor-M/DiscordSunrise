@@ -39,7 +39,9 @@ use sunrise_abi::{
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
 use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
-use crate::permissions::PermissionBroker;
+use crate::permissions::{
+    PermissionBroker, enforce_caller_scope, sanitize_ui_nodes, sanitize_ui_ops,
+};
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
 use exact_json::to_exact_json;
@@ -468,6 +470,8 @@ impl JsPluginRef {
         arg1: &str,
         arg2: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
+        #[cfg(test)]
+        dispatch_metrics::record_call_dispatcher();
         let Some(_running) = RunningContext::enter(&self.context) else {
             return Ok(None);
         };
@@ -532,6 +536,13 @@ struct LoadedJsPlugin {
     memory_limit: usize,
     timeout_ms: u64,
     plugin_ref_slot: Arc<Mutex<Option<JsPluginRef>>>,
+    /// Probed once after `__sunrise_start_plugin` completes during load/reload.
+    /// Plugins that need to register handlers dynamically after `start()` returns
+    /// must use `ctx.gateway.on`, `ctx.rest.onRequest`, or `ctx.rest.onResponse`
+    /// rather than attaching methods onto `globalThis.__sunrise_plugin` later.
+    has_gateway_hook: bool,
+    has_rest_request_hook: bool,
+    has_rest_response_hook: bool,
     last_error: Option<String>,
     reload_count: u64,
 }
@@ -847,28 +858,38 @@ export const jsxDEV = jsx;
                 .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
                 .filter_map(|(id, p)| {
                     let listeners = p.host_state.list_gateway_listeners(&event.name);
-                    let subscribed = p.manifest.subscribed_events.is_empty()
-                        || p.manifest
-                            .subscribed_events
-                            .iter()
-                            .any(|e| e == "*" || e.eq_ignore_ascii_case(&event.name));
-                    if listeners.is_empty() && !subscribed {
+                    let has_matching_hook = p.has_gateway_hook
+                        && (p.manifest.subscribed_events.is_empty()
+                            || p.manifest
+                                .subscribed_events
+                                .iter()
+                                .any(|e| e == "*" || e.eq_ignore_ascii_case(&event.name)));
+                    if listeners.is_empty() && !has_matching_hook {
                         return None;
                     }
                     Some((id.clone(), p.as_ref_handle(), listeners, p.broker.clone()))
                 })
                 .collect()
         };
+        if targets.is_empty() {
+            return Ok(GatewayInterceptOutcome::Pass);
+        }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut current = event.clone();
-        let mut mutated = false;
+        let mut mutated_event: Option<GatewayEvent> = None;
+        let mut cached_event_json: Option<String> = None;
         for (plugin_id, handle, listeners, broker) in targets {
-            let event_json = serde_json::to_string(&current)?;
             if !listeners.is_empty() {
                 for id in listeners {
                     let id_str = id.to_string();
-                    let outcome_opt = match handle.call_dispatcher("gateway_listener", &id_str, Some(&event_json)) {
+                    let event_json = match cached_event_json.as_deref() {
+                        Some(json) => json,
+                        None => {
+                            let current = mutated_event.as_ref().unwrap_or(event);
+                            cached_event_json.insert(serialize_dispatch_payload(current)?)
+                        }
+                    };
+                    let outcome_opt = match handle.call_dispatcher("gateway_listener", &id_str, Some(event_json)) {
                         Ok(opt) => opt,
                         Err(err) => {
                             let msg = err.to_string();
@@ -889,15 +910,27 @@ export const jsxDEV = jsx;
                             }
                             GatewayInterceptOutcome::MutateJson(next_json) => {
                                 if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                    let current = mutated_event.get_or_insert_with(|| {
+                                        #[cfg(test)]
+                                        dispatch_metrics::record_gateway_clone();
+                                        event.clone()
+                                    });
                                     current.payload_json = next_json;
-                                    mutated = true;
+                                    cached_event_json = None;
                                 }
                             }
                         }
                     }
                 }
             } else {
-                let outcome_opt = match handle.call_dispatcher("gateway_hook", &event_json, None) {
+                let event_json = match cached_event_json.as_deref() {
+                    Some(json) => json,
+                    None => {
+                        let current = mutated_event.as_ref().unwrap_or(event);
+                        cached_event_json.insert(serialize_dispatch_payload(current)?)
+                    }
+                };
+                let outcome_opt = match handle.call_dispatcher("gateway_hook", event_json, None) {
                     Ok(opt) => opt,
                     Err(err) => {
                         let msg = err.to_string();
@@ -918,15 +951,20 @@ export const jsxDEV = jsx;
                         }
                         GatewayInterceptOutcome::MutateJson(next_json) => {
                             if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                let current = mutated_event.get_or_insert_with(|| {
+                                    #[cfg(test)]
+                                    dispatch_metrics::record_gateway_clone();
+                                    event.clone()
+                                });
                                 current.payload_json = next_json;
-                                mutated = true;
+                                cached_event_json = None;
                             }
                         }
                     }
                 }
             }
         }
-        if mutated {
+        if let Some(current) = mutated_event {
             Ok(GatewayInterceptOutcome::MutateJson(current.payload_json))
         } else {
             Ok(GatewayInterceptOutcome::Pass)
@@ -955,22 +993,35 @@ export const jsxDEV = jsx;
         if sunrise_abi::is_sensitive_rest_path(&req.path) {
             return Ok(Some(req.clone()));
         }
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
             plugins
                 .iter()
                 .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
-                .map(|(id, p)| (id.clone(), p.as_ref_handle(), p.host_state.rest_req_listeners.lock().clone()))
+                .filter_map(|(id, p)| {
+                    let listeners = p.host_state.rest_req_listeners.lock().clone();
+                    if listeners.is_empty() && !p.has_rest_request_hook {
+                        return None;
+                    }
+                    Some((id.clone(), p.as_ref_handle(), listeners, p.has_rest_request_hook))
+                })
                 .collect()
         };
+        if targets.is_empty() {
+            return Ok(Some(req.clone().scrubbed()));
+        }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut current = req.clone().scrubbed();
-        for (plugin_id, handle, listeners) in targets {
-            let req_json = serde_json::to_string(&current)?;
+        let mut cached_req_json: Option<String> = None;
+        for (plugin_id, handle, listeners, has_hook) in targets {
             for id in listeners {
                 let id_str = id.to_string();
-                let res = match handle.call_dispatcher("rest_request", &id_str, Some(&req_json)) {
+                let req_json = match cached_req_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
+                };
+                let res = match handle.call_dispatcher("rest_request", &id_str, Some(req_json)) {
                     Ok(opt) => opt,
                     Err(err) => {
                         let msg = err.to_string();
@@ -988,28 +1039,35 @@ export const jsxDEV = jsx;
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
                         self.change_request(&plugin_id, &mut current, next);
+                        cached_req_json = None;
                     }
                 }
             }
-            let req_json = serde_json::to_string(&current)?;
-            let hook_res = match handle.call_dispatcher("rest_request_hook", &req_json, None) {
-                Ok(opt) => opt,
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.bridge.log_plugin(&plugin_id, "error", &msg);
-                    if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                        p.last_error = Some(msg);
+            if has_hook {
+                let req_json = match cached_req_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
+                };
+                let hook_res = match handle.call_dispatcher("rest_request_hook", req_json, None) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            if let Some(raw) = hook_res {
-                let trimmed = raw.trim();
-                if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
-                    return Ok(None);
-                }
-                if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                    self.change_request(&plugin_id, &mut current, next);
+                };
+                if let Some(raw) = hook_res {
+                    let trimmed = raw.trim();
+                    if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
+                        return Ok(None);
+                    }
+                    if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
+                        self.change_request(&plugin_id, &mut current, next);
+                        cached_req_json = None;
+                    }
                 }
             }
         }
@@ -1024,21 +1082,38 @@ export const jsxDEV = jsx;
         if sunrise_abi::is_sensitive_rest_path(&req.path) {
             return Ok(resp.clone());
         }
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
             plugins
                 .iter()
                 .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
-                .map(|(id, p)| (id.clone(), p.as_ref_handle(), p.host_state.rest_resp_listeners.lock().clone()))
+                .filter_map(|(id, p)| {
+                    let listeners = p.host_state.rest_resp_listeners.lock().clone();
+                    if listeners.is_empty() && !p.has_rest_response_hook {
+                        return None;
+                    }
+                    Some((id.clone(), p.as_ref_handle(), listeners, p.has_rest_response_hook))
+                })
                 .collect()
         };
+        if targets.is_empty() {
+            return Ok(resp.clone().scrubbed());
+        }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let req_json = serde_json::to_string(&req.clone().scrubbed())?;
         let mut current = resp.clone().scrubbed();
-        for (plugin_id, handle, listeners) in targets {
-            let resp_json = serde_json::to_string(&current)?;
+        let mut cached_req_json: Option<String> = None;
+        let mut cached_resp_json: Option<String> = None;
+        for (plugin_id, handle, listeners, has_hook) in targets {
             for id in listeners {
+                let req_json = match cached_req_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
+                };
+                let resp_json = match cached_resp_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
+                };
                 let payload = serde_json::json!({
                     "id": id,
                     "req": req_json,
@@ -1059,24 +1134,35 @@ export const jsxDEV = jsx;
                 if let Some(raw) = res {
                     if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
                         current = next.scrubbed();
+                        cached_resp_json = None;
                     }
                 }
             }
-            let resp_json = serde_json::to_string(&current)?;
-            let hook_res = match handle.call_dispatcher("rest_response_hook", &req_json, Some(&resp_json)) {
-                Ok(opt) => opt,
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.bridge.log_plugin(&plugin_id, "error", &msg);
-                    if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                        p.last_error = Some(msg);
+            if has_hook {
+                let req_json = match cached_req_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
+                };
+                let resp_json = match cached_resp_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
+                };
+                let hook_res = match handle.call_dispatcher("rest_response_hook", req_json, Some(resp_json)) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            if let Some(raw) = hook_res {
-                if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
-                    current = next.scrubbed();
+                };
+                if let Some(raw) = hook_res {
+                    if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
+                        current = next.scrubbed();
+                        cached_resp_json = None;
+                    }
                 }
             }
         }
@@ -1198,7 +1284,8 @@ export const jsxDEV = jsx;
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
-        context.with(|ctx| -> Result<(), RuntimeError> {
+        let (has_gateway_hook, has_rest_request_hook, has_rest_response_hook) =
+            context.with(|ctx| -> Result<(bool, bool, bool), RuntimeError> {
             let _deadline = watchdog.arm(timeout_ms);
             install_host_globals(&ctx, host_state.clone())?;
             install_bootstrap_js(&ctx, &watchdog, memory_limit, timeout_ms)?;
@@ -1247,7 +1334,29 @@ export const jsxDEV = jsx;
                 .call::<_, ()>(())
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &watchdog, memory_limit, timeout_ms))?;
             promises::run_jobs(&ctx, &watchdog);
-            Ok(())
+
+            // Probe static plugin hooks once after start() completes. Dynamic handler
+            // registration after start() must use ctx.gateway.on / ctx.rest.onRequest /
+            // ctx.rest.onResponse.
+            let probe_hook = |plugin_obj: &Object<'_>, name: &str| -> bool {
+                plugin_obj
+                    .get::<_, Value>(name)
+                    .map(|val| val.is_function())
+                    .unwrap_or(false)
+            };
+            let hooks = globals
+                .get::<_, Value>("__sunrise_plugin")
+                .ok()
+                .and_then(|val| val.into_object())
+                .map(|plugin_obj| {
+                    (
+                        probe_hook(&plugin_obj, "onGatewayEvent"),
+                        probe_hook(&plugin_obj, "onRestRequest"),
+                        probe_hook(&plugin_obj, "onRestResponse"),
+                    )
+                })
+                .unwrap_or((false, false, false));
+            Ok(hooks)
         })?;
 
         Ok(LoadedJsPlugin {
@@ -1260,10 +1369,19 @@ export const jsxDEV = jsx;
             memory_limit,
             timeout_ms: self.config.watchdog_timeout_ms,
             plugin_ref_slot: Arc::new(Mutex::new(None)),
+            has_gateway_hook,
+            has_rest_request_hook,
+            has_rest_response_hook,
             last_error: None,
             reload_count: 0,
         })
     }
+}
+
+fn serialize_dispatch_payload<T: serde::Serialize>(val: &T) -> Result<String, RuntimeError> {
+    #[cfg(test)]
+    dispatch_metrics::record_serialize();
+    Ok(serde_json::to_string(val)?)
 }
 
 fn looks_like_esm(source: &str) -> bool {
@@ -2156,7 +2274,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<Option<String>> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 Ok(st.bridge.get_meta(eff_scope, sf, &key))
             },
         )
@@ -2171,7 +2290,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String, value_json: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .set_meta(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2190,7 +2310,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .remove_meta(eff_scope, sf, &key)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2209,7 +2330,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String| -> rquickjs::Result<String> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 serde_json::to_string(&st.bridge.snapshot_meta(eff_scope, sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             },
@@ -2221,13 +2343,16 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
     let st = state;
     meta.set(
         "clear",
-        Function::new(ctx.clone(), move |scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
-            let eff_scope = opt_null_string(scope)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| st.plugin_id.clone());
-            st.slots.meta_store().clear_scope(&eff_scope);
-            Ok(())
-        })
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+                let requested = opt_null_string(scope)?;
+                let eff_scope = enforce_caller_scope(&st.plugin_id, requested.as_deref())
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.slots.meta_store().clear_scope(eff_scope);
+                Ok(())
+            },
+        )
         .map_err(make_err)?,
     )
     .map_err(make_err)?;
@@ -2256,8 +2381,9 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                         .require(PluginPermission::UI_SLOTS, "slots.mount")
                         .map_err(|e| throw_js(&ctx, e))?;
                     let sf = parse_snowflake(&target_id).map_err(|e| throw_js(&ctx, e))?;
-                    let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                    let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
+                    sanitize_ui_nodes(&mut nodes, &st.plugin_id);
                     let root = nodes.first().map(|n| n.id);
                     let intrinsic_size: IntrinsicSize = match opt_null_string(intrinsic_json)? {
                         Some(raw) if !raw.trim().is_empty() && raw.trim() != "null" => {
@@ -2304,9 +2430,7 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut template: TemplateDef = serde_json::from_str(&template_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if template.plugin_id.is_empty() {
-                    template.plugin_id = st.plugin_id.clone();
-                }
+                template.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().templates.push(template);
                     Ok(())
@@ -2333,9 +2457,8 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut batch: SlotCommitBatch = serde_json::from_str(&batch_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if batch.plugin_id.is_empty() {
-                    batch.plugin_id = st.plugin_id.clone();
-                }
+                batch.plugin_id = st.plugin_id.clone();
+                sanitize_ui_ops(&mut batch.ops, &st.plugin_id);
                 if st.is_staging() {
                     st.pending.lock().slot_batches.push(batch);
                     Ok(())
@@ -2445,18 +2568,20 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.add")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     let layer_order = parse_layer_order(opt_null_u8(layer));
                     if st.is_staging() {
-                        st.pending.lock().stylesheets.push((style_id, css, layer_order));
+                        st.pending.lock().stylesheets.push((scoped_id, css, layer_order));
                         Ok(())
                     } else {
-                        let sheet = build_basic_stylesheet(&style_id, &css, layer_order);
+                        let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
                         st.bridge
                             .upsert_stylesheet(sheet)
                             .map_err(|e| throw_js(&ctx, e.into()))?;
                         let mut reg = st.registered_styles.lock();
-                        if !reg.contains(&style_id) {
-                            reg.push(style_id);
+                        if !reg.contains(&scoped_id) {
+                            reg.push(scoped_id);
                         }
                         Ok(())
                     }
@@ -2474,14 +2599,16 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                 st.broker
                     .require(PluginPermission::STYLESHEETS, "styles.remove")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                    .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().removed_stylesheets.push(style_id);
+                    st.pending.lock().removed_stylesheets.push(scoped_id);
                     Ok(())
                 } else {
                     st.bridge
-                        .remove_stylesheet(&style_id)
+                        .remove_stylesheet(&scoped_id)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    st.registered_styles.lock().retain(|s| s != &style_id);
+                    st.registered_styles.lock().retain(|s| s != &scoped_id);
                     Ok(())
                 }
             })
@@ -2499,12 +2626,14 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.setEnabled")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     if st.is_staging() {
-                        st.pending.lock().toggled_stylesheets.push((style_id, enabled));
+                        st.pending.lock().toggled_stylesheets.push((scoped_id, enabled));
                         Ok(())
                     } else {
                         st.bridge
-                            .set_stylesheet_enabled(&style_id, enabled)
+                            .set_stylesheet_enabled(&scoped_id, enabled)
                             .map_err(|e| throw_js(&ctx, e.into()))
                     }
                 },
@@ -2683,9 +2812,7 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                         .map_err(|e| throw_js(&ctx, e))?;
                     let mut cmd: CommandDef = serde_json::from_str(&cmd_json)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    if cmd.plugin_id.is_empty() {
-                        cmd.plugin_id = st.plugin_id.clone();
-                    }
+                    cmd.plugin_id = st.plugin_id.clone();
                     let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
                     let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
                     map.set(key, cb)?;
@@ -2740,9 +2867,7 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut kb: KeybindDef = serde_json::from_str(&kb_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if kb.plugin_id.is_empty() {
-                    kb.plugin_id = st.plugin_id.clone();
-                }
+                kb.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().keybinds.push(kb);
                     Ok(())
@@ -2865,8 +2990,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                         RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
                     )
                 })?;
-                let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
+                sanitize_ui_nodes(&mut nodes, &st.plugin_id);
                 let root = nodes.last().map(|n| n.id);
                 let action = match mode {
                     0 => GuiMutationAction::Prepend { root, nodes },
@@ -3053,9 +3179,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ChatbarButtonSpec = serde_json::from_str(&button_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().chatbar_buttons.push(spec);
                 Ok(())
@@ -3098,9 +3222,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ContextMenuItemSpec = serde_json::from_str(&item_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().context_menu_items.push(spec);
                 Ok(())
@@ -3123,9 +3245,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: PluginSettingsSectionSpec = serde_json::from_str(&section_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
+            sanitize_ui_nodes(&mut spec.nodes, &st.plugin_id);
             if st.is_staging() {
                 st.pending.lock().settings_sections.push(spec);
                 Ok(())
@@ -3198,9 +3319,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ModalSpec = serde_json::from_str(&modal_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
+            sanitize_ui_nodes(&mut spec.body_nodes, &st.plugin_id);
+            sanitize_ui_nodes(&mut spec.footer_nodes, &st.plugin_id);
             if st.is_staging() {
                 st.pending.lock().opened_modals.push(spec);
                 Ok(())
@@ -3278,9 +3399,7 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().endpoint_rules.push(spec);
                 Ok(())
@@ -3335,4 +3454,448 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     .map_err(make_err)?;
 
     Ok(net)
+}
+
+#[cfg(test)]
+mod dispatch_metrics {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALL_DISPATCHER_COUNT: Cell<usize> = const { Cell::new(0) };
+        static SERIALIZE_COUNT: Cell<usize> = const { Cell::new(0) };
+        static GATEWAY_CLONE_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        CALL_DISPATCHER_COUNT.set(0);
+        SERIALIZE_COUNT.set(0);
+        GATEWAY_CLONE_COUNT.set(0);
+    }
+
+    pub(super) fn record_call_dispatcher() {
+        CALL_DISPATCHER_COUNT.set(CALL_DISPATCHER_COUNT.get() + 1);
+    }
+
+    pub(super) fn record_serialize() {
+        SERIALIZE_COUNT.set(SERIALIZE_COUNT.get() + 1);
+    }
+
+    pub(super) fn record_gateway_clone() {
+        GATEWAY_CLONE_COUNT.set(GATEWAY_CLONE_COUNT.get() + 1);
+    }
+
+    pub(super) fn snapshot() -> (usize, usize, usize) {
+        (
+            CALL_DISPATCHER_COUNT.get(),
+            SERIALIZE_COUNT.get(),
+            GATEWAY_CLONE_COUNT.get(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use sunrise_abi::{
+        BridgeError, CompiledStylesheet, SlotStatus,
+    };
+
+    #[derive(Default)]
+    struct DummyBridge;
+
+    impl sunrise_abi::ShadowStoreReader for DummyBridge {
+        fn get_user(&self, _: Snowflake) -> Option<sunrise_abi::UserRecord> { None }
+        fn get_guild(&self, _: Snowflake) -> Option<sunrise_abi::GuildRecord> { None }
+        fn get_channel(&self, _: Snowflake) -> Option<sunrise_abi::ChannelRecord> { None }
+        fn get_member(&self, _: Snowflake, _: Snowflake) -> Option<sunrise_abi::MemberRecord> { None }
+        fn get_message(&self, _: Snowflake) -> Option<sunrise_abi::MessageRecord> { None }
+        fn get_voice_state(&self, _: Snowflake) -> Option<sunrise_abi::VoiceStateRecord> { None }
+        fn get_presence(&self, _: Snowflake) -> Option<sunrise_abi::PresenceRecord> { None }
+        fn get_relationships(&self) -> Vec<sunrise_abi::RelationshipRecord> { Vec::new() }
+        fn is_message_deleted(&self, _: Snowflake) -> bool { false }
+        fn get_message_edits(&self, _: Snowflake) -> Vec<sunrise_abi::MessageEdit> { Vec::new() }
+        fn current_user_id(&self) -> Option<Snowflake> { Some(42) }
+        fn get_read_state(&self, _: Snowflake) -> Option<sunrise_abi::ReadStateRecord> { None }
+        fn get_typing(&self, _: Snowflake) -> Vec<sunrise_abi::TypingRecord> { Vec::new() }
+    }
+
+    impl sunrise_abi::MetaStore for DummyBridge {
+        fn get_meta(&self, _: &str, _: Snowflake, _: &str) -> Option<String> { None }
+        fn set_meta(&self, _: &str, _: Snowflake, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_meta(&self, _: &str, _: Snowflake, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn snapshot_meta(&self, _: &str, _: Snowflake) -> BTreeMap<String, String> { BTreeMap::new() }
+    }
+
+    impl sunrise_abi::SlotCommitSink for DummyBridge {
+        fn commit_slot_batch(&self, _: SlotCommitBatch) -> Result<(), BridgeError> { Ok(()) }
+        fn mount_template(&self, _: TemplateDef) -> Result<(), BridgeError> { Ok(()) }
+        fn unmount_plugin_slots(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn unmount_slot_target(&self, _: &str, _: &str, _: Option<Snowflake>) -> Result<(), BridgeError> { Ok(()) }
+        fn slot_status(&self, _: &str) -> SlotStatus { SlotStatus::ActiveNative }
+        fn upsert_gui_mutation(&self, _: GuiMutationRule) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_gui_mutation(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_gui_mutations(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn register_svg_asset(&self, _: &str, _: &str, _: Vec<u8>) -> Result<(), BridgeError> { Ok(()) }
+        fn unregister_plugin_svg_assets(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn upsert_chatbar_button(&self, _: ChatbarButtonSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_chatbar_button(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_chatbar_buttons(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn upsert_title_bar_button(&self, _: sunrise_abi::ui::TitleBarButtonSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_title_bar_button(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_title_bar_buttons(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn add_context_menu_item(&self, _: ContextMenuItemSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_context_menu_items(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn register_settings_section(&self, _: PluginSettingsSectionSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_settings_sections(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn register_settings_schema(&self, _: &str, _: Vec<PluginSettingDef>) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_settings_schema(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn open_modal(&self, _: ModalSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn close_modal(&self, _: &str, _: Option<&str>) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_modals(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn upsert_endpoint_rule(&self, _: EndpointRuleSpec) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_endpoint_rule(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn clear_plugin_endpoint_rules(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+    }
+
+    impl sunrise_abi::StylesheetRegistry for DummyBridge {
+        fn upsert_stylesheet(&self, _: CompiledStylesheet) -> Result<(), BridgeError> { Ok(()) }
+        fn remove_stylesheet(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn set_stylesheet_enabled(&self, _: &str, _: bool) -> Result<(), BridgeError> { Ok(()) }
+        fn list_stylesheet_ids(&self) -> Vec<String> { Vec::new() }
+    }
+
+    impl sunrise_abi::StorageProvider for DummyBridge {
+        fn kv_get(&self, _: &str, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn kv_set(&self, _: &str, _: &str, _: &str, _: Option<u64>) -> Result<(), BridgeError> { Ok(()) }
+        fn kv_delete(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn kv_list_keys(&self, _: &str, _: &str) -> Result<Vec<String>, BridgeError> { Ok(Vec::new()) }
+        fn kv_bytes_used(&self, _: &str) -> Result<u64, BridgeError> { Ok(0) }
+        fn config_get(&self, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn config_set(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn secret_get(&self, _: &str, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn secret_set(&self, _: &str, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn secret_delete(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+    }
+
+    impl sunrise_abi::RestDispatcher for DummyBridge {
+        fn dispatch_rest(&self, _: &str, _: RestRequest) -> Result<RestResponse, BridgeError> {
+            Ok(RestResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: String::new(),
+            })
+        }
+    }
+
+    impl sunrise_abi::ActionKeybindRegistry for DummyBridge {
+        fn register_keybind(&self, _: KeybindDef) -> Result<(), BridgeError> { Ok(()) }
+        fn unregister_plugin_keybinds(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn register_command(&self, _: CommandDef) -> Result<(), BridgeError> { Ok(()) }
+        fn unregister_plugin_commands(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn list_commands(&self) -> Vec<CommandDef> { Vec::new() }
+    }
+
+    impl sunrise_abi::MessageBox for DummyBridge {
+        fn move_reply(&self, _: ReplyMove) -> Result<(), BridgeError> { Ok(()) }
+    }
+
+    impl sunrise_abi::AccountActions for DummyBridge {
+        fn run_account_action(&self, _: sunrise_abi::AccountAction) -> Result<(), BridgeError> { Ok(()) }
+        fn shows_activity(&self) -> Option<bool> { None }
+        fn mark_all_read(&self, _: sunrise_abi::MarkAllRead) -> Result<(), BridgeError> { Ok(()) }
+    }
+
+    impl sunrise_abi::RowDecorator for DummyBridge {}
+    impl sunrise_abi::PresenceFeed for DummyBridge {}
+    impl sunrise_abi::LoadedMessages for DummyBridge {
+        fn loaded_messages(&self, _: Option<Snowflake>) -> Result<Vec<Arc<str>>, BridgeError> { Ok(Vec::new()) }
+        fn loaded_message(&self, _: Snowflake) -> Option<Arc<str>> { None }
+        fn keep_message(&self, _: &str, _: Snowflake) -> bool { false }
+        fn forget_messages(&self, _: &str, _: Option<Snowflake>) {}
+    }
+    impl sunrise_abi::MediaControl for DummyBridge {
+        fn watch_media(&self, _: sunrise_abi::MediaApp, _: &str, _: u32) -> Result<(), BridgeError> { Ok(()) }
+        fn unwatch_media(&self, _: u32) {}
+        fn media_heard(&self, _: u32) {}
+        fn media_state(&self, _: sunrise_abi::MediaApp) -> Option<sunrise_abi::MediaState> { None }
+        fn control_media(&self, _: sunrise_abi::MediaApp, _: sunrise_abi::MediaCommand) -> Result<(), BridgeError> { Ok(()) }
+    }
+    impl sunrise_abi::VoiceVolume for DummyBridge {
+        fn voice_volume(&self, _: sunrise_abi::VoiceSource) -> Result<Option<f32>, BridgeError> { Ok(None) }
+        fn set_voice_volume(&self, _: sunrise_abi::VoiceSource, _: f32) -> Result<(), BridgeError> { Ok(()) }
+        fn raise_volume_limit(&self, _: &str, _: u32, _: sunrise_abi::VolumeLimit) -> Result<u32, BridgeError> { Ok(1) }
+        fn volume_boosts(&self) -> sunrise_abi::VoiceBoosts {
+            sunrise_abi::VoiceBoosts {
+                people: BTreeMap::new(),
+                streams: BTreeMap::new(),
+            }
+        }
+        fn restore_volume_limit(&self, _: u32) {}
+    }
+    impl sunrise_abi::SyntheticGatewayInjector for DummyBridge {
+        fn enqueue_synthetic_dispatch(&self, _: sunrise_abi::SyntheticReplayRequest) -> Result<(), BridgeError> { Ok(()) }
+    }
+    impl sunrise_abi::PluginNotifier for DummyBridge {
+        fn log_plugin(&self, _: &str, _: &str, _: &str) {}
+        fn show_notice(&self, _: NoticeRequest) {}
+    }
+
+    fn make_host() -> JsHost {
+        let bridge: Arc<dyn HostBridge> = Arc::new(DummyBridge);
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(crate::FastMetaStore::new())));
+        let commands = Arc::new(CommandRegistry::new());
+        let (rpc, _) = IpcRpcClient::mock();
+        JsHost::new(JsHostConfig::default(), bridge, slots, commands, Arc::new(rpc), None)
+            .expect("js host init")
+    }
+
+    fn make_manifest(id: &str, permissions: PluginPermission) -> PluginManifest {
+        PluginManifest {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "test".to_owned(),
+            authors: vec!["test".to_owned()],
+            entry: "index.js".to_owned(),
+            builtin: true,
+            is_wasm: false,
+            permissions,
+            subscribed_events: vec!["*".to_owned()],
+        }
+    }
+
+    #[test]
+    fn hook_presence_probed_on_load_and_updated_on_reload() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN
+            | PluginPermission::GATEWAY_MUTATE
+            | PluginPermission::REST_INTERCEPT;
+        let m = make_manifest("probe-plugin", perms);
+        let broker = PermissionBroker::from_manifest(&m);
+
+        // Undefined hook properties (like definePlugin produces) must probe as false.
+        let src_none = r#"
+            export default {
+                onGatewayEvent: undefined,
+                onRestRequest: undefined,
+                onRestResponse: undefined,
+                start() {}
+            };
+        "#;
+        host.load_plugin(m, broker, src_none, "index.js").expect("load");
+        {
+            let plugins = host.plugins.lock();
+            let p = plugins.get("probe-plugin").unwrap();
+            assert!(!p.has_gateway_hook);
+            assert!(!p.has_rest_request_hook);
+            assert!(!p.has_rest_response_hook);
+        }
+
+        // Reload adding all three hooks.
+        let src_all = r#"
+            export default {
+                onGatewayEvent() { return null; },
+                onRestRequest() { return null; },
+                onRestResponse() { return null; },
+                start() {}
+            };
+        "#;
+        host.reload_plugin("probe-plugin", src_all, "index.js").expect("reload add");
+        {
+            let plugins = host.plugins.lock();
+            let p = plugins.get("probe-plugin").unwrap();
+            assert!(p.has_gateway_hook);
+            assert!(p.has_rest_request_hook);
+            assert!(p.has_rest_response_hook);
+        }
+
+        // Reload removing onGatewayEvent and onRestResponse.
+        let src_req_only = r#"
+            export default {
+                onRestRequest() { return null; },
+                start() {}
+            };
+        "#;
+        host.reload_plugin("probe-plugin", src_req_only, "index.js").expect("reload remove");
+        {
+            let plugins = host.plugins.lock();
+            let p = plugins.get("probe-plugin").unwrap();
+            assert!(!p.has_gateway_hook);
+            assert!(p.has_rest_request_hook);
+            assert!(!p.has_rest_response_hook);
+        }
+    }
+
+    #[test]
+    fn dispatch_metrics_zero_work_on_empty_and_lazy_serialize_on_shared_payload() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN
+            | PluginPermission::GATEWAY_MUTATE
+            | PluginPermission::REST_INTERCEPT;
+
+        for i in 0..3 {
+            let id = format!("p{i}");
+            let m = make_manifest(&id, perms);
+            let broker = PermissionBroker::from_manifest(&m);
+            let src = r#"
+                export default {
+                    start(ctx) {
+                        ctx.gateway.on("MESSAGE_CREATE", () => null);
+                        ctx.rest.onRequest(() => null);
+                    }
+                };
+            "#;
+            host.load_plugin(m, broker, src, "index.js").expect("load");
+        }
+
+        // 1. Unmatched gateway event: 0 QuickJS calls, 0 serializations, 0 clones.
+        let unmatched = GatewayEvent {
+            name: "TYPING_START".to_owned(),
+            domain_id: 0,
+            payload_json: r#"{"channel_id":"1"}"#.to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        };
+        dispatch_metrics::reset();
+        let outcome = host.dispatch_gateway_event(&unmatched).expect("unmatched");
+        assert_eq!(outcome, GatewayInterceptOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+
+        // 2. Matched gateway event across 3 non-mutating plugins: 3 JS calls, 1 serialization, 0 clones.
+        let matched = GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: r#"{"content":"hi"}"#.to_owned(),
+            seq: Some(2),
+            synthetic: false,
+        };
+        dispatch_metrics::reset();
+        let outcome = host.dispatch_gateway_event(&matched).expect("matched");
+        assert_eq!(outcome, GatewayInterceptOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (3, 1, 0));
+
+        // 3. REST request across 3 listener-only plugins (no onRestRequest hook):
+        //    3 JS calls (no hook calls!), 1 serialization (not 6!).
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/1/messages".to_owned(),
+            headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+            body: Some(r#"{"content":"hello"}"#.to_owned()),
+        };
+        dispatch_metrics::reset();
+        let out_req = host.dispatch_rest_request(&req).expect("rest req").expect("not cancelled");
+        assert!(!out_req.headers.contains_key("authorization"));
+        assert_eq!(dispatch_metrics::snapshot(), (3, 1, 0));
+
+        // 4. REST response when no plugin has response listeners or onRestResponse:
+        //    0 JS calls, 0 serializations, still scrubs response headers!
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::from([
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("set-cookie".to_owned(), "sid=secret".to_owned()),
+            ]),
+            body: r#"{"ok":true}"#.to_owned(),
+        };
+        dispatch_metrics::reset();
+        let out_resp = host.dispatch_rest_response(&req, &resp).expect("rest resp");
+        assert!(!out_resp.headers.contains_key("set-cookie"));
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+    }
+
+    #[test]
+    fn dispatch_cache_invalidates_only_on_mutation() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN
+            | PluginPermission::GATEWAY_MUTATE
+            | PluginPermission::REST_INTERCEPT;
+
+        // Plugin A mutates gateway event, REST request, and REST response.
+        let ma = make_manifest("a-mutator", perms);
+        let ba = PermissionBroker::from_manifest(&ma);
+        host.load_plugin(
+            ma,
+            ba,
+            r#"
+            export default {
+                onGatewayEvent(ev) {
+                    const p = JSON.parse(ev.payload_json);
+                    p.content = p.content + ":a";
+                    return { MutateJson: JSON.stringify(p) };
+                },
+                onRestRequest(req) {
+                    return { ...req, body: req.body + "?a=1" };
+                },
+                onRestResponse(_req, resp) {
+                    return { ...resp, body: resp.body + ":a" };
+                }
+            };
+            "#,
+            "a.js",
+        )
+        .expect("load a");
+
+        // Plugin B observes the mutated payloads and appends ":b" / "&b=2".
+        let mb = make_manifest("b-observer", perms);
+        let bb = PermissionBroker::from_manifest(&mb);
+        host.load_plugin(
+            mb,
+            bb,
+            r#"
+            export default {
+                onGatewayEvent(ev) {
+                    const p = JSON.parse(ev.payload_json);
+                    p.content = p.content + ":b";
+                    return { MutateJson: JSON.stringify(p) };
+                },
+                onRestRequest(req) {
+                    return { ...req, body: req.body + "&b=2" };
+                },
+                onRestResponse(_req, resp) {
+                    return { ...resp, body: resp.body + ":b" };
+                }
+            };
+            "#,
+            "b.js",
+        )
+        .expect("load b");
+
+        let evt = GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: r#"{"content":"start"}"#.to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        };
+        dispatch_metrics::reset();
+        let gw_out = host.dispatch_gateway_event(&evt).expect("gw");
+        assert_eq!(
+            gw_out,
+            GatewayInterceptOutcome::MutateJson(r#"{"content":"start:a:b"}"#.to_owned())
+        );
+        // 2 JS calls, 2 serializations (initial + after A mutated), 1 clone (on first mutation).
+        assert_eq!(dispatch_metrics::snapshot(), (2, 2, 1));
+
+        let req = RestRequest {
+            method: HttpMethod::Get,
+            path: "/test".to_owned(),
+            headers: BTreeMap::new(),
+            body: Some("/test".to_owned()),
+        };
+        dispatch_metrics::reset();
+        let req_out = host.dispatch_rest_request(&req).expect("req").expect("some");
+        assert_eq!(req_out.body.as_deref(), Some("/test?a=1&b=2"));
+        assert_eq!(dispatch_metrics::snapshot(), (2, 2, 0));
+
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "body".to_owned(),
+        };
+        dispatch_metrics::reset();
+        let resp_out = host.dispatch_rest_response(&req, &resp).expect("resp");
+        assert_eq!(resp_out.body, "body:a:b");
+        // 2 JS calls, 3 serializations (1 for req_json + 1 for initial resp + 1 after A mutated resp).
+        assert_eq!(dispatch_metrics::snapshot(), (2, 3, 0));
+    }
 }

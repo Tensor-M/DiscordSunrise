@@ -1,3 +1,5 @@
+import { parseJsonOrNull } from "../json.ts";
+
 export interface OutgoingMessage {
   content: string;
   readonly channelId: string;
@@ -22,7 +24,8 @@ export function createOutgoing(raw: () => RawOutgoing): OutgoingClient {
   return {
     onSend(handler) {
       const id = raw().onSend((messageJson) => {
-        const message = JSON.parse(messageJson) as OutgoingMessage;
+        const message = parseJsonOrNull<OutgoingMessage>(messageJson);
+        if (!message) return null;
         const toRaw = (answer: OutgoingAnswer): RawOutgoingAnswer =>
           answer === null ? false : answer ? answer.content : null;
         const answer = handler(message);

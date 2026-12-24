@@ -42,7 +42,7 @@ export default definePlugin({
       if (map.size === 0) {
         channelTypers.delete(channelId);
         client.meta.remove(channelId, "typingCount");
-        client.slots.unmount("channel_list.decorator");
+        client.slots.unmount("channel_list.decorator", channelId);
         return;
       }
       const ids = Array.from(map.keys());
@@ -94,6 +94,9 @@ export default definePlugin({
     return () => {
       offTyping();
       offMessage();
+      for (const channelId of channelTypers.keys()) {
+        ctx.meta.remove(channelId, "typingCount");
+      }
       channelTypers.clear();
       ctx.slots.unmount("channel_list.decorator");
     };

@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sunrise_abi::is_sandbox_isolated;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -16,6 +19,16 @@ use crate::storage::{atomic_write_file, validate_segment};
 const SANDBOX_MAGIC: &[u8; 4] = b"SSV1";
 const SANDBOX_KEY_FILE: &str = ".sandbox-vault.key";
 
+pub const MAX_SECRET_KEY_BYTES: usize = 256;
+pub const DEFAULT_MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_SECRETS_PER_NAMESPACE: usize = 128;
+pub const DEFAULT_MAX_NAMESPACE_SECRET_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct NamespaceQuotaIndex {
+    entries: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultBackend {
     Dpapi,
@@ -26,6 +39,10 @@ pub struct PlatformSecretVault {
     root_dir: PathBuf,
     backend: VaultBackend,
     sandbox_key: Option<[u8; 32]>,
+    max_secret_value_bytes: usize,
+    max_secrets_per_namespace: usize,
+    max_namespace_bytes: u64,
+    quota_lock: Mutex<()>,
 }
 
 impl PlatformSecretVault {
@@ -44,6 +61,10 @@ impl PlatformSecretVault {
             root_dir,
             backend: VaultBackend::Dpapi,
             sandbox_key: None,
+            max_secret_value_bytes: DEFAULT_MAX_SECRET_VALUE_BYTES,
+            max_secrets_per_namespace: DEFAULT_MAX_SECRETS_PER_NAMESPACE,
+            max_namespace_bytes: DEFAULT_MAX_NAMESPACE_SECRET_BYTES,
+            quota_lock: Mutex::new(()),
         })
     }
 
@@ -69,7 +90,23 @@ impl PlatformSecretVault {
             root_dir,
             backend: VaultBackend::SandboxFile,
             sandbox_key: Some(key),
+            max_secret_value_bytes: DEFAULT_MAX_SECRET_VALUE_BYTES,
+            max_secrets_per_namespace: DEFAULT_MAX_SECRETS_PER_NAMESPACE,
+            max_namespace_bytes: DEFAULT_MAX_NAMESPACE_SECRET_BYTES,
+            quota_lock: Mutex::new(()),
         })
+    }
+
+    pub fn with_quotas(
+        mut self,
+        max_secret_value_bytes: usize,
+        max_secrets_per_namespace: usize,
+        max_namespace_bytes: u64,
+    ) -> Self {
+        self.max_secret_value_bytes = max_secret_value_bytes;
+        self.max_secrets_per_namespace = max_secrets_per_namespace;
+        self.max_namespace_bytes = max_namespace_bytes;
+        self
     }
 
     pub fn backend(&self) -> VaultBackend {
@@ -80,9 +117,9 @@ impl PlatformSecretVault {
         &self.root_dir
     }
 
-    pub fn entry_path(&self, namespace: &str, key: &str) -> Result<PathBuf, DataError> {
+    fn entry_file_name(&self, namespace: &str, key: &str) -> Result<String, DataError> {
         validate_segment("namespace", namespace)?;
-        if key.is_empty() || key.contains('\0') {
+        if key.is_empty() || key.contains('\0') || key.len() > MAX_SECRET_KEY_BYTES {
             return Err(DataError::InvalidArgument(format!("invalid secret key: {key}")));
         }
         let mut hasher = Sha256::new();
@@ -94,7 +131,41 @@ impl PlatformSecretVault {
             VaultBackend::Dpapi => "dpapi",
             VaultBackend::SandboxFile => "ssv",
         };
-        Ok(self.root_dir.join(format!("{name}.{ext}")))
+        Ok(format!("{name}.{ext}"))
+    }
+
+    pub fn entry_path(&self, namespace: &str, key: &str) -> Result<PathBuf, DataError> {
+        Ok(self.root_dir.join(self.entry_file_name(namespace, key)?))
+    }
+
+    fn namespace_index_path(&self, namespace: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(namespace.as_bytes());
+        let name = hex::encode(hasher.finalize());
+        self.root_dir.join(format!(".ns-{name}.json"))
+    }
+
+    fn load_namespace_index(&self, namespace: &str) -> Result<NamespaceQuotaIndex, DataError> {
+        let index_path = self.namespace_index_path(namespace);
+        if !index_path.exists() {
+            return Ok(NamespaceQuotaIndex::default());
+        }
+        let raw = fs::read(&index_path)?;
+        let mut index: NamespaceQuotaIndex = serde_json::from_slice(&raw).unwrap_or_default();
+        index
+            .entries
+            .retain(|file_name, _| self.root_dir.join(file_name).exists());
+        Ok(index)
+    }
+
+    fn save_namespace_index(
+        &self,
+        namespace: &str,
+        index: &NamespaceQuotaIndex,
+    ) -> Result<(), DataError> {
+        let index_path = self.namespace_index_path(namespace);
+        let bytes = serde_json::to_vec(index)?;
+        atomic_write_file(&index_path, &bytes)
     }
 
     fn aad_bytes(namespace: &str, key: &str) -> Vec<u8> {
@@ -107,7 +178,15 @@ impl PlatformSecretVault {
     }
 
     pub fn set(&self, namespace: &str, key: &str, value: &str) -> Result<(), DataError> {
-        let path = self.entry_path(namespace, key)?;
+        let entry_name = self.entry_file_name(namespace, key)?;
+        if value.len() > self.max_secret_value_bytes {
+            return Err(DataError::QuotaExceeded(format!(
+                "secret value for {namespace}: {} > {} bytes",
+                value.len(),
+                self.max_secret_value_bytes
+            )));
+        }
+        let path = self.root_dir.join(&entry_name);
         let aad = Self::aad_bytes(namespace, key);
         let blob = match self.backend {
             VaultBackend::Dpapi => dpapi_protect(value.as_bytes(), &aad)?,
@@ -119,7 +198,40 @@ impl PlatformSecretVault {
                 sandbox_encrypt(master, &aad, value.as_bytes())?
             }
         };
-        atomic_write_file(&path, &blob)
+
+        let _guard = self.quota_lock.lock();
+        let mut index = self.load_namespace_index(namespace)?;
+        let prev_bytes = index.entries.get(&entry_name).copied().unwrap_or(0);
+        let is_existing = index.entries.contains_key(&entry_name);
+        let projected_count = if is_existing {
+            index.entries.len()
+        } else {
+            index.entries.len().saturating_add(1)
+        };
+        if projected_count > self.max_secrets_per_namespace {
+            return Err(DataError::QuotaExceeded(format!(
+                "secret count for {namespace}: {projected_count} > {} entries",
+                self.max_secrets_per_namespace
+            )));
+        }
+        let current_bytes = index
+            .entries
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let projected_bytes = current_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(blob.len() as u64);
+        if projected_bytes > self.max_namespace_bytes {
+            return Err(DataError::QuotaExceeded(format!(
+                "secret storage for {namespace}: {projected_bytes} > {} bytes",
+                self.max_namespace_bytes
+            )));
+        }
+
+        atomic_write_file(&path, &blob)?;
+        index.entries.insert(entry_name, blob.len() as u64);
+        self.save_namespace_index(namespace, &index)
     }
 
     pub fn get(&self, namespace: &str, key: &str) -> Result<Option<String>, DataError> {
@@ -145,9 +257,20 @@ impl PlatformSecretVault {
     }
 
     pub fn delete(&self, namespace: &str, key: &str) -> Result<(), DataError> {
-        let path = self.entry_path(namespace, key)?;
-        if path.exists() {
-            fs::remove_file(path)?;
+        let entry_name = self.entry_file_name(namespace, key)?;
+        let path = self.root_dir.join(&entry_name);
+        let _guard = self.quota_lock.lock();
+        let existed = path.exists();
+        if existed {
+            fs::remove_file(&path)?;
+        }
+        let index_path = self.namespace_index_path(namespace);
+        if index_path.exists() {
+            let mut index = self.load_namespace_index(namespace)?;
+            let removed = index.entries.remove(&entry_name).is_some();
+            if existed || removed {
+                self.save_namespace_index(namespace, &index)?;
+            }
         }
         Ok(())
     }

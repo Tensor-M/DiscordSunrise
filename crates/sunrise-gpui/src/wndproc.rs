@@ -21,12 +21,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowThreadProcessId, HHOOK, IsIconic,
-    KillTimer, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE, PostMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDPROC,
+    CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HHOOK, IsIconic, KillTimer, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE, PostMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE,
+    WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDPROC,
 };
 use windows::core::PCWSTR;
 
@@ -52,6 +53,8 @@ use crate::picker::read_text_from_windows_clipboard;
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static SUBCLASSED_UI_TID: AtomicU32 = AtomicU32::new(0);
+static WNDPROC_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+static PASSTHROUGH_HWND: AtomicIsize = AtomicIsize::new(0);
 static CACHED_DPI_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 static LAST_REAL_MOUSE_LPARAM: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_LEAVE_TRACKED: AtomicBool = AtomicBool::new(false);
@@ -1221,6 +1224,47 @@ fn current_module_hinstance() -> HINSTANCE {
     }
 }
 
+fn install_wndproc_subclass_with(
+    hwnd: HWND,
+    get_wndproc: impl FnOnce(HWND) -> isize,
+    set_wndproc: impl FnOnce(HWND, isize) -> isize,
+) -> Result<(), GpuiError> {
+    let hwnd_raw = hwnd.0 as isize;
+    let our_proc = sunrise_wndproc as *const c_void as isize;
+
+    if WNDPROC_PASSTHROUGH.load(Ordering::Acquire)
+        && PASSTHROUGH_HWND.load(Ordering::Acquire) == hwnd_raw
+        && ORIG_WNDPROC.load(Ordering::Acquire) != 0
+    {
+        WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+        PASSTHROUGH_HWND.store(0, Ordering::Release);
+        return Ok(());
+    }
+
+    let current_proc = get_wndproc(hwnd);
+    if current_proc == our_proc && ORIG_WNDPROC.load(Ordering::Acquire) != 0 {
+        WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+        PASSTHROUGH_HWND.store(0, Ordering::Release);
+        return Ok(());
+    }
+
+    WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+    PASSTHROUGH_HWND.store(0, Ordering::Release);
+    ORIG_WNDPROC.store(current_proc, Ordering::Release);
+
+    let prev = set_wndproc(hwnd, our_proc);
+    if prev == 0 {
+        ORIG_WNDPROC.store(0, Ordering::Release);
+        return Err(GpuiError::WindowSubclass(
+            "SetWindowLongPtrW returned 0".to_owned(),
+        ));
+    }
+    if prev != current_proc && prev != our_proc {
+        ORIG_WNDPROC.store(prev, Ordering::Release);
+    }
+    Ok(())
+}
+
 pub fn subclass_phoenix_window(hwnd: HWND) -> Result<(), GpuiError> {
     if hwnd.0.is_null() {
         return Err(GpuiError::WindowSubclass("null hwnd".to_owned()));
@@ -1228,15 +1272,11 @@ pub fn subclass_phoenix_window(hwnd: HWND) -> Result<(), GpuiError> {
     if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd.0 as isize {
         return Ok(());
     }
-    let prev = unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, sunrise_wndproc as *const c_void as isize)
-    };
-    if prev == 0 {
-        return Err(GpuiError::WindowSubclass(
-            "SetWindowLongPtrW returned 0".to_owned(),
-        ));
-    }
-    ORIG_WNDPROC.store(prev, Ordering::Release);
+    install_wndproc_subclass_with(
+        hwnd,
+        |h| unsafe { GetWindowLongPtrW(h, GWLP_WNDPROC) },
+        |h, proc_ptr| unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, proc_ptr) },
+    )?;
     SUBCLASSED_HWND.store(hwnd.0 as isize, Ordering::Release);
     let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
     SUBCLASSED_UI_TID.store(tid, Ordering::Release);
@@ -1271,7 +1311,6 @@ pub fn unsubclass_phoenix_window() {
         let _ = unsafe { UnhookWindowsHookEx(HHOOK(hook_raw as *mut c_void)) };
     }
     let hwnd_raw = SUBCLASSED_HWND.swap(0, Ordering::AcqRel);
-    let orig = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
     SUBCLASSED_UI_TID.store(0, Ordering::Release);
     CACHED_DPI_SCALE_BITS.store(0, Ordering::Release);
     LAST_REAL_MOUSE_LPARAM.store(0, Ordering::Release);
@@ -1285,11 +1324,38 @@ pub fn unsubclass_phoenix_window() {
         stop_chatbar_anim_timer(hwnd);
         DELAYED_TASKS.lock().clear();
         let _ = unsafe { KillTimer(hwnd, SUNRISE_TASK_TIMER_ID) };
+        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
         if orig != 0 {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+            let our_proc = sunrise_wndproc as *const c_void as isize;
+            let current_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+            if current_proc == our_proc {
+                WNDPROC_PASSTHROUGH.store(true, Ordering::Release);
+                let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig) };
+                if prev == our_proc {
+                    ORIG_WNDPROC.store(0, Ordering::Release);
+                    WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+                    PASSTHROUGH_HWND.store(0, Ordering::Release);
+                } else if prev != 0 {
+                    // Another subclass raced ahead of us; restore it and stay in pass-through mode.
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+                    }
+                    PASSTHROUGH_HWND.store(hwnd_raw, Ordering::Release);
+                } else {
+                    PASSTHROUGH_HWND.store(hwnd_raw, Ordering::Release);
+                }
+            } else if current_proc != 0 {
+                // Another subclass sits ahead of sunrise_wndproc; keep GWLP_WNDPROC and ORIG_WNDPROC intact.
+                PASSTHROUGH_HWND.store(hwnd_raw, Ordering::Release);
+                WNDPROC_PASSTHROUGH.store(true, Ordering::Release);
+            } else {
+                ORIG_WNDPROC.store(0, Ordering::Release);
+                WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+                PASSTHROUGH_HWND.store(0, Ordering::Release);
             }
         }
+    } else if !WNDPROC_PASSTHROUGH.load(Ordering::Acquire) {
+        ORIG_WNDPROC.store(0, Ordering::Release);
     }
 }
 
@@ -1326,6 +1392,10 @@ pub unsafe extern "system" fn sunrise_wndproc(
     } else {
         None
     };
+
+    if WNDPROC_PASSTHROUGH.load(Ordering::Acquire) {
+        return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+    }
 
     if msg == WM_DESTROY || (msg == WM_ENDSESSION && wparam.0 != 0) {
         let callback = BEFORE_EXIT_CB.lock().clone();
@@ -1623,4 +1693,221 @@ pub unsafe extern "system" fn sunrise_wndproc(
     }
 
     unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, SendMessageW,
+        WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    use windows::core::w;
+
+    static WNDPROC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static BASE_MSG_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static FOREIGN_MSG_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static FOREIGN_PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    const WM_TEST_PING: u32 = WM_APP + 0x101;
+
+    unsafe extern "system" fn test_base_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_TEST_PING || msg == WM_SUNRISE_RENDER_OVERLAY {
+            BASE_MSG_COUNT.fetch_add(1, Ordering::AcqRel);
+            return LRESULT(42);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn test_foreign_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_TEST_PING || msg == WM_SUNRISE_RENDER_OVERLAY {
+            FOREIGN_MSG_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        let prev_raw = FOREIGN_PREV_WNDPROC.load(Ordering::Acquire);
+        let prev: WNDPROC = if prev_raw != 0 {
+            Some(unsafe { std::mem::transmute(prev_raw as usize) })
+        } else {
+            None
+        };
+        unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+    }
+
+    fn reset_wndproc_test_state() {
+        WNDPROC_PASSTHROUGH.store(false, Ordering::Release);
+        PASSTHROUGH_HWND.store(0, Ordering::Release);
+        SUBCLASSED_HWND.store(0, Ordering::Release);
+        ORIG_WNDPROC.store(0, Ordering::Release);
+        SUBCLASSED_UI_TID.store(0, Ordering::Release);
+        BASE_MSG_COUNT.store(0, Ordering::Release);
+        FOREIGN_MSG_COUNT.store(0, Ordering::Release);
+        FOREIGN_PREV_WNDPROC.store(0, Ordering::Release);
+    }
+
+    fn create_test_message_window() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("SunriseWndProcTest"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create test message window")
+    }
+
+    #[test]
+    fn install_wndproc_prepublishes_updates_and_clears_on_failure() {
+        let _guard = WNDPROC_TEST_LOCK.lock();
+        reset_wndproc_test_state();
+
+        let fake_hwnd = HWND(0x1234 as *mut c_void);
+        let initial_proc = 0x1111_0000isize;
+        let updated_proc = 0x2222_0000isize;
+
+        // 1. Pre-published ORIG_WNDPROC is already visible when SetWindowLongPtrW runs,
+        //    and updated if SetWindowLongPtrW returns a different previous pointer.
+        let mut observed_during_set = 0isize;
+        install_wndproc_subclass_with(
+            fake_hwnd,
+            |_| initial_proc,
+            |_, _| {
+                observed_during_set = ORIG_WNDPROC.load(Ordering::Acquire);
+                updated_proc
+            },
+        )
+        .expect("install with updated previous proc");
+        assert_eq!(observed_during_set, initial_proc);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), updated_proc);
+        assert!(!WNDPROC_PASSTHROUGH.load(Ordering::Acquire));
+
+        // 2. If SetWindowLongPtrW fails (returns 0), pre-published ORIG_WNDPROC is cleared.
+        reset_wndproc_test_state();
+        let mut observed_before_fail = 0isize;
+        let err = install_wndproc_subclass_with(
+            fake_hwnd,
+            |_| initial_proc,
+            |_, _| {
+                observed_before_fail = ORIG_WNDPROC.load(Ordering::Acquire);
+                0
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(observed_before_fail, initial_proc);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), 0);
+
+        reset_wndproc_test_state();
+    }
+
+    #[test]
+    fn normal_subclass_install_and_unsubclass_restores_original_wndproc() {
+        let _guard = WNDPROC_TEST_LOCK.lock();
+        reset_wndproc_test_state();
+
+        let hwnd = create_test_message_window();
+        let base_addr = test_base_wndproc as *const c_void as isize;
+        let our_addr = sunrise_wndproc as *const c_void as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+        }
+
+        subclass_phoenix_window(hwnd).expect("subclass");
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, our_addr);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), base_addr);
+        assert!(!WNDPROC_PASSTHROUGH.load(Ordering::Acquire));
+
+        let res = unsafe { SendMessageW(hwnd, WM_TEST_PING, WPARAM(0), LPARAM(0)) };
+        assert_eq!(res, LRESULT(42));
+        assert_eq!(BASE_MSG_COUNT.load(Ordering::Acquire), 1);
+
+        unsubclass_phoenix_window();
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, base_addr);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), 0);
+        assert_eq!(SUBCLASSED_HWND.load(Ordering::Acquire), 0);
+        assert!(!WNDPROC_PASSTHROUGH.load(Ordering::Acquire));
+
+        let res_after = unsafe { SendMessageW(hwnd, WM_TEST_PING, WPARAM(0), LPARAM(0)) };
+        assert_eq!(res_after, LRESULT(42));
+        assert_eq!(BASE_MSG_COUNT.load(Ordering::Acquire), 2);
+
+        unsafe { DestroyWindow(hwnd) }.expect("destroy test window");
+        reset_wndproc_test_state();
+    }
+
+    #[test]
+    fn unsubclass_preserves_foreign_subclass_chain_via_passthrough() {
+        let _guard = WNDPROC_TEST_LOCK.lock();
+        reset_wndproc_test_state();
+
+        let hwnd = create_test_message_window();
+        let base_addr = test_base_wndproc as *const c_void as isize;
+        let foreign_addr = test_foreign_wndproc as *const c_void as isize;
+        let our_addr = sunrise_wndproc as *const c_void as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+        }
+
+        subclass_phoenix_window(hwnd).expect("subclass");
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, foreign_addr) };
+        assert_eq!(prev, our_addr);
+        FOREIGN_PREV_WNDPROC.store(prev, Ordering::Release);
+
+        // Teardown while foreign subclass sits ahead of sunrise_wndproc.
+        unsubclass_phoenix_window();
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, foreign_addr);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), base_addr);
+        assert_eq!(SUBCLASSED_HWND.load(Ordering::Acquire), 0);
+        assert!(WNDPROC_PASSTHROUGH.load(Ordering::Acquire));
+
+        // Both ordinary messages and Sunrise-internal messages must pass through to base_wndproc.
+        let ping_res = unsafe { SendMessageW(hwnd, WM_TEST_PING, WPARAM(0), LPARAM(0)) };
+        assert_eq!(ping_res, LRESULT(42));
+        let overlay_res =
+            unsafe { SendMessageW(hwnd, WM_SUNRISE_RENDER_OVERLAY, WPARAM(0), LPARAM(0)) };
+        assert_eq!(overlay_res, LRESULT(42));
+        assert_eq!(FOREIGN_MSG_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(BASE_MSG_COUNT.load(Ordering::Acquire), 2);
+
+        // Repeated unsubclass during pass-through must not clobber ORIG_WNDPROC.
+        unsubclass_phoenix_window();
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), base_addr);
+        let ping_res2 = unsafe { SendMessageW(hwnd, WM_TEST_PING, WPARAM(0), LPARAM(0)) };
+        assert_eq!(ping_res2, LRESULT(42));
+        assert_eq!(FOREIGN_MSG_COUNT.load(Ordering::Acquire), 3);
+        assert_eq!(BASE_MSG_COUNT.load(Ordering::Acquire), 3);
+
+        // Re-subclassing the same window re-activates without creating a cycle.
+        subclass_phoenix_window(hwnd).expect("re-subclass from passthrough");
+        assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) }, foreign_addr);
+        assert_eq!(ORIG_WNDPROC.load(Ordering::Acquire), base_addr);
+        assert!(!WNDPROC_PASSTHROUGH.load(Ordering::Acquire));
+        let ping_res3 = unsafe { SendMessageW(hwnd, WM_TEST_PING, WPARAM(0), LPARAM(0)) };
+        assert_eq!(ping_res3, LRESULT(42));
+        assert_eq!(FOREIGN_MSG_COUNT.load(Ordering::Acquire), 4);
+        assert_eq!(BASE_MSG_COUNT.load(Ordering::Acquire), 4);
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, base_addr);
+            DestroyWindow(hwnd).expect("destroy test window");
+        }
+        reset_wndproc_test_state();
+    }
 }
