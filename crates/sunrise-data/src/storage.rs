@@ -12,18 +12,64 @@ use serde_json::Value;
 use crate::error::DataError;
 
 pub const DEFAULT_PLUGIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_SEGMENT_BYTES: usize = 128;
+pub const DEFAULT_MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 
 const KV_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sunrise_kv");
 const NS_USAGE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("sunrise_ns_usage");
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+fn is_windows_illegal_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+    )
+}
+
+fn is_windows_reserved_device_name(value: &str) -> bool {
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        return matches!(
+            rest,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        );
+    }
+    false
+}
+
 pub fn validate_segment(label: &str, value: &str) -> Result<(), DataError> {
     if value.is_empty()
-        || value.contains('\0')
-        || value.contains('/')
-        || value.contains('\\')
+        || value.len() > MAX_SEGMENT_BYTES
+        || value == "."
         || value.contains("..")
+        || value.starts_with(|c: char| c.is_ascii_whitespace())
+        || value.ends_with(|c: char| c.is_ascii_whitespace() || c == '.')
+        || value
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || is_windows_illegal_char(b))
+        || is_windows_reserved_device_name(value)
     {
         return Err(DataError::InvalidArgument(format!("invalid {label}: {value}")));
     }
@@ -56,17 +102,32 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), DataError> {
 
 pub struct JsonConfigStore {
     root_dir: PathBuf,
+    max_config_bytes: usize,
 }
 
 impl JsonConfigStore {
     pub fn new(root_dir: impl Into<PathBuf>) -> Result<Self, DataError> {
+        Self::with_max_bytes(root_dir, DEFAULT_MAX_CONFIG_BYTES)
+    }
+
+    pub fn with_max_bytes(
+        root_dir: impl Into<PathBuf>,
+        max_config_bytes: usize,
+    ) -> Result<Self, DataError> {
         let root_dir = root_dir.into();
         fs::create_dir_all(&root_dir)?;
-        Ok(Self { root_dir })
+        Ok(Self {
+            root_dir,
+            max_config_bytes,
+        })
     }
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    pub fn max_config_bytes(&self) -> usize {
+        self.max_config_bytes
     }
 
     fn config_path(&self, plugin_id: &str) -> Result<PathBuf, DataError> {
@@ -84,8 +145,15 @@ impl JsonConfigStore {
     }
 
     pub fn set(&self, plugin_id: &str, config_json: &str) -> Result<(), DataError> {
-        serde_json::from_str::<Value>(config_json)?;
         let path = self.config_path(plugin_id)?;
+        if config_json.len() > self.max_config_bytes {
+            return Err(DataError::QuotaExceeded(format!(
+                "config for {plugin_id}: {} > {} bytes",
+                config_json.len(),
+                self.max_config_bytes
+            )));
+        }
+        serde_json::from_str::<Value>(config_json)?;
         atomic_write_file(&path, config_json.as_bytes())
     }
 

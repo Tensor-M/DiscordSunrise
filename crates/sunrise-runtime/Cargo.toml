@@ -21,6 +21,7 @@ sunrise-css.workspace = true
 bitflags.workspace = true
 crossbeam-channel.workspace = true
 hex.workspace = true
+http.workspace = true
 parking_lot.workspace = true
 rquickjs.workspace = true
 rustc-hash.workspace = true
