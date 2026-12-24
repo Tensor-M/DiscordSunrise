@@ -778,6 +778,12 @@ fn manifest(id: &str, builtin: bool, permissions: PluginPermission) -> PluginMan
 }
 
 fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_runtime::IpcFrame>>>) {
+    make_runtime_with(RuntimeConfig::default())
+}
+
+fn make_runtime_with(
+    config: RuntimeConfig,
+) -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_runtime::IpcFrame>>>) {
     let bridge = Arc::new(TestBridge::default());
     bridge.users.lock().insert(
         42,
@@ -795,7 +801,7 @@ fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_run
     let rpc = Arc::new(rpc);
     rpc.connect("1234567890").expect("mock rpc connect");
     let runtime = SunriseRuntime::new(
-        RuntimeConfig::default(),
+        config,
         bridge.clone(),
         rpc,
         Some(Arc::new(StubFetcher)),
@@ -5411,4 +5417,155 @@ fn a_plugin_can_draw_clickable_rows_for_weeks() {
     }
     let clicked = runtime.js_host().eval_plugin_script("drawer", "String(new Set(clicks).size)").unwrap();
     assert_eq!(clicked, "1024");
+}
+
+#[test]
+fn a_plugin_that_takes_all_the_memory_is_stopped_and_can_be_loaded_again() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                globalThis.last = null;
+                ctx.slots.onEvent(1, () => { for (;;) last = { last }; });
+                ctx.slots.onEvent(2, () => {
+                    for (;;) {
+                        try { last = { last, text: `text ${last}`.repeat(20) }; } catch {}
+                    }
+                });
+                ctx.slots.onEvent(3, () => { last ??= "fine"; });
+            }
+        });
+    "#;
+    let load = || runtime.load_js_plugin(manifest("hog", false, PluginPermission::UI_SLOTS), source, "index.js");
+    let click = |handler| runtime.dispatch_ui_event("hog", handler, UiEvent::Click);
+    let other = r#"globalThis.__sunrise_register({ start(ctx) { ctx.slots.onEvent(3, () => {}); } });"#;
+    let perms = PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("other", false, perms), other, "index.js").unwrap();
+
+    for greedy in [1, 2] {
+        load().unwrap();
+        click(3).unwrap();
+        let is_full = |error: RuntimeError| matches!(error, RuntimeError::MemoryLimitExceeded { .. });
+        assert!((0..100).any(|_| click(greedy).is_err_and(is_full)));
+        assert!(click(3).is_err_and(is_full));
+        assert!(click(3).is_err_and(is_full));
+        runtime.dispatch_ui_event("other", 3, UiEvent::Click).unwrap();
+        runtime.unload_plugin("hog").unwrap();
+    }
+    load().unwrap();
+    click(3).unwrap();
+}
+
+#[test]
+fn garbage_does_not_count_against_a_plugin() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const text = () => Array.from({ length: 1000 }, (_, i) => `text ${i}`);
+                globalThis.kept = Array.from({ length: 160 }, text);
+                ctx.slots.onEvent(1, () => {
+                    for (let i = 0; i < 5; i++) {
+                        const circle = { text: text() };
+                        circle.circle = circle;
+                    }
+                });
+            }
+        });
+    "#;
+    runtime.load_js_plugin(manifest("busy", false, PluginPermission::UI_SLOTS), source, "index.js").unwrap();
+    let used = runtime.js_statuses()[0].memory_used_bytes;
+    assert!(used > 11 * 1024 * 1024, "{used} bytes");
+    for round in 0..200 {
+        if let Err(error) = runtime.dispatch_ui_event("busy", 1, UiEvent::Click) {
+            panic!("round {round}: {error}");
+        }
+    }
+}
+
+#[test]
+fn running_out_of_memory_never_crashes() {
+    let source = r#"
+        import { definePlugin, ui } from "@sunrise/sdk";
+        const kept = [];
+        class Row {
+            #id;
+            constructor(id) { this.#id = id; this.tags = new Set([id]); }
+            get name() { return `row ${this.#id}`; }
+        }
+        export default definePlugin({
+            id: "small",
+            name: "Small",
+            description: "",
+            permissions: ["UI_SLOTS"],
+            start(ctx) {
+                ctx.slots.onEvent(1, () => {
+                    const rows = Array.from({ length: 30 }, (_, i) => new Row(i));
+                    for (const row of rows) ctx.gui.append("place", ui.row({ onClick: () => row }, ui.text(row.name)), row.name);
+                    const text = JSON.stringify(rows.map((row) => ({ ...row, name: row.name, more: [[], {}] })));
+                    kept.push(rows, JSON.parse(text), text.split(","), new Map(rows.map((row) => [row.name, () => row])));
+                    Promise.resolve(text).then((text) => kept.push(text.replace(/row/g, "a longer name")));
+                });
+            },
+        });
+    "#;
+    let mut stopped = 0;
+    for limit in (400_000..1_600_000).step_by(12_000) {
+        let mut config = RuntimeConfig::default();
+        config.js.third_party_memory_limit_bytes = limit;
+        let (runtime, _bridge, _frames) = make_runtime_with(config);
+        let plugin = manifest("small", false, PluginPermission::UI_SLOTS);
+        if runtime.load_js_plugin(plugin, source, "index.js").is_err() {
+            continue;
+        }
+        let clicks = (0..60).map(|_| runtime.dispatch_ui_event("small", 1, UiEvent::Click));
+        stopped += usize::from(clicks.filter(Result::is_err).count() > 0);
+        runtime.unload_plugin("small").unwrap();
+    }
+    assert!(stopped > 30, "only {stopped} ran out of memory");
+}
+
+#[test]
+fn undoing_a_command_leaves_the_others() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        import { createSunriseClient, definePlugin } from "@sunrise/sdk";
+        export default definePlugin({
+            id: "undo",
+            name: "Undo",
+            description: "",
+            permissions: ["COMMANDS", "UI_SLOTS"],
+            start(ctx) {
+                const add = (name, reply, { commands } = ctx) =>
+                    commands.register({ name, description: name, options: [] }, () => reply);
+                const other = createSunriseClient();
+                const undo = [add("one", "one"), add("two", "two"), add("gone", "gone")];
+                undo[2]();
+                ctx.slots.onEvent(1, () => undo[0]());
+                ctx.slots.onEvent(2, () => {
+                    const old = undo[1];
+                    undo[1] = add("two", "new two");
+                    old();
+                    undo.push(add("three", "three", other));
+                });
+                ctx.slots.onEvent(3, () => undo[1]());
+            },
+        });
+    "#;
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("undo", false, perms), source, "index.js").unwrap();
+    let click = |handler| runtime.dispatch_ui_event("undo", handler, UiEvent::Click).unwrap();
+
+    assert_eq!(command_names(&runtime), ["one", "two"]);
+    click(1);
+    click(1);
+    assert_eq!(command_names(&runtime), ["two"]);
+    assert_eq!(reply(&runtime, "/two").as_deref(), Some("two"));
+    click(2);
+    assert_eq!(command_names(&runtime), ["three", "two"]);
+    assert_eq!(reply(&runtime, "/two").as_deref(), Some("new two"));
+    click(3);
+    assert_eq!(command_names(&runtime), ["three"]);
+    assert_eq!(reply(&runtime, "/three").as_deref(), Some("three"));
+    assert_eq!(bridge.commands.lock().len(), 1);
 }

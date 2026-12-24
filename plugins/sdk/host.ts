@@ -109,6 +109,14 @@ function drawnOn(host: RawSunriseHost) {
   return drawn;
 }
 
+const commandsByHost = new WeakMap<RawSunriseHost, Map<string, () => void>>();
+
+function commandsOn(host: RawSunriseHost) {
+  let commands = commandsByHost.get(host);
+  if (!commands) commandsByHost.set(host, (commands = new Map()));
+  return commands;
+}
+
 type EventCallback = (event: UiEvent) => void;
 
 const runWith = (callback: EventCallback) => (eventJson: string) =>
@@ -912,7 +920,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         description: def.description,
         options: def.options,
       };
-      host.commands.register(JSON.stringify(full), (invJson) => {
+      const run = (invJson: string) => {
         const inv = parseJsonOrNull<CommandInvocation>(invJson);
         if (!inv) {
           return JSON.stringify({ ok: false, reply_text: "invalid invocation", send_content: null });
@@ -926,10 +934,24 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
           return JSON.stringify({ ok: true, reply_text: out, send_content: null });
         }
         return JSON.stringify(out);
-      });
-      return () => host.commands.unregisterAll();
+      };
+      const register = () => host.commands.register(JSON.stringify(full), run);
+      register();
+      const registered = commandsOn(host);
+      const name = full.name.trim().replace(/^\/+/, "").toLowerCase();
+      registered.set(name, register);
+      return () => {
+        if (registered.get(name) !== register) return;
+        registered.delete(name);
+        host.commands.unregisterAll();
+        for (const registerOther of registered.values()) registerOther();
+      };
     },
-    unregisterAll: () => resolveHost().commands.unregisterAll(),
+    unregisterAll() {
+      const host = resolveHost();
+      commandsOn(host).clear();
+      host.commands.unregisterAll();
+    },
   };
 
   const registeredKeybinds = new Map<string, KeybindDef>();

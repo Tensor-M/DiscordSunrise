@@ -69,6 +69,7 @@ pub(super) fn track_rejection<'js>(
 }
 
 pub(super) fn run_jobs(ctx: &Ctx<'_>, watchdog: &WatchdogState) {
+    let _ = watchdog.memory.make_room(ctx);
     while !watchdog.should_interrupt() && ctx.execute_pending_job() {}
     if watchdog.is_tripped() {
         ctx.catch();
@@ -86,7 +87,7 @@ impl JsPluginRef {
             return Ok(());
         };
         self.context.with(|ctx| {
-            let _deadline = self.watchdog.arm(self.timeout_ms);
+            let _deadline = self.start_call(&ctx)?;
             let call = || -> rquickjs::Result<()> {
                 let waiting: Object = ctx.globals().get(WAITING)?;
                 let settle: Option<Vec<Function>> = waiting.get(id.to_string())?;
@@ -103,11 +104,9 @@ impl JsPluginRef {
             };
             let outcome = call();
             run_jobs(&ctx, &self.watchdog);
-            match self.watchdog.is_tripped() {
-                true => Err(RuntimeError::Timeout {
-                    timeout_ms: self.timeout_ms,
-                }),
-                false => outcome
+            match self.watchdog.problem(self.timeout_ms) {
+                Some(problem) => Err(problem),
+                None => outcome
                     .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms)),
             }
         })
