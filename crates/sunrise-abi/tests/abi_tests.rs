@@ -393,3 +393,89 @@ fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
         assert!(parse(text).is_ok(), "{text}");
     }
 }
+
+#[test]
+fn sensitive_and_forbidden_plugin_header_classification_and_scrubbing() {
+    for name in [
+        "Authorization",
+        " authorization ",
+        "\tAuthorization\r\n",
+        "Cookie",
+        "Set-Cookie",
+        "Set-Cookie2",
+        "Proxy-Authorization",
+        "X-Discord-MFA-Authorization",
+        "X-Super-Properties",
+        "X-Discord-Properties",
+        "X-Fingerprint",
+        "X-Installation-Id",
+        "X-Debug-Options",
+        "X-Context-Properties",
+        " x-discord-mfa-authorization ",
+    ] {
+        assert!(is_sensitive_header(name), "expected sensitive: {name:?}");
+    }
+    for name in ["Content-Type", "Accept", "X-Audit-Log-Reason", "User-Agent"] {
+        assert!(!is_sensitive_header(name), "expected non-sensitive: {name:?}");
+    }
+
+    for name in [
+        "Host",
+        " host ",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Trailer",
+    ] {
+        assert!(is_forbidden_plugin_header(name), "expected forbidden: {name:?}");
+    }
+    for name in ["Content-Type", "Accept", "X-Audit-Log-Reason", "X-Custom"] {
+        assert!(!is_forbidden_plugin_header(name), "expected allowed: {name:?}");
+    }
+
+    let sensitive_headers = BTreeMap::from([
+        ("Authorization".to_owned(), "secret".to_owned()),
+        (" authorization ".to_owned(), "padded".to_owned()),
+        ("Cookie".to_owned(), "sid=1".to_owned()),
+        ("Set-Cookie".to_owned(), "sid=2".to_owned()),
+        ("Set-Cookie2".to_owned(), "sid=3".to_owned()),
+        ("Proxy-Authorization".to_owned(), "Basic abc".to_owned()),
+        ("X-Discord-MFA-Authorization".to_owned(), "mfa-token".to_owned()),
+        ("X-Super-Properties".to_owned(), "super".to_owned()),
+        ("X-Discord-Properties".to_owned(), "props".to_owned()),
+        ("X-Fingerprint".to_owned(), "fp".to_owned()),
+        ("X-Installation-Id".to_owned(), "install".to_owned()),
+        ("X-Debug-Options".to_owned(), "dbg".to_owned()),
+        ("X-Context-Properties".to_owned(), "ctx".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("X-Audit-Log-Reason".to_owned(), "moderation".to_owned()),
+    ]);
+
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/1/messages".to_owned(),
+        headers: sensitive_headers.clone(),
+        body: Some("{}".to_owned()),
+    }
+    .scrubbed();
+    assert_eq!(req.headers.len(), 3);
+    assert_eq!(req.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(req.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(req.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("moderation"));
+
+    let resp = RestResponse {
+        status: 200,
+        headers: sensitive_headers,
+        body: "{}".to_owned(),
+    }
+    .scrubbed();
+    assert_eq!(resp.headers.len(), 3);
+    assert_eq!(resp.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(resp.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(resp.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("moderation"));
+}

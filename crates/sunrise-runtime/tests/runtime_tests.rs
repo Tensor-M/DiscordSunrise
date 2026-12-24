@@ -3032,3 +3032,87 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+#[test]
+fn permission_broker_strips_sensitive_and_framing_headers_and_rejects_invalid_names() {
+    let broker = PermissionBroker::from_scopes("plugin", &["rest:send", "rest:write"])
+        .expect("broker");
+
+    let plugin_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/123/messages".to_owned(),
+        headers: BTreeMap::from([
+            ("Host".to_owned(), "evil.example".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("Content-Length".to_owned(), "0".to_owned()),
+            ("Connection".to_owned(), "keep-alive".to_owned()),
+            ("Upgrade".to_owned(), "websocket".to_owned()),
+            ("TE".to_owned(), "trailers".to_owned()),
+            ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+            ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+            ("Trailer".to_owned(), "Expires".to_owned()),
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("X-Discord-MFA-Authorization".to_owned(), "mfa-secret".to_owned()),
+            ("X-Super-Properties".to_owned(), "super".to_owned()),
+            ("X-Discord-Properties".to_owned(), "props".to_owned()),
+            ("X-Fingerprint".to_owned(), "fp".to_owned()),
+            ("X-Installation-Id".to_owned(), "inst".to_owned()),
+            ("X-Debug-Options".to_owned(), "dbg".to_owned()),
+            ("X-Context-Properties".to_owned(), "ctx".to_owned()),
+            ("Set-Cookie2".to_owned(), "a=b".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+            ("X-Audit-Log-Reason".to_owned(), "plugin-action".to_owned()),
+        ]),
+        body: Some(r#"{"content":"hi"}"#.to_owned()),
+    };
+
+    let checked = broker.check_rest_request(&plugin_req).expect("valid request");
+    for h in [
+        "Host",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Trailer",
+        "Authorization",
+        "X-Discord-MFA-Authorization",
+        "X-Super-Properties",
+        "X-Discord-Properties",
+        "X-Fingerprint",
+        "X-Installation-Id",
+        "X-Debug-Options",
+        "X-Context-Properties",
+        "Set-Cookie2",
+    ] {
+        assert!(!checked.headers.contains_key(h), "header {h} must be stripped");
+    }
+    assert_eq!(checked.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(checked.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(checked.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("plugin-action"));
+
+    for bad_name in [
+        "",
+        " authorization ",
+        " Host",
+        "Host ",
+        "Bad Header",
+        "X-Bad\r\nHeader",
+        "X-Bad:Header",
+    ] {
+        let bad_req = RestRequest {
+            method: HttpMethod::Get,
+            path: "/users/@me".to_owned(),
+            headers: BTreeMap::from([(bad_name.to_owned(), "secret-value".to_owned())]),
+            body: None,
+        };
+        let err = broker
+            .check_rest_request(&bad_req)
+            .expect_err(&format!("expected invalid header name {bad_name:?} to fail"));
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)), "got {err:?}");
+        assert!(!err.to_string().contains("secret-value"));
+    }
+}

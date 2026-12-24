@@ -12,7 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use sunrise_abi::{HttpMethod, RestRequest, RestResponse};
+use sunrise_abi::{HttpMethod, RestRequest, RestResponse, is_forbidden_plugin_header};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -428,7 +428,7 @@ async fn forward_http_request(
             out_body = mutated.body.map(Bytes::from).unwrap_or_default();
             let mut merged = HeaderMap::new();
             for (name, val) in &mutated.headers {
-                if is_scrubbed_header(name.as_str()) {
+                if is_scrubbed_header(name.as_str()) || is_forbidden_plugin_header(name.as_str()) {
                     continue;
                 }
                 if let (Ok(hn), Ok(hv)) = (
@@ -439,8 +439,8 @@ async fn forward_http_request(
                 }
             }
             for (name, val) in &original_headers {
-                if is_scrubbed_header(name.as_str()) {
-                    merged.insert(name.clone(), val.clone());
+                if is_scrubbed_header(name.as_str()) || name == header::HOST {
+                    merged.append(name.clone(), val.clone());
                 }
             }
             out_headers = merged;
