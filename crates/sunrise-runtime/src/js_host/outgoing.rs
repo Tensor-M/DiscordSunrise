@@ -80,17 +80,15 @@ impl JsPluginRef {
             return Err(RuntimeError::InvalidArgument("the plugin is busy".to_owned()));
         };
         self.context.with(|ctx| {
-            let _deadline = self.watchdog.arm(self.timeout_ms);
+            let _deadline = self.start_call(&ctx)?;
             let check = ctx.globals().get::<_, Function>("__sunrise_check_message");
             let outcome = check
                 .and_then(|check| check.call::<_, ()>((listener, message, question)))
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms));
             promises::run_jobs(&ctx, &self.watchdog);
-            match self.watchdog.is_tripped() {
-                true => Err(RuntimeError::Timeout {
-                    timeout_ms: self.timeout_ms,
-                }),
-                false => outcome,
+            match self.watchdog.problem(self.timeout_ms) {
+                Some(problem) => Err(problem),
+                None => outcome,
             }
         })
     }

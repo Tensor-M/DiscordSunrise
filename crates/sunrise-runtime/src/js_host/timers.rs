@@ -112,7 +112,7 @@ impl JsPluginRef {
             return Ok(());
         };
         self.context.with(|ctx| {
-            let _deadline = self.watchdog.arm(self.timeout_ms);
+            let _deadline = self.start_call(&ctx)?;
             let Some(repeats) = timers.take_turn(id) else {
                 return Ok(());
             };
