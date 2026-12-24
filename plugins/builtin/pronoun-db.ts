@@ -32,6 +32,16 @@ const PRONOUN_MAP: Record<string, string> = {
 
 const CACHE_PREFIX = "pdb:u:";
 const CACHE_TTL_SECS = 86_400;
+const NEGATIVE_CACHE_TTL_SECS = 3_600;
+const EMPTY_CACHE_SENTINEL = "";
+const MAX_BATCH_SIZE = 50;
+const BATCH_DELAY_MS = 50;
+const MAX_SESSION_CACHE_ENTRIES = 4_096;
+
+interface CachedEntry {
+  value: string | null;
+  expiresAt: number;
+}
 
 export function formatPronounSets(sets: unknown): string | null {
   if (!sets || typeof sets !== "object") return null;
@@ -50,23 +60,63 @@ export function formatPronounSets(sets: unknown): string | null {
     .join("/");
 }
 
-export async function lookupPronouns(ctx: SunriseClient, userId: string): Promise<string | null> {
+function readStorageCache(ctx: SunriseClient, userId: string): { hit: true; value: string | null } | { hit: false } {
   const cached = ctx.storage.get<string>(`${CACHE_PREFIX}${userId}`);
-  if (cached) return cached;
+  if (cached === EMPTY_CACHE_SENTINEL) return { hit: true, value: null };
+  if (typeof cached === "string") return { hit: true, value: cached };
+  return { hit: false };
+}
 
-  const url = `${settings.store.endpoint}?platform=discord&ids=${encodeURIComponent(userId)}`;
-  try {
-    const resp = await ctx.fetch(url);
-    if (resp.status < 200 || resp.status >= 300) return null;
-    const data = JSON.parse(resp.body) as Record<string, { sets?: unknown }>;
-    const formatted = formatPronounSets(data[userId]?.sets);
-    if (formatted) {
-      ctx.storage.set(`${CACHE_PREFIX}${userId}`, formatted, CACHE_TTL_SECS);
+export async function lookupPronounsBatch(
+  ctx: SunriseClient,
+  userIds: string[],
+): Promise<Map<string, string | null>> {
+  const results = new Map<string, string | null>();
+  const uncached: string[] = [];
+  const seen = new Set<string>();
+
+  for (const userId of userIds) {
+    if (!userId || seen.has(userId)) continue;
+    seen.add(userId);
+    const cached = readStorageCache(ctx, userId);
+    if (cached.hit) {
+      results.set(userId, cached.value);
+    } else {
+      uncached.push(userId);
     }
-    return formatted;
-  } catch {
-    return null;
   }
+
+  for (let i = 0; i < uncached.length; i += MAX_BATCH_SIZE) {
+    const chunk = uncached.slice(i, i + MAX_BATCH_SIZE);
+    const idsParam = chunk.map((id) => encodeURIComponent(id)).join(",");
+    const url = `${settings.store.endpoint}?platform=discord&ids=${idsParam}`;
+    try {
+      const resp = await ctx.fetch(url);
+      if (resp.status < 200 || resp.status >= 300) continue;
+      const parsed = JSON.parse(resp.body) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const data = parsed as Record<string, { sets?: unknown } | undefined>;
+      for (const userId of chunk) {
+        const formatted = formatPronounSets(data[userId]?.sets);
+        if (formatted) {
+          ctx.storage.set(`${CACHE_PREFIX}${userId}`, formatted, CACHE_TTL_SECS);
+          results.set(userId, formatted);
+        } else {
+          ctx.storage.set(`${CACHE_PREFIX}${userId}`, EMPTY_CACHE_SENTINEL, NEGATIVE_CACHE_TTL_SECS);
+          results.set(userId, null);
+        }
+      }
+    } catch {
+      // Transient network or parse error: skip negative caching so callers can retry later.
+    }
+  }
+
+  return results;
+}
+
+export async function lookupPronouns(ctx: SunriseClient, userId: string): Promise<string | null> {
+  const results = await lookupPronounsBatch(ctx, [userId]);
+  return results.get(userId) ?? null;
 }
 
 export default definePlugin({
@@ -80,20 +130,98 @@ export default definePlugin({
   settings,
 
   start(ctx) {
-    const lookups = new Map<string, Promise<string | null>>();
+    const sessionCache = new Map<string, CachedEntry>();
+    const inFlight = new Map<string, Promise<string | null>>();
+    const pendingBatch = new Map<string, (value: string | null) => void>();
     const activeRuleIds: string[] = [];
+    let cancelFlushTimer: (() => void) | null = null;
     let isRunning = true;
 
-    const pronounsOf = async (userId: string): Promise<string | null> => {
-      const known = ctx.meta.get<string>(userId, "pronouns");
-      if (known) return known;
-      const running = lookups.get(userId) ?? lookupPronouns(ctx, userId);
-      lookups.set(userId, running);
-      try {
-        return await running;
-      } finally {
-        lookups.delete(userId);
+    const writeSessionCache = (userId: string, value: string | null) => {
+      const ttlSecs = value !== null ? CACHE_TTL_SECS : NEGATIVE_CACHE_TTL_SECS;
+      sessionCache.delete(userId);
+      sessionCache.set(userId, { value, expiresAt: Date.now() + ttlSecs * 1_000 });
+      while (sessionCache.size > MAX_SESSION_CACHE_ENTRIES) {
+        const oldest = sessionCache.keys().next().value;
+        if (oldest === undefined) break;
+        sessionCache.delete(oldest);
       }
+    };
+
+    const readSessionCache = (userId: string): { hit: true; value: string | null } | { hit: false } => {
+      const entry = sessionCache.get(userId);
+      if (!entry) return { hit: false };
+      if (entry.expiresAt <= Date.now()) {
+        sessionCache.delete(userId);
+        return { hit: false };
+      }
+      return { hit: true, value: entry.value };
+    };
+
+    const flushBatch = async () => {
+      if (!isRunning || pendingBatch.size === 0) return;
+      const batch = Array.from(pendingBatch.entries());
+      pendingBatch.clear();
+      const userIds = batch.map(([userId]) => userId);
+
+      let results = new Map<string, string | null>();
+      try {
+        results = await lookupPronounsBatch(ctx, userIds);
+      } finally {
+        for (const [userId, resolve] of batch) {
+          inFlight.delete(userId);
+          if (!isRunning) {
+            resolve(null);
+            continue;
+          }
+          if (results.has(userId)) {
+            const value = results.get(userId) ?? null;
+            writeSessionCache(userId, value);
+            resolve(value);
+          } else {
+            resolve(null);
+          }
+        }
+      }
+    };
+
+    const pronounsOf = (userId: string): Promise<string | null> => {
+      const known = ctx.meta.get<string>(userId, "pronouns");
+      if (known) return Promise.resolve(known);
+
+      const sessionHit = readSessionCache(userId);
+      if (sessionHit.hit) return Promise.resolve(sessionHit.value);
+
+      const storageHit = readStorageCache(ctx, userId);
+      if (storageHit.hit) {
+        writeSessionCache(userId, storageHit.value);
+        return Promise.resolve(storageHit.value);
+      }
+
+      const existing = inFlight.get(userId);
+      if (existing) return existing;
+
+      let resolveLookup!: (value: string | null) => void;
+      const promise = new Promise<string | null>((resolve) => {
+        resolveLookup = resolve;
+      });
+      inFlight.set(userId, promise);
+      pendingBatch.set(userId, resolveLookup);
+
+      if (pendingBatch.size >= MAX_BATCH_SIZE) {
+        if (cancelFlushTimer) {
+          cancelFlushTimer();
+          cancelFlushTimer = null;
+        }
+        void flushBatch();
+      } else if (!cancelFlushTimer) {
+        cancelFlushTimer = ctx.timers.after(BATCH_DELAY_MS, () => {
+          cancelFlushTimer = null;
+          void flushBatch();
+        });
+      }
+
+      return promise;
     };
 
     const showPronouns = async (userId: string, msgId: string) => {
@@ -141,10 +269,19 @@ export default definePlugin({
 
     return () => {
       isRunning = false;
+      if (cancelFlushTimer) {
+        cancelFlushTimer();
+        cancelFlushTimer = null;
+      }
+      for (const resolve of pendingBatch.values()) resolve(null);
+      pendingBatch.clear();
+      inFlight.clear();
+      sessionCache.clear();
       offBadges();
       offProfile();
       offCreate();
       for (const id of activeRuleIds) ctx.gui.removeRule(id);
+      activeRuleIds.length = 0;
       ctx.meta.clear();
     };
   },
