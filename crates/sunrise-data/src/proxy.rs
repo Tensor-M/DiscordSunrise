@@ -12,7 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use sunrise_abi::{HttpMethod, RestRequest, RestResponse};
+use sunrise_abi::{HttpMethod, RestRequest, RestResponse, is_sensitive_rest_path};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -414,36 +414,40 @@ async fn forward_http_request(
         return Ok(btree_to_response(blocked_resp));
     }
 
-    match ctx
-        .rest_pipeline
-        .run_request_hooks_for_host("proxy", Some(host), &raw_req)
-    {
-        RestHookOutcome::Pass => {}
-        RestHookOutcome::Cancel(cancel_resp) => {
-            return Ok(btree_to_response(cancel_resp));
-        }
-        RestHookOutcome::MutateRequest(mutated) => {
-            out_method = mutated.method.as_str().to_string();
-            out_path = mutated.path;
-            out_body = mutated.body.map(Bytes::from).unwrap_or_default();
-            let mut merged = HeaderMap::new();
-            for (name, val) in &mutated.headers {
-                if is_scrubbed_header(name.as_str()) {
-                    continue;
-                }
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(val),
-                ) {
-                    merged.insert(hn, hv);
+    if !is_sensitive_rest_path(&path_and_query) {
+        match ctx
+            .rest_pipeline
+            .run_request_hooks_for_host("proxy", Some(host), &raw_req)
+        {
+            RestHookOutcome::Pass => {}
+            RestHookOutcome::Cancel(cancel_resp) => {
+                return Ok(btree_to_response(cancel_resp));
+            }
+            RestHookOutcome::MutateRequest(mutated) => {
+                if !is_sensitive_rest_path(&mutated.path) {
+                    out_method = mutated.method.as_str().to_string();
+                    out_path = mutated.path;
+                    out_body = mutated.body.map(Bytes::from).unwrap_or_default();
+                    let mut merged = HeaderMap::new();
+                    for (name, val) in &mutated.headers {
+                        if is_scrubbed_header(name.as_str()) {
+                            continue;
+                        }
+                        if let (Ok(hn), Ok(hv)) = (
+                            HeaderName::from_bytes(name.as_bytes()),
+                            HeaderValue::from_str(val),
+                        ) {
+                            merged.insert(hn, hv);
+                        }
+                    }
+                    for (name, val) in &original_headers {
+                        if is_scrubbed_header(name.as_str()) {
+                            merged.insert(name.clone(), val.clone());
+                        }
+                    }
+                    out_headers = merged;
                 }
             }
-            for (name, val) in &original_headers {
-                if is_scrubbed_header(name.as_str()) {
-                    merged.insert(name.clone(), val.clone());
-                }
-            }
-            out_headers = merged;
         }
     }
 
@@ -532,9 +536,12 @@ async fn forward_http_request(
         Instant::now(),
     );
 
-    let effective_resp = ctx
-        .rest_pipeline
-        .run_response_hooks("proxy", &raw_req, &raw_resp);
+    let effective_resp = if is_sensitive_rest_path(&path_and_query) || is_sensitive_rest_path(&out_path) {
+        raw_resp
+    } else {
+        ctx.rest_pipeline
+            .run_response_hooks("proxy", &raw_req, &raw_resp)
+    };
     Ok(btree_to_response(effective_resp))
 }
 

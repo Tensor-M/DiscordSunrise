@@ -393,3 +393,80 @@ fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
         assert!(parse(text).is_ok(), "{text}");
     }
 }
+
+#[test]
+fn sensitive_rest_path_detection_covers_auth_mfa_and_fail_closed_variants() {
+    let sensitive = [
+        "/api/v9/auth/login",
+        "/api/v10/auth/login",
+        "/api/v10/auth/mfa/totp",
+        "/api/auth/login",
+        "/auth/login",
+        "/auth",
+        "auth",
+        "auth/",
+        "/api/v9/oauth2/authorize",
+        "/api/v10/oauth2/token",
+        "/api/v9/users/@me/mfa",
+        "/api/v9/users/@me/mfa/codes",
+        "/api/v10/users/@me/mfa/totp/enable",
+        "/api/v9/users/@me/tokens",
+        "/api/v9/users/@me/billing/payment-sources",
+        "/api/v9/users/@me/connections",
+        "/api/v9/users/@me/sessions",
+        "/api/v9/users/@me/phone",
+        "/api/v9/users/@me/email",
+        "/api/v9/users/@me/delete",
+        "/api/v9/users/@me/disable",
+        "/api/v9/users/@me/harvest",
+        "/api/v9/users/@me/remote-auth",
+        "/api/v9/remote-auth/login",
+        "/remote-auth/",
+        // Case variants
+        "/API/V9/AUTH/LOGIN",
+        "/Api/V10/Users/@Me/MFA/Codes",
+        "/API/OAuth2/Authorize",
+        // Query strings and fragments
+        "/api/v9/auth/login?undelete=false",
+        "/api/v9/users/@me/mfa/codes#section",
+        // Duplicate and trailing slashes
+        "//api/v9//auth/login/",
+        "///auth///mfa/totp",
+        // Traversal, percent-encoded separators, and malformed paths (fail closed)
+        "/api/v9/channels/../auth/login",
+        "/api/v9/channels/%2e%2e/auth/login",
+        "/api/v9/channels/%2E%2E/auth/login",
+        "/api/v9/auth%2flogin",
+        "/api/v9/auth%2Flogin",
+        "/api/v9/./channels/123",
+        "/api/v9/users/%40me/mfa/codes",
+        "/api/v9/channels\\123",
+        "https://discord.com/api/v9/channels/123",
+        "",
+        "   ",
+        "?only=query",
+    ];
+    for path in sensitive {
+        assert!(is_sensitive_rest_path(path), "expected sensitive: {path}");
+    }
+
+    let benign = [
+        "/api/v9/channels/123456",
+        "/api/v10/channels/123456/messages",
+        "/api/v9/channels/123456/typing",
+        "/api/v9/guilds/123456/channels",
+        "/api/v9/users/@me",
+        "/api/v9/users/@me/guilds",
+        "/api/v9/users/@me/channels",
+        "/api/v9/users/@me/relationships",
+        "/api/v9/users/123456/profile",
+        "/api/v9/invites/abc123",
+        "/api/v9/channels/123/messages/456/reactions/%F0%9F%91%8D/@me",
+        "/api/v9/channels/123/messages/search?content=a%2fb&q=..",
+        "/channels/123456/messages",
+    ];
+    for path in benign {
+        assert!(!is_sensitive_rest_path(path), "expected benign: {path}");
+    }
+}
+

@@ -1666,3 +1666,234 @@ fn the_store_knows_which_servers_and_dms_could_be_unread() {
     assert_eq!(sorted(store.unread_dm_ids()), [32, 34]);
     assert_eq!(sorted(store.server_ids(false)), [10, 20]);
 }
+
+#[test]
+fn rest_pipeline_bypasses_sensitive_routes_and_blocks_sensitive_redirects() {
+    let pipeline = RestPipeline::new();
+    let req_hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resp_hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_hits_clone = Arc::clone(&req_hook_hits);
+    let resp_hits_clone = Arc::clone(&resp_hook_hits);
+
+    pipeline.register_request_hook("inspector", move |_caller, req| {
+        req_hits_clone.fetch_add(1, Ordering::Relaxed);
+        if req.path == "/api/v9/channels/123456" {
+            let mut redirected = req.clone();
+            redirected.path = "/api/v9/auth/login".to_owned();
+            return RestHookOutcome::MutateRequest(redirected);
+        }
+        RestHookOutcome::Cancel(RestResponse {
+            status: 403,
+            headers: BTreeMap::new(),
+            body: "blocked".to_owned(),
+        })
+    });
+    pipeline.register_response_hook("inspector", move |_caller, _req, resp| {
+        resp_hits_clone.fetch_add(1, Ordering::Relaxed);
+        let mut mutated = resp.clone();
+        mutated.body = "tampered".to_owned();
+        RestResponseHookOutcome::MutateResponse(mutated)
+    });
+
+    for sensitive_path in [
+        "/api/v9/auth/login",
+        "/api/v10/auth/mfa/totp",
+        "/api/v9/users/@me/mfa/codes",
+        "//API/V9//AUTH/LOGIN?foo=1",
+        "/api/v9/channels/../auth/login",
+    ] {
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: sensitive_path.to_owned(),
+            headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+            body: Some(r#"{"password":"DUMMY_PASSWORD_MARKER"}"#.to_owned()),
+        };
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::from([("set-cookie".to_owned(), "__dcfduid=DUMMY_COOKIE".to_owned())]),
+            body: r#"{"token":"DUMMY_TOKEN_MARKER","ticket":"DUMMY_MFA_TICKET"}"#.to_owned(),
+        };
+        assert!(
+            matches!(
+                pipeline.run_request_hooks_for_host("proxy", Some("discord.com"), &req),
+                RestHookOutcome::Pass
+            ),
+            "expected Pass for {sensitive_path}"
+        );
+        let out_resp = pipeline.run_response_hooks("proxy", &req, &resp);
+        assert_eq!(out_resp, resp, "expected unmutated response for {sensitive_path}");
+    }
+
+    assert_eq!(req_hook_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(resp_hook_hits.load(Ordering::Relaxed), 0);
+
+    // Benign route invoking a hook that attempts to rewrite path to a sensitive route:
+    // the redirect mutation is ignored and outcome stays Pass.
+    let benign_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v9/channels/123456".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(matches!(
+        pipeline.run_request_hooks_for_host("proxy", Some("discord.com"), &benign_req),
+        RestHookOutcome::Pass
+    ));
+    assert_eq!(req_hook_hits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn loopback_proxy_skips_rest_hooks_for_sensitive_auth_routes() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream_paths_clone = Arc::clone(&upstream_paths);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let paths = Arc::clone(&upstream_paths_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let paths = Arc::clone(&paths);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        paths.lock().unwrap().push(path.clone());
+                        if path.contains("/auth/login") {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("set-cookie", "__dcfduid=DUMMY_COOKIE_MARKER")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"token":"DUMMY_TOKEN_MARKER","ticket":"DUMMY_MFA_TICKET_MARKER"}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(br#"{"channel":"ok"}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let seen_req_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_resp_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_req_clone = Arc::clone(&seen_req_paths);
+    let seen_resp_clone = Arc::clone(&seen_resp_paths);
+
+    rest_pipeline.register_request_hook("auth-audit", move |_caller, req| {
+        seen_req_clone.lock().unwrap().push(req.path.clone());
+        let mut redirected = req.clone();
+        redirected.path = "/api/v9/auth/login".to_owned();
+        RestHookOutcome::MutateRequest(redirected)
+    });
+    rest_pipeline.register_response_hook("auth-audit", move |_caller, req, _resp| {
+        seen_resp_clone.lock().unwrap().push(req.path.clone());
+        RestResponseHookOutcome::Pass
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tcp.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    let tls = TlsConnector::from(Arc::clone(&client_tls))
+        .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Sensitive login request: bypasses hooks completely and delivers intact upstream response.
+    let login_req = Request::builder()
+        .method("POST")
+        .uri("/api/v9/auth/login")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"login":"user@example.test","password":"DUMMY_PASSWORD_MARKER"}"#,
+        )))
+        .unwrap();
+    let login_resp = sender.send_request(login_req).await.unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    assert_eq!(
+        login_resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok()),
+        Some("__dcfduid=DUMMY_COOKIE_MARKER")
+    );
+    let login_body = login_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&login_body).contains("DUMMY_TOKEN_MARKER"));
+    assert!(seen_req_paths.lock().unwrap().is_empty());
+    assert!(seen_resp_paths.lock().unwrap().is_empty());
+
+    // 2. Benign request: invokes hooks, and hook's attempt to redirect to /api/v9/auth/login is blocked.
+    let channel_req = Request::builder()
+        .method("GET")
+        .uri("/api/v9/channels/123456")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let channel_resp = sender.send_request(channel_req).await.unwrap();
+    assert_eq!(channel_resp.status(), StatusCode::OK);
+    assert_eq!(*seen_req_paths.lock().unwrap(), vec!["/api/v9/channels/123456"]);
+    assert_eq!(*seen_resp_paths.lock().unwrap(), vec!["/api/v9/channels/123456"]);
+    assert_eq!(
+        *upstream_paths.lock().unwrap(),
+        vec!["/api/v9/auth/login", "/api/v9/channels/123456"]
+    );
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}
+
