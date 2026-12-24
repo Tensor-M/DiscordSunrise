@@ -5,6 +5,7 @@ import {
   OptionType,
   bindLocal,
   bindSetting,
+  createSunriseClient,
   definePlugin,
   definePluginSettings,
   expr,
@@ -193,6 +194,33 @@ describe("@sunrise/sdk", () => {
     plugin.stop();
     expect(cleanups).toBe(3);
     expect(stops).toBe(4);
+    host.cleanup();
+  });
+
+  test("undoing a command leaves the others", () => {
+    const host = createMockHost("undo-tester");
+    const [ctx, other] = [createSunriseClient("undo-tester"), createSunriseClient("undo-tester")];
+    const add = (name: string, reply: string, { commands } = ctx) =>
+      commands.register({ name, description: name, options: [] }, () => reply);
+    const names = () => [...host.state.commands.keys()].sort();
+
+    const undoOne = add("one", "one");
+    const undoTwo = add("/Two", "two");
+    add("three", "three", other);
+    undoOne();
+    undoOne();
+    expect(names()).toEqual(["/Two", "three"]);
+    expect(host.runCommand("three").reply_text).toBe("three");
+
+    add("two", "new two");
+    undoTwo();
+    expect(host.runCommand("two").reply_text).toBe("new two");
+
+    ctx.commands.unregisterAll();
+    const undoFour = add("four", "four");
+    expect(names()).toEqual(["four"]);
+    undoFour();
+    expect(names()).toEqual([]);
     host.cleanup();
   });
 

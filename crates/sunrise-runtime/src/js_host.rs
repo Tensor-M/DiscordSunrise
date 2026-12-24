@@ -2932,7 +2932,9 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     .require(PluginPermission::COMMANDS, "commands.unregisterAll")
                     .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().clear_commands = true;
+                    let mut pending = st.pending.lock();
+                    pending.commands.clear();
+                    pending.clear_commands = true;
                 } else {
                     st.commands.unregister_plugin(&st.plugin_id);
                     let _ = st.bridge.unregister_plugin_commands(&st.plugin_id);

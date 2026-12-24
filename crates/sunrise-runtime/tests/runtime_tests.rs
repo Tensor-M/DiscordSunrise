@@ -5476,3 +5476,48 @@ fn running_out_of_memory_never_crashes() {
     }
     assert!(stopped > 30, "only {stopped} ran out of memory");
 }
+
+#[test]
+fn undoing_a_command_leaves_the_others() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        import { createSunriseClient, definePlugin } from "@sunrise/sdk";
+        export default definePlugin({
+            id: "undo",
+            name: "Undo",
+            description: "",
+            permissions: ["COMMANDS", "UI_SLOTS"],
+            start(ctx) {
+                const add = (name, reply, { commands } = ctx) =>
+                    commands.register({ name, description: name, options: [] }, () => reply);
+                const other = createSunriseClient();
+                const undo = [add("one", "one"), add("two", "two"), add("gone", "gone")];
+                undo[2]();
+                ctx.slots.onEvent(1, () => undo[0]());
+                ctx.slots.onEvent(2, () => {
+                    const old = undo[1];
+                    undo[1] = add("two", "new two");
+                    old();
+                    undo.push(add("three", "three", other));
+                });
+                ctx.slots.onEvent(3, () => undo[1]());
+            },
+        });
+    "#;
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("undo", false, perms), source, "index.js").unwrap();
+    let click = |handler| runtime.dispatch_ui_event("undo", handler, UiEvent::Click).unwrap();
+
+    assert_eq!(command_names(&runtime), ["one", "two"]);
+    click(1);
+    click(1);
+    assert_eq!(command_names(&runtime), ["two"]);
+    assert_eq!(reply(&runtime, "/two").as_deref(), Some("two"));
+    click(2);
+    assert_eq!(command_names(&runtime), ["three", "two"]);
+    assert_eq!(reply(&runtime, "/two").as_deref(), Some("new two"));
+    click(3);
+    assert_eq!(command_names(&runtime), ["three"]);
+    assert_eq!(reply(&runtime, "/three").as_deref(), Some("three"));
+    assert_eq!(bridge.commands.lock().len(), 1);
+}
