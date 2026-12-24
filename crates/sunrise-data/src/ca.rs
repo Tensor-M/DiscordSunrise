@@ -7,7 +7,7 @@ use rcgen::{
     SanType,
 };
 use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use sha2::{Digest, Sha256};
 
 use crate::error::DataError;
@@ -21,17 +21,43 @@ pub const ALLOWED_PROXY_HOSTS: &[&str] = &[
 ];
 
 pub fn normalize_dns_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let trimmed = host.trim();
+    let stripped = if trimmed.ends_with("..") {
+        trimmed
+    } else {
+        trimmed.strip_suffix('.').unwrap_or(trimmed)
+    };
+    stripped.to_ascii_lowercase()
+}
+
+pub fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    matches!(ServerName::try_from(host), Ok(ServerName::DnsName(_)))
 }
 
 pub fn is_allowed_proxy_host(host: &str) -> bool {
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let normalized = normalize_dns_host(host);
-    if normalized.is_empty()
-        || normalized.contains('/')
-        || normalized.contains(':')
-        || normalized.contains('@')
-        || normalized.parse::<std::net::IpAddr>().is_ok()
-    {
+    if !is_valid_dns_hostname(&normalized) || normalized.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
     ALLOWED_PROXY_HOSTS.iter().any(|allowed| {
@@ -144,7 +170,7 @@ impl EphemeralCa {
 
     pub fn issue_leaf_for_host(&self, host: &str) -> Result<Arc<LeafCertBundle>, DataError> {
         let normalized = normalize_dns_host(host);
-        if !is_allowed_proxy_host(&normalized) {
+        if !is_allowed_proxy_host(host) {
             return Err(DataError::DisallowedHost(normalized));
         }
         if let Some(cached) = self.leaf_cache.get(&normalized) {
@@ -157,13 +183,16 @@ impl EphemeralCa {
 
     pub fn issue_loopback_test_leaf(&self, host: &str) -> Result<Arc<LeafCertBundle>, DataError> {
         let normalized = normalize_dns_host(host);
-        if !is_allowed_proxy_host(&normalized) {
+        if !is_allowed_proxy_host(host) {
             return Err(DataError::DisallowedHost(normalized));
         }
         self.issue_leaf_for_host(&normalized)
     }
 
     fn mint_leaf_internal(&self, normalized_host: &str) -> Result<LeafCertBundle, DataError> {
+        if !is_valid_dns_hostname(normalized_host) {
+            return Err(DataError::DisallowedHost(normalized_host.to_string()));
+        }
         let dns_name = normalized_host
             .to_string()
             .try_into()

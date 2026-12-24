@@ -28,7 +28,7 @@ use sunrise_data::{
     RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker,
     TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX, ZlibStreamCompressor,
     ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor, is_allowed_proxy_host,
-    route_bucket_key, sha256_bytes,
+    is_valid_dns_hostname, route_bucket_key, sha256_bytes,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -576,17 +576,71 @@ fn ephemeral_ca_name_constraints_and_thumbprint() {
         ]
     );
 
-    assert!(is_allowed_proxy_host("discord.com"));
-    assert!(is_allowed_proxy_host("canary.discord.com"));
-    assert!(is_allowed_proxy_host("gateway.discord.gg"));
-    assert!(is_allowed_proxy_host("cdn.discordapp.com"));
-    assert!(!is_allowed_proxy_host("evil.com"));
-    assert!(!is_allowed_proxy_host("notdiscord.com"));
-    assert!(!is_allowed_proxy_host("127.0.0.1"));
+    let max_label_host = format!("{}.discord.com", "a".repeat(63));
+    let overlong_label_host = format!("{}.discord.com", "a".repeat(64));
+    let overlong_total_host = format!(
+        "{}.{}.{}.{}.discord.com",
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60),
+        "d".repeat(65)
+    );
+    assert!(overlong_total_host.len() > 253);
+
+    for valid in [
+        "discord.com",
+        "discord.com.",
+        "DISCORD.COM",
+        "canary.discord.com",
+        "a-1.discord.com",
+        "gateway.discord.gg",
+        "cdn.discordapp.com",
+        max_label_host.as_str(),
+    ] {
+        assert!(is_allowed_proxy_host(valid), "expected valid host: {valid}");
+    }
+    assert!(is_valid_dns_hostname("discord.com"));
+    assert!(is_valid_dns_hostname("a-1.discord.com"));
+    assert!(!is_valid_dns_hostname("*.discord.com"));
+    assert!(!is_valid_dns_hostname("127.0.0.1"));
+
+    for invalid in [
+        "evil.com",
+        "notdiscord.com",
+        "127.0.0.1",
+        "*.discord.com",
+        ".discord.com",
+        "discord.com..",
+        "a..discord.com",
+        "-a.discord.com",
+        "a-.discord.com",
+        r"evil.com\.discord.com",
+        "evil.com?.discord.com",
+        "evil.com#.discord.com",
+        "a b.discord.com",
+        " discord.com",
+        "discord.com\t",
+        overlong_label_host.as_str(),
+        overlong_total_host.as_str(),
+    ] {
+        assert!(
+            !is_allowed_proxy_host(invalid),
+            "expected invalid host to be rejected: {invalid:?}"
+        );
+        assert!(
+            ca.issue_leaf_for_host(invalid).is_err(),
+            "expected issue_leaf_for_host to reject: {invalid:?}"
+        );
+        assert!(
+            ca.issue_loopback_test_leaf(invalid).is_err(),
+            "expected issue_loopback_test_leaf to reject: {invalid:?}"
+        );
+    }
 
     let leaf = ca.issue_leaf_for_host("gateway.discord.gg").unwrap();
     assert_eq!(leaf.host, "gateway.discord.gg");
-    assert!(ca.issue_leaf_for_host("evil.com").is_err());
+    let fqdn_leaf = ca.issue_leaf_for_host("discord.com.").unwrap();
+    assert_eq!(fqdn_leaf.host, "discord.com");
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
@@ -1021,7 +1075,15 @@ async fn loopback_proxy_connect_http_and_ws_forwarding() {
         .with_no_client_auth(),
     );
 
-    {
+    for denied_authority in [
+        "evil.com:443",
+        "*.discord.com:443",
+        ".discord.com:443",
+        "a..discord.com:443",
+        "discord.com..:443",
+        "-a.discord.com:443",
+        "a-.discord.com:443",
+    ] {
         let tcp = TcpStream::connect(proxy_addr).await.unwrap();
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
@@ -1030,11 +1092,45 @@ async fn loopback_proxy_connect_http_and_ws_forwarding() {
         });
         let deny_req = Request::builder()
             .method("CONNECT")
-            .uri("evil.com:443")
+            .uri(denied_authority)
             .body(Full::new(Bytes::new()))
             .unwrap();
         let deny_resp = sender.send_request(deny_req).await.unwrap();
-        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            deny_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for CONNECT {denied_authority}"
+        );
+    }
+
+    for denied_host_header in [
+        "*.discord.com",
+        ".discord.com",
+        "a..discord.com",
+        "discord.com..",
+        r"evil.com\.discord.com",
+        "evil.com?.discord.com",
+        "evil.com#.discord.com",
+        "a b.discord.com",
+    ] {
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let deny_req = Request::builder()
+            .method("GET")
+            .uri("/api/v10/users/@me")
+            .header("Host", denied_host_header)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let deny_resp = sender.send_request(deny_req).await.unwrap();
+        assert_eq!(
+            deny_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for direct HTTP Host {denied_host_header:?}"
+        );
     }
 
     {
