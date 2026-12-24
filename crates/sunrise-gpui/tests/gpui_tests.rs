@@ -7508,3 +7508,292 @@ fn github_links_only_contain_what_belongs_in_them() {
         assert_eq!(plugin_source_url(&package("a", path)), None, "{path}");
     }
 }
+
+fn collect_shape_colors(shape: &epaint::Shape, out: &mut Vec<egui::Color32>) {
+    match shape {
+        epaint::Shape::Vec(shapes) => {
+            for s in shapes {
+                collect_shape_colors(s, out);
+            }
+        }
+        epaint::Shape::Rect(rect) => {
+            out.push(rect.fill);
+            out.push(rect.stroke.color);
+        }
+        epaint::Shape::Text(text) => {
+            out.push(text.fallback_color);
+            for section in &text.galley.job.sections {
+                out.push(section.format.color);
+            }
+        }
+        epaint::Shape::Circle(circle) => {
+            out.push(circle.fill);
+            out.push(circle.stroke.color);
+        }
+        epaint::Shape::Path(path) => {
+            out.push(path.fill);
+            if let epaint::ColorMode::Solid(c) = path.stroke.color {
+                out.push(c);
+            }
+        }
+        epaint::Shape::LineSegment { stroke, .. } => {
+            if let epaint::ColorMode::Solid(c) = stroke.color {
+                out.push(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn overlay_renderer_resolves_colors_from_passed_theme_tokens() {
+    use egui::{Color32, Context, Pos2, RawInput, Rect, Vec2};
+    use sunrise_gpui::d3d11_renderer::{
+        ScissorUiBatch, color_value_to_egui, render_scissor_ui_batches_in_egui,
+    };
+
+    let mut tokens = ManaThemeTokens::default();
+    let custom_brand = [11u8, 22, 33, 255];
+    let custom_override = [44u8, 55, 66, 220];
+    let rgba_direct = [12u8, 34, 56, 200];
+    let fallback = Color32::from_rgba_unmultiplied(77, 88, 99, 255);
+
+    tokens.brand_experiment = custom_brand;
+    tokens
+        .custom_overrides
+        .insert("custom_overlay_pill".to_owned(), custom_override);
+
+    assert_eq!(
+        color_value_to_egui(&ColorValue::Rgba(12, 34, 56, 200), &tokens, fallback),
+        Color32::from_rgba_unmultiplied(12, 34, 56, 200)
+    );
+    assert_eq!(
+        color_value_to_egui(
+            &ColorValue::Token("brand_experiment".to_owned()),
+            &tokens,
+            fallback,
+        ),
+        Color32::from_rgba_unmultiplied(11, 22, 33, 255)
+    );
+    assert_eq!(
+        color_value_to_egui(
+            &ColorValue::Token("custom_overlay_pill".to_owned()),
+            &tokens,
+            fallback,
+        ),
+        Color32::from_rgba_unmultiplied(44, 55, 66, 220)
+    );
+    assert_eq!(
+        color_value_to_egui(
+            &ColorValue::Token("nonexistent_overlay_token".to_owned()),
+            &tokens,
+            fallback,
+        ),
+        fallback
+    );
+
+    let batches = [ScissorUiBatch {
+        slot_id: "test-slot".to_owned(),
+        target_id: 42,
+        anchor_bounds: ClipRectF::new(10.0, 10.0, 400.0, 200.0),
+        content_mask: ClipRectF::new(0.0, 0.0, 640.0, 480.0),
+        root: 1,
+        nodes: vec![
+            UiNode {
+                id: 1,
+                widget_type: WidgetType::Column,
+                style: StyleProps::default(),
+                children: vec![2, 3, 4, 5],
+                ..Default::default()
+            },
+            UiNode {
+                id: 2,
+                widget_type: WidgetType::Box,
+                style: StyleProps {
+                    bg: Some(ColorValue::Rgba(
+                        rgba_direct[0],
+                        rgba_direct[1],
+                        rgba_direct[2],
+                        rgba_direct[3],
+                    )),
+                    ..Default::default()
+                },
+                children: vec![6],
+                ..Default::default()
+            },
+            UiNode {
+                id: 3,
+                widget_type: WidgetType::Box,
+                style: StyleProps {
+                    bg: Some(ColorValue::Token("brand_experiment".to_owned())),
+                    ..Default::default()
+                },
+                children: vec![7],
+                ..Default::default()
+            },
+            UiNode {
+                id: 4,
+                widget_type: WidgetType::Box,
+                style: StyleProps {
+                    bg: Some(ColorValue::Token("custom_overlay_pill".to_owned())),
+                    ..Default::default()
+                },
+                children: vec![8],
+                ..Default::default()
+            },
+            UiNode {
+                id: 5,
+                widget_type: WidgetType::Text("fallback-text".to_owned()),
+                style: StyleProps {
+                    fg: Some(ColorValue::Token("nonexistent_overlay_token".to_owned())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            UiNode {
+                id: 6,
+                widget_type: WidgetType::Text("rgba".to_owned()),
+                ..Default::default()
+            },
+            UiNode {
+                id: 7,
+                widget_type: WidgetType::Text("token".to_owned()),
+                ..Default::default()
+            },
+            UiNode {
+                id: 8,
+                widget_type: WidgetType::Text("override".to_owned()),
+                ..Default::default()
+            },
+        ],
+    }];
+
+    let ctx = Context::default();
+    let make_input = |time: f64| RawInput {
+        time: Some(time),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+        ..Default::default()
+    };
+    let _ = ctx.run(make_input(0.0), |ctx| {
+        let mut on_event = |_, _| {};
+        render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
+    });
+    let out = ctx.run(make_input(1.0), |ctx| {
+        let mut on_event = |_, _| {};
+        render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
+    });
+
+    let mut colors = Vec::new();
+    for clipped in &out.shapes {
+        collect_shape_colors(&clipped.shape, &mut colors);
+    }
+
+    let expected_rgba = Color32::from_rgba_unmultiplied(12, 34, 56, 200);
+    let expected_brand = Color32::from_rgba_unmultiplied(11, 22, 33, 255);
+    let expected_override = Color32::from_rgba_unmultiplied(44, 55, 66, 220);
+    let expected_fallback_fg = Color32::from_rgb(242, 243, 245);
+    let default_brand = Color32::from_rgba_unmultiplied(88, 101, 242, 255);
+
+    assert!(colors.contains(&expected_rgba), "RGBA bg must be rendered");
+    assert!(
+        colors.contains(&expected_brand),
+        "snapshot brand_experiment token must be rendered"
+    );
+    assert!(
+        !colors.contains(&default_brand),
+        "default/global brand_experiment must not override passed snapshot"
+    );
+    assert!(
+        colors.contains(&expected_override),
+        "snapshot custom_overrides token must be rendered"
+    );
+    assert!(
+        colors.contains(&expected_fallback_fg),
+        "unknown token must fall back to default fg Color32"
+    );
+}
+
+#[test]
+fn overlay_renderer_benchmark_100_nodes_100_custom_overrides() {
+    use egui::{Context, Pos2, RawInput, Rect, Vec2};
+    use std::time::Instant;
+    use sunrise_gpui::d3d11_renderer::{ScissorUiBatch, render_scissor_ui_batches_in_egui};
+
+    let mut tokens = ManaThemeTokens::default();
+    for i in 0..100u8 {
+        tokens.custom_overrides.insert(
+            format!("custom_override_{i:03}"),
+            [i.wrapping_mul(2), 100u8.wrapping_add(i), 200u8.wrapping_sub(i), 255],
+        );
+    }
+
+    let mut nodes = Vec::with_capacity(100);
+    let child_ids: Vec<u32> = (2..=100).collect();
+    nodes.push(UiNode {
+        id: 1,
+        widget_type: WidgetType::Column,
+        style: StyleProps {
+            bg: Some(ColorValue::Token("background_primary".to_owned())),
+            fg: Some(ColorValue::Token("text_normal".to_owned())),
+            ..Default::default()
+        },
+        children: child_ids,
+        ..Default::default()
+    });
+    for i in 0..99u32 {
+        nodes.push(UiNode {
+            id: i + 2,
+            widget_type: WidgetType::Badge(format!("node-{i}")),
+            style: StyleProps {
+                fg: Some(ColorValue::Token(format!("custom_override_{:03}", i % 100))),
+                bg: Some(ColorValue::Token(format!(
+                    "custom_override_{:03}",
+                    (i + 50) % 100
+                ))),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    assert_eq!(nodes.len(), 100);
+
+    let batches = [ScissorUiBatch {
+        slot_id: "bench-slot".to_owned(),
+        target_id: 1,
+        anchor_bounds: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
+        content_mask: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
+        root: 1,
+        nodes,
+    }];
+
+    let ctx = Context::default();
+    let make_input = |time: f64| RawInput {
+        time: Some(time),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+        ..Default::default()
+    };
+
+    // Warmup frame
+    let _ = ctx.run(make_input(0.0), |ctx| {
+        let mut on_event = |_, _| {};
+        render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
+    });
+
+    const ITERATIONS: u32 = 50;
+    let start = Instant::now();
+    let mut total_shapes = 0usize;
+    for i in 0..ITERATIONS {
+        let out = ctx.run(make_input(1.0 + f64::from(i) * 0.016), |ctx| {
+            let mut on_event = |_, _| {};
+            render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
+        });
+        total_shapes += out.shapes.len();
+    }
+    let elapsed = start.elapsed();
+    let avg_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(ITERATIONS);
+    assert!(total_shapes > 0, "benchmark frames must emit shapes");
+    eprintln!(
+        "overlay_renderer_benchmark_100_nodes_100_custom_overrides: {ITERATIONS} frames in {:?} ({avg_us:.1} us/frame)",
+        elapsed
+    );
+}
