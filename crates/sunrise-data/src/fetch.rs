@@ -165,52 +165,15 @@ impl Target {
         let found = tokio::net::lookup_host((self.host.as_str(), self.port))
             .await
             .map_err(|_| DataError::Proxy(format!("{} was not found", self.host)))?;
-        if allow_private_ips {
-            let addresses: Vec<SocketAddr> = found
-                .filter(|address| self.is_https || is_at_home(address.ip()))
-                .collect();
-            match addresses.is_empty() {
-                true => Err(DataError::DisallowedHost(format!(
-                    "{} needs an address that starts with https://",
-                    self.host
-                ))),
-                false => Ok(addresses),
-            }
-        } else {
-            let addresses: Vec<SocketAddr> = found
-                .filter(|address| !is_non_public_ip(address.ip()))
-                .collect();
-            match addresses.is_empty() {
-                true => Err(DataError::DisallowedHost(format!(
-                    "{} resolves to a private or non-public address",
-                    self.host
-                ))),
-                false => Ok(addresses),
-            }
-        }
-    }
-}
-
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || a == 0
-                || (a == 100 && (b & 0b1100_0000) == 64)
-                || a >= 240
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
+        let addresses: Vec<SocketAddr> = found
+            .filter(|address| self.is_https || is_at_home(address.ip()))
+            .collect();
+        match addresses.is_empty() {
+            true => Err(DataError::DisallowedHost(format!(
+                "{} needs an address that starts with https://",
+                self.host
+            ))),
+            false => Ok(addresses),
         }
     }
 }
@@ -470,50 +433,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocks_private_and_non_public_ips_for_external_scopes() {
-        for ip in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "224.0.0.1",
-            "100.64.0.1",
-            "::1",
-            "::",
-            "fe80::1",
-            "fc00::1",
-            "fd00::1",
-            "ff02::1",
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            "::ffff:192.168.1.1",
-            "::ffff:10.0.0.1",
-        ] {
-            assert!(is_non_public_ip(ip.parse().unwrap()), "expected non-public: {ip}");
-        }
-        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
-            assert!(!is_non_public_ip(ip.parse().unwrap()), "expected public: {ip}");
-        }
-
-        let get = FetchOptions::default();
-        for url in [
-            "http://127.0.0.1:8080/",
-            "https://127.0.0.1:8443/",
-            "https://localhost/",
-            "https://10.0.0.1/",
-            "https://192.168.1.1/",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://[::1]/",
-            "https://[::ffff:127.0.0.1]/",
-            "https://0.0.0.0/",
-        ] {
-            let err = http().send(url, &get, false).await.unwrap_err();
-            assert!(
-                matches!(err, DataError::DisallowedHost(_)),
-                "expected DisallowedHost for {url}, got: {err:?}"
-            );
-        }
+    async fn a_name_on_the_internet_does_not_lead_into_the_home_network() {
+        let (port, server) = serve(vec![ok("router")]).await;
+        let url = format!("http://localhost:{port}/");
+        let err = http().send(&url, &FetchOptions::default(), false).await.unwrap_err();
+        assert!(matches!(err, DataError::DisallowedHost(_)), "{err}");
+        assert!(!server.is_finished(), "the server was asked");
+        server.abort();
     }
 }

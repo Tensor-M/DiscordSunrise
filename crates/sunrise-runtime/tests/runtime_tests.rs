@@ -2943,12 +2943,10 @@ fn permission_broker_enforces_strict_uri_parsing_and_private_ip_policy() {
     let p6 = PermissionBroker::from_scopes("p6", &["network:[::1]:8080"]).unwrap();
     assert!(p6.check_scope("network:[::1]").is_ok());
     assert!(p6.check_scope("network:[::1]:8080").is_ok());
-    assert!(p6.check_network_url("http://[::1]:8080/").is_err());
-    let p6_https = p6
-        .check_network_url_access("https://[::1]:8080/")
-        .expect("ipv6 scope normalized consistently");
-    assert_eq!(p6_https.host, "[::1]");
-    assert!(!p6_https.allow_private_ips);
+    let home = p6
+        .check_network_url_access("http://[::1]:8080/")
+        .expect("whoever allowed this saw that it is at home");
+    assert_eq!((home.host.as_str(), home.allow_private_ips), ("[::1]", true));
 }
 
 #[test]

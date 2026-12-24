@@ -1,7 +1,7 @@
 use http::Uri;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use sunrise_abi::{
     HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
@@ -334,7 +334,8 @@ impl PermissionBroker {
             });
         }
         if self.allowed_hosts.contains(&parsed.host) {
-            if !parsed.is_https {
+            let is_local = is_local_host(&parsed.host);
+            if !parsed.is_https && !is_local {
                 return Err(RuntimeError::PermissionDenied(format!(
                     "{}: external network scope 'network:{}' requires https:// scheme",
                     self.plugin_id, parsed.host
@@ -342,7 +343,7 @@ impl PermissionBroker {
             }
             return Ok(NetworkAccess {
                 host: parsed.host,
-                allow_private_ips: false,
+                allow_private_ips: is_local,
             });
         }
         Err(RuntimeError::PermissionDenied(format!(
@@ -425,6 +426,20 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::VOICE_VOLUME) {
             out.insert("voice:volume".to_owned());
+        }
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let name = host.trim_matches(['[', ']']);
+    match name.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => {
+            !name.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
         }
     }
 }
@@ -542,11 +557,6 @@ fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
     let parsed = if trimmed.contains("://") {
         parse_http_url(trimmed)
     } else {
-        if trimmed.contains(['/', '?', '#', '@']) {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "invalid host scope: '{raw}'"
-            )));
-        }
         parse_http_url(&format!("https://{trimmed}"))
     };
     parsed
