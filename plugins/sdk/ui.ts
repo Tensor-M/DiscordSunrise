@@ -134,13 +134,15 @@ export interface FlattenedTree {
   handlers: Map<HandlerId, (event: UiEvent) => void>;
 }
 
-let nextHandlerSeed = 1000;
+const FIRST_HANDLER_ID = 1 << 20;
+
+let nextHandlerSeed = FIRST_HANDLER_ID;
 
 export function allocateHandlerId(): HandlerId {
   return nextHandlerSeed++;
 }
 
-export function resetHandlerIds(seed = 1000): void {
+export function resetHandlerIds(seed = FIRST_HANDLER_ID): void {
   nextHandlerSeed = seed;
 }
 

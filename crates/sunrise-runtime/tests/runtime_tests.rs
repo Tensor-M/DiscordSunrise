@@ -69,6 +69,7 @@ struct TestBridge {
     style_enabled: Mutex<BTreeMap<String, bool>>,
     templates: Mutex<Vec<TemplateDef>>,
     batches: Mutex<Vec<SlotCommitBatch>>,
+    drawn_rows: Mutex<BTreeMap<Snowflake, Option<u32>>>,
     commands: Mutex<Vec<CommandDef>>,
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
@@ -111,6 +112,7 @@ impl Default for TestBridge {
             style_enabled: Mutex::new(BTreeMap::new()),
             templates: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
+            drawn_rows: Mutex::default(),
             commands: Mutex::new(Vec::new()),
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
@@ -581,8 +583,10 @@ impl sunrise_abi::RowDecorator for TestBridge {
         &self,
         plugin_id: &str,
         handler_id: u32,
-        _drawn: Vec<sunrise_abi::Decoration>,
+        drawn: Vec<sunrise_abi::Decoration>,
     ) -> Result<(), BridgeError> {
+        let clickable = drawn.iter().map(|row| (row.id, row.nodes.iter().find_map(|node| node.on_click)));
+        self.drawn_rows.lock().extend(clickable);
         self.decorator_calls
             .lock()
             .push(format!("set:{plugin_id}:{handler_id}"));
@@ -5147,6 +5151,60 @@ fn late_commands_need_the_permission() {
 }
 
 #[test]
+fn forgotten_click_handlers_free_their_memory() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                globalThis.clicks = [];
+                globalThis.next = 10;
+                const draw = (id) => {
+                    const data = "x".repeat(1000) + id;
+                    ctx.slots.onEvent(id, () => clicks.push(data.length));
+                };
+                draw(1);
+                ctx.slots.onEvent(2, () => {
+                    for (let i = 0; i < 200; i++) {
+                        draw(next);
+                        if (next > 20) ctx.slots.offEvent(next - 10);
+                        next++;
+                    }
+                });
+                ctx.slots.onEvent(3, () => {
+                    ctx.slots.offEvent(3);
+                    ctx.slots.offEvent(3);
+                    ctx.slots.offEvent(999999);
+                    clicks.push("once");
+                });
+            }
+        });
+    "#;
+    let perms = PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("drawer", false, perms), source, "index.js").unwrap();
+    let click = |handler| runtime.dispatch_ui_event("drawer", handler, UiEvent::Click).unwrap();
+    let eval = |script: &str| runtime.js_host().eval_plugin_script("drawer", script).unwrap();
+    let memory = || {
+        let statuses = runtime.js_statuses();
+        statuses.iter().find(|status| status.id == "drawer").unwrap().memory_used_bytes
+    };
+
+    (0..10).for_each(|_| click(2));
+    let before = memory();
+    (0..200).for_each(|_| click(2));
+    let grown = memory().saturating_sub(before);
+    assert!(grown < 100_000, "{grown} bytes more after 40,000 drawings");
+    assert_eq!(eval("Object.keys(__sunrise_ui_handlers).length"), "14");
+
+    click(1);
+    click(3);
+    click(3);
+    let last: u32 = eval("next - 1").parse().unwrap();
+    click(last);
+    click(last - 100);
+    assert_eq!(eval("clicks"), r#"[1001,"once",1005]"#);
+}
+
+#[test]
 fn nothing_is_left_of_a_plugin_whose_command_is_refused() {
     let (runtime, bridge, _frames) = make_runtime();
     let good = late_command_plugin(r#"add("one", "one");"#);
@@ -5165,4 +5223,49 @@ fn nothing_is_left_of_a_plugin_whose_command_is_refused() {
 
     runtime.load_js_plugin(plugin(), &good, "index.js").unwrap();
     assert_eq!(reply(&runtime, "/one").as_deref(), Some("one in 7"));
+}
+
+#[test]
+fn a_plugin_can_draw_clickable_rows_for_weeks() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let sdk = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/dist/sdk.js");
+    let sdk = std::fs::read_to_string(sdk).expect("bun run build in plugins/ first");
+    runtime.js_host().register_virtual_module("@sunrise/sdk", sdk);
+    let source = r#"
+        import { definePlugin, ui } from "@sunrise/sdk";
+        globalThis.clicks = [];
+        export default definePlugin({
+            id: "drawer",
+            name: "Drawer",
+            description: "",
+            permissions: ["UI_SLOTS"],
+            start(ctx) {
+                const draw = (id) => ui.row({ tooltip: "Translate", onClick: () => clicks.push(id) }, ui.icon("Language"));
+                for (const place of ["msg-bar-", "message-content-", "member-row-"]) ctx.gui.decorate(place, draw);
+            },
+        });
+    "#;
+    runtime.load_js_plugin(manifest("drawer", false, PluginPermission::UI_SLOTS), source, "index.js").unwrap();
+    let added = bridge.decorator_calls.lock().clone();
+    let decorators: Vec<u32> = added.iter().map(|call| call.rsplit(':').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(decorators.len(), 3);
+    let ask = |decorator: u32, ids: std::ops::Range<u64>| {
+        let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
+        let event = UiEvent::Submit(serde_json::to_string(&ids).unwrap());
+        runtime.dispatch_ui_event("drawer", decorator, event).unwrap();
+    };
+    let memory = || runtime.js_statuses()[0].memory_used_bytes;
+
+    let first = 1_300_000_000_000_000_000;
+    for batch in 0..1500 {
+        ask(decorators[batch as usize % 3], first + batch * 16..first + (batch + 1) * 16);
+    }
+    assert!(memory() < 12 * 1024 * 1024, "{} bytes", memory());
+
+    let rows = std::mem::take(&mut *bridge.drawn_rows.lock());
+    for (_, handler) in rows.iter().rev().take(1024) {
+        runtime.dispatch_ui_event("drawer", handler.unwrap(), UiEvent::Click).unwrap();
+    }
+    let clicked = runtime.js_host().eval_plugin_script("drawer", "String(new Set(clicks).size)").unwrap();
+    assert_eq!(clicked, "1024");
 }

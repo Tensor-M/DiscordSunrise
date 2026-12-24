@@ -35,8 +35,8 @@ use crate::ui_kit::{
 pub(crate) const HOST_PREFIX: &str = "snr-";
 const MIN_RESTING_HOSTS: usize = 8192;
 
-const MAX_ENTRIES: usize = 2048;
-const KEPT_ENTRIES: usize = 1536;
+const MAX_ENTRIES: usize = 1024;
+const KEPT_ENTRIES: usize = 768;
 const MAX_IDS_PER_REQUEST: usize = 64;
 const MAX_VIEWS_PER_ENTRY: usize = 4;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);

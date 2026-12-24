@@ -13,8 +13,9 @@ use crate::proto::{
 };
 use crate::store::{ShadowStoreReader, Snowflake};
 use crate::ui::{
-    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, ModalSpec, PluginSettingsSectionSpec,
-    SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef, TitleBarButtonSpec,
+    ChatbarButtonSpec, ContextMenuItemSpec, GuiMutationRule, HandlerId, ModalSpec,
+    PluginSettingsSectionSpec, SlotCommitBatch, SlotDiagnostics, SlotStatus, TemplateDef,
+    TitleBarButtonSpec,
 };
 
 #[derive(Debug, Error)]
@@ -147,6 +148,7 @@ pub trait SlotCommitSink: Send + Sync {
     ) -> Result<(), BridgeError> {
         Ok(())
     }
+    fn forget_handler(&self, _plugin_id: &str, _handler_id: HandlerId) {}
     fn slot_status(&self, slot_id: &str) -> SlotStatus;
     fn slot_diagnostics(&self) -> Vec<SlotDiagnostics> {
         Vec::new()

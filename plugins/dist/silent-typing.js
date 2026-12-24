@@ -1,7 +1,8 @@
 function toSnowflake(id) {
   return String(id);
 }
-var nextHandlerSeed = 1000;
+var FIRST_HANDLER_ID = 1 << 20;
+var nextHandlerSeed = FIRST_HANDLER_ID;
 function allocateHandlerId() {
   return nextHandlerSeed++;
 }
@@ -608,6 +609,7 @@ function createAccount(raw, listen) {
 }
 
 var STATUS_DOT = "avatar-status-";
+var MAX_CLICKABLE_ROWS = 1100;
 function createDecorate(host) {
   const client = {
     replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
@@ -621,11 +623,23 @@ function createDecorate(host) {
         };
       }
       const handlerId = allocateHandlerId();
-      const drawOne = (id) => {
+      let isStopped = false;
+      const running = host.running();
+      const listener = host.handlers().drawings();
+      const rows = host.handlers().drawings();
+      const keepHandlers = (drawn) => {
+        for (const [id, own] of drawn)
+          rows.set(id, own);
+        const oldest = rows.dropOldest(MAX_CLICKABLE_ROWS);
+        if (oldest.length > 0)
+          host.raw()?.refreshDecorations(handlerId, JSON.stringify(oldest));
+      };
+      const drawOne = (id, own) => {
         try {
           const drawing = draw(id);
           const { tree = null, style = null } = drawing && "tag" in drawing ? { tree: drawing } : drawing ?? {};
-          const { root, nodes } = host.flatten(tree);
+          const { root, nodes, handlers } = host.flatten(tree);
+          own.set(id, handlers.keys());
           return {
             id,
             ...root === null ? {} : { root, nodes },
@@ -637,24 +651,122 @@ function createDecorate(host) {
         }
       };
       host.onEvent(handlerId, (event) => {
-        if (typeof event !== "object" || !("Submit" in event))
+        if (isStopped || typeof event !== "object" || !("Submit" in event))
           return;
-        const ids = parseJsonOrNull(event.Submit);
-        if (!ids)
+        const ids = [...new Set(parseJsonOrNull(event.Submit) ?? [])];
+        if (ids.length === 0)
           return;
-        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+        const own = new Map(ids.map((id) => [id, []]));
+        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map((id) => drawOne(id, own))));
+        keepHandlers(own);
+        if (isStopped)
+          rows.dropAll();
       });
+      host.handlers().bound(handlerId);
+      listener.set(prefix, [handlerId]);
       raw.addDecorator(prefix, handlerId, options?.beside);
-      return {
+      const decorator = {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
           host.raw()?.refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw()?.removeDecorator(handlerId)
+        stop() {
+          isStopped = true;
+          running.delete(decorator);
+          host.raw()?.removeDecorator(handlerId);
+          rows.dropAll();
+          listener.dropAll();
+        }
       };
+      running.add(decorator);
+      return decorator;
     }
   };
   return client;
+}
+
+var KEPT_AFTER_USE = 2000;
+var CLEANED_PER_NEW_ONE = 3;
+var UNTRACKED = { set() {}, drop() {}, dropAll() {}, dropOldest: () => [] };
+function createDrawnHandlers(forget) {
+  if (!forget)
+    return { bound() {}, called() {}, drawings: () => UNTRACKED };
+  const uses = new Map;
+  const undrawn = new Set;
+  const unused = new Set;
+  const gone = [];
+  const isOwn = (id) => id !== null && (undrawn.has(id) || uses.has(id) || unused.has(id));
+  const release = (ids) => {
+    for (const id of ids) {
+      const left = uses.get(id) - 1;
+      if (left > 0) {
+        uses.set(id, left);
+      } else {
+        uses.delete(id);
+        if (!undrawn.has(id))
+          unused.add(id);
+      }
+    }
+  };
+  const cleanUp = () => {
+    for (let count = 0;count < CLEANED_PER_NEW_ONE && gone.length > 0; count++)
+      release(gone.pop());
+    let most = CLEANED_PER_NEW_ONE;
+    for (const id of unused) {
+      if (unused.size <= KEPT_AFTER_USE || most-- === 0)
+        return;
+      unused.delete(id);
+      forget(id);
+    }
+  };
+  const drawings = () => {
+    const drawn = new Map;
+    const set = (name, ids) => {
+      const next = [...ids].filter(isOwn);
+      const previous = drawn.get(name);
+      for (const id of next) {
+        uses.set(id, (uses.get(id) ?? 0) + 1);
+        undrawn.delete(id);
+        unused.delete(id);
+      }
+      drawn.delete(name);
+      if (next.length > 0)
+        drawn.set(name, next);
+      if (previous)
+        release(previous);
+    };
+    return {
+      set,
+      drop: (name) => set(name, []),
+      dropAll() {
+        for (const ids of drawn.values())
+          gone.push(ids);
+        drawn.clear();
+      },
+      dropOldest(most) {
+        const dropped = [];
+        for (const name of drawn.keys()) {
+          if (drawn.size <= most)
+            break;
+          set(name, []);
+          dropped.push(name);
+        }
+        return dropped;
+      }
+    };
+  };
+  return {
+    bound(id) {
+      unused.delete(id);
+      undrawn.add(id);
+      cleanUp();
+    },
+    called(id) {
+      if (unused.delete(id))
+        unused.add(id);
+    },
+    drawings
+  };
 }
 
 function createLoaded(raw) {
@@ -750,7 +862,6 @@ function createTimers(raw) {
 }
 
 function createTitleBar(raw, tools) {
-  const mounted = new Map;
   const apply = (button, opts) => {
     if (opts.tooltip !== undefined)
       button.tooltip = opts.tooltip;
@@ -765,12 +876,14 @@ function createTitleBar(raw, tools) {
     }
     tools.setIcon(opts.icon, false, button);
     tools.setIcon(opts.activeIcon, true, button);
-    mounted.set(button.button_id, button);
+    tools.mounted().set(button.button_id, button);
     raw()?.addTitleBarButton(JSON.stringify(button));
+    tools.drawn().set(button.button_id, [button.handler_id, button.outside_handler_id]);
   };
   const unmount = (buttonId) => {
-    mounted.delete(buttonId);
+    tools.mounted().delete(buttonId);
     raw()?.removeTitleBarButton(buttonId);
+    tools.drawn().drop(buttonId);
   };
   return {
     mountTitleBarButton(opts) {
@@ -791,7 +904,7 @@ function createTitleBar(raw, tools) {
       return () => unmount(opts.id);
     },
     updateTitleBarButton(opts) {
-      const button = mounted.get(opts.id);
+      const button = tools.mounted().get(opts.id);
       if (button)
         apply({ ...button }, opts);
     },
@@ -828,6 +941,34 @@ function getRawHost() {
     throw new Error("sunrise host bridge is not initialized");
   }
   return g.__sunrise_host;
+}
+function nothingDrawn(host) {
+  const handlers = createDrawnHandlers(host.slots?.offEvent && ((id) => host.slots.offEvent(id)));
+  return {
+    handlers,
+    rules: handlers.drawings(),
+    slots: new Map,
+    chatbar: handlers.drawings(),
+    titleBar: handlers.drawings(),
+    menuItems: handlers.drawings(),
+    sections: handlers.drawings(),
+    modals: handlers.drawings(),
+    chatbarButtons: new Map,
+    titleBarButtons: new Map,
+    decorators: new Set
+  };
+}
+var drawnByHost = new WeakMap;
+function drawnOn(host) {
+  let drawn = drawnByHost.get(host);
+  if (!drawn)
+    drawnByHost.set(host, drawn = nothingDrawn(host));
+  return drawn;
+}
+var runWith = (callback) => (eventJson) => callback(parseJsonOrNull(eventJson) ?? "Click");
+function runTracked(handlers, id, callback, eventJson) {
+  handlers.called(id);
+  callback(parseJsonOrNull(eventJson) ?? "Click");
 }
 function normalizeOutcome(result) {
   if (result === null || result === undefined || result === "Pass")
@@ -956,33 +1097,33 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope)
   };
+  const drawnInSlot = (host, slotId) => {
+    const { slots: slots2, handlers } = drawnOn(host);
+    let drawn = slots2.get(slotId);
+    if (!drawn)
+      slots2.set(slotId, drawn = handlers.drawings());
+    return drawn;
+  };
+  const unmountSlot = (host, slotId, target) => {
+    host.slots.unmount(slotId, target);
+    if (target === undefined)
+      drawnInSlot(host, slotId).dropAll();
+    else
+      drawnInSlot(host, slotId).drop(target);
+  };
   const slots = {
     mount(slotId, targetId, tree, opts) {
       const host = resolveHost();
-      const flat = flattenTree(tree);
-      for (const [handlerId, callback] of flat.handlers.entries()) {
-        host.slots.onEvent(handlerId, (eventJson) => {
-          const event = parseJsonOrNull(eventJson) ?? "Click";
-          callback(event);
-        });
-      }
+      const flat = bindTreeHandlers(host, tree);
       const sf = toSnowflake(targetId);
       const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
       host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
-      return () => host.slots.unmount(slotId, sf);
+      drawnInSlot(host, slotId).set(sf, flat.handlers.keys());
+      return () => unmountSlot(host, slotId, sf);
     },
     mountTemplate(slotId, def) {
       const host = resolveHost();
-      let onClickId = null;
-      if (typeof def.onClick === "number") {
-        onClickId = def.onClick;
-      } else if (typeof def.onClick === "function") {
-        onClickId = allocateHandlerId();
-        const cb = def.onClick;
-        host.slots.onEvent(onClickId, (eventJson) => {
-          cb(parseJsonOrNull(eventJson) ?? "Click");
-        });
-      }
+      const onClickId = def.onClick == null ? null : bindClick(host, def.onClick);
       const template = {
         plugin_id: pluginIdOf(),
         slot_id: slotId,
@@ -997,9 +1138,10 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         intrinsic_size: def.intrinsicSize ?? null
       };
       host.slots.mountTemplate(JSON.stringify(template));
-      return () => host.slots.unmount(slotId);
+      drawnInSlot(host, slotId).set("template", [onClickId]);
+      return () => unmountSlot(host, slotId);
     },
-    unmount: (slotId, targetId) => resolveHost().slots.unmount(slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
+    unmount: (slotId, targetId) => unmountSlot(resolveHost(), slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
     status: (slotId) => resolveHost().slots.status(slotId),
     onEvent(handlerId, handler) {
       resolveHost().slots.onEvent(handlerId, (eventJson) => {
@@ -1009,27 +1151,39 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
   };
   let nextRuleSeq = 1;
   const makeRuleId = (prefix, provided) => provided ?? `${pluginIdOf()}:${prefix}:${nextRuleSeq++}`;
+  const bindHandler = (host, handlerId, callback) => {
+    const { handlers } = drawnOn(host);
+    const run = host.slots.offEvent ? runTracked.bind(null, handlers, handlerId, callback) : runWith(callback);
+    host.slots.onEvent(handlerId, run);
+    handlers.bound(handlerId);
+  };
   const bindTreeHandlers = (host, tree, startId = 1) => {
     const flat = flattenTree(tree, startId);
-    for (const [handlerId, callback] of flat.handlers.entries()) {
-      host.slots.onEvent(handlerId, (eventJson) => {
-        callback(parseJsonOrNull(eventJson) ?? "Click");
-      });
-    }
+    for (const [handlerId, callback] of flat.handlers.entries())
+      bindHandler(host, handlerId, callback);
     return flat;
+  };
+  const keepRule = (host, ruleId, flat) => {
+    drawnOn(host).rules.set(ruleId, flat.handlers.keys());
+    return () => removeRule(host, ruleId);
+  };
+  const removeRule = (host, ruleId) => {
+    host.gui?.removeRule(ruleId);
+    drawnOn(host).rules.drop(ruleId);
   };
   const bindClick = (host, onClick) => {
     if (typeof onClick === "number")
       return onClick;
     const id = allocateHandlerId();
-    if (typeof onClick === "function") {
-      host.slots.onEvent(id, (eventJson) => {
-        onClick(parseJsonOrNull(eventJson) ?? "Click");
-      });
-    }
+    if (typeof onClick === "function")
+      bindHandler(host, id, onClick);
     return id;
   };
-  const mountedButtons = new Map;
+  const removeButton = (host, buttonId) => {
+    drawnOn(host).chatbarButtons.delete(buttonId);
+    host.gui?.removeChatbarButton(buttonId);
+    drawnOn(host).chatbar.drop(buttonId);
+  };
   const normalizeIconPath = (name) => {
     const cleaned = name.trim().replace(/^\/+/, "").replace(/\/+$/, "");
     if (!cleaned || cleaned.includes("..") || cleaned.includes("\\")) {
@@ -1090,16 +1244,27 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       resolveHost().net?.removeEndpointRule(ruleId);
     }
   };
+  const closeModal = (host, modalId) => {
+    host.gui?.closeModal?.(modalId);
+    if (modalId === undefined)
+      drawnOn(host).modals.dropAll();
+    else
+      drawnOn(host).modals.drop(modalId);
+  };
   const gui = {
     ...createTitleBar(() => resolveHost().gui, {
       pluginId: pluginIdOf,
       bindClick: (onClick) => bindClick(resolveHost(), onClick),
-      setIcon: applyIconRef
+      setIcon: applyIconRef,
+      mounted: () => drawnOn(resolveHost()).titleBarButtons,
+      drawn: () => drawnOn(resolveHost()).titleBar
     }),
     ...createDecorate({
       raw: () => resolveHost().gui,
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
       flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+      handlers: () => drawnOn(resolveHost()).handlers,
+      running: () => drawnOn(resolveHost()).decorators,
       logError: (message) => resolveHost().log("error", message)
     }),
     prepend(selector, tree, ruleId) {
@@ -1107,21 +1272,21 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       const id = makeRuleId("prepend", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.prepend(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return keepRule(host, id, flat);
     },
     append(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("append", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.append(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return keepRule(host, id, flat);
     },
     replaceChildren(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("replace", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.replaceChildren(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return keepRule(host, id, flat);
     },
     removeChildren(selector, ruleId) {
       const host = resolveHost();
@@ -1141,9 +1306,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       host.gui?.patchStyle(id, selector, JSON.stringify(normalizeStyle(style)));
       return () => host.gui?.removeRule(id);
     },
-    removeRule(ruleId) {
-      resolveHost().gui?.removeRule(ruleId);
-    },
+    removeRule: (ruleId) => removeRule(resolveHost(), ruleId),
     registerSvgAsset(assetPath, svgSource) {
       resolveHost().gui?.registerSvgAsset(assetPath, svgSource);
     },
@@ -1167,17 +1330,12 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         active: Boolean(opts.active),
         handler_id: handlerId
       };
-      mountedButtons.set(opts.id, spec);
+      drawnOn(host).chatbarButtons.set(opts.id, spec);
       host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
-        mountedButtons.delete(opts.id);
-        host.gui?.removeChatbarButton(opts.id);
-      };
+      drawnOn(host).chatbar.set(opts.id, [handlerId]);
+      return () => removeButton(host, opts.id);
     },
-    removeChatbarButton(buttonId) {
-      mountedButtons.delete(buttonId);
-      resolveHost().gui?.removeChatbarButton(buttonId);
-    },
+    removeChatbarButton: (buttonId) => removeButton(resolveHost(), buttonId),
     mountChatbarButton(opts) {
       const host = resolveHost();
       const handlerId = bindClick(host, opts.onClick);
@@ -1195,16 +1353,14 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       };
       applyIconRef(opts.icon, false, spec);
       applyIconRef(opts.activeIcon, true, spec);
-      mountedButtons.set(opts.id, spec);
+      drawnOn(host).chatbarButtons.set(opts.id, spec);
       host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
-        mountedButtons.delete(opts.id);
-        host.gui?.removeChatbarButton(opts.id);
-      };
+      drawnOn(host).chatbar.set(opts.id, [handlerId]);
+      return () => removeButton(host, opts.id);
     },
     updateChatbarButton(opts) {
       const host = resolveHost();
-      const prev = mountedButtons.get(opts.id);
+      const prev = drawnOn(host).chatbarButtons.get(opts.id);
       const spec = prev ? { ...prev } : {
         button_id: opts.id,
         plugin_id: pluginIdOf(),
@@ -1228,13 +1384,11 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
       }
       applyIconRef(opts.icon, false, spec);
       applyIconRef(opts.activeIcon, true, spec);
-      mountedButtons.set(opts.id, spec);
+      drawnOn(host).chatbarButtons.set(opts.id, spec);
       host.gui?.addChatbarButton(JSON.stringify(spec));
+      drawnOn(host).chatbar.set(opts.id, [spec.handler_id]);
     },
-    unmountChatbarButton(buttonId) {
-      mountedButtons.delete(buttonId);
-      resolveHost().gui?.removeChatbarButton(buttonId);
-    },
+    unmountChatbarButton: (buttonId) => removeButton(resolveHost(), buttonId),
     addContextMenuItem(opts) {
       const host = resolveHost();
       const handlerId = bindClick(host, opts.onClick);
@@ -1246,6 +1400,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         handler_id: handlerId
       };
       host.gui?.addContextMenuItem(JSON.stringify(spec));
+      drawnOn(host).menuItems.set(opts.id, [handlerId]);
     },
     registerSettingsSection(opts) {
       const host = resolveHost();
@@ -1259,6 +1414,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         nodes: flat.nodes
       };
       host.gui?.registerSettingsSection(JSON.stringify(spec));
+      drawnOn(host).sections.set(opts.id, flat.handlers.keys());
     },
     registerSettingsSchema(defs) {
       const host = resolveHost();
@@ -1288,13 +1444,22 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
         on_close: onCloseId
       };
       host.gui?.openModal?.(JSON.stringify(spec));
-      return () => host.gui?.closeModal?.(opts.id);
+      drawnOn(host).modals.set(opts.id, [
+        ...bodyFlat.handlers.keys(),
+        ...footerFlat?.handlers.keys() ?? [],
+        onCloseId
+      ]);
+      return () => closeModal(host, opts.id);
     },
-    closeModal(modalId) {
-      resolveHost().gui?.closeModal?.(modalId);
-    },
+    closeModal: (modalId) => closeModal(resolveHost(), modalId),
     clearAll() {
-      resolveHost().gui?.clearAll();
+      const host = resolveHost();
+      const { decorators, rules, menuItems, sections, modals } = drawnOn(host);
+      for (const decorator of [...decorators])
+        decorator.stop();
+      host.gui?.clearAll();
+      for (const drawn of [rules, menuItems, sections, modals])
+        drawn.dropAll();
     }
   };
   const styles = {

@@ -16,7 +16,7 @@ use sunrise_abi::{
     ActionKeybindRegistry, BridgeError, ChannelRecord, ChatbarButtonSpec, CommandDef,
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
     GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector, GuildRecord,
-    KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
+    HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
     ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
@@ -36,7 +36,7 @@ use sunrise_gpui::dom_mutations::{
     ElementSelector as GpuiElementSelector, GuiMutationOp as GpuiGuiMutationOp,
     GuiMutationRule as GpuiGuiMutationRule,
 };
-use sunrise_gpui::interaction::register_handler_owner;
+use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
@@ -614,6 +614,10 @@ impl SlotCommitSink for SunriseHostBridge {
         target_id: Option<Snowflake>,
     ) -> Result<(), BridgeError> {
         self.gpui.unmount_slot_target(plugin_id, slot_id, target_id)
+    }
+
+    fn forget_handler(&self, plugin_id: &str, handler_id: HandlerId) {
+        unregister_handler_owner(handler_id, plugin_id);
     }
 
     fn slot_status(&self, slot_id: &str) -> SlotStatus {
