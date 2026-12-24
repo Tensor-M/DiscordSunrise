@@ -9,6 +9,7 @@ use crate::account_actions::has_account;
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::chat_reply::{PCMPEQB, functions_with_texts, type_sites};
 use crate::pe::PeImage;
+use crate::solver::TextXrefIndex;
 
 const FOLDER_ITEM: &[u8; 16] = b"mark-folder-read";
 const CHANNEL_TASKS: [&[u8]; 2] = [
@@ -17,16 +18,20 @@ const CHANNEL_TASKS: [&[u8]; 2] = [
 ];
 const MAX_TASK_SIZE: u64 = 0x1000;
 
-pub(crate) fn add_read_all_locators(pe: &PeImage, table: &mut LocatorTable) {
+pub(crate) fn add_read_all_locators(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
     for (key, rva) in [
         (RVA_MARK_SERVERS_READ, solve_mark_servers(pe)),
-        (RVA_SERVERS_UNREAD, solve_servers_unread(pe)),
+        (RVA_SERVERS_UNREAD, solve_servers_unread(pe, xref_index)),
     ] {
         if let Some(rva) = rva {
             table.rvas.insert(key.to_owned(), rva.into());
         }
     }
-    if let Some((rva, state_off)) = solve_mark_channels(pe) {
+    if let Some((rva, state_off)) = solve_mark_channels(pe, xref_index) {
         table.rvas.insert(RVA_MARK_CHANNELS_READ.to_owned(), rva.into());
         table.struct_offsets.insert(OFF_MARK_CHANNELS_STATE.to_owned(), state_off);
     }
@@ -70,8 +75,8 @@ fn solve_mark_servers(pe: &PeImage) -> Option<u32> {
     }))
 }
 
-fn solve_servers_unread(pe: &PeImage) -> Option<u32> {
-    let [functions] = functions_with_texts(pe, [FOLDER_ITEM]);
+fn solve_servers_unread(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32> {
+    let [functions] = functions_with_texts(pe, xref_index, [FOLDER_ITEM]);
     single(functions.into_iter().filter_map(|rva| {
         let code = code_at(pe, rva);
         let entry = code.iter().position(|instr| {
@@ -88,8 +93,8 @@ fn solve_servers_unread(pe: &PeImage) -> Option<u32> {
     }))
 }
 
-fn solve_mark_channels(pe: &PeImage) -> Option<(u32, usize)> {
-    let [category, favorites] = CHANNEL_TASKS.map(|name| task_calls(pe, name));
+fn solve_mark_channels(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, usize)> {
+    let [category, favorites] = CHANNEL_TASKS.map(|name| task_calls(pe, xref_index, name));
     single(
         category?
             .intersection(&favorites?)
@@ -97,8 +102,8 @@ fn solve_mark_channels(pe: &PeImage) -> Option<(u32, usize)> {
     )
 }
 
-fn task_calls(pe: &PeImage, name: &[u8]) -> Option<FxHashSet<u32>> {
-    let [functions] = functions_with_texts(pe, [name]);
+fn task_calls(pe: &PeImage, xref_index: &TextXrefIndex, name: &[u8]) -> Option<FxHashSet<u32>> {
+    let [functions] = functions_with_texts(pe, xref_index, [name]);
     let start = single(functions.into_iter())?;
     let run = single(code_at(pe, start).iter().filter_map(|instr| {
         let vtable = rdata_lea(pe, instr).filter(|rva| rva % 8 == 0)?;
