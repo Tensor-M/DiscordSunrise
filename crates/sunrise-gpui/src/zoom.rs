@@ -63,8 +63,8 @@ pub(crate) fn zoomed_line(px: f32) -> f32 {
     zoomed(px).max(px.min(1.0))
 }
 
-#[doc(hidden)]
-pub fn with_zoom_for_tests<T>(zoom: f32, run: impl FnOnce() -> T) -> T {
+#[cfg(test)]
+pub(crate) fn with_zoom_for_tests<T>(zoom: f32, run: impl FnOnce() -> T) -> T {
     thread_local!(static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) });
     unsafe extern "C" fn mock(size: u8) -> f32 {
         f32::from(size) * ZOOM.get()
