@@ -829,6 +829,12 @@ function getRawHost() {
   }
   return g.__sunrise_host;
 }
+function hasRawHost() {
+  if (hostOverride)
+    return true;
+  const g = globalThis;
+  return Boolean(g.__sunrise_host);
+}
 function normalizeOutcome(result) {
   if (result === null || result === undefined || result === "Pass")
     return null;
@@ -2064,100 +2070,242 @@ var Devs = {
 function makeDev(name, id) {
   return { name, id: typeof id === "bigint" ? id : BigInt(id) };
 }
+var MAX_MESSAGES_PER_CHANNEL = 100;
+var MAX_CACHED_CHANNELS = 100;
+var MAX_KNOWN_GUILDS = 500;
+var MAX_KNOWN_USERS = 1000;
 var selectedChannelId = null;
 var selectedGuildId = null;
+var lastSelectedGuildId = null;
 var channelMessageCache = new Map;
 var knownGuildIds = new Set;
 var knownUserIds = new Set;
-function client() {
-  return createSunriseClient();
+var allStoreListeners = [];
+function registerStoreListeners() {
+  const listeners = new Set;
+  const registry = {
+    addChangeListener(listener) {
+      if (typeof listener === "function") {
+        listeners.add(listener);
+      }
+    },
+    removeChangeListener(listener) {
+      listeners.delete(listener);
+    },
+    emitChange() {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    clear() {
+      listeners.clear();
+    }
+  };
+  allStoreListeners.push(registry);
+  return registry;
+}
+var userStoreListeners = registerStoreListeners();
+var guildStoreListeners = registerStoreListeners();
+var messageStoreListeners = registerStoreListeners();
+var selectedChannelStoreListeners = registerStoreListeners();
+var selectedGuildStoreListeners = registerStoreListeners();
+function safeClient() {
+  return hasRawHost() ? createSunriseClient() : null;
+}
+function normalizeId(id) {
+  if (id === null || id === undefined)
+    return null;
+  const str = String(id).trim();
+  return str.length > 0 ? str : null;
+}
+function addBoundedSet(set, value, limit) {
+  if (set.has(value))
+    return false;
+  set.add(value);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined)
+      break;
+    set.delete(oldest);
+  }
+  return true;
 }
 function setSelectedContext(guildId, channelId) {
-  selectedGuildId = guildId;
-  selectedChannelId = channelId;
+  const nextGuild = normalizeId(guildId);
+  const nextChannel = normalizeId(channelId);
+  const guildChanged = nextGuild !== selectedGuildId;
+  const channelChanged = nextChannel !== selectedChannelId;
+  selectedGuildId = nextGuild;
+  if (nextGuild !== null) {
+    lastSelectedGuildId = nextGuild;
+  }
+  selectedChannelId = nextChannel;
+  if (guildChanged) {
+    selectedGuildStoreListeners.emitChange();
+  }
+  if (channelChanged || guildChanged) {
+    selectedChannelStoreListeners.emitChange();
+  }
 }
 function indexMessage(message) {
-  const ch = String(message.channel_id);
+  if (!message)
+    return;
+  const ch = normalizeId(message.channel_id);
+  if (!ch)
+    return;
   const existing = channelMessageCache.get(ch) ?? [];
-  const idx = existing.findIndex((m) => String(m.id) === String(message.id));
+  const msgId = normalizeId(message.id);
+  const idx = msgId ? existing.findIndex((m) => normalizeId(m.id) === msgId) : -1;
   if (idx >= 0) {
     existing[idx] = message;
   } else {
     existing.push(message);
+    if (existing.length > MAX_MESSAGES_PER_CHANNEL) {
+      existing.splice(0, existing.length - MAX_MESSAGES_PER_CHANNEL);
+    }
   }
   channelMessageCache.set(ch, existing);
-  if (message.guild_id !== null)
-    knownGuildIds.add(String(message.guild_id));
-  knownUserIds.add(String(message.author_id));
+  while (channelMessageCache.size > MAX_CACHED_CHANNELS) {
+    const oldestChannel = channelMessageCache.keys().next().value;
+    if (oldestChannel === undefined)
+      break;
+    channelMessageCache.delete(oldestChannel);
+  }
+  messageStoreListeners.emitChange();
+  if (message.guild_id != null) {
+    const gId = normalizeId(message.guild_id);
+    if (gId && addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS)) {
+      guildStoreListeners.emitChange();
+    }
+  }
+  const authorId = normalizeId(message.author_id);
+  if (authorId && addBoundedSet(knownUserIds, authorId, MAX_KNOWN_USERS)) {
+    userStoreListeners.emitChange();
+  }
 }
 function indexGuildId(guildId) {
-  knownGuildIds.add(String(guildId));
+  const gId = normalizeId(guildId);
+  if (!gId)
+    return;
+  if (addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS)) {
+    guildStoreListeners.emitChange();
+  }
 }
 function indexUserId(userId) {
-  knownUserIds.add(String(userId));
+  const uId = normalizeId(userId);
+  if (!uId)
+    return;
+  if (addBoundedSet(knownUserIds, uId, MAX_KNOWN_USERS)) {
+    userStoreListeners.emitChange();
+  }
 }
 function resetCompatStoreState() {
   selectedChannelId = null;
   selectedGuildId = null;
+  lastSelectedGuildId = null;
   channelMessageCache.clear();
   knownGuildIds.clear();
   knownUserIds.clear();
+  for (const reg of allStoreListeners) {
+    reg.clear();
+  }
 }
 var UserStore = {
   getCurrentUser() {
-    const id = client().store.currentUserId();
-    return id ? client().store.getUser(id) : null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const id = normalizeId(c.store.currentUserId());
+    return id ? c.store.getUser(id) : null;
   },
   getUser(id) {
-    return client().store.getUser(id);
+    const uId = normalizeId(id);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getUser(uId) : null;
   },
   getUsers() {
+    const c = safeClient();
+    if (!c)
+      return {};
     const out = {};
     for (const id of knownUserIds) {
-      const user = client().store.getUser(id);
+      const user = c.store.getUser(id);
       if (user)
         out[id] = user;
     }
-    const selfId = client().store.currentUserId();
+    const selfId = normalizeId(c.store.currentUserId());
     if (selfId) {
-      const self = client().store.getUser(selfId);
+      const self = c.store.getUser(selfId);
       if (self)
         out[selfId] = self;
     }
     return out;
-  }
+  },
+  addChangeListener: userStoreListeners.addChangeListener,
+  removeChangeListener: userStoreListeners.removeChangeListener
 };
 var GuildStore = {
   getGuild(id) {
-    return client().store.getGuild(id);
+    const gId = normalizeId(id);
+    if (!gId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getGuild(gId) : null;
   },
   getGuilds() {
+    const c = safeClient();
+    if (!c)
+      return {};
     const out = {};
     for (const id of knownGuildIds) {
-      const guild = client().store.getGuild(id);
+      const guild = c.store.getGuild(id);
       if (guild)
         out[id] = guild;
     }
     return out;
   },
   getRoles(guildId) {
-    return client().store.getGuild(guildId)?.roles ?? {};
+    const gId = normalizeId(guildId);
+    if (!gId)
+      return {};
+    const c = safeClient();
+    return c ? c.store.getGuild(gId)?.roles ?? {} : {};
   },
   getRole(guildId, roleId) {
-    const roles = client().store.getGuild(guildId)?.roles;
+    const gId = normalizeId(guildId);
+    const rId = normalizeId(roleId);
+    if (!gId || !rId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const roles = c.store.getGuild(gId)?.roles;
     if (!roles)
       return null;
-    return roles[String(roleId)] ?? null;
-  }
+    return roles[rId] ?? null;
+  },
+  addChangeListener: guildStoreListeners.addChangeListener,
+  removeChangeListener: guildStoreListeners.removeChangeListener
 };
 var ChannelStore = {
   getChannel(id) {
-    return client().store.getChannel(id);
+    const chId = normalizeId(id);
+    if (!chId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getChannel(chId) : null;
   },
   getDMFromUserId(userId) {
-    const target = String(userId);
+    const target = normalizeId(userId);
+    if (!target)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
     for (const id of channelMessageCache.keys()) {
-      const ch = client().store.getChannel(id);
+      const ch = c.store.getChannel(id);
       if (ch && ch.guild_id === null && ch.name === target)
         return ch;
     }
@@ -2166,25 +2314,51 @@ var ChannelStore = {
 };
 var GuildMemberStore = {
   getMember(guildId, userId) {
-    return client().store.getMember(guildId, userId);
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMember(gId, uId) : null;
   },
   getNick(guildId, userId) {
-    return client().store.getMember(guildId, userId)?.nick ?? null;
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMember(gId, uId)?.nick ?? null : null;
   },
   getSelfMember(guildId) {
-    const selfId = client().store.currentUserId();
+    const gId = normalizeId(guildId);
+    if (!gId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const selfId = normalizeId(c.store.currentUserId());
     if (!selfId)
       return null;
-    return client().store.getMember(guildId, selfId);
+    return c.store.getMember(gId, selfId);
   },
   getMemberHighestRole(guildId, userId) {
-    const guild = client().store.getGuild(guildId);
-    const member = client().store.getMember(guildId, userId);
-    if (!guild || !member)
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const guild = c.store.getGuild(gId);
+    const member = c.store.getMember(gId, uId);
+    if (!guild || !member || !guild.roles || !Array.isArray(member.roles))
       return null;
     let best = null;
     for (const roleId of member.roles) {
-      const role = guild.roles[String(roleId)];
+      const rId = normalizeId(roleId);
+      if (!rId)
+        continue;
+      const role = guild.roles[rId];
       if (!role)
         continue;
       if (!best || role.position > best.position) {
@@ -2196,39 +2370,86 @@ var GuildMemberStore = {
 };
 var MessageStore = {
   getMessage(_channelId, messageId) {
-    return client().store.getMessage(messageId);
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMessage(mId) : null;
   },
   getMessages(channelId) {
-    return channelMessageCache.get(String(channelId)) ?? [];
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return [];
+    const list = channelMessageCache.get(chId);
+    return list ? [...list] : [];
   },
   isDeleted(messageId) {
-    return client().store.isMessageDeleted(messageId);
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return false;
+    const c = safeClient();
+    return c ? c.store.isMessageDeleted(mId) : false;
   },
   getEdits(messageId) {
-    return client().store.getMessageEdits(messageId);
-  }
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return [];
+    const c = safeClient();
+    return c ? c.store.getMessageEdits(mId) : [];
+  },
+  addChangeListener: messageStoreListeners.addChangeListener,
+  removeChangeListener: messageStoreListeners.removeChangeListener
 };
 var VoiceStateStore = {
   getVoiceStateForUser(userId) {
-    return client().store.getVoiceState(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getVoiceState(uId) : null;
   },
   getVoiceState(_guildId, userId) {
-    return client().store.getVoiceState(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getVoiceState(uId) : null;
   },
   isInChannel(userId, channelId) {
-    const vs = client().store.getVoiceState(userId);
-    return Boolean(vs && vs.channel_id !== null && String(vs.channel_id) === String(channelId));
+    const uId = normalizeId(userId);
+    const chId = normalizeId(channelId);
+    if (!uId || !chId)
+      return false;
+    const c = safeClient();
+    if (!c)
+      return false;
+    const vs = c.store.getVoiceState(uId);
+    return Boolean(vs && vs.channel_id != null && normalizeId(vs.channel_id) === chId);
   }
 };
 var PresenceStore = {
   getPresence(userId) {
-    return client().store.getPresence(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getPresence(uId) : null;
   },
   getStatus(userId) {
-    return client().store.getPresence(userId)?.status ?? "offline";
+    const uId = normalizeId(userId);
+    if (!uId)
+      return "offline";
+    const c = safeClient();
+    return c ? c.store.getPresence(uId)?.status ?? "offline" : "offline";
   },
   getClientStatus(userId) {
-    const p = client().store.getPresence(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return {};
+    const c = safeClient();
+    if (!c)
+      return {};
+    const p = c.store.getPresence(uId);
     if (!p)
       return {};
     const out = {};
@@ -2245,16 +2466,29 @@ var PresenceStore = {
     return out;
   },
   getActivities(userId) {
-    return client().store.getPresence(userId)?.activities ?? [];
+    const uId = normalizeId(userId);
+    if (!uId)
+      return [];
+    const c = safeClient();
+    if (!c)
+      return [];
+    const activities = c.store.getPresence(uId)?.activities;
+    return Array.isArray(activities) ? activities : [];
   }
 };
 var RelationshipStore = {
   getRelationships() {
-    return client().store.getRelationships();
+    const c = safeClient();
+    return c ? c.store.getRelationships() : [];
   },
   getRelationshipType(userId) {
-    const target = String(userId);
-    const rel = client().store.getRelationships().find((r) => String(r.user_id) === target);
+    const target = normalizeId(userId);
+    if (!target)
+      return 0;
+    const c = safeClient();
+    if (!c)
+      return 0;
+    const rel = c.store.getRelationships().find((r) => normalizeId(r.user_id) === target);
     return rel ? rel.relationship_type : 0;
   },
   isFriend(userId) {
@@ -2264,7 +2498,10 @@ var RelationshipStore = {
     return RelationshipStore.getRelationshipType(userId) === 2;
   },
   getFriendIDs() {
-    return client().store.getRelationships().filter((r) => r.relationship_type === 1).map((r) => String(r.user_id));
+    const c = safeClient();
+    if (!c)
+      return [];
+    return c.store.getRelationships().filter((r) => r.relationship_type === 1 && normalizeId(r.user_id) !== null).map((r) => String(r.user_id));
   }
 };
 var SelectedChannelStore = {
@@ -2278,28 +2515,61 @@ var SelectedChannelStore = {
     return selectedGuildId;
   },
   getVoiceChannelId() {
-    const selfId = client().store.currentUserId();
+    const c = safeClient();
+    if (!c)
+      return null;
+    const selfId = normalizeId(c.store.currentUserId());
     if (!selfId)
       return null;
-    const vs = client().store.getVoiceState(selfId);
-    return vs?.channel_id !== null && vs?.channel_id !== undefined ? String(vs.channel_id) : null;
-  }
+    const vs = c.store.getVoiceState(selfId);
+    return vs?.channel_id != null ? normalizeId(vs.channel_id) : null;
+  },
+  addChangeListener: selectedChannelStoreListeners.addChangeListener,
+  removeChangeListener: selectedChannelStoreListeners.removeChangeListener
+};
+var SelectedGuildStore = {
+  getGuildId() {
+    return selectedGuildId;
+  },
+  getLastSelectedGuildId() {
+    return lastSelectedGuildId;
+  },
+  addChangeListener: selectedGuildStoreListeners.addChangeListener,
+  removeChangeListener: selectedGuildStoreListeners.removeChangeListener
 };
 var ReadStateStore = {
   getReadState(channelId) {
-    return client().store.getReadState(channelId);
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getReadState(chId) : null;
   },
   getMentionCount(channelId) {
-    return client().store.getReadState(channelId)?.mention_count ?? 0;
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return 0;
+    const c = safeClient();
+    return c ? c.store.getReadState(chId)?.mention_count ?? 0 : 0;
   }
 };
 var TypingStore = {
   getTypingUsers(channelId) {
-    return client().store.getTyping(channelId);
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return [];
+    const c = safeClient();
+    return c ? c.store.getTyping(chId) : [];
   },
   isTyping(channelId, userId) {
-    const target = String(userId);
-    return client().store.getTyping(channelId).some((t) => String(t.user_id) === target);
+    const chId = normalizeId(channelId);
+    const target = normalizeId(userId);
+    if (!chId || !target)
+      return false;
+    const c = safeClient();
+    if (!c)
+      return false;
+    return c.store.getTyping(chId).some((t) => normalizeId(t.user_id) === target);
   }
 };
 export {
@@ -2320,6 +2590,7 @@ export {
   TypingStore,
   Styles,
   ServerList,
+  SelectedGuildStore,
   SelectedChannelStore,
   RelationshipStore,
   ReadStateStore,
@@ -2333,6 +2604,10 @@ export {
   MessageDecorations,
   MessageAccessories,
   MemberListDecorators,
+  MAX_MESSAGES_PER_CHANNEL,
+  MAX_KNOWN_USERS,
+  MAX_KNOWN_GUILDS,
+  MAX_CACHED_CHANNELS,
   HeaderBar,
   GuildStore,
   GuildMemberStore,
