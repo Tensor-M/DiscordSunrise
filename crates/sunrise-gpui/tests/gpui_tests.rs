@@ -55,6 +55,82 @@ use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DE
 
 static GLOBAL_DETOUR_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+struct ThreadScopedTrackingAllocator;
+
+static TRACKING_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TRACKED_MIN_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+static TRACKED_LARGE_ALLOC_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static TRACKED_LARGE_ALLOC_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_tracked_alloc(size: usize) {
+    let tid = TRACKING_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if tid != 0
+        && unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } == tid
+        && size >= TRACKED_MIN_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        TRACKED_LARGE_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TRACKED_LARGE_ALLOC_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for ThreadScopedTrackingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        record_tracked_alloc(layout.size());
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        record_tracked_alloc(layout.size());
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        record_tracked_alloc(new_size);
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: ThreadScopedTrackingAllocator = ThreadScopedTrackingAllocator;
+
+struct LargeAllocTrackGuard;
+
+impl LargeAllocTrackGuard {
+    fn start(min_bytes: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        TRACKED_LARGE_ALLOC_COUNT.store(0, Ordering::Release);
+        TRACKED_LARGE_ALLOC_BYTES.store(0, Ordering::Release);
+        TRACKED_MIN_BYTES.store(min_bytes, Ordering::Release);
+        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        TRACKING_TID.store(tid, Ordering::Release);
+        Self
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            TRACKED_LARGE_ALLOC_COUNT.load(Ordering::Acquire),
+            TRACKED_LARGE_ALLOC_BYTES.load(Ordering::Acquire),
+        )
+    }
+}
+
+impl Drop for LargeAllocTrackGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        TRACKING_TID.store(0, Ordering::Release);
+        TRACKED_MIN_BYTES.store(usize::MAX, Ordering::Release);
+    }
+}
+
 #[test]
 fn post_order_scope_ownership_prevents_ancestor_id_bleed_and_margin_multiplication() {
     let mut tree = ScopeTree::new();
@@ -7796,4 +7872,148 @@ fn overlay_renderer_benchmark_100_nodes_100_custom_overrides() {
         "overlay_renderer_benchmark_100_nodes_100_custom_overrides: {ITERATIONS} frames in {:?} ({avg_us:.1} us/frame)",
         elapsed
     );
+}
+
+#[test]
+fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+
+    use sunrise_gpui::underlay::{
+        D3D11UnderlayRenderer, DecodedWallpaperFrame, WallpaperFitMode,
+    };
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
+    };
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory2};
+    use windows::core::Interface;
+
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut created = None;
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let res = unsafe {
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if res.is_ok() {
+            if let (Some(d), Some(c)) = (device, context) {
+                created = Some((d, c));
+                break;
+            }
+        }
+    }
+    let (device, context) = created.expect("create D3D11 device (hardware or WARP)");
+    let dxgi_device: IDXGIDevice = device.cast().expect("cast IDXGIDevice");
+    let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }.expect("get IDXGIAdapter");
+    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.expect("get IDXGIFactory2");
+
+    let mut renderer = D3D11UnderlayRenderer::new(device, context, &factory, 640, 360)
+        .expect("create D3D11UnderlayRenderer");
+
+    let frame_w: u32 = 512;
+    let frame_h: u32 = 512;
+    let frame_byte_len = (frame_w as usize) * (frame_h as usize) * 4;
+
+    let mut wallpaper = UnderlayWallpaper {
+        source_label: "animated-borrow-test.gif".to_owned(),
+        frames: vec![
+            DecodedWallpaperFrame {
+                width: frame_w,
+                height: frame_h,
+                rgba_premultiplied: vec![0x40; frame_byte_len],
+                delay_ms: 33,
+            },
+            DecodedWallpaperFrame {
+                width: frame_w,
+                height: frame_h,
+                rgba_premultiplied: vec![0x80; frame_byte_len],
+                delay_ms: 33,
+            },
+        ],
+        current_frame: 0,
+        elapsed_ms: 0,
+        opacity: 0.85,
+        blur_px: 2.0,
+        fit_mode: WallpaperFitMode::Cover,
+        dirty: true,
+    };
+
+    let original_ptrs: Vec<(*const u8, usize)> = wallpaper
+        .frames
+        .iter()
+        .map(|f| (f.rgba_premultiplied.as_ptr(), f.rgba_premultiplied.capacity()))
+        .collect();
+
+    let tracker = LargeAllocTrackGuard::start(frame_byte_len);
+
+    for pass in 0..6 {
+        renderer
+            .render(&mut wallpaper)
+            .expect("underlay render pass");
+        assert!(
+            !wallpaper.dirty,
+            "wallpaper.dirty must be cleared after render pass {pass}"
+        );
+        if pass % 2 == 0 {
+            assert!(wallpaper.tick(33), "animated wallpaper should advance");
+            assert!(wallpaper.dirty);
+        } else {
+            // Re-render same frame while dirty.
+            wallpaper.dirty = true;
+        }
+    }
+
+    // Edge case: zero opacity still clears dirty without cloning frame data.
+    wallpaper.opacity = 0.0;
+    wallpaper.dirty = true;
+    renderer
+        .render(&mut wallpaper)
+        .expect("underlay render pass with zero opacity");
+    assert!(!wallpaper.dirty);
+
+    let (large_alloc_count, large_alloc_bytes) = tracker.stats();
+    drop(tracker);
+
+    assert_eq!(
+        large_alloc_count, 0,
+        "D3D11UnderlayRenderer::render must not clone or reallocate frame buffers ({large_alloc_bytes} bytes allocated)"
+    );
+    assert_eq!(large_alloc_bytes, 0);
+
+    for (idx, (orig_ptr, orig_cap)) in original_ptrs.into_iter().enumerate() {
+        assert_eq!(
+            wallpaper.frames[idx].rgba_premultiplied.as_ptr(),
+            orig_ptr,
+            "frame {idx} buffer pointer changed"
+        );
+        assert_eq!(
+            wallpaper.frames[idx].rgba_premultiplied.capacity(),
+            orig_cap,
+            "frame {idx} buffer capacity changed"
+        );
+    }
+
+    // Edge case: empty wallpaper (current() == None) still clears dirty.
+    wallpaper.clear();
+    assert!(wallpaper.dirty);
+    renderer
+        .render(&mut wallpaper)
+        .expect("underlay render pass with empty wallpaper");
+    assert!(!wallpaper.dirty);
 }
