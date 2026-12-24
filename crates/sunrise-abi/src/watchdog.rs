@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::cell::UnsafeCell;
 use std::mem::{align_of, offset_of, size_of};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 pub const BOOT_STATE_MAGIC: u32 = 0x5352_4253;
 pub const BOOT_STATE_VERSION: u32 = 1;
@@ -8,6 +9,7 @@ pub const BOOT_STATE_SIZE: usize = 512;
 pub const MAX_QUARANTINED_HOOKS: usize = 8;
 pub const HOOK_NAME_CAP: usize = 64;
 pub const QUARANTINE_NAME_CAP: usize = 32;
+pub const MAX_SEQLOCK_RETRIES: usize = 64;
 pub const FAILURE_THRESHOLD_PARTIAL: u32 = 1;
 pub const FAILURE_THRESHOLD_MINIMAL: u32 = 2;
 pub const FAILURE_THRESHOLD_VANILLA: u32 = 4;
@@ -98,7 +100,8 @@ pub struct BootState {
     pub safe_mode_override: u32,
     pub process_id: u32,
     pub quarantine_count: u32,
-    pub reserved: [u32; 10],
+    pub seq: u32,
+    pub reserved: [u32; 9],
     pub active_hook_name: [u8; HOOK_NAME_CAP],
     pub fault_hook_name: [u8; HOOK_NAME_CAP],
     pub quarantined_hooks: [[u8; QUARANTINE_NAME_CAP]; MAX_QUARANTINED_HOOKS],
@@ -116,6 +119,8 @@ const _: () = assert!(offset_of!(BootState, consecutive_failures) == 28);
 const _: () = assert!(offset_of!(BootState, boot_timestamp_ms) == 32);
 const _: () = assert!(offset_of!(BootState, fault_rip) == 48);
 const _: () = assert!(offset_of!(BootState, quarantined_mask) == 64);
+const _: () = assert!(offset_of!(BootState, process_id) == 80);
+const _: () = assert!(offset_of!(BootState, seq) == 88);
 const _: () = assert!(offset_of!(BootState, active_hook_name) == 128);
 const _: () = assert!(offset_of!(BootState, fault_hook_name) == 192);
 const _: () = assert!(offset_of!(BootState, quarantined_hooks) == 256);
@@ -146,7 +151,8 @@ impl BootState {
             safe_mode_override: 0,
             process_id,
             quarantine_count: 0,
-            reserved: [0; 10],
+            seq: 0,
+            reserved: [0; 9],
             active_hook_name: [0; HOOK_NAME_CAP],
             fault_hook_name: [0; HOOK_NAME_CAP],
             quarantined_hooks: [[0; QUARANTINE_NAME_CAP]; MAX_QUARANTINED_HOOKS],
@@ -253,11 +259,17 @@ impl BootState {
             return;
         }
         let phase_ptr = unsafe { &*(base.add(offset_of!(BootState, phase)) as *const AtomicU32) };
-        let active_ptr = unsafe { &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32) };
-        let fault_hook_ptr = unsafe { &*(base.add(offset_of!(BootState, fault_hook_id)) as *const AtomicU32) };
-        let fault_code_ptr = unsafe { &*(base.add(offset_of!(BootState, fault_code)) as *const AtomicU32) };
-        let fault_rip_ptr = unsafe { &*(base.add(offset_of!(BootState, fault_rip)) as *const AtomicU64) };
-        let fault_rva_ptr = unsafe { &*(base.add(offset_of!(BootState, fault_rva)) as *const AtomicU64) };
+        let active_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32) };
+        let fault_hook_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, fault_hook_id)) as *const AtomicU32) };
+        let fault_code_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, fault_code)) as *const AtomicU32) };
+        let fault_rip_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, fault_rip)) as *const AtomicU64) };
+        let fault_rva_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, fault_rva)) as *const AtomicU64) };
+        let seq_ptr = unsafe { &*(base.add(offset_of!(BootState, seq)) as *const AtomicU32) };
 
         let hook_id = active_ptr.load(Ordering::Acquire);
         fault_hook_ptr.store(hook_id, Ordering::Release);
@@ -265,13 +277,21 @@ impl BootState {
         fault_rip_ptr.store(rip, Ordering::Release);
         fault_rva_ptr.store(rva, Ordering::Release);
 
-        let src = unsafe { base.add(offset_of!(BootState, active_hook_name)) };
-        let dst = unsafe { base.add(offset_of!(BootState, fault_hook_name)) };
+        let src =
+            unsafe { &*(base.add(offset_of!(BootState, active_hook_name)) as *const [AtomicU8; HOOK_NAME_CAP]) };
+        let dst =
+            unsafe { &*(base.add(offset_of!(BootState, fault_hook_name)) as *const [AtomicU8; HOOK_NAME_CAP]) };
         for i in 0..HOOK_NAME_CAP {
-            let b = unsafe { std::ptr::read_volatile(src.add(i)) };
-            unsafe { std::ptr::write_volatile(dst.add(i), b) };
+            let b = src[i].load(Ordering::Relaxed);
+            dst[i].store(b, Ordering::Relaxed);
         }
         phase_ptr.store(BootPhase::Crashed as u32, Ordering::SeqCst);
+
+        // Wait-free seqlock publication: advance to the next even sequence number without
+        // spinning or locking so concurrent readers retry and any stuck odd seq is cleared.
+        let cur = seq_ptr.load(Ordering::Relaxed);
+        let next_even = cur.wrapping_add(2) & !1;
+        seq_ptr.store(next_even, Ordering::Release);
     }
 
     pub unsafe fn set_phase_atomic(base: *mut u8, phase: BootPhase) {
@@ -286,8 +306,317 @@ impl BootState {
         if base.is_null() {
             return;
         }
-        let hb_ptr = unsafe { &*(base.add(offset_of!(BootState, last_heartbeat_ms)) as *const AtomicU64) };
+        let hb_ptr =
+            unsafe { &*(base.add(offset_of!(BootState, last_heartbeat_ms)) as *const AtomicU64) };
         hb_ptr.store(timestamp_ms, Ordering::Release);
+    }
+}
+
+/// `UnsafeCell`-backed atomic view over a 512-byte `BootState` shared memory region.
+///
+/// All reads and writes go through typed atomics (`AtomicU32`, `AtomicU64`, `AtomicU8`)
+/// synchronized by the `BootState::seq` seqlock counter, avoiding `&[u8]` / `&mut [u8]`
+/// borrows over live shared memory.
+#[repr(C, align(8))]
+pub struct AtomicBootState {
+    cell: UnsafeCell<[u8; BOOT_STATE_SIZE]>,
+}
+
+const _: () = assert!(size_of::<AtomicBootState>() == BOOT_STATE_SIZE);
+const _: () = assert!(align_of::<AtomicBootState>() == 8);
+
+unsafe impl Send for AtomicBootState {}
+unsafe impl Sync for AtomicBootState {}
+
+impl AtomicBootState {
+    pub fn new(initial: BootState) -> Self {
+        Self {
+            cell: UnsafeCell::new(initial.to_bytes()),
+        }
+    }
+
+    /// Borrows a shared-memory mapping as `&AtomicBootState`.
+    ///
+    /// # Safety
+    /// `ptr` must point to at least `BOOT_STATE_SIZE` readable and writable bytes that stay
+    /// mapped for `'a` and are only accessed concurrently through atomic operations.
+    pub unsafe fn from_ptr<'a>(ptr: *mut u8) -> Option<&'a Self> {
+        if ptr.is_null() || (ptr as usize) % align_of::<Self>() != 0 {
+            return None;
+        }
+        Some(unsafe { &*(ptr as *const Self) })
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.cell.get().cast::<u8>()
+    }
+
+    fn u32_at(&self, offset: usize) -> &AtomicU32 {
+        unsafe { &*(self.as_ptr().add(offset) as *const AtomicU32) }
+    }
+
+    fn u64_at(&self, offset: usize) -> &AtomicU64 {
+        unsafe { &*(self.as_ptr().add(offset) as *const AtomicU64) }
+    }
+
+    fn u8_array_at<const N: usize>(&self, offset: usize) -> &[AtomicU8; N] {
+        unsafe { &*(self.as_ptr().add(offset) as *const [AtomicU8; N]) }
+    }
+
+    fn seq_atomic(&self) -> &AtomicU32 {
+        self.u32_at(offset_of!(BootState, seq))
+    }
+
+    pub fn seq(&self) -> u32 {
+        self.seq_atomic().load(Ordering::Acquire)
+    }
+
+    fn begin_seqlock_write(&self) -> u32 {
+        let seq = self.seq_atomic();
+        for _ in 0..MAX_SEQLOCK_RETRIES {
+            let cur = seq.load(Ordering::Relaxed);
+            if cur & 1 == 0 {
+                let odd = cur.wrapping_add(1);
+                if seq
+                    .compare_exchange_weak(cur, odd, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    fence(Ordering::Release);
+                    return odd;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let prev = seq.fetch_add(2, Ordering::AcqRel);
+        let odd = prev.wrapping_add(2) | 1;
+        seq.store(odd, Ordering::Release);
+        odd
+    }
+
+    fn end_seqlock_write(&self, odd: u32) {
+        self.seq_atomic()
+            .store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    fn read_fields_relaxed(&self, seq: u32) -> BootState {
+        let mut reserved = [0u32; 9];
+        let reserved_base = offset_of!(BootState, reserved);
+        for (i, slot) in reserved.iter_mut().enumerate() {
+            *slot = self.u32_at(reserved_base + i * 4).load(Ordering::Relaxed);
+        }
+
+        let mut active_hook_name = [0u8; HOOK_NAME_CAP];
+        let active_src = self.u8_array_at::<HOOK_NAME_CAP>(offset_of!(BootState, active_hook_name));
+        for (dst, src) in active_hook_name.iter_mut().zip(active_src.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+
+        let mut fault_hook_name = [0u8; HOOK_NAME_CAP];
+        let fault_src = self.u8_array_at::<HOOK_NAME_CAP>(offset_of!(BootState, fault_hook_name));
+        for (dst, src) in fault_hook_name.iter_mut().zip(fault_src.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+
+        let mut quarantined_hooks = [[0u8; QUARANTINE_NAME_CAP]; MAX_QUARANTINED_HOOKS];
+        let q_base = offset_of!(BootState, quarantined_hooks);
+        for (slot_idx, slot) in quarantined_hooks.iter_mut().enumerate() {
+            let src =
+                self.u8_array_at::<QUARANTINE_NAME_CAP>(q_base + slot_idx * QUARANTINE_NAME_CAP);
+            for (dst, byte) in slot.iter_mut().zip(src.iter()) {
+                *dst = byte.load(Ordering::Relaxed);
+            }
+        }
+
+        BootState {
+            magic: self.u32_at(offset_of!(BootState, magic)).load(Ordering::Relaxed),
+            version: self.u32_at(offset_of!(BootState, version)).load(Ordering::Relaxed),
+            stage: self.u32_at(offset_of!(BootState, stage)).load(Ordering::Relaxed),
+            phase: self.u32_at(offset_of!(BootState, phase)).load(Ordering::Relaxed),
+            active_hook_id: self
+                .u32_at(offset_of!(BootState, active_hook_id))
+                .load(Ordering::Relaxed),
+            fault_hook_id: self
+                .u32_at(offset_of!(BootState, fault_hook_id))
+                .load(Ordering::Relaxed),
+            fault_code: self
+                .u32_at(offset_of!(BootState, fault_code))
+                .load(Ordering::Relaxed),
+            consecutive_failures: self
+                .u32_at(offset_of!(BootState, consecutive_failures))
+                .load(Ordering::Relaxed),
+            boot_timestamp_ms: self
+                .u64_at(offset_of!(BootState, boot_timestamp_ms))
+                .load(Ordering::Relaxed),
+            last_heartbeat_ms: self
+                .u64_at(offset_of!(BootState, last_heartbeat_ms))
+                .load(Ordering::Relaxed),
+            fault_rip: self
+                .u64_at(offset_of!(BootState, fault_rip))
+                .load(Ordering::Relaxed),
+            fault_rva: self
+                .u64_at(offset_of!(BootState, fault_rva))
+                .load(Ordering::Relaxed),
+            quarantined_mask: self
+                .u64_at(offset_of!(BootState, quarantined_mask))
+                .load(Ordering::Relaxed),
+            first_frame_seen: self
+                .u32_at(offset_of!(BootState, first_frame_seen))
+                .load(Ordering::Relaxed),
+            safe_mode_override: self
+                .u32_at(offset_of!(BootState, safe_mode_override))
+                .load(Ordering::Relaxed),
+            process_id: self
+                .u32_at(offset_of!(BootState, process_id))
+                .load(Ordering::Relaxed),
+            quarantine_count: self
+                .u32_at(offset_of!(BootState, quarantine_count))
+                .load(Ordering::Relaxed),
+            seq,
+            reserved,
+            active_hook_name,
+            fault_hook_name,
+            quarantined_hooks,
+        }
+    }
+
+    fn write_fields_relaxed(&self, state: &BootState) {
+        self.u32_at(offset_of!(BootState, magic))
+            .store(state.magic, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, version))
+            .store(state.version, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, stage))
+            .store(state.stage, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, phase))
+            .store(state.phase, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, active_hook_id))
+            .store(state.active_hook_id, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, fault_hook_id))
+            .store(state.fault_hook_id, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, fault_code))
+            .store(state.fault_code, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, consecutive_failures))
+            .store(state.consecutive_failures, Ordering::Relaxed);
+        self.u64_at(offset_of!(BootState, boot_timestamp_ms))
+            .store(state.boot_timestamp_ms, Ordering::Relaxed);
+        self.u64_at(offset_of!(BootState, last_heartbeat_ms))
+            .store(state.last_heartbeat_ms, Ordering::Relaxed);
+        self.u64_at(offset_of!(BootState, fault_rip))
+            .store(state.fault_rip, Ordering::Relaxed);
+        self.u64_at(offset_of!(BootState, fault_rva))
+            .store(state.fault_rva, Ordering::Relaxed);
+        self.u64_at(offset_of!(BootState, quarantined_mask))
+            .store(state.quarantined_mask, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, first_frame_seen))
+            .store(state.first_frame_seen, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, safe_mode_override))
+            .store(state.safe_mode_override, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, process_id))
+            .store(state.process_id, Ordering::Relaxed);
+        self.u32_at(offset_of!(BootState, quarantine_count))
+            .store(state.quarantine_count, Ordering::Relaxed);
+
+        let reserved_base = offset_of!(BootState, reserved);
+        for (i, &val) in state.reserved.iter().enumerate() {
+            self.u32_at(reserved_base + i * 4)
+                .store(val, Ordering::Relaxed);
+        }
+
+        let active_dst = self.u8_array_at::<HOOK_NAME_CAP>(offset_of!(BootState, active_hook_name));
+        for (dst, &byte) in active_dst.iter().zip(state.active_hook_name.iter()) {
+            dst.store(byte, Ordering::Relaxed);
+        }
+
+        let fault_dst = self.u8_array_at::<HOOK_NAME_CAP>(offset_of!(BootState, fault_hook_name));
+        for (dst, &byte) in fault_dst.iter().zip(state.fault_hook_name.iter()) {
+            dst.store(byte, Ordering::Relaxed);
+        }
+
+        let q_base = offset_of!(BootState, quarantined_hooks);
+        for (slot_idx, slot) in state.quarantined_hooks.iter().enumerate() {
+            let dst =
+                self.u8_array_at::<QUARANTINE_NAME_CAP>(q_base + slot_idx * QUARANTINE_NAME_CAP);
+            for (d, &byte) in dst.iter().zip(slot.iter()) {
+                d.store(byte, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reads a consistent seqlock snapshot with bounded retries.
+    ///
+    /// Returns `None` if the header is invalid or if `MAX_SEQLOCK_RETRIES` is exhausted
+    /// (for example, when a writer crashed mid-update leaving `seq` odd) so callers
+    /// never loop indefinitely and never observe a torn snapshot.
+    pub fn read_snapshot(&self) -> Option<BootState> {
+        let seq = self.seq_atomic();
+        for attempt in 0..MAX_SEQLOCK_RETRIES {
+            let s1 = seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                if attempt >= 16 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+            let state = self.read_fields_relaxed(s1);
+            fence(Ordering::Acquire);
+            let s2 = seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return if state.is_valid() { Some(state) } else { None };
+            }
+            if attempt >= 16 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        None
+    }
+
+    pub fn write_snapshot(&self, state: &BootState) {
+        let odd = self.begin_seqlock_write();
+        self.write_fields_relaxed(state);
+        self.end_seqlock_write(odd);
+    }
+
+    pub fn set_active_hook(&self, hook_id: u32, name: &str) {
+        let odd = self.begin_seqlock_write();
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(HOOK_NAME_CAP - 1);
+        let dst = self.u8_array_at::<HOOK_NAME_CAP>(offset_of!(BootState, active_hook_name));
+        for (i, slot) in dst.iter().enumerate() {
+            let b = if i < copy_len { bytes[i] } else { 0 };
+            slot.store(b, Ordering::Relaxed);
+        }
+        self.u32_at(offset_of!(BootState, active_hook_id))
+            .store(hook_id, Ordering::Release);
+        self.end_seqlock_write(odd);
+    }
+
+    pub fn set_process_id(&self, pid: u32) {
+        self.u32_at(offset_of!(BootState, process_id))
+            .store(pid, Ordering::Release);
+    }
+
+    pub fn set_phase(&self, phase: BootPhase) {
+        self.u32_at(offset_of!(BootState, phase))
+            .store(phase as u32, Ordering::SeqCst);
+    }
+
+    pub fn set_heartbeat(&self, timestamp_ms: u64) {
+        self.u64_at(offset_of!(BootState, last_heartbeat_ms))
+            .store(timestamp_ms, Ordering::Release);
+    }
+
+    pub fn set_first_frame_seen(&self, seen: bool) {
+        self.u32_at(offset_of!(BootState, first_frame_seen))
+            .store(u32::from(seen), Ordering::SeqCst);
+    }
+
+    pub fn record_fault_wait_free(&self, code: u32, rip: u64, rva: u64) {
+        unsafe {
+            BootState::record_fault_atomic(self.as_ptr(), code, rip, rva);
+        }
     }
 }
 

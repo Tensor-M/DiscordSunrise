@@ -393,3 +393,129 @@ fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
         assert!(parse(text).is_ok(), "{text}");
     }
 }
+
+#[test]
+fn atomic_boot_state_set_process_id_preserves_crash_telemetry() {
+    let mut initial = BootState::new(0, 1_000_000);
+    initial.set_active_hook(7, "dcomp_commit_hook");
+    let shared = AtomicBootState::new(initial);
+
+    shared.record_fault_wait_free(0xC000_0005, 0x1400_9999, 0x9999);
+    shared.set_process_id(42_424);
+
+    let snap = shared.read_snapshot().expect("snapshot should be valid");
+    assert_eq!(snap.process_id, 42_424);
+    assert_eq!(snap.boot_phase(), BootPhase::Crashed);
+    assert_eq!(snap.fault_hook_id, 7);
+    assert_eq!(snap.fault_hook_str(), "dcomp_commit_hook");
+    assert_eq!(snap.fault_code, 0xC000_0005);
+    assert_eq!(snap.fault_rip, 0x1400_9999);
+    assert_eq!(snap.fault_rva, 0x9999);
+}
+
+#[test]
+fn atomic_boot_state_seqlock_concurrent_snapshot_consistency() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let candidates: &[(u32, &str)] = &[
+        (1, "dcomp_iat"),
+        (2, "dwrite_iat_font_factory"),
+        (11, "taffy_compute_child_layout"),
+        (42, "gateway_dispatch_single_handler"),
+    ];
+
+    let mut initial = BootState::new(1234, 5_000);
+    initial.set_active_hook(candidates[0].0, candidates[0].1);
+    let shared = Arc::new(AtomicBootState::new(initial));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let writer_shared = Arc::clone(&shared);
+    let writer_done = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for iter in 0..40_000usize {
+            let (id, name) = candidates[iter % candidates.len()];
+            writer_shared.set_active_hook(id, name);
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let reader_shared = Arc::clone(&shared);
+        let reader_done = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            let mut consistent_reads = 0usize;
+            while !reader_done.load(Ordering::Acquire) || consistent_reads < 1_000 {
+                if let Some(snap) = reader_shared.read_snapshot() {
+                    let observed = (snap.active_hook_id, snap.active_hook_str());
+                    assert!(
+                        candidates.contains(&observed),
+                        "observed torn active hook pair: {observed:?}"
+                    );
+                    assert_eq!(snap.process_id, 1234);
+                    consistent_reads += 1;
+                }
+            }
+            consistent_reads
+        }));
+    }
+
+    writer.join().unwrap();
+    for handle in readers {
+        assert!(handle.join().unwrap() >= 1_000);
+    }
+}
+
+#[test]
+fn atomic_boot_state_bounded_retry_and_wait_free_fault_unsticks_odd_seq() {
+    use std::mem::offset_of;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut initial = BootState::new(9000, 10_000);
+    initial.set_active_hook(9, "mana_cx_theme");
+    let shared = AtomicBootState::new(initial);
+
+    // Simulate a writer that crashed mid-update leaving seq odd.
+    let seq_ptr = unsafe { &*(shared.as_ptr().add(offset_of!(BootState, seq)) as *const AtomicU32) };
+    seq_ptr.store(7, Ordering::Release);
+
+    // read_snapshot must terminate within MAX_SEQLOCK_RETRIES and return None rather than hanging or returning torn data.
+    assert!(
+        shared.read_snapshot().is_none(),
+        "stuck odd seq must terminate bounded retries and return None"
+    );
+
+    // Wait-free fault recording must publish crash telemetry and advance seq to an even value.
+    shared.record_fault_wait_free(0xC000_001D, 0x1400_7777, 0x7777);
+    assert_eq!(shared.seq() & 1, 0, "record_fault_wait_free must leave seq even");
+    let crashed = shared.read_snapshot().expect("post-fault snapshot");
+    assert_eq!(crashed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(crashed.fault_hook_id, 9);
+    assert_eq!(crashed.fault_hook_str(), "mana_cx_theme");
+    assert_eq!(crashed.fault_code, 0xC000_001D);
+}
+
+#[test]
+fn boot_state_abi_v1_layout_and_legacy_disk_compatibility() {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(size_of::<BootState>(), BOOT_STATE_SIZE);
+    assert_eq!(align_of::<BootState>(), 8);
+    assert_eq!(BOOT_STATE_VERSION, 1);
+    assert_eq!(offset_of!(BootState, process_id), 80);
+    assert_eq!(offset_of!(BootState, seq), 88);
+
+    // Legacy persisted boot-state.mmap bytes have seq == 0 in the former reserved[0] slot.
+    let mut legacy = BootState::new(321, 500);
+    legacy.set_active_hook(4, "peek_message_iat");
+    legacy.record_fault(0xC000_0005, 0x1000, 0x100);
+    assert_eq!(legacy.seq, 0);
+
+    let disk_bytes = legacy.to_bytes();
+    let parsed = BootState::from_bytes(&disk_bytes).expect("legacy disk bytes must parse");
+    assert_eq!(parsed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(parsed.fault_hook_str(), "peek_message_iat");
+    assert_eq!(parsed.process_id, 321);
+}
+

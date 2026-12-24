@@ -1,8 +1,8 @@
 use memmap2::{MmapMut, MmapOptions};
 use serde::{Deserialize, Serialize};
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
-use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -12,8 +12,8 @@ use sunrise_abi::{
     RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
 };
 use sunrise_abi::{
-    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
-    GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
+    AtomicBootState, BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
+    GLOBAL_TRACKING_LIVE_BYTES, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
     RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
     RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE,
@@ -253,7 +253,8 @@ unsafe extern "system" fn sunrise_bg_set_window_pos(
 }
 
 pub struct BootStateHandle {
-    mmap: MmapMut,
+    base: *mut u8,
+    _mmap: UnsafeCell<MmapMut>,
 }
 
 unsafe impl Send for BootStateHandle {}
@@ -271,16 +272,27 @@ impl BootStateHandle {
         if (len as usize) < BOOT_STATE_SIZE {
             file.set_len(BOOT_STATE_SIZE as u64)?;
         }
-        let mmap = unsafe { MmapOptions::new().len(BOOT_STATE_SIZE).map_mut(&file)? };
-        Ok(Self { mmap })
+        let mut mmap = unsafe { MmapOptions::new().len(BOOT_STATE_SIZE).map_mut(&file)? };
+        let base = mmap.as_mut_ptr();
+        Ok(Self {
+            base,
+            _mmap: UnsafeCell::new(mmap),
+        })
     }
 
-    pub fn raw_ptr(&mut self) -> *mut u8 {
-        self.mmap.as_mut_ptr()
+    fn view(&self) -> &AtomicBootState {
+        unsafe {
+            AtomicBootState::from_ptr(self.base)
+                .expect("boot-state mmap base must be non-null and 8-byte aligned")
+        }
+    }
+
+    pub fn raw_ptr(&self) -> *mut u8 {
+        self.base
     }
 
     pub fn read(&self) -> Option<BootState> {
-        BootState::from_bytes(&self.mmap)
+        self.view().read_snapshot()
     }
 
     pub fn stage(&self) -> BootStage {
@@ -301,26 +313,13 @@ impl BootStateHandle {
     }
 
     pub fn set_phase(&self, phase: BootPhase) {
-        let base = self.mmap.as_ptr() as *mut u8;
-        unsafe {
-            BootState::set_phase_atomic(base, phase);
-            BootState::set_heartbeat_atomic(base, now_unix_ms());
-        }
+        let view = self.view();
+        view.set_phase(phase);
+        view.set_heartbeat(now_unix_ms());
     }
 
     pub fn set_active_hook(&self, hook_id: u32, name: &str) {
-        let base = self.mmap.as_ptr() as *mut u8;
-        unsafe {
-            let active_ptr = &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32);
-            active_ptr.store(hook_id, Ordering::Release);
-            let dst = base.add(offset_of!(BootState, active_hook_name));
-            let bytes = name.as_bytes();
-            let copy_len = bytes.len().min(HOOK_NAME_CAP - 1);
-            for i in 0..HOOK_NAME_CAP {
-                let b = if i < copy_len { bytes[i] } else { 0 };
-                std::ptr::write_volatile(dst.add(i), b);
-            }
-        }
+        self.view().set_active_hook(hook_id, name);
     }
 
     pub fn clear_active_hook(&self) {
@@ -328,20 +327,14 @@ impl BootStateHandle {
     }
 
     pub fn mark_first_frame(&self) {
-        let base = self.mmap.as_ptr() as *mut u8;
-        unsafe {
-            let ff_ptr = &*(base.add(offset_of!(BootState, first_frame_seen)) as *const AtomicU32);
-            ff_ptr.store(1, Ordering::SeqCst);
-            BootState::set_phase_atomic(base, BootPhase::FirstFrame);
-            BootState::set_heartbeat_atomic(base, now_unix_ms());
-        }
+        let view = self.view();
+        view.set_first_frame_seen(true);
+        view.set_phase(BootPhase::FirstFrame);
+        view.set_heartbeat(now_unix_ms());
     }
 
     pub fn heartbeat(&self) {
-        let base = self.mmap.as_ptr() as *mut u8;
-        unsafe {
-            BootState::set_heartbeat_atomic(base, now_unix_ms());
-        }
+        self.view().set_heartbeat(now_unix_ms());
     }
 }
 

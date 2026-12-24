@@ -252,7 +252,43 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
     Ok(())
 }
 
+struct SuspendedProcessGuard<'a> {
+    process: &'a OwnedHandle,
+    armed: bool,
+}
+
+impl<'a> SuspendedProcessGuard<'a> {
+    fn new(process: &'a OwnedHandle) -> Self {
+        Self {
+            process,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SuspendedProcessGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = terminate_and_wait(self.process.raw(), 1, 2_000);
+        }
+    }
+}
+
 pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError> {
+    spawn_process_with_pre_resume(req, |_| Ok(()))
+}
+
+pub fn spawn_process_with_pre_resume<F>(
+    req: &SpawnRequest,
+    on_before_resume: F,
+) -> Result<SpawnedProcess, LauncherError>
+where
+    F: FnOnce(u32) -> Result<(), LauncherError>,
+{
     if !req.exe_path.is_file() {
         return Err(LauncherError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -340,44 +376,36 @@ pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError
 
     let process = OwnedHandle(proc_info.hProcess);
     let thread = OwnedHandle(proc_info.hThread);
+    let mut kill_guard = SuspendedProcessGuard::new(&process);
 
     let job = if req.use_job_object {
-        match KillOnCloseJob::create() {
-            Ok(j) => {
-                if let Err(e) = j.assign(process.raw()) {
-                    let _ = terminate_and_wait(process.raw(), 1, 2_000);
-                    return Err(e);
-                }
-                Some(j)
-            }
-            Err(e) => {
-                let _ = terminate_and_wait(process.raw(), 1, 2_000);
-                return Err(e);
-            }
-        }
+        let j = KillOnCloseJob::create()?;
+        j.assign(process.raw())?;
+        Some(j)
     } else {
         None
     };
 
     let injected = if let Some(ref dll_path) = req.dll_path {
-        if let Err(e) = inject_dll_apc(process.raw(), thread.raw(), dll_path) {
-            let _ = terminate_and_wait(process.raw(), 1, 2_000);
-            return Err(e);
-        }
+        inject_dll_apc(process.raw(), thread.raw(), dll_path)?;
         true
     } else {
         false
     };
 
+    on_before_resume(proc_info.dwProcessId)?;
+
     let prev_suspend = unsafe { ResumeThread(thread.raw()) };
     if prev_suspend == u32::MAX {
         let code = unsafe { GetLastError().0 };
-        let _ = terminate_and_wait(process.raw(), 1, 2_000);
         return Err(LauncherError::Win32 {
             api: "ResumeThread",
             code,
         });
     }
+
+    kill_guard.disarm();
+    drop(kill_guard);
 
     Ok(SpawnedProcess {
         pid: proc_info.dwProcessId,

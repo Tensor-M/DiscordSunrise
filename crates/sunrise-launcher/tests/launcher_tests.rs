@@ -382,3 +382,82 @@ fn cli_parses_all_subcommands() {
     let fg_si = build_startup_info(false);
     assert_eq!(fg_si.dwFlags.0, 0);
 }
+
+#[test]
+fn boot_state_file_atomic_set_process_id_preserves_fault_telemetry() {
+    let tmp = tempdir().unwrap();
+    let mmap_path = tmp.path().join("boot-state.mmap");
+
+    let bf = BootStateFile::open_or_create(
+        &mmap_path,
+        0,
+        BootStage::NormalBoot,
+        0,
+        &["existing_quarantine".to_owned()],
+    )
+    .unwrap();
+
+    // Simulate concurrent crash telemetry written by sunrise_core / VEH before set_process_id.
+    unsafe {
+        let view = sunrise_abi::AtomicBootState::from_ptr(bf.raw_ptr()).unwrap();
+        view.set_active_hook(6, "gateway_dispatch_single");
+        BootState::record_fault_atomic(bf.raw_ptr(), 0xC000_0005, 0x1400_2222, 0x2222);
+    }
+
+    bf.set_process_id(54_321).unwrap();
+
+    let after = bf.read().unwrap();
+    assert_eq!(after.process_id, 54_321);
+    assert_eq!(after.boot_phase(), BootPhase::Crashed);
+    assert_eq!(after.fault_hook_id, 6);
+    assert_eq!(after.fault_hook_str(), "gateway_dispatch_single");
+    assert_eq!(after.fault_code, 0xC000_0005);
+    assert!(after.is_hook_quarantined("existing_quarantine"));
+}
+
+#[test]
+fn spawn_process_with_pre_resume_records_pid_and_terminates_on_setup_failure() {
+    use sunrise_launcher::error::LauncherError;
+    use sunrise_launcher::injector::spawn_process_with_pre_resume;
+
+    let tmp = tempdir().unwrap();
+    let mmap_path = tmp.path().join("boot-state.mmap");
+    let bf = BootStateFile::open_or_create(&mmap_path, 0, BootStage::NormalBoot, 0, &[]).unwrap();
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    let req = SpawnRequest {
+        exe_path: cmd_exe.clone(),
+        args: vec!["/c".to_owned(), "ping -n 10 127.0.0.1 >nul".to_owned()],
+        working_dir: None,
+        env_overrides: BTreeMap::new(),
+        inherit_env: true,
+        dll_path: None,
+        use_job_object: false,
+        background: true,
+    };
+
+    // Case 1: Pre-resume callback records PID before ResumeThread.
+    let mut recorded_pid = 0u32;
+    let spawned = spawn_process_with_pre_resume(&req, |pid| {
+        recorded_pid = pid;
+        bf.set_process_id(pid)
+    })
+    .unwrap();
+    assert!(recorded_pid > 0);
+    assert_eq!(recorded_pid, spawned.pid);
+    assert_eq!(bf.read().unwrap().process_id, spawned.pid);
+    assert!(spawned.terminate_and_wait(0, 5_000).unwrap());
+
+    // Case 2: Pre-resume callback error terminates suspended child even with use_job_object=false.
+    let mut failed_pid = 0u32;
+    let err = spawn_process_with_pre_resume(&req, |pid| {
+        failed_pid = pid;
+        Err(LauncherError::Io(std::io::Error::other(
+            "simulated pre-resume setup failure",
+        )))
+    });
+    assert!(err.is_err());
+    assert!(failed_pid > 0);
+}
+

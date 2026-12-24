@@ -1,17 +1,18 @@
 use memmap2::{MmapMut, MmapOptions};
 use serde::{Deserialize, Serialize};
+use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sunrise_abi::{
-    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, EARLY_CRASH_WINDOW_MS,
+    AtomicBootState, BOOT_STATE_SIZE, BootPhase, BootStage, BootState, EARLY_CRASH_WINDOW_MS,
     FAILURE_THRESHOLD_VANILLA,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 
 use crate::error::LauncherError;
-use crate::injector::{SpawnRequest, spawn_process};
+use crate::injector::{SpawnRequest, spawn_process_with_pre_resume};
 use crate::privacy::apply_privacy_env_defaults;
 
 pub fn now_unix_ms() -> u64 {
@@ -105,8 +106,12 @@ impl QuarantineStore {
 }
 
 pub struct BootStateFile {
-    mmap: MmapMut,
+    base: *mut u8,
+    _mmap: UnsafeCell<MmapMut>,
 }
+
+unsafe impl Send for BootStateFile {}
+unsafe impl Sync for BootStateFile {}
 
 impl BootStateFile {
     pub fn open_or_create(
@@ -127,6 +132,7 @@ impl BootStateFile {
             .open(path)?;
         file.set_len(BOOT_STATE_SIZE as u64)?;
         let mut mmap = unsafe { MmapOptions::new().len(BOOT_STATE_SIZE).map_mut(&file)? };
+        let base = mmap.as_mut_ptr();
 
         let mut state = BootState::new(process_id, now_unix_ms());
         state.stage = stage as u32;
@@ -134,26 +140,41 @@ impl BootStateFile {
         for hook in quarantined {
             let _ = state.quarantine_hook_name(hook);
         }
-        let bytes = state.to_bytes();
-        mmap.copy_from_slice(&bytes);
+        unsafe {
+            AtomicBootState::from_ptr(base)
+                .expect("boot-state mmap base must be non-null and 8-byte aligned")
+                .write_snapshot(&state);
+        }
         mmap.flush()?;
-        Ok(Self { mmap })
+        Ok(Self {
+            base,
+            _mmap: UnsafeCell::new(mmap),
+        })
+    }
+
+    fn view(&self) -> &AtomicBootState {
+        unsafe {
+            AtomicBootState::from_ptr(self.base)
+                .expect("boot-state mmap base must be non-null and 8-byte aligned")
+        }
+    }
+
+    pub fn raw_ptr(&self) -> *mut u8 {
+        self.base
     }
 
     pub fn read(&self) -> Option<BootState> {
-        BootState::from_bytes(&self.mmap)
+        self.view().read_snapshot()
     }
 
     pub fn write(&mut self, state: &BootState) -> Result<(), LauncherError> {
-        self.mmap.copy_from_slice(&state.to_bytes());
-        self.mmap.flush()?;
+        self.view().write_snapshot(state);
         Ok(())
     }
 
-    pub fn set_process_id(&mut self, pid: u32) -> Result<(), LauncherError> {
-        let mut state = self.read().unwrap_or_default();
-        state.process_id = pid;
-        self.write(&state)
+    pub fn set_process_id(&self, pid: u32) -> Result<(), LauncherError> {
+        self.view().set_process_id(pid);
+        Ok(())
     }
 }
 
@@ -297,7 +318,7 @@ pub fn run_watched_launch(
         attempts += 1;
         let use_injection = stage != BootStage::VanillaFallback && base_req.dll_path.is_some();
 
-        let mut boot_file = BootStateFile::open_or_create(
+        let boot_file = BootStateFile::open_or_create(
             boot_state_path,
             0,
             stage,
@@ -317,8 +338,7 @@ pub fn run_watched_launch(
             req.dll_path = None;
         }
 
-        let spawned = spawn_process(&req)?;
-        boot_file.set_process_id(spawned.pid)?;
+        let spawned = spawn_process_with_pre_resume(&req, |pid| boot_file.set_process_id(pid))?;
 
         if !use_injection {
             return Ok(LaunchOutcome {

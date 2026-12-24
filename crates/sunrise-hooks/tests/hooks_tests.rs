@@ -1516,3 +1516,55 @@ fn only_signed_newer_updates_are_used() {
     assert!(!is_newer("0.1.0", "0.1.0"));
     assert!(!is_newer("newest", "0.1.0"));
 }
+
+#[test]
+fn veh_guard_drop_clears_boot_state_ptr_before_unmap() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use sunrise_abi::AtomicBootState;
+    use sunrise_hooks::{VehGuard, current_boot_state_ptr};
+
+    let shared = AtomicBootState::new(BootState::new(100, 200));
+    let ptr = shared.as_ptr();
+    let guard = VehGuard::install(ptr, 0, 0, 0, false).expect("install VEH");
+    assert_eq!(current_boot_state_ptr(), ptr);
+
+    drop(guard);
+    assert!(
+        current_boot_state_ptr().is_null(),
+        "BOOT_STATE_PTR must be null after VehGuard::drop"
+    );
+
+    // Verify struct field drop order: hooks/VehGuard drops before boot_state unmaps.
+    struct MockBootStateDropCheck {
+        saw_null_on_drop: Arc<AtomicBool>,
+        _backing: AtomicBootState,
+    }
+    impl Drop for MockBootStateDropCheck {
+        fn drop(&mut self) {
+            self.saw_null_on_drop
+                .store(current_boot_state_ptr().is_null(), Ordering::SeqCst);
+        }
+    }
+    struct OrderedTeardown {
+        _veh: VehGuard,
+        _boot_state: MockBootStateDropCheck,
+    }
+
+    let saw_null = Arc::new(AtomicBool::new(false));
+    let backing = AtomicBootState::new(BootState::new(101, 201));
+    let veh = VehGuard::install(backing.as_ptr(), 0, 0, 0, false).expect("install VEH");
+    let runtime = OrderedTeardown {
+        _veh: veh,
+        _boot_state: MockBootStateDropCheck {
+            saw_null_on_drop: Arc::clone(&saw_null),
+            _backing: backing,
+        },
+    };
+    drop(runtime);
+    assert!(
+        saw_null.load(Ordering::SeqCst),
+        "VehGuard must clear BOOT_STATE_PTR before boot_state drops"
+    );
+}
+

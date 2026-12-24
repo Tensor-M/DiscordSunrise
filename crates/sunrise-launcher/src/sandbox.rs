@@ -10,7 +10,7 @@ use sunrise_abi::{
 };
 
 use crate::error::LauncherError;
-use crate::injector::{SpawnRequest, spawn_process};
+use crate::injector::{SpawnRequest, spawn_process_with_pre_resume};
 use crate::phoenix_locator::default_discord_base_dir;
 use crate::privacy::{apply_privacy_env_defaults, validate_privacy_env};
 use crate::watchdog::BootStateFile;
@@ -406,7 +406,7 @@ pub fn run_sandbox_smoke(opts: &SandboxSmokeOptions) -> Result<SandboxSmokeRepor
         validate_sandbox_launch_contract(&args, &env, &paths.root, &forbidden)?;
     }
 
-    let mut boot_file = BootStateFile::open_or_create(&boot_path, 0, BootStage::NormalBoot, 0, &[])?;
+    let boot_file = BootStateFile::open_or_create(&boot_path, 0, BootStage::NormalBoot, 0, &[])?;
 
     let req = SpawnRequest {
         exe_path: exe_path.clone(),
@@ -420,8 +420,7 @@ pub fn run_sandbox_smoke(opts: &SandboxSmokeOptions) -> Result<SandboxSmokeRepor
     };
 
     let started = Instant::now();
-    let spawned = spawn_process(&req)?;
-    boot_file.set_process_id(spawned.pid)?;
+    let spawned = spawn_process_with_pre_resume(&req, |pid| boot_file.set_process_id(pid))?;
 
     let deadline = Duration::from_millis(opts.timeout_ms);
     let mut last_state: Option<BootState> = None;

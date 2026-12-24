@@ -111,8 +111,8 @@ pub use telemetry_guard::{
 pub use veh::{
     STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION, STATUS_PRIV_INSTRUCTION,
     STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW, VehGuard, attribute_fault_raw,
-    configure_veh_context, is_fatal_exception_code, register_patched_prologue,
-    reset_prologue_registry,
+    configure_veh_context, current_boot_state_ptr, is_fatal_exception_code,
+    register_patched_prologue, reset_prologue_registry,
 };
 
 pub fn crate_name() -> &'static str {

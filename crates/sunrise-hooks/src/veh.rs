@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use sunrise_abi::{BootState, HOOK_NAME_CAP};
 use windows::Win32::System::Diagnostics::Debug::{
@@ -91,6 +91,10 @@ pub fn configure_veh_context(
     CORE_MODULE_END.store(core_module_base.saturating_add(core_module_size), Ordering::Release);
     HOST_MODULE_BASE.store(host_module_base, Ordering::Release);
     TERMINATE_LOCAL_ON_SUNRISE_FAULT.store(terminate_local_on_fault, Ordering::Release);
+}
+
+pub fn current_boot_state_ptr() -> *mut u8 {
+    BOOT_STATE_PTR.load(Ordering::Acquire)
 }
 
 pub fn reset_prologue_registry() {
@@ -198,15 +202,15 @@ fn match_prologue_entry(addr: usize) -> Option<&'static PrologueRangeEntry> {
 }
 
 unsafe fn write_active_hook_atomic(base: *mut u8, entry: &PrologueRangeEntry) {
-    let active_ptr = unsafe { &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32) };
-    active_ptr.store(entry.hook_id.load(Ordering::Relaxed), Ordering::Release);
-    let dst = unsafe { base.add(offset_of!(BootState, active_hook_name)) };
+    let dst =
+        unsafe { &*(base.add(offset_of!(BootState, active_hook_name)) as *const [AtomicU8; HOOK_NAME_CAP]) };
     for (i, slot) in entry.name.iter().enumerate() {
         let b = slot.load(Ordering::Relaxed);
-        unsafe {
-            std::ptr::write_volatile(dst.add(i), b);
-        }
+        dst[i].store(b, Ordering::Relaxed);
     }
+    let active_ptr =
+        unsafe { &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32) };
+    active_ptr.store(entry.hook_id.load(Ordering::Relaxed), Ordering::Release);
 }
 
 unsafe extern "system" fn sunrise_veh_handler(info: *mut WinExceptionPointers) -> i32 {
@@ -267,6 +271,7 @@ impl VehGuard {
         );
         let handle = unsafe { AddVectoredExceptionHandler(1, Some(sunrise_veh_handler)) };
         if handle.is_null() {
+            BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::SeqCst);
             return Err(HooksError::Veh(
                 "AddVectoredExceptionHandler returned null".to_owned(),
             ));
@@ -277,6 +282,7 @@ impl VehGuard {
 
 impl Drop for VehGuard {
     fn drop(&mut self) {
+        BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::SeqCst);
         if !self.handle.is_null() {
             unsafe {
                 RemoveVectoredExceptionHandler(self.handle);

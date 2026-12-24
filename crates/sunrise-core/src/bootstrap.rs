@@ -49,11 +49,13 @@ static ENTRY_EXECUTED: AtomicBool = AtomicBool::new(false);
 static ENTRY_DETOUR: OnceLock<Mutex<Option<EntryPointDetour>>> = OnceLock::new();
 static ACTIVE_STATE: OnceLock<Mutex<Option<LiveCoreRuntime>>> = OnceLock::new();
 
+// Field drop order is critical: qa_pipe, session, and hooks (including VehGuard)
+// must drop and unregister before boot_state unmaps boot-state.mmap.
 pub struct LiveCoreRuntime {
-    pub boot_state: Option<Arc<BootStateHandle>>,
-    pub hooks: ActiveHooksBundle,
-    pub session: Option<Arc<SunriseCoreSession>>,
     pub qa_pipe: Option<QaPipeServer>,
+    pub session: Option<Arc<SunriseCoreSession>>,
+    pub hooks: ActiveHooksBundle,
+    pub boot_state: Option<Arc<BootStateHandle>>,
 }
 
 pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
@@ -150,9 +152,9 @@ fn run_entrypoint_bootstrap() {
     let core_base = CORE_MODULE_BASE.load(Ordering::Acquire);
     let core_size = CORE_MODULE_SIZE.load(Ordering::Acquire);
 
-    let mut boot_handle_opt = BootStateHandle::open_from_env();
+    let boot_handle_opt = BootStateHandle::open_from_env();
     let boot_ptr = boot_handle_opt
-        .as_mut()
+        .as_ref()
         .map(BootStateHandle::raw_ptr)
         .unwrap_or(std::ptr::null_mut());
     let boot_state = boot_handle_opt.map(Arc::new);
@@ -850,3 +852,39 @@ unsafe fn read_pe_image_size(module_base: usize) -> usize {
     }
     u32::from_le_bytes([nt[24 + 56], nt[24 + 57], nt[24 + 58], nt[24 + 59]]) as usize
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_abi::BootState;
+    use sunrise_hooks::current_boot_state_ptr;
+
+    #[test]
+    fn live_core_runtime_drops_hooks_and_clears_veh_before_boot_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mmap_path = tmp.path().join("boot-state.mmap");
+        std::fs::write(&mmap_path, BootState::new(1, 0).to_bytes()).expect("write boot state");
+
+        let boot_handle = BootStateHandle::open(&mmap_path).expect("open boot state");
+        let boot_ptr = boot_handle.raw_ptr();
+        let veh = VehGuard::install(boot_ptr, 0, 0, 0, false).expect("install VEH");
+        assert_eq!(current_boot_state_ptr(), boot_ptr);
+
+        let mut hooks = ActiveHooksBundle::default();
+        hooks.veh = Some(veh);
+
+        let runtime = LiveCoreRuntime {
+            qa_pipe: None,
+            session: None,
+            hooks,
+            boot_state: Some(Arc::new(boot_handle)),
+        };
+
+        drop(runtime);
+        assert!(
+            current_boot_state_ptr().is_null(),
+            "LiveCoreRuntime drop must unregister VehGuard and clear BOOT_STATE_PTR before unmapping boot_state"
+        );
+    }
+}
+
