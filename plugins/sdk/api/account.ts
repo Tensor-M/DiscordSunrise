@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import type { HandlerId, UiEvent } from "../types.ts";
 
 export interface MarkAllReadOptions {
@@ -38,7 +39,7 @@ export function createAccount(
     },
     markAllRead({ dms = true, mutedServers = true }, done) {
       const handlerId = listen((event) => {
-        if (typeof event === "object" && "Input" in event) done?.(JSON.parse(event.Input));
+        if (typeof event === "object" && "Input" in event) done?.(parseJsonOrNull<MarkedRead>(event.Input));
       });
       raw().markAllRead(dms, mutedServers, handlerId);
     },

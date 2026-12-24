@@ -426,4 +426,79 @@ describe("@sunrise/sdk", () => {
     plugin.start();
     host.cleanup();
   });
+
+  test("preserves stateful title bar buttons, chatbar buttons, and unique anonymous rule IDs across ui.gui calls", () => {
+    const hostA = createMockHost("gui-facade-a");
+
+    // Title bar button mount + update preserves unspecified fields and handler IDs
+    let titleClicks = 0;
+    const unmountTitle = ui.gui.mountTitleBarButton({
+      id: "tb-btn",
+      icon: "icons/Inbox.svg",
+      tooltip: "Initial",
+      onClick: () => {
+        titleClicks += 1;
+      },
+    });
+    const initialTitle = hostA.titleBar.buttons.get("tb-btn")!;
+    expect(initialTitle).toBeDefined();
+
+    ui.gui.updateTitleBarButton({ id: "tb-btn", active: true, tooltip: "Updated" });
+    const updatedTitle = hostA.titleBar.buttons.get("tb-btn")!;
+    expect(updatedTitle).toEqual({ ...initialTitle, active: true, tooltip: "Updated" });
+    hostA.fireUiEvent(updatedTitle.handler_id, "Click");
+    expect(titleClicks).toBe(1);
+    unmountTitle();
+    expect(hostA.titleBar.buttons.size).toBe(0);
+
+    // Chatbar button mount + update preserves icon, anchor, and handler IDs
+    let chatClicks = 0;
+    const iconA = ui.gui.registerSvgIcon("eye", "<svg viewBox=\"0 0 24 24\"></svg>");
+    const iconB = ui.gui.registerSvgIcon("eye-off", "<svg viewBox=\"0 0 24 24\"></svg>");
+    const unmountChat = ui.gui.mountChatbarButton({
+      id: "cb-btn",
+      anchor: "left-of-gift",
+      icon: iconA,
+      activeIcon: iconB,
+      active: true,
+      tooltip: "Chat ON",
+      onClick: () => {
+        chatClicks += 1;
+      },
+    });
+    const initialChat = hostA.state.chatbarButtons.get("cb-btn")!;
+    ui.gui.updateChatbarButton({ id: "cb-btn", active: false, tooltip: "Chat OFF" });
+    const updatedChat = hostA.state.chatbarButtons.get("cb-btn")!;
+    expect(updatedChat.active).toBe(false);
+    expect(updatedChat.tooltip).toBe("Chat OFF");
+    expect(updatedChat.svg_asset_path).toBe(iconA);
+    expect(updatedChat.active_svg_asset_path).toBe(iconB);
+    expect(updatedChat.handler_id).toBe(initialChat.handler_id);
+    hostA.fireUiEvent(updatedChat.handler_id, "Click");
+    expect(chatClicks).toBe(1);
+    unmountChat();
+    expect(hostA.state.chatbarButtons.size).toBe(0);
+
+    // Repeated anonymous ui.gui.append calls allocate distinct rule IDs
+    const off1 = ui.gui.append("#slot-1", ui.badge("one"));
+    const off2 = ui.gui.append("#slot-2", ui.badge("two"));
+    expect(hostA.state.guiRules.size).toBe(2);
+    const ruleIdsA = [...hostA.state.guiRules.keys()];
+    expect(ruleIdsA[0]).not.toBe(ruleIdsA[1]);
+    off1();
+    off2();
+    expect(hostA.state.guiRules.size).toBe(0);
+
+    // Swapping hosts invalidates the cached client so state never leaks across hosts
+    ui.gui.mountTitleBarButton({ id: "leaked", icon: 1, tooltip: "Host A" });
+    hostA.cleanup();
+
+    const hostB = createMockHost("gui-facade-b");
+    ui.gui.updateTitleBarButton({ id: "leaked", tooltip: "Should not appear on Host B" });
+    expect(hostB.titleBar.buttons.size).toBe(0);
+    const offB = ui.gui.append("#slot-b", ui.badge("b"));
+    expect([...hostB.state.guiRules.keys()]).toEqual(["gui-facade-b:append:1"]);
+    offB();
+    hostB.cleanup();
+  });
 });
