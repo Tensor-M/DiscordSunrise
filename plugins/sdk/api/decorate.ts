@@ -12,12 +12,15 @@ export type Drawing = VNode | { tree?: VNode | null; style?: VNodeStyle | null }
 
 export interface DecorateOptions {
   beside?: "name";
+  before?: string[];
+  without?: string;
 }
 
 export interface DecorateClient {
   decorate(prefix: string, draw: (id: Snowflake) => Drawing | null, options?: DecorateOptions): Decorator;
   replaceStatusDots(draw: (id: Snowflake) => VNode | null): Decorator;
   canReplaceStatusDots(): boolean;
+  showMenuTranslate(onClick: (messageId: Snowflake, language: string | null) => void): (() => void) | null;
 }
 
 export interface DrawnDecoration {
@@ -29,10 +32,13 @@ export interface DrawnDecoration {
 
 export interface RawDecorate {
   canReplaceStatusDots(): boolean;
-  addDecorator(prefix: string, handlerId: HandlerId, beside?: string): void;
+  addDecorator(prefix: string, handlerId: HandlerId, beside?: string | null, placeJson?: string): void;
   setDecorations(handlerId: HandlerId, drawnJson: string): void;
   refreshDecorations(handlerId: HandlerId, idsJson?: string): void;
   removeDecorator(handlerId: HandlerId): void;
+  canShowMenuTranslate?(): boolean;
+  showMenuTranslate?(handlerId: HandlerId): void;
+  hideMenuTranslate?(handlerId: HandlerId): void;
 }
 
 interface DecorateHost {
@@ -51,6 +57,31 @@ export function createDecorate(host: DecorateHost): DecorateClient {
   const client: DecorateClient = {
     replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
     canReplaceStatusDots: () => Boolean(host.raw()?.canReplaceStatusDots()),
+    showMenuTranslate(onClick) {
+      const raw = host.raw();
+      if (!raw?.canShowMenuTranslate?.()) return null;
+      const handlerId = allocateHandlerId();
+      const running = host.running();
+      const listener = host.handlers().drawings();
+      host.onEvent(handlerId, (event) => {
+        if (!running.has(item) || typeof event !== "object" || !("Submit" in event)) return;
+        const clicked = parseJsonOrNull<{ id: Snowflake; language: string | null }>(event.Submit);
+        if (clicked) onClick(clicked.id, clicked.language);
+      });
+      host.handlers().bound(handlerId);
+      listener.set("menu", [handlerId]);
+      raw.showMenuTranslate!(handlerId);
+      const item: Decorator = {
+        refresh() {},
+        stop() {
+          running.delete(item);
+          host.raw()?.hideMenuTranslate?.(handlerId);
+          listener.dropAll();
+        },
+      };
+      running.add(item);
+      return item.stop;
+    },
     decorate(prefix, draw, options) {
       const raw = host.raw();
       if (!raw) {
@@ -96,7 +127,9 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       });
       host.handlers().bound(handlerId);
       listener.set(prefix, [handlerId]);
-      raw.addDecorator(prefix, handlerId, options?.beside);
+      const { beside, before, without } = options ?? {};
+      if (before) raw.addDecorator(prefix, handlerId, null, JSON.stringify({ before: { names: before, without } }));
+      else raw.addDecorator(prefix, handlerId, beside);
       const decorator: Decorator = {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));

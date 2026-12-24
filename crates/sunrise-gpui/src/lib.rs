@@ -22,6 +22,7 @@ pub mod node_tree;
 pub mod picker;
 pub mod pictures;
 pub mod prepaint;
+pub mod menu_translate;
 pub mod read_all;
 pub mod redraw;
 pub mod scope_tree;
@@ -220,6 +221,7 @@ impl GpuiSubsystem {
         crate::chat_edits::install_chat_edits_from_locators(module_base, &locators, wrap);
         crate::account_actions::install_account_actions_from_locators(module_base, &locators, wrap);
         crate::read_all::install_read_all_from_locators(module_base, &locators, wrap);
+        crate::menu_translate::install_menu_translate_from_locators(&locators);
         crate::node_tree::install_nodes_from_locators(module_base, &locators, wrap);
         crate::voice_volume::install_voice_volume_from_locators(module_base, &locators, wrap);
     }

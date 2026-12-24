@@ -24,7 +24,7 @@ use sunrise_abi::{
     RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
@@ -78,6 +78,10 @@ use sunrise_gpui::settings_nav::{
 use sunrise_gpui::chat_edits::{
     install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
     save_edit_hook_target, set_chat_edits_hooked,
+};
+use sunrise_gpui::menu_translate::{
+    can_translate_hook_target, install_can_translate_orig_ptr,
+    install_menu_translate_click_orig_ptr, menu_translate_click_hook_target,
 };
 use sunrise_gpui::chat_reply::{
     edit_last_hook_target, escape_channels_hook_target, install_edit_last_orig_ptr,
@@ -476,6 +480,7 @@ pub struct ActiveHooksBundle {
     pub loaded_message_detour: Option<InlineDetour>,
     pub kept_message_detours: Vec<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
+    pub menu_translate_detours: Vec<InlineDetour>,
     pub user_setting_detours: Vec<InlineDetour>,
     pub volume_detours: Vec<InlineDetour>,
     pub chat_edit_detours: Vec<InlineDetour>,
@@ -523,6 +528,7 @@ impl Default for ActiveHooksBundle {
             loaded_message_detour: None,
             kept_message_detours: Vec::new(),
             chat_reply_detours: Vec::new(),
+            menu_translate_detours: Vec::new(),
             user_setting_detours: Vec::new(),
             volume_detours: Vec::new(),
             chat_edit_detours: Vec::new(),
@@ -1409,6 +1415,9 @@ impl ActiveHooksBundle {
                 .extend([edit_last, escape, scroll].into_iter().flatten());
         }
 
+        self.menu_translate_detours =
+            install_menu_translate_hooks(module_base, locators, quarantined, boot_state);
+
         if caps.contains(SunriseCaps::LOADED_MESSAGES)
             && !is_hook_quarantined(quarantined, "message_from_json")
         {
@@ -1874,6 +1883,41 @@ fn install_tracked_detour(
     let trampoline_va = detour.trampoline_va();
     let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
     install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
+}
+
+fn install_menu_translate_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    quarantined: &[String],
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 2] = [
+        (RVA_CAN_TRANSLATE, 103, can_translate_hook_target(), install_can_translate_orig_ptr),
+        (
+            RVA_MENU_TRANSLATE_CLICK,
+            104,
+            menu_translate_click_hook_target(),
+            install_menu_translate_click_orig_ptr,
+        ),
+    ];
+    let is_complete = hooks.iter().all(|(key, ..)| {
+        locators.rva(key).is_some() && !is_hook_quarantined(quarantined, key)
+    });
+    if !is_complete {
+        return Vec::new();
+    }
+    let install = |(key, id, target, set_orig): (&str, u32, *const c_void, fn(*mut c_void))| {
+        install_tracked_detour(
+            module_base,
+            locators.rva(key)?,
+            target as usize,
+            id,
+            key,
+            boot_state,
+            |tramp| set_orig(tramp as *mut c_void),
+        )
+    };
+    hooks.into_iter().filter_map(install).collect()
 }
 
 fn install_avatar_hooks(

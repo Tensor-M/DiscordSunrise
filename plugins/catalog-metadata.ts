@@ -223,6 +223,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "",
       "## Features",
       "- Point at a message and click the language symbol. The translation shows under the message.",
+      "- Or put Translate into the menu of the three dots, in the settings. There you can also pick a language for one message. The symbol then only shows while you hold Shift.",
       "- Translates every message you see by itself, if you turn that on.",
       "- A button in the chat bar translates your own messages and edits before Discord sends them. If that fails, nothing is sent and your text stays where it is.",
       "- `/translate` shows a translation that only you can see.",

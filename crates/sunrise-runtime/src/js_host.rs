@@ -364,7 +364,7 @@ impl PluginHostState {
         for rule in mutations.gui_rules {
             self.bridge.upsert_gui_mutation(rule)?;
         }
-        mutations.decorators.commit(&*self.bridge)?;
+        mutations.decorators.commit(&*self.bridge, &self.plugin_id)?;
         for handler_id in mutations.presence_handlers {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
         }

@@ -20,6 +20,7 @@ const guiFacade: GuiClient = {
   decorate: (prefix, draw, options) => guiClient().decorate(prefix, draw, options),
   replaceStatusDots: (draw) => guiClient().replaceStatusDots(draw),
   canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
+  showMenuTranslate: (onClick) => guiClient().showMenuTranslate(onClick),
   prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
   insertBefore: (selector, name, tree, ruleId) => guiClient().insertBefore(selector, name, tree, ruleId),

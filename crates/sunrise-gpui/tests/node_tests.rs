@@ -672,6 +672,54 @@ fn a_button_goes_behind_the_ones_in_the_bar_of_a_message() {
 }
 
 #[test]
+fn a_button_goes_before_the_last_one_in_the_bar_of_a_message() {
+    let (_guard, discord) = discord();
+    const MESSAGE: Snowflake = 200_000_000_000_000_003;
+    let name = format!("msg-bar-{MESSAGE}");
+    let bar = |buttons: &[&str]| {
+        let named = Named { key: Some("hover-bar-frame"), label: Some(&name), ..Default::default() };
+        let bar = node(named);
+        for key in buttons {
+            let slot = node(Named { id: Some(key), ..Default::default() });
+            let button = node(Named { key: Some(key), ..Default::default() });
+            unsafe {
+                mock_push_child(inner(slot), &[0, button as u64, 0, 0]);
+                mock_push_child(inner(bar), &[0, slot as u64, 0, 0]);
+            }
+        }
+        draw(bar).unwrap()
+    };
+    let place = |without: Option<&str>| DecorationPlace::Before {
+        names: ["more", "delete"].map(str::to_owned).to_vec(),
+        without: without.map(str::to_owned),
+    };
+    let normal = ["react", "reply", "forward", "more"];
+    let with_shift = ["pin", "react", "reply", "forward", "delete"];
+    let without_rights = ["react", "reply", "forward"];
+
+    decorate_at("msg-bar-", place(None));
+    assert_eq!(bar(&normal), normal);
+    questions();
+    answer(MESSAGE, Some("translate"));
+    let buttons = bar(&normal);
+    let button = buttons[3].clone();
+    assert_eq!(lay_out(discord, &button), 1);
+    let button = button.as_str();
+    assert_eq!(buttons, ["react", "reply", "forward", button, "more"]);
+    assert_eq!(bar(&with_shift), ["pin", "react", "reply", "forward", button, "delete"]);
+    assert_eq!(bar(&without_rights), ["react", "reply", "forward", button]);
+
+    decorate_at("msg-bar-", place(Some("more")));
+    bar(&normal);
+    questions();
+    answer(MESSAGE, Some("translate"));
+    assert_eq!(bar(&normal), normal);
+    let buttons = bar(&with_shift);
+    assert_eq!(buttons.len(), with_shift.len() + 1);
+    assert_eq!(buttons[5], "delete");
+}
+
+#[test]
 fn old_rows_are_forgotten() {
     let (_guard, _) = discord();
     decorate("member-row-");

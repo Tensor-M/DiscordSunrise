@@ -177,6 +177,53 @@ describe("reading", () => {
     expect(below(old)[0]).toBe("ALTER TEXT");
   });
 
+  const barPlaces = () => host.decorate.placesOf("msg-bar-").map((place) => JSON.parse(place).before);
+
+  test("the button goes before the three dots, or before Delete while Shift is held", () => {
+    start();
+    expect(barPlaces()).toEqual([{ names: ["more", "delete"] }]);
+    expect(host.decorate.isMenuTranslateShown).toBe(false);
+  });
+
+  test("the menu can have it instead, and the bar keeps it for Shift", async () => {
+    start({ place: "menu" });
+    expect(barPlaces()).toEqual([{ names: ["more", "delete"], without: "more" }]);
+    host.decorate.show(`message-content-${HELLO}`);
+    host.decorate.pressMenuTranslate(HELLO);
+    await settle();
+    expect(below(HELLO)[0]).toBe("HALLO WELT");
+    host.decorate.pressMenuTranslate(HELLO);
+    expect(below(HELLO)).toEqual([]);
+
+    const askedFor = () => new URL(host.state.fetchCalls.at(-1)!.url).searchParams.get("tl");
+    for (const [language, asked] of [["es-419", "es"], ["pt-BR", "pt-BR"], ["hr", "hr"]]) {
+      host.decorate.pressMenuTranslate(HELLO, language);
+      await settle();
+      expect(askedFor()).toBe(asked);
+      expect(below(HELLO)[0]).toBe("HALLO WELT");
+    }
+
+    change("place", "bar");
+    expect(host.decorate.isMenuTranslateShown).toBe(false);
+    expect(barPlaces()).toEqual([{ names: ["more", "delete"] }]);
+  });
+
+  test("a menu chosen earlier is there after a restart", () => {
+    start({ place: "menu" });
+    translate.stop();
+    expect(host.decorate.isMenuTranslateShown).toBe(false);
+    begin({});
+    expect(host.decorate.isMenuTranslateShown).toBe(true);
+    expect(barPlaces().length).toBe(1);
+  });
+
+  test("the button stays in the bar if the menu cannot be changed", () => {
+    start();
+    host.decorate.state.canShowMenuTranslate = false;
+    change("place", "menu");
+    expect(barPlaces()).toEqual([{ names: ["more", "delete"] }]);
+  });
+
   test("a click always has an answer", async () => {
     start();
     const unknown = "260000000000000001";

@@ -71,6 +71,7 @@ use crate::chat_edits::solve_chat_edits;
 use crate::account_actions;
 use crate::cached_servers::add_cached_server_locators;
 use crate::gateway_login::add_login_locators;
+use crate::menu_translate::add_menu_translate_locators;
 use crate::read_all;
 use crate::voice_volume;
 use crate::chat_reply::solve_chat_reply;
@@ -1082,6 +1083,7 @@ pub fn resolve_binary_with_report(
 
     account_actions::add_account_locators(&pe, &xref_index, &mut table);
     read_all::add_read_all_locators(&pe, &xref_index, &mut table);
+    add_menu_translate_locators(&pe, &xref_index, &mut table);
     voice_volume::add_volume_locators(&pe, &xref_index, &mut table);
 
     insert_node_render(&pe, &xref_index, &mut table);

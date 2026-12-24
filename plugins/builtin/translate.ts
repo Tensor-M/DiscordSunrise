@@ -3,6 +3,7 @@ import {
   definePlugin,
   definePluginSettings,
   ui,
+  type Decorator,
   type FetchResponse,
   type LoadedMessage,
   type OutgoingMessage,
@@ -15,6 +16,7 @@ const LANGUAGES: Record<string, string> = {
   bg: "Bulgarian",
   "zh-CN": "Chinese (simplified)",
   "zh-TW": "Chinese (traditional)",
+  hr: "Croatian",
   cs: "Czech",
   da: "Danish",
   nl: "Dutch",
@@ -91,6 +93,16 @@ export const settings = definePluginSettings({
     description: "",
     default: "en",
     options: languageOptions,
+  },
+  place: {
+    type: OptionType.SELECT,
+    title: "Translate button on messages",
+    description: "When you point at a message. The menu also opens with a right-click.",
+    default: "bar",
+    options: [
+      { label: "To the left of the three dots", value: "bar", default: true },
+      { label: "In the menu of the three dots", value: "menu" },
+    ],
   },
   auto: {
     type: OptionType.BOOLEAN,
@@ -342,7 +354,7 @@ type State =
   | { kind: "loading" }
   | { kind: "done"; text: string; from: string | null; service: string; source: string }
   | { kind: "same"; from: string }
-  | { kind: "failed"; why: string }
+  | { kind: "failed"; why: string; to?: string }
   | { kind: "hidden" };
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
@@ -363,7 +375,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.0.1",
+  version: "1.1.0",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
@@ -402,11 +414,10 @@ export default definePlugin({
       translations.refresh(id);
     };
 
-    const translateMessage = async (id: string, text: string, isAuto: boolean) => {
+    const translateMessage = async (id: string, text: string, isAuto: boolean, to: string) => {
       const loading: State = { kind: "loading" };
       if (isAuto) states.set(id, loading);
       else show(id, loading);
-      const to = settings.store.language;
       let state: State;
       try {
         const { text: translated, from } = await translate(text, to);
@@ -418,7 +429,7 @@ export default definePlugin({
           states.delete(id);
           throw err;
         }
-        state = { kind: "failed", why: reason(err) };
+        state = { kind: "failed", why: reason(err), to };
       }
       if (isRunning && states.get(id) === loading) show(id, state);
     };
@@ -439,17 +450,22 @@ export default definePlugin({
       return live ? { content: live.content, author: String(live.author_id) } : (older.get(id) ?? null);
     };
 
-    const translateNow = (id: string) => {
+    const translateNow = (id: string, to: string = settings.store.language) => {
       const message = findMessage(id);
       if (!message) show(id, { kind: "failed", why: "Sunrise does not know the text of this message" });
       else if (!hasWords(message.content)) show(id, { kind: "failed", why: "There is nothing to translate here" });
-      else void translateMessage(id, message.content, false);
+      else void translateMessage(id, message.content, false, to);
     };
 
     const press = (id: string) => {
       const state = states.get(id);
       if (state && state.kind !== "hidden" && state.kind !== "failed") show(id, { kind: "hidden" });
       else translateNow(id);
+    };
+
+    const pressMenu = (id: string, language: string | null) => {
+      if (language === null) press(id);
+      else translateNow(id, language in LANGUAGES ? language : baseLanguage(language));
     };
 
     const workOff = async () => {
@@ -459,7 +475,7 @@ export default definePlugin({
         while (isRunning && settings.store.auto && waiting.length > 0) {
           const id = waiting.pop()!;
           const message = states.has(id) ? null : findMessage(id);
-          if (message) await translateMessage(id, message.content, true);
+          if (message) await translateMessage(id, message.content, true, settings.store.language);
         }
       } catch (err) {
         waiting.length = 0;
@@ -517,7 +533,7 @@ export default definePlugin({
           return box(line(note(`This is already in ${languageName(state.from)}.`), hide));
         case "failed":
           return box(
-            line(note(`${state.why}.`, "text-feedback-critical"), link("Try again", () => translateNow(id)), hide),
+            line(note(`${state.why}.`, "text-feedback-critical"), link("Try again", () => translateNow(id, state.to)), hide),
           );
         case "done": {
           const from = state.from ? ` from ${languageName(state.from)}` : "";
@@ -528,7 +544,7 @@ export default definePlugin({
 
     const translations = ctx.gui.decorate("message-content-", draw);
 
-    const barButtons = ctx.gui.decorate("msg-bar-", (id) => {
+    const drawBarButton = (id: string): VNode | null => {
       const message = findMessage(id);
       if (message && !hasWords(message.content)) return null;
       return ui.row(
@@ -546,7 +562,18 @@ export default definePlugin({
         },
         ui.icon("Language", { style: { width: 20, fg: "interactive-text-default" } }),
       );
-    });
+    };
+    let barButtons: Decorator | null = null;
+    let offMenu: (() => void) | null = null;
+    const showOnMessages = () => {
+      barButtons?.stop();
+      offMenu?.();
+      // Sunrise 0.3.0 has no showMenuTranslate.
+      offMenu = (settings.store.place === "menu" && ctx.gui.showMenuTranslate?.(pressMenu)) || null;
+      const without = offMenu ? "more" : undefined;
+      barButtons = ctx.gui.decorate("msg-bar-", drawBarButton, { before: ["more", "delete"], without });
+    };
+    showOnMessages();
 
     const offLoaded = ctx.messages.onLoaded((messages) => {
       remember(messages);
@@ -626,7 +653,7 @@ export default definePlugin({
       if (state?.kind === "done" && message.content !== state.source) {
         states.delete(id);
         translations.refresh(id);
-        barButtons.refresh(id);
+        barButtons?.refresh(id);
       }
       return null;
     });
@@ -657,6 +684,7 @@ export default definePlugin({
       isReady = true;
       remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
       setWriting(settings.store.button && isWriting());
+      if (settings.store.place === "menu") showOnMessages();
       settle();
       translations.refresh();
     });
@@ -665,12 +693,13 @@ export default definePlugin({
       if (key === "key" || !isReady) return;
       if (key === "button" && !settings.store.button) setWriting(false);
       if (key === "button" || key === "writeLanguage") showButton();
+      if (key === "place") showOnMessages();
       if (key === "auto" || key === "service") breakUntil = 0;
       if (key === "language" || key === "auto" || key === "service") {
         waiting.length = 0;
         states.clear();
         translations.refresh();
-        barButtons.refresh();
+        barButtons?.refresh();
       }
     };
 
@@ -689,7 +718,8 @@ export default definePlugin({
       offLoaded();
       offCommand();
       translations.stop();
-      barButtons.stop();
+      barButtons?.stop();
+      offMenu?.();
       if (isButtonShown) {
         ctx.gui.unmountChatbarButton(BUTTON_ID);
         isButtonShown = false;

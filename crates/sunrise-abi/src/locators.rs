@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 31;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 32;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -180,6 +180,8 @@ pub const RVA_SET_USER_SETTING: &str = "set_user_setting";
 pub const RVA_APPLY_USER_SETTINGS: &str = "apply_user_settings";
 pub const RVA_SERVERS_UNREAD: &str = "servers_unread";
 pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
+pub const RVA_MENU_TRANSLATE_CLICK: &str = "menu_translate_click";
+pub const RVA_CAN_TRANSLATE: &str = "can_translate";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
 pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
@@ -254,6 +256,8 @@ pub const OFF_USER_SETTINGS: &str = "user_settings";
 pub const OFF_USER_SETTINGS_LOADED: &str = "user_settings_loaded";
 pub const OFF_ACCOUNT_SESSION: &str = "account_session";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
+pub const OFF_MENU_TRANSLATE_MESSAGE: &str = "menu_translate_message";
+pub const OFF_MESSAGE_TEXT_LEN: &str = "message_text_len";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
 pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
@@ -432,6 +436,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_APPLY_USER_SETTINGS,
     RVA_SERVERS_UNREAD,
     RVA_MARK_SERVERS_READ,
+    RVA_MENU_TRANSLATE_CLICK,
+    RVA_CAN_TRANSLATE,
     RVA_MARK_CHANNELS_READ,
     RVA_NODE_RENDER,
     RVA_NODE_RENDER_PLAIN,
@@ -524,6 +530,8 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_USER_SETTINGS_LOADED,
     OFF_ACCOUNT_SESSION,
     OFF_MARK_CHANNELS_STATE,
+    OFF_MENU_TRANSLATE_MESSAGE,
+    OFF_MESSAGE_TEXT_LEN,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
     OFF_NODE_LABELS_NAME,

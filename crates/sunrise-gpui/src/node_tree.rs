@@ -368,6 +368,10 @@ pub(crate) enum Place {
     At(usize),
     AfterName,
     Before(Arc<str>),
+    BeforeChild {
+        names: Arc<[String]>,
+        without: Option<Arc<str>>,
+    },
 }
 
 #[derive(Default)]
@@ -582,8 +586,16 @@ impl<'a> NodeRef<'a> {
     }
 
     unsafe fn add_host(self, bindings: &NodeBindings, id: HostId, place: &Place) {
+        if let Place::BeforeChild { names, without } = place {
+            let find = |name: &str| unsafe { self.child_with(name.as_bytes()) };
+            if without.as_deref().and_then(find).is_none() {
+                let index = names.iter().find_map(|name| find(name));
+                unsafe { self.add_host(bindings, id, &index.map_or(Place::End, Place::At)) };
+            }
+            return;
+        }
         let found = match place {
-            Place::End | Place::At(_) => None,
+            Place::End | Place::At(_) | Place::BeforeChild { .. } => None,
             Place::AfterName => Some(unsafe { self.after_name(bindings) }),
             Place::Before(name) => Some(unsafe { self.before(bindings, name.as_bytes()) }),
         };
@@ -759,6 +771,13 @@ impl<'a> NodeRef<'a> {
             path.pop();
         }
         false
+    }
+
+    unsafe fn child_with(self, name: &[u8]) -> Option<usize> {
+        let mut path = NamePath::new();
+        let mut left = MAX_SEARCHED_NODES;
+        let is_found = unsafe { self.find_child(name, &mut path, &mut left) };
+        is_found.then(|| path[0])
     }
 
     unsafe fn own_parent(self, names: &NameBindings, path: &[usize]) -> Option<Self> {

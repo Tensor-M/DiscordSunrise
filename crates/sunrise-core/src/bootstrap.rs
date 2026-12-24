@@ -440,6 +440,7 @@ fn run_entrypoint_bootstrap() {
         command_options = hooks.command_option_detours.len(),
         title_bar = hooks.title_bar_detours.len(),
         volume = hooks.volume_detours.len(),
+        menu_translate = hooks.menu_translate_detours.len(),
         drawing_on_nodes = hooks.node_render_detour.is_some(),
         profile_names = hooks.profile_name_detours.iter().flatten().count(),
         avatars = hooks.avatar_detours.len(),

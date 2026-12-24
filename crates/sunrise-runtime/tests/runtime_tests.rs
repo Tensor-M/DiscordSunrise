@@ -97,6 +97,7 @@ struct TestBridge {
     unmounted_targets: Mutex<Vec<(String, String, Option<Snowflake>)>>,
     endpoint_rules: Mutex<Vec<EndpointRuleSpec>>,
     decorator_calls: Mutex<Vec<String>>,
+    decorator_places: Mutex<Vec<sunrise_abi::DecorationPlace>>,
 }
 
 impl Default for TestBridge {
@@ -140,6 +141,7 @@ impl Default for TestBridge {
             unmounted_targets: Mutex::new(Vec::new()),
             endpoint_rules: Mutex::new(Vec::new()),
             decorator_calls: Mutex::new(Vec::new()),
+            decorator_places: Mutex::new(Vec::new()),
         }
     }
 }
@@ -573,7 +575,19 @@ impl sunrise_abi::AccountActions for TestBridge {
 }
 
 impl sunrise_abi::RowDecorator for TestBridge {
+    fn can_show_menu_translate(&self) -> bool {
+        true
+    }
+    fn show_menu_translate(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("menu:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
+    fn hide_menu_translate(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("no-menu:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
     fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
+        self.decorator_places.lock().push(spec.place.clone());
         self.decorator_calls
             .lock()
             .push(format!("add:{}:{}", spec.plugin_id, spec.handler_id));
@@ -3473,6 +3487,40 @@ globalThis.__sunrise_register({
         assert!(log_line.contains("gui.removeDecorator"), "{log_line}");
         assert!(log_line.contains("UI_SLOTS"), "{log_line}");
     }
+}
+
+#[test]
+fn a_plugin_can_draw_before_a_button_and_take_translate_in_the_menu() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, slots } = ctx.host;
+                gui.addDecorator("msg-bar-", 1, null, '{"before":{"names":["more","delete"],"without":"more"}}');
+                gui.addDecorator("msg-bar-", 2, null, '{"before":{"names":["more"]}}');
+                gui.addDecorator("member-row-", 3, "name");
+                gui.addDecorator("message-content-", 4);
+                if (!gui.canShowMenuTranslate()) throw new Error("no menu");
+                gui.showMenuTranslate(5);
+                gui.hideMenuTranslate(5);
+                gui.showMenuTranslate(6);
+                gui.hideMenuTranslate(5);
+                slots.onEvent(6, () => gui.hideMenuTranslate(6));
+            },
+        });
+    "#;
+    runtime.load_js_plugin(manifest("menu", false, PluginPermission::UI_SLOTS), source, "index.js").unwrap();
+    use sunrise_abi::DecorationPlace::{Before, End, Name};
+    let names = ["more", "delete"].map(str::to_owned);
+    assert_eq!(*bridge.decorator_places.lock(), [
+        Before { names: names.to_vec(), without: Some("more".to_owned()) },
+        Before { names: names[..1].to_vec(), without: None },
+        Name,
+        End,
+    ]);
+    assert_eq!(bridge.decorator_calls.lock().split_off(4), ["menu:menu:6"]);
+    runtime.dispatch_ui_event("menu", 6, UiEvent::Submit("55".to_owned())).unwrap();
+    assert_eq!(bridge.decorator_calls.lock().split_off(4), ["no-menu:menu:6"]);
 }
 
 #[test]

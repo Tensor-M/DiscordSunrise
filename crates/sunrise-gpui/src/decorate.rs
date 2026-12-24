@@ -178,6 +178,7 @@ impl Entry {
 
 struct Decorator {
     spec: DecoratorSpec,
+    place: Place,
     entries: FxHashMap<Snowflake, Entry>,
     questions: Vec<Snowflake>,
 }
@@ -409,11 +410,7 @@ impl Decorations {
                 let Some((host, look)) = seen else {
                     continue;
                 };
-                let place = match state.decorators[index].spec.place {
-                    DecorationPlace::End => Place::End,
-                    DecorationPlace::Name => Place::AfterName,
-                };
-                let host = (HostId::Decoration(host), place);
+                let host = (HostId::Decoration(host), state.decorators[index].place.clone());
                 if look.tree.is_some() && !plan.hosts.contains(&host) {
                     plan.hosts.push(host);
                 }
@@ -589,8 +586,17 @@ impl State {
         match change {
             Change::Add(spec) => {
                 self.remove_where(|decorator| decorator.is(&spec.plugin_id, spec.handler_id));
+                let place = match &spec.place {
+                    DecorationPlace::End => Place::End,
+                    DecorationPlace::Name => Place::AfterName,
+                    DecorationPlace::Before { names, without } => Place::BeforeChild {
+                        names: names.as_slice().into(),
+                        without: without.as_deref().map(Arc::from),
+                    },
+                };
                 self.decorators.push(Decorator {
                     spec,
+                    place,
                     entries: FxHashMap::default(),
                     questions: Vec::new(),
                 });
