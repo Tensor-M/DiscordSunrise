@@ -1,5 +1,7 @@
+use http::Uri;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 use sunrise_abi::{
     HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
@@ -7,13 +9,18 @@ use sunrise_abi::{
 
 use crate::error::RuntimeError;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAccess {
+    pub host: String,
+    pub allow_private_ips: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TypedServer(Arc<RwLock<Option<String>>>);
 
 impl TypedServer {
     pub fn set(&self, url: &str) {
-        let is_url = ["https://", "http://"].iter().any(|scheme| url.trim().starts_with(scheme));
-        *self.0.write() = normalize_host(url).ok().filter(|_| is_url);
+        *self.0.write() = parse_http_url(url).ok().map(|parsed| parsed.host);
     }
 
     pub fn host(&self) -> Option<String> {
@@ -305,38 +312,43 @@ impl PermissionBroker {
     }
 
     pub fn check_network_url(&self, raw_url: &str) -> Result<String, RuntimeError> {
+        self.check_network_url_access(raw_url)
+            .map(|access| access.host)
+    }
+
+    pub fn check_network_url_access(&self, raw_url: &str) -> Result<NetworkAccess, RuntimeError> {
         self.require(PluginPermission::EXTERNAL_FETCH, "fetch")?;
-        let trimmed = raw_url.trim();
-        let after_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .ok_or_else(|| {
-                RuntimeError::PermissionDenied(format!(
-                    "{}: fetch requires http(s) scheme",
-                    self.plugin_id
-                ))
-            })?;
-        let authority = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if authority.contains('@') {
-            return Err(RuntimeError::PermissionDenied(format!(
-                "{}: userinfo in url is forbidden",
-                self.plugin_id
-            )));
+        let parsed = parse_http_url(raw_url).map_err(|err| match err {
+            RuntimeError::PermissionDenied(msg) => {
+                RuntimeError::PermissionDenied(format!("{}: {msg}", self.plugin_id))
+            }
+            RuntimeError::InvalidArgument(msg) => {
+                RuntimeError::InvalidArgument(format!("{}: {msg}", self.plugin_id))
+            }
+            other => other,
+        })?;
+        if self.typed_server.host().as_ref() == Some(&parsed.host) {
+            return Ok(NetworkAccess {
+                host: parsed.host,
+                allow_private_ips: true,
+            });
         }
-        let host = if authority.starts_with('[') {
-            authority
-                .split(']')
-                .next()
-                .map(|s| format!("{s}]"))
-                .unwrap_or_default()
-        } else {
-            authority.split(':').next().unwrap_or_default().to_owned()
-        };
-        let normalized = self.check_network_host(&host)?;
-        Ok(normalized)
+        if self.allowed_hosts.contains(&parsed.host) {
+            if !parsed.is_https {
+                return Err(RuntimeError::PermissionDenied(format!(
+                    "{}: external network scope 'network:{}' requires https:// scheme",
+                    self.plugin_id, parsed.host
+                )));
+            }
+            return Ok(NetworkAccess {
+                host: parsed.host,
+                allow_private_ips: false,
+            });
+        }
+        Err(RuntimeError::PermissionDenied(format!(
+            "{}: undeclared scope 'network:{}'",
+            self.plugin_id, parsed.host
+        )))
     }
 
     pub fn check_network_host(&self, raw_host: &str) -> Result<String, RuntimeError> {
@@ -417,25 +429,127 @@ impl PermissionBroker {
     }
 }
 
-fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let stripped = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(&trimmed);
-    let authority = stripped
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host = if authority.starts_with('[') {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or_default()
+struct ParsedHttpUrl {
+    is_https: bool,
+    host: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, RuntimeError> {
+    if raw.chars().any(|c| c.is_ascii_control()) {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid url: '{raw}'"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\\')
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid url: '{raw}'"
+        )));
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|_| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    let is_https = match uri.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
+        _ => {
+            return Err(RuntimeError::PermissionDenied(
+                "fetch requires http(s) scheme".to_owned(),
+            ));
+        }
     };
-    if host.is_empty() || host.contains('*') || host.contains(' ') {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    let authority_str = authority.as_str();
+    if authority_str.contains('@') {
+        return Err(RuntimeError::PermissionDenied(
+            "userinfo in url is forbidden".to_owned(),
+        ));
+    }
+    let raw_host = authority.host();
+    let rest = authority_str
+        .strip_prefix(raw_host)
+        .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    if !rest.is_empty() {
+        let port_str = rest
+            .strip_prefix(':')
+            .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid port in url: '{raw}'"
+            )));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| RuntimeError::InvalidArgument(format!("invalid port in url: '{raw}'")))?;
+        if port == 0 {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid port in url: '{raw}'"
+            )));
+        }
+    }
+    let host = validate_and_normalize_host(raw_host, raw)?;
+    Ok(ParsedHttpUrl { is_https, host })
+}
+
+fn validate_and_normalize_host(raw_host: &str, original: &str) -> Result<String, RuntimeError> {
+    if raw_host.is_empty()
+        || raw_host.contains('*')
+        || raw_host.starts_with('.')
+        || raw_host.ends_with('.')
+        || raw_host.contains("..")
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid host scope: '{original}'"
+        )));
+    }
+    if raw_host.starts_with('[') || raw_host.ends_with(']') {
+        let inner = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("invalid host scope: '{original}'"))
+            })?;
+        let addr: Ipv6Addr = inner.parse().map_err(|_| {
+            RuntimeError::InvalidArgument(format!("invalid host scope: '{original}'"))
+        })?;
+        return Ok(format!("[{addr}]"));
+    }
+    Ok(raw_host.to_ascii_lowercase())
+}
+
+fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
+    if raw.chars().any(|c| c.is_ascii_control()) {
         return Err(RuntimeError::InvalidArgument(format!(
             "invalid host scope: '{raw}'"
         )));
     }
-    Ok(host.to_owned())
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\\')
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid host scope: '{raw}'"
+        )));
+    }
+    let parsed = if trimmed.contains("://") {
+        parse_http_url(trimmed)
+    } else {
+        if trimmed.contains(['/', '?', '#', '@']) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid host scope: '{raw}'"
+            )));
+        }
+        parse_http_url(&format!("https://{trimmed}"))
+    };
+    parsed
+        .map(|p| p.host)
+        .map_err(|_| RuntimeError::InvalidArgument(format!("invalid host scope: '{raw}'")))
 }
