@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { TESTED_IDS } from "../catalog-metadata.ts";
 
 const rootDir = join(import.meta.dir, "..");
@@ -9,6 +11,22 @@ const themesDir = join(rootDir, "themes");
 const distDir = join(rootDir, "dist");
 const publishedDir = join(repoDir, "marketplace");
 const marketplaceDir = join(repoDir, "marketplace-all");
+
+async function importExternalizedBundle(filePath: string): Promise<{ default: { id: string } }> {
+  const sdkUrl = pathToFileURL(join(distDir, "sdk.js")).href;
+  const jsxUrl = pathToFileURL(join(rootDir, "sdk/jsx-runtime.ts")).href;
+  const code = readFileSync(filePath, "utf8")
+    .replaceAll(/from\s*["']@sunrise\/sdk["']/g, `from ${JSON.stringify(sdkUrl)}`)
+    .replaceAll(/from\s*["']@sunrise\/sdk\/jsx-runtime["']/g, `from ${JSON.stringify(jsxUrl)}`);
+  const dir = mkdtempSync(join(tmpdir(), "sunrise-bundle-"));
+  const tempPath = join(dir, `${basename(filePath, ".js")}.mjs`);
+  try {
+    writeFileSync(tempPath, code, "utf8");
+    return await import(pathToFileURL(tempPath).href);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 describe("themes and dist bundle", () => {
   test("ships 3 valid SunriseSS themes exercising required selectors and tokens", () => {
@@ -70,11 +88,17 @@ describe("themes and dist bundle", () => {
     expect(distFiles).toEqual(["manifest.json", "sdk.js", "silent-typing.js", "vencord-compat.js"]);
 
     for (const entry of manifest) {
-      const code = readFileSync(join(distDir, entry.entry), "utf8");
+      const entryPath = join(distDir, entry.entry);
+      const code = readFileSync(entryPath, "utf8");
       expect(code.length).toBeGreaterThan(200);
-      expect(code).not.toContain('from "@sunrise/');
-      expect((await import(join(distDir, entry.entry))).default.id).toBe(entry.id);
+      expect(code).toMatch(/from\s*["']@sunrise\/sdk["']/);
+      expect(code).not.toContain("__sunrise_host");
+      expect((await importExternalizedBundle(entryPath)).default.id).toBe(entry.id);
     }
+
+    const cargoToml = readFileSync(join(repoDir, "Cargo.toml"), "utf8");
+    const runtimeVersion = cargoToml.match(/^version = "(.+)"/m)?.[1];
+    expect(runtimeVersion).toBeTruthy();
 
     const indexPath = join(marketplaceDir, "index.json");
     expect(existsSync(indexPath)).toBe(true);
@@ -89,6 +113,7 @@ describe("themes and dist bundle", () => {
         authors: Record<string, unknown>[];
         discord_server: string | null;
         readme_markdown: string;
+        min_sunrise_version: string;
         website?: unknown;
         source_url?: unknown;
       }[];
@@ -116,9 +141,17 @@ describe("themes and dist bundle", () => {
       const bytes = readFileSync(bundlePath);
       const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
       expect(digest).toBe(plugin.sha256);
+      expect(plugin.min_sunrise_version).toBe(runtimeVersion!);
       const code = bytes.toString("utf8");
-      expect(code).not.toContain('from "@sunrise/');
-      expect((await import(bundlePath)).default.id).toBe(plugin.id);
+      expect(code).toMatch(/from\s*["']@sunrise\/sdk["']/);
+      expect(code).not.toContain("__sunrise_host");
+      expect((await importExternalizedBundle(bundlePath)).default.id).toBe(plugin.id);
+    }
+    const publishedIndex = JSON.parse(readFileSync(join(publishedDir, "index.json"), "utf8")) as {
+      plugins: { id: string; min_sunrise_version: string }[];
+    };
+    for (const plugin of publishedIndex.plugins) {
+      expect(plugin.min_sunrise_version).toBe(runtimeVersion!);
     }
     for (const { readme_markdown: readme } of builtins) {
       for (const part of ["# ", "## Features", "- ", "`", "> ", "```"]) {

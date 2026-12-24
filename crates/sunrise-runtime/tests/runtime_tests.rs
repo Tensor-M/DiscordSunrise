@@ -3032,3 +3032,89 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+#[test]
+fn externalized_sdk_plugin_loads_reloads_and_coexists_with_legacy_bundle() {
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
+    let st_src = std::fs::read_to_string(dist.join("silent-typing.js"))
+        .expect("read built plugins/dist/silent-typing.js");
+    assert!(
+        st_src.contains("@sunrise/sdk"),
+        "expected externalized @sunrise/sdk import in silent-typing.js"
+    );
+    assert!(
+        !st_src.contains("__sunrise_host"),
+        "expected plugins/sdk/host.ts not to be inlined into silent-typing.js"
+    );
+
+    // Fresh JsHost with no manual register_virtual_module calls.
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::REST_INTERCEPT
+        | PluginPermission::UI_SLOTS
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::COMMANDS;
+
+    runtime
+        .load_js_plugin(
+            manifest("silent-typing", false, perms),
+            &st_src,
+            "silent-typing.js",
+        )
+        .expect("load externalized silent-typing without manual virtual module registration");
+
+    assert_eq!(bridge.svg_assets.lock().len(), 2);
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock()[0].action, EndpointRuleAction::Drop);
+
+    let typing_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/123456/typing".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(
+        runtime
+            .dispatch_rest_request(&typing_req)
+            .expect("rest dispatch before reload")
+            .is_none()
+    );
+
+    // Reload the externalized plugin and verify hooks and host calls still succeed.
+    runtime
+        .js_host()
+        .reload_plugin("silent-typing", &st_src, "silent-typing.js")
+        .expect("reload externalized silent-typing");
+    assert_eq!(bridge.svg_assets.lock().len(), 2);
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert!(
+        runtime
+            .dispatch_rest_request(&typing_req)
+            .expect("rest dispatch after reload")
+            .is_none()
+    );
+
+    // Coexist with a legacy self-contained plugin that does not import @sunrise/sdk.
+    let legacy_src = r#"var p={id:"legacy-self-contained",start(ctx){ctx.storage.set("ok","yes");}};export{p as default};"#;
+    runtime
+        .load_js_plugin(
+            manifest("legacy-self-contained", false, PluginPermission::STORAGE_KV),
+            legacy_src,
+            "legacy.js",
+        )
+        .expect("load legacy self-contained minified ESM plugin");
+    assert_eq!(
+        bridge.kv.lock().get(&("legacy-self-contained".to_owned(), "ok".to_owned())),
+        Some(&"yes".to_owned())
+    );
+
+    // Unload externalized plugin and verify stop() teardown clears host registrations.
+    runtime
+        .unload_plugin("silent-typing")
+        .expect("unload externalized silent-typing");
+    assert!(bridge.svg_assets.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+}
+

@@ -73,8 +73,14 @@ impl Default for JsHostConfig {
 }
 
 #[derive(Clone)]
+enum VirtualModule {
+    Source(String),
+    Bytecode(&'static [u8]),
+}
+
+#[derive(Clone)]
 struct VirtualModuleStore {
-    modules: Arc<RwLock<FxHashMap<String, String>>>,
+    modules: Arc<RwLock<FxHashMap<String, VirtualModule>>>,
 }
 
 impl Default for VirtualModuleStore {
@@ -104,13 +110,19 @@ impl Resolver for VirtualModuleStore {
 
 impl Loader for VirtualModuleStore {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
-        let source = self
+        let entry = self
             .modules
             .read()
             .get(name)
             .cloned()
             .ok_or_else(|| Exception::throw_message(ctx, &format!("module not found: {name}")))?;
-        Module::declare(ctx.clone(), name, source)
+        match entry {
+            VirtualModule::Source(source) => Module::declare(ctx.clone(), name, source),
+            // SAFETY: Bytecode was produced in-process by `Module::write(false)` from the
+            // compile-time embedded module source and lives in a `'static` `OnceLock` buffer,
+            // satisfying QuickJS's `JS_READ_OBJ_ROM_DATA` lifetime requirement.
+            VirtualModule::Bytecode(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
+        }
     }
 }
 
@@ -629,19 +641,9 @@ impl Drop for JsHost {
     }
 }
 
-impl JsHost {
-    pub fn new(
-        config: JsHostConfig,
-        bridge: Arc<dyn HostBridge>,
-        slots: Arc<SlotEvaluator>,
-        commands: Arc<CommandRegistry>,
-        rpc: Arc<IpcRpcClient>,
-        external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
-    ) -> Result<Self, RuntimeError> {
-        let virtual_modules = VirtualModuleStore::default();
-        virtual_modules.modules.write().insert(
-            "@sunrise/sdk/jsx-runtime".to_owned(),
-            r#"
+const EMBEDDED_SDK_JS: &str = include_str!("../../../plugins/dist/sdk.js");
+
+const EMBEDDED_JSX_RUNTIME_JS: &str = r#"
 export const Fragment = Symbol.for("sunrise.fragment");
 let handlerSeed = 1000;
 function normChildren(c) {
@@ -697,9 +699,60 @@ export function jsx(type, props) {
 }
 export const jsxs = jsx;
 export const jsxDEV = jsx;
-"#
-            .to_owned(),
-        );
+"#;
+
+fn compile_embedded_module_bytecode(name: &str, source: &str) -> Result<Vec<u8>, RuntimeError> {
+    let rt = Runtime::new().map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    let ctx = Context::full(&rt).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    ctx.with(|ctx| {
+        let declared = Module::declare(ctx, name, source)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        declared
+            .write(false)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))
+    })
+}
+
+fn embedded_sdk_bytecode() -> Result<&'static [u8], RuntimeError> {
+    static BYTECODE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    if let Some(bytes) = BYTECODE.get() {
+        return Ok(bytes.as_slice());
+    }
+    let compiled = compile_embedded_module_bytecode("@sunrise/sdk", EMBEDDED_SDK_JS)?;
+    Ok(BYTECODE.get_or_init(|| compiled).as_slice())
+}
+
+fn embedded_jsx_runtime_bytecode() -> Result<&'static [u8], RuntimeError> {
+    static BYTECODE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    if let Some(bytes) = BYTECODE.get() {
+        return Ok(bytes.as_slice());
+    }
+    let compiled =
+        compile_embedded_module_bytecode("@sunrise/sdk/jsx-runtime", EMBEDDED_JSX_RUNTIME_JS)?;
+    Ok(BYTECODE.get_or_init(|| compiled).as_slice())
+}
+
+impl JsHost {
+    pub fn new(
+        config: JsHostConfig,
+        bridge: Arc<dyn HostBridge>,
+        slots: Arc<SlotEvaluator>,
+        commands: Arc<CommandRegistry>,
+        rpc: Arc<IpcRpcClient>,
+        external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
+    ) -> Result<Self, RuntimeError> {
+        let virtual_modules = VirtualModuleStore::default();
+        {
+            let mut modules = virtual_modules.modules.write();
+            modules.insert(
+                "@sunrise/sdk".to_owned(),
+                VirtualModule::Bytecode(embedded_sdk_bytecode()?),
+            );
+            modules.insert(
+                "@sunrise/sdk/jsx-runtime".to_owned(),
+                VirtualModule::Bytecode(embedded_jsx_runtime_bytecode()?),
+            );
+        }
         Ok(Self {
             config,
             bridge,
@@ -718,7 +771,7 @@ export const jsxDEV = jsx;
         self.virtual_modules
             .modules
             .write()
-            .insert(specifier.into(), source.into());
+            .insert(specifier.into(), VirtualModule::Source(source.into()));
     }
 
     pub fn load_plugin(
@@ -1250,15 +1303,22 @@ fn looks_like_esm(source: &str) -> bool {
         }
         if t.starts_with("import ")
             || t.starts_with("import{")
+            || t.starts_with("import*")
+            || t.starts_with("import\"")
+            || t.starts_with("import'")
             || t.starts_with("export default ")
             || t.starts_with("export const ")
             || t.starts_with("export function ")
             || t.starts_with("export {")
+            || t.starts_with("export{")
         {
             return true;
         }
     }
-    false
+    source.contains(";export{")
+        || source.contains("}export{")
+        || source.contains(";export default ")
+        || source.contains("}export default ")
 }
 
 fn map_qjs_error<'js>(
