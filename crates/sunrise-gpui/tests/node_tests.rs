@@ -556,6 +556,20 @@ fn a_name_deeper_inside_can_be_the_place() {
 }
 
 #[test]
+fn an_addition_is_see_through_until_it_is_filled() {
+    const OPACITY: usize = 256;
+    let (_guard, discord) = discord();
+    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    let row = node(Named { id: Some(ACCOUNT), children: 1, ..Default::default() });
+    draw(row).unwrap();
+    let [_, slot, ..] = unsafe { children_of(inner(row)) }.pop().unwrap();
+    let style = unsafe { *word(inner(slot as *mut u64), STYLE) } as *const u8;
+    assert!(!style.is_null());
+    let opacity = unsafe { style.add(16 + OPACITY).cast::<(u32, f32)>().read() };
+    assert_eq!(opacity, (1, 0.0), "Discord leaves the id out of a box that has nothing special");
+}
+
+#[test]
 fn an_element_that_was_a_node_gets_its_addition_once() {
     let (_guard, discord) = discord();
     discord.engine.register_rule(rule("add", "#account-row", append("A")));

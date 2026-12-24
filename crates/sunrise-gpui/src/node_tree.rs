@@ -622,6 +622,8 @@ impl<'a> NodeRef<'a> {
             }
             (bindings.set_key)(host, name.as_ptr(), name.len());
             (bindings.set_name)(host, name.as_ptr(), name.len());
+            let slot = Self { at: host as usize + COUNTS_SIZE, layout: self.layout };
+            slot.change_style(bindings, see_through());
             let child = NodeChild {
                 kind: CHILD_NODE.into(),
                 node: host,
@@ -978,6 +980,14 @@ fn hidden_element() -> Option<PhoenixAnyElement> {
     element.is_valid().then_some(element)
 }
 
+fn see_through() -> &'static [Arc<StylePatch>] {
+    static STYLE: OnceLock<[Arc<StylePatch>; 1]> = OnceLock::new();
+    STYLE.get_or_init(|| {
+        let style = StyleProps { opacity: Some(0.0), ..Default::default() };
+        [Arc::new(StylePatch::new(&style))]
+    })
+}
+
 pub(crate) fn style_host_div(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
@@ -991,7 +1001,8 @@ pub(crate) fn style_host_div(
         flex_shrink: Some(0.0),
         ..Default::default()
     };
-    patch_div_style_with(host, div, patcher, tokens, &taffy, &VisualStylePatch::default(), None);
+    let visual = VisualStylePatch { opacity: Some(1.0), ..Default::default() };
+    patch_div_style_with(host, div, patcher, tokens, &taffy, &visual, None);
 }
 
 unsafe fn render_node(
