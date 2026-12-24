@@ -3032,3 +3032,372 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+#[test]
+fn dirty_plugin_settings_tracking_sdk_plain_buttons_host_updates_and_reload() {
+    let (runtime, _bridge, _) = make_runtime();
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::COMMANDS;
+
+    // 1. SDK-style plugin with Proxy store and onChange listener.
+    let sdk_script = r#"
+        function makeSettings(def) {
+            const backing = {};
+            for (const k of Object.keys(def)) {
+                backing[k] = def[k].default !== undefined ? def[k].default : null;
+            }
+            const listeners = new Set();
+            const notify = (k, v) => { for (const fn of listeners) fn(k, v); };
+            const store = new Proxy(backing, {
+                get(t, p) { return typeof p === "string" ? t[p] : undefined; },
+                set(t, p, v) { if (typeof p !== "string") return false; t[p] = v; notify(p, v); return true; },
+            });
+            return {
+                def,
+                store,
+                set(k, v) { backing[k] = v; notify(k, v); },
+                onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+            };
+        }
+        const settings = makeSettings({
+            enabled: { type: 0, default: true },
+            count: { type: 3, default: 0 },
+            tags: { type: 7, default: ["a"] },
+            actionBtn: { type: 11, title: "Run" },
+        });
+        globalThis.__sunrise_register({
+            settings,
+            start(ctx) {
+                ctx.slots.onEvent(1, () => { /* no-op */ });
+                ctx.slots.onEvent(2, () => { settings.store.enabled = false; });
+                ctx.slots.onEvent(3, () => {
+                    settings.store.count = 99;
+                    settings.store.count = 0;
+                });
+                ctx.slots.onEvent(4, () => {
+                    settings.store.actionBtn = true;
+                });
+                ctx.slots.onEvent(5, () => {
+                    settings.store.tags = ["a", "b"];
+                });
+            },
+            onSettingChange(key, val) {
+                if (key in settings.def) settings.set(key, val);
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("sdk-settings", true, perms), sdk_script, "sdk.js")
+        .expect("load sdk plugin");
+
+    // Instrument __sunrise_diff_settings to verify unchanged callbacks never enter QuickJS.
+    runtime
+        .js_host()
+        .eval_plugin_script(
+            "sdk-settings",
+            r#"
+            globalThis.__diff_calls = 0;
+            const origDiff = globalThis.__sunrise_diff_settings;
+            globalThis.__sunrise_diff_settings = function() {
+                globalThis.__diff_calls += 1;
+                return origDiff();
+            };
+            "#,
+        )
+        .expect("instrument diff");
+    let diff_calls = || -> i64 {
+        runtime
+            .js_host()
+            .eval_plugin_script("sdk-settings", "globalThis.__diff_calls")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    // No-op UI event: dirty flag stays clear, QuickJS diff is not called.
+    runtime
+        .dispatch_ui_event("sdk-settings", 1, UiEvent::Click)
+        .expect("noop event");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+    assert_eq!(diff_calls(), 0, "unchanged SDK callback must skip QuickJS");
+
+    // Mutate primitive setting: only changed key is returned.
+    runtime
+        .dispatch_ui_event("sdk-settings", 2, UiEvent::Click)
+        .expect("toggle event");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("sdk-settings")
+        .expect("enabled changed");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed.get("enabled"), Some(&serde_json::json!(false)));
+    assert_eq!(diff_calls(), 1);
+
+    // Follow-up without mutation skips QuickJS again.
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+    assert_eq!(diff_calls(), 1);
+
+    // Change and revert in the same callback: dirty flag triggers diff, but no net change.
+    runtime
+        .dispatch_ui_event("sdk-settings", 3, UiEvent::Click)
+        .expect("revert event");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+    assert_eq!(diff_calls(), 2);
+
+    // Button setting writes must stay excluded.
+    runtime
+        .dispatch_ui_event("sdk-settings", 4, UiEvent::Click)
+        .expect("button write");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+
+    // Array setting replacement is detected.
+    runtime
+        .dispatch_ui_event("sdk-settings", 5, UiEvent::Click)
+        .expect("array write");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("sdk-settings")
+        .expect("tags changed");
+    assert_eq!(changed.get("tags"), Some(&serde_json::json!(["a", "b"])));
+
+    // Host-initiated setting change updates snapshot so diff reports no plugin-side changes.
+    runtime
+        .js_host()
+        .notify_setting_change("sdk-settings", "count", "42")
+        .expect("host update");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+
+    // sync_plugin_settings_snapshot aligns snapshot and clears dirty flag.
+    runtime
+        .js_host()
+        .notify_setting_change("sdk-settings", "count", "43")
+        .expect("host update 2");
+    runtime
+        .js_host()
+        .sync_plugin_settings_snapshot("sdk-settings")
+        .expect("sync snapshot");
+    let calls_before = diff_calls();
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+    assert_eq!(diff_calls(), calls_before, "sync_plugin_settings_snapshot clears dirty flag");
+
+    // Reload resets dirty flag and snapshot with the new QuickJS context.
+    runtime
+        .js_host()
+        .reload_plugin("sdk-settings", sdk_script, "sdk.js")
+        .expect("reload sdk plugin");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("sdk-settings"), None);
+    runtime
+        .dispatch_ui_event("sdk-settings", 2, UiEvent::Click)
+        .expect("toggle after reload");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("sdk-settings")
+        .expect("enabled changed after reload");
+    assert_eq!(changed.get("enabled"), Some(&serde_json::json!(false)));
+
+    // 2. Plain-object store without onChange (mutates closed-over store directly, including in-place objects/arrays).
+    let plain_script = r#"
+        const store = { times: 0, items: ["x"], nested: { a: 1 }, btn: false };
+        globalThis.__sunrise_register({
+            settings: {
+                def: {
+                    times: { type: 3, default: 0 },
+                    items: { type: 7, default: ["x"] },
+                    nested: { type: 7, default: { a: 1 } },
+                    btn: { type: 11, title: "Action" },
+                },
+                store,
+            },
+            start(ctx) {
+                ctx.slots.onEvent(1, () => { /* no-op */ });
+                ctx.slots.onEvent(2, () => { store.times += 1; });
+                ctx.slots.onEvent(3, () => { store.items.push("y"); });
+                ctx.slots.onEvent(4, () => { store.nested.a = 2; });
+                ctx.slots.onEvent(5, () => { store.btn = true; });
+            },
+            onSettingChange(key, val) { store[key] = val; },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("plain-settings", true, perms), plain_script, "plain.js")
+        .expect("load plain plugin");
+
+    runtime
+        .dispatch_ui_event("plain-settings", 1, UiEvent::Click)
+        .expect("plain noop");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("plain-settings"), None);
+
+    runtime
+        .dispatch_ui_event("plain-settings", 2, UiEvent::Click)
+        .expect("plain primitive");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("plain-settings")
+        .expect("times changed");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed.get("times"), Some(&serde_json::json!(1)));
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("plain-settings"), None);
+
+    // In-place array mutation detected.
+    runtime
+        .dispatch_ui_event("plain-settings", 3, UiEvent::Click)
+        .expect("plain array push");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("plain-settings")
+        .expect("items mutated in-place");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed.get("items"), Some(&serde_json::json!(["x", "y"])));
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("plain-settings"), None);
+
+    // In-place object mutation detected.
+    runtime
+        .dispatch_ui_event("plain-settings", 4, UiEvent::Click)
+        .expect("plain object mutate");
+    let changed = runtime
+        .js_host()
+        .take_changed_plugin_settings("plain-settings")
+        .expect("nested mutated in-place");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed.get("nested"), Some(&serde_json::json!({ "a": 2 })));
+
+    // Button setting excluded.
+    runtime
+        .dispatch_ui_event("plain-settings", 5, UiEvent::Click)
+        .expect("plain button");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("plain-settings"), None);
+
+    // Host update aligns snapshot for plain-object plugin too.
+    runtime
+        .js_host()
+        .notify_setting_change("plain-settings", "times", "10")
+        .expect("plain host update");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("plain-settings"), None);
+
+    // 3. Plugin without settings returns None without entering QuickJS.
+    runtime
+        .load_js_plugin(
+            manifest("no-settings", true, PluginPermission::empty()),
+            "globalThis.__sunrise_register({ start() {} });",
+            "none.js",
+        )
+        .expect("load no-settings");
+    assert_eq!(runtime.js_host().take_changed_plugin_settings("no-settings"), None);
+}
+
+#[test]
+fn dirty_plugin_settings_callback_benchmark() {
+    let (runtime, _bridge, _) = make_runtime();
+    let script = r#"
+        const def = {};
+        const backing = {};
+        for (let i = 0; i < 16; i++) {
+            def["setting_" + i] = { type: 1, title: "Setting " + i, description: "Desc " + i, default: "val_" + i };
+            backing["setting_" + i] = "val_" + i;
+        }
+        const listeners = new Set();
+        const store = new Proxy(backing, {
+            get(t, p) { return typeof p === "string" ? t[p] : undefined; },
+            set(t, p, v) { if (typeof p !== "string") return false; t[p] = v; for (const fn of listeners) fn(p, v); return true; },
+        });
+        globalThis.__sunrise_register({
+            settings: { def, store, onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); } },
+            start(ctx) {
+                ctx.slots.onEvent(1, () => {});
+                globalThis.__bench_timer_id = ctx.timers.every(250, () => {});
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("bench-plug", true, PluginPermission::UI_SLOTS),
+            script,
+            "bench.js",
+        )
+        .expect("load bench plugin");
+
+    let timer_id: u32 = runtime
+        .js_host()
+        .eval_plugin_script("bench-plug", "globalThis.__bench_timer_id")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let old_probe = r#"
+(function() {
+    var p = globalThis.__sunrise_plugin;
+    if (!p || !p.settings || !p.settings.def) return JSON.stringify({ defs: [], values: {} });
+    var defs = [];
+    var values = {};
+    var defMap = p.settings.def;
+    var store = p.settings.store || {};
+    var keys = Object.keys(defMap);
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var d = defMap[k];
+        if (!d) continue;
+        var defVal = d.default !== undefined ? d.default : null;
+        var val = store[k] !== undefined ? store[k] : defVal;
+        values[k] = val;
+        defs.push({ key: k, label: String(d.title || k), description: String(d.description || ""), option_type: String(d.type), default_json: JSON.stringify(defVal), choices: [] });
+    }
+    return JSON.stringify({ defs: defs, values: values });
+})()
+"#;
+
+    let iterations = 400;
+    let host = runtime.js_host();
+
+    let start_old_ui = Instant::now();
+    for _ in 0..iterations {
+        let before: serde_json::Value =
+            serde_json::from_str(&host.eval_plugin_script("bench-plug", old_probe).unwrap()).unwrap();
+        runtime
+            .dispatch_ui_event("bench-plug", 1, UiEvent::Click)
+            .unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&host.eval_plugin_script("bench-plug", old_probe).unwrap()).unwrap();
+        assert_eq!(before["values"], after["values"]);
+    }
+    let old_ui_elapsed = start_old_ui.elapsed();
+
+    let start_new_ui = Instant::now();
+    for _ in 0..iterations {
+        runtime
+            .dispatch_ui_event("bench-plug", 1, UiEvent::Click)
+            .unwrap();
+        assert!(host.take_changed_plugin_settings("bench-plug").is_none());
+    }
+    let new_ui_elapsed = start_new_ui.elapsed();
+
+    let start_old_timer = Instant::now();
+    for _ in 0..iterations {
+        let before: serde_json::Value =
+            serde_json::from_str(&host.eval_plugin_script("bench-plug", old_probe).unwrap()).unwrap();
+        host.run_timer("bench-plug", timer_id);
+        let after: serde_json::Value =
+            serde_json::from_str(&host.eval_plugin_script("bench-plug", old_probe).unwrap()).unwrap();
+        assert_eq!(before["values"], after["values"]);
+    }
+    let old_timer_elapsed = start_old_timer.elapsed();
+
+    let start_new_timer = Instant::now();
+    for _ in 0..iterations {
+        host.run_timer("bench-plug", timer_id);
+        assert!(host.take_changed_plugin_settings("bench-plug").is_none());
+    }
+    let new_timer_elapsed = start_new_timer.elapsed();
+
+    let ui_speedup = old_ui_elapsed.as_secs_f64() / new_ui_elapsed.as_secs_f64().max(1e-9);
+    let timer_speedup = old_timer_elapsed.as_secs_f64() / new_timer_elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "dirty_plugin_settings_callback_benchmark ({iterations} iterations): UI old={old_ui_elapsed:?} new={new_ui_elapsed:?} ({ui_speedup:.2}x); Timer old={old_timer_elapsed:?} new={new_timer_elapsed:?} ({timer_speedup:.2}x)"
+    );
+    assert!(
+        new_ui_elapsed < old_ui_elapsed,
+        "expected dirty-tracked UI diff ({new_ui_elapsed:?}) to be faster than double probe ({old_ui_elapsed:?})"
+    );
+    assert!(
+        new_timer_elapsed < old_timer_elapsed,
+        "expected dirty-tracked timer diff ({new_timer_elapsed:?}) to be faster than double probe ({old_timer_elapsed:?})"
+    );
+}

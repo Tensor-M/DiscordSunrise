@@ -196,6 +196,9 @@ struct PluginHostState {
     timers: timers::PluginTimers,
     promises: Arc<promises::PluginPromises>,
     outgoing: outgoing::MessageListeners,
+    has_settings: AtomicBool,
+    tracks_settings_dirty: AtomicBool,
+    settings_dirty: AtomicBool,
 }
 
 impl PluginHostState {
@@ -230,6 +233,9 @@ impl PluginHostState {
             timers,
             promises,
             outgoing,
+            has_settings: AtomicBool::new(false),
+            tracks_settings_dirty: AtomicBool::new(false),
+            settings_dirty: AtomicBool::new(false),
         }
     }
 
@@ -1096,6 +1102,101 @@ export const jsxDEV = jsx;
         Ok(())
     }
 
+    /// Returns only the non-button plugin settings that changed since the last snapshot, or
+    /// `None` if no settings exist or nothing changed. Skips entering QuickJS when the plugin has
+    /// no settings or tracks dirty state via `onChange` and the dirty flag is clear.
+    pub fn take_changed_plugin_settings(
+        &self,
+        plugin_id: &str,
+    ) -> Option<BTreeMap<String, serde_json::Value>> {
+        let (handle, host_state, tracks_dirty) = {
+            let plugins = self.plugins.lock();
+            let plugin = plugins.get(plugin_id)?;
+            if !plugin.host_state.has_settings.load(Ordering::Acquire) {
+                return None;
+            }
+            let tracks_dirty = plugin
+                .host_state
+                .tracks_settings_dirty
+                .load(Ordering::Acquire);
+            if tracks_dirty && !plugin.host_state.settings_dirty.load(Ordering::Acquire) {
+                return None;
+            }
+            (
+                plugin.as_ref_handle(),
+                Arc::clone(&plugin.host_state),
+                tracks_dirty,
+            )
+        };
+        let Some(_running) = RunningContext::enter(&handle.context) else {
+            return None;
+        };
+        if tracks_dirty {
+            host_state.settings_dirty.store(false, Ordering::Release);
+        }
+        let raw = handle.context.with(|ctx| -> Result<Option<String>, RuntimeError> {
+            let _deadline = handle.watchdog.arm(handle.timeout_ms);
+            let globals = ctx.globals();
+            let diff_fn: Function = globals
+                .get("__sunrise_diff_settings")
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &handle.watchdog, 0, handle.timeout_ms))?;
+            let val: Value = diff_fn
+                .call(())
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &handle.watchdog, 0, handle.timeout_ms))?;
+            if val.is_undefined() || val.is_null() {
+                return Ok(None);
+            }
+            if let Some(s) = val.as_string() {
+                let text = s
+                    .to_string()
+                    .map_err(|e| map_qjs_error(ctx.clone(), e, &handle.watchdog, 0, handle.timeout_ms))?;
+                return Ok((!text.is_empty()).then_some(text));
+            }
+            Ok(None)
+        });
+        match raw {
+            Ok(Some(json)) => serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&json)
+                .ok()
+                .filter(|map| !map.is_empty()),
+            Ok(None) => None,
+            Err(_) => {
+                if tracks_dirty {
+                    host_state.settings_dirty.store(true, Ordering::Release);
+                }
+                None
+            }
+        }
+    }
+
+    /// Re-snapshots the plugin's current JS settings and clears the dirty flag.
+    pub fn sync_plugin_settings_snapshot(&self, plugin_id: &str) -> Result<(), RuntimeError> {
+        let (handle, host_state) = {
+            let plugins = self.plugins.lock();
+            let plugin = plugins
+                .get(plugin_id)
+                .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+            if !plugin.host_state.has_settings.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            (plugin.as_ref_handle(), Arc::clone(&plugin.host_state))
+        };
+        let Some(_running) = RunningContext::enter(&handle.context) else {
+            return Ok(());
+        };
+        handle.context.with(|ctx| {
+            let _deadline = handle.watchdog.arm(handle.timeout_ms);
+            let globals = ctx.globals();
+            let snap_fn: Function = globals
+                .get("__sunrise_snapshot_settings")
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &handle.watchdog, 0, handle.timeout_ms))?;
+            snap_fn
+                .call::<_, ()>(())
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &handle.watchdog, 0, handle.timeout_ms))?;
+            host_state.settings_dirty.store(false, Ordering::Release);
+            Ok(())
+        })
+    }
+
     pub fn plugin_statuses(&self) -> Vec<PluginRuntimeStatus> {
         let mut statuses: Vec<_> = self
             .plugins
@@ -1380,6 +1481,129 @@ globalThis.__sunrise_ui_handlers = Object.create(null);
 globalThis.__sunrise_cmd_handlers = Object.create(null);
 globalThis.__sunrise_cleanup = null;
 globalThis.__sunrise_plugin = null;
+globalThis.__sunrise_settings_snap = Object.create(null);
+globalThis.__sunrise_settings_snap_obj = Object.create(null);
+
+function __sunrise_is_button_def(d) {
+    if (!d) return true;
+    if (d.type === 11 || d.type === "11") return true;
+    return typeof d.type === "string" && d.type.trim().toLowerCase() === "button";
+}
+
+function __sunrise_setting_value(d, store, k) {
+    var val = store[k];
+    if (val !== undefined) return val;
+    var defVal = d.default !== undefined ? d.default : null;
+    if (defVal === null && Array.isArray(d.options) && d.options.length > 0) {
+        var marked = null;
+        for (var m = 0; m < d.options.length; m++) {
+            if (d.options[m] && d.options[m].default) { marked = d.options[m]; break; }
+        }
+        defVal = (marked || d.options[0]).value;
+    }
+    return defVal !== undefined ? defVal : null;
+}
+
+function __sunrise_write_snapshot_entry(k, val) {
+    if (val !== null && typeof val === "object") {
+        var json = JSON.stringify(val);
+        delete globalThis.__sunrise_settings_snap[k];
+        globalThis.__sunrise_settings_snap_obj[k] = json !== undefined ? json : "null";
+    } else {
+        delete globalThis.__sunrise_settings_snap_obj[k];
+        globalThis.__sunrise_settings_snap[k] = val;
+    }
+}
+
+globalThis.__sunrise_snapshot_settings = function() {
+    globalThis.__sunrise_settings_snap = Object.create(null);
+    globalThis.__sunrise_settings_snap_obj = Object.create(null);
+    var p = globalThis.__sunrise_plugin;
+    if (!p || !p.settings || !p.settings.def) {
+        if (__sunrise_host.settings && typeof __sunrise_host.settings.clearDirty === "function") {
+            __sunrise_host.settings.clearDirty();
+        }
+        return;
+    }
+    var defMap = p.settings.def;
+    var store = p.settings.store || {};
+    var keys = Object.keys(defMap);
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var d = defMap[k];
+        if (__sunrise_is_button_def(d)) continue;
+        __sunrise_write_snapshot_entry(k, __sunrise_setting_value(d, store, k));
+    }
+    if (__sunrise_host.settings && typeof __sunrise_host.settings.clearDirty === "function") {
+        __sunrise_host.settings.clearDirty();
+    }
+};
+
+function __sunrise_update_setting_snapshot(key) {
+    var p = globalThis.__sunrise_plugin;
+    if (!p || !p.settings || !p.settings.def) return;
+    var d = p.settings.def[key];
+    if (__sunrise_is_button_def(d)) return;
+    var store = p.settings.store || {};
+    __sunrise_write_snapshot_entry(key, __sunrise_setting_value(d, store, key));
+}
+
+globalThis.__sunrise_diff_settings = function() {
+    var p = globalThis.__sunrise_plugin;
+    if (!p || !p.settings || !p.settings.def) return null;
+    var defMap = p.settings.def;
+    var store = p.settings.store || {};
+    var snap = globalThis.__sunrise_settings_snap;
+    var snapObj = globalThis.__sunrise_settings_snap_obj;
+    var keys = Object.keys(defMap);
+    var changed = null;
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var d = defMap[k];
+        if (__sunrise_is_button_def(d)) continue;
+        var val = __sunrise_setting_value(d, store, k);
+        if (val !== null && typeof val === "object") {
+            var json = JSON.stringify(val);
+            if (json === undefined) json = "null";
+            if (!(k in snapObj) || snapObj[k] !== json) {
+                delete snap[k];
+                snapObj[k] = json;
+                if (changed === null) changed = {};
+                changed[k] = val;
+            }
+        } else {
+            var prevIsObj = k in snapObj;
+            var prev = snap[k];
+            var same = !prevIsObj && (k in snap) && (prev === val || (prev !== prev && val !== val));
+            if (!same) {
+                if (prevIsObj) delete snapObj[k];
+                snap[k] = val;
+                if (changed === null) changed = {};
+                changed[k] = val;
+            }
+        }
+    }
+    return changed === null ? null : JSON.stringify(changed);
+};
+
+function __sunrise_init_settings_tracking() {
+    var p = globalThis.__sunrise_plugin;
+    var hasSettings = Boolean(p && p.settings && p.settings.def);
+    var tracksDirty = Boolean(hasSettings && typeof p.settings.onChange === "function");
+    if (__sunrise_host.settings && typeof __sunrise_host.settings.configureTracking === "function") {
+        __sunrise_host.settings.configureTracking(hasSettings, tracksDirty);
+    }
+    if (tracksDirty) {
+        p.settings.onChange(function() {
+            if (__sunrise_host.settings && typeof __sunrise_host.settings.markDirty === "function") {
+                __sunrise_host.settings.markDirty();
+            }
+        });
+    }
+    if (hasSettings) {
+        globalThis.__sunrise_snapshot_settings();
+    }
+}
 
 globalThis.__sunrise_register = function(def) {
     globalThis.__sunrise_plugin = def;
@@ -1448,6 +1672,7 @@ globalThis.__sunrise_start_plugin = function() {
         var c2 = isSdkPlugin ? p.onStart() : p.onStart(ctx);
         if (typeof c2 === "function") globalThis.__sunrise_cleanup = c2;
     }
+    __sunrise_init_settings_tracking();
 };
 
 globalThis.__sunrise_stop_plugin = function() {
@@ -1528,6 +1753,7 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         var parsedVal = b;
         try { parsedVal = JSON.parse(b); } catch (_) {}
         if (ps && typeof ps.onSettingChange === "function") { ps.onSettingChange(a, parsedVal); }
+        __sunrise_update_setting_snapshot(a);
         return null;
     }
     if (tag === "shows_activity") {
@@ -1824,20 +2050,56 @@ fn build_settings_object<'js>(
     let settings = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
 
+    let st = state.clone();
     settings
         .set(
             "registerSchema",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, defs_json: String| -> rquickjs::Result<()> {
                 let defs: Vec<PluginSettingDef> = serde_json::from_str(&defs_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if state.is_staging() {
-                    state.pending.lock().settings_schemas = Some(defs);
+                if st.is_staging() {
+                    st.pending.lock().settings_schemas = Some(defs);
                     Ok(())
                 } else {
-                    state.bridge
-                        .register_settings_schema(&state.plugin_id, defs)
+                    st.bridge
+                        .register_settings_schema(&st.plugin_id, defs)
                         .map_err(|e| throw_js(&ctx, e.into()))
                 }
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    settings
+        .set(
+            "configureTracking",
+            Function::new(ctx.clone(), move |has_settings: bool, tracks_dirty: bool| {
+                st.has_settings.store(has_settings, Ordering::Release);
+                st.tracks_settings_dirty.store(tracks_dirty, Ordering::Release);
+                st.settings_dirty.store(false, Ordering::Release);
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    settings
+        .set(
+            "markDirty",
+            Function::new(ctx.clone(), move || {
+                st.settings_dirty.store(true, Ordering::Release);
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state;
+    settings
+        .set(
+            "clearDirty",
+            Function::new(ctx.clone(), move || {
+                st.settings_dirty.store(false, Ordering::Release);
             })
             .map_err(make_err)?,
         )

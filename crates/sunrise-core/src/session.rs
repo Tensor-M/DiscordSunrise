@@ -953,6 +953,10 @@ impl SunriseCoreSession {
                     .notify_setting_change(plugin_id, &k, &v_json);
             }
         }
+        let _ = self
+            .runtime
+            .js_host()
+            .sync_plugin_settings_snapshot(plugin_id);
         let defs = if defs.is_empty() {
             self.bridge
                 .plugin_settings_schemas(plugin_id)
@@ -977,17 +981,14 @@ impl SunriseCoreSession {
 
     /// Also returns whether the plugin changed its own settings while it ran.
     fn saving_plugin_settings<T>(&self, plugin_id: &str, run: impl FnOnce() -> T) -> (T, bool) {
-        let read_values = || {
-            self.read_plugin_settings_from_js(plugin_id)
-                .map(|(_, values)| values)
-                .unwrap_or_default()
-        };
-        let before = read_values();
         let result = run();
-        let changed: Vec<_> = read_values()
-            .into_iter()
-            .filter(|(key, value)| before.get(key) != Some(value))
-            .collect();
+        let Some(changed) = self
+            .runtime
+            .js_host()
+            .take_changed_plugin_settings(plugin_id)
+        else {
+            return (result, false);
+        };
         if changed.is_empty() {
             return (result, false);
         }
@@ -1000,9 +1001,13 @@ impl SunriseCoreSession {
 
     fn save_plugin_settings(&self, plugin_id: &str) {
         let defs = self
-            .read_plugin_settings_from_js(plugin_id)
-            .map(|(defs, _)| defs)
-            .or_else(|| self.bridge.plugin_settings_schemas(plugin_id))
+            .bridge
+            .plugin_settings_schemas(plugin_id)
+            .filter(|defs| !defs.is_empty())
+            .or_else(|| {
+                self.read_plugin_settings_from_js(plugin_id)
+                    .map(|(defs, _)| defs)
+            })
             .unwrap_or_default();
         let values = self.bridge.get_plugin_settings(plugin_id);
         if let Err(err) = plugin_settings::save(self.bridge.storage(), plugin_id, &defs, &values) {

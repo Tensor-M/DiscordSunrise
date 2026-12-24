@@ -2760,3 +2760,92 @@ fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
     session.sync_plugin_settings_from_js("keyed");
     assert_eq!(in_plugin(&session), "made-up-key-1234");
 }
+
+#[test]
+fn e2e_dirty_settings_diff_persists_sdk_and_plain_mutations_and_skips_buttons() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use sunrise_abi::{PluginManifest, PluginPermission};
+    use sunrise_core::ui_worker::UiJob;
+    use sunrise_gpui::native_settings::NativeSettingsAction;
+    use sunrise_gpui::slash_commands::TypedCommand;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+
+    let source = r#"
+        const store = { count: 0, tags: ["a"], actionBtn: false };
+        globalThis.__sunrise_register({
+            settings: {
+                def: {
+                    count: { type: 3, default: 0 },
+                    tags: { type: 7, default: ["a"] },
+                    actionBtn: { type: 11, title: "Click" },
+                },
+                store,
+            },
+            start(ctx) {
+                const reg = (name, run) => ctx.commands.register(
+                    JSON.stringify({ plugin_id: "diff-plug", name, description: name, options: [] }),
+                    () => JSON.stringify(run())
+                );
+                reg("noop", () => ({ ok: true, reply_text: "noop", send_content: null }));
+                reg("bump", () => {
+                    store.count += 1;
+                    store.tags.push("b");
+                    store.actionBtn = true;
+                    return { ok: true, reply_text: "bumped", send_content: null };
+                });
+            },
+            onSettingChange(key, value) { store[key] = value; }
+        });
+    "#;
+    let manifest = PluginManifest {
+        id: "diff-plug".to_owned(),
+        name: "DiffPlug".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Tests dirty settings diff".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "diff.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: PluginPermission::COMMANDS,
+        subscribed_events: Vec::new(),
+    };
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            manifest,
+            sunrise_runtime::PermissionBroker::from_scopes("diff-plug", &["commands"]).unwrap(),
+            source,
+            "diff.js",
+        )
+        .expect("load diff-plug");
+
+    let run = |text: &str| {
+        let cmd = TypedCommand::new(text, 1_300_000_000_000_000_001);
+        session.queue_ui_job(UiJob::RunCommand(cmd));
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    };
+
+    run("/noop");
+    assert!(session.bridge().get_plugin_settings("diff-plug").is_empty());
+
+    run("/bump");
+    let saved = session.bridge().get_plugin_settings("diff-plug");
+    assert_eq!(saved.get("count"), Some(&json!(1)));
+    assert_eq!(saved.get("tags"), Some(&json!(["a", "b"])));
+    assert_eq!(saved.get("actionBtn"), None, "button settings must stay excluded");
+
+    // Host update keeps snapshot aligned so a subsequent /noop does not re-save.
+    session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+        plugin_id: "diff-plug".to_owned(),
+        key: "count".to_owned(),
+        value_json: "5".to_owned(),
+    });
+    run("/noop");
+    assert_eq!(
+        session.bridge().get_plugin_settings("diff-plug").get("count"),
+        Some(&json!(5))
+    );
+}
