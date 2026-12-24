@@ -2568,18 +2568,20 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.add")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     let layer_order = parse_layer_order(opt_null_u8(layer));
                     if st.is_staging() {
-                        st.pending.lock().stylesheets.push((style_id, css, layer_order));
+                        st.pending.lock().stylesheets.push((scoped_id, css, layer_order));
                         Ok(())
                     } else {
-                        let sheet = build_basic_stylesheet(&style_id, &css, layer_order);
+                        let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
                         st.bridge
                             .upsert_stylesheet(sheet)
                             .map_err(|e| throw_js(&ctx, e.into()))?;
                         let mut reg = st.registered_styles.lock();
-                        if !reg.contains(&style_id) {
-                            reg.push(style_id);
+                        if !reg.contains(&scoped_id) {
+                            reg.push(scoped_id);
                         }
                         Ok(())
                     }
@@ -2597,14 +2599,16 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                 st.broker
                     .require(PluginPermission::STYLESHEETS, "styles.remove")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                    .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().removed_stylesheets.push(style_id);
+                    st.pending.lock().removed_stylesheets.push(scoped_id);
                     Ok(())
                 } else {
                     st.bridge
-                        .remove_stylesheet(&style_id)
+                        .remove_stylesheet(&scoped_id)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    st.registered_styles.lock().retain(|s| s != &style_id);
+                    st.registered_styles.lock().retain(|s| s != &scoped_id);
                     Ok(())
                 }
             })
@@ -2622,12 +2626,14 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.setEnabled")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = crate::scoped_style_id(&st.plugin_id, &style_id)
+                        .map_err(|e| throw_js(&ctx, e))?;
                     if st.is_staging() {
-                        st.pending.lock().toggled_stylesheets.push((style_id, enabled));
+                        st.pending.lock().toggled_stylesheets.push((scoped_id, enabled));
                         Ok(())
                     } else {
                         st.bridge
-                            .set_stylesheet_enabled(&style_id, enabled)
+                            .set_stylesheet_enabled(&scoped_id, enabled)
                             .map_err(|e| throw_js(&ctx, e.into()))
                     }
                 },
