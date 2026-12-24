@@ -28,6 +28,7 @@ use windows::core::{PCSTR, s};
 
 use crate::dcomp::{ClipRectF, create_premultiplied_swapchain_desc};
 use crate::error::GpuiError;
+use crate::theme_tokens::ManaThemeTokens;
 use crate::ui_kit::{clock_text, clock_value, next_clock_change, unix_ms};
 
 pub const OVERLAY_VS_HLSL: &str = r#"
@@ -767,6 +768,7 @@ fn image_data_to_premultiplied_rgba(image: &ImageData) -> (u32, u32, Vec<u8>) {
 pub fn render_scissor_ui_batches_in_egui(
     ctx: &Context,
     batches: &[ScissorUiBatch],
+    tokens: &ManaThemeTokens,
     on_event: &mut dyn FnMut(HandlerId, UiEvent),
 ) {
     for batch in batches {
@@ -786,13 +788,16 @@ pub fn render_scissor_ui_batches_in_egui(
                 ui.set_clip_rect(egui_clip);
                 let map: FxHashMap<NodeId, &UiNode> =
                     batch.nodes.iter().map(|n| (n.id, n)).collect();
-                render_ui_node_tree(ui, &map, batch.root, on_event);
+                render_ui_node_tree(ui, &map, batch.root, tokens, on_event);
             });
     }
 }
 
-pub fn color_value_to_egui(value: &ColorValue, fallback: Color32) -> Color32 {
-    let tokens = crate::theme_tokens::current_live_tokens();
+pub fn color_value_to_egui(
+    value: &ColorValue,
+    tokens: &ManaThemeTokens,
+    fallback: Color32,
+) -> Color32 {
     match tokens.resolve_color(value) {
         Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
         None => fallback,
@@ -809,6 +814,7 @@ pub fn render_ui_node_tree(
     ui: &mut egui::Ui,
     nodes: &FxHashMap<NodeId, &UiNode>,
     node_id: NodeId,
+    tokens: &ManaThemeTokens,
     on_event: &mut dyn FnMut(HandlerId, UiEvent),
 ) {
     let Some(node) = nodes.get(&node_id).copied() else {
@@ -819,13 +825,13 @@ pub fn render_ui_node_tree(
         .style
         .fg
         .as_ref()
-        .map(|c| color_value_to_egui(c, Color32::from_rgb(242, 243, 245)))
+        .map(|c| color_value_to_egui(c, tokens, Color32::from_rgb(242, 243, 245)))
         .unwrap_or(Color32::from_rgb(242, 243, 245));
     let bg = node
         .style
         .bg
         .as_ref()
-        .map(|c| color_value_to_egui(c, Color32::TRANSPARENT));
+        .map(|c| color_value_to_egui(c, tokens, Color32::TRANSPARENT));
 
     match &node.widget_type {
         WidgetType::Box => {
@@ -850,14 +856,14 @@ pub fn render_ui_node_tree(
                     FlexDir::Row => {
                         ui.horizontal(|ui| {
                             for &child in &node.children {
-                                render_ui_node_tree(ui, nodes, child, on_event);
+                                render_ui_node_tree(ui, nodes, child, tokens, on_event);
                             }
                         });
                     }
                     FlexDir::Column => {
                         ui.vertical(|ui| {
                             for &child in &node.children {
-                                render_ui_node_tree(ui, nodes, child, on_event);
+                                render_ui_node_tree(ui, nodes, child, tokens, on_event);
                             }
                         });
                     }
@@ -870,7 +876,7 @@ pub fn render_ui_node_tree(
                     ui.spacing_mut().item_spacing.x = gap;
                 }
                 for &child in &node.children {
-                    render_ui_node_tree(ui, nodes, child, on_event);
+                    render_ui_node_tree(ui, nodes, child, tokens, on_event);
                 }
             });
         }
@@ -880,7 +886,7 @@ pub fn render_ui_node_tree(
                     ui.spacing_mut().item_spacing.y = gap;
                 }
                 for &child in &node.children {
-                    render_ui_node_tree(ui, nodes, child, on_event);
+                    render_ui_node_tree(ui, nodes, child, tokens, on_event);
                 }
             });
         }
@@ -889,7 +895,7 @@ pub fn render_ui_node_tree(
                 .id_salt(node.id)
                 .show(ui, |ui| {
                     for &child in &node.children {
-                        render_ui_node_tree(ui, nodes, child, on_event);
+                        render_ui_node_tree(ui, nodes, child, tokens, on_event);
                     }
                 });
         }
@@ -1161,7 +1167,7 @@ pub fn render_ui_node_tree(
                 }
                 if !*collapsible || *open {
                     for &child in &node.children {
-                        render_ui_node_tree(ui, nodes, child, on_event);
+                        render_ui_node_tree(ui, nodes, child, tokens, on_event);
                     }
                 }
             });
