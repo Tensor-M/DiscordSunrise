@@ -292,6 +292,13 @@ pub fn register_handler_owner(handler_id: HandlerId, plugin_id: impl Into<String
     store().write().handler_owners.insert(handler_id, plugin_id.into());
 }
 
+pub fn unregister_handler_owner(handler_id: HandlerId, plugin_id: &str) {
+    let mut guard = store().write();
+    if guard.handler_owners.get(&handler_id).is_some_and(|owner| owner == plugin_id) {
+        guard.handler_owners.remove(&handler_id);
+    }
+}
+
 pub fn unregister_handler_owners_for_plugin(plugin_id: &str) {
     let mut guard = store().write();
     guard.handler_owners.retain(|_, owner| owner != plugin_id);

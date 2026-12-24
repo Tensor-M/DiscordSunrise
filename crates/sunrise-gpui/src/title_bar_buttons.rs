@@ -254,9 +254,15 @@ unsafe extern "C" fn button_clicked(
     _window: *mut c_void,
     _app: *mut c_void,
 ) {
-    LISTENER_CALLS.fetch_add(1, Ordering::Relaxed);
-    let name = unsafe { &*name.cast::<ButtonName>() };
-    click_title_bar_button(&name.plugin_id, &name.button_id);
+    sunrise_abi::ffi_guard!(
+        "button_clicked",
+        {
+        LISTENER_CALLS.fetch_add(1, Ordering::Relaxed);
+        let name = unsafe { &*name.cast::<ButtonName>() };
+        click_title_bar_button(&name.plugin_id, &name.button_id);
+    },
+        fallback => (),
+    )
 }
 
 pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {

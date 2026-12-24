@@ -72,19 +72,27 @@ static SETTINGS_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
 static SUNRISE_ICON_ID: AtomicU16 = AtomicU16::new(SUNRISE_SETTINGS_DEFAULT_ICON);
 static SETTINGS_CLICK_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
-unsafe extern "C" fn sunrise_noop_drop(_data: *mut c_void) {}
+unsafe extern "C" fn sunrise_noop_drop(_data: *mut c_void) {
+    sunrise_abi::ffi_guard!("sunrise_noop_drop", {}, fallback => ())
+}
 
 pub unsafe extern "C" fn sunrise_settings_entry_on_click(
     _data: *mut c_void,
     _window: *mut c_void,
     app: *mut c_void,
 ) {
-    SETTINGS_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    let callback = SETTINGS_CLICK_CALLBACK.lock().clone();
-    if let Some(callback) = callback {
-        callback();
-    }
-    let _ = crate::native_settings::trigger_gpui_app_refresh_now(app);
+    sunrise_abi::ffi_guard!(
+        "sunrise_settings_entry_on_click",
+        {
+        SETTINGS_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
+        let callback = SETTINGS_CLICK_CALLBACK.lock().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+        let _ = crate::native_settings::trigger_gpui_app_refresh_now(app);
+    },
+        fallback => (),
+    )
 }
 
 pub type FnSettingsClick = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
@@ -435,25 +443,39 @@ pub unsafe extern "C" fn sunrise_settings_sidebar_build_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut u8 {
-    if SETTINGS_SPLICE_ENABLED.load(Ordering::Relaxed) {
-        let grow_raw = PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire);
-        let grow_fn = if grow_raw.is_null() {
-            None
-        } else {
-            Some(unsafe { std::mem::transmute::<*mut c_void, FnRawVec168Grow>(grow_raw) })
-        };
-        let _ = unsafe { splice_sunrise_under_phoenix(scroll_vec, grow_fn) };
-        let sunrise_active = crate::native_settings::is_sunrise_settings_page_active();
-        unsafe {
-            sync_raw_vec_selection(fixed_vec, sunrise_active);
-            sync_raw_vec_selection(scroll_vec, sunrise_active);
-        }
-    }
-    let _ = crate::native_settings::flush_pending_gpui_app_refresh(app);
-    let orig_raw = ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnSettingsSidebarBuild = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(out, provider_opt, fixed_vec, scroll_vec, window, app) };
-    }
-    out
+    sunrise_abi::ffi_guard!(
+        "sunrise_settings_sidebar_build_detour",
+        {
+            if SETTINGS_SPLICE_ENABLED.load(Ordering::Relaxed) {
+                let grow_raw = PHOENIX_RAW_VEC_168_GROW.load(Ordering::Acquire);
+                let grow_fn = if grow_raw.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, FnRawVec168Grow>(grow_raw) })
+                };
+                let _ = unsafe { splice_sunrise_under_phoenix(scroll_vec, grow_fn) };
+                let sunrise_active = crate::native_settings::is_sunrise_settings_page_active();
+                unsafe {
+                    sync_raw_vec_selection(fixed_vec, sunrise_active);
+                    sync_raw_vec_selection(scroll_vec, sunrise_active);
+                }
+            }
+            let _ = crate::native_settings::flush_pending_gpui_app_refresh(app);
+            let orig_raw = ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnSettingsSidebarBuild = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(out, provider_opt, fixed_vec, scroll_vec, window, app) };
+            }
+            out
+        },
+        fallback => {
+            let orig_raw = ORIG_SETTINGS_SIDEBAR_BUILD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnSettingsSidebarBuild = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, provider_opt, fixed_vec, scroll_vec, window, app) }
+            } else {
+                out
+            }
+        },
+    )
 }

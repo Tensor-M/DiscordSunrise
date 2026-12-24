@@ -156,16 +156,30 @@ pub unsafe extern "C" fn sunrise_save_edit_detour(
     window: *mut c_void,
     cx: *mut ViewContext,
 ) -> u64 {
-    let orig = ORIG_SAVE.load(Ordering::Acquire);
-    if orig.is_null() {
-        return 0;
-    }
-    let is_saving = SAVING.with_borrow(Option::is_some);
-    if !is_saving && unsafe { take_edit(chat, window, cx) } {
-        return 0;
-    }
-    let orig: FnSaveEdit = unsafe { std::mem::transmute(orig) };
-    unsafe { orig(chat, window, cx) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_save_edit_detour",
+        {
+            let orig = ORIG_SAVE.load(Ordering::Acquire);
+            if orig.is_null() {
+                return 0;
+            }
+            let is_saving = SAVING.with_borrow(Option::is_some);
+            if !is_saving && unsafe { take_edit(chat, window, cx) } {
+                return 0;
+            }
+            let orig: FnSaveEdit = unsafe { std::mem::transmute(orig) };
+            unsafe { orig(chat, window, cx) }
+        },
+        fallback => {
+            let orig = ORIG_SAVE.load(Ordering::Acquire);
+            if orig.is_null() {
+                0
+            } else {
+                let orig: FnSaveEdit = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(chat, window, cx) }
+            }
+        }
+    )
 }
 
 unsafe fn take_edit(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext) -> bool {
@@ -234,22 +248,36 @@ pub unsafe extern "C" fn sunrise_plan_edit_detour(
     text: *const u8,
     text_len: usize,
 ) -> *mut c_void {
-    let orig = ORIG_PLAN.load(Ordering::Acquire);
-    if orig.is_null() {
-        return answer;
-    }
-    let orig: FnPlanEdit = unsafe { std::mem::transmute(orig) };
-    let content = SAVING.with_borrow_mut(|saving| {
-        let saving = saving.as_mut()?;
-        let is_first = saving.message_id == message_id && !saving.is_done;
-        saving.is_done |= is_first;
-        is_first.then(|| saving.content.clone())
-    });
-    let (text, text_len) = match &content {
-        Some(content) => (content.as_ptr(), content.len()),
-        None => (text, text_len),
-    };
-    unsafe { orig(answer, store, channel_id, message_id, text, text_len) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_plan_edit_detour",
+        {
+            let orig = ORIG_PLAN.load(Ordering::Acquire);
+            if orig.is_null() {
+                return answer;
+            }
+            let orig: FnPlanEdit = unsafe { std::mem::transmute(orig) };
+            let content = SAVING.with_borrow_mut(|saving| {
+                let saving = saving.as_mut()?;
+                let is_first = saving.message_id == message_id && !saving.is_done;
+                saving.is_done |= is_first;
+                is_first.then(|| saving.content.clone())
+            });
+            let (text, text_len) = match &content {
+                Some(content) => (content.as_ptr(), content.len()),
+                None => (text, text_len),
+            };
+            unsafe { orig(answer, store, channel_id, message_id, text, text_len) }
+        },
+        fallback => {
+            let orig = ORIG_PLAN.load(Ordering::Acquire);
+            if orig.is_null() {
+                answer
+            } else {
+                let orig: FnPlanEdit = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(answer, store, channel_id, message_id, text, text_len) }
+            }
+        }
+    )
 }
 
 #[cfg(test)]

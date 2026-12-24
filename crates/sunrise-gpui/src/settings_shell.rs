@@ -1,5 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -16,7 +17,7 @@ use crate::settings_nav::{
     write_inline_shared_string_24,
 };
 use crate::splicer::{
-    FnTrackingAlloc, PHOENIX_DIV_SIZE, PhoenixHostOps, div_style_ptr, global_materializer,
+    PHOENIX_DIV_SIZE, PhoenixHostOps, div_style_ptr, global_materializer,
 };
 use crate::wndproc::subclassed_hwnd;
 
@@ -225,7 +226,9 @@ pub struct NativeActionClickVtable {
 
 const _: () = assert!(std::mem::size_of::<NativeActionClickVtable>() == 48);
 
-unsafe extern "C" fn native_action_noop_drop(_data: *mut c_void) {}
+unsafe extern "C" fn native_action_noop_drop(_data: *mut c_void) {
+    sunrise_abi::ffi_guard!("native_action_noop_drop", {}, fallback => ())
+}
 
 pub unsafe extern "C" fn sunrise_native_settings_action_click(
     data: *mut c_void,
@@ -233,7 +236,13 @@ pub unsafe extern "C" fn sunrise_native_settings_action_click(
     _arg2: *mut c_void,
     _arg3: *mut c_void,
 ) {
-    let _ = resolve_pinned_action_slot_index(data);
+    sunrise_abi::ffi_guard!(
+        "sunrise_native_settings_action_click",
+        {
+        let _ = resolve_pinned_action_slot_index(data);
+    },
+        fallback => (),
+    )
 }
 
 pub static SUNRISE_NATIVE_ACTION_VTABLE: NativeActionClickVtable = NativeActionClickVtable {
@@ -249,36 +258,13 @@ pub static SUNRISE_NATIVE_ACTION_VTABLE: NativeActionClickVtable = NativeActionC
 pub struct NativeSettingsBindings {
     pub us_content: Option<FnUsContent>,
     pub us_frame: Option<FnUsFrame>,
-    pub settings_page_title: Option<FnSettingsPageText>,
-    pub settings_page_desc: Option<FnSettingsPageText>,
-    pub settings_row_build: Option<FnSettingsRowBuild>,
     pub settings_row_wrap: Option<FnSettingsRowWrap>,
-    pub settings_page_section: Option<FnSettingsPageSection>,
-    pub settings_section_append: Option<FnSettingsSectionAppend>,
-    pub native_badge_a: Option<FnNativeBadgeA>,
-    pub native_badge_b: Option<FnNativeBadgeB>,
-    pub settings_secondary_btn_a: Option<FnSettingsSecondaryBtnA>,
-    pub settings_secondary_btn_b: Option<FnSettingsSecondaryBtnB>,
     pub node_v_flex: Option<FnNodeFlex>,
-    pub node_h_flex: Option<FnNodeFlex>,
-    pub node_set_id: Option<FnNodeSetId>,
-    pub node_push_any: Option<FnNodePushAny>,
-    pub tracking_alloc: Option<FnTrackingAlloc>,
 }
 
 impl NativeSettingsBindings {
     pub fn can_build_section(&self) -> bool {
-        let can_host = self.node_v_flex.is_some() && self.settings_row_wrap.is_some();
-        let can_legacy = self.settings_page_title.is_some()
-            && self.settings_page_desc.is_some()
-            && self.settings_row_build.is_some()
-            && self.settings_row_wrap.is_some()
-            && self.settings_page_section.is_some()
-            && self.settings_section_append.is_some()
-            && self.native_badge_a.is_some()
-            && self.native_badge_b.is_some()
-            && self.tracking_alloc.is_some();
-        can_host || can_legacy
+        self.node_v_flex.is_some() && self.settings_row_wrap.is_some()
     }
 }
 
@@ -865,33 +851,51 @@ pub unsafe extern "C" fn sunrise_us_sidebar_row_wrap_detour(
     out: *mut c_void,
     wrap_ctx: *const u8,
 ) -> *mut c_void {
-    if (wrap_ctx as usize) >= MIN_VALID_USER_PTR {
-        let theme = unsafe {
-            std::ptr::read_unaligned(wrap_ctx.add(WRAP_CTX_THEME_OFFSET) as *const *mut c_void)
-        };
-        if (theme as usize) >= MIN_VALID_USER_PTR {
-            LATEST_THEME_PTR.store(theme, Ordering::Release);
-        }
-    }
-    let orig_raw = ORIG_US_SIDEBAR_ROW_WRAP.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return out;
-    }
-    let orig: FnUsSidebarRowWrap = unsafe { std::mem::transmute(orig_raw) };
-    if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed) && (wrap_ctx as usize) >= MIN_VALID_USER_PTR {
-        #[repr(C, align(8))]
-        struct AlignedWrapCtx([u8; WRAP_CTX_SIZE]);
-        let mut patched = AlignedWrapCtx([0u8; WRAP_CTX_SIZE]);
-        unsafe {
-            std::ptr::copy_nonoverlapping(wrap_ctx, patched.0.as_mut_ptr(), WRAP_CTX_SIZE);
-            std::ptr::write_unaligned(
-                patched.0.as_mut_ptr().add(WRAP_CTX_SELECTED_ID_OFFSET) as *mut usize,
-                sunrise_nav_section_id() as *const NavSectionIdCustom as usize,
-            );
-        }
-        return unsafe { orig(out, patched.0.as_ptr()) };
-    }
-    unsafe { orig(out, wrap_ctx) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_sidebar_row_wrap_detour",
+        {
+            if (wrap_ctx as usize) >= MIN_VALID_USER_PTR {
+                let theme = unsafe {
+                    std::ptr::read_unaligned(
+                        wrap_ctx.add(WRAP_CTX_THEME_OFFSET) as *const *mut c_void,
+                    )
+                };
+                if (theme as usize) >= MIN_VALID_USER_PTR {
+                    LATEST_THEME_PTR.store(theme, Ordering::Release);
+                }
+            }
+            let orig_raw = ORIG_US_SIDEBAR_ROW_WRAP.load(Ordering::Acquire);
+            if orig_raw.is_null() {
+                return out;
+            }
+            let orig: FnUsSidebarRowWrap = unsafe { std::mem::transmute(orig_raw) };
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed)
+                && (wrap_ctx as usize) >= MIN_VALID_USER_PTR
+            {
+                #[repr(C, align(8))]
+                struct AlignedWrapCtx([u8; WRAP_CTX_SIZE]);
+                let mut patched = AlignedWrapCtx([0u8; WRAP_CTX_SIZE]);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wrap_ctx, patched.0.as_mut_ptr(), WRAP_CTX_SIZE);
+                    std::ptr::write_unaligned(
+                        patched.0.as_mut_ptr().add(WRAP_CTX_SELECTED_ID_OFFSET) as *mut usize,
+                        sunrise_nav_section_id() as *const NavSectionIdCustom as usize,
+                    );
+                }
+                return unsafe { orig(out, patched.0.as_ptr()) };
+            }
+            unsafe { orig(out, wrap_ctx) }
+        },
+        fallback => {
+            let orig_raw = ORIG_US_SIDEBAR_ROW_WRAP.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsSidebarRowWrap = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, wrap_ctx) }
+            } else {
+                out
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_us_nav_item_on_click_detour(
@@ -899,19 +903,33 @@ pub unsafe extern "C" fn sunrise_us_nav_item_on_click_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) {
-    let was_sunrise = SUNRISE_PAGE_ACTIVE.swap(false, Ordering::AcqRel);
-    if was_sunrise {
-        reset_page_state();
-        NATIVE_NAV_UNSTICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    }
-    let orig_raw = ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnUsNavItemOnClick = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(closure_data, window, app) };
-    }
-    if was_sunrise {
-        let _ = trigger_gpui_app_refresh_now(app);
-    }
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_nav_item_on_click_detour",
+        {
+            let was_sunrise = SUNRISE_PAGE_ACTIVE.swap(false, Ordering::AcqRel);
+            if was_sunrise {
+                reset_page_state();
+                NATIVE_NAV_UNSTICK_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            let orig_raw = ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsNavItemOnClick = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(closure_data, window, app) };
+            }
+            done.set(Some(()));
+            if was_sunrise {
+                let _ = trigger_gpui_app_refresh_now(app);
+            }
+        },
+        fallback => done.get().unwrap_or_else(|| {
+            let orig_raw = ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsNavItemOnClick = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(closure_data, window, app) };
+            }
+        })
+    )
 }
 
 pub unsafe extern "C" fn sunrise_us_render_nav_item_detour(
@@ -920,24 +938,39 @@ pub unsafe extern "C" fn sunrise_us_render_nav_item_detour(
     flag: u8,
     theme: *const c_void,
 ) -> *mut c_void {
-    if (theme as usize) >= MIN_VALID_USER_PTR {
-        LATEST_THEME_PTR.store(theme as *mut c_void, Ordering::Release);
-    }
-    let mut effective_selected = is_selected;
-    if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed) && (entry as usize) >= MIN_VALID_USER_PTR {
-        let id = unsafe { read_nav_entry_id_str(entry.add(NAV_ENTRY_ELEMENT_ID_OFFSET)) };
-        effective_selected = if id == Some(SUNRISE_SETTINGS_ENTRY_ID) {
-            1
-        } else {
-            0
-        };
-    }
-    let orig_raw = ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnUsRenderNavItem = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(entry, effective_selected, flag, theme) };
-    }
-    std::ptr::null_mut()
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_render_nav_item_detour",
+        {
+            if (theme as usize) >= MIN_VALID_USER_PTR {
+                LATEST_THEME_PTR.store(theme as *mut c_void, Ordering::Release);
+            }
+            let mut effective_selected = is_selected;
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed) && (entry as usize) >= MIN_VALID_USER_PTR
+            {
+                let id = unsafe { read_nav_entry_id_str(entry.add(NAV_ENTRY_ELEMENT_ID_OFFSET)) };
+                effective_selected = if id == Some(SUNRISE_SETTINGS_ENTRY_ID) {
+                    1
+                } else {
+                    0
+                };
+            }
+            let orig_raw = ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsRenderNavItem = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(entry, effective_selected, flag, theme) };
+            }
+            std::ptr::null_mut()
+        },
+        fallback => {
+            let orig_raw = ORIG_US_RENDER_NAV_ITEM.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsRenderNavItem = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(entry, is_selected, flag, theme) }
+            } else {
+                std::ptr::null_mut()
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_us_pane_dispatch_detour(
@@ -946,31 +979,46 @@ pub unsafe extern "C" fn sunrise_us_pane_dispatch_detour(
     flag: u8,
     app: *mut c_void,
 ) -> *mut c_void {
-    if SUNRISE_PAGE_ACTIVE.load(Ordering::Acquire) {
-        if let Some(section) = unsafe { build_native_sunrise_settings_section() } {
-            if crate::dom_mutations::is_div_layout_core_hook_installed()
-                && global_materializer().is_some()
-            {
-                return section;
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_pane_dispatch_detour",
+        {
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Acquire) {
+                if let Some(section) = unsafe { build_native_sunrise_settings_section() } {
+                    if crate::dom_mutations::is_div_layout_core_hook_installed()
+                        && global_materializer().is_some()
+                    {
+                        return section;
+                    }
+                    if let Some(us_frame) = bindings_store().read().us_frame {
+                        return unsafe {
+                            us_frame(
+                                section,
+                                DEFAULT_SETTINGS_FRAME_MAX_WIDTH,
+                                DEFAULT_SETTINGS_FRAME_PADDING,
+                                flag,
+                            )
+                        };
+                    }
+                    return section;
+                }
             }
-            if let Some(us_frame) = bindings_store().read().us_frame {
-                return unsafe { us_frame(
-                        section,
-                        DEFAULT_SETTINGS_FRAME_MAX_WIDTH,
-                        DEFAULT_SETTINGS_FRAME_PADDING,
-                        flag,
-                    )
-                };
+            let orig_raw = ORIG_US_PANE_DISPATCH.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsPaneDispatch = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(action, window, flag, app) };
             }
-            return section;
-        }
-    }
-    let orig_raw = ORIG_US_PANE_DISPATCH.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnUsPaneDispatch = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(action, window, flag, app) };
-    }
-    std::ptr::null_mut()
+            std::ptr::null_mut()
+        },
+        fallback => {
+            let orig_raw = ORIG_US_PANE_DISPATCH.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsPaneDispatch = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(action, window, flag, app) }
+            } else {
+                std::ptr::null_mut()
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_us_item_click_detour(
@@ -978,20 +1026,34 @@ pub unsafe extern "C" fn sunrise_us_item_click_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void {
-    if SUNRISE_PAGE_ACTIVE.load(Ordering::Acquire) {
-        if let Some(us_content) = bindings_store().read().us_content {
-            if let Some(section) = unsafe { build_native_sunrise_settings_section() } {
-                let page_id = b"us-page";
-                return unsafe { us_content(page_id.as_ptr(), page_id.len(), section, 1) };
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_item_click_detour",
+        {
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Acquire) {
+                if let Some(us_content) = bindings_store().read().us_content {
+                    if let Some(section) = unsafe { build_native_sunrise_settings_section() } {
+                        let page_id = b"us-page";
+                        return unsafe { us_content(page_id.as_ptr(), page_id.len(), section, 1) };
+                    }
+                }
             }
-        }
-    }
-    let orig_raw = ORIG_US_ITEM_CLICK.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnUsItemClick = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(action, window, app) };
-    }
-    std::ptr::null_mut()
+            let orig_raw = ORIG_US_ITEM_CLICK.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsItemClick = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(action, window, app) };
+            }
+            std::ptr::null_mut()
+        },
+        fallback => {
+            let orig_raw = ORIG_US_ITEM_CLICK.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsItemClick = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(action, window, app) }
+            } else {
+                std::ptr::null_mut()
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
@@ -1000,21 +1062,41 @@ pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
     a3: *mut c_void,
     a4: *mut c_void,
 ) -> *mut c_void {
-    let orig_raw = ORIG_US_CONTENT_HDR.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let orig: FnUsContentHdr = unsafe { std::mem::transmute(orig_raw) };
-    if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed) && (hdr_ptr as usize) >= MIN_VALID_USER_PTR {
-        let mut copy = [0u8; US_CONTENT_HDR_COPY_SIZE];
-        unsafe {
-            std::ptr::copy_nonoverlapping(hdr_ptr, copy.as_mut_ptr(), US_CONTENT_HDR_COPY_SIZE);
-        }
-        let title_ss = make_phoenix_shared_string_24("Sunrise");
-        copy[US_CONTENT_HDR_TITLE_OFFSET..US_CONTENT_HDR_TITLE_OFFSET + 24]
-            .copy_from_slice(&title_ss.0);
-        copy[US_CONTENT_HDR_CRUMBS_OFFSET] = US_CONTENT_HDR_CRUMBS_NONE;
-        return unsafe { orig(copy.as_ptr(), a2, a3, a4) };
-    }
-    unsafe { orig(hdr_ptr, a2, a3, a4) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_us_content_hdr_detour",
+        {
+            let orig_raw = ORIG_US_CONTENT_HDR.load(Ordering::Acquire);
+            if orig_raw.is_null() {
+                return std::ptr::null_mut();
+            }
+            let orig: FnUsContentHdr = unsafe { std::mem::transmute(orig_raw) };
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed)
+                && (hdr_ptr as usize) >= MIN_VALID_USER_PTR
+            {
+                let mut copy = [0u8; US_CONTENT_HDR_COPY_SIZE];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        hdr_ptr,
+                        copy.as_mut_ptr(),
+                        US_CONTENT_HDR_COPY_SIZE,
+                    );
+                }
+                let title_ss = make_phoenix_shared_string_24("Sunrise");
+                copy[US_CONTENT_HDR_TITLE_OFFSET..US_CONTENT_HDR_TITLE_OFFSET + 24]
+                    .copy_from_slice(&title_ss.0);
+                copy[US_CONTENT_HDR_CRUMBS_OFFSET] = US_CONTENT_HDR_CRUMBS_NONE;
+                return unsafe { orig(copy.as_ptr(), a2, a3, a4) };
+            }
+            unsafe { orig(hdr_ptr, a2, a3, a4) }
+        },
+        fallback => {
+            let orig_raw = ORIG_US_CONTENT_HDR.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnUsContentHdr = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(hdr_ptr, a2, a3, a4) }
+            } else {
+                std::ptr::null_mut()
+            }
+        },
+    )
 }

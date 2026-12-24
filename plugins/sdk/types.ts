@@ -684,6 +684,7 @@ export interface RawSunriseHost {
     unmount(slotId: string, targetId?: string): void;
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
+    offEvent?(handlerId: number): void;
   };
   gui?: RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;

@@ -2,6 +2,7 @@ mod avatar;
 pub mod bridge;
 pub mod caps;
 pub mod css;
+pub mod ffi_guard;
 pub mod locators;
 pub mod plugin_api;
 pub mod proto;
@@ -19,6 +20,10 @@ pub use bridge::{
     SyntheticGatewayInjector,
 };
 pub use caps::SunriseCaps;
+pub use ffi_guard::{
+    PANIC_LOG_INITIAL_BURST, PANIC_LOG_RATE_LIMIT_MS, PanicRateLimiter, ThreadLocalFlagGuard,
+    caught_panic_count, guard_ffi_with_limiter,
+};
 pub use css::{
     A11yMeta, AlignValue, Combinator, CompiledRule, CompiledSelector, CompiledStylesheet,
     DisplayValue, EffectPatch, FontFaceSpec, JustifyValue, KeyframeDef, KeyframeStop, LayerOrder,

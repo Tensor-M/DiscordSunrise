@@ -444,7 +444,9 @@ static CHATBAR_RC_SLOTS: [RcBoxChatbarSlot; MAX_CHATBAR_RC_SLOTS] = {
     arr
 };
 
-unsafe extern "C" fn chatbar_rc_noop_drop(_data: *mut c_void) {}
+unsafe extern "C" fn chatbar_rc_noop_drop(_data: *mut c_void) {
+    sunrise_abi::ffi_guard!("chatbar_rc_noop_drop", (), fallback => ())
+}
 
 pub unsafe extern "C" fn sunrise_chatbar_button_on_click(
     data: *mut c_void,
@@ -452,14 +454,19 @@ pub unsafe extern "C" fn sunrise_chatbar_button_on_click(
     _window: *mut c_void,
     _app: *mut c_void,
 ) {
-    let Some(slot_idx) = resolve_chatbar_rc_slot_index(data) else {
-        return;
-    };
-    let clicked = global_chatbar_registry()
-        .and_then(|reg| reg.button_at_slot(slot_idx));
-    if let Some(btn) = clicked {
-        run_chatbar_button(&btn);
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_chatbar_button_on_click",
+        {
+            let Some(slot_idx) = resolve_chatbar_rc_slot_index(data) else {
+                return;
+            };
+            let clicked = global_chatbar_registry().and_then(|reg| reg.button_at_slot(slot_idx));
+            if let Some(btn) = clicked {
+                run_chatbar_button(&btn);
+            }
+        },
+        fallback => ()
+    )
 }
 
 fn run_chatbar_button(btn: &ChatbarButtonSpec) {
@@ -1079,17 +1086,31 @@ pub unsafe extern "C" fn sunrise_composer_gift_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let orig_raw = ORIG_COMPOSER_GIFT.load(Ordering::Acquire);
-    let ret = if !orig_raw.is_null() {
-        let orig: FnComposerGiftRender = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(out, state, ctx, window, cx) }
-    } else {
-        out
-    };
-    let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
-    let _ = crate::native_settings::flush_pending_gpui_app_refresh(app_ptr);
-    unsafe { splice_chatbar_buttons_around_any(ret, true, Some(ChatbarAnchor::LeftOfGift), window, app_ptr) };
-    ret
+    sunrise_abi::ffi_guard!(
+        "sunrise_composer_gift_detour",
+        {
+            let orig_raw = ORIG_COMPOSER_GIFT.load(Ordering::Acquire);
+            let ret = if !orig_raw.is_null() {
+                let orig: FnComposerGiftRender = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, state, ctx, window, cx) }
+            } else {
+                out
+            };
+            let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
+            let _ = crate::native_settings::flush_pending_gpui_app_refresh(app_ptr);
+            unsafe {
+                splice_chatbar_buttons_around_any(
+                    ret,
+                    true,
+                    Some(ChatbarAnchor::LeftOfGift),
+                    window,
+                    app_ptr,
+                )
+            };
+            ret
+        },
+        fallback => out
+    )
 }
 
 pub unsafe extern "C" fn sunrise_composer_apps_detour(
@@ -1099,21 +1120,29 @@ pub unsafe extern "C" fn sunrise_composer_apps_detour(
     window: *const c_void,
     cx: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let orig_raw = ORIG_COMPOSER_APPS.load(Ordering::Acquire);
-    let ret = if !orig_raw.is_null() {
-        let orig: FnComposerButton = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(out, composer, flags, window, cx) }
-    } else {
-        out
-    };
-    let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
-    let filter = if is_composer_gift_hook_installed() {
-        Some(ChatbarAnchor::RightOfEmoji)
-    } else {
-        None
-    };
-    unsafe { splice_chatbar_buttons_around_any(ret, false, filter, window as *mut c_void, app_ptr) };
-    ret
+    sunrise_abi::ffi_guard!(
+        "sunrise_composer_apps_detour",
+        {
+            let orig_raw = ORIG_COMPOSER_APPS.load(Ordering::Acquire);
+            let ret = if !orig_raw.is_null() {
+                let orig: FnComposerButton = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, composer, flags, window, cx) }
+            } else {
+                out
+            };
+            let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
+            let filter = if is_composer_gift_hook_installed() {
+                Some(ChatbarAnchor::RightOfEmoji)
+            } else {
+                None
+            };
+            unsafe {
+                splice_chatbar_buttons_around_any(ret, false, filter, window as *mut c_void, app_ptr)
+            };
+            ret
+        },
+        fallback => out
+    )
 }
 
 pub unsafe extern "C" fn sunrise_composer_sticker_detour(
@@ -1123,16 +1152,30 @@ pub unsafe extern "C" fn sunrise_composer_sticker_detour(
     window: *const c_void,
     cx: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let orig_raw = ORIG_COMPOSER_STICKER.load(Ordering::Acquire);
-    let ret = if !orig_raw.is_null() {
-        let orig: FnComposerButton = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(out, composer, flags, window, cx) }
-    } else {
-        out
-    };
-    if !is_composer_gift_hook_installed() {
-        let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
-        unsafe { splice_chatbar_buttons_around_any(ret, false, None, window as *mut c_void, app_ptr) };
-    }
-    ret
+    sunrise_abi::ffi_guard!(
+        "sunrise_composer_sticker_detour",
+        {
+            let orig_raw = ORIG_COMPOSER_STICKER.load(Ordering::Acquire);
+            let ret = if !orig_raw.is_null() {
+                let orig: FnComposerButton = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, composer, flags, window, cx) }
+            } else {
+                out
+            };
+            if !is_composer_gift_hook_installed() {
+                let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
+                unsafe {
+                    splice_chatbar_buttons_around_any(
+                        ret,
+                        false,
+                        None,
+                        window as *mut c_void,
+                        app_ptr,
+                    )
+                };
+            }
+            ret
+        },
+        fallback => out
+    )
 }

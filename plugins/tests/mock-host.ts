@@ -143,6 +143,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   slots: "UI_SLOTS",
   "slots.status": null,
   "slots.onEvent": null,
+  "slots.offEvent": null,
   gui: "UI_SLOTS",
   net: "REST_INTERCEPT",
   styles: "STYLESHEETS",
@@ -418,6 +419,9 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       onEvent(handlerId, handler) {
         state.uiHandlers.set(handlerId, handler);
       },
+      offEvent(handlerId) {
+        state.uiHandlers.delete(handlerId);
+      },
     },
     gui: {
       ...decorate.raw,
@@ -479,6 +483,8 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         titleBar.buttons.clear();
         state.contextMenuItems = [];
         state.settingsSections = [];
+        state.modals.clear();
+        decorate.clear();
       },
     },
     net: {

@@ -1,6 +1,7 @@
 import { parseJsonOrNull } from "../json.ts";
 import type { HandlerId, NodeId, Snowflake, StyleProps, UiEvent, UiNode } from "../types.ts";
 import { allocateHandlerId, normalizeStyle, type VNode, type VNodeStyle } from "../ui.ts";
+import type { DrawnHandlers } from "./drawn-handlers.ts";
 
 export interface Decorator {
   refresh(id?: Snowflake | Snowflake[]): void;
@@ -37,11 +38,14 @@ export interface RawDecorate {
 interface DecorateHost {
   raw(): RawDecorate | undefined;
   onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
-  flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[] };
+  flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[]; handlers: Map<HandlerId, unknown> };
+  handlers(): DrawnHandlers;
+  running(): Set<Decorator>;
   logError(message: string): void;
 }
 
 const STATUS_DOT = "avatar-status-";
+const MAX_CLICKABLE_ROWS = 1100;
 
 export function createDecorate(host: DecorateHost): DecorateClient {
   const client: DecorateClient = {
@@ -56,11 +60,21 @@ export function createDecorate(host: DecorateHost): DecorateClient {
         };
       }
       const handlerId = allocateHandlerId();
-      const drawOne = (id: Snowflake): DrawnDecoration => {
+      let isStopped = false;
+      const running = host.running();
+      const listener = host.handlers().drawings();
+      const rows = host.handlers().drawings();
+      const keepHandlers = (drawn: Map<Snowflake, Iterable<HandlerId>>) => {
+        for (const [id, own] of drawn) rows.set(id, own);
+        const oldest = rows.dropOldest(MAX_CLICKABLE_ROWS);
+        if (oldest.length > 0) host.raw()?.refreshDecorations(handlerId, JSON.stringify(oldest));
+      };
+      const drawOne = (id: Snowflake, own: Map<Snowflake, Iterable<HandlerId>>): DrawnDecoration => {
         try {
           const drawing = draw(id);
           const { tree = null, style = null } = drawing && "tag" in drawing ? { tree: drawing } : (drawing ?? {});
-          const { root, nodes } = host.flatten(tree);
+          const { root, nodes, handlers } = host.flatten(tree);
+          own.set(id, handlers.keys());
           return {
             id,
             ...(root === null ? {} : { root, nodes }),
@@ -72,19 +86,32 @@ export function createDecorate(host: DecorateHost): DecorateClient {
         }
       };
       host.onEvent(handlerId, (event) => {
-        if (typeof event !== "object" || !("Submit" in event)) return;
-        const ids = parseJsonOrNull<Snowflake[]>(event.Submit);
-        if (!ids) return;
-        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+        if (isStopped || typeof event !== "object" || !("Submit" in event)) return;
+        const ids = [...new Set(parseJsonOrNull<Snowflake[]>(event.Submit) ?? [])];
+        if (ids.length === 0) return;
+        const own = new Map(ids.map((id): [Snowflake, Iterable<HandlerId>] => [id, []]));
+        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map((id) => drawOne(id, own))));
+        keepHandlers(own);
+        if (isStopped) rows.dropAll();
       });
+      host.handlers().bound(handlerId);
+      listener.set(prefix, [handlerId]);
       raw.addDecorator(prefix, handlerId, options?.beside);
-      return {
+      const decorator: Decorator = {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
           host.raw()?.refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw()?.removeDecorator(handlerId),
+        stop() {
+          isStopped = true;
+          running.delete(decorator);
+          host.raw()?.removeDecorator(handlerId);
+          rows.dropAll();
+          listener.dropAll();
+        },
       };
+      running.add(decorator);
+      return decorator;
     },
   };
   return client;

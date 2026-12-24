@@ -215,9 +215,13 @@ unsafe extern "C" fn gateway_dispatch_single_detour(
     json_len: usize,
 ) -> *mut u8 {
     let mut phase = DispatchPhase::BeforeOrig;
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        dispatch_single_inner(out_sret, state, lookup, json_ptr, json_len, &mut phase);
-    }));
+    sunrise_abi::ffi_guard!(
+        "gateway_dispatch_single_detour",
+        unsafe {
+            dispatch_single_inner(out_sret, state, lookup, json_ptr, json_len, &mut phase);
+        },
+        fallback => ()
+    );
 
     if read_phase(&phase) == DispatchPhase::BeforeOrig {
         let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
@@ -508,29 +512,35 @@ impl Drop for GatewayFallbackRegistryHook {
 unsafe extern "C" fn gateway_registry_builder_detour(
     slot_ptr_ptr: *mut *mut *mut HashbrownRawTable40,
 ) {
-    let orig_addr = ORIG_REGISTRY_BUILDER.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return;
-    }
-    let table_ptr = if !slot_ptr_ptr.is_null() {
-        let inner = unsafe { *slot_ptr_ptr };
-        if !inner.is_null() {
-            unsafe { *inner }
-        } else {
-            std::ptr::null_mut()
-        }
-    } else {
-        std::ptr::null_mut()
-    };
+    sunrise_abi::ffi_guard!(
+        "gateway_registry_builder_detour",
+        {
+            let orig_addr = ORIG_REGISTRY_BUILDER.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return;
+            }
+            let table_ptr = if !slot_ptr_ptr.is_null() {
+                let inner = unsafe { *slot_ptr_ptr };
+                if !inner.is_null() {
+                    unsafe { *inner }
+                } else {
+                    std::ptr::null_mut()
+                }
+            } else {
+                std::ptr::null_mut()
+            };
 
-    let orig: GwRegistryBuilderFn = unsafe { std::mem::transmute(orig_addr) };
-    unsafe { orig(slot_ptr_ptr) };
+            let orig: GwRegistryBuilderFn = unsafe { std::mem::transmute(orig_addr) };
+            unsafe { orig(slot_ptr_ptr) };
 
-    if !table_ptr.is_null() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            let _ = patch_gateway_hashbrown_table(&*table_ptr);
-        }));
-    }
+            if !table_ptr.is_null() {
+                unsafe {
+                    let _ = patch_gateway_hashbrown_table(&*table_ptr);
+                }
+            }
+        },
+        fallback => ()
+    )
 }
 
 pub unsafe fn dispatch_thunk_slot(
@@ -628,9 +638,13 @@ unsafe extern "C" fn gw_thunk<const SLOT: usize>(
     events_vec: *mut u8,
 ) -> *mut u8 {
     let mut phase = DispatchPhase::BeforeOrig;
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        dispatch_thunk_slot(SLOT, out_ret, state, payload, events_vec, &mut phase);
-    }));
+    sunrise_abi::ffi_guard!(
+        "gw_thunk",
+        unsafe {
+            dispatch_thunk_slot(SLOT, out_ret, state, payload, events_vec, &mut phase);
+        },
+        fallback => ()
+    );
     if read_phase(&phase) == DispatchPhase::BeforeOrig {
         let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
         if orig_addr != 0 {

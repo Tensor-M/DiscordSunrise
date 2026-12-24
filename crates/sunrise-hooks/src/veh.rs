@@ -210,37 +210,43 @@ unsafe fn write_active_hook_atomic(base: *mut u8, entry: &PrologueRangeEntry) {
 }
 
 unsafe extern "system" fn sunrise_veh_handler(info: *mut WinExceptionPointers) -> i32 {
-    if info.is_null() {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let rec = unsafe { (*info).exception_record };
-    let ctx = unsafe { (*info).context_record };
-    if rec.is_null() || ctx.is_null() {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let code = unsafe { (*rec).exception_code };
-    if !is_fatal_exception_code(code) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let rip = unsafe { (*ctx).rip };
-    let rsp = unsafe { (*ctx).rsp };
-    let return_addr = if rsp != 0 && (rsp & 0x7) == 0 {
-        unsafe { std::ptr::read_volatile(rsp as *const u64) }
-    } else {
-        0
-    };
-    let boot_ptr = BOOT_STATE_PTR.load(Ordering::Acquire);
-    let attributed = unsafe { attribute_fault_raw(boot_ptr, code, rip, return_addr) };
-    if attributed && TERMINATE_LOCAL_ON_SUNRISE_FAULT.load(Ordering::Acquire) {
-        unsafe {
-            windows::Win32::System::Threading::TerminateProcess(
-                windows::Win32::System::Threading::GetCurrentProcess(),
-                code,
-            )
-            .ok();
-        }
-    }
-    EXCEPTION_CONTINUE_SEARCH
+    sunrise_abi::ffi_guard!(
+        "sunrise_veh_handler",
+        {
+            if info.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let rec = unsafe { (*info).exception_record };
+            let ctx = unsafe { (*info).context_record };
+            if rec.is_null() || ctx.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let code = unsafe { (*rec).exception_code };
+            if !is_fatal_exception_code(code) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let rip = unsafe { (*ctx).rip };
+            let rsp = unsafe { (*ctx).rsp };
+            let return_addr = if rsp != 0 && (rsp & 0x7) == 0 {
+                unsafe { std::ptr::read_volatile(rsp as *const u64) }
+            } else {
+                0
+            };
+            let boot_ptr = BOOT_STATE_PTR.load(Ordering::Acquire);
+            let attributed = unsafe { attribute_fault_raw(boot_ptr, code, rip, return_addr) };
+            if attributed && TERMINATE_LOCAL_ON_SUNRISE_FAULT.load(Ordering::Acquire) {
+                unsafe {
+                    windows::Win32::System::Threading::TerminateProcess(
+                        windows::Win32::System::Threading::GetCurrentProcess(),
+                        code,
+                    )
+                    .ok();
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        },
+        fallback => EXCEPTION_CONTINUE_SEARCH
+    )
 }
 
 pub struct VehGuard {

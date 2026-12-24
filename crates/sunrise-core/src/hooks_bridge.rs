@@ -21,11 +21,8 @@ use sunrise_abi::{
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
     RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
     RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NATIVE_BADGE_A,
-    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
-    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
-    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
-    RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
+    RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
     GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
@@ -189,45 +186,87 @@ fn is_bg_focus_guard_active() -> bool {
 }
 
 unsafe extern "system" fn sunrise_bg_show_window(hwnd: *mut c_void, cmd: i32) -> i32 {
-    let eff_cmd = if is_bg_focus_guard_active() {
-        match cmd {
-            1 | 9 | 10 => 4,
-            3 | 5 => 8,
-            other => other,
+    sunrise_abi::ffi_guard!(
+        "sunrise_bg_show_window",
+        {
+            let eff_cmd = if is_bg_focus_guard_active() {
+                match cmd {
+                    1 | 9 | 10 => 4,
+                    3 | 5 => 8,
+                    other => other,
+                }
+            } else {
+                cmd
+            };
+            let orig = ORIG_SHOW_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnShowWindow = unsafe { std::mem::transmute(orig) };
+                return unsafe { f(hwnd, eff_cmd) };
+            }
+            0
+        },
+        fallback => {
+            let orig = ORIG_SHOW_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnShowWindow = unsafe { std::mem::transmute(orig) };
+                unsafe { f(hwnd, cmd) }
+            } else {
+                0
+            }
         }
-    } else {
-        cmd
-    };
-    let orig = ORIG_SHOW_WINDOW.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: FnShowWindow = unsafe { std::mem::transmute(orig) };
-        return unsafe { f(hwnd, eff_cmd) };
-    }
-    0
+    )
 }
 
 unsafe extern "system" fn sunrise_bg_set_foreground_window(hwnd: *mut c_void) -> i32 {
-    if is_bg_focus_guard_active() {
-        return 1;
-    }
-    let orig = ORIG_SET_FOREGROUND_WINDOW.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: FnSetForegroundWindow = unsafe { std::mem::transmute(orig) };
-        return unsafe { f(hwnd) };
-    }
-    1
+    sunrise_abi::ffi_guard!(
+        "sunrise_bg_set_foreground_window",
+        {
+            if is_bg_focus_guard_active() {
+                return 1;
+            }
+            let orig = ORIG_SET_FOREGROUND_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetForegroundWindow = unsafe { std::mem::transmute(orig) };
+                return unsafe { f(hwnd) };
+            }
+            1
+        },
+        fallback => {
+            let orig = ORIG_SET_FOREGROUND_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetForegroundWindow = unsafe { std::mem::transmute(orig) };
+                unsafe { f(hwnd) }
+            } else {
+                1
+            }
+        }
+    )
 }
 
 unsafe extern "system" fn sunrise_bg_set_active_window(hwnd: *mut c_void) -> *mut c_void {
-    if is_bg_focus_guard_active() {
-        return hwnd;
-    }
-    let orig = ORIG_SET_ACTIVE_WINDOW.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: FnSetActiveWindow = unsafe { std::mem::transmute(orig) };
-        return unsafe { f(hwnd) };
-    }
-    hwnd
+    sunrise_abi::ffi_guard!(
+        "sunrise_bg_set_active_window",
+        {
+            if is_bg_focus_guard_active() {
+                return hwnd;
+            }
+            let orig = ORIG_SET_ACTIVE_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetActiveWindow = unsafe { std::mem::transmute(orig) };
+                return unsafe { f(hwnd) };
+            }
+            hwnd
+        },
+        fallback => {
+            let orig = ORIG_SET_ACTIVE_WINDOW.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetActiveWindow = unsafe { std::mem::transmute(orig) };
+                unsafe { f(hwnd) }
+            } else {
+                hwnd
+            }
+        }
+    )
 }
 
 unsafe extern "system" fn sunrise_bg_set_window_pos(
@@ -239,17 +278,31 @@ unsafe extern "system" fn sunrise_bg_set_window_pos(
     cy: i32,
     flags: u32,
 ) -> i32 {
-    let eff_flags = if is_bg_focus_guard_active() {
-        flags | SWP_NOACTIVATE_FLAG
-    } else {
-        flags
-    };
-    let orig = ORIG_SET_WINDOW_POS.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let f: FnSetWindowPos = unsafe { std::mem::transmute(orig) };
-        return unsafe { f(hwnd, insert_after, x, y, cx, cy, eff_flags) };
-    }
-    1
+    sunrise_abi::ffi_guard!(
+        "sunrise_bg_set_window_pos",
+        {
+            let eff_flags = if is_bg_focus_guard_active() {
+                flags | SWP_NOACTIVATE_FLAG
+            } else {
+                flags
+            };
+            let orig = ORIG_SET_WINDOW_POS.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetWindowPos = unsafe { std::mem::transmute(orig) };
+                return unsafe { f(hwnd, insert_after, x, y, cx, cy, eff_flags) };
+            }
+            1
+        },
+        fallback => {
+            let orig = ORIG_SET_WINDOW_POS.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let f: FnSetWindowPos = unsafe { std::mem::transmute(orig) };
+                unsafe { f(hwnd, insert_after, x, y, cx, cy, flags) }
+            } else {
+                1
+            }
+        }
+    )
 }
 
 pub struct BootStateHandle {
@@ -2001,21 +2054,8 @@ fn resolve_native_settings_bindings(
     NativeSettingsBindings {
         us_content: resolve_fn(module_base, locators, RVA_US_CONTENT),
         us_frame: resolve_fn(module_base, locators, RVA_US_FRAME),
-        settings_page_title: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_TITLE),
-        settings_page_desc: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_DESC),
-        settings_row_build: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_BUILD),
         settings_row_wrap: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
-        settings_page_section: resolve_fn(module_base, locators, RVA_SETTINGS_PAGE_SECTION),
-        settings_section_append: resolve_fn(module_base, locators, RVA_SETTINGS_SECTION_APPEND),
-        native_badge_a: resolve_fn(module_base, locators, RVA_NATIVE_BADGE_A),
-        native_badge_b: resolve_fn(module_base, locators, RVA_NATIVE_BADGE_B),
-        settings_secondary_btn_a: resolve_fn(module_base, locators, RVA_SETTINGS_BTN_A),
-        settings_secondary_btn_b: resolve_fn(module_base, locators, RVA_SETTINGS_BTN_B),
         node_v_flex: resolve_fn(module_base, locators, RVA_NODE_V_FLEX),
-        node_h_flex: resolve_fn(module_base, locators, RVA_NODE_H_FLEX),
-        node_set_id: resolve_fn(module_base, locators, RVA_NODE_SET_ID),
-        node_push_any: resolve_fn(module_base, locators, RVA_NODE_PUSH_ANY),
-        tracking_alloc: resolve_fn(module_base, locators, RVA_TRACKING_ALLOC),
     }
 }
 

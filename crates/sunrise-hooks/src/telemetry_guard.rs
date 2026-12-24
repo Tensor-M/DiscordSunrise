@@ -240,9 +240,15 @@ unsafe extern "system" fn always_on_wer_block(
     out_of_process_callback_dll: PCWSTR,
     _context: *const c_void,
 ) -> HRESULT {
-    let target = unsafe { read_wide(out_of_process_callback_dll) };
-    record_telemetry_block("WerRegisterRuntimeExceptionModule", &target);
-    S_OK
+    sunrise_abi::ffi_guard!(
+        "always_on_wer_block",
+        {
+            let target = unsafe { read_wide(out_of_process_callback_dll) };
+            record_telemetry_block("WerRegisterRuntimeExceptionModule", &target);
+            S_OK
+        },
+        fallback => S_OK
+    )
 }
 
 pub unsafe extern "C" fn suppress_sentry_hook_minidump_stub(
@@ -251,8 +257,14 @@ pub unsafe extern "C" fn suppress_sentry_hook_minidump_stub(
     _a3: usize,
     _a4: usize,
 ) -> u8 {
-    record_telemetry_block("sentry_hook_minidump", "consent_disabled");
-    2
+    sunrise_abi::ffi_guard!(
+        "suppress_sentry_hook_minidump_stub",
+        {
+            record_telemetry_block("sentry_hook_minidump", "consent_disabled");
+            2
+        },
+        fallback => 2
+    )
 }
 
 pub unsafe extern "C" fn suppress_live_minidump_stub(
@@ -260,13 +272,26 @@ pub unsafe extern "C" fn suppress_live_minidump_stub(
     _ptr: *const u8,
     _len: usize,
 ) -> *mut u8 {
-    record_telemetry_block("live_minidump_writer", "suppressed");
-    if !out_sret.is_null() {
-        unsafe {
-            *(out_sret as *mut u64) = u64::MAX;
+    sunrise_abi::ffi_guard!(
+        "suppress_live_minidump_stub",
+        {
+            record_telemetry_block("live_minidump_writer", "suppressed");
+            if !out_sret.is_null() {
+                unsafe {
+                    *(out_sret as *mut u64) = u64::MAX;
+                }
+            }
+            out_sret
+        },
+        fallback => {
+            if !out_sret.is_null() {
+                unsafe {
+                    *(out_sret as *mut u64) = u64::MAX;
+                }
+            }
+            out_sret
         }
-    }
-    out_sret
+    )
 }
 
 pub struct TelemetryGuard {

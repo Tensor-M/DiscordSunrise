@@ -110,10 +110,8 @@ unsafe fn read_and_go_on(
         }));
     }
     let orig: FnLogin = unsafe { std::mem::transmute(orig) };
-    let was_read = WAS_READ.replace(true);
-    let result = unsafe { orig(out, state, json as *const u8, json_len, parsed) };
-    WAS_READ.set(was_read);
-    result
+    let _was_read_guard = sunrise_abi::ThreadLocalFlagGuard::set(&WAS_READ, true);
+    unsafe { orig(out, state, json as *const u8, json_len, parsed) }
 }
 
 pub unsafe extern "C" fn sunrise_ready_detour(
@@ -123,7 +121,26 @@ pub unsafe extern "C" fn sunrise_ready_detour(
     json_len: usize,
     parsed: *mut c_void,
 ) -> *mut c_void {
-    unsafe { read_and_go_on(READY, &ORIG_READY, [out, state, json as *mut c_void, parsed], json_len) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_ready_detour",
+        unsafe {
+            read_and_go_on(
+                READY,
+                &ORIG_READY,
+                [out, state, json as *mut c_void, parsed],
+                json_len,
+            )
+        },
+        fallback => {
+            let orig = ORIG_READY.load(Ordering::Acquire);
+            if orig.is_null() {
+                out
+            } else {
+                let orig: FnLogin = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(out, state, json, json_len, parsed) }
+            }
+        }
+    )
 }
 
 pub unsafe extern "C" fn sunrise_ready_supplemental_detour(
@@ -133,6 +150,20 @@ pub unsafe extern "C" fn sunrise_ready_supplemental_detour(
     json_len: usize,
     parsed: *mut c_void,
 ) -> *mut c_void {
-    let args = [out, state, json as *mut c_void, parsed];
-    unsafe { read_and_go_on(READY_SUPPLEMENTAL, &ORIG_READY_SUPPLEMENTAL, args, json_len) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_ready_supplemental_detour",
+        {
+            let args = [out, state, json as *mut c_void, parsed];
+            unsafe { read_and_go_on(READY_SUPPLEMENTAL, &ORIG_READY_SUPPLEMENTAL, args, json_len) }
+        },
+        fallback => {
+            let orig = ORIG_READY_SUPPLEMENTAL.load(Ordering::Acquire);
+            if orig.is_null() {
+                out
+            } else {
+                let orig: FnLogin = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(out, state, json, json_len, parsed) }
+            }
+        }
+    )
 }

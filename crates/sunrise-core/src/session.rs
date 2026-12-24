@@ -1204,6 +1204,17 @@ impl SunriseCoreSession {
         let host = self.runtime.wasm_host();
         let mut info = host.describe_wasm_plugin(&bytes)?;
         validate_plugin_id(&info.id)?;
+        let is_taken = self
+            .plugin_sources
+            .read()
+            .get(&info.id)
+            .is_some_and(|source| !source.is_wasm);
+        if is_taken {
+            return Err(CoreError::Runtime(RuntimeError::Wasm(format!(
+                "there already is a plugin with the id {:?}",
+                info.id
+            ))));
+        }
         if info.name.trim().is_empty() {
             info.name.clone_from(&info.id);
         }

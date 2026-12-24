@@ -1,4 +1,5 @@
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
@@ -229,14 +230,20 @@ pub unsafe extern "C" fn sunrise_set_user_setting_detour(
     error: *mut c_void,
     make_error: *mut c_void,
 ) -> *mut c_void {
-    let orig = ORIG_SET_USER_SETTING.load(Ordering::Acquire);
-    if orig.is_null() {
-        return out;
-    }
-    let orig: FnSetUserSetting = unsafe { std::mem::transmute(orig) };
-    let returned = unsafe { orig(out, client, change, error, make_error) };
-    refresh_shows_activity();
-    returned
+    sunrise_abi::ffi_guard!(
+        "sunrise_set_user_setting_detour",
+        {
+        let orig = ORIG_SET_USER_SETTING.load(Ordering::Acquire);
+        if orig.is_null() {
+            return out;
+        }
+        let orig: FnSetUserSetting = unsafe { std::mem::transmute(orig) };
+        let returned = unsafe { orig(out, client, change, error, make_error) };
+        refresh_shows_activity();
+        returned
+    },
+        fallback => out,
+    )
 }
 
 pub fn apply_user_settings_hook_target() -> *const c_void {
@@ -257,17 +264,25 @@ pub unsafe extern "C" fn sunrise_apply_user_settings_detour(
     flag: usize,
     checks_version: usize,
 ) -> *mut c_void {
-    let orig = ORIG_APPLY_USER_SETTINGS.load(Ordering::Acquire);
-    if orig.is_null() {
-        return std::ptr::null_mut();
-    }
-    let orig: FnApplyUserSettings = unsafe { std::mem::transmute(orig) };
-    let returned =
-        unsafe { orig(data, kind, text, len, is_partial, events, flag, checks_version) };
-    if kind == PRELOADED_SETTINGS {
-        refresh_shows_activity();
-    }
-    returned
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_apply_user_settings_detour",
+        {
+            let orig = ORIG_APPLY_USER_SETTINGS.load(Ordering::Acquire);
+            if orig.is_null() {
+                return std::ptr::null_mut();
+            }
+            let orig: FnApplyUserSettings = unsafe { std::mem::transmute(orig) };
+            let returned =
+                unsafe { orig(data, kind, text, len, is_partial, events, flag, checks_version) };
+        done.set(Some(returned));
+            if kind == PRELOADED_SETTINGS {
+                refresh_shows_activity();
+            }
+            returned
+        },
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
+    )
 }
 
 #[cfg(test)]

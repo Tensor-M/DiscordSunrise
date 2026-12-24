@@ -1,4 +1,5 @@
 import type { HandlerId, TitleBarButtonSpec, UiEvent } from "../types.ts";
+import type { Drawings } from "./drawn-handlers.ts";
 
 export interface TitleBarButtonOptions {
   id: string;
@@ -26,11 +27,11 @@ interface TitleBarTools {
   pluginId(): string;
   bindClick(onClick?: TitleBarButtonOptions["onClick"]): HandlerId;
   setIcon(icon: string | number | null | undefined, isActiveIcon: boolean, button: TitleBarButtonSpec): void;
+  mounted(): Map<string, TitleBarButtonSpec>;
+  drawn(): Drawings;
 }
 
 export function createTitleBar(raw: () => RawTitleBar | undefined, tools: TitleBarTools): TitleBarClient {
-  const mounted = new Map<string, TitleBarButtonSpec>();
-
   const apply = (button: TitleBarButtonSpec, opts: Partial<TitleBarButtonOptions>) => {
     if (opts.tooltip !== undefined) button.tooltip = opts.tooltip;
     if (opts.active !== undefined) button.active = opts.active;
@@ -41,13 +42,15 @@ export function createTitleBar(raw: () => RawTitleBar | undefined, tools: TitleB
     }
     tools.setIcon(opts.icon, false, button);
     tools.setIcon(opts.activeIcon, true, button);
-    mounted.set(button.button_id, button);
+    tools.mounted().set(button.button_id, button);
     raw()?.addTitleBarButton(JSON.stringify(button));
+    tools.drawn().set(button.button_id, [button.handler_id, button.outside_handler_id]);
   };
 
   const unmount = (buttonId: string) => {
-    mounted.delete(buttonId);
+    tools.mounted().delete(buttonId);
     raw()?.removeTitleBarButton(buttonId);
+    tools.drawn().drop(buttonId);
   };
 
   return {
@@ -69,7 +72,7 @@ export function createTitleBar(raw: () => RawTitleBar | undefined, tools: TitleB
       return () => unmount(opts.id);
     },
     updateTitleBarButton(opts) {
-      const button = mounted.get(opts.id);
+      const button = tools.mounted().get(opts.id);
       if (button) apply({ ...button }, opts);
     },
     unmountTitleBarButton: unmount,

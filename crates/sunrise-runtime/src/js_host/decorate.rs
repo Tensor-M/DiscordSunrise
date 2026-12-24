@@ -88,11 +88,15 @@ pub(super) fn add_to<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, handler_id: HandlerId, drawn: String| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.setDecorations")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 let set = || -> Result<(), RuntimeError> {
                     let drawn: Vec<Drawn> = serde_json::from_str(&drawn)?;
                     let drawn = drawn
                         .into_iter()
-                        .map(|drawn| {
+                        .map(|mut drawn| {
+                            crate::permissions::sanitize_ui_nodes(&mut drawn.nodes, &st.plugin_id);
                             Ok(Decoration {
                                 id: parse_id(&drawn.id)?,
                                 root: drawn.root,
@@ -116,6 +120,9 @@ pub(super) fn add_to<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, handler_id: HandlerId, ids: Option<String>| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.refreshDecorations")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
                     return Ok(());
                 }
@@ -140,6 +147,9 @@ pub(super) fn add_to<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, handler_id: HandlerId| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.removeDecorator")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
                     let mut pending = st.pending.lock();
                     pending.decorators.0.retain(|added| added.handler_id != handler_id);

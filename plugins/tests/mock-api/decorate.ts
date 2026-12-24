@@ -1,32 +1,46 @@
 import type { DrawnDecoration, RawDecorate, StyleProps, UiNode } from "@sunrise/sdk";
 
+const MAX_ROWS = 1024;
+const KEPT_ROWS = 768;
+
 export function createMockDecorate(send: (handlerId: number, eventJson: string) => void) {
-  const decorators = new Map<number, { prefix: string; beside?: string; drawn: Map<string, DrawnDecoration> }>();
+  type Rows = Map<string, DrawnDecoration | null>;
+  const decorators = new Map<number, { prefix: string; beside?: string; rows: Rows }>();
   const ask = (handlerId: number, ids: string[]) => {
     if (ids.length > 0) send(handlerId, JSON.stringify({ Submit: JSON.stringify(ids) }));
   };
   const state = { canReplaceStatusDots: true };
   const raw: RawDecorate = {
     canReplaceStatusDots: () => state.canReplaceStatusDots,
-    addDecorator: (prefix, handlerId, beside) => void decorators.set(handlerId, { prefix, beside, drawn: new Map() }),
+    addDecorator: (prefix, handlerId, beside) => void decorators.set(handlerId, { prefix, beside, rows: new Map() }),
     setDecorations(handlerId, drawnJson) {
       for (const drawing of JSON.parse(drawnJson) as DrawnDecoration[]) {
-        decorators.get(handlerId)?.drawn.set(drawing.id, drawing);
+        const rows = decorators.get(handlerId)?.rows;
+        if (rows?.has(drawing.id)) rows.set(drawing.id, drawing);
       }
     },
     refreshDecorations(handlerId, idsJson) {
-      const known = [...(decorators.get(handlerId)?.drawn.keys() ?? [])];
+      const known = [...(decorators.get(handlerId)?.rows.keys() ?? [])];
       const ids: string[] = idsJson === undefined ? known : JSON.parse(idsJson);
       ask(handlerId, ids.filter((id) => known.includes(id)));
     },
     removeDecorator: (handlerId) => void decorators.delete(handlerId),
   };
+  const see = (rows: Rows, id: string) => {
+    const row = rows.get(id);
+    if (row === undefined && rows.size >= MAX_ROWS) {
+      for (const old of [...rows.keys()].slice(0, rows.size - KEPT_ROWS)) rows.delete(old);
+    }
+    rows.delete(id);
+    rows.set(id, row ?? null);
+    return row !== undefined;
+  };
   const drawings = (name: string): DrawnDecoration[] =>
-    [...decorators].flatMap(([handlerId, { prefix, drawn }]) => {
+    [...decorators].flatMap(([handlerId, { prefix, rows }]) => {
       if (!name.startsWith(prefix)) return [];
       const id = name.slice(prefix.length).split("-").at(-1)!;
-      if (!drawn.has(id)) ask(handlerId, [id]);
-      return drawn.get(id) ?? [];
+      if (!see(rows, id)) ask(handlerId, [id]);
+      return rows.get(id) ?? [];
     });
   return {
     raw,
@@ -36,6 +50,13 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     },
     placesOf(prefix: string) {
       return [...decorators.values()].flatMap((it) => (it.prefix === prefix ? [it.beside ?? "end"] : []));
+    },
+    clear: () => decorators.clear(),
+    get shownNodes(): UiNode[] {
+      return [...decorators.values()].flatMap(({ rows }) => [...rows.values()].flatMap((row) => row?.nodes ?? []));
+    },
+    get listeners() {
+      return [...decorators.keys()];
     },
     show(name: string): UiNode[][] {
       return drawings(name).flatMap(({ root, nodes }) => (root == null ? [] : [nodes ?? []]));
