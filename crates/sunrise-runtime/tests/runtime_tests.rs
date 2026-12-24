@@ -4994,3 +4994,175 @@ fn wasm_host_rejects_mismatched_core_plugin_id_and_invalid_broker_ids() {
     }
     assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
 }
+
+const LATE_COMMANDS: &str = r#"
+    const add = (name, reply, more = () => {}) => ctx.commands.register(
+        JSON.stringify({ plugin_id: "", name, description: name, options: [] }),
+        (raw) => {
+            more();
+            return JSON.stringify({ ok: true, reply_text: `${reply} in ${JSON.parse(raw).channel_id}`, send_content: null });
+        },
+    );
+"#;
+
+fn late_command_plugin(setup: &str) -> String {
+    format!("globalThis.__sunrise_register({{ start(ctx) {{ {LATE_COMMANDS} {setup} }} }});")
+}
+
+fn reply(runtime: &SunriseRuntime, input: &str) -> Option<String> {
+    let result = runtime.execute_command(input, Some(7), None).expect(input)?;
+    result.reply_text
+}
+
+fn command_names(runtime: &SunriseRuntime) -> Vec<String> {
+    runtime.list_commands().into_iter().map(|command| command.name).collect()
+}
+
+#[test]
+fn commands_registered_after_start_run() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = late_command_plugin(
+        r#"
+        add("first", "first");
+        ctx.slots.onEvent(1, () => add("Second", "second", () => add("third", "third")));
+        "#,
+    );
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("late", false, perms), &source, "index.js").unwrap();
+    assert_eq!(command_names(&runtime), ["first"]);
+    assert!(runtime.find_command("/second").is_none());
+
+    runtime.dispatch_ui_event("late", 1, UiEvent::Click).unwrap();
+    assert_eq!(command_names(&runtime), ["first", "second"]);
+    assert!(runtime.find_command("/second").is_some());
+    assert_eq!(reply(&runtime, "/first").as_deref(), Some("first in 7"));
+    assert_eq!(reply(&runtime, "/second").as_deref(), Some("second in 7"));
+
+    assert_eq!(command_names(&runtime), ["first", "second", "third"]);
+    assert_eq!(reply(&runtime, "/third").as_deref(), Some("third in 7"));
+    assert_eq!(bridge.commands.lock().len(), 3);
+
+    runtime.unload_plugin("late").unwrap();
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+    assert_eq!(reply(&runtime, "/second"), None);
+}
+
+#[test]
+fn commands_can_be_replaced_after_start() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = late_command_plugin(
+        r#"
+        add("one", "old one");
+        add("two", "old two");
+        ctx.slots.onEvent(1, () => {
+            ctx.commands.unregisterAll();
+            add("one", "new one");
+        });
+        ctx.slots.onEvent(2, () => ctx.commands.unregisterAll());
+        ctx.slots.onEvent(3, () => add("two words", "never"));
+        "#,
+    );
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("late", false, perms), &source, "index.js").unwrap();
+    let click = |handler| runtime.dispatch_ui_event("late", handler, UiEvent::Click);
+
+    click(1).unwrap();
+    assert_eq!(command_names(&runtime), ["one"]);
+    assert_eq!(reply(&runtime, "/one").as_deref(), Some("new one in 7"));
+    assert_eq!(reply(&runtime, "/two"), None);
+
+    click(2).unwrap();
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+
+    assert!(click(3).is_err());
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+
+    click(1).unwrap();
+    assert_eq!(reply(&runtime, "/one").as_deref(), Some("new one in 7"));
+}
+
+#[test]
+fn a_refused_late_command_leaves_the_old_one_alone() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = late_command_plugin(
+        r#"
+        add("one", "old one");
+        ctx.slots.onEvent(1, () => {
+            const choices = Array.from({ length: 26 }, (_, i) => ({ name: `${i}`, value: `${i}` }));
+            const option = { name: "pick", description: "Pick", option_type: "String", required: true, choices };
+            const command = { plugin_id: "", name: "one", description: "Too many choices", options: [option] };
+            ctx.commands.register(JSON.stringify(command), () => { throw new Error("never"); });
+        });
+        "#,
+    );
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("late", false, perms), &source, "index.js").unwrap();
+    let error = runtime.dispatch_ui_event("late", 1, UiEvent::Click).unwrap_err();
+    assert!(error.to_string().contains("choices"), "{error}");
+    assert_eq!(reply(&runtime, "/one").as_deref(), Some("old one in 7"));
+    assert_eq!(bridge.commands.lock().len(), 1);
+    assert_eq!(runtime.list_commands()[0].description, "one");
+}
+
+#[test]
+fn late_commands_go_with_the_plugin_that_registered_them() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let version = |text: &str| {
+        late_command_plugin(&format!(
+            r#"
+            ctx.slots.onEvent(1, () => add("which", "{text}"));
+            return () => add("goodbye", "{text}");
+            "#
+        ))
+    };
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+    runtime.load_js_plugin(manifest("late", false, perms), &version("v1"), "index.js").unwrap();
+    runtime.load_js_plugin(manifest("other", false, perms), &late_command_plugin(r#"add("other", "other")"#), "index.js").unwrap();
+    runtime.dispatch_ui_event("late", 1, UiEvent::Click).unwrap();
+    assert_eq!(reply(&runtime, "/which").as_deref(), Some("v1 in 7"));
+
+    runtime.reload_js_plugin("late", &version("v2"), "index.js").unwrap();
+    assert_eq!(command_names(&runtime), ["other"]);
+    runtime.dispatch_ui_event("late", 1, UiEvent::Click).unwrap();
+    assert_eq!(reply(&runtime, "/which").as_deref(), Some("v2 in 7"));
+
+    runtime.unload_plugin("late").unwrap();
+    assert_eq!(command_names(&runtime), ["other"]);
+    assert_eq!(bridge.commands.lock().len(), 1);
+    assert_eq!(reply(&runtime, "/other").as_deref(), Some("other in 7"));
+}
+
+#[test]
+fn late_commands_need_the_permission() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = late_command_plugin(r#"ctx.slots.onEvent(1, () => add("nope", "nope"));"#);
+    let without = manifest("late", false, PluginPermission::UI_SLOTS);
+    runtime.load_js_plugin(without, &source, "index.js").unwrap();
+    assert!(runtime.dispatch_ui_event("late", 1, UiEvent::Click).is_err());
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+}
+
+#[test]
+fn nothing_is_left_of_a_plugin_whose_command_is_refused() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let good = late_command_plugin(r#"add("one", "one");"#);
+    let bad = late_command_plugin(r#"add("two", "two"); add("not valid", "never");"#);
+    let plugin = || manifest("late", false, PluginPermission::COMMANDS);
+
+    assert!(runtime.load_js_plugin(plugin(), &bad, "index.js").is_err());
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+
+    runtime.load_js_plugin(plugin(), &good, "index.js").unwrap();
+    assert_eq!(reply(&runtime, "/one").as_deref(), Some("one in 7"));
+    assert!(runtime.reload_js_plugin("late", &bad, "index.js").is_err());
+    assert!(command_names(&runtime).is_empty());
+    assert!(bridge.commands.lock().is_empty());
+
+    runtime.load_js_plugin(plugin(), &good, "index.js").unwrap();
+    assert_eq!(reply(&runtime, "/one").as_deref(), Some("one in 7"));
+}

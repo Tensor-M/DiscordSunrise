@@ -21,7 +21,7 @@ use rquickjs::{
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::ui::{
@@ -198,6 +198,7 @@ struct PluginHostState {
     timers: timers::PluginTimers,
     promises: Arc<promises::PluginPromises>,
     outgoing: outgoing::MessageListeners,
+    plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
 }
 
 impl PluginHostState {
@@ -213,6 +214,7 @@ impl PluginHostState {
         timers: timers::PluginTimers,
         promises: Arc<promises::PluginPromises>,
         outgoing: outgoing::MessageListeners,
+        plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -232,6 +234,7 @@ impl PluginHostState {
             timers,
             promises,
             outgoing,
+            plugin_ref_slot,
         }
     }
 
@@ -269,7 +272,28 @@ impl PluginHostState {
             .collect()
     }
 
-    fn commit_pending(&self, command_invoker: &Arc<Mutex<Option<JsPluginRef>>>) -> Result<(), RuntimeError> {
+    fn register_command(&self, cmd: CommandDef) -> Result<(), RuntimeError> {
+        let plugin_id = self.plugin_id.clone();
+        let unloaded = move || RuntimeError::Plugin {
+            plugin_id: plugin_id.clone(),
+            message: "plugin unloaded".to_owned(),
+        };
+        let slot = self.plugin_ref_slot.upgrade().ok_or_else(&unloaded)?;
+        let plugin_ref = slot.lock();
+        if plugin_ref.is_none() {
+            return Err(unloaded());
+        }
+        let slot = self.plugin_ref_slot.clone();
+        let handler = Arc::new(move |inv: &CommandInvocation| -> Result<CommandResult, RuntimeError> {
+            let plugin_ref = slot.upgrade().and_then(|slot| slot.lock().clone());
+            plugin_ref.ok_or_else(&unloaded)?.call_command(inv)
+        });
+        self.commands.register(cmd.clone(), handler)?;
+        self.bridge.register_command(cmd)?;
+        Ok(())
+    }
+
+    fn commit_pending(&self) -> Result<(), RuntimeError> {
         let mutations = std::mem::take(&mut *self.pending.lock());
         if mutations.clear_commands {
             self.commands.unregister_plugin(&self.plugin_id);
@@ -309,20 +333,7 @@ impl PluginHostState {
             let _ = self.bridge.set_stylesheet_enabled(&style_id, enabled);
         }
         for cmd in mutations.commands {
-            let invoker = command_invoker.clone();
-            let plugin_id = self.plugin_id.clone();
-            let handler = Arc::new(move |inv: &CommandInvocation| -> Result<CommandResult, RuntimeError> {
-                let guard = invoker.lock();
-                let Some(plugin_ref) = guard.as_ref() else {
-                    return Err(RuntimeError::Plugin {
-                        plugin_id: plugin_id.clone(),
-                        message: "plugin unloaded".to_owned(),
-                    });
-                };
-                plugin_ref.call_command(inv)
-            });
-            self.commands.register(cmd.clone(), handler)?;
-            self.bridge.register_command(cmd)?;
+            self.register_command(cmd)?;
         }
         for kb in mutations.keybinds {
             self.bridge.register_keybind(kb)?;
@@ -564,9 +575,9 @@ impl LoadedJsPlugin {
 
     fn retire(self) {
         self.invoke_stop();
+        *self.plugin_ref_slot.lock() = None;
         self.host_state.outgoing.clear();
         self.host_state.cleanup_bridge_registrations();
-        *self.plugin_ref_slot.lock() = None;
     }
 
     fn as_ref_handle(&self) -> JsPluginRef {
@@ -747,7 +758,10 @@ export const jsxDEV = jsx;
         let handle = loaded.as_ref_handle();
         *loaded.plugin_ref_slot.lock() = Some(handle);
         loaded.host_state.promote();
-        loaded.host_state.commit_pending(&loaded.plugin_ref_slot)?;
+        if let Err(err) = loaded.host_state.commit_pending() {
+            loaded.retire();
+            return Err(err);
+        }
         self.plugins.lock().insert(manifest.id.clone(), loaded);
         self.ring_timer_alarm();
         Ok(())
@@ -788,8 +802,8 @@ export const jsxDEV = jsx;
         let handle = staging.as_ref_handle();
         *staging.plugin_ref_slot.lock() = Some(handle);
         staging.host_state.promote();
-        if let Err(err) = staging.host_state.commit_pending(&staging.plugin_ref_slot) {
-            staging.last_error = Some(err.to_string());
+        if let Err(err) = staging.host_state.commit_pending() {
+            staging.retire();
             return Err(err);
         }
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
@@ -1269,6 +1283,7 @@ export const jsxDEV = jsx;
             (Some(rt), ctx, wd, mem_limit)
         };
 
+        let plugin_ref_slot = Arc::new(Mutex::new(None));
         let host_state = Arc::new(PluginHostState::new(
             manifest.id.clone(),
             broker.clone(),
@@ -1281,6 +1296,7 @@ export const jsxDEV = jsx;
             timers::PluginTimers::new(self.timer_alarm.clone()),
             promises::PluginPromises::new(self.timer_alarm.clone()),
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
+            Arc::downgrade(&plugin_ref_slot),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -1368,7 +1384,7 @@ export const jsxDEV = jsx;
             host_state,
             memory_limit,
             timeout_ms: self.config.watchdog_timeout_ms,
-            plugin_ref_slot: Arc::new(Mutex::new(None)),
+            plugin_ref_slot,
             has_gateway_hook,
             has_rest_request_hook,
             has_rest_response_hook,
@@ -2815,15 +2831,12 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     cmd.plugin_id = st.plugin_id.clone();
                     let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
                     let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
-                    map.set(key, cb)?;
                     if st.is_staging() {
                         st.pending.lock().commands.push(cmd);
-                        Ok(())
                     } else {
-                        st.bridge
-                            .register_command(cmd)
-                            .map_err(|e| throw_js(&ctx, e.into()))
+                        st.register_command(cmd).map_err(|e| throw_js(&ctx, e))?;
                     }
+                    map.set(key, cb)
                 },
             )
             .map_err(make_err)?,
@@ -3897,5 +3910,44 @@ mod dispatch_tests {
         assert_eq!(resp_out.body, "body:a:b");
         // 2 JS calls, 3 serializations (1 for req_json + 1 for initial resp + 1 after A mutated resp).
         assert_eq!(dispatch_metrics::snapshot(), (2, 3, 0));
+    }
+
+    #[test]
+    fn late_commands_do_not_keep_a_plugin_alive() {
+        let host = make_host();
+        let source = r#"globalThis.__sunrise_register({
+            start(ctx) {
+                const add = (name) => ctx.commands.register(
+                    JSON.stringify({ plugin_id: "", name, description: name, options: [] }),
+                    () => JSON.stringify({ ok: true, reply_text: name, send_content: null }),
+                );
+                add("early");
+                ctx.slots.onEvent(1, () => add("late"));
+            },
+        });"#;
+        let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+        let manifest = make_manifest("late", perms);
+        let broker = PermissionBroker::from_manifest(&manifest);
+        host.load_plugin(manifest, broker, source, "index.js").expect("load");
+        host.dispatch_ui_event("late", 1, &UiEvent::Click).expect("click");
+        let context = Arc::downgrade(&host.plugins.lock()["late"].context);
+        let state = Arc::downgrade(&host.plugins.lock()["late"].host_state);
+        let result = host.commands.parse_and_dispatch("/late", None, None).expect("run").expect("known");
+        assert_eq!(result.reply_text.as_deref(), Some("late"));
+
+        let old_state = state.upgrade().expect("loaded");
+        host.unload_plugin("late").expect("unload");
+        assert!(host.commands.list().is_empty());
+        let late = CommandDef {
+            plugin_id: "late".to_owned(),
+            name: "zombie".to_owned(),
+            description: String::new(),
+            options: Vec::new(),
+        };
+        assert!(old_state.register_command(late).is_err());
+        assert!(host.commands.list().is_empty());
+        drop(old_state);
+        assert!(context.upgrade().is_none(), "the context is still there");
+        assert!(state.upgrade().is_none(), "the state is still there");
     }
 }
