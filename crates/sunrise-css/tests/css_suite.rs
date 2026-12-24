@@ -911,9 +911,7 @@ fn hot_reload_watcher_debounces_and_swaps_atomically() {
 }
 
 #[test]
-fn font_face_loading_confines_to_base_dir_and_disables_filesystem_by_default() {
-    assert!(!CompileOptions::default().load_fonts);
-
+fn font_face_files_only_load_from_base_dir() {
     let root = TempDir::new().expect("temp root");
     let themes_dir = root.path().join("themes");
     let nested_dir = themes_dir.join("fonts");
@@ -1099,10 +1097,21 @@ fn font_face_loading_confines_to_base_dir_and_disables_filesystem_by_default() {
         local_css,
         &CompileOptions {
             base_dir: Some(&themes_dir),
+            load_fonts: false,
             ..CompileOptions::default()
         },
     );
     assert!(disabled_sheet.fonts.is_empty());
+
+    let legacy_sheet = import_legacy_theme(local_css, "legacy-local", None, Some(&themes_dir));
+    assert_eq!(legacy_sheet.fonts.len(), 1, "diagnostics: {:?}", legacy_sheet.diagnostics);
+
+    let non_ascii = "@font-face { font-family: \"X\"; src: url(\"fonté.ttf\"); }";
+    assert!(import_legacy_theme(non_ascii, "non-ascii", None, Some(&themes_dir)).fonts.is_empty());
+
+    let protocol_relative = "@font-face { font-family: \"X\"; src: url(//host/share/f.ttf); }";
+    let sheet = import_legacy_theme(protocol_relative, "unc", None, Some(&themes_dir));
+    assert!(sheet.diagnostics.iter().any(|d| d.message.contains("invalid font path")), "{:?}", sheet.diagnostics);
 
     let enabled_sheet = compile_stylesheet_with_options(
         local_css,

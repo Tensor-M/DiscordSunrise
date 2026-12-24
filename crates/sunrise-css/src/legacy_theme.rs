@@ -198,7 +198,7 @@ pub fn import_legacy_theme(
             base_dir,
             initial_vars: Some(&raw_vars),
             parse_options: ParseOptions::default(),
-            load_fonts: false,
+            load_fonts: true,
             metadata: Some(metadata),
         },
     );

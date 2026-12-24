@@ -264,7 +264,7 @@ fn compile_sources(sources: &[WatchSource]) -> Result<(CompiledStylesheet, u64),
                     base_dir,
                     initial_vars: None,
                     parse_options: ParseOptions::default(),
-                    load_fonts: false,
+                    load_fonts: true,
                     metadata: None,
                 },
             )

@@ -114,9 +114,10 @@ pub fn decode_font_spec(
     })
 }
 
-pub(crate) fn is_data_uri(src: &str) -> bool {
-    let trimmed = src.trim();
-    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:")
+fn is_data_uri(src: &str) -> bool {
+    src.trim()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
 fn has_windows_drive_prefix(s: &str) -> bool {
