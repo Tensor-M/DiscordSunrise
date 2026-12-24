@@ -123,14 +123,28 @@ pub fn should_skip_sandbox_file(file_name: &str) -> bool {
         .any(|blocked| lower == blocked.to_ascii_lowercase())
 }
 
+fn is_path_inside_or_canonical(
+    candidate: &Path,
+    canon_candidate: Option<&Path>,
+    root: &Path,
+    canon_root: Option<&Path>,
+) -> bool {
+    is_path_inside(candidate, root)
+        || canon_root.is_some_and(|cr| is_path_inside(candidate, cr))
+        || canon_candidate.is_some_and(|cc| {
+            is_path_inside(cc, root) || canon_root.is_some_and(|cr| is_path_inside(cc, cr))
+        })
+}
+
 pub fn validate_sandbox_exe_target(
     exe_path: &Path,
     forbidden_roots: &[PathBuf],
 ) -> Result<(), LauncherError> {
-    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let canon_exe = fs::canonicalize(exe_path).ok();
     for root in forbidden_roots {
-        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        if is_path_inside(exe_path, root) || is_path_inside(&canonical, &canon_root) {
+        let canon_root = fs::canonicalize(root).ok();
+        if is_path_inside_or_canonical(exe_path, canon_exe.as_deref(), root, canon_root.as_deref())
+        {
             return Err(LauncherError::UnsafeTarget(format!(
                 "refusing to launch inside live Discord directory: {}",
                 exe_path.display()
@@ -192,7 +206,7 @@ pub fn validate_sandbox_launch_contract(
         }
     }
 
-    let canon_root = fs::canonicalize(sandbox_root).unwrap_or_else(|_| sandbox_root.to_path_buf());
+    let canon_root = fs::canonicalize(sandbox_root).ok();
     for key in REQUIRED_DIR_ENV_KEYS {
         let Some(val) = env.get(*key) else {
             return Err(LauncherError::SandboxViolation(format!(
@@ -200,14 +214,31 @@ pub fn validate_sandbox_launch_contract(
             )));
         };
         let p = Path::new(val);
-        let canon_p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if !is_path_inside(p, sandbox_root) && !is_path_inside(&canon_p, &canon_root) {
+        if !is_path_inside(p, sandbox_root) {
             return Err(LauncherError::SandboxViolation(format!(
                 "env {key} points outside sandbox root: {val}"
             )));
         }
+        let canon_p = fs::canonicalize(p).ok();
+        if let Some(ref cp) = canon_p {
+            let inside_canon = canon_root
+                .as_deref()
+                .map(|cr| is_path_inside(cp, cr))
+                .unwrap_or_else(|| is_path_inside(cp, sandbox_root));
+            if !inside_canon {
+                return Err(LauncherError::SandboxViolation(format!(
+                    "env {key} points outside sandbox root: {val}"
+                )));
+            }
+        }
         for root in forbidden_roots {
-            if is_path_inside(p, root) {
+            let canon_forbidden = fs::canonicalize(root).ok();
+            if is_path_inside_or_canonical(
+                p,
+                canon_p.as_deref(),
+                root,
+                canon_forbidden.as_deref(),
+            ) {
                 return Err(LauncherError::UnsafeTarget(format!(
                     "env {key} points into live Discord directory: {val}"
                 )));
@@ -334,8 +365,15 @@ fn copy_tree(
 
 pub fn prepare_sandbox(opts: &SandboxPrepareOptions) -> Result<SandboxPrepareReport, LauncherError> {
     let forbidden = forbidden_live_roots();
+    let canon_sandbox = fs::canonicalize(&opts.sandbox_root).ok();
     for root in &forbidden {
-        if is_path_inside(&opts.sandbox_root, root) {
+        let canon_forbidden = fs::canonicalize(root).ok();
+        if is_path_inside_or_canonical(
+            &opts.sandbox_root,
+            canon_sandbox.as_deref(),
+            root,
+            canon_forbidden.as_deref(),
+        ) {
             return Err(LauncherError::UnsafeTarget(format!(
                 "sandbox root cannot be inside live Discord dir: {}",
                 opts.sandbox_root.display()

@@ -7585,6 +7585,189 @@ fn github_links_only_contain_what_belongs_in_them() {
     }
 }
 
+#[test]
+fn live_phoenix_host_ops_resolve_rejects_oversized_div_and_style_structs() {
+    use sunrise_abi::{
+        OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_STYLE_SIZE, RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW,
+        RVA_GPUI_STYLE_DEFAULT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC,
+    };
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::splicer::{LivePhoenixHostOps, PHOENIX_DIV_SIZE};
+
+    let base_locators = || {
+        let mut locators = LocatorTable::default();
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_CHILDREN.to_owned(), PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_SIZE.to_owned(), PHOENIX_DIV_SIZE);
+        locators
+            .struct_offsets
+            .insert(OFF_STYLE_SIZE.to_owned(), STYLE_REFINEMENT_SIZE);
+        locators.rvas.insert(RVA_GPUI_DIV_NEW.to_owned(), 0x1000);
+        locators.rvas.insert(RVA_GPUI_DIV_INTO_ANY.to_owned(), 0x2000);
+        locators
+            .rvas
+            .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), 0x3000);
+        locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x4000);
+        locators
+            .rvas
+            .insert(RVA_TRACKING_DEALLOC.to_owned(), 0x5000);
+        locators
+    };
+
+    assert!(LivePhoenixHostOps::resolve(0x1000_0000, &base_locators()).is_ok());
+
+    for bad_div_size in [PHOENIX_DIV_SIZE - 8, PHOENIX_DIV_SIZE + 8, 512] {
+        let mut locators = base_locators();
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_SIZE.to_owned(), bad_div_size);
+        let err = LivePhoenixHostOps::resolve(0x1000_0000, &locators)
+            .err()
+            .expect("must reject mismatched Div size");
+        assert!(
+            matches!(err, GpuiError::MissingLocator(_)),
+            "expected MissingLocator for div_size={bad_div_size}, got {err:?}"
+        );
+    }
+
+    for bad_style_size in [STYLE_REFINEMENT_SIZE - 8, STYLE_REFINEMENT_SIZE + 8, 1024] {
+        let mut locators = base_locators();
+        locators
+            .struct_offsets
+            .insert(OFF_STYLE_SIZE.to_owned(), bad_style_size);
+        let err = LivePhoenixHostOps::resolve(0x1000_0000, &locators)
+            .err()
+            .expect("must reject mismatched StyleRefinement size");
+        assert!(
+            matches!(err, GpuiError::MissingLocator(_)),
+            "expected MissingLocator for style_size={bad_style_size}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn unaligned_div_buf_supports_inline_rotation_spill_and_clear() {
+    use sunrise_gpui::dom_mutations::{
+        clear_children_of_phoenix_div, insert_child_into_phoenix_div, read_div_children,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixAnyElement};
+
+    let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    #[repr(C, align(8))]
+    struct PaddedUnalignedBuf([u8; PHOENIX_DIV_SIZE + 1]);
+    let mut backing = PaddedUnalignedBuf([0u8; PHOENIX_DIV_SIZE + 1]);
+    let div_buf: &mut [u8; PHOENIX_DIV_SIZE] = (&mut backing.0[1..]).try_into().unwrap();
+    assert_ne!((div_buf.as_ptr() as usize) % 8, 0, "buffer must be unaligned");
+
+    host.gpui_div_new(div_buf);
+
+    let mk_child = |tag: usize| PhoenixAnyElement {
+        arena_token: tag,
+        element_ptr: 0,
+        vtable_ptr: 0,
+        reserved: 0,
+    };
+
+    insert_child_into_phoenix_div(&host, div_buf, 0, mk_child(10)).expect("insert first inline");
+    insert_child_into_phoenix_div(&host, div_buf, 0, mk_child(20)).expect("rotate inline to front");
+    let inline_children = read_div_children(&host, div_buf);
+    assert_eq!(
+        inline_children
+            .iter()
+            .map(|c| c.arena_token)
+            .collect::<Vec<_>>(),
+        vec![20, 10]
+    );
+
+    insert_child_into_phoenix_div(&host, div_buf, 1, mk_child(30)).expect("spill and insert mid");
+    let spilled_children = read_div_children(&host, div_buf);
+    assert_eq!(
+        spilled_children
+            .iter()
+            .map(|c| c.arena_token)
+            .collect::<Vec<_>>(),
+        vec![20, 30, 10]
+    );
+
+    clear_children_of_phoenix_div(&host, div_buf);
+    assert!(read_div_children(&host, div_buf).is_empty());
+
+    let elem = host.gpui_div_into_any(div_buf);
+    host.release_any_element(elem);
+    assert_eq!(host.read_live_bytes(), 0);
+}
+
+#[test]
+fn spilled_smallvec_null_and_bounds_corruption_are_rejected_safely() {
+    use sunrise_gpui::dom_mutations::{clear_children_of_phoenix_div, read_div_children};
+    use sunrise_gpui::error::GpuiError;
+    use sunrise_gpui::splicer::{
+        PHOENIX_DIV_CHILDREN_TAG_OFFSET, PHOENIX_DIV_SIZE, PhoenixAnyElement,
+        push_child_into_phoenix_div,
+    };
+
+    let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+    let off = PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET;
+    let write_spilled_header = |div_buf: &mut [u8; PHOENIX_DIV_SIZE], ptr: usize, len: usize, tag: usize| {
+        div_buf.fill(0);
+        unsafe {
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off) as *mut usize, ptr);
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off + 8) as *mut usize, len);
+            std::ptr::write_unaligned(
+                div_buf.as_mut_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *mut usize,
+                tag,
+            );
+        }
+    };
+
+    // 1. Null spilled pointer with len < cap must error without writing or allocating.
+    let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
+    write_spilled_header(&mut div_buf, 0, 1, 4);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("null spilled ptr must fail");
+    assert!(matches!(err, GpuiError::Slot(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+    let len_after =
+        unsafe { std::ptr::read_unaligned(div_buf.as_ptr().add(off + 8) as *const usize) };
+    assert_eq!(len_after, 1);
+
+    // 2. Non-null spilled pointer with len > cap must error without writing or allocating.
+    let mut dummy_slots = [PhoenixAnyElement::empty(); 4];
+    let dummy_ptr = dummy_slots.as_mut_ptr() as usize;
+    write_spilled_header(&mut div_buf, dummy_ptr, 5, 4);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("len > cap must fail");
+    assert!(matches!(err, GpuiError::Slot(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    // 3. Capacity growth overflow must fail cleanly without allocating.
+    write_spilled_header(&mut div_buf, dummy_ptr, usize::MAX, usize::MAX);
+    let err = push_child_into_phoenix_div(&host, &mut div_buf, PhoenixAnyElement::empty())
+        .expect_err("capacity overflow must fail");
+    assert!(matches!(err, GpuiError::AllocatorUnavailable(_)));
+    assert_eq!(host.read_live_bytes(), 0);
+
+    // 4. clear_children_of_phoenix_div skips corrupted spilled headers without OOB reads.
+    write_spilled_header(&mut div_buf, 0, 2, 4);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    write_spilled_header(&mut div_buf, dummy_ptr, 10, 4);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+
+    write_spilled_header(&mut div_buf, dummy_ptr, 5000, 5000);
+    clear_children_of_phoenix_div(&host, &mut div_buf);
+    assert_eq!(host.released_count(), 0);
+    assert!(read_div_children(&host, &div_buf).is_empty());
+}
+
 fn collect_shape_colors(shape: &epaint::Shape, out: &mut Vec<egui::Color32>) {
     match shape {
         epaint::Shape::Vec(shapes) => {

@@ -46,6 +46,7 @@ let blockedCount = 0;
 let keyboardIconPath = "";
 let keyboardSlashIconPath = "";
 let buttonMounted = false;
+let isRunning = false;
 
 function tooltipFor(enabled: boolean): string {
   return enabled ? "SilentTyping: ON (typing hidden)" : "SilentTyping: OFF (typing visible)";
@@ -119,6 +120,7 @@ export default definePlugin({
   settings,
 
   start(ctx) {
+    isRunning = true;
     blockedCount = 0;
     buttonMounted = false;
     keyboardIconPath = ctx.gui.registerSvgIcon("keyboard", KEYBOARD_SVG);
@@ -176,6 +178,7 @@ export default definePlugin({
     );
 
     return () => {
+      isRunning = false;
       offRest();
       offCmd();
       ctx.gui.unmountChatbarButton(CHATBAR_BTN_ID);
@@ -187,13 +190,14 @@ export default definePlugin({
   onSettingChange(key, value, ctx) {
     if (key === "enabled") {
       settings.set("enabled", Boolean(value));
-      syncEndpointAndButton(ctx);
     } else if (key === "showChatbarButton") {
       settings.set("showChatbarButton", Boolean(value));
-      syncEndpointAndButton(ctx);
     } else if (key === "buttonAnchor") {
       settings.set("buttonAnchor", anchorFor(value));
-      syncEndpointAndButton(ctx);
+    } else {
+      return;
     }
+    if (!isRunning) return;
+    syncEndpointAndButton(ctx);
   },
 });

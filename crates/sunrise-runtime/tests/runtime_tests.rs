@@ -677,7 +677,14 @@ struct StubFetcher;
 static HELD: Mutex<Vec<FetchDone>> = Mutex::new(Vec::new());
 
 impl ExternalFetchHandler for StubFetcher {
-    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
+    fn fetch(
+        &self,
+        _plugin_id: &str,
+        url: &str,
+        _options_json: Option<&str>,
+        _allow_private_ips: bool,
+        done: FetchDone,
+    ) {
         if url.contains("/held/") {
             HELD.lock().push(done);
             return;
@@ -2893,6 +2900,59 @@ fn a_typed_server_can_be_reached_until_it_changes() {
         assert_eq!(server.host(), None, "{not_a_server}");
         assert!(!may_reach("http://localhost/"));
     }
+}
+
+#[test]
+fn permission_broker_enforces_strict_uri_parsing_and_private_ip_policy() {
+    let broker =
+        PermissionBroker::from_scopes("probe-plugin", &["network:plugin-api.example"]).unwrap();
+    assert!(broker.check_network_url("http://plugin-api.example:18080/internal-probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:notaport/probe").is_err());
+    assert!(broker.check_network_url("https:// plugin-api.example/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:99999/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example./probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example\\evil.com/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example/probe\r\n").is_err());
+
+    let access = broker
+        .check_network_url_access("https://plugin-api.example/probe")
+        .expect("external https allowed");
+    assert_eq!(access.host, "plugin-api.example");
+    assert!(!access.allow_private_ips);
+
+    let typed = sunrise_runtime::TypedServer::default();
+    typed.set("https://user@example.com");
+    assert_eq!(typed.host(), None);
+    typed.set("https://example.com\\evil.com");
+    assert_eq!(typed.host(), None);
+    typed.set("http://[::1:5000/");
+    assert_eq!(typed.host(), None);
+    typed.set("http://[::1]:5000/");
+    assert_eq!(typed.host().as_deref(), Some("[::1]"));
+
+    let broker_with_typed = PermissionBroker::from_scopes("translate", &["network:example.com"])
+        .unwrap()
+        .with_typed_server(typed);
+    let local_access = broker_with_typed
+        .check_network_url_access("http://[::1]:5000/translate")
+        .expect("typed server ipv6 http allowed");
+    assert_eq!(local_access.host, "[::1]");
+    assert!(local_access.allow_private_ips);
+
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com\\evil.com"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:user@example.com"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com."]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:[::1"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com:notaport"]).is_err());
+
+    let p6 = PermissionBroker::from_scopes("p6", &["network:[::1]:8080"]).unwrap();
+    assert!(p6.check_scope("network:[::1]").is_ok());
+    assert!(p6.check_scope("network:[::1]:8080").is_ok());
+    let home = p6
+        .check_network_url_access("http://[::1]:8080/")
+        .expect("whoever allowed this saw that it is at home");
+    assert_eq!((home.host.as_str(), home.allow_private_ips), ("[::1]", true));
 }
 
 #[test]
