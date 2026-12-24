@@ -853,6 +853,274 @@ fn json_config_redb_quota_ttl_and_vault_roundtrips() {
     assert_eq!(bundle.config_get("p1").unwrap().as_deref(), Some(r#"{"a":true}"#));
 }
 
+#[test]
+fn redb_kv_ttl_updates_removal_deletes_and_bytes_used_without_writes() {
+    let temp = TempDir::new().unwrap();
+    let clock_val = Arc::new(AtomicU64::new(1_000));
+    let clock_reader = Arc::clone(&clock_val);
+    let db_path = temp.path().join("kv_ttl.redb");
+    let kv = RedbKvStore::open_with_clock(
+        &db_path,
+        1024,
+        Arc::new(move || clock_reader.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+
+    // 1. TTL update: extend TTL and change value size, verify old expiry does not fire.
+    let v1 = r#"{"v":1}"#;
+    let v2 = r#"{"v":123456}"#;
+    let v3 = r#"{"v":"s"}"#;
+    kv.set("ns1", "k1", v1, Some(10)).unwrap(); // expires at 1010
+    assert_eq!(kv.bytes_used("ns1").unwrap(), ("k1".len() + v1.len()) as u64);
+
+    kv.set("ns1", "k1", v2, Some(50)).unwrap(); // expires at 1050
+    assert_eq!(kv.bytes_used("ns1").unwrap(), ("k1".len() + v2.len()) as u64);
+
+    clock_val.store(1_020, Ordering::Relaxed);
+    assert_eq!(kv.get("ns1", "k1").unwrap().as_deref(), Some(v2));
+    assert_eq!(kv.bytes_used("ns1").unwrap(), ("k1".len() + v2.len()) as u64);
+
+    // Update value size while keeping the exact same expires_at (1020 + 30 = 1050).
+    kv.set("ns1", "k1", v3, Some(30)).unwrap();
+    assert_eq!(kv.bytes_used("ns1").unwrap(), ("k1".len() + v3.len()) as u64);
+
+    // Advance past 1050 without any writes: bytes_used must reflect expiration immediately.
+    clock_val.store(1_050, Ordering::Relaxed);
+    assert_eq!(kv.bytes_used("ns1").unwrap(), 0);
+    assert!(kv.get("ns1", "k1").unwrap().is_none());
+
+    // 2. TTL removal: Some(ttl) -> None must not expire when clock advances.
+    clock_val.store(2_000, Ordering::Relaxed);
+    let v_keep = r#"{"keep":true}"#;
+    kv.set("ns1", "k2", v_keep, Some(10)).unwrap();
+    kv.set("ns1", "k2", v_keep, None).unwrap();
+    clock_val.store(2_050, Ordering::Relaxed);
+    assert_eq!(kv.get("ns1", "k2").unwrap().as_deref(), Some(v_keep));
+    assert_eq!(
+        kv.bytes_used("ns1").unwrap(),
+        ("k2".len() + v_keep.len()) as u64
+    );
+    assert_eq!(kv.purge_expired().unwrap(), 0);
+
+    // 3. Deletes (both TTL and non-TTL) must clean up usage and expiry index.
+    kv.set("ns1", "k_ttl", r#"{"t":1}"#, Some(10)).unwrap();
+    kv.delete("ns1", "k_ttl").unwrap();
+    clock_val.store(2_100, Ordering::Relaxed);
+    // Deleted TTL entry must not be subtracted again after its former expiry time.
+    assert_eq!(
+        kv.bytes_used("ns1").unwrap(),
+        ("k2".len() + v_keep.len()) as u64
+    );
+    kv.delete("ns1", "k2").unwrap();
+    assert_eq!(kv.bytes_used("ns1").unwrap(), 0);
+
+    // 4. bytes_used after partial expiration without any intervening writes.
+    clock_val.store(3_000, Ordering::Relaxed);
+    let perm_val = r#"{"p":1}"#;
+    let exp1_val = r#"{"e":1111}"#;
+    let exp2_val = r#"{"e":222222}"#;
+    kv.set("ns2", "perm", perm_val, None).unwrap();
+    kv.set("ns2", "exp1", exp1_val, Some(5)).unwrap();
+    kv.set("ns2", "exp2", exp2_val, Some(15)).unwrap();
+    let perm_sz = ("perm".len() + perm_val.len()) as u64;
+    let exp1_sz = ("exp1".len() + exp1_val.len()) as u64;
+    let exp2_sz = ("exp2".len() + exp2_val.len()) as u64;
+    assert_eq!(kv.bytes_used("ns2").unwrap(), perm_sz + exp1_sz + exp2_sz);
+
+    clock_val.store(3_010, Ordering::Relaxed);
+    assert_eq!(kv.bytes_used("ns2").unwrap(), perm_sz + exp2_sz);
+
+    clock_val.store(3_020, Ordering::Relaxed);
+    assert_eq!(kv.bytes_used("ns2").unwrap(), perm_sz);
+
+    // 5. Overwriting an expired key must not double-subtract from NS_USAGE_TABLE.
+    let reused_val = r#"{"reused":true}"#;
+    kv.set("ns2", "exp1", reused_val, None).unwrap();
+    let reused_sz = ("exp1".len() + reused_val.len()) as u64;
+    assert_eq!(kv.bytes_used("ns2").unwrap(), perm_sz + reused_sz);
+
+    // 6. purge_expired across multiple namespaces.
+    clock_val.store(4_000, Ordering::Relaxed);
+    kv.set("ns_a", "a1", r#"{"a":1}"#, Some(5)).unwrap();
+    kv.set("ns_a", "a2", r#"{"a":2}"#, None).unwrap();
+    kv.set("ns_b", "b1", r#"{"b":1}"#, Some(5)).unwrap();
+    kv.set("ns_b", "b2", r#"{"b":2}"#, Some(50)).unwrap();
+    clock_val.store(4_010, Ordering::Relaxed);
+    assert_eq!(kv.purge_expired().unwrap(), 2);
+    assert_eq!(kv.purge_expired().unwrap(), 0);
+    assert_eq!(kv.list_keys("ns_a", "").unwrap(), vec!["a2"]);
+    assert_eq!(kv.list_keys("ns_b", "").unwrap(), vec!["b2"]);
+    assert_eq!(
+        kv.bytes_used("ns_a").unwrap(),
+        ("a2".len() + r#"{"a":2}"#.len()) as u64
+    );
+    assert_eq!(
+        kv.bytes_used("ns_b").unwrap(),
+        ("b2".len() + r#"{"b":2}"#.len()) as u64
+    );
+
+    // 7. u64::MAX clock boundary must not overflow.
+    clock_val.store(u64::MAX, Ordering::Relaxed);
+    kv.set("ns_max", "m_perm", r#"{"m":1}"#, None).unwrap();
+    kv.set("ns_max", "m_ttl", r#"{"m":2}"#, Some(10)).unwrap();
+    assert_eq!(
+        kv.bytes_used("ns_max").unwrap(),
+        ("m_perm".len() + r#"{"m":1}"#.len()) as u64
+    );
+    assert!(kv.purge_expired().unwrap() >= 1);
+    assert_eq!(kv.list_keys("ns_max", "").unwrap(), vec!["m_perm"]);
+}
+
+#[test]
+fn redb_kv_legacy_database_backfill_on_reopen() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("legacy_kv.redb");
+
+    // Simulate a legacy database that only has sunrise_kv and sunrise_ns_usage.
+    let keep_val = r#"{"keep":true}"#;
+    let temp1_val = r#"{"temp":1}"#;
+    let temp2_val = r#"{"temp":222222}"#;
+    let temp3_val = r#"{"temp":3}"#;
+    let keep_sz = ("keep".len() + keep_val.len()) as u64;
+    let temp1_sz = ("temp1".len() + temp1_val.len()) as u64;
+    let temp2_sz = ("temp2".len() + temp2_val.len()) as u64;
+    let temp3_sz = ("temp3".len() + temp3_val.len()) as u64;
+    {
+        const LEGACY_KV: redb::TableDefinition<&str, &[u8]> =
+            redb::TableDefinition::new("sunrise_kv");
+        const LEGACY_USAGE: redb::TableDefinition<&str, u64> =
+            redb::TableDefinition::new("sunrise_ns_usage");
+
+        let encode = |expires_at: u64, val: &str| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + val.len());
+            out.extend_from_slice(&expires_at.to_le_bytes());
+            out.extend_from_slice(val.as_bytes());
+            out
+        };
+
+        let db = redb::Database::create(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut kv = txn.open_table(LEGACY_KV).unwrap();
+            let mut usage = txn.open_table(LEGACY_USAGE).unwrap();
+            let e_keep = encode(0, keep_val);
+            let e_t1 = encode(1_010, temp1_val);
+            let e_t2 = encode(1_050, temp2_val);
+            let e_t3 = encode(1_005, temp3_val);
+            kv.insert("legacy_ns\0keep", e_keep.as_slice()).unwrap();
+            kv.insert("legacy_ns\0temp1", e_t1.as_slice()).unwrap();
+            kv.insert("legacy_ns\0temp2", e_t2.as_slice()).unwrap();
+            kv.insert("other_ns\0temp3", e_t3.as_slice()).unwrap();
+            usage
+                .insert("legacy_ns", keep_sz + temp1_sz + temp2_sz)
+                .unwrap();
+            usage.insert("other_ns", temp3_sz).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let clock_val = Arc::new(AtomicU64::new(1_000));
+    let clock_reader = Arc::clone(&clock_val);
+    let quota = keep_sz + temp2_sz + 16;
+    {
+        let kv = RedbKvStore::open_with_clock(
+            &db_path,
+            quota,
+            Arc::new(move || clock_reader.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            kv.bytes_used("legacy_ns").unwrap(),
+            keep_sz + temp1_sz + temp2_sz
+        );
+        assert_eq!(kv.bytes_used("other_ns").unwrap(), temp3_sz);
+
+        // Advance clock without writes: backfilled expiry index must exclude expired keys.
+        clock_val.store(1_020, Ordering::Relaxed);
+        assert_eq!(kv.bytes_used("legacy_ns").unwrap(), keep_sz + temp2_sz);
+        assert_eq!(kv.bytes_used("other_ns").unwrap(), 0);
+
+        // purge_expired must remove temp1 and temp3.
+        assert_eq!(kv.purge_expired().unwrap(), 2);
+        assert_eq!(kv.list_keys("legacy_ns", "").unwrap(), vec!["keep", "temp2"]);
+        assert!(kv.list_keys("other_ns", "").unwrap().is_empty());
+
+        // Advance past temp2 and write a value that only fits if temp2 is swept.
+        clock_val.store(1_060, Ordering::Relaxed);
+        let fit_val = r#"{"fits":"yes_after_sweep"}"#;
+        kv.set("legacy_ns", "new_k", fit_val, None).unwrap();
+        assert_eq!(
+            kv.bytes_used("legacy_ns").unwrap(),
+            keep_sz + ("new_k".len() + fit_val.len()) as u64
+        );
+    }
+
+    // Reopen again after backfill marker is written.
+    let clock_reader2 = Arc::clone(&clock_val);
+    let reopened = RedbKvStore::open_with_clock(
+        &db_path,
+        quota,
+        Arc::new(move || clock_reader2.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    assert_eq!(reopened.list_keys("legacy_ns", "").unwrap(), vec!["keep", "new_k"]);
+    assert_eq!(reopened.get("legacy_ns", "keep").unwrap().as_deref(), Some(keep_val));
+}
+
+#[test]
+fn redb_kv_set_and_bytes_used_scale_near_linearly() {
+    let temp = TempDir::new().unwrap();
+    let payload = r#"{"payload":"0123456789abcdefghijklmnopqrstuvwxyz"}"#;
+
+    let bench = |name: &str, count: usize| -> (Duration, Duration, u64) {
+        let clock_val = Arc::new(AtomicU64::new(10_000));
+        let clock_reader = Arc::clone(&clock_val);
+        let kv = RedbKvStore::open_with_clock(
+            temp.path().join(format!("{name}.redb")),
+            64 * 1024 * 1024,
+            Arc::new(move || clock_reader.load(Ordering::Relaxed)),
+        )
+        .unwrap();
+
+        let t_set = Instant::now();
+        let mut expected_bytes = 0u64;
+        for i in 0..count {
+            let key = format!("key_{i:05}");
+            let ttl = if i % 4 == 0 { Some(3_600) } else { None };
+            kv.set("bench_ns", &key, payload, ttl).unwrap();
+            expected_bytes += (key.len() + payload.len()) as u64;
+        }
+        let set_elapsed = t_set.elapsed();
+
+        let t_bytes = Instant::now();
+        let mut reported = 0u64;
+        for _ in 0..50 {
+            reported = kv.bytes_used("bench_ns").unwrap();
+        }
+        let bytes_elapsed = t_bytes.elapsed();
+        assert_eq!(reported, expected_bytes);
+        (set_elapsed, bytes_elapsed, reported)
+    };
+
+    let (set_100, bytes_100, _) = bench("scale_100", 100);
+    let (set_1000, bytes_1000, _) = bench("scale_1000", 1_000);
+
+    // 10x more keys should scale near-linearly (well below quadratic 100x).
+    let set_baseline = set_100.max(Duration::from_millis(5));
+    assert!(
+        set_1000 <= set_baseline * 35,
+        "set did not scale near-linearly: 100 keys={set_100:?}, 1000 keys={set_1000:?}"
+    );
+
+    // bytes_used reads NS_USAGE_TABLE + bounded expiry scan, so 50 calls should remain O(log N).
+    let bytes_baseline = bytes_100.max(Duration::from_millis(2));
+    assert!(
+        bytes_1000 <= bytes_baseline * 15,
+        "bytes_used did not scale near-constantly: 100 keys={bytes_100:?}, 1000 keys={bytes_1000:?}"
+    );
+}
+
 #[tokio::test]
 async fn loopback_proxy_connect_http_and_ws_forwarding() {
     let ca = Arc::new(EphemeralCa::generate().unwrap());
