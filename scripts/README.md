@@ -25,4 +25,4 @@ Raise `version` in `Cargo.toml`, push to `main` and run:
 bun scripts/release.ts --key <key file> --draft
 ```
 
-This uploads `sunrise.exe` and `update.json` as a draft release. Everyone gets the update once you publish it.
+This uploads `sunrise.exe` and `update.json` as a draft release. Once you publish it, Sunrise finds it within five minutes and shows the update button after the download.
