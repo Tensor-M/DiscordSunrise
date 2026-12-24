@@ -2,7 +2,8 @@ use parking_lot::RwLock;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use sunrise_abi::{
-    HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
+    HttpMethod, PluginManifest, PluginPermission, RestRequest, is_forbidden_plugin_header,
+    is_sensitive_header,
 };
 
 use crate::error::RuntimeError;
@@ -299,8 +300,17 @@ impl PermissionBroker {
                 req.path
             )));
         }
+        for name in req.headers.keys() {
+            if !is_valid_http_header_name(name) {
+                return Err(RuntimeError::InvalidArgument(
+                    "invalid rest header name".to_owned(),
+                ));
+            }
+        }
         let mut scrubbed = req.clone();
-        scrubbed.headers.retain(|k, _| !is_sensitive_header(k));
+        scrubbed
+            .headers
+            .retain(|k, _| !is_sensitive_header(k) && !is_forbidden_plugin_header(k));
         Ok(scrubbed)
     }
 
@@ -415,6 +425,30 @@ impl PermissionBroker {
             out.insert("voice:volume".to_owned());
         }
     }
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
