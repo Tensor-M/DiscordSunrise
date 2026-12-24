@@ -23,8 +23,8 @@ pub use js_host::{
     PluginRuntimeStatus,
 };
 pub use permissions::{
-    PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node, sanitize_ui_nodes,
-    sanitize_ui_ops,
+    NetworkAccess, PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node,
+    sanitize_ui_nodes, sanitize_ui_ops,
 };
 pub use runtime::{RuntimeConfig, SunriseRuntime};
 pub use settings_ui::{
