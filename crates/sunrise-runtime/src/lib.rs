@@ -22,7 +22,10 @@ pub use js_host::{
     ExternalFetchHandler, FetchDone, JsHost, JsHostConfig, MessageVerdict, OnVerdict,
     PluginRuntimeStatus,
 };
-pub use permissions::{NetworkAccess, PermissionBroker, TypedServer};
+pub use permissions::{
+    NetworkAccess, PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node,
+    sanitize_ui_nodes, sanitize_ui_ops,
+};
 pub use runtime::{RuntimeConfig, SunriseRuntime};
 pub use settings_ui::{
     ExtendedOptionType, GeneratedSettingsForm, PluginSettingSchema, SettingHandlerBinding,

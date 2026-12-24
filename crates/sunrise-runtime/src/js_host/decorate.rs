@@ -92,7 +92,8 @@ pub(super) fn add_to<'js>(
                     let drawn: Vec<Drawn> = serde_json::from_str(&drawn)?;
                     let drawn = drawn
                         .into_iter()
-                        .map(|drawn| {
+                        .map(|mut drawn| {
+                            crate::permissions::sanitize_ui_nodes(&mut drawn.nodes, &st.plugin_id);
                             Ok(Decoration {
                                 id: parse_id(&drawn.id)?,
                                 root: drawn.root,

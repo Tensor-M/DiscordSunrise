@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use sunrise_abi::{
-    HttpMethod, PluginManifest, PluginPermission, RestRequest, is_forbidden_plugin_header,
+    BindTarget, HttpMethod, PluginManifest, PluginPermission, RestRequest, UiNode, UiOp,
+    is_forbidden_plugin_header,
     is_sensitive_header,
 };
 
@@ -596,4 +597,135 @@ fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
     parsed
         .map(|p| p.host)
         .map_err(|_| RuntimeError::InvalidArgument(format!("invalid host scope: '{raw}'")))
+}
+
+/// Validates that a caller-supplied namespace/scope either omits the scope
+/// (`None` or `Some("")`) or matches the authenticated `caller_id`.
+/// Returns `caller_id` on success, or `RuntimeError::PermissionDenied` if the
+/// caller attempted to target another plugin's namespace.
+pub fn enforce_caller_scope<'a>(
+    caller_id: &'a str,
+    requested_scope: Option<&str>,
+) -> Result<&'a str, RuntimeError> {
+    match requested_scope {
+        None | Some("") => Ok(caller_id),
+        Some(scope) if scope == caller_id => Ok(caller_id),
+        Some(other) => Err(RuntimeError::PermissionDenied(format!(
+            "{caller_id}: cross-plugin scope '{other}' is not allowed"
+        ))),
+    }
+}
+
+/// Forces any `BindTarget::Setting` on a `UiNode` to be bound to `caller_id`.
+pub fn sanitize_ui_node(node: &mut UiNode, caller_id: &str) {
+    if let Some(BindTarget::Setting { plugin_id, .. }) = &mut node.bind {
+        *plugin_id = caller_id.to_owned();
+    }
+}
+
+/// Forces any `BindTarget::Setting` across a slice of `UiNode`s to `caller_id`.
+pub fn sanitize_ui_nodes(nodes: &mut [UiNode], caller_id: &str) {
+    for node in nodes {
+        sanitize_ui_node(node, caller_id);
+    }
+}
+
+/// Forces any `BindTarget::Setting` inside a slice of `UiOp`s to `caller_id`.
+pub fn sanitize_ui_ops(ops: &mut [UiOp], caller_id: &str) {
+    for op in ops {
+        match op {
+            UiOp::ReplaceTree { nodes, .. } => sanitize_ui_nodes(nodes, caller_id),
+            UiOp::UpsertNode(node) => sanitize_ui_node(node, caller_id),
+            UiOp::RemoveNode(_) | UiOp::PatchStyle { .. } | UiOp::SetChildren { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforce_caller_scope_allows_empty_or_self_and_rejects_other() {
+        assert_eq!(enforce_caller_scope("plugin-a", None).unwrap(), "plugin-a");
+        assert_eq!(
+            enforce_caller_scope("plugin-a", Some("")).unwrap(),
+            "plugin-a"
+        );
+        assert_eq!(
+            enforce_caller_scope("plugin-a", Some("plugin-a")).unwrap(),
+            "plugin-a"
+        );
+        let err = enforce_caller_scope("plugin-a", Some("plugin-b")).unwrap_err();
+        assert!(matches!(err, RuntimeError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn sanitize_ui_ops_forces_setting_bind_plugin_id_and_preserves_local() {
+        let mut ops = vec![
+            UiOp::ReplaceTree {
+                root: Some(1),
+                nodes: vec![
+                    UiNode {
+                        id: 1,
+                        bind: Some(BindTarget::Setting {
+                            plugin_id: "plugin-b".to_owned(),
+                            key: "secret_key".to_owned(),
+                        }),
+                        ..UiNode::default()
+                    },
+                    UiNode {
+                        id: 2,
+                        bind: Some(BindTarget::Local {
+                            surface_id: "surf".to_owned(),
+                            key: "k".to_owned(),
+                        }),
+                        ..UiNode::default()
+                    },
+                ],
+            },
+            UiOp::UpsertNode(UiNode {
+                id: 3,
+                bind: Some(BindTarget::Setting {
+                    plugin_id: String::new(),
+                    key: "empty_id".to_owned(),
+                }),
+                ..UiNode::default()
+            }),
+        ];
+
+        sanitize_ui_ops(&mut ops, "plugin-a");
+
+        match &ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => {
+                assert_eq!(
+                    nodes[0].bind,
+                    Some(BindTarget::Setting {
+                        plugin_id: "plugin-a".to_owned(),
+                        key: "secret_key".to_owned(),
+                    })
+                );
+                assert_eq!(
+                    nodes[1].bind,
+                    Some(BindTarget::Local {
+                        surface_id: "surf".to_owned(),
+                        key: "k".to_owned(),
+                    })
+                );
+            }
+            _ => panic!("expected ReplaceTree"),
+        }
+        match &ops[1] {
+            UiOp::UpsertNode(node) => {
+                assert_eq!(
+                    node.bind,
+                    Some(BindTarget::Setting {
+                        plugin_id: "plugin-a".to_owned(),
+                        key: "empty_id".to_owned(),
+                    })
+                );
+            }
+            _ => panic!("expected UpsertNode"),
+        }
+    }
 }
