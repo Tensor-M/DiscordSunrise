@@ -54,10 +54,19 @@ export default definePlugin({
       shown = call;
     };
 
+    const pendingTimers = new Set<() => void>();
+    const schedule = (ms: number, fn: () => void) => {
+      const cancel = ctx.timers.after(ms, () => {
+        pendingTimers.delete(cancel);
+        fn();
+      });
+      pendingTimers.add(cancel);
+    };
+
     refresh();
     const offVoice = ctx.gateway.on("VOICE_STATE_UPDATE", (state) => {
       if (String(state.user_id) !== ctx.store.currentUserId()) return;
-      for (const ms of [50, 1000]) ctx.timers.after(ms, refresh);
+      for (const ms of [50, 1000]) schedule(ms, refresh);
     });
 
     const offCommand = ctx.commands.register(
@@ -74,6 +83,8 @@ export default definePlugin({
     );
 
     return () => {
+      for (const cancel of pendingTimers) cancel();
+      pendingTimers.clear();
       offVoice();
       offCommand();
       ctx.gui.removeRule(CLOCK_ID);

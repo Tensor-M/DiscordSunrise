@@ -21,6 +21,7 @@ export const settings = definePluginSettings({
 });
 
 let restoreLimit: (() => void) | null = null;
+let isRunning = false;
 
 function raiseLimit(ctx: SunriseClient): void {
   try {
@@ -45,15 +46,18 @@ export default definePlugin({
   settings,
 
   start(ctx) {
+    isRunning = true;
     raiseLimit(ctx);
     return () => {
+      isRunning = false;
       restoreLimit?.();
       restoreLimit = null;
     };
   },
 
-  onSettingChange(key, value, ctx) {
+  onSettingChange(_key, value, ctx) {
     settings.set("max", Number(value));
+    if (!isRunning) return;
     raiseLimit(ctx);
   },
 });

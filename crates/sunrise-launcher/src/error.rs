@@ -20,6 +20,12 @@ pub enum LauncherError {
     HookSolver(String),
     #[error("win32 api failed ({api}): code {code}")]
     Win32 { api: &'static str, code: u32 },
+    #[error("short write in {api}: wrote {written} of {expected} bytes")]
+    ShortWrite {
+        api: &'static str,
+        written: usize,
+        expected: usize,
+    },
     #[error("invalid argument: {0}")]
     InvalidArg(String),
     #[error("update error: {0}")]
