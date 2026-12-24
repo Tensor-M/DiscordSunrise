@@ -5,7 +5,7 @@
     {
       "id": "call-timer",
       "name": "CallTimer",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -25,17 +25,17 @@
       "subscribed_events": [
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "75785ef52160ea923d0e38f487448c71d25c7d6628bfa5579bb280905410f403",
+      "sha256": "a09e48a3c4bd2920fe19f8870f5b1e337215fa4e7ff2f56cca389223bc8cb4dc",
       "source_path": "plugins/builtin/call-timer.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/call-timer/75785ef52160ea92.js",
+      "bundle_path_or_url": "packages/call-timer/a09e48a3c4bd2920.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "game-activity",
       "name": "GameActivityToggle",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -51,12 +51,12 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "9e02a05c1757e4ee8a3eed0e8018e1c188dc5631e56559a491ac4e7f0c5058fe",
+      "sha256": "f69cc7d8368db2db7a3f2fccdfef06cecc8fbec323e4f9b205da3750e534fd5c",
       "source_path": "plugins/builtin/game-activity.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/game-activity/9e02a05c1757e4ee.js",
+      "bundle_path_or_url": "packages/game-activity/f69cc7d8368db2db.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "message-logger",
@@ -85,12 +85,12 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "bcef1ba64d8934ef7ffb17d07c1297587b2fd9597156aeefcac18e37e2f67021",
+      "sha256": "93437da4cae47ceb37e6dd27cff7307b5f21dbdb3b872434901ee00bda93f1f3",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/bcef1ba64d8934ef.js",
+      "bundle_path_or_url": "packages/message-logger/93437da4cae47ceb.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "platform-indicators",
@@ -111,12 +111,12 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "c7bf95c8d346598ab303d517879395cbf9ddaef8615b4f5b240ed8a2bf3a54c5",
+      "sha256": "d81510bb7ee897c175aeaa4c9a11de7618398674039fd87ff626e89cec357b3b",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/c7bf95c8d346598a.js",
+      "bundle_path_or_url": "packages/platform-indicators/d81510bb7ee897c1.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "quick-reply",
@@ -137,17 +137,17 @@
         "MESSAGE_BOX"
       ],
       "subscribed_events": [],
-      "sha256": "7a7e2c74da9c8bb0b8d4e769d43911da533e95cb9e5fea0a10404f9f363c0e77",
+      "sha256": "c8064f1d65bfa8b147399e5ce3917486dac888196fa43d8eff8c4e5ba5202981",
       "source_path": "plugins/builtin/quick-reply.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/quick-reply/7a7e2c74da9c8bb0.js",
+      "bundle_path_or_url": "packages/quick-reply/c8064f1d65bfa8b1.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "read-all-notifications",
       "name": "ReadAllNotificationsButton",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -163,17 +163,17 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "27c454732451dd8a6f98592d6deb045444c9fa13ebd36174b79d99358fa4d513",
+      "sha256": "648b1518655019d3bd12b0d6e9f381d1d5ddbf6f40618e0206b33b6bf0c18552",
       "source_path": "plugins/builtin/read-all-notifications.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/read-all-notifications/27c454732451dd8a.js",
+      "bundle_path_or_url": "packages/read-all-notifications/648b1518655019d3.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "silent-typing",
       "name": "SilentTyping",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -190,12 +190,12 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "d954369e84cb822173c18bcfd6cdb80883209bc5f93793f9179ec39fd2b5ef0a",
+      "sha256": "5902b66494313b5b8f45e20e42f0e683672d1552239d1080e9eaba1788aa4b55",
       "source_path": "plugins/builtin/silent-typing.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/silent-typing/d954369e84cb8221.js",
+      "bundle_path_or_url": "packages/silent-typing/5902b66494313b5b.js",
       "assets": [],
-      "min_sunrise_version": "0.1.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "spotify-controls",
@@ -216,17 +216,17 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "3641b5eb105ec1a53cc1941ddbd87645489b0a856113bc925b578595bf1e74d6",
+      "sha256": "f5c16909a30a2288f044a3d9b2b573e6f7cbf953a8a5528026392b27c4b122b0",
       "source_path": "plugins/builtin/spotify-controls.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/spotify-controls/3641b5eb105ec1a5.js",
+      "bundle_path_or_url": "packages/spotify-controls/f5c16909a30a2288.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "translate",
       "name": "Translate",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -249,17 +249,17 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "606e23559680317f530de539ce06c1c48b7e5a9a8378f76c7a973d23697fddec",
+      "sha256": "7625bbc9b41f9b1ab119707244dde0553f50a5df36f43752ea1e2ca69d4bd927",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/606e23559680317f.js",
+      "bundle_path_or_url": "packages/translate/7625bbc9b41f9b1a.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     },
     {
       "id": "volume-booster",
       "name": "VolumeBooster",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -275,12 +275,12 @@
         "STORAGE_KV"
       ],
       "subscribed_events": [],
-      "sha256": "f02f6dfdf3d4b07332c416926f1f2ad8ecff81a052ac78a9592bc4de57b4b366",
+      "sha256": "257fff5a732d6139e0c9a1d7d8e052b7113bc45c001b113ef4974d318ab762e1",
       "source_path": "plugins/builtin/volume-booster.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/volume-booster/f02f6dfdf3d4b073.js",
+      "bundle_path_or_url": "packages/volume-booster/257fff5a732d6139.js",
       "assets": [],
-      "min_sunrise_version": "0.2.0"
+      "min_sunrise_version": "0.3.0"
     }
   ]
 }
