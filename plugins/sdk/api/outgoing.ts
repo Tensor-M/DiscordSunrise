@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import { createLifecycle } from "../lifecycle.ts";
 
 export interface OutgoingMessage {
@@ -31,7 +32,8 @@ export function createOutgoing(raw: () => RawOutgoing): OutgoingClient {
         answer === null ? false : answer ? answer.content : null;
       id = raw().onSend(
         life.guardAsync((messageJson) => {
-          const message = JSON.parse(messageJson) as OutgoingMessage;
+          const message = parseJsonOrNull<OutgoingMessage>(messageJson);
+          if (!message) return null;
           const answer = handler(message);
           return answer instanceof Promise ? answer.then(toRaw) : toRaw(answer);
         }, null),

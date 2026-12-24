@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import { createLifecycle } from "../lifecycle.ts";
 import type { HandlerId, PresenceRecord, Snowflake, UiEvent } from "../types.ts";
 import { allocateHandlerId } from "../ui.ts";
@@ -24,7 +25,8 @@ interface PresencesHost {
 
 export function createPresences(host: PresencesHost): PresencesClient {
   return {
-    listPresences: (userIds) => JSON.parse(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))),
+    listPresences: (userIds) =>
+      parseJsonOrNull<PresenceRecord[]>(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))) ?? [],
     onPresences(run) {
       const handlerId = allocateHandlerId();
       let cancelTimer: (() => void) | null = null;

@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import { createLifecycle } from "../lifecycle.ts";
 import { allocateHandlerId } from "../ui.ts";
 
@@ -45,7 +46,8 @@ export function createVoice(raw: () => RawVoice): VoiceClient {
         allocateHandlerId(),
         life.guard(() => {
           if (raise !== raises) return;
-          onChange?.(JSON.parse(raw().boosts()) as VoiceBoosts);
+          const boosts = parseJsonOrNull<VoiceBoosts>(raw().boosts());
+          if (boosts) onChange?.(boosts);
         }),
       );
       raises = raise;

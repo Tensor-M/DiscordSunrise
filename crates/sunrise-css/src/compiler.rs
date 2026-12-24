@@ -67,6 +67,20 @@ pub fn compile_stylesheet_with_options(
     compile_ast(&ast, options)
 }
 
+struct VarScope<'a> {
+    base: &'a BTreeMap<String, String>,
+    local: Option<BTreeMap<&'a str, &'a str>>,
+}
+
+impl<'a> VarScope<'a> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.local
+            .as_ref()
+            .and_then(|local| local.get(key).copied())
+            .or_else(|| self.base.get(key).map(String::as_str))
+    }
+}
+
 pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> CompiledStylesheet {
     let mut sheet = CompiledStylesheet {
         id: options.id.to_owned(),
@@ -145,26 +159,44 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
     let mut rule_id = 0u32;
     let mut order_index = 0u32;
     for (rule, layer, _seq) in ordered_rules {
-        let mut local_vars = vars.clone();
+        let mut has_var_decl = false;
         let mut has_non_var_decl = false;
         let mut has_bg_url = false;
         for decl in &rule.declarations {
             if decl.name.starts_with("--") {
-                local_vars.insert(decl.name.clone(), decl.value.clone());
+                has_var_decl = true;
             } else {
                 has_non_var_decl = true;
                 if (decl.name == "background" || decl.name == "background-image")
-                    && decl.value.to_ascii_lowercase().contains("url(")
+                    && find_ascii_ci(&decl.value, "url(").is_some()
                 {
                     has_bg_url = true;
                 }
             }
         }
 
+        if !has_non_var_decl {
+            continue;
+        }
+
+        let local = if has_var_decl {
+            let mut map = BTreeMap::new();
+            for decl in &rule.declarations {
+                if decl.name.starts_with("--") {
+                    map.insert(decl.name.as_str(), decl.value.as_str());
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let scope = VarScope { base: &vars, local };
+
         if is_var_scope_rule(rule) && has_bg_url {
             for decl in &rule.declarations {
                 if decl.name == "background" || decl.name == "background-image" {
-                    let resolved = resolve_vars(&decl.value, &local_vars, &mut sheet.diagnostics, decl.line);
+                    let resolved =
+                        resolve_vars_in_scope(&decl.value, &scope, &mut sheet.diagnostics, decl.line);
                     if let Some(url) = extract_url_arg(&resolved) {
                         let animated = is_animated_url(&url);
                         let existing = sheet.wallpaper.take().unwrap_or(WallpaperSpec {
@@ -184,12 +216,8 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
             }
         }
 
-        if !has_non_var_decl {
-            continue;
-        }
-
         let (taffy, visual, effect) =
-            compile_declarations(&rule.declarations, &local_vars, &mut sheet.diagnostics);
+            compile_declarations_in_scope(&rule.declarations, &scope, &mut sheet.diagnostics);
 
         if taffy.is_empty() && visual.is_empty() && effect.is_empty() {
             continue;
@@ -747,6 +775,18 @@ pub fn compile_declarations(
     vars: &BTreeMap<String, String>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> (TaffyPatch, VisualStylePatch, EffectPatch) {
+    let scope = VarScope {
+        base: vars,
+        local: None,
+    };
+    compile_declarations_in_scope(declarations, &scope, diagnostics)
+}
+
+fn compile_declarations_in_scope(
+    declarations: &[DeclarationAst],
+    scope: &VarScope<'_>,
+    diagnostics: &mut Vec<ThemeImportDiagnostic>,
+) -> (TaffyPatch, VisualStylePatch, EffectPatch) {
     let mut taffy = TaffyPatch::default();
     let mut visual = VisualStylePatch::default();
     let mut effect = EffectPatch::default();
@@ -755,7 +795,7 @@ pub fn compile_declarations(
         if decl.name.starts_with("--") {
             continue;
         }
-        let val = resolve_vars(&decl.value, vars, diagnostics, decl.line);
+        let val = resolve_vars_in_scope(&decl.value, scope, diagnostics, decl.line);
         let lower = val.trim().to_ascii_lowercase();
 
         match decl.name.as_str() {
@@ -894,11 +934,11 @@ pub fn compile_declarations(
                 };
             }
             "background" | "background-color" => {
-                if let Some(color) = parse_color_value(&val, vars) {
+                if let Some(color) = parse_color_value(&val, scope.base) {
                     visual.background = Some(color);
                 } else {
                     for part in split_css_values(&val) {
-                        if let Some(color) = parse_color_value(part, vars) {
+                        if let Some(color) = parse_color_value(part, scope.base) {
                             visual.background = Some(color);
                             break;
                         }
@@ -906,12 +946,12 @@ pub fn compile_declarations(
                 }
             }
             "color" => {
-                if let Some(color) = parse_color_value(&val, vars) {
+                if let Some(color) = parse_color_value(&val, scope.base) {
                     visual.text_color = Some(color);
                 }
             }
             "border-color" => {
-                if let Some(color) = parse_color_value(&val, vars) {
+                if let Some(color) = parse_color_value(&val, scope.base) {
                     visual.border_color = Some(color);
                 }
             }
@@ -932,7 +972,7 @@ pub fn compile_declarations(
                     }
                     if let Some(px) = parse_px(part) {
                         visual.border_widths = Some(Edges::all(px));
-                    } else if let Some(color) = parse_color_value(part, vars) {
+                    } else if let Some(color) = parse_color_value(part, scope.base) {
                         visual.border_color = Some(color);
                     }
                 }
@@ -947,7 +987,7 @@ pub fn compile_declarations(
                 for part in split_css_values(&val) {
                     if let Some(px) = parse_px(part) {
                         set_edge_side(&mut visual.border_widths, side, Some(px));
-                    } else if let Some(color) = parse_color_value(part, vars) {
+                    } else if let Some(color) = parse_color_value(part, scope.base) {
                         visual.border_color = Some(color);
                     }
                 }
@@ -988,7 +1028,7 @@ pub fn compile_declarations(
                 }
             }
             "box-shadow" => {
-                visual.box_shadow = Some(parse_box_shadows(&val, vars));
+                visual.box_shadow = Some(parse_box_shadows(&val, scope.base));
             }
             "backdrop-filter" | "-webkit-backdrop-filter" => {
                 if let Some(px) = parse_backdrop_blur(&val) {
@@ -1089,8 +1129,21 @@ pub fn resolve_vars(
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
     line: usize,
 ) -> String {
+    let scope = VarScope {
+        base: vars,
+        local: None,
+    };
+    resolve_vars_in_scope(input, &scope, diagnostics, line)
+}
+
+fn resolve_vars_in_scope(
+    input: &str,
+    scope: &VarScope<'_>,
+    diagnostics: &mut Vec<ThemeImportDiagnostic>,
+    line: usize,
+) -> String {
     let mut visited = HashSet::new();
-    match resolve_vars_inner(input, vars, &mut visited, 0) {
+    match resolve_vars_inner(input, scope, &mut visited, 0) {
         Ok(val) => val,
         Err(CssError::Cycle(name)) => {
             diagnostics.push(ThemeImportDiagnostic {
@@ -1106,7 +1159,7 @@ pub fn resolve_vars(
 
 fn resolve_vars_inner(
     input: &str,
-    vars: &BTreeMap<String, String>,
+    scope: &VarScope<'_>,
     visited: &mut HashSet<String>,
     depth: usize,
 ) -> Result<String, CssError> {
@@ -1129,13 +1182,13 @@ fn resolve_vars_inner(
         if visited.contains(key) {
             return Err(CssError::Cycle(key.to_owned()));
         }
-        if let Some(raw_val) = vars.get(key) {
+        if let Some(raw_val) = scope.get(key) {
             visited.insert(key.to_owned());
-            let resolved = resolve_vars_inner(raw_val, vars, visited, depth + 1)?;
+            let resolved = resolve_vars_inner(raw_val, scope, visited, depth + 1)?;
             visited.remove(key);
             out.push_str(&resolved);
         } else if let Some(fb) = fallback {
-            let resolved = resolve_vars_inner(fb.trim(), vars, visited, depth + 1)?;
+            let resolved = resolve_vars_inner(fb.trim(), scope, visited, depth + 1)?;
             out.push_str(&resolved);
         } else {
             out.push_str("var(");
