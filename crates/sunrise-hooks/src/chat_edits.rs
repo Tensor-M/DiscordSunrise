@@ -3,7 +3,7 @@ use rustc_hash::FxHashSet;
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
-use crate::solver::find_direct_callers_batch;
+use crate::solver::{TextXrefIndex, find_direct_callers_batch};
 
 const EDIT_IS_EMPTY: u64 = 0x8000_0000_0000_0002;
 
@@ -15,12 +15,17 @@ pub(crate) struct ChatEdits {
     pub edit_off: usize,
 }
 
-pub(crate) fn solve_chat_edits(pe: &PeImage, submit: u32, state_off: usize) -> Option<ChatEdits> {
+pub(crate) fn solve_chat_edits(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    submit: u32,
+    state_off: usize,
+) -> Option<ChatEdits> {
     let checks: Vec<u32> = decode(pe, pe.find_function(submit)?)
         .windows(4)
         .filter_map(|code| checked_call(code))
         .collect();
-    let found = find_direct_callers_batch(pe, &checks);
+    let found = find_direct_callers_batch(pe, xref_index, &checks);
     let pairs: FxHashSet<(u32, u32)> = found
         .into_iter()
         .flat_map(|(check, callers)| callers.into_iter().map(move |caller| (check, caller)))

@@ -11,6 +11,7 @@ use sunrise_abi::{
 use crate::account_actions::{calls, code_at, functions_with};
 use crate::chat_commands::{call_target, rdata_lea, single};
 use crate::pe::PeImage;
+use crate::solver::TextXrefIndex;
 
 const SHARE_SWITCH: &[u8] = b"sharing-popout-switch";
 const SHARE_SETTING: &[u8] = b"status.show_current_game";
@@ -33,8 +34,8 @@ struct ShareActivity {
     session_off: usize,
 }
 
-pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
-    let Some(share) = solve(pe) else {
+pub(crate) fn add_locators(pe: &PeImage, xref_index: &TextXrefIndex, table: &mut LocatorTable) {
+    let Some(share) = solve(pe, xref_index) else {
         return;
     };
     for (key, rva) in [
@@ -72,8 +73,8 @@ pub(crate) fn is_found(table: &LocatorTable) -> bool {
         && table.offset(OFF_ACCOUNT_SESSION).is_some()
 }
 
-fn solve(pe: &PeImage) -> Option<ShareActivity> {
-    let popout = code_at(pe, single(functions_with(pe, SHARE_SWITCH).into_iter())?);
+fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<ShareActivity> {
+    let popout = code_at(pe, single(functions_with(pe, xref_index, SHARE_SWITCH).into_iter())?);
     let (switch, set_setting) = solve_switch(pe, &popout)?;
     let (at, is_on, field) = popout.iter().enumerate().find_map(|(at, instr)| {
         let rva = call_target(instr)?;
