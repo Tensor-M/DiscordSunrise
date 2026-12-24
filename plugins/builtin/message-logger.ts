@@ -79,6 +79,7 @@ function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: strin
   const ignoredNumbers = ignored.map(Number);
   return (message, guildId = message.guild_id) => {
     const { author } = message;
+    if (!author) return true;
     if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
     if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(Number(author.id))) return true;
     if (ignored.length === 0) return false;
@@ -194,8 +195,14 @@ export default definePlugin({
     const stops = [
       removeSavedMessages(ctx),
 
-      ctx.gateway.on("MESSAGE_DELETE", (event) => keep([String(event.id)], event.guild_id)),
-      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => keep(event.ids.map(String), event.guild_id)),
+      ctx.gateway.on("MESSAGE_DELETE", (event) => {
+        if (event?.id == null) return;
+        keep([String(event.id)], event.guild_id);
+      }),
+      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => {
+        if (!Array.isArray(event?.ids)) return;
+        keep(event.ids.map(String), event.guild_id);
+      }),
 
       ctx.gateway.on("MESSAGE_UPDATE", (event) => {
         if (!settings.store.logEdits || typeof event.content !== "string") return;

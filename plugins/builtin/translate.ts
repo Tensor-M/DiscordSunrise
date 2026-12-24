@@ -423,6 +423,7 @@ export default definePlugin({
 
     const remember = (messages: LoadedMessage[]) => {
       for (const { id, content, author } of messages) {
+        if (!author) continue;
         older.delete(id);
         older.set(id, { content, author: author.id });
       }
@@ -628,15 +629,19 @@ export default definePlugin({
       (_invocation, args) => {
         const text = String(args.text ?? "").trim();
         translate(text, settings.store.language).then(
-          (translation) => ctx.notices.info(translation.text, 10_000),
-          (err) => ctx.notices.error(`${reason(err)}.`, 6000),
+          (translation) => {
+            if (isRunning) ctx.notices.info(translation.text, 10_000);
+          },
+          (err) => {
+            if (isRunning) ctx.notices.error(`${reason(err)}.`, 6000);
+          },
         );
         return { ok: true, reply_text: null, send_content: null };
       },
     );
 
     if (ctx.storage.get<boolean>(WRITING) === true) listen();
-    ctx.timers.after(SETTLE, () => {
+    const offSettle = ctx.timers.after(SETTLE, () => {
       isReady = true;
       remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
       setWriting(settings.store.button && isWriting());
@@ -660,6 +665,7 @@ export default definePlugin({
     return () => {
       isRunning = false;
       changed = () => {};
+      offSettle();
       offSend?.();
       offUpdate();
       offLoaded();

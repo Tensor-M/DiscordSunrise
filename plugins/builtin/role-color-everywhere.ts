@@ -31,11 +31,14 @@ export function resolveHighestRoleColor(ctx: SunriseClient, guildId: string, use
   const guild = ctx.store.getGuild(guildId);
   const member = ctx.store.getMember(guildId, userId);
   if (!guild || !member) return null;
+  const guildRoles = guild.roles;
+  const memberRoles = member.roles;
+  if (!guildRoles || !Array.isArray(memberRoles)) return null;
   let bestPos = -1;
   let bestColor = 0;
-  for (const roleId of member.roles) {
-    const role = guild.roles[String(roleId)];
-    if (!role || role.color === 0) continue;
+  for (const roleId of memberRoles) {
+    const role = guildRoles[String(roleId)];
+    if (!role || !role.color) continue;
     if (role.position > bestPos) {
       bestPos = role.position;
       bestColor = role.color;
