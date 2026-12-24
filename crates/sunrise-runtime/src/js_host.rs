@@ -292,19 +292,28 @@ impl PluginHostState {
             self.bridge.mount_template(template)?;
         }
         for style_id in mutations.removed_stylesheets {
-            let _ = self.bridge.remove_stylesheet(&style_id);
-            self.registered_styles.lock().retain(|s| s != &style_id);
+            if self
+                .bridge
+                .remove_plugin_stylesheet(&self.plugin_id, &style_id)
+                .is_ok()
+            {
+                self.registered_styles.lock().retain(|s| s != &style_id);
+            }
         }
         for (style_id, source, layer) in mutations.stylesheets {
             let sheet = build_basic_stylesheet(&style_id, &source, layer);
-            self.bridge.upsert_stylesheet(sheet)?;
+            let scoped_id = self
+                .bridge
+                .upsert_plugin_stylesheet(&self.plugin_id, sheet)?;
             let mut styles = self.registered_styles.lock();
-            if !styles.contains(&style_id) {
-                styles.push(style_id);
+            if !styles.contains(&scoped_id) {
+                styles.push(scoped_id);
             }
         }
         for (style_id, enabled) in mutations.toggled_stylesheets {
-            let _ = self.bridge.set_stylesheet_enabled(&style_id, enabled);
+            let _ = self
+                .bridge
+                .set_plugin_stylesheet_enabled(&self.plugin_id, &style_id, enabled);
         }
         for cmd in mutations.commands {
             let invoker = command_invoker.clone();
@@ -400,7 +409,9 @@ impl PluginHostState {
         let _ = self.bridge.unregister_plugin_keybinds(&self.plugin_id);
         let styles = std::mem::take(&mut *self.registered_styles.lock());
         for style_id in styles {
-            let _ = self.bridge.remove_stylesheet(&style_id);
+            let _ = self
+                .bridge
+                .remove_plugin_stylesheet(&self.plugin_id, &style_id);
         }
     }
 }
@@ -2121,6 +2132,39 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
     Ok(store)
 }
 
+fn resolve_meta_scope<'a>(
+    plugin_id: &'a str,
+    scope: &str,
+    api: &str,
+) -> Result<&'a str, RuntimeError> {
+    if scope.is_empty() || scope == plugin_id {
+        Ok(plugin_id)
+    } else {
+        Err(RuntimeError::PermissionDenied(format!(
+            "{api}: plugin '{plugin_id}' cannot access metadata scope '{scope}'"
+        )))
+    }
+}
+
+fn validate_plugin_stylesheet_target(
+    bridge: &dyn HostBridge,
+    plugin_id: &str,
+    raw_id: &str,
+    api: &str,
+) -> Result<String, RuntimeError> {
+    let trimmed = raw_id.trim();
+    let scoped = sunrise_abi::scope_plugin_stylesheet_id(plugin_id, trimmed)?;
+    let prefix = format!("{}:", plugin_id.trim());
+    if !trimmed.starts_with(&prefix)
+        && bridge.list_stylesheet_ids().iter().any(|id| id == trimmed)
+    {
+        return Err(RuntimeError::PermissionDenied(format!(
+            "{api}: plugin '{plugin_id}' cannot modify stylesheet '{trimmed}'"
+        )));
+    }
+    Ok(scoped)
+}
+
 fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
     let meta = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
@@ -2132,7 +2176,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<Option<String>> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope, "meta.get")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 Ok(st.bridge.get_meta(eff_scope, sf, &key))
             },
         )
@@ -2147,7 +2192,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String, value_json: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope, "meta.set")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .set_meta(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2166,7 +2212,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope, "meta.remove")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .remove_meta(eff_scope, sf, &key)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2185,7 +2232,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String| -> rquickjs::Result<String> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = resolve_meta_scope(&st.plugin_id, &scope, "meta.snapshot")
+                    .map_err(|e| throw_js(&ctx, e))?;
                 serde_json::to_string(&st.bridge.snapshot_meta(eff_scope, sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             },
@@ -2197,11 +2245,11 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
     let st = state;
     meta.set(
         "clear",
-        Function::new(ctx.clone(), move |scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
-            let eff_scope = opt_null_string(scope)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| st.plugin_id.clone());
-            st.slots.meta_store().clear_scope(&eff_scope);
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+            let requested = opt_null_string(scope)?.unwrap_or_default();
+            let eff_scope = resolve_meta_scope(&st.plugin_id, &requested, "meta.clear")
+                .map_err(|e| throw_js(&ctx, e))?;
+            st.slots.meta_store().clear_scope(eff_scope);
             Ok(())
         })
         .map_err(make_err)?,
@@ -2280,9 +2328,7 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut template: TemplateDef = serde_json::from_str(&template_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if template.plugin_id.is_empty() {
-                    template.plugin_id = st.plugin_id.clone();
-                }
+                template.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().templates.push(template);
                     Ok(())
@@ -2309,9 +2355,7 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut batch: SlotCommitBatch = serde_json::from_str(&batch_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if batch.plugin_id.is_empty() {
-                    batch.plugin_id = st.plugin_id.clone();
-                }
+                batch.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().slot_batches.push(batch);
                     Ok(())
@@ -2422,17 +2466,25 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                         .require(PluginPermission::STYLESHEETS, "styles.add")
                         .map_err(|e| throw_js(&ctx, e))?;
                     let layer_order = parse_layer_order(opt_null_u8(layer));
+                    let scoped_id = validate_plugin_stylesheet_target(
+                        &*st.bridge,
+                        &st.plugin_id,
+                        &style_id,
+                        "styles.add",
+                    )
+                    .map_err(|e| throw_js(&ctx, e))?;
                     if st.is_staging() {
-                        st.pending.lock().stylesheets.push((style_id, css, layer_order));
+                        st.pending.lock().stylesheets.push((scoped_id, css, layer_order));
                         Ok(())
                     } else {
-                        let sheet = build_basic_stylesheet(&style_id, &css, layer_order);
-                        st.bridge
-                            .upsert_stylesheet(sheet)
+                        let sheet = build_basic_stylesheet(&scoped_id, &css, layer_order);
+                        let scoped_id = st
+                            .bridge
+                            .upsert_plugin_stylesheet(&st.plugin_id, sheet)
                             .map_err(|e| throw_js(&ctx, e.into()))?;
                         let mut reg = st.registered_styles.lock();
-                        if !reg.contains(&style_id) {
-                            reg.push(style_id);
+                        if !reg.contains(&scoped_id) {
+                            reg.push(scoped_id);
                         }
                         Ok(())
                     }
@@ -2450,14 +2502,21 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                 st.broker
                     .require(PluginPermission::STYLESHEETS, "styles.remove")
                     .map_err(|e| throw_js(&ctx, e))?;
+                let scoped_id = validate_plugin_stylesheet_target(
+                    &*st.bridge,
+                    &st.plugin_id,
+                    &style_id,
+                    "styles.remove",
+                )
+                .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
-                    st.pending.lock().removed_stylesheets.push(style_id);
+                    st.pending.lock().removed_stylesheets.push(scoped_id);
                     Ok(())
                 } else {
                     st.bridge
-                        .remove_stylesheet(&style_id)
+                        .remove_plugin_stylesheet(&st.plugin_id, &scoped_id)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    st.registered_styles.lock().retain(|s| s != &style_id);
+                    st.registered_styles.lock().retain(|s| s != &scoped_id);
                     Ok(())
                 }
             })
@@ -2475,12 +2534,19 @@ fn build_styles_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resu
                     st.broker
                         .require(PluginPermission::STYLESHEETS, "styles.setEnabled")
                         .map_err(|e| throw_js(&ctx, e))?;
+                    let scoped_id = validate_plugin_stylesheet_target(
+                        &*st.bridge,
+                        &st.plugin_id,
+                        &style_id,
+                        "styles.setEnabled",
+                    )
+                    .map_err(|e| throw_js(&ctx, e))?;
                     if st.is_staging() {
-                        st.pending.lock().toggled_stylesheets.push((style_id, enabled));
+                        st.pending.lock().toggled_stylesheets.push((scoped_id, enabled));
                         Ok(())
                     } else {
                         st.bridge
-                            .set_stylesheet_enabled(&style_id, enabled)
+                            .set_plugin_stylesheet_enabled(&st.plugin_id, &scoped_id, enabled)
                             .map_err(|e| throw_js(&ctx, e.into()))
                     }
                 },
@@ -2659,9 +2725,7 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                         .map_err(|e| throw_js(&ctx, e))?;
                     let mut cmd: CommandDef = serde_json::from_str(&cmd_json)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    if cmd.plugin_id.is_empty() {
-                        cmd.plugin_id = st.plugin_id.clone();
-                    }
+                    cmd.plugin_id = st.plugin_id.clone();
                     let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
                     let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
                     map.set(key, cb)?;
@@ -2716,9 +2780,7 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut kb: KeybindDef = serde_json::from_str(&kb_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if kb.plugin_id.is_empty() {
-                    kb.plugin_id = st.plugin_id.clone();
-                }
+                kb.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().keybinds.push(kb);
                     Ok(())
@@ -3006,13 +3068,15 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgAsset")
                 .map_err(|e| throw_js(&ctx, e))?;
+            let normalized_path = sunrise_abi::normalize_plugin_svg_asset_path(&st.plugin_id, &asset_path)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
             let bytes = svg_source.into_bytes();
             if st.is_staging() {
-                st.pending.lock().svg_assets.push((asset_path, bytes));
+                st.pending.lock().svg_assets.push((normalized_path, bytes));
                 Ok(())
             } else {
                 st.bridge
-                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
+                    .register_svg_asset(&st.plugin_id, &normalized_path, bytes)
                     .map_err(|e| throw_js(&ctx, e.into()))
             }
         })
@@ -3029,9 +3093,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ChatbarButtonSpec = serde_json::from_str(&button_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().chatbar_buttons.push(spec);
                 Ok(())
@@ -3074,9 +3136,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ContextMenuItemSpec = serde_json::from_str(&item_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().context_menu_items.push(spec);
                 Ok(())
@@ -3099,9 +3159,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: PluginSettingsSectionSpec = serde_json::from_str(&section_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().settings_sections.push(spec);
                 Ok(())
@@ -3144,13 +3202,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgIcon")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let clean = name.trim().trim_start_matches('/');
-            let asset_path = if clean.contains('/') && clean.ends_with(".svg") {
-                clean.to_owned()
-            } else {
-                let stem = clean.strip_suffix(".svg").unwrap_or(clean);
-                format!("sunrise/icons/{}/{stem}.svg", st.plugin_id)
-            };
+            let asset_path = sunrise_abi::normalize_plugin_svg_asset_path(&st.plugin_id, &name)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
             let bytes = svg_source.into_bytes();
             if st.is_staging() {
                 st.pending.lock().svg_assets.push((asset_path.clone(), bytes));
@@ -3174,9 +3227,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ModalSpec = serde_json::from_str(&modal_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().opened_modals.push(spec);
                 Ok(())
@@ -3254,9 +3305,7 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().endpoint_rules.push(spec);
                 Ok(())

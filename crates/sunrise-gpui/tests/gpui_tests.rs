@@ -3084,10 +3084,13 @@ fn chatbar_gift_left_splice_plugin_svg_icons_and_live_toggle() {
     let idle_svg = b"<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"8\" fill=\"currentColor\"/></svg>";
     let active_svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 4L20 20\" stroke=\"currentColor\" stroke-width=\"2\"/></svg>";
     let (idle_path, _idle_ref) =
-        register_plugin_svg_asset("sample-chat-plugin", "idle.svg", idle_svg.to_vec());
+        register_plugin_svg_asset("sample-chat-plugin", "idle.svg", idle_svg.to_vec()).unwrap();
     let (active_path, _active_ref) =
-        register_plugin_svg_asset("sample-chat-plugin", "active.svg", active_svg.to_vec());
-    assert_eq!(idle_path, normalize_plugin_svg_asset_path("sample-chat-plugin", "idle.svg"));
+        register_plugin_svg_asset("sample-chat-plugin", "active.svg", active_svg.to_vec()).unwrap();
+    assert_eq!(
+        idle_path,
+        normalize_plugin_svg_asset_path("sample-chat-plugin", "idle.svg").unwrap()
+    );
     assert_eq!(idle_path, "sunrise/icons/sample-chat-plugin/idle.svg");
     assert_eq!(active_path, "sunrise/icons/sample-chat-plugin/active.svg");
 
@@ -4218,12 +4221,14 @@ fn wave5_pure_generic_chatbar_multi_anchor_and_plugin_svg_lifecycle() {
         "multi-anchor-plugin",
         "left-icon.svg",
         b"<svg viewBox=\"0 0 24 24\"><rect width=\"20\" height=\"20\"/></svg>".to_vec(),
-    );
+    )
+    .unwrap();
     let (right_svg, _) = register_plugin_svg_asset(
         "multi-anchor-plugin",
         "right-icon.svg",
         b"<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"6\"/></svg>".to_vec(),
-    );
+    )
+    .unwrap();
 
     let mut out_check = [0u64; 3];
     unsafe {
@@ -5001,7 +5006,8 @@ fn wave51_chatbar_resting_gray_dead_center_and_left_right_teeter_animation() {
     clear_committed_hitboxes();
 
     let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
-    let (base_path, _) = register_plugin_svg_asset("teeter-plugin", "glyph.svg", svg_src.to_vec());
+    let (base_path, _) =
+        register_plugin_svg_asset("teeter-plugin", "glyph.svg", svg_src.to_vec()).unwrap();
 
     let rot_bytes = wrap_svg_with_center_rotation(svg_src, -12).expect("wrapped svg");
     let rot_str = std::str::from_utf8(&rot_bytes).expect("utf8");
@@ -6505,7 +6511,7 @@ fn assets_rotated_svg_cache_is_bounded() {
     };
 
     let svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 12h16\"/></svg>".to_vec();
-    let (base_path, _) = register_plugin_svg_asset("rot-plug", "rot-arrow.svg", svg);
+    let (base_path, _) = register_plugin_svg_asset("rot-plug", "rot-arrow.svg", svg).unwrap();
     let mut seen = BTreeSet::new();
     for angle in -30..=30 {
         let p = resolve_rotated_svg_asset(&base_path, angle);

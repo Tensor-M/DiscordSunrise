@@ -135,6 +135,7 @@ pub struct SunriseHostBridge {
     plugin_settings_sections: RwLock<Vec<PluginSettingsSectionSpec>>,
     plugin_settings_schemas: DashMap<String, Vec<PluginSettingDef>>,
     plugin_svg_assets: RwLock<BTreeMap<String, Vec<String>>>,
+    stylesheet_owners: RwLock<BTreeMap<String, Option<String>>>,
 }
 
 impl SunriseHostBridge {
@@ -191,6 +192,7 @@ impl SunriseHostBridge {
             plugin_settings_sections: RwLock::new(Vec::new()),
             plugin_settings_schemas: DashMap::new(),
             plugin_svg_assets: RwLock::new(BTreeMap::new()),
+            stylesheet_owners: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -712,7 +714,8 @@ impl SlotCommitSink for SunriseHostBridge {
                 "svg asset path and bytes must not be empty".to_owned(),
             ));
         }
-        let (normalized, _) = register_plugin_svg_asset(plugin_id, asset_path, svg_bytes);
+        let (normalized, _) = register_plugin_svg_asset(plugin_id, asset_path, svg_bytes)
+            .map_err(BridgeError::InvalidArgument)?;
         let mut assets = self.plugin_svg_assets.write();
         let entry = assets.entry(plugin_id.to_owned()).or_default();
         if !entry.iter().any(|p| p == &normalized) {
@@ -892,11 +895,16 @@ impl SlotCommitSink for SunriseHostBridge {
 
 impl StylesheetRegistry for SunriseHostBridge {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
-        self.gpui.upsert_stylesheet(sheet)
+        let id = sheet.id.clone();
+        self.gpui.upsert_stylesheet(sheet)?;
+        self.stylesheet_owners.write().entry(id).or_insert(None);
+        Ok(())
     }
 
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
-        self.gpui.remove_stylesheet(stylesheet_id)
+        self.gpui.remove_stylesheet(stylesheet_id)?;
+        self.stylesheet_owners.write().remove(stylesheet_id);
+        Ok(())
     }
 
     fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError> {
@@ -905,6 +913,95 @@ impl StylesheetRegistry for SunriseHostBridge {
 
     fn list_stylesheet_ids(&self) -> Vec<String> {
         self.gpui.list_stylesheet_ids()
+    }
+
+    fn upsert_plugin_stylesheet(
+        &self,
+        plugin_id: &str,
+        mut sheet: CompiledStylesheet,
+    ) -> Result<String, BridgeError> {
+        let raw_id = sheet.id.trim().to_owned();
+        let scoped_id = sunrise_abi::scope_plugin_stylesheet_id(plugin_id, &raw_id)?;
+        {
+            let owners = self.stylesheet_owners.read();
+            if let Some(owner) = owners.get(&raw_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot overwrite stylesheet '{raw_id}'"
+                    )));
+                }
+            }
+            if let Some(owner) = owners.get(&scoped_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot overwrite stylesheet '{scoped_id}'"
+                    )));
+                }
+            }
+        }
+        sheet.id = scoped_id.clone();
+        self.gpui.upsert_stylesheet(sheet)?;
+        self.stylesheet_owners
+            .write()
+            .insert(scoped_id.clone(), Some(plugin_id.to_owned()));
+        Ok(scoped_id)
+    }
+
+    fn remove_plugin_stylesheet(
+        &self,
+        plugin_id: &str,
+        stylesheet_id: &str,
+    ) -> Result<(), BridgeError> {
+        let raw_id = stylesheet_id.trim();
+        let scoped_id = sunrise_abi::scope_plugin_stylesheet_id(plugin_id, raw_id)?;
+        {
+            let owners = self.stylesheet_owners.read();
+            if let Some(owner) = owners.get(raw_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot remove stylesheet '{raw_id}'"
+                    )));
+                }
+            }
+            if let Some(owner) = owners.get(&scoped_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot remove stylesheet '{scoped_id}'"
+                    )));
+                }
+            }
+        }
+        self.gpui.remove_stylesheet(&scoped_id)?;
+        self.stylesheet_owners.write().remove(&scoped_id);
+        Ok(())
+    }
+
+    fn set_plugin_stylesheet_enabled(
+        &self,
+        plugin_id: &str,
+        stylesheet_id: &str,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let raw_id = stylesheet_id.trim();
+        let scoped_id = sunrise_abi::scope_plugin_stylesheet_id(plugin_id, raw_id)?;
+        {
+            let owners = self.stylesheet_owners.read();
+            if let Some(owner) = owners.get(raw_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot toggle stylesheet '{raw_id}'"
+                    )));
+                }
+            }
+            if let Some(owner) = owners.get(&scoped_id) {
+                if owner.as_deref() != Some(plugin_id) {
+                    return Err(BridgeError::PermissionDenied(format!(
+                        "plugin '{plugin_id}' cannot toggle stylesheet '{scoped_id}'"
+                    )));
+                }
+            }
+        }
+        self.gpui.set_stylesheet_enabled(&scoped_id, enabled)
     }
 }
 

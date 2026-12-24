@@ -1290,7 +1290,13 @@ fn e2e_wave3_gui_mutations_silent_typing_chatbar_svg_and_native_settings() {
             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>"#.to_vec(),
         )
         .expect("register custom svg asset");
-    assert!(sunrise_gpui::assets::lookup_custom_asset("sunrise/test/badge.svg").is_some());
+    assert!(
+        sunrise_gpui::assets::lookup_custom_asset(
+            "sunrise/icons/silent-typing/sunrise/test/badge.svg"
+        )
+        .is_some()
+    );
+    assert!(sunrise_gpui::assets::lookup_custom_asset("sunrise/test/badge.svg").is_none());
 
     assert!(
         sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing"),

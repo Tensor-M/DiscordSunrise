@@ -16,7 +16,7 @@ pub use bridge::{
     ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher,
     SettingOptionType, SettingSelectChoice, SlotCommitSink, StorageProvider, StylesheetRegistry,
-    SyntheticGatewayInjector,
+    SyntheticGatewayInjector, normalize_plugin_svg_asset_path, scope_plugin_stylesheet_id,
 };
 pub use caps::SunriseCaps;
 pub use css::{

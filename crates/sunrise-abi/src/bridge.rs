@@ -234,11 +234,154 @@ pub trait SlotCommitSink: Send + Sync {
     }
 }
 
+pub fn normalize_plugin_svg_asset_path(
+    plugin_id: &str,
+    name: &str,
+) -> Result<String, BridgeError> {
+    let pid = plugin_id.trim();
+    if pid.is_empty()
+        || pid.contains('/')
+        || pid.contains('\\')
+        || pid.contains("..")
+        || pid.contains('\0')
+        || pid.chars().any(char::is_whitespace)
+    {
+        return Err(BridgeError::InvalidArgument(format!(
+            "invalid plugin_id for svg asset path: {plugin_id:?}"
+        )));
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "svg asset path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(BridgeError::InvalidArgument(
+            "svg asset path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if trimmed.contains('\\') {
+        return Err(BridgeError::InvalidArgument(format!(
+            "svg asset path must not contain backslashes: {name:?}"
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err(BridgeError::InvalidArgument(format!(
+            "svg asset path must not have leading or trailing slashes: {name:?}"
+        )));
+    }
+    let own_prefix = format!("sunrise/icons/{pid}/");
+    let relative = trimmed.strip_prefix(&own_prefix).unwrap_or(trimmed);
+    if relative.is_empty() {
+        return Err(BridgeError::InvalidArgument(format!(
+            "svg asset path must include an asset name: {name:?}"
+        )));
+    }
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(BridgeError::InvalidArgument(format!(
+                "svg asset path contains invalid path segment: {name:?}"
+            )));
+        }
+    }
+    let clean = relative.strip_suffix(".svg").unwrap_or(relative);
+    if clean.is_empty() || clean.ends_with('/') {
+        return Err(BridgeError::InvalidArgument(format!(
+            "svg asset path must include an asset stem: {name:?}"
+        )));
+    }
+    Ok(format!("{own_prefix}{clean}.svg"))
+}
+
+pub fn scope_plugin_stylesheet_id(
+    plugin_id: &str,
+    raw_id: &str,
+) -> Result<String, BridgeError> {
+    let pid = plugin_id.trim();
+    let sid = raw_id.trim();
+    if pid.is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "plugin_id must not be empty".to_owned(),
+        ));
+    }
+    if sid.is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "stylesheet_id must not be empty".to_owned(),
+        ));
+    }
+    let prefix = format!("{pid}:");
+    if sid.starts_with(&prefix) {
+        if sid.len() == prefix.len() {
+            return Err(BridgeError::InvalidArgument(
+                "stylesheet_id must not be empty".to_owned(),
+            ));
+        }
+        Ok(sid.to_owned())
+    } else {
+        Ok(format!("{prefix}{sid}"))
+    }
+}
+
 pub trait StylesheetRegistry: Send + Sync {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError>;
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError>;
     fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError>;
     fn list_stylesheet_ids(&self) -> Vec<String>;
+
+    fn upsert_plugin_stylesheet(
+        &self,
+        plugin_id: &str,
+        mut sheet: CompiledStylesheet,
+    ) -> Result<String, BridgeError> {
+        let raw_id = sheet.id.trim().to_owned();
+        let scoped_id = scope_plugin_stylesheet_id(plugin_id, &raw_id)?;
+        let prefix = format!("{}:", plugin_id.trim());
+        if !raw_id.starts_with(&prefix) && self.list_stylesheet_ids().iter().any(|id| id == &raw_id)
+        {
+            return Err(BridgeError::PermissionDenied(format!(
+                "plugin '{plugin_id}' cannot overwrite stylesheet '{raw_id}'"
+            )));
+        }
+        sheet.id = scoped_id.clone();
+        self.upsert_stylesheet(sheet)?;
+        Ok(scoped_id)
+    }
+
+    fn remove_plugin_stylesheet(
+        &self,
+        plugin_id: &str,
+        stylesheet_id: &str,
+    ) -> Result<(), BridgeError> {
+        let raw_id = stylesheet_id.trim();
+        let scoped_id = scope_plugin_stylesheet_id(plugin_id, raw_id)?;
+        let prefix = format!("{}:", plugin_id.trim());
+        if !raw_id.starts_with(&prefix) && self.list_stylesheet_ids().iter().any(|id| id == raw_id)
+        {
+            return Err(BridgeError::PermissionDenied(format!(
+                "plugin '{plugin_id}' cannot remove stylesheet '{raw_id}'"
+            )));
+        }
+        self.remove_stylesheet(&scoped_id)
+    }
+
+    fn set_plugin_stylesheet_enabled(
+        &self,
+        plugin_id: &str,
+        stylesheet_id: &str,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let raw_id = stylesheet_id.trim();
+        let scoped_id = scope_plugin_stylesheet_id(plugin_id, raw_id)?;
+        let prefix = format!("{}:", plugin_id.trim());
+        if !raw_id.starts_with(&prefix) && self.list_stylesheet_ids().iter().any(|id| id == raw_id)
+        {
+            return Err(BridgeError::PermissionDenied(format!(
+                "plugin '{plugin_id}' cannot toggle stylesheet '{raw_id}'"
+            )));
+        }
+        self.set_stylesheet_enabled(&scoped_id, enabled)
+    }
 }
 
 pub trait StorageProvider: Send + Sync {
@@ -323,4 +466,71 @@ impl<T> HostBridge for T where
         + Send
         + Sync
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_plugin_svg_asset_path_scopes_and_rejects_traversal() {
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "bell").unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "bell.svg").unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "sunrise/icons/my-plugin/bell.svg")
+                .unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("attacker", "icons/sunrise.svg").unwrap(),
+            "sunrise/icons/attacker/icons/sunrise.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("attacker", "sunrise/icons/victim/a.svg").unwrap(),
+            "sunrise/icons/attacker/sunrise/icons/victim/a.svg"
+        );
+        for bad in [
+            "",
+            "   ",
+            ".svg",
+            "/icons/sunrise.svg",
+            "icons/sunrise.svg/",
+            "../victim/icon.svg",
+            "a/../b.svg",
+            "./icon.svg",
+            "a//b.svg",
+            r"icons\sunrise.svg",
+            "sunrise/icons/my-plugin/",
+        ] {
+            assert!(
+                normalize_plugin_svg_asset_path("my-plugin", bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_plugin_stylesheet_id_namespaces_correctly() {
+        assert_eq!(
+            scope_plugin_stylesheet_id("victim-plugin", "victim-theme").unwrap(),
+            "victim-plugin:victim-theme"
+        );
+        assert_eq!(
+            scope_plugin_stylesheet_id("victim-plugin", "victim-plugin:victim-theme").unwrap(),
+            "victim-plugin:victim-theme"
+        );
+        assert_eq!(
+            scope_plugin_stylesheet_id("attacker", "victim-plugin:victim-theme").unwrap(),
+            "attacker:victim-plugin:victim-theme"
+        );
+        assert!(scope_plugin_stylesheet_id("", "theme").is_err());
+        assert!(scope_plugin_stylesheet_id("p", "").is_err());
+        assert!(scope_plugin_stylesheet_id("p", "p:").is_err());
+    }
 }

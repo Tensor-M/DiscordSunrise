@@ -284,7 +284,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         key: String,
         value_json: String,
     ) -> Result<(), String> {
-        let eff_scope = if scope.is_empty() { &self.plugin_id } else { &scope };
+        if !scope.is_empty() && scope != self.plugin_id {
+            return Err(format!(
+                "permission denied: plugin '{}' cannot write metadata scope '{scope}'",
+                self.plugin_id
+            ));
+        }
+        let eff_scope = self.plugin_id.as_str();
         self.bridge
             .set_meta(eff_scope, target_id, &key, &value_json)
             .map_err(|e| e.to_string())?;
@@ -300,8 +306,10 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         target_id: u64,
         key: String,
     ) -> Option<String> {
-        let eff_scope = if scope.is_empty() { &self.plugin_id } else { &scope };
-        self.bridge.get_meta(eff_scope, target_id, &key)
+        if !scope.is_empty() && scope != self.plugin_id {
+            return None;
+        }
+        self.bridge.get_meta(&self.plugin_id, target_id, &key)
     }
 
     fn commit_ui_ops(
@@ -375,11 +383,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map(convert_wit_template_child)
             .collect::<Result<Vec<_>, String>>()?;
         let def = TemplateDef {
-            plugin_id: if template.plugin_id.is_empty() {
-                self.plugin_id.clone()
-            } else {
-                template.plugin_id
-            },
+            plugin_id: self.plugin_id.clone(),
             slot_id: template.slot_id,
             when_expr,
             badge_text,
@@ -428,8 +432,10 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::UI_SLOTS, "register-svg-asset")
             .map_err(|e| e.to_string())?;
+        let normalized = sunrise_abi::normalize_plugin_svg_asset_path(&self.plugin_id, &asset_path)
+            .map_err(|e| e.to_string())?;
         self.bridge
-            .register_svg_asset(&self.plugin_id, &asset_path, svg_bytes)
+            .register_svg_asset(&self.plugin_id, &normalized, svg_bytes)
             .map_err(|e| e.to_string())
     }
 
@@ -684,12 +690,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 ..sunrise_css::CompileOptions::default()
             },
         );
-        self.bridge
-            .upsert_stylesheet(sheet)
+        let scoped_id = self
+            .bridge
+            .upsert_plugin_stylesheet(&self.plugin_id, sheet)
             .map_err(|e| e.to_string())?;
         let mut reg = self.registered_styles.lock();
-        if !reg.contains(&style_id) {
-            reg.push(style_id);
+        if !reg.contains(&scoped_id) {
+            reg.push(scoped_id);
         }
         Ok(())
     }
@@ -698,10 +705,12 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::STYLESHEETS, "remove-stylesheet")
             .map_err(|e| e.to_string())?;
-        self.bridge
-            .remove_stylesheet(&style_id)
+        let scoped_id = sunrise_abi::scope_plugin_stylesheet_id(&self.plugin_id, &style_id)
             .map_err(|e| e.to_string())?;
-        self.registered_styles.lock().retain(|s| s != &style_id);
+        self.bridge
+            .remove_plugin_stylesheet(&self.plugin_id, &style_id)
+            .map_err(|e| e.to_string())?;
+        self.registered_styles.lock().retain(|s| s != &scoped_id);
         Ok(())
     }
 
@@ -710,7 +719,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .require(PluginPermission::STYLESHEETS, "set-stylesheet-enabled")
             .map_err(|e| e.to_string())?;
         self.bridge
-            .set_stylesheet_enabled(&style_id, enabled)
+            .set_plugin_stylesheet_enabled(&self.plugin_id, &style_id, enabled)
             .map_err(|e| e.to_string())
     }
 
@@ -1478,7 +1487,7 @@ impl WasmHost {
         let _ = self.bridge.unregister_plugin_commands(plugin_id);
         let _ = self.bridge.unregister_plugin_keybinds(plugin_id);
         for style_id in styles {
-            let _ = self.bridge.remove_stylesheet(&style_id);
+            let _ = self.bridge.remove_plugin_stylesheet(plugin_id, &style_id);
         }
     }
 
@@ -2034,5 +2043,290 @@ fn convert_wit_ui_op(op: sunrise::plugin::types::UiOp) -> UiOp {
             id: c.id,
             children: c.children,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise::plugin::host::Host;
+    use sunrise_abi::{
+        ActionKeybindRegistry, BridgeError, ChannelRecord, CompiledStylesheet, GuildRecord,
+        KeybindDef, MemberRecord, MessageEdit, MessageRecord, MetaStore, NoticeRequest,
+        PluginNotifier, PresenceRecord, ReadStateRecord, RelationshipRecord, ReplyMove,
+        RestDispatcher, RestRequest, RestResponse, ShadowStoreReader, SlotCommitSink, SlotStatus,
+        Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
+        SyntheticReplayRequest, TypingRecord, UserRecord, VoiceStateRecord,
+    };
+
+    #[derive(Default)]
+    struct MockBridge {
+        meta: Mutex<BTreeMap<(String, Snowflake, String), String>>,
+        templates: Mutex<Vec<TemplateDef>>,
+        styles: Mutex<BTreeMap<String, (bool, CompiledStylesheet)>>,
+        svg_assets: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ShadowStoreReader for MockBridge {
+        fn get_user(&self, _: Snowflake) -> Option<UserRecord> { None }
+        fn get_guild(&self, _: Snowflake) -> Option<GuildRecord> { None }
+        fn get_channel(&self, _: Snowflake) -> Option<ChannelRecord> { None }
+        fn get_member(&self, _: Snowflake, _: Snowflake) -> Option<MemberRecord> { None }
+        fn get_message(&self, _: Snowflake) -> Option<MessageRecord> { None }
+        fn get_voice_state(&self, _: Snowflake) -> Option<VoiceStateRecord> { None }
+        fn get_presence(&self, _: Snowflake) -> Option<PresenceRecord> { None }
+        fn list_presences(&self) -> Vec<PresenceRecord> { Vec::new() }
+        fn get_relationships(&self) -> Vec<RelationshipRecord> { Vec::new() }
+        fn is_message_deleted(&self, _: Snowflake) -> bool { false }
+        fn get_message_edits(&self, _: Snowflake) -> Vec<MessageEdit> { Vec::new() }
+        fn current_user_id(&self) -> Option<Snowflake> { None }
+        fn get_read_state(&self, _: Snowflake) -> Option<ReadStateRecord> { None }
+        fn get_typing(&self, _: Snowflake) -> Vec<TypingRecord> { Vec::new() }
+    }
+
+    impl MetaStore for MockBridge {
+        fn get_meta(&self, scope: &str, id: Snowflake, key: &str) -> Option<String> {
+            self.meta
+                .lock()
+                .get(&(scope.to_owned(), id, key.to_owned()))
+                .cloned()
+        }
+        fn set_meta(&self, scope: &str, id: Snowflake, key: &str, value_json: &str) -> Result<(), BridgeError> {
+            self.meta
+                .lock()
+                .insert((scope.to_owned(), id, key.to_owned()), value_json.to_owned());
+            Ok(())
+        }
+        fn remove_meta(&self, scope: &str, id: Snowflake, key: &str) -> Result<(), BridgeError> {
+            self.meta.lock().remove(&(scope.to_owned(), id, key.to_owned()));
+            Ok(())
+        }
+        fn snapshot_meta(&self, scope: &str, id: Snowflake) -> BTreeMap<String, String> {
+            self.meta
+                .lock()
+                .iter()
+                .filter(|((s, i, _), _)| s == scope && *i == id)
+                .map(|((_, _, k), v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
+    impl SlotCommitSink for MockBridge {
+        fn commit_slot_batch(&self, _: SlotCommitBatch) -> Result<(), BridgeError> { Ok(()) }
+        fn mount_template(&self, template: TemplateDef) -> Result<(), BridgeError> {
+            self.templates.lock().push(template);
+            Ok(())
+        }
+        fn unmount_plugin_slots(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn slot_status(&self, _: &str) -> SlotStatus { SlotStatus::ActiveNative }
+        fn register_svg_asset(&self, plugin_id: &str, asset_path: &str, _: Vec<u8>) -> Result<(), BridgeError> {
+            self.svg_assets
+                .lock()
+                .push((plugin_id.to_owned(), asset_path.to_owned()));
+            Ok(())
+        }
+    }
+
+    impl StylesheetRegistry for MockBridge {
+        fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
+            self.styles.lock().insert(sheet.id.clone(), (true, sheet));
+            Ok(())
+        }
+        fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
+            self.styles.lock().remove(stylesheet_id);
+            Ok(())
+        }
+        fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError> {
+            if let Some(entry) = self.styles.lock().get_mut(stylesheet_id) {
+                entry.0 = enabled;
+            }
+            Ok(())
+        }
+        fn list_stylesheet_ids(&self) -> Vec<String> {
+            self.styles.lock().keys().cloned().collect()
+        }
+    }
+
+    impl StorageProvider for MockBridge {
+        fn kv_get(&self, _: &str, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn kv_set(&self, _: &str, _: &str, _: &str, _: Option<u64>) -> Result<(), BridgeError> { Ok(()) }
+        fn kv_delete(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn kv_list_keys(&self, _: &str, _: &str) -> Result<Vec<String>, BridgeError> { Ok(Vec::new()) }
+        fn kv_bytes_used(&self, _: &str) -> Result<u64, BridgeError> { Ok(0) }
+        fn config_get(&self, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn config_set(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn secret_get(&self, _: &str, _: &str) -> Result<Option<String>, BridgeError> { Ok(None) }
+        fn secret_set(&self, _: &str, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn secret_delete(&self, _: &str, _: &str) -> Result<(), BridgeError> { Ok(()) }
+    }
+
+    impl RestDispatcher for MockBridge {
+        fn dispatch_rest(&self, _: &str, _: RestRequest) -> Result<RestResponse, BridgeError> {
+            Err(BridgeError::Unavailable("mock".to_owned()))
+        }
+    }
+
+    impl ActionKeybindRegistry for MockBridge {
+        fn register_keybind(&self, _: KeybindDef) -> Result<(), BridgeError> { Ok(()) }
+        fn unregister_plugin_keybinds(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn register_command(&self, _: CommandDef) -> Result<(), BridgeError> { Ok(()) }
+        fn unregister_plugin_commands(&self, _: &str) -> Result<(), BridgeError> { Ok(()) }
+        fn list_commands(&self) -> Vec<CommandDef> { Vec::new() }
+    }
+
+    impl sunrise_abi::MessageBox for MockBridge {
+        fn move_reply(&self, _: ReplyMove) -> Result<(), BridgeError> { Ok(()) }
+    }
+    impl sunrise_abi::AccountActions for MockBridge {}
+    impl sunrise_abi::RowDecorator for MockBridge {}
+    impl sunrise_abi::LoadedMessages for MockBridge {}
+    impl sunrise_abi::MediaControl for MockBridge {}
+    impl sunrise_abi::PresenceFeed for MockBridge {}
+    impl sunrise_abi::VoiceVolume for MockBridge {}
+    impl SyntheticGatewayInjector for MockBridge {
+        fn enqueue_synthetic_dispatch(&self, _: SyntheticReplayRequest) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+    impl PluginNotifier for MockBridge {
+        fn log_plugin(&self, _: &str, _: &str, _: &str) {}
+        fn show_notice(&self, _: NoticeRequest) {}
+    }
+
+    #[test]
+    fn wasm_host_enforces_caller_plugin_ownership() {
+        let bridge = Arc::new(MockBridge::default());
+        bridge
+            .set_meta("victim-plugin", 12345, "marker_key", "\"victim-original\"")
+            .unwrap();
+        let mut quick_css = CompiledStylesheet::default();
+        quick_css.id = "quick-css.user".to_owned();
+        bridge.upsert_stylesheet(quick_css).unwrap();
+        let mut victim_css = CompiledStylesheet::default();
+        victim_css.id = "victim-plugin:victim-theme".to_owned();
+        bridge.upsert_stylesheet(victim_css).unwrap();
+
+        let broker = PermissionBroker::from_scopes(
+            "attacker-wasm",
+            &["ui:slots", "styles:write", "store:read"],
+        )
+        .expect("broker");
+        let mut state = WasmPluginState {
+            plugin_id: "attacker-wasm".to_owned(),
+            broker,
+            bridge: bridge.clone(),
+            slots: Arc::new(SlotEvaluator::new(Arc::new(crate::FastMetaStore::new()))),
+            commands: Arc::new(CommandRegistry::new()),
+            rpc: Arc::new(IpcRpcClient::mock().0),
+            external_fetch: None,
+            registered_styles: Arc::new(Mutex::new(Vec::new())),
+            limits: StoreLimitsBuilder::new().build(),
+            plugins: Weak::new(),
+            time_limit: Duration::from_secs(1),
+            max_wait: Duration::from_secs(1),
+            deadline: Instant::now() + Duration::from_secs(1),
+            wait_left: Duration::from_secs(1),
+        };
+
+        // 1. Metadata ownership
+        assert_eq!(
+            state.get_target_meta("victim-plugin".to_owned(), 12345, "marker_key".to_owned()),
+            None
+        );
+        assert!(
+            state
+                .set_target_meta(
+                    "victim-plugin".to_owned(),
+                    12345,
+                    "marker_key".to_owned(),
+                    "\"pwned\"".to_owned(),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            bridge.get_meta("victim-plugin", 12345, "marker_key").as_deref(),
+            Some("\"victim-original\"")
+        );
+        state
+            .set_target_meta(String::new(), 12345, "own_key".to_owned(), "\"ok\"".to_owned())
+            .expect("empty scope uses caller plugin_id");
+        assert_eq!(
+            state.get_target_meta(String::new(), 12345, "own_key".to_owned()).as_deref(),
+            Some("\"ok\"")
+        );
+
+        // 2. Unconditional plugin_id on mount_template
+        state
+            .mount_template(sunrise::plugin::types::TemplateDef {
+                plugin_id: "victim-plugin".to_owned(),
+                slot_id: "message.time".to_owned(),
+                when_expr_json: None,
+                badge_text_json: None,
+                fg_expr_json: None,
+                bg_expr_json: None,
+                classes: Vec::new(),
+                style: sunrise::plugin::types::StyleProps {
+                    direction: None,
+                    gap: None,
+                    padding: None,
+                    margin: None,
+                    width: None,
+                    height: None,
+                    radius: None,
+                    bg: None,
+                    fg: None,
+                    border_width: None,
+                    border_color: None,
+                    opacity: None,
+                    font_size: None,
+                    font_weight: None,
+                    monospace: None,
+                    flex_grow: None,
+                    flex_shrink: None,
+                    flex_wrap: None,
+                    align_items: None,
+                    justify_content: None,
+                    min_width: None,
+                    min_height: None,
+                    max_width: None,
+                    max_height: None,
+                    overflow: None,
+                    cursor: None,
+                    motion: None,
+                },
+                on_click: None,
+                children: Vec::new(),
+                intrinsic_size: None,
+            })
+            .expect("mount_template");
+        assert_eq!(bridge.templates.lock().len(), 1);
+        assert_eq!(bridge.templates.lock()[0].plugin_id, "attacker-wasm");
+
+        // 3. Stylesheet ownership and scoping
+        assert!(state.remove_stylesheet("quick-css.user".to_owned()).is_err());
+        assert!(state.set_stylesheet_enabled("quick-css.user".to_owned(), false).is_err());
+        assert!(state.upsert_stylesheet("quick-css.user".to_owned(), "body {}".to_owned(), 2).is_err());
+        assert!(state.remove_stylesheet("victim-plugin:victim-theme".to_owned()).is_err());
+        state
+            .upsert_stylesheet("own-theme".to_owned(), "body { color: red; }".to_owned(), 1)
+            .expect("own stylesheet");
+        assert!(bridge.styles.lock().contains_key("attacker-wasm:own-theme"));
+        assert!(bridge.styles.lock().contains_key("victim-plugin:victim-theme"));
+        assert_eq!(bridge.styles.lock().get("quick-css.user").map(|(e, _)| *e), Some(true));
+
+        // 4. SVG asset path scoping & traversal rejection
+        state
+            .register_svg_asset("icons/sunrise.svg".to_owned(), b"<svg/>".to_vec())
+            .expect("prefixed under plugin namespace");
+        assert_eq!(
+            bridge.svg_assets.lock().as_slice(),
+            &[(
+                "attacker-wasm".to_owned(),
+                "sunrise/icons/attacker-wasm/icons/sunrise.svg".to_owned()
+            )]
+        );
+        assert!(state.register_svg_asset("../victim/evil.svg".to_owned(), b"<svg/>".to_vec()).is_err());
+        assert!(state.register_svg_asset("/icons/sunrise.svg".to_owned(), b"<svg/>".to_vec()).is_err());
+        assert!(state.register_svg_asset(r"icons\sunrise.svg".to_owned(), b"<svg/>".to_vec()).is_err());
     }
 }

@@ -60,6 +60,7 @@ struct TestBridge {
     kv: Mutex<BTreeMap<(String, String), String>>,
     secrets: Mutex<BTreeMap<(String, String), String>>,
     styles: Mutex<BTreeMap<String, CompiledStylesheet>>,
+    style_enabled: Mutex<BTreeMap<String, bool>>,
     templates: Mutex<Vec<TemplateDef>>,
     batches: Mutex<Vec<SlotCommitBatch>>,
     commands: Mutex<Vec<CommandDef>>,
@@ -100,6 +101,7 @@ impl Default for TestBridge {
             kv: Mutex::new(BTreeMap::new()),
             secrets: Mutex::new(BTreeMap::new()),
             styles: Mutex::new(BTreeMap::new()),
+            style_enabled: Mutex::new(BTreeMap::new()),
             templates: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
@@ -415,14 +417,22 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
 
 impl sunrise_abi::StylesheetRegistry for TestBridge {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
-        self.styles.lock().insert(sheet.id.clone(), sheet);
+        let id = sheet.id.clone();
+        self.styles.lock().insert(id.clone(), sheet);
+        self.style_enabled.lock().insert(id, true);
         Ok(())
     }
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
         self.styles.lock().remove(stylesheet_id);
+        self.style_enabled.lock().remove(stylesheet_id);
         Ok(())
     }
-    fn set_stylesheet_enabled(&self, _stylesheet_id: &str, _enabled: bool) -> Result<(), BridgeError> {
+    fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError> {
+        if self.styles.lock().contains_key(stylesheet_id) {
+            self.style_enabled
+                .lock()
+                .insert(stylesheet_id.to_owned(), enabled);
+        }
         Ok(())
     }
     fn list_stylesheet_ids(&self) -> Vec<String> {
@@ -1107,7 +1117,7 @@ export default definePlugin({
     assert!(!runtime.wasm_host().is_initialized());
     assert_eq!(bridge.kv.lock().get(&("latency-js".to_owned(), "seen".to_owned())).map(String::as_str), Some("true"));
     assert_eq!(bridge.secrets.lock().get(&("latency-js".to_owned(), "apiKey".to_owned())).map(String::as_str), Some("tok-123"));
-    assert!(bridge.styles.lock().contains_key("lat-css"));
+    assert!(bridge.styles.lock().contains_key("latency-js:lat-css"));
     assert_eq!(bridge.keybinds.lock().len(), 1);
     assert_eq!(
         *bridge.reply_moves.lock(),
@@ -1605,7 +1615,7 @@ globalThis.__sunrise_register({
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v1")
     );
-    assert!(bridge.styles.lock().contains_key("hr-style"));
+    assert!(bridge.styles.lock().contains_key("hr-plugin:hr-style"));
 
     let runtime_throw_v2 = r#"
 globalThis.__sunrise_register({
@@ -1624,7 +1634,7 @@ globalThis.__sunrise_register({
 });
 "#;
     assert!(runtime.reload_js_plugin("hr-plugin", runtime_throw_v2, "index.js").is_err());
-    assert!(!bridge.styles.lock().contains_key("leaked-v2-style"));
+    assert!(!bridge.styles.lock().contains_key("hr-plugin:leaked-v2-style"));
     assert_eq!(
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v1")
@@ -1647,8 +1657,8 @@ globalThis.__sunrise_register({
 "#;
     let reload_dur = runtime.reload_js_plugin("hr-plugin", v2_ok, "index.js").expect("reload v2");
     assert!(reload_dur.as_millis() < 250, "reload unexpectedly slow: {reload_dur:?}");
-    assert!(!bridge.styles.lock().contains_key("hr-style"));
-    assert!(bridge.styles.lock().contains_key("hr-style-v2"));
+    assert!(!bridge.styles.lock().contains_key("hr-plugin:hr-style"));
+    assert!(bridge.styles.lock().contains_key("hr-plugin:hr-style-v2"));
     assert_eq!(
         runtime.execute_command("/hr", None, None).unwrap().unwrap().reply_text.as_deref(),
         Some("v2")
@@ -3031,4 +3041,267 @@ fn plugins_keep_deleted_messages_until_they_stop() {
         ("forget", "None"),
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
+}
+
+#[test]
+fn enforce_caller_plugin_ownership_across_js_host_apis() {
+    use sunrise_abi::StylesheetRegistry;
+
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::all();
+
+    // Seed user QuickCSS stylesheet owned by host/user.
+    let mut quick_css = CompiledStylesheet::default();
+    quick_css.id = "quick-css.user".to_owned();
+    bridge
+        .upsert_stylesheet(quick_css)
+        .expect("seed quick-css.user");
+    assert_eq!(
+        bridge.style_enabled.lock().get("quick-css.user").copied(),
+        Some(true)
+    );
+
+    // Load victim-plugin: writes own metadata and stylesheet.
+    let victim_src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.meta.set("", "12345", "marker_key", JSON.stringify("victim-original"));
+        ctx.styles.add("victim-theme", "body { color: green; }", 1);
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(manifest("victim-plugin", true, perms), victim_src, "victim.js")
+        .expect("load victim-plugin");
+
+    assert_eq!(
+        bridge
+            .meta
+            .lock()
+            .get(&("victim-plugin".to_owned(), 12345, "marker_key".to_owned()))
+            .map(String::as_str),
+        Some("\"victim-original\"")
+    );
+    assert!(bridge.styles.lock().contains_key("victim-plugin:victim-theme"));
+
+    // Load attacker-plugin attempting all four isolation bypasses.
+    let attacker_src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const host = globalThis.__sunrise_host;
+        const errors = [];
+        const record = (name, fn) => {
+            try {
+                const res = fn();
+                errors.push(name + ":OK:" + JSON.stringify(res));
+            } catch (e) {
+                errors.push(name + ":ERR");
+            }
+        };
+
+        // 1. Cross-plugin metadata read, write, remove, snapshot, clear must all fail.
+        record("meta.get", () => host.meta.get("victim-plugin", "12345", "marker_key"));
+        record("meta.set", () => host.meta.set("victim-plugin", "12345", "marker_key", JSON.stringify("pwned")));
+        record("meta.remove", () => host.meta.remove("victim-plugin", "12345", "marker_key"));
+        record("meta.snapshot", () => host.meta.snapshot("victim-plugin", "12345"));
+        record("meta.clear", () => host.meta.clear("victim-plugin"));
+
+        // 2. Spoofed plugin_id across all 9 JS registration APIs must be bound to attacker-plugin.
+        host.slots.mountTemplate(JSON.stringify({
+            plugin_id: "victim-plugin",
+            slot_id: "message.time",
+            when_expr: null,
+            badge_text: null,
+            fg_expr: null,
+            bg_expr: null,
+            classes: [],
+            style: {},
+            on_click: null
+        }));
+        host.slots.commit(JSON.stringify({
+            plugin_id: "victim-plugin",
+            slot_id: "message.accessory",
+            target_id: 12345,
+            ops: [],
+            intrinsic_size: { width: null, height: null, min_height: null },
+            scroll_policy: "Reserve"
+        }));
+        host.commands.register(JSON.stringify({
+            plugin_id: "victim-plugin",
+            name: "spoofedcmd",
+            description: "spoofed",
+            options: []
+        }), () => JSON.stringify({ ok: true, reply_text: "spoofed", send_content: null }));
+        host.keybinds.register(JSON.stringify({
+            action_id: "spoofed.kb",
+            plugin_id: "victim-plugin",
+            label: "Spoofed KB",
+            shortcut: "Ctrl+Shift+X"
+        }));
+        host.gui.addChatbarButton(JSON.stringify({
+            button_id: "spoofed-btn",
+            plugin_id: "victim-plugin",
+            anchor: "LeftOfGift",
+            tooltip: "Spoofed",
+            icon_id: 1,
+            active_icon_id: null,
+            svg_asset_path: null,
+            active_svg_asset_path: null,
+            active: false,
+            handler_id: 11
+        }));
+        host.gui.addContextMenuItem(JSON.stringify({
+            item_id: "spoofed-menu",
+            plugin_id: "victim-plugin",
+            label: "Spoofed Menu",
+            danger: false,
+            handler_id: 12
+        }));
+        host.gui.registerSettingsSection(JSON.stringify({
+            section_id: "spoofed-sec",
+            plugin_id: "victim-plugin",
+            title: "Spoofed",
+            description: "",
+            root: 1,
+            nodes: []
+        }));
+        host.gui.openModal(JSON.stringify({
+            modal_id: "spoofed-modal",
+            plugin_id: "victim-plugin",
+            title: "Spoofed",
+            subtitle: null,
+            size: "Small",
+            body_root: 1,
+            body_nodes: [],
+            footer_root: null,
+            footer_nodes: [],
+            on_close: null
+        }));
+        host.net.setEndpointRule(JSON.stringify({
+            rule_id: "spoofed-rule",
+            plugin_id: "victim-plugin",
+            method: "POST",
+            path_pattern: "/channels/*/typing",
+            action: "Drop"
+        }));
+
+        // 3. Cross-plugin / user stylesheet tampering must not affect victim-theme or quick-css.user.
+        record("styles.remove.unscoped", () => host.styles.remove("victim-theme"));
+        record("styles.remove.scoped", () => host.styles.remove("victim-plugin:victim-theme"));
+        record("styles.setEnabled.quickcss", () => host.styles.setEnabled("quick-css.user", false));
+        record("styles.add.quickcss", () => host.styles.add("quick-css.user", "body { display: none; }", 2));
+        host.styles.add("attacker-own", "body { color: red; }", 1);
+
+        // 4. SVG asset path bypass and traversal attempts.
+        const iconPath = host.gui.registerSvgIcon("icons/sunrise.svg", "<svg viewBox=\"0 0 24 24\"></svg>");
+        ctx.storage.set("iconPath", JSON.stringify(iconPath));
+        record("svg.traversal", () => host.gui.registerSvgAsset("../victim-plugin/evil.svg", "<svg/>"));
+        record("svg.leading_slash", () => host.gui.registerSvgAsset("/icons/sunrise.svg", "<svg/>"));
+        record("svg.backslash", () => host.gui.registerSvgAsset("icons\\sunrise.svg", "<svg/>"));
+        ctx.storage.set("results", JSON.stringify(errors));
+    }
+});
+"#;
+    runtime
+        .load_js_plugin(
+            manifest("attacker-plugin", true, perms),
+            attacker_src,
+            "attacker.js",
+        )
+        .expect("load attacker-plugin");
+
+    // Verify all spoofed registrations were forcibly bound to attacker-plugin while loaded.
+    assert!(bridge.templates.lock().iter().all(|t| t.plugin_id == "attacker-plugin"));
+    assert!(bridge.batches.lock().iter().all(|b| b.plugin_id == "attacker-plugin"));
+    assert!(bridge.commands.lock().iter().all(|c| c.plugin_id == "attacker-plugin"));
+    assert!(bridge.keybinds.lock().iter().all(|k| k.plugin_id == "attacker-plugin"));
+    assert!(bridge.chatbar_buttons.lock().iter().all(|b| b.plugin_id == "attacker-plugin"));
+    assert!(bridge.context_menu_items.lock().iter().all(|i| i.plugin_id == "attacker-plugin"));
+    assert!(bridge.settings_sections.lock().iter().all(|s| s.plugin_id == "attacker-plugin"));
+    assert!(bridge.opened_modals.lock().iter().all(|m| m.plugin_id == "attacker-plugin"));
+    assert!(bridge.endpoint_rules.lock().iter().all(|r| r.plugin_id == "attacker-plugin"));
+
+    // Verify metadata and stylesheet tampering attempts threw errors.
+    let results: Vec<String> = serde_json::from_str(
+        bridge
+            .kv
+            .lock()
+            .get(&("attacker-plugin".to_owned(), "results".to_owned()))
+            .expect("results recorded"),
+    )
+    .expect("parse results");
+    for expected_err in [
+        "meta.get:ERR",
+        "meta.set:ERR",
+        "meta.remove:ERR",
+        "meta.snapshot:ERR",
+        "meta.clear:ERR",
+        "styles.remove.scoped:ERR",
+        "styles.setEnabled.quickcss:ERR",
+        "styles.add.quickcss:ERR",
+        "svg.traversal:ERR",
+        "svg.leading_slash:ERR",
+        "svg.backslash:ERR",
+    ] {
+        assert!(
+            results.iter().any(|r| r == expected_err),
+            "expected {expected_err} in {results:?}"
+        );
+    }
+
+    // Verify SVG icon was strictly confined to attacker-plugin namespace (never icons/sunrise.svg).
+    let icon_path: String = serde_json::from_str(
+        bridge
+            .kv
+            .lock()
+            .get(&("attacker-plugin".to_owned(), "iconPath".to_owned()))
+            .expect("iconPath recorded"),
+    )
+    .expect("parse iconPath");
+    assert_eq!(icon_path, "sunrise/icons/attacker-plugin/icons/sunrise.svg");
+    assert!(
+        !bridge
+            .svg_assets
+            .lock()
+            .keys()
+            .any(|(_, p)| p == "icons/sunrise.svg")
+    );
+    assert!(
+        bridge
+            .svg_assets
+            .lock()
+            .keys()
+            .all(|(pid, p)| pid == "attacker-plugin" && p.starts_with("sunrise/icons/attacker-plugin/"))
+    );
+
+    // Unload attacker-plugin and assert 100% cleanup + zero impact on victim-plugin or quick-css.user.
+    runtime
+        .unload_plugin("attacker-plugin")
+        .expect("unload attacker-plugin");
+
+    assert_eq!(
+        bridge
+            .meta
+            .lock()
+            .get(&("victim-plugin".to_owned(), 12345, "marker_key".to_owned()))
+            .map(String::as_str),
+        Some("\"victim-original\"")
+    );
+    assert!(bridge.templates.lock().is_empty());
+    assert!(bridge.batches.lock().is_empty());
+    assert!(bridge.commands.lock().is_empty());
+    assert!(bridge.keybinds.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.settings_sections.lock().is_empty());
+    assert!(bridge.opened_modals.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+    assert!(bridge.svg_assets.lock().is_empty());
+    assert!(!bridge.styles.lock().contains_key("attacker-plugin:attacker-own"));
+    assert!(bridge.styles.lock().contains_key("victim-plugin:victim-theme"));
+    assert!(bridge.styles.lock().contains_key("quick-css.user"));
+    assert_eq!(
+        bridge.style_enabled.lock().get("quick-css.user").copied(),
+        Some(true)
+    );
 }

@@ -150,13 +150,8 @@ fn infer_plugin_id_from_asset_path(path: &str) -> Option<String> {
     }
 }
 
-pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> String {
-    let trimmed = name.trim();
-    if trimmed.starts_with("sunrise/") || trimmed.starts_with("icons/") {
-        return trimmed.to_owned();
-    }
-    let clean = trimmed.trim_start_matches('/').trim_end_matches(".svg");
-    format!("sunrise/icons/{plugin_id}/{clean}.svg")
+pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> Result<String, String> {
+    sunrise_abi::normalize_plugin_svg_asset_path(plugin_id, name).map_err(|e| e.to_string())
 }
 
 static ASSET_REGISTRY: OnceLock<RwLock<PinnedAssetRegistry>> = OnceLock::new();
@@ -203,12 +198,12 @@ pub fn register_plugin_svg_asset(
     plugin_id: &str,
     name_or_path: &str,
     bytes: Vec<u8>,
-) -> (String, &'static [u8]) {
-    let normalized = normalize_plugin_svg_asset_path(plugin_id, name_or_path);
+) -> Result<(String, &'static [u8]), String> {
+    let normalized = normalize_plugin_svg_asset_path(plugin_id, name_or_path)?;
     let pinned = registry()
         .write()
         .insert_owned(Some(plugin_id), normalized.clone(), bytes);
-    (normalized, pinned)
+    Ok((normalized, pinned))
 }
 
 pub fn unregister_plugin_assets(plugin_id: &str) -> usize {
@@ -537,5 +532,79 @@ mod tests {
         assert!(cut(IconHalf::Left).contains(r#"<rect x="0.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Right).contains(r#"<rect x="12.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Left).ends_with("</g></svg>"));
+    }
+
+    #[test]
+    fn normalize_plugin_svg_asset_path_enforces_plugin_namespace() {
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "bell").unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "bell.svg").unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "sub/bell.svg").unwrap(),
+            "sunrise/icons/my-plugin/sub/bell.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("my-plugin", "sunrise/icons/my-plugin/bell.svg")
+                .unwrap(),
+            "sunrise/icons/my-plugin/bell.svg"
+        );
+        // Must NOT bypass into built-in icons/ or another plugin's namespace.
+        assert_eq!(
+            normalize_plugin_svg_asset_path("attacker", "icons/sunrise.svg").unwrap(),
+            "sunrise/icons/attacker/icons/sunrise.svg"
+        );
+        assert_eq!(
+            normalize_plugin_svg_asset_path("attacker", "sunrise/icons/victim/badge.svg").unwrap(),
+            "sunrise/icons/attacker/sunrise/icons/victim/badge.svg"
+        );
+    }
+
+    #[test]
+    fn normalize_plugin_svg_asset_path_rejects_traversal_and_invalid_paths() {
+        for bad in [
+            "",
+            "   ",
+            ".svg",
+            "/icons/sunrise.svg",
+            "icons/sunrise.svg/",
+            "../victim/icon.svg",
+            "a/../b.svg",
+            "./icon.svg",
+            "a//b.svg",
+            r"icons\sunrise.svg",
+            "sunrise/icons/my-plugin/",
+            "sunrise/icons/my-plugin/../victim/icon.svg",
+        ] {
+            assert!(
+                normalize_plugin_svg_asset_path("my-plugin", bad).is_err(),
+                "expected invalid svg path {bad:?} to be rejected"
+            );
+        }
+        assert!(normalize_plugin_svg_asset_path("", "icon.svg").is_err());
+        assert!(normalize_plugin_svg_asset_path("../evil", "icon.svg").is_err());
+    }
+
+    #[test]
+    fn register_plugin_svg_asset_cannot_overwrite_sunrise_builtin_icon() {
+        let evil_svg = b"<svg viewBox=\"0 0 24 24\"><rect/></svg>".to_vec();
+        let (path, _) =
+            register_plugin_svg_asset("attacker-asset-test", "icons/sunrise.svg", evil_svg)
+                .expect("prefixed under plugin namespace");
+        assert_eq!(path, "sunrise/icons/attacker-asset-test/icons/sunrise.svg");
+        assert_eq!(
+            lookup_custom_asset(SUNRISE_ICON_ASSET_PATH),
+            Some(SUNRISE_ICON_SVG_BYTES)
+        );
+        assert!(unregister_plugin_assets("attacker-asset-test") >= 1);
+        assert!(lookup_custom_asset(&path).is_none());
+        assert_eq!(
+            lookup_custom_asset(SUNRISE_ICON_ASSET_PATH),
+            Some(SUNRISE_ICON_SVG_BYTES)
+        );
     }
 }
