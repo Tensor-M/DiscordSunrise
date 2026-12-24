@@ -3032,3 +3032,319 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+#[test]
+fn js_meta_apis_enforce_caller_scope_and_isolate_plugins() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Seed victim plugin-b metadata in both HostBridge and FastMetaStore.
+    sunrise_abi::MetaStore::set_meta(bridge.as_ref(), "plugin-b", 12345, "canary_key", r#""victim-secret""#)
+        .expect("seed bridge meta");
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#);
+
+    let attacker_script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const tryOp = (label, fn) => {
+            try {
+                const res = fn();
+                ctx.log("info", label + ":ok:" + JSON.stringify(res));
+            } catch (e) {
+                ctx.log("info", label + ":err:" + String(e));
+            }
+        };
+        // Cross-plugin attempts must all be rejected.
+        tryOp("get_other", () => ctx.meta.get("plugin-b", "12345", "canary_key"));
+        tryOp("set_other", () => ctx.meta.set("plugin-b", "12345", "canary_key", "\"overwritten-by-plugin-a\""));
+        tryOp("remove_other", () => ctx.meta.remove("plugin-b", "12345", "canary_key"));
+        tryOp("snapshot_other", () => ctx.meta.snapshot("plugin-b", "12345"));
+        tryOp("clear_other", () => ctx.meta.clear("plugin-b"));
+
+        // Self-scoped and empty-scoped calls must still succeed.
+        ctx.meta.set("", "12345", "own_key", "\"self-val\"");
+        tryOp("get_self", () => ctx.meta.get("plugin-a-meta", "12345", "own_key"));
+        tryOp("snapshot_self", () => ctx.meta.snapshot("", "12345"));
+        ctx.meta.remove("plugin-a-meta", "12345", "own_key");
+        ctx.meta.clear();
+        ctx.meta.clear("");
+        ctx.meta.clear("plugin-a-meta");
+    }
+});
+"#;
+
+    // Zero-permission attacker plugin.
+    runtime
+        .load_js_plugin(
+            manifest("plugin-a-meta", false, PluginPermission::empty()),
+            attacker_script,
+            "attacker.js",
+        )
+        .expect("load attacker");
+
+    let logs: Vec<String> = bridge
+        .logs
+        .lock()
+        .iter()
+        .map(|(_, _, msg)| msg.clone())
+        .collect();
+    for op in ["get_other", "set_other", "remove_other", "snapshot_other", "clear_other"] {
+        assert!(
+            logs.iter().any(|m| m.starts_with(&format!("{op}:err:")) && m.contains("permission denied")),
+            "expected {op} to fail with permission denied, got logs: {logs:?}"
+        );
+    }
+    assert!(
+        logs.iter().any(|m| m == r#"get_self:ok:"\"self-val\"""#),
+        "expected self-scoped meta.get to succeed, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("snapshot_self:ok:") && m.contains("own_key")),
+        "expected empty-scoped meta.snapshot to succeed, got logs: {logs:?}"
+    );
+
+    // Victim's HostBridge and FastMetaStore entries must remain completely intact.
+    assert_eq!(
+        sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "plugin-b", 12345, "canary_key").as_deref(),
+        Some(r#""victim-secret""#)
+    );
+    let victim_tpl = TemplateDef {
+        plugin_id: "plugin-b".to_owned(),
+        slot_id: "message.header".to_owned(),
+        when_expr: Some(TemplateExpr::Meta("canary_key".to_owned())),
+        badge_text: Some(TemplateExpr::Meta("canary_key".to_owned())),
+        ..TemplateDef::default()
+    };
+    let compiled = runtime.slots().meta_store().compile_template(&victim_tpl);
+    let mut scratch = TemplateScratch::default();
+    assert!(
+        runtime
+            .slots()
+            .meta_store()
+            .eval_template_into_with_locks(&compiled, 12345, None, &mut scratch),
+        "victim FastMetaStore entry must survive attacker meta.clear('plugin-b')"
+    );
+    assert_eq!(scratch.text, "victim-secret");
+}
+
+#[test]
+fn js_registration_apis_overwrite_spoofed_plugin_id_and_cleanup_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let script = r##"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.slots.mountTemplate(JSON.stringify({
+            plugin_id: "plugin-b",
+            slot_id: "message.header",
+            when_expr: null,
+            badge_text: null,
+            fg_expr: null,
+            bg_expr: null,
+            classes: [],
+            style: {},
+            on_click: null,
+            children: [],
+            intrinsic_size: null
+        }));
+        ctx.slots.commit(JSON.stringify({
+            plugin_id: "plugin-b",
+            slot_id: "message.header",
+            target_id: 777,
+            ops: [{
+                ReplaceTree: {
+                    root: 1,
+                    nodes: [{
+                        id: 1,
+                        widget_type: { Toggle: true },
+                        style: {},
+                        classes: [],
+                        on_click: null,
+                        on_change: null,
+                        children: [],
+                        bind: { Setting: { plugin_id: "plugin-b", key: "k_commit" } }
+                    }]
+                }
+            }],
+            intrinsic_size: { width: null, height: null, min_height: null },
+            scroll_policy: "Reserve"
+        }));
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "plugin-b",
+            name: "spoofcmd",
+            description: "spoofed",
+            options: []
+        }), () => ({ ok: true }));
+        ctx.keybinds.register(JSON.stringify({
+            action_id: "spoof.kb",
+            plugin_id: "plugin-b",
+            label: "Spoof",
+            shortcut: "Ctrl+Shift+S",
+            handler_id: 1
+        }));
+        ctx.gui.addChatbarButton(JSON.stringify({
+            button_id: "spoof-btn",
+            plugin_id: "plugin-b",
+            anchor: "LeftOfGift",
+            tooltip: "Spoof",
+            icon_id: 1,
+            active_icon_id: null,
+            svg_asset_path: null,
+            active_svg_asset_path: null,
+            active: false,
+            handler_id: 2
+        }));
+        ctx.gui.addContextMenuItem(JSON.stringify({
+            item_id: "spoof-ctx",
+            plugin_id: "plugin-b",
+            label: "Spoof Item",
+            danger: false,
+            handler_id: 3
+        }));
+        ctx.gui.registerSettingsSection(JSON.stringify({
+            section_id: "spoof-sec",
+            plugin_id: "plugin-b",
+            title: "Spoof Sec",
+            description: "Desc",
+            root: 1,
+            nodes: [{
+                id: 1,
+                widget_type: { Toggle: false },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_sec" } }
+            }]
+        }));
+        ctx.gui.openModal(JSON.stringify({
+            modal_id: "spoof-modal",
+            plugin_id: "plugin-b",
+            title: "Spoof Modal",
+            body_root: 1,
+            body_nodes: [{
+                id: 1,
+                widget_type: { Toggle: true },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_body" } }
+            }],
+            footer_root: 2,
+            footer_nodes: [{
+                id: 2,
+                widget_type: { Toggle: false },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_footer" } }
+            }]
+        }));
+        ctx.net.setEndpointRule(JSON.stringify({
+            rule_id: "spoof-rule",
+            plugin_id: "plugin-b",
+            method: "POST",
+            path_pattern: "/channels/*/typing",
+            action: "Drop"
+        }));
+        ctx.slots.mount("message.accessory", "888", JSON.stringify([{
+            id: 1,
+            widget_type: { Toggle: true },
+            style: {},
+            classes: [],
+            on_click: null,
+            on_change: null,
+            children: [],
+            bind: { Setting: { plugin_id: "plugin-b", key: "k_mount" } }
+        }]));
+        ctx.gui.append("spoof-gui-rule", "#chatbar", JSON.stringify([{
+            id: 1,
+            widget_type: { Toggle: true },
+            style: {},
+            classes: [],
+            on_click: null,
+            on_change: null,
+            children: [],
+            bind: { Setting: { plugin_id: "plugin-b", key: "k_append" } }
+        }]));
+    }
+});
+"##;
+
+    let perms = PluginPermission::UI_SLOTS
+        | PluginPermission::COMMANDS
+        | PluginPermission::KEYBINDS
+        | PluginPermission::REST_INTERCEPT;
+    runtime
+        .load_js_plugin(manifest("plugin-a-reg", false, perms), script, "spoof.js")
+        .expect("load plugin-a-reg");
+
+    // Every single registration must be owned by "plugin-a-reg", never "plugin-b".
+    assert_eq!(bridge.templates.lock().len(), 1);
+    assert_eq!(bridge.templates.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.batches.lock().len(), 2);
+    assert!(bridge.batches.lock().iter().all(|b| b.plugin_id == "plugin-a-reg"));
+    assert_eq!(bridge.commands.lock().len(), 1);
+    assert_eq!(bridge.commands.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.keybinds.lock().len(), 1);
+    assert_eq!(bridge.keybinds.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.chatbar_buttons.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.context_menu_items.lock().len(), 1);
+    assert_eq!(bridge.context_menu_items.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.settings_sections.lock().len(), 1);
+    assert_eq!(bridge.settings_sections.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.opened_modals.lock().len(), 1);
+    assert_eq!(bridge.opened_modals.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock()[0].plugin_id, "plugin-a-reg");
+
+    // Every BindTarget::Setting must have been sanitized to "plugin-a-reg".
+    let check_bind = |node: &UiNode, key: &str| {
+        assert_eq!(
+            node.bind,
+            Some(BindTarget::Setting {
+                plugin_id: "plugin-a-reg".to_owned(),
+                key: key.to_owned(),
+            })
+        );
+    };
+    {
+        let batches = bridge.batches.lock();
+        match &batches[0].ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => check_bind(&nodes[0], "k_commit"),
+            _ => panic!("expected ReplaceTree"),
+        }
+        match &batches[1].ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => check_bind(&nodes[0], "k_mount"),
+            _ => panic!("expected ReplaceTree"),
+        }
+    }
+    check_bind(&bridge.settings_sections.lock()[0].nodes[0], "k_sec");
+    check_bind(&bridge.opened_modals.lock()[0].body_nodes[0], "k_modal_body");
+    check_bind(&bridge.opened_modals.lock()[0].footer_nodes[0], "k_modal_footer");
+    match &bridge.gui_rules.lock()[0].action {
+        sunrise_abi::ui::GuiMutationAction::Append { nodes, .. } => check_bind(&nodes[0], "k_append"),
+        _ => panic!("expected Append"),
+    }
+
+    // Unloading plugin-a-reg must remove ALL registrations, leaving zero entries behind.
+    runtime.unload_plugin("plugin-a-reg").expect("unload");
+    assert!(bridge.templates.lock().is_empty());
+    assert!(bridge.batches.lock().is_empty());
+    assert!(bridge.commands.lock().is_empty());
+    assert!(bridge.keybinds.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.settings_sections.lock().is_empty());
+    assert!(bridge.opened_modals.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+    assert!(bridge.gui_rules.lock().is_empty());
+}

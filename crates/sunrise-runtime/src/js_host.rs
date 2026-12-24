@@ -39,7 +39,9 @@ use sunrise_abi::{
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
 use crate::ipc_rpc::{ActivityPayload, IpcRpcClient};
-use crate::permissions::PermissionBroker;
+use crate::permissions::{
+    PermissionBroker, enforce_caller_scope, sanitize_ui_nodes, sanitize_ui_ops,
+};
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
 use exact_json::to_exact_json;
@@ -2132,7 +2134,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<Option<String>> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 Ok(st.bridge.get_meta(eff_scope, sf, &key))
             },
         )
@@ -2147,7 +2150,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String, value_json: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .set_meta(eff_scope, sf, &key, &value_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2166,7 +2170,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String, key: String| -> rquickjs::Result<()> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 st.bridge
                     .remove_meta(eff_scope, sf, &key)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
@@ -2185,7 +2190,8 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
             ctx.clone(),
             move |ctx: Ctx<'js>, scope: String, id: String| -> rquickjs::Result<String> {
                 let sf = parse_snowflake(&id).map_err(|e| throw_js(&ctx, e))?;
-                let eff_scope = if scope.is_empty() { &st.plugin_id } else { &scope };
+                let eff_scope = enforce_caller_scope(&st.plugin_id, Some(&scope))
+                    .map_err(|e| throw_js(&ctx, e))?;
                 serde_json::to_string(&st.bridge.snapshot_meta(eff_scope, sf))
                     .map_err(|e| throw_js(&ctx, e.into()))
             },
@@ -2197,13 +2203,16 @@ fn build_meta_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result
     let st = state;
     meta.set(
         "clear",
-        Function::new(ctx.clone(), move |scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
-            let eff_scope = opt_null_string(scope)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| st.plugin_id.clone());
-            st.slots.meta_store().clear_scope(&eff_scope);
-            Ok(())
-        })
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, scope: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+                let requested = opt_null_string(scope)?;
+                let eff_scope = enforce_caller_scope(&st.plugin_id, requested.as_deref())
+                    .map_err(|e| throw_js(&ctx, e))?;
+                st.slots.meta_store().clear_scope(eff_scope);
+                Ok(())
+            },
+        )
         .map_err(make_err)?,
     )
     .map_err(make_err)?;
@@ -2232,8 +2241,9 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                         .require(PluginPermission::UI_SLOTS, "slots.mount")
                         .map_err(|e| throw_js(&ctx, e))?;
                     let sf = parse_snowflake(&target_id).map_err(|e| throw_js(&ctx, e))?;
-                    let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                    let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
+                    sanitize_ui_nodes(&mut nodes, &st.plugin_id);
                     let root = nodes.first().map(|n| n.id);
                     let intrinsic_size: IntrinsicSize = match opt_null_string(intrinsic_json)? {
                         Some(raw) if !raw.trim().is_empty() && raw.trim() != "null" => {
@@ -2280,9 +2290,7 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut template: TemplateDef = serde_json::from_str(&template_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if template.plugin_id.is_empty() {
-                    template.plugin_id = st.plugin_id.clone();
-                }
+                template.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().templates.push(template);
                     Ok(())
@@ -2309,9 +2317,8 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut batch: SlotCommitBatch = serde_json::from_str(&batch_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if batch.plugin_id.is_empty() {
-                    batch.plugin_id = st.plugin_id.clone();
-                }
+                batch.plugin_id = st.plugin_id.clone();
+                sanitize_ui_ops(&mut batch.ops, &st.plugin_id);
                 if st.is_staging() {
                     st.pending.lock().slot_batches.push(batch);
                     Ok(())
@@ -2659,9 +2666,7 @@ fn build_commands_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                         .map_err(|e| throw_js(&ctx, e))?;
                     let mut cmd: CommandDef = serde_json::from_str(&cmd_json)
                         .map_err(|e| throw_js(&ctx, e.into()))?;
-                    if cmd.plugin_id.is_empty() {
-                        cmd.plugin_id = st.plugin_id.clone();
-                    }
+                    cmd.plugin_id = st.plugin_id.clone();
                     let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
                     let map: Object = ctx.globals().get("__sunrise_cmd_handlers")?;
                     map.set(key, cb)?;
@@ -2716,9 +2721,7 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut kb: KeybindDef = serde_json::from_str(&kb_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
-                if kb.plugin_id.is_empty() {
-                    kb.plugin_id = st.plugin_id.clone();
-                }
+                kb.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().keybinds.push(kb);
                     Ok(())
@@ -2841,8 +2844,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                         RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
                     )
                 })?;
-                let nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
+                sanitize_ui_nodes(&mut nodes, &st.plugin_id);
                 let root = nodes.last().map(|n| n.id);
                 let action = match mode {
                     0 => GuiMutationAction::Prepend { root, nodes },
@@ -3029,9 +3033,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ChatbarButtonSpec = serde_json::from_str(&button_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().chatbar_buttons.push(spec);
                 Ok(())
@@ -3074,9 +3076,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ContextMenuItemSpec = serde_json::from_str(&item_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().context_menu_items.push(spec);
                 Ok(())
@@ -3099,9 +3099,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: PluginSettingsSectionSpec = serde_json::from_str(&section_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
+            sanitize_ui_nodes(&mut spec.nodes, &st.plugin_id);
             if st.is_staging() {
                 st.pending.lock().settings_sections.push(spec);
                 Ok(())
@@ -3174,9 +3173,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: ModalSpec = serde_json::from_str(&modal_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
+            sanitize_ui_nodes(&mut spec.body_nodes, &st.plugin_id);
+            sanitize_ui_nodes(&mut spec.footer_nodes, &st.plugin_id);
             if st.is_staging() {
                 st.pending.lock().opened_modals.push(spec);
                 Ok(())
@@ -3254,9 +3253,7 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                 .map_err(|e| throw_js(&ctx, e))?;
             let mut spec: EndpointRuleSpec = serde_json::from_str(&rule_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
-            if spec.plugin_id.is_empty() {
-                spec.plugin_id = st.plugin_id.clone();
-            }
+            spec.plugin_id = st.plugin_id.clone();
             if st.is_staging() {
                 st.pending.lock().endpoint_rules.push(spec);
                 Ok(())
