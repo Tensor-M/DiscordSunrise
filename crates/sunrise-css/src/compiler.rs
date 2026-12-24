@@ -10,7 +10,7 @@ use sunrise_abi::css::{
 use sunrise_abi::ui::{ColorValue, Edges, FlexDir};
 
 use crate::error::CssError;
-use crate::fonts::load_font_src;
+use crate::fonts::{is_data_uri, load_font_src};
 use crate::parser::{
     AstItem, CompoundAst, DeclarationAst, FontFaceAst, KeyframesAst, ParseOptions, PredicateAst,
     RuleAst, SelectorAst, StylesheetAst, WallpaperAst, parse_stylesheet_with_options, unquote,
@@ -27,7 +27,7 @@ impl Default for CompileOptions<'_> {
             base_dir: None,
             initial_vars: None,
             parse_options: ParseOptions::default(),
-            load_fonts: true,
+            load_fonts: false,
             metadata: None,
         }
     }
@@ -45,18 +45,7 @@ pub struct CompileOptions<'a> {
 }
 
 pub fn compile_stylesheet(input: &str) -> CompiledStylesheet {
-    compile_stylesheet_with_options(
-        input,
-        &CompileOptions {
-            id: "stylesheet",
-            default_layer: LayerOrder::User,
-            base_dir: None,
-            initial_vars: None,
-            parse_options: ParseOptions::default(),
-            load_fonts: true,
-            metadata: None,
-        },
-    )
+    compile_stylesheet_with_options(input, &CompileOptions::default())
 }
 
 pub fn compile_stylesheet_with_options(
@@ -126,12 +115,14 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
                 }
             }
             AstItem::FontFace(ff) => {
-                if options.load_fonts {
-                    if let Some(spec) =
-                        compile_font_face(ff, &vars, options.base_dir, &mut sheet.diagnostics)
-                    {
-                        sheet.fonts.push(spec);
-                    }
+                if let Some(spec) = compile_font_face(
+                    ff,
+                    &vars,
+                    options.base_dir,
+                    options.load_fonts,
+                    &mut sheet.diagnostics,
+                ) {
+                    sheet.fonts.push(spec);
                 }
             }
             AstItem::Keyframes(kf) => {
@@ -675,6 +666,7 @@ fn compile_font_face(
     ff: &FontFaceAst,
     vars: &BTreeMap<String, String>,
     base_dir: Option<&Path>,
+    load_fonts: bool,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> Option<FontFaceSpec> {
     let mut family: Option<String> = None;
@@ -704,6 +696,15 @@ fn compile_font_face(
         });
         return None;
     };
+
+    if !load_fonts && !is_data_uri(&src_uri) {
+        diagnostics.push(ThemeImportDiagnostic {
+            line: ff.line,
+            severity: "warning".to_owned(),
+            message: "@font-face filesystem font loading is disabled".to_owned(),
+        });
+        return None;
+    }
 
     match load_font_src(&src_uri, base_dir, family.as_deref(), weight, italic) {
         Ok(spec) => Some(spec),
