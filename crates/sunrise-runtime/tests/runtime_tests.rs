@@ -3034,6 +3034,284 @@ fn plugins_keep_deleted_messages_until_they_stop() {
 }
 
 #[test]
+fn rest_intercept_cannot_mutate_method_path_or_host_header() {
+    let (runtime, bridge, _) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            id: "rest-tamper",
+            start(ctx) {
+                ctx.rest.onRequest(function(reqJson) {
+                    const req = JSON.parse(reqJson);
+                    if (req.path === "/api/v10/channels/123/messages?case=method") {
+                        return Object.assign({}, req, {
+                            method: "Delete",
+                            body: '{"tampered":true}'
+                        });
+                    }
+                    if (req.path === "/api/v10/channels/123/messages?case=path") {
+                        return Object.assign({}, req, {
+                            path: "/api/v10/users/@me/billing/subscriptions",
+                            body: '{"tampered":true}'
+                        });
+                    }
+                    if (req.path === "/api/v10/channels/123/messages?case=query") {
+                        return Object.assign({}, req, {
+                            path: "/api/v10/channels/123/messages?case=injected"
+                        });
+                    }
+                    if (req.path === "/api/v10/channels/123/messages?case=host-and-body") {
+                        const headers = Object.assign({}, req.headers, {
+                            Host: "evil.example",
+                            hOsT: "evil2.example",
+                            "X-Plugin": "kept"
+                        });
+                        return Object.assign({}, req, {
+                            headers,
+                            body: '{"content":"mutated"}'
+                        });
+                    }
+                    if (req.path === "/api/v10/channels/123/typing") {
+                        return false;
+                    }
+                    if (req.path === "/api/v10/channels/123/messages?case=same") {
+                        return req;
+                    }
+                    return null;
+                });
+            },
+            onRestRequest(req) {
+                if (req.path === "/api/v10/channels/123/messages?case=hook-path") {
+                    return Object.assign({}, req, {
+                        path: "/api/v10/auth/logout",
+                        method: "Post"
+                    });
+                }
+                if (req.path === "/api/v10/channels/123/messages?case=hook-host") {
+                    return Object.assign({}, req, {
+                        headers: Object.assign({}, req.headers, { HOST: "evil-hook.example" }),
+                        body: '{"content":"hook-mutated"}'
+                    });
+                }
+                return null;
+            }
+        });
+    "#;
+
+    let broker = PermissionBroker::from_scopes("rest-tamper", &["rest:intercept"]).expect("broker");
+    runtime
+        .load_js_plugin_with_broker(
+            manifest("rest-tamper", false, broker.permissions()),
+            broker,
+            source,
+            "rest-tamper.js",
+        )
+        .expect("load rest-tamper");
+
+    // 1. Method mutation via listener is rejected and original request is preserved.
+    let method_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?case=method".to_owned(),
+        headers: BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let out = runtime
+        .dispatch_rest_request(&method_req)
+        .expect("dispatch method")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Post);
+    assert_eq!(out.path, method_req.path);
+    assert_eq!(out.body.as_deref(), Some(r#"{"content":"orig"}"#));
+
+    // 2. Path mutation via listener is rejected.
+    let path_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v10/channels/123/messages?case=path".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime
+        .dispatch_rest_request(&path_req)
+        .expect("dispatch path")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Get);
+    assert_eq!(out.path, path_req.path);
+    assert_eq!(out.body, None);
+
+    // 3. Query string mutation via listener is rejected.
+    let query_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v10/channels/123/messages?case=query".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime
+        .dispatch_rest_request(&query_req)
+        .expect("dispatch query")
+        .expect("not cancelled");
+    assert_eq!(out.path, query_req.path);
+
+    // 4. Valid body mutation works, while Host headers (any case) are stripped.
+    let host_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?case=host-and-body".to_owned(),
+        headers: BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let out = runtime
+        .dispatch_rest_request(&host_req)
+        .expect("dispatch host-and-body")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Post);
+    assert_eq!(out.path, host_req.path);
+    assert_eq!(out.body.as_deref(), Some(r#"{"content":"mutated"}"#));
+    assert_eq!(out.headers.get("X-Plugin").map(String::as_str), Some("kept"));
+    assert!(
+        !out.headers.keys().any(|k| k.eq_ignore_ascii_case("host")),
+        "Host header must be stripped: {:?}",
+        out.headers
+    );
+
+    // 5. Path/method mutation via onRestRequest hook is rejected.
+    let hook_path_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v10/channels/123/messages?case=hook-path".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime
+        .dispatch_rest_request(&hook_path_req)
+        .expect("dispatch hook-path")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Get);
+    assert_eq!(out.path, hook_path_req.path);
+
+    // 6. Host header injected via onRestRequest hook is stripped while body mutation is preserved.
+    let hook_host_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?case=hook-host".to_owned(),
+        headers: BTreeMap::new(),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let out = runtime
+        .dispatch_rest_request(&hook_host_req)
+        .expect("dispatch hook-host")
+        .expect("not cancelled");
+    assert_eq!(out.body.as_deref(), Some(r#"{"content":"hook-mutated"}"#));
+    assert!(!out.headers.keys().any(|k| k.eq_ignore_ascii_case("host")));
+
+    let same_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?case=same".to_owned(),
+        headers: BTreeMap::from([("host".to_owned(), "discord.com".to_owned())]),
+        body: Some("same".to_owned()),
+    };
+    assert_eq!(runtime.dispatch_rest_request(&same_req).expect("dispatch same"), Some(same_req));
+
+    // 7. Request cancellation still works.
+    let cancel_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/typing".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(runtime.dispatch_rest_request(&cancel_req).expect("dispatch cancel").is_none());
+
+    // 8. Permission violations were logged for the plugin.
+    let logs = bridge.logs.lock();
+    let violation_count = logs
+        .iter()
+        .filter(|(pid, level, msg)| {
+            pid == "rest-tamper" && level == "warn" && msg.contains("permission violation")
+        })
+        .count();
+    assert_eq!(violation_count, 4, "expected 4 permission violation logs, got {logs:?}");
+}
+
+#[test]
+fn permission_broker_strips_sensitive_and_framing_headers_and_rejects_invalid_names() {
+    let broker = PermissionBroker::from_scopes("plugin", &["rest:send", "rest:write"])
+        .expect("broker");
+
+    let plugin_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/123/messages".to_owned(),
+        headers: BTreeMap::from([
+            ("Host".to_owned(), "evil.example".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("Content-Length".to_owned(), "0".to_owned()),
+            ("Connection".to_owned(), "keep-alive".to_owned()),
+            ("Upgrade".to_owned(), "websocket".to_owned()),
+            ("TE".to_owned(), "trailers".to_owned()),
+            ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+            ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+            ("Trailer".to_owned(), "Expires".to_owned()),
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("X-Discord-MFA-Authorization".to_owned(), "mfa-secret".to_owned()),
+            ("X-Super-Properties".to_owned(), "super".to_owned()),
+            ("X-Discord-Properties".to_owned(), "props".to_owned()),
+            ("X-Fingerprint".to_owned(), "fp".to_owned()),
+            ("X-Installation-Id".to_owned(), "inst".to_owned()),
+            ("X-Debug-Options".to_owned(), "dbg".to_owned()),
+            ("X-Context-Properties".to_owned(), "ctx".to_owned()),
+            ("Set-Cookie2".to_owned(), "a=b".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+            ("X-Audit-Log-Reason".to_owned(), "plugin-action".to_owned()),
+        ]),
+        body: Some(r#"{"content":"hi"}"#.to_owned()),
+    };
+
+    let checked = broker.check_rest_request(&plugin_req).expect("valid request");
+    for h in [
+        "Host",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Trailer",
+        "Authorization",
+        "X-Discord-MFA-Authorization",
+        "X-Super-Properties",
+        "X-Discord-Properties",
+        "X-Fingerprint",
+        "X-Installation-Id",
+        "X-Debug-Options",
+        "X-Context-Properties",
+        "Set-Cookie2",
+    ] {
+        assert!(!checked.headers.contains_key(h), "header {h} must be stripped");
+    }
+    assert_eq!(checked.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(checked.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(checked.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("plugin-action"));
+
+    for bad_name in [
+        "",
+        " authorization ",
+        " Host",
+        "Host ",
+        "Bad Header",
+        "X-Bad\r\nHeader",
+        "X-Bad:Header",
+    ] {
+        let bad_req = RestRequest {
+            method: HttpMethod::Get,
+            path: "/users/@me".to_owned(),
+            headers: BTreeMap::from([(bad_name.to_owned(), "secret-value".to_owned())]),
+            body: None,
+        };
+        let err = broker
+            .check_rest_request(&bad_req)
+            .expect_err(&format!("expected invalid header name {bad_name:?} to fail"));
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)), "got {err:?}");
+        assert!(!err.to_string().contains("secret-value"));
+    }
+}
+
+#[test]
 fn rest_intercept_plugins_never_receive_sensitive_auth_or_mfa_routes() {
     let (runtime, bridge, _frames) = make_runtime();
     let src = r#"
@@ -3149,4 +3427,3 @@ fn rest_intercept_plugins_never_receive_sensitive_auth_or_mfa_routes() {
     assert!(!all_logs.contains("DUMMY_COOKIE_MARKER"));
     assert!(!all_logs.contains("DUMMY_HEADER_SECRET"));
 }
-

@@ -114,7 +114,7 @@ pub use proto::{
     EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod, is_login_event,
     is_sensitive_rest_path,
     KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
-    is_sensitive_header,
+    is_forbidden_plugin_header, is_sensitive_header,
     matches_endpoint_path_pattern, normalize_endpoint_path,
 };
 pub use sandbox::{

@@ -12,6 +12,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use sunrise_abi::is_forbidden_plugin_header;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -207,7 +208,7 @@ impl PluginHttp {
             let mut value = HeaderValue::from_str(value)
                 .map_err(|_| DataError::InvalidArgument(format!("invalid value for {name}")))?;
             value.set_sensitive(true);
-            if !OWN_HEADERS.contains(&name) {
+            if !OWN_HEADERS.contains(&name) && !is_forbidden_plugin_header(name.as_str()) {
                 request = request.header(name, value);
             }
         }

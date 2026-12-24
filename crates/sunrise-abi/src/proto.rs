@@ -79,12 +79,15 @@ pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
     };
 
     match rest.first().copied() {
-        Some("auth" | "oauth2" | "remote-auth") => true,
+        Some(
+            "auth" | "oauth2" | "remote-auth" | "mfa" | "phone-verifications" | "billing"
+            | "connections",
+        ) => true,
         Some("users") => {
             matches!(rest.get(1).copied(), Some("@me" | "%40me"))
                 && matches!(
                     rest.get(2).copied(),
-                    Some(
+                    None | Some(
                         "mfa"
                             | "tokens"
                             | "billing"
@@ -144,8 +147,34 @@ impl HttpMethod {
 
 pub fn is_sensitive_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "proxy-authorization"
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "set-cookie2"
+            | "proxy-authorization"
+            | "x-discord-mfa-authorization"
+            | "x-super-properties"
+            | "x-discord-properties"
+            | "x-fingerprint"
+            | "x-installation-id"
+            | "x-debug-options"
+            | "x-context-properties"
+    )
+}
+
+pub fn is_forbidden_plugin_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "keep-alive"
+            | "proxy-connection"
+            | "trailer"
     )
 }
 
