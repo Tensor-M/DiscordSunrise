@@ -1296,11 +1296,19 @@ impl WasmHost {
         broker: PermissionBroker,
         wasm_bytes: &[u8],
     ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+        let expected_id = broker.plugin_id().to_owned();
+        validate_plugin_id_syntax(&expected_id)?;
         let (mut store, instance, info) = self.open_core_plugin(wasm_bytes)?;
+        if info.id != expected_id {
+            return Err(RuntimeError::Wasm(format!(
+                "plugin describe() id {:?} does not match host-assigned id {:?}",
+                info.id, expected_id
+            )));
+        }
         let on_start = instance
             .get_typed_func::<(), i32>(&mut store, "sunrise_on_start")
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let plugin_id = info.id.clone();
+        let plugin_id = expected_id;
         let _ = self.unload_plugin(&plugin_id);
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let rc = on_start
@@ -1324,7 +1332,6 @@ impl WasmHost {
         if commands.is_empty() {
             return Ok(info);
         }
-        let broker = broker.with_plugin_id(&plugin_id);
         if let Err(err) = broker.require(PluginPermission::COMMANDS, "sunrise_commands") {
             self.bridge.log_plugin(&plugin_id, "warn", &err.to_string());
             return Ok(info);
@@ -1391,12 +1398,17 @@ impl WasmHost {
         broker: PermissionBroker,
         wasm_bytes: &[u8],
     ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
+        let expected_id = broker.plugin_id().to_owned();
+        validate_plugin_id_syntax(&expected_id)?;
         let (mut store, bindings, info) = self.open_component(broker, wasm_bytes)?;
-        let plugin_id = info.id.clone();
-        let state = store.data_mut();
-        state.plugin_id.clone_from(&plugin_id);
-        state.broker = state.broker.clone().with_plugin_id(&plugin_id);
-        let registered_styles = state.registered_styles.clone();
+        if info.id != expected_id {
+            return Err(RuntimeError::Wasm(format!(
+                "plugin describe() id {:?} does not match host-assigned id {:?}",
+                info.id, expected_id
+            )));
+        }
+        let plugin_id = expected_id;
+        let registered_styles = store.data().registered_styles.clone();
         let _ = self.unload_plugin(&plugin_id);
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let started = bindings
@@ -1756,11 +1768,35 @@ fn read_and_free_packed_string(
     Ok(Some(text))
 }
 
+fn validate_plugin_id_syntax(plugin_id: &str) -> Result<(), RuntimeError> {
+    if plugin_id.is_empty() {
+        return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
+    }
+    if plugin_id.len() > 64 {
+        return Err(RuntimeError::Wasm(format!("plugin id too long: {plugin_id}")));
+    }
+    let mut chars = plugin_id.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| RuntimeError::Wasm("the plugin has no id".to_owned()))?;
+    if !first.is_ascii_alphanumeric() {
+        return Err(RuntimeError::Wasm(format!(
+            "plugin id must start with alphanumeric: {plugin_id}"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(RuntimeError::Wasm(format!(
+            "plugin id contains invalid characters: {plugin_id}"
+        )));
+    }
+    Ok(())
+}
+
 fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<(), RuntimeError> {
     if info.id.trim().is_empty() {
         return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
     }
-    Ok(())
+    validate_plugin_id_syntax(&info.id)
 }
 
 fn read_core_commands(

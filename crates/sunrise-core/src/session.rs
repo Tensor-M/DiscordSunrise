@@ -1181,44 +1181,72 @@ impl SunriseCoreSession {
         wasm_path: &Path,
         disabled: &[String],
     ) -> Result<String, CoreError> {
+        let expected_id = wasm_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                CoreError::Runtime(RuntimeError::Wasm(format!(
+                    "wasm plugin path has no valid UTF-8 file stem: {}",
+                    wasm_path.display()
+                )))
+            })?
+            .to_owned();
+        validate_plugin_id(&expected_id)?;
+        let normalized_path = normalize_plugin_source_path(wasm_path);
+        if let Some(existing) = self.plugin_sources.read().get(&expected_id) {
+            if normalize_plugin_source_path(&existing.path) != normalized_path {
+                return Err(CoreError::Runtime(RuntimeError::Wasm(format!(
+                    "plugin id {expected_id:?} is already loaded from a different source path ({})",
+                    existing.path.display()
+                ))));
+            }
+        }
         let bytes = std::fs::read(wasm_path)?;
         let host = self.runtime.wasm_host();
         let mut info = host.describe_wasm_plugin(&bytes)?;
         validate_plugin_id(&info.id)?;
+        if info.id != expected_id {
+            return Err(CoreError::Runtime(RuntimeError::Wasm(format!(
+                "wasm plugin {} reported id {:?}, expected {:?}",
+                wasm_path.display(),
+                info.id,
+                expected_id
+            ))));
+        }
         if info.name.trim().is_empty() {
-            info.name.clone_from(&info.id);
+            info.name.clone_from(&expected_id);
         }
         let wanted: Vec<&str> = info.permissions.iter().map(String::as_str).collect();
-        let wanted = PermissionBroker::from_scopes(&info.id, &wanted)?.capabilities();
-        let mut allowed = PermissionBroker::from_scopes(&info.id, scopes)?.capabilities();
-        allowed.extend(self.load_allowed_permissions().remove(&info.id).unwrap_or_default());
+        let wanted = PermissionBroker::from_scopes(&expected_id, &wanted)?.capabilities();
+        let mut allowed = PermissionBroker::from_scopes(&expected_id, scopes)?.capabilities();
+        allowed.extend(self.load_allowed_permissions().remove(&expected_id).unwrap_or_default());
         let asks_for: Vec<String> =
             wanted.iter().filter(|scope| !allowed.contains(scope)).cloned().collect();
         let all_scopes: Vec<&str> =
             scopes.iter().copied().chain(wanted.iter().map(String::as_str)).collect();
-        let broker = PermissionBroker::from_scopes(&info.id, &all_scopes)?;
-        let is_disabled = disabled.contains(&info.id);
+        let broker = PermissionBroker::from_scopes(&expected_id, &all_scopes)?;
+        let is_disabled = disabled.contains(&expected_id);
         let enabled = !is_disabled && asks_for.is_empty();
         if enabled {
             host.load_wasm_plugin_bytes(broker.clone(), &bytes)?;
         } else {
-            let _ = host.unload_plugin(&info.id);
+            let _ = host.unload_plugin(&expected_id);
         }
         if !is_disabled && !asks_for.is_empty() {
-            self.save_plugin_disabled(&info.id, true);
+            self.save_plugin_disabled(&expected_id, true);
             let message = format!(
                 "{} needs permissions. Allow them in Sunrise's settings.",
                 info.name
             );
             self.bridge.show_notice(NoticeRequest {
-                plugin_id: info.id.clone(),
+                plugin_id: expected_id.clone(),
                 level: NoticeLevel::Info,
                 duration_ms: reading_time_ms(&message),
                 message,
             });
         }
         let manifest = PluginManifest {
-            id: info.id.clone(),
+            id: expected_id.clone(),
             name: info.name.clone(),
             version: info.version.clone(),
             description: info.description.clone(),
@@ -1226,7 +1254,7 @@ impl SunriseCoreSession {
             entry: wasm_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.wasm", info.id)),
+                .unwrap_or_else(|| format!("{}.wasm", expected_id)),
             builtin: true,
             is_wasm: true,
             permissions: broker.permissions(),
@@ -1242,7 +1270,7 @@ impl SunriseCoreSession {
                 asks_for,
             },
         );
-        let settings_defs = Some(&info.id)
+        let settings_defs = Some(&expected_id)
             .filter(|_| enabled)
             .and_then(|id| self.bridge.plugin_settings_schemas(id))
             .unwrap_or_default();
@@ -1253,14 +1281,14 @@ impl SunriseCoreSession {
             }
         }
         let saved = match enabled {
-            true => plugin_settings::load(self.bridge.storage(), &info.id, &settings_defs),
+            true => plugin_settings::load(self.bridge.storage(), &expected_id, &settings_defs),
             false => Default::default(),
         };
         for (k, v) in saved {
             if let Ok(v_json) = serde_json::to_string(&v) {
-                let _ = self.runtime.wasm_host().on_setting_change(&info.id, &k, &v_json);
+                let _ = self.runtime.wasm_host().on_setting_change(&expected_id, &k, &v_json);
             }
-            self.bridge.sync_plugin_setting(&info.id, &k, v.clone());
+            self.bridge.sync_plugin_setting(&expected_id, &k, v.clone());
             settings_values.insert(k, v);
         }
         {
@@ -1279,7 +1307,7 @@ impl SunriseCoreSession {
             list.push(manifest);
         }
         self.sync_native_settings_snapshot();
-        Ok(info.id)
+        Ok(expected_id)
     }
 
     pub fn load_wasm_plugins_from_dir(&self, dir: &Path) -> Result<Vec<String>, CoreError> {
@@ -2694,6 +2722,10 @@ fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String 
         count => format!("{count} plugins"),
     };
     format!("{count}. {source}.")
+}
+
+fn normalize_plugin_source_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

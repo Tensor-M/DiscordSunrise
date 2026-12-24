@@ -132,14 +132,16 @@ fn build_full_session(
             .unwrap_or_else(|e| panic!("install marketplace plugin {id}: {e}"));
     }
 
-    let wasm_path = root.join(
+    let built_wasm_path = root.join(
         "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
     );
     assert!(
-        wasm_path.is_file(),
+        built_wasm_path.is_file(),
         "missing built wasm plugin at {}",
-        wasm_path.display()
+        built_wasm_path.display()
     );
+    let wasm_path = data_dir.join("code-highlight.wasm");
+    std::fs::copy(&built_wasm_path, &wasm_path).expect("copy code-highlight wasm plugin");
     let wasm_id = session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load code-highlight wasm plugin");
@@ -1860,7 +1862,7 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     data.extend_from_slice(desc_json);
     push_sec(&mut core_wasm, 11, &data);
 
-    let wasm_path = tmp.path().join("core_ui.wasm");
+    let wasm_path = tmp.path().join("core-ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
     session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
@@ -2389,7 +2391,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         repo_root().join(
             "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
         ),
-        wasm_dir.join("my_copy.wasm"),
+        wasm_dir.join("code-highlight.wasm"),
     )
     .expect("built wasm plugin");
     let session = build_default_session(tmp.path(), None, false, None);
