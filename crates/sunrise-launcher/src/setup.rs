@@ -7,7 +7,7 @@ use std::time::Duration;
 use sunrise_abi::{BootStage, SunriseCaps};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::discord::{RunningDiscord, find_running, uses_phoenix};
+use crate::discord::{RunningDiscord, close_discord, find_running, uses_phoenix};
 use crate::error::LauncherError;
 use crate::links::{Places, point_to_discord, point_to_sunrise};
 use crate::phoenix_locator::{
@@ -225,27 +225,41 @@ pub fn install(
 }
 
 pub fn uninstall(places: &Places, delete_user_files: bool) -> Result<(), LauncherError> {
-    point_to_discord(places)?;
-    let _ = std::fs::remove_file(app_shortcut(places));
-    registry::delete_key(&places.uninstall_key());
+    let mut result = close_discord(&places.discord_dir);
+    result = result.and(point_to_discord(places));
 
     let dir = &places.sunrise_dir;
     delete_old_files(places);
-    let app_in_use = is_running_from(places);
-    if !app_in_use {
-        delete_file(&places.app_exe())?;
-    }
+
+    let mut files_result = Ok(());
     for name in LEFTOVER_FILES {
-        delete_file(&dir.join(name))?;
+        if *name == RECORD_FILE {
+            continue;
+        }
+        files_result = files_result.and(delete_file(&dir.join(name)));
     }
     for name in LEFTOVER_FOLDERS {
         let _ = std::fs::remove_dir_all(dir.join(name));
     }
     if delete_user_files {
-        delete_user_folder(places)?;
+        files_result = files_result.and(delete_user_folder(places));
     }
-    let _ = std::fs::remove_dir(dir);
-    Ok(())
+
+    let mut uninstaller_result = Ok(());
+    if files_result.is_ok() {
+        let app_in_use = is_running_from(places);
+        if !app_in_use {
+            uninstaller_result = uninstaller_result.and(delete_file(&places.app_exe()));
+        }
+        if uninstaller_result.is_ok() {
+            uninstaller_result = uninstaller_result.and(delete_file(&dir.join(RECORD_FILE)));
+            let _ = std::fs::remove_file(app_shortcut(places));
+            registry::delete_key(&places.uninstall_key());
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+
+    result.and(files_result).and(uninstaller_result)
 }
 
 fn delete_file(path: &Path) -> Result<(), LauncherError> {
@@ -266,18 +280,21 @@ fn delete_user_folder(places: &Places) -> Result<(), LauncherError> {
     let Ok(entries) = std::fs::read_dir(&places.sunrise_dir) else {
         return Ok(());
     };
+    let record = places.sunrise_dir.join(RECORD_FILE);
+    let mut result = Ok(());
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_same_file(&path, &places.app_exe()) {
+        if is_same_file(&path, &places.app_exe()) || is_same_file(&path, &record) {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(path)?;
-        } else {
-            delete_file(&path)?;
-        }
+        let deleted = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path).map_err(Into::into),
+            Ok(_) => delete_file(&path),
+            Err(err) => Err(err.into()),
+        };
+        result = result.and(deleted);
     }
-    Ok(())
+    result
 }
 
 fn is_same_file(a: &Path, b: &Path) -> bool {
