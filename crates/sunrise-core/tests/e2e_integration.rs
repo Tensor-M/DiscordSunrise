@@ -2775,7 +2775,7 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
     for id in ["echo-a", "echo-b", "echo-c"] {
         let bytes = build_echo_plugin(|wat| {
             wat.replace("\"echo\"", &format!("\"{id}\""))
-                .replace("\"Echo\"", &format!("\"{id}\""))
+                .replace(r"\00\01\00\00\04\00\00\00", r"\00\01\00\00\06\00\00\00")
         });
         std::fs::write(wasm_dir.join(format!("{id}.wasm")), bytes).unwrap();
     }
@@ -2794,9 +2794,10 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
         SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
     let before_wasm = session.snapshot_sync_count();
     let t0 = Instant::now();
-    let loaded_wasm = session.load_wasm_plugins_from_dir(&wasm_dir).expect("load wasm dir");
+    let mut loaded_wasm = session.load_wasm_plugins_from_dir(&wasm_dir).expect("load wasm dir");
     let wasm_elapsed = t0.elapsed();
-    assert_eq!(loaded_wasm.len(), 3);
+    loaded_wasm.sort();
+    assert_eq!(loaded_wasm, ["echo-a", "echo-b", "echo-c"]);
     assert_eq!(
         session.snapshot_sync_count() - before_wasm,
         1,
@@ -2938,4 +2939,3 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
         "batch_boot_and_clicks metrics: wasm_dir(3)={wasm_elapsed:?}, themes_dir(4)={themes_elapsed:?}, 50_noop_clicks={noop_clicks_elapsed:?}"
     );
 }
-
