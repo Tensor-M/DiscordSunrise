@@ -1,6 +1,9 @@
 use super::login::{self, server_field};
 use super::*;
 
+const DIRECT_MESSAGE: u8 = 1;
+const GROUP: u8 = 3;
+
 #[derive(Default)]
 pub(super) struct CachedRows {
     servers: DashMap<Snowflake, GuildRecord>,
@@ -52,12 +55,26 @@ impl ShadowStore {
         let Some(channel) = parse_channel(&row, None) else {
             return Ok(());
         };
-        let Some(server) = channel.guild_id else {
-            return Ok(());
-        };
         self.cached.channels.insert(channel.id, channel.clone());
-        self.fill_channel(server, channel);
+        match channel.guild_id {
+            Some(server) => self.fill_channel(server, channel),
+            None => self.fill_private_channel(channel),
+        }
         Ok(())
+    }
+
+    /// Discord does not send the ones at login that it already has in its cache.
+    pub(super) fn fill_private_channels(&self) {
+        for channel in self.cached.channels.iter().filter(|row| row.guild_id.is_none()) {
+            self.fill_private_channel(channel.clone());
+        }
+    }
+
+    fn fill_private_channel(&self, channel: ChannelRecord) {
+        let is_private = matches!(channel.channel_type, DIRECT_MESSAGE | GROUP);
+        if is_private && !self.cached.deleted.contains(&channel.id) {
+            self.channels.entry(channel.id).or_insert(channel);
+        }
     }
 
     pub(super) fn fill_from_cache(&self, server: Snowflake) {

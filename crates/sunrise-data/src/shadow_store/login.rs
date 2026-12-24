@@ -230,6 +230,7 @@ impl ShadowStore {
         for channel in list(data, "private_channels").filter_map(|v| parse_channel(v, None)) {
             self.channels.insert(channel.id, channel);
         }
+        self.fill_private_channels();
         if data.get("relationships").is_some_and(Value::is_array) {
             self.relationships.clear();
         }

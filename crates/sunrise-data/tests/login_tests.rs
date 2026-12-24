@@ -345,6 +345,48 @@ fn another_account_sees_its_own_channels_of_the_same_server() {
 }
 
 #[test]
+fn direct_messages_that_only_the_cache_has_are_known() {
+    let direct = |id: &str, user: &str| {
+        json!({ "id": id, "type": 1, "recipient_ids": [user] }).to_string()
+    };
+    let without_direct_messages = || {
+        let mut ready = ready();
+        ready.as_object_mut().unwrap().remove("private_channels");
+        ready
+    };
+    let recipients = |store: &ShadowStore, id| store.get_channel(id).map(|channel| channel.recipient_ids);
+
+    for is_before_login in [true, false] {
+        let store = ShadowStore::new();
+        if !is_before_login {
+            log_in(&store, &without_direct_messages());
+        }
+        store.ingest_cached_channel(&direct("7000", "101")).unwrap();
+        store.ingest_cached_channel(r#"{"id":"7001","type":3,"name":"us","recipient_ids":["101","102"]}"#).unwrap();
+        store.ingest_cached_channel(r#"{"id":"7002","type":0,"name":"of an unknown server"}"#).unwrap();
+        if is_before_login {
+            log_in(&store, &without_direct_messages());
+        }
+        assert_eq!(recipients(&store, 7000), Some(vec![101]), "{is_before_login}");
+        assert_eq!(recipients(&store, 7001), Some(vec![101, 102]));
+        assert!(store.get_channel(7002).is_none());
+
+        store.ingest_event("CHANNEL_DELETE", r#"{"id":"7000","type":1}"#).unwrap();
+        store.ingest_cached_channel(&direct("7000", "101")).unwrap();
+        assert!(store.get_channel(7000).is_none(), "it was closed");
+    }
+
+    let store = ShadowStore::new();
+    log_in(&store, &without_direct_messages());
+    store.ingest_cached_channel(&direct("7000", "101")).unwrap();
+    let mut other = without_direct_messages();
+    other["user"]["id"] = json!("150");
+    store.ingest_cached_channel(&direct("7003", "103")).unwrap();
+    log_in(&store, &other);
+    assert_eq!(recipients(&store, 7003), Some(vec![103]));
+}
+
+#[test]
 fn a_server_that_is_down_during_the_login_still_gets_its_cached_part() {
     let store = ShadowStore::new();
     fill_from_cache(&store);
