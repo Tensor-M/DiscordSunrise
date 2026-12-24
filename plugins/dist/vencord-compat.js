@@ -579,6 +579,16 @@ function flattenTree(rootNode, startId = 1) {
   return { root, nodes, handlers };
 }
 
+function parseJsonOrNull(raw) {
+  if (typeof raw !== "string" || raw === "")
+    return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 function createAccount(raw, listen) {
   return {
     getShowActivity: () => raw().getShowActivity() ?? null,
@@ -590,7 +600,7 @@ function createAccount(raw, listen) {
     markAllRead({ dms = true, mutedServers = true }, done) {
       const handlerId = listen((event) => {
         if (typeof event === "object" && "Input" in event)
-          done?.(JSON.parse(event.Input));
+          done?.(parseJsonOrNull(event.Input));
       });
       raw().markAllRead(dms, mutedServers, handlerId);
     }
@@ -601,8 +611,15 @@ var STATUS_DOT = "avatar-status-";
 function createDecorate(host) {
   const client = {
     replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
-    canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
+    canReplaceStatusDots: () => Boolean(host.raw()?.canReplaceStatusDots()),
     decorate(prefix, draw, options) {
+      const raw = host.raw();
+      if (!raw) {
+        return {
+          refresh() {},
+          stop() {}
+        };
+      }
       const handlerId = allocateHandlerId();
       const drawOne = (id) => {
         try {
@@ -622,16 +639,18 @@ function createDecorate(host) {
       host.onEvent(handlerId, (event) => {
         if (typeof event !== "object" || !("Submit" in event))
           return;
-        const ids = JSON.parse(event.Submit);
-        host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+        const ids = parseJsonOrNull(event.Submit);
+        if (!ids)
+          return;
+        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
       });
-      host.raw().addDecorator(prefix, handlerId, options?.beside);
+      raw.addDecorator(prefix, handlerId, options?.beside);
       return {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
-          host.raw().refreshDecorations(handlerId, ids);
+          host.raw()?.refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw().removeDecorator(handlerId)
+        stop: () => host.raw()?.removeDecorator(handlerId)
       };
     }
   };
@@ -640,13 +659,17 @@ function createDecorate(host) {
 
 function createLoaded(raw) {
   return {
-    loaded: (channelId) => JSON.parse(raw().loaded(channelId)),
-    get: (id) => JSON.parse(raw().get(id) ?? "null"),
+    loaded: (channelId) => parseJsonOrNull(raw().loaded(channelId)) ?? [],
+    get: (id) => parseJsonOrNull(raw().get(id)),
     keep: (id) => raw().keep(id),
     forget: (id) => raw().forget(id),
     onLoaded(handler) {
       const host = raw();
-      const id = host.onLoaded((messagesJson) => handler(JSON.parse(messagesJson)));
+      const id = host.onLoaded((messagesJson) => {
+        const messages = parseJsonOrNull(messagesJson);
+        if (messages)
+          handler(messages);
+      });
       return () => host.offLoaded(id);
     }
   };
@@ -654,10 +677,7 @@ function createLoaded(raw) {
 
 var REPEAT_MODES = ["off", "one", "all"];
 function createMedia(raw) {
-  const current = (app) => {
-    const json = raw().current(app);
-    return json ? JSON.parse(json) : null;
-  };
+  const current = (app) => parseJsonOrNull(raw().current(app));
   const control = (command) => (app) => raw().control(app, command);
   return {
     current,
@@ -684,7 +704,9 @@ function createOutgoing(raw) {
   return {
     onSend(handler) {
       const id = raw().onSend((messageJson) => {
-        const message = JSON.parse(messageJson);
+        const message = parseJsonOrNull(messageJson);
+        if (!message)
+          return null;
         const toRaw = (answer2) => answer2 === null ? false : answer2 ? answer2.content : null;
         const answer = handler(message);
         return answer instanceof Promise ? answer.then(toRaw) : toRaw(answer);
@@ -697,7 +719,7 @@ function createOutgoing(raw) {
 var COLLECT_MS = 100;
 function createPresences(host) {
   return {
-    listPresences: (userIds) => JSON.parse(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))),
+    listPresences: (userIds) => parseJsonOrNull(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))) ?? [],
     onPresences(run) {
       const handlerId = allocateHandlerId();
       let isWatching = true;
@@ -784,7 +806,9 @@ function createVoice(raw) {
     setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
     raiseLimit({ max, saved, onChange }) {
       raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
-        onChange?.(JSON.parse(raw().boosts()));
+        const boosts = parseJsonOrNull(raw().boosts());
+        if (boosts)
+          onChange?.(boosts);
       });
       const raise = ++raises;
       return () => {
@@ -804,15 +828,6 @@ function getRawHost() {
     throw new Error("sunrise host bridge is not initialized");
   }
   return g.__sunrise_host;
-}
-function parseJsonOrNull(raw) {
-  if (raw === null || raw === undefined || raw === "")
-    return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
 }
 function normalizeOutcome(result) {
   if (result === null || result === undefined || result === "Pass")
@@ -925,7 +940,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     getVoiceState: (userId) => parseJsonOrNull(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull(resolveHost().store.getRelationships()) ?? [],
-    isMessageDeleted: (id) => resolveHost().store.isMessageDeleted(toSnowflake(id)),
+    isMessageDeleted: (id) => Boolean(resolveHost().store.isMessageDeleted(toSnowflake(id))),
     getMessageEdits: (id) => parseJsonOrNull(resolveHost().store.getMessageEdits(toSnowflake(id))) ?? [],
     getReadState: (channelId) => parseJsonOrNull(resolveHost().store.getReadState(toSnowflake(channelId))),
     getTyping: (channelId) => parseJsonOrNull(resolveHost().store.getTyping(toSnowflake(channelId))) ?? [],
@@ -1381,7 +1396,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
-    fetch: async (url, options) => JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)),
+    fetch: async (url, options) => parseJsonOrNull(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)) ?? { status: 0, headers: {}, body: "" },
     gateway,
     rest,
     net,
@@ -1489,6 +1504,8 @@ function definePluginSettings(def) {
       return store;
     },
     load(values) {
+      if (!values || typeof values !== "object" || Array.isArray(values))
+        return;
       for (const [key, value] of Object.entries(values)) {
         if (key in def) {
           backing[key] = value;
@@ -1627,32 +1644,42 @@ function definePlugin(def) {
   };
 }
 
+var cachedHost = null;
+var cachedClient = null;
+function guiClient() {
+  const host = getRawHost();
+  if (host !== cachedHost || !cachedClient) {
+    cachedHost = host;
+    cachedClient = createSunriseClient();
+  }
+  return cachedClient.gui;
+}
 var guiFacade = {
-  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
-  replaceStatusDots: (draw) => createSunriseClient().gui.replaceStatusDots(draw),
-  canReplaceStatusDots: () => createSunriseClient().gui.canReplaceStatusDots(),
-  prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
-  append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
-  replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
-  removeChildren: (selector, ruleId) => createSunriseClient().gui.removeChildren(selector, ruleId),
-  hide: (selector, ruleId) => createSunriseClient().gui.hide(selector, ruleId),
-  patchStyle: (selector, style, ruleId) => createSunriseClient().gui.patchStyle(selector, style, ruleId),
-  removeRule: (ruleId) => createSunriseClient().gui.removeRule(ruleId),
-  registerSvgAsset: (assetPath, svgSource) => createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
-  registerSvgIcon: (name, svgXml) => createSunriseClient().gui.registerSvgIcon(name, svgXml),
-  addChatbarButton: (opts) => createSunriseClient().gui.addChatbarButton(opts),
-  removeChatbarButton: (buttonId) => createSunriseClient().gui.removeChatbarButton(buttonId),
-  mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
-  updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
-  unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
-  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
-  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
-  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
-  addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
-  registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
-  openModal: (opts) => createSunriseClient().gui.openModal(opts),
-  closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  clearAll: () => createSunriseClient().gui.clearAll()
+  decorate: (prefix, draw, options) => guiClient().decorate(prefix, draw, options),
+  replaceStatusDots: (draw) => guiClient().replaceStatusDots(draw),
+  canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
+  prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
+  append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
+  replaceChildren: (selector, tree, ruleId) => guiClient().replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector, ruleId) => guiClient().removeChildren(selector, ruleId),
+  hide: (selector, ruleId) => guiClient().hide(selector, ruleId),
+  patchStyle: (selector, style, ruleId) => guiClient().patchStyle(selector, style, ruleId),
+  removeRule: (ruleId) => guiClient().removeRule(ruleId),
+  registerSvgAsset: (assetPath, svgSource) => guiClient().registerSvgAsset(assetPath, svgSource),
+  registerSvgIcon: (name, svgXml) => guiClient().registerSvgIcon(name, svgXml),
+  addChatbarButton: (opts) => guiClient().addChatbarButton(opts),
+  removeChatbarButton: (buttonId) => guiClient().removeChatbarButton(buttonId),
+  mountChatbarButton: (opts) => guiClient().mountChatbarButton(opts),
+  updateChatbarButton: (opts) => guiClient().updateChatbarButton(opts),
+  unmountChatbarButton: (buttonId) => guiClient().unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => guiClient().mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => guiClient().updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => guiClient().unmountTitleBarButton(buttonId),
+  addContextMenuItem: (opts) => guiClient().addContextMenuItem(opts),
+  registerSettingsSection: (opts) => guiClient().registerSettingsSection(opts),
+  openModal: (opts) => guiClient().openModal(opts),
+  closeModal: (modalId) => guiClient().closeModal(modalId),
+  clearAll: () => guiClient().clearAll()
 };
 var ui2 = Object.assign({}, ui, { gui: guiFacade });
 

@@ -1,3 +1,5 @@
+import { parseJsonOrNull } from "../json.ts";
+
 export interface LoadedMessage {
   id: string;
   channel_id: string;
@@ -31,13 +33,16 @@ export interface RawLoaded {
 
 export function createLoaded(raw: () => RawLoaded): LoadedClient {
   return {
-    loaded: (channelId) => JSON.parse(raw().loaded(channelId)),
-    get: (id) => JSON.parse(raw().get(id) ?? "null"),
+    loaded: (channelId) => parseJsonOrNull<LoadedMessage[]>(raw().loaded(channelId)) ?? [],
+    get: (id) => parseJsonOrNull<LoadedMessage>(raw().get(id)),
     keep: (id) => raw().keep(id),
     forget: (id) => raw().forget(id),
     onLoaded(handler) {
       const host = raw();
-      const id = host.onLoaded((messagesJson) => handler(JSON.parse(messagesJson)));
+      const id = host.onLoaded((messagesJson) => {
+        const messages = parseJsonOrNull<LoadedMessage[]>(messagesJson);
+        if (messages) handler(messages);
+      });
       return () => host.offLoaded(id);
     },
   };
