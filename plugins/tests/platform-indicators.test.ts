@@ -30,7 +30,6 @@ describe("PlatformIndicators", () => {
   beforeEach(() => {
     host = createMockHost("platform-indicators", platformIndicators.permissions);
     settings.reset();
-    settings.store.where = "name";
   });
   afterEach(() => {
     platformIndicators.stop();
@@ -129,77 +128,22 @@ describe("PlatformIndicators", () => {
   });
 
   test("everything goes when it stops", () => {
-    settings.store.where = "both";
     platformIndicators.start();
-    expect(host.decorate.prefixes.length).toBe(5);
+    expect(host.decorate.prefixes.length).toBe(4);
     platformIndicators.stop();
     expect(host.decorate.prefixes).toEqual([]);
     expect(host.presences.watchers).toBe(0);
     expect(host.loaded.listening).toBe(0);
   });
 
-  const DOT = "avatar-status-";
-  const CHAT = "message-header-";
-  const LISTS = ["dm-name-box-", "member-row-", "profile-card-"];
-
-  test("shows each device in one place, and in chat beside the name", () => {
-    settings.reset();
+  test("shows devices beside names and leaves the status dots alone", () => {
+    const lists = ["dm-name-box-", "member-row-", "profile-card-"];
     platformIndicators.start();
     const shown = () => host.decorate.prefixes.sort();
-    expect(shown()).toEqual([DOT, CHAT]);
-    settings.store.where = "name";
-    expect(shown()).toEqual([LISTS[0], LISTS[1], CHAT, LISTS[2]]);
-    settings.store.where = "both";
-    expect(shown()).toEqual([DOT, LISTS[0], LISTS[1], CHAT, LISTS[2]]);
-    settings.store.where = "avatar";
+    expect(shown()).toEqual(["dm-name-box-", "member-row-", "message-header-", "profile-card-"]);
     settings.store.showInChat = false;
-    expect(shown()).toEqual([DOT]);
-  });
-
-  test("uses the names if the dots in this Discord cannot be replaced", () => {
-    settings.reset();
-    host.decorate.state.canReplaceStatusDots = false;
-    platformIndicators.start();
-    expect(host.decorate.prefixes.sort()).toEqual([LISTS[0], LISTS[1], CHAT, LISTS[2]]);
-  });
-
-  test("puts the most active device on the avatar and names all of them", () => {
-    settings.reset();
-    platformIndicators.start();
-    const dot = (devices: Record<string, string>) => {
-      host.presences.set(MAYA, devices);
-      collect();
-      return icons(`${DOT}${MAYA}`);
-    };
-    const [green, yellow, red] = ["69,163,102,255", "255,192,78,255", "218,62,68,255"];
-    expect(dot({ desktop_status: "idle" }).shown).toEqual([`desktop-dot ${yellow}`]);
-    expect(dot({ mobile_status: "dnd" }).shown).toEqual([`phone-dot ${red}`]);
-    expect(dot({ desktop_status: "idle", mobile_status: "online" })).toEqual({
-      shown: [`phone-dot ${green}`],
-      tooltips: ["Desktop: Idle, Phone: Online"],
-    });
-    expect(dot({ web_status: "online", mobile_status: "online" }).shown).toEqual([`phone-dot ${green}`]);
-    expect(dot({ web_status: "dnd", vr_status: "idle" }).shown).toEqual([`vr-dot ${yellow}`]);
-    expect(dot({ embedded_status: "online" }).shown).toEqual([`console-dot ${green}`]);
-  });
-
-  test("keeps Discord's dot for bots and for people it knows nothing about", () => {
-    settings.reset();
-    host.presences.set("56", { web_status: "online" });
-    host.state.users.set("56", { id: "56", username: "helper", bot: true } as any);
-    platformIndicators.start();
-    expect(host.decorate.show(`${DOT}56`)).toEqual([]);
-    expect(host.decorate.show(`${DOT}${MAYA}`)).toEqual([]);
-  });
-
-  test("finds the person if Discord only names the direct message", () => {
-    settings.reset();
-    channel(1, [MAYA]);
-    host.presences.set(MAYA, { desktop_status: "online" });
-    platformIndicators.start();
-    expect(icons(`${DOT}${CHANNEL}`).tooltips).toEqual(["Desktop: Online"]);
-    host.presences.set(MAYA, null);
-    collect();
-    expect(host.decorate.show(`${DOT}${CHANNEL}`)).toEqual([]);
+    expect(shown()).toEqual(lists);
+    settings.store.showInChat = true;
+    expect(shown()).toContain("message-header-");
   });
 });

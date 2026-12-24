@@ -225,25 +225,29 @@ pub fn install(
 }
 
 pub fn uninstall(places: &Places, delete_user_files: bool) -> Result<(), LauncherError> {
-    point_to_discord(places)?;
-    let _ = std::fs::remove_file(app_shortcut(places));
-    registry::delete_key(&places.uninstall_key());
+    let mut result = point_to_discord(places);
 
     let dir = &places.sunrise_dir;
     delete_old_files(places);
-    let app_in_use = is_running_from(places);
-    if !app_in_use {
-        delete_file(&places.app_exe())?;
-    }
     for name in LEFTOVER_FILES {
-        delete_file(&dir.join(name))?;
+        if *name != RECORD_FILE {
+            result = result.and(delete_file(&dir.join(name)));
+        }
     }
     for name in LEFTOVER_FOLDERS {
         let _ = std::fs::remove_dir_all(dir.join(name));
     }
     if delete_user_files {
-        delete_user_folder(places)?;
+        result = result.and(delete_user_folder(places));
     }
+    result?;
+
+    if !is_running_from(places) {
+        delete_file(&places.app_exe())?;
+    }
+    delete_file(&dir.join(RECORD_FILE))?;
+    let _ = std::fs::remove_file(app_shortcut(places));
+    registry::delete_key(&places.uninstall_key());
     let _ = std::fs::remove_dir(dir);
     Ok(())
 }
@@ -266,18 +270,21 @@ fn delete_user_folder(places: &Places) -> Result<(), LauncherError> {
     let Ok(entries) = std::fs::read_dir(&places.sunrise_dir) else {
         return Ok(());
     };
+    let record = places.sunrise_dir.join(RECORD_FILE);
+    let mut result = Ok(());
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_same_file(&path, &places.app_exe()) {
+        if is_same_file(&path, &places.app_exe()) || is_same_file(&path, &record) {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(path)?;
-        } else {
-            delete_file(&path)?;
-        }
+        let deleted = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(path).map_err(Into::into),
+            Ok(_) => delete_file(&path),
+            Err(err) => Err(err.into()),
+        };
+        result = result.and(deleted);
     }
-    Ok(())
+    result
 }
 
 fn is_same_file(a: &Path, b: &Path) -> bool {

@@ -1,7 +1,7 @@
 use std::error::Error;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use sunrise_abi::css::FontFaceSpec;
@@ -114,6 +114,51 @@ pub fn decode_font_spec(
     })
 }
 
+fn is_data_uri(src: &str) -> bool {
+    src.trim()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_relative_font_path(trimmed: &str) -> Result<&Path, CssError> {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_windows_drive_prefix(trimmed)
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(CssError::Io("invalid font path".to_owned()));
+    }
+
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(CssError::Io("invalid font path".to_owned()));
+    }
+
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CssError::Io("invalid font path".to_owned()));
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(CssError::Io("invalid font path".to_owned()));
+    }
+
+    Ok(rel)
+}
+
 pub fn load_font_src(
     src: &str,
     base_dir: Option<&Path>,
@@ -122,21 +167,57 @@ pub fn load_font_src(
     italic_hint: Option<bool>,
 ) -> Result<FontFaceSpec, CssError> {
     let trimmed = src.trim();
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if is_data_uri(trimmed) {
         let bytes = decode_data_uri(trimmed)?;
         return decode_font_spec(&bytes, family_hint, weight_hint, italic_hint);
     }
 
-    let path = if Path::new(trimmed).is_absolute() {
-        Path::new(trimmed).to_path_buf()
-    } else if let Some(dir) = base_dir {
-        dir.join(trimmed)
-    } else {
-        Path::new(trimmed).to_path_buf()
-    };
+    let dir = base_dir.ok_or_else(|| {
+        CssError::Io("filesystem font loading requires a base directory".to_owned())
+    })?;
+    let rel_path = validate_relative_font_path(trimmed)?;
 
-    let bytes = fs::read(&path)
-        .map_err(|e| CssError::Io(format!("failed to read font '{}': {e}", path.display())))?;
+    let canonical_base = fs::canonicalize(dir)
+        .map_err(|_| CssError::Io("failed to resolve font base directory".to_owned()))?;
+    let candidate = canonical_base.join(rel_path);
+    let canonical_candidate = fs::canonicalize(&candidate)
+        .map_err(|_| CssError::Io("failed to read font file".to_owned()))?;
+
+    if !canonical_candidate.starts_with(&canonical_base) || canonical_candidate == canonical_base {
+        return Err(CssError::Io("font path escapes base directory".to_owned()));
+    }
+
+    let pre_meta = fs::metadata(&canonical_candidate)
+        .map_err(|_| CssError::Io("failed to read font file".to_owned()))?;
+    if !pre_meta.is_file() {
+        return Err(CssError::Io("font path is not a regular file".to_owned()));
+    }
+
+    let max_bytes = MAX_DECOMPRESSED_FONT_BYTES as u64;
+    if pre_meta.len() > max_bytes {
+        return Err(CssError::Io("font file exceeds maximum size".to_owned()));
+    }
+
+    let file = File::open(&canonical_candidate)
+        .map_err(|_| CssError::Io("failed to read font file".to_owned()))?;
+    let open_meta = file
+        .metadata()
+        .map_err(|_| CssError::Io("failed to read font file".to_owned()))?;
+    if !open_meta.is_file() {
+        return Err(CssError::Io("font path is not a regular file".to_owned()));
+    }
+    if open_meta.len() > max_bytes {
+        return Err(CssError::Io("font file exceeds maximum size".to_owned()));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CssError::Io("failed to read font file".to_owned()))?;
+    if bytes.len() > MAX_DECOMPRESSED_FONT_BYTES {
+        return Err(CssError::Io("font file exceeds maximum size".to_owned()));
+    }
+
     decode_font_spec(&bytes, family_hint, weight_hint, italic_hint)
 }
 
