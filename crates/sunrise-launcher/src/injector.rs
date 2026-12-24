@@ -133,16 +133,45 @@ pub fn build_windows_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
     to_wide_null(&cmd)
 }
 
+fn validate_env_entry(key: &str, value: &str) -> Result<(), LauncherError> {
+    if key.is_empty() {
+        return Err(LauncherError::InvalidArg(
+            "environment variable key must not be empty".to_owned(),
+        ));
+    }
+    if key.contains('\0') {
+        return Err(LauncherError::InvalidArg(
+            "environment variable key must not contain NUL".to_owned(),
+        ));
+    }
+    if key.chars().skip(1).any(|c| c == '=') {
+        return Err(LauncherError::InvalidArg(format!(
+            "environment variable key must not contain '=' after index 0: {key}"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(LauncherError::InvalidArg(format!(
+            "environment variable value for '{key}' must not contain NUL"
+        )));
+    }
+    Ok(())
+}
+
 pub fn build_unicode_env_block(
     base: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
-) -> Vec<u16> {
+) -> Result<Vec<u16>, LauncherError> {
     let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (k, v) in base {
+        validate_env_entry(k, v)?;
         merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
     }
     for (k, v) in overrides {
+        validate_env_entry(k, v)?;
         merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+    }
+    if merged.is_empty() {
+        return Ok(vec![0, 0]);
     }
     let mut block: Vec<u16> = Vec::new();
     for (_, (k, v)) in merged {
@@ -152,7 +181,7 @@ pub fn build_unicode_env_block(
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 fn clean_dll_path(path: &Path) -> String {
@@ -203,7 +232,7 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
             Some(&mut written),
         )
     };
-    if write_ok.is_err() || written != byte_len {
+    if write_ok.is_err() {
         let code = unsafe { GetLastError().0 };
         unsafe {
             let _ = VirtualFreeEx(process, remote_mem, 0, MEM_RELEASE);
@@ -211,6 +240,16 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
         return Err(LauncherError::Win32 {
             api: "WriteProcessMemory",
             code,
+        });
+    }
+    if written != byte_len {
+        unsafe {
+            let _ = VirtualFreeEx(process, remote_mem, 0, MEM_RELEASE);
+        }
+        return Err(LauncherError::ShortWrite {
+            api: "WriteProcessMemory",
+            written,
+            expected: byte_len,
         });
     }
 
@@ -236,8 +275,20 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
         });
     };
 
-    type ApcProc = unsafe extern "system" fn(usize);
-    let apc_fn: ApcProc = unsafe { std::mem::transmute(load_lib_fn) };
+    #[cfg(not(target_arch = "x86_64"))]
+    compile_error!("inject_dll_apc requires x86_64 Windows ABI where LoadLibraryW matches PAPCFUNC");
+
+    #[cfg(target_arch = "x86_64")]
+    let apc_fn: unsafe extern "system" fn(usize) = {
+        type ApcProc = unsafe extern "system" fn(usize);
+        // SAFETY: On x86_64 Windows, all `extern "system"` functions use the
+        // Microsoft x64 ABI. `LoadLibraryW(PCWSTR) -> HMODULE` accepts a single
+        // pointer-sized argument in RCX and its return value in RAX is ignored
+        // by the kernel APC dispatcher, matching `PAPCFUNC`
+        // (`unsafe extern "system" fn(usize)`). `load_lib_fn` is a non-null
+        // `FARPROC` resolved from `kernel32.dll!LoadLibraryW`.
+        unsafe { std::mem::transmute::<_, ApcProc>(load_lib_fn) }
+    };
     let queued = unsafe { QueueUserAPC(Some(apc_fn), thread, remote_mem as usize) };
     if queued == 0 {
         let code = unsafe { GetLastError().0 };
@@ -276,7 +327,7 @@ pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError
             base_env.retain(|k, _| !k.eq_ignore_ascii_case(unset_key));
         }
     }
-    let env_block = build_unicode_env_block(&base_env, &req.env_overrides);
+    let env_block = build_unicode_env_block(&base_env, &req.env_overrides)?;
     let exe_wide = to_wide_null(&req.exe_path.to_string_lossy());
     let mut cmd_wide = build_windows_command_line(&req.exe_path, &req.args);
     let cwd_wide = req
