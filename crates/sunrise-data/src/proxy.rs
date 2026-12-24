@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -22,14 +21,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
-use tower_service::Service;
 
 use crate::ca::{EphemeralCa, is_allowed_proxy_host, normalize_dns_host};
 use crate::error::DataError;
-use crate::http_client::{
-    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, format_authority,
-    send_with_stale_retry,
-};
 use crate::proto::GatewayPipeline;
 use crate::rest::{RateLimitTracker, RestHookOutcome, RestPipeline, is_scrubbed_header, route_bucket_key};
 use crate::shadow_store::ShadowStore;
@@ -97,70 +91,6 @@ impl LoopbackProxyConfig {
     }
 }
 
-#[derive(Clone)]
-struct ProxyUpstreamConnector {
-    upstream_tls: Arc<rustls::ClientConfig>,
-    upstream_override: Option<UpstreamOverride>,
-}
-
-impl Service<Uri> for ProxyUpstreamConnector {
-    type Response = MaybeTlsStream;
-    type Error = DataError;
-    type Future = BoxConnectFuture;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let upstream_tls = Arc::clone(&self.upstream_tls);
-        let upstream_override = self.upstream_override.clone();
-        Box::pin(async move {
-            let host = uri
-                .host()
-                .ok_or_else(|| DataError::Proxy("missing host in upstream uri".to_string()))?
-                .trim_matches(['[', ']'])
-                .to_string();
-            let default_port = if uri.scheme_str() == Some("http") {
-                80
-            } else {
-                443
-            };
-            let port = uri.port_u16().unwrap_or(default_port);
-
-            let (target_addr, use_tls, sni_host) = match upstream_override {
-                Some(ov) => (ov.target_addr, ov.use_tls, ov.sni_host.unwrap_or(host)),
-                None => {
-                    let addr = tokio::net::lookup_host((host.as_str(), port))
-                        .await?
-                        .next()
-                        .ok_or_else(|| DataError::Proxy(format!("dns failed for {host}")))?;
-                    (addr, true, host)
-                }
-            };
-
-            let tcp = TcpStream::connect(target_addr).await?;
-            if use_tls {
-                let server_name = ServerName::try_from(sni_host)
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                let connector = TlsConnector::from(upstream_tls);
-                let tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                Ok(MaybeTlsStream::tls(tls))
-            } else {
-                Ok(MaybeTlsStream::plain(tcp))
-            }
-        })
-    }
-}
-
-struct ProxyState {
-    config: Arc<LoopbackProxyConfig>,
-    upstream_client: PooledClient<ProxyUpstreamConnector>,
-}
-
 pub struct LoopbackProxy {
     local_addr: SocketAddr,
     ca: Arc<EphemeralCa>,
@@ -178,14 +108,7 @@ impl LoopbackProxy {
         let listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let ca = Arc::clone(&config.ca);
-        let upstream_connector = ProxyUpstreamConnector {
-            upstream_tls: Arc::clone(&config.upstream_tls),
-            upstream_override: config.upstream_override.clone(),
-        };
-        let shared = Arc::new(ProxyState {
-            config: Arc::new(config),
-            upstream_client: build_pooled_client(upstream_connector),
-        });
+        let shared = Arc::new(config);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let task = tokio::spawn(async move {
@@ -198,9 +121,9 @@ impl LoopbackProxy {
                         let Ok((stream, _peer)) = accepted else {
                             continue;
                         };
-                        let state = Arc::clone(&shared);
+                        let ctx = Arc::clone(&shared);
                         tokio::spawn(async move {
-                            let _ = serve_client_connection(stream, state).await;
+                            let _ = serve_client_connection(stream, ctx).await;
                         });
                     }
                 }
@@ -258,16 +181,16 @@ impl Drop for LoopbackProxy {
 
 async fn serve_client_connection(
     stream: TcpStream,
-    state: Arc<ProxyState>,
+    ctx: Arc<LoopbackProxyConfig>,
 ) -> Result<(), DataError> {
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req: Request<Incoming>| {
-        let state = Arc::clone(&state);
+        let ctx = Arc::clone(&ctx);
         async move {
             if req.method() == Method::CONNECT {
-                handle_connect(req, state).await
+                handle_connect(req, ctx).await
             } else {
-                handle_direct_http(req, state).await
+                handle_direct_http(req, ctx).await
             }
         }
     });
@@ -302,9 +225,8 @@ fn empty_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes
 
 async fn handle_connect(
     req: Request<Incoming>,
-    state: Arc<ProxyState>,
+    ctx: Arc<LoopbackProxyConfig>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    let ctx = &state.config;
     let Some(authority) = req.uri().authority().map(|a| a.as_str().to_string()) else {
         return Ok(empty_response(StatusCode::BAD_REQUEST, "missing authority"));
     };
@@ -336,12 +258,12 @@ async fn handle_connect(
             return;
         };
         let inner_io = TokioIo::new(client_tls);
-        let state_inner = Arc::clone(&state);
+        let ctx_inner = Arc::clone(&ctx);
         let host_inner = target_host.clone();
         let svc = service_fn(move |inner_req: Request<Incoming>| {
-            let state = Arc::clone(&state_inner);
+            let ctx = Arc::clone(&ctx_inner);
             let host = host_inner.clone();
-            async move { handle_tunnel_request(inner_req, host, port, state).await }
+            async move { handle_tunnel_request(inner_req, host, port, ctx).await }
         });
         let _ = http1::Builder::new()
             .serve_connection(inner_io, svc)
@@ -357,9 +279,8 @@ async fn handle_connect(
 
 async fn handle_direct_http(
     req: Request<Incoming>,
-    state: Arc<ProxyState>,
+    ctx: Arc<LoopbackProxyConfig>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    let ctx = &state.config;
     let host = req
         .uri()
         .host()
@@ -389,7 +310,7 @@ async fn handle_direct_http(
         return Ok(empty_response(StatusCode::FORBIDDEN, "host not permitted"));
     }
     let port = req.uri().port_u16().unwrap_or(443);
-    handle_tunnel_request(req, host, port, state).await
+    handle_tunnel_request(req, host, port, ctx).await
 }
 
 fn is_ws_upgrade(headers: &HeaderMap) -> bool {
@@ -404,12 +325,12 @@ async fn handle_tunnel_request(
     req: Request<Incoming>,
     host: String,
     port: u16,
-    state: Arc<ProxyState>,
+    ctx: Arc<LoopbackProxyConfig>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     if is_ws_upgrade(req.headers()) {
-        return Ok(handle_ws_upgrade(req, host, port, Arc::clone(&state.config)).await);
+        return Ok(handle_ws_upgrade(req, host, port, ctx).await);
     }
-    match forward_http_request(req, &host, port, &state).await {
+    match forward_http_request(req, &host, port, &ctx).await {
         Ok(resp) => Ok(resp),
         Err(_) => Ok(empty_response(StatusCode::BAD_GATEWAY, "upstream error")),
     }
@@ -450,9 +371,8 @@ async fn forward_http_request(
     req: Request<Incoming>,
     host: &str,
     port: u16,
-    state: &ProxyState,
+    ctx: &LoopbackProxyConfig,
 ) -> Result<Response<Full<Bytes>>, DataError> {
-    let ctx = &state.config;
     let method_str = req.method().as_str().to_string();
     let http_method = HttpMethod::parse(&method_str).unwrap_or(HttpMethod::Get);
     let path_and_query = req
@@ -527,33 +447,68 @@ async fn forward_http_request(
         }
     }
 
-    let use_tls = ctx.upstream_override.as_ref().map_or(true, |ov| ov.use_tls);
-    let scheme = if use_tls { "https" } else { "http" };
-    let authority = format_authority(host, port, use_tls);
-    let full_uri = format!("{scheme}://{authority}{out_path}");
+    let (target_addr, use_tls, sni_host) = match &ctx.upstream_override {
+        Some(ov) => (
+            ov.target_addr,
+            ov.use_tls,
+            ov.sni_host.clone().unwrap_or_else(|| host.to_string()),
+        ),
+        None => {
+            let mut addrs = tokio::net::lookup_host((host, port)).await?;
+            let addr = addrs
+                .next()
+                .ok_or_else(|| DataError::Proxy(format!("dns failed for {host}")))?;
+            (addr, true, host.to_string())
+        }
+    };
 
-    let resp: Response<Incoming> = send_with_stale_retry(
-        &state.upstream_client,
-        || {
-            let mut req_builder = hyper::Request::builder()
-                .method(out_method.as_str())
-                .uri(full_uri.as_str());
-            for (name, val) in &out_headers {
-                if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
-                    continue;
-                }
-                req_builder = req_builder.header(name, val);
-            }
-            if !out_headers.contains_key(header::HOST) {
-                req_builder = req_builder.header(header::HOST, host);
-            }
-            req_builder
-                .body(Full::new(out_body.clone()))
-                .map_err(|err| DataError::Proxy(err.to_string()))
-        },
-        |err| DataError::Proxy(err.to_string()),
-    )
-    .await?;
+    let tcp = TcpStream::connect(target_addr).await?;
+    let mut req_builder = hyper::Request::builder()
+        .method(out_method.as_str())
+        .uri(&out_path);
+    for (name, val) in &out_headers {
+        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+            continue;
+        }
+        req_builder = req_builder.header(name, val);
+    }
+    if !out_headers.contains_key(header::HOST) {
+        req_builder = req_builder.header(header::HOST, host);
+    }
+    let upstream_req = req_builder
+        .body(Full::new(out_body))
+        .map_err(|err| DataError::Proxy(err.to_string()))?;
+
+    let resp: Response<Incoming> = if use_tls {
+        let server_name = ServerName::try_from(sni_host)
+            .map_err(|err| DataError::Tls(err.to_string()))?;
+        let connector = TlsConnector::from(Arc::clone(&ctx.upstream_tls));
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| DataError::Tls(err.to_string()))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(upstream_req)
+            .await
+            .map_err(|err| DataError::Proxy(err.to_string()))?
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(upstream_req)
+            .await
+            .map_err(|err| DataError::Proxy(err.to_string()))?
+    };
 
     let status = resp.status().as_u16();
     let resp_headers = headers_to_btree(resp.headers());

@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Request, Response, Uri};
+use http::{Method, Request, Response, Uri};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::rt::{Read, ReadBufCursor, Write};
@@ -147,28 +147,23 @@ pub(crate) fn format_authority(host: &str, port: u16, is_https: bool) -> String 
     }
 }
 
-pub(crate) async fn send_with_stale_retry<C, F, M>(
+pub(crate) async fn send_request<C, M>(
     client: &PooledClient<C>,
-    build_request: F,
+    request: Request<Full<Bytes>>,
     map_transport_err: M,
 ) -> Result<Response<Incoming>, DataError>
 where
     C: Connect + Clone + Send + Sync + 'static,
-    F: Fn() -> Result<Request<Full<Bytes>>, DataError>,
     M: Fn(&LegacyClientError) -> DataError,
 {
-    let req = build_request()?;
-    match client.request(req).await {
-        Ok(resp) => Ok(resp),
-        Err(err) if is_stale_connection_error(&err) => {
-            let retry_req = build_request()?;
-            client
-                .request(retry_req)
-                .await
-                .map_err(|retry_err| map_client_error(&retry_err, &map_transport_err))
+    let again = matches!(*request.method(), Method::GET | Method::HEAD).then(|| request.clone());
+    let answer = match (client.request(request).await, again) {
+        (Err(err), Some(request)) if is_stale_connection_error(&err) => {
+            client.request(request).await
         }
-        Err(err) => Err(map_client_error(&err, &map_transport_err)),
-    }
+        (answer, _) => answer,
+    };
+    answer.map_err(|err| map_client_error(&err, &map_transport_err))
 }
 
 fn is_stale_connection_error(err: &LegacyClientError) -> bool {

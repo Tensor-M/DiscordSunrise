@@ -17,7 +17,7 @@ use tower_service::Service;
 
 use crate::error::DataError;
 use crate::http_client::{
-    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, send_with_stale_retry,
+    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, send_request,
 };
 use crate::marketplace::default_tls_config;
 
@@ -239,7 +239,11 @@ impl PluginHttp {
         method: &Method,
         options: &FetchOptions,
     ) -> Result<FetchReply, DataError> {
-        let mut validated_headers = Vec::with_capacity(options.headers.len());
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(target.full_uri())
+            .header(header::HOST, target.host_header())
+            .header(header::USER_AGENT, concat!("Sunrise/", env!("CARGO_PKG_VERSION")));
         for (name, value) in &options.headers {
             let name = HeaderName::try_from(name)
                 .map_err(|_| DataError::InvalidArgument("invalid header name".to_owned()))?;
@@ -247,32 +251,16 @@ impl PluginHttp {
                 .map_err(|_| DataError::InvalidArgument(format!("invalid value for {name}")))?;
             value.set_sensitive(true);
             if !OWN_HEADERS.contains(&name) {
-                validated_headers.push((name, value));
+                request = request.header(name, value);
             }
         }
-        let full_uri = target.full_uri();
-        let host_header = target.host_header();
         let body = Bytes::from(options.body.clone().unwrap_or_default());
-        let response = send_with_stale_retry(
-            &self.client,
-            || {
-                let mut request = hyper::Request::builder()
-                    .method(method)
-                    .uri(full_uri.as_str())
-                    .header(header::HOST, host_header.as_str())
-                    .header(
-                        header::USER_AGENT,
-                        concat!("Sunrise/", env!("CARGO_PKG_VERSION")),
-                    );
-                for (name, value) in &validated_headers {
-                    request = request.header(name, value);
-                }
-                request
-                    .body(Full::new(body.clone()))
-                    .map_err(|err| DataError::InvalidArgument(err.to_string()))
-            },
-            |_| DataError::Proxy(format!("the connection to {} broke", target.host)),
-        )
+        let request = request
+            .body(Full::new(body))
+            .map_err(|err| DataError::InvalidArgument(err.to_string()))?;
+        let response = send_request(&self.client, request, |_| {
+            DataError::Proxy(format!("the connection to {} broke", target.host))
+        })
         .await?;
         read_reply(&target.host, response).await
     }
@@ -517,6 +505,32 @@ mod tests {
         assert_eq!(r2.body, "second");
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_server_could_have_done_already_is_not_sent_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 4096]).await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for (method, times) in [("POST", 1), ("GET", 2)] {
+            let options = FetchOptions {
+                method: Some(method.to_owned()),
+                ..FetchOptions::default()
+            };
+            http().send(&url, &options).await.unwrap_err();
+            assert_eq!(asked.swap(0, Ordering::SeqCst), times, "{method}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

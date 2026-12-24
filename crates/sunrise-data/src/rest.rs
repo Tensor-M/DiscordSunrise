@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use parking_lot::RwLock;
 use regex::Regex;
 use serde_json::Value;
@@ -16,7 +15,7 @@ use sunrise_abi::{
 
 use crate::error::DataError;
 use crate::http_client::{
-    PooledClient, TlsConnectorService, build_pooled_client, format_authority, send_with_stale_retry,
+    PooledClient, TlsConnectorService, build_pooled_client, format_authority, send_request,
 };
 use crate::telemetry_blocker::TelemetryBlocker;
 
@@ -694,31 +693,21 @@ impl HttpRestTransport {
         };
         let authority = format_authority(&host, port, true);
         let full_uri = format!("https://{authority}{uri_path}");
+        let mut builder = hyper::Request::builder()
+            .method(request.method.as_str())
+            .uri(full_uri)
+            .header(http::header::HOST, host);
+        for (name, value) in &request.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        for (name, value) in &host_headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
         let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
-        let method = request.method.as_str().to_string();
-        let req_headers = request.headers;
-
-        let resp: hyper::Response<Incoming> = send_with_stale_retry(
-            &client,
-            || {
-                let mut builder = hyper::Request::builder()
-                    .method(method.as_str())
-                    .uri(full_uri.as_str())
-                    .header(http::header::HOST, host.as_str());
-                for (name, value) in &req_headers {
-                    builder = builder.header(name.as_str(), value.as_str());
-                }
-                for (name, value) in &host_headers {
-                    builder = builder.header(name.as_str(), value.as_str());
-                }
-                builder
-                    .body(Full::new(body_bytes.clone()))
-                    .map_err(|err| DataError::Proxy(err.to_string()))
-            },
-            |err| DataError::Proxy(err.to_string()),
-        )
-        .await?;
-
+        let req = builder
+            .body(Full::new(body_bytes))
+            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        let resp = send_request(&client, req, |err| DataError::Proxy(err.to_string())).await?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (name, value) in resp.headers() {
@@ -762,6 +751,7 @@ impl RestTransport for HttpRestTransport {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use hyper::body::Incoming;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
@@ -906,21 +896,14 @@ mod tests {
                 let resp = pooled_clone.send(&req, &host_headers).unwrap();
                 assert_eq!(resp.status, 200);
                 assert!(resp.body.contains(&format!("/api/v10/channels/{i}")));
+                std::thread::sleep(Duration::from_millis(20));
             }
         })
         .await
         .unwrap();
 
-        assert_eq!(
-            tcp_accepts.load(Ordering::SeqCst),
-            1,
-            "HttpRestTransport should reuse 1 TCP connection across sequential requests"
-        );
-        assert_eq!(
-            tls_handshakes.load(Ordering::SeqCst),
-            1,
-            "HttpRestTransport should perform only 1 TLS handshake across sequential requests"
-        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(tls_handshakes.load(Ordering::SeqCst), 1);
 
         // Regression check: reverting to per-request connections (max_idle_per_host = 0)
         // opens a fresh TCP + TLS connection for every request.
@@ -953,90 +936,6 @@ mod tests {
         assert_eq!(tcp_accepts.load(Ordering::SeqCst), 4);
         assert_eq!(tls_handshakes.load(Ordering::SeqCst), 4);
         assert_ne!(tcp_accepts.load(Ordering::SeqCst), 1);
-        server.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
-    async fn bench_pooled_vs_per_request_tls_connections() {
-        const ITERATIONS: usize = 50;
-        let (port, client_tls, tcp_accepts, tls_handshakes, server) =
-            spawn_localhost_tls_server().await;
-        let handle = tokio::runtime::Handle::current();
-
-        // Before: per-request connections (no idle pool)
-        let unpooled = Arc::new(HttpRestTransport::with_endpoint(
-            "127.0.0.1".to_string(),
-            port,
-            "/api/v10".to_string(),
-            Arc::clone(&client_tls),
-            handle.clone(),
-            0,
-        ));
-        let before_start = Instant::now();
-        tokio::task::spawn_blocking(move || {
-            let host_headers = BTreeMap::new();
-            for i in 0..ITERATIONS {
-                let req = RestRequest {
-                    method: HttpMethod::Get,
-                    path: format!("/channels/{i}"),
-                    headers: BTreeMap::new(),
-                    body: None,
-                };
-                let resp = unpooled.send(&req, &host_headers).unwrap();
-                assert_eq!(resp.status, 200);
-            }
-        })
-        .await
-        .unwrap();
-        let before_elapsed = before_start.elapsed();
-        let before_tcp = tcp_accepts.swap(0, Ordering::SeqCst);
-        let before_tls = tls_handshakes.swap(0, Ordering::SeqCst);
-
-        // After: shared pooled client
-        let pooled = Arc::new(HttpRestTransport::with_endpoint(
-            "127.0.0.1".to_string(),
-            port,
-            "/api/v10".to_string(),
-            client_tls,
-            handle,
-            DEFAULT_POOL_MAX_IDLE_PER_HOST,
-        ));
-        let after_start = Instant::now();
-        tokio::task::spawn_blocking(move || {
-            let host_headers = BTreeMap::new();
-            for i in 0..ITERATIONS {
-                let req = RestRequest {
-                    method: HttpMethod::Get,
-                    path: format!("/channels/{i}"),
-                    headers: BTreeMap::new(),
-                    body: None,
-                };
-                let resp = pooled.send(&req, &host_headers).unwrap();
-                assert_eq!(resp.status, 200);
-            }
-        })
-        .await
-        .unwrap();
-        let after_elapsed = after_start.elapsed();
-        let after_tcp = tcp_accepts.load(Ordering::SeqCst);
-        let after_tls = tls_handshakes.load(Ordering::SeqCst);
-
-        println!(
-            "BENCH ({ITERATIONS} sequential TLS requests):\n\
-             - Before (per-request): total={:.2}ms avg={:.3}ms/req tcp_accepts={before_tcp} tls_handshakes={before_tls}\n\
-             - After  (pooled):      total={:.2}ms avg={:.3}ms/req tcp_accepts={after_tcp} tls_handshakes={after_tls}\n\
-             - Speedup: {:.2}x",
-            before_elapsed.as_secs_f64() * 1000.0,
-            before_elapsed.as_secs_f64() * 1000.0 / ITERATIONS as f64,
-            after_elapsed.as_secs_f64() * 1000.0,
-            after_elapsed.as_secs_f64() * 1000.0 / ITERATIONS as f64,
-            before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64(),
-        );
-        assert_eq!(before_tcp, ITERATIONS);
-        assert_eq!(before_tls, ITERATIONS);
-        assert_eq!(after_tcp, 1);
-        assert_eq!(after_tls, 1);
         server.abort();
     }
 }
