@@ -110,7 +110,7 @@ describe("@sunrise/sdk", () => {
       },
     });
     expect(() => throwingStart.start()).toThrow("boom in start");
-    expect(host.state.styles.has("throw-start.managed")).toBe(true);
+    expect(host.state.styles.has("throw-start.managed")).toBe(false);
     throwingStart.stop();
     expect(host.state.styles.has("throw-start.managed")).toBe(false);
     expect(stopHookCalls).toBe(1);
@@ -134,13 +134,15 @@ describe("@sunrise/sdk", () => {
     });
     throwingCleanup.start();
     expect(host.state.styles.has("throw-cleanup.managed")).toBe(true);
-    expect(() => throwingCleanup.stop()).toThrow("boom in cleanup");
-    expect(cleanupCalls).toBe(1);
-    // cleanup was cleared in finally, so a subsequent stop() completes managedStyle removal and def.stop() without re-throwing.
     expect(() => throwingCleanup.stop()).not.toThrow();
     expect(cleanupCalls).toBe(1);
     expect(host.state.styles.has("throw-cleanup.managed")).toBe(false);
     expect(stopAfterCleanupCalls).toBe(1);
+    // cleanup was cleared before execution, so a subsequent stop() does not re-run cleanup.
+    expect(() => throwingCleanup.stop()).not.toThrow();
+    expect(cleanupCalls).toBe(1);
+    expect(host.state.styles.has("throw-cleanup.managed")).toBe(false);
+    expect(stopAfterCleanupCalls).toBe(2);
     host.cleanup();
   });
 

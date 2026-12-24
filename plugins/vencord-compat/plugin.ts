@@ -73,7 +73,7 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
     return errors;
   };
 
-  return defineSunrisePlugin({
+  const sunrisePlugin = defineSunrisePlugin({
     name: def.name,
     description: def.description,
     authors,
@@ -143,6 +143,14 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
         throw err;
       }
     },
+  });
+
+  return {
+    ...sunrisePlugin,
+    start(ctx) {
+      if (started) return;
+      sunrisePlugin.start(ctx);
+    },
     stop() {
       if (!started) return;
       started = false;
@@ -152,6 +160,7 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
       } catch (err) {
         errors.push(err);
       }
+      sunrisePlugin.stop();
       if (errors.length === 1) {
         throw errors[0];
       }
@@ -162,5 +171,5 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
         );
       }
     },
-  });
+  };
 }
