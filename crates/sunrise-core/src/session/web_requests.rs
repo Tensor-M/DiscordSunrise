@@ -7,7 +7,6 @@ const SERVER_SETTINGS: [(&str, &str); 1] = [("translate", "server")];
 
 fn default_fetch_hosts(plugin_id: &str) -> &'static [&'static str] {
     match plugin_id {
-        "pronoun-db" => &["pronoundb.org"],
         "translate" => &[
             "translate.googleapis.com",
             "translation.googleapis.com",

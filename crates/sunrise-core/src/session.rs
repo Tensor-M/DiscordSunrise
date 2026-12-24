@@ -2731,16 +2731,9 @@ fn parse_option_type(raw: &str) -> SettingOptionType {
 
 fn infer_plugin_category(plugin_id: &str) -> &'static str {
     match plugin_id {
-        "silent-typing" | "clear-urls" => "Privacy",
-        "message-logger"
-        | "message-latency"
-        | "translate"
-        | "send-timestamps"
-        | "text-replace"
-        | "typing-indicator" => "Chat",
-        "role-color-everywhere" | "platform-indicators" | "pronoun-db" | "quick-css" => {
-            "Appearance"
-        }
+        "silent-typing" => "Privacy",
+        "message-logger" | "translate" => "Chat",
+        "platform-indicators" => "Appearance",
         _ => "Utility",
     }
 }
@@ -2788,19 +2781,19 @@ mod tests {
         config.marketplace_dir =
             Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace-all"));
         let session = SunriseCoreSession::new(config).unwrap();
-        let is_installed = || session.marketplace.is_installed("clear-urls").unwrap();
-        let package = session.fetch_marketplace_package("clear-urls");
+        let is_installed = || session.marketplace.is_installed("quick-reply").unwrap();
+        let package = session.fetch_marketplace_package("quick-reply");
 
-        let request = session.begin_marketplace_install("clear-urls");
-        session.uninstall_marketplace_plugin("clear-urls").unwrap();
-        session.finish_marketplace_install("clear-urls", request, &package);
+        let request = session.begin_marketplace_install("quick-reply");
+        session.uninstall_marketplace_plugin("quick-reply").unwrap();
+        session.finish_marketplace_install("quick-reply", request, &package);
         assert!(!is_installed());
 
-        let older = session.begin_marketplace_install("clear-urls");
-        let newer = session.begin_marketplace_install("clear-urls");
-        session.finish_marketplace_install("clear-urls", older, &package);
+        let older = session.begin_marketplace_install("quick-reply");
+        let newer = session.begin_marketplace_install("quick-reply");
+        session.finish_marketplace_install("quick-reply", older, &package);
         assert!(!is_installed());
-        session.finish_marketplace_install("clear-urls", newer, &package);
+        session.finish_marketplace_install("quick-reply", newer, &package);
         assert!(is_installed());
     }
 }

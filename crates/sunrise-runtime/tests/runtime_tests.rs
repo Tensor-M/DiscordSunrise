@@ -2394,7 +2394,7 @@ fn quickjs_loads_real_dist_plugin_bundles() {
     assert_eq!(bridge.endpoint_rules.lock().len(), 1);
     assert_eq!(bridge.endpoint_rules.lock()[0].action, EndpointRuleAction::Drop);
 
-    for id in ["clear-urls", "message-latency"] {
+    for id in ["message-logger", "call-timer"] {
         // The only file in there, named after what is in it.
         let pkg_file = std::fs::read_dir(market_pkgs.join(id))
             .unwrap_or_else(|e| panic!("run `bun run --cwd plugins build` first: {e}"))
@@ -2436,14 +2436,8 @@ fn quickjs_loads_real_dist_plugin_bundles() {
         seq: Some(1),
         synthetic: false,
     };
-    let outcome = runtime.dispatch_gateway_event(&msg_evt).expect("clear urls dispatch");
-    match outcome {
-        GatewayInterceptOutcome::MutateJson(json) => {
-            assert!(!json.contains("utm_source"), "tracker remained: {json}");
-            assert!(json.contains("keep=1"), "kept param missing: {json}");
-        }
-        other => panic!("expected MutateJson from clear-urls, got {other:?}"),
-    }
+    let outcome = runtime.dispatch_gateway_event(&msg_evt).expect("gateway dispatch");
+    assert_eq!(outcome, GatewayInterceptOutcome::Pass);
 
     runtime.unload_plugin("silent-typing").expect("unload silent-typing");
     assert!(bridge.svg_assets.lock().is_empty());

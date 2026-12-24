@@ -500,9 +500,8 @@ fn the_built_catalog_loads_and_installs() {
 
     let index = client.load_index().unwrap();
     let count = index.plugins.len();
-    assert!(count >= 21);
+    assert!(count >= 10);
     assert!(index.plugins.iter().all(|p| p.id != "no-track"));
-    assert!(index.plugins.iter().any(|p| p.display_authors().is_empty()));
 
     for entry in &index.plugins {
         assert!(!entry.readme_markdown.trim().is_empty());
@@ -513,7 +512,7 @@ fn the_built_catalog_loads_and_installs() {
         assert!(client.verify_installed_integrity(&entry.id).unwrap());
     }
     assert_eq!(client.list_installed().unwrap().len(), count);
-    assert!(client.uninstall("clear-urls").unwrap());
+    assert!(client.uninstall("quick-reply").unwrap());
     assert_eq!(client.list_installed().unwrap().len(), count - 1);
 }
 

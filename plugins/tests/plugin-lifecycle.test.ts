@@ -1,14 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { FetchResponse } from "@sunrise/sdk";
 import callTimer, { settings as callTimerSettings } from "../builtin/call-timer.ts";
-import customRpc, { settings as customRpcSettings } from "../builtin/custom-rpc.ts";
-import memberCount, { settings as memberCountSettings } from "../builtin/member-count.ts";
-import quickCss, { settings as quickCssSettings } from "../builtin/quick-css.ts";
 import readAll, { settings as readAllSettings } from "../builtin/read-all-notifications.ts";
 import silentTyping, { settings as silentTypingSettings } from "../builtin/silent-typing.ts";
 import translate, { settings as translateSettings } from "../builtin/translate.ts";
-import typingIndicator, { settings as typingIndicatorSettings } from "../builtin/typing-indicator.ts";
-import viewRaw, { settings as viewRawSettings } from "../builtin/view-raw.ts";
 import volumeBooster, { settings as volumeBoosterSettings } from "../builtin/volume-booster.ts";
 import { verifyPluginLifecycle, type MockHost } from "./lifecycle-helper.ts";
 import { createMockHost } from "./mock-host.ts";
@@ -38,14 +33,9 @@ describe("Built-in plugin teardown lifecycle", () => {
     activeHost?.cleanup();
     activeHost = null;
     callTimerSettings.reset();
-    customRpcSettings.reset();
-    memberCountSettings.reset();
-    quickCssSettings.reset();
     readAllSettings.reset();
     silentTypingSettings.reset();
     translateSettings.reset();
-    typingIndicatorSettings.reset();
-    viewRawSettings.reset();
     volumeBoosterSettings.reset();
   });
 
@@ -170,131 +160,6 @@ describe("Built-in plugin teardown lifecycle", () => {
     });
   });
 
-  test("view-raw: stopping after inspecting user, channel, guild, and message unmounts both slots", async () => {
-    const host = track(createMockHost("view-raw", viewRaw.permissions));
-    host.state.users.set("42", {
-      id: "42",
-      username: "alex",
-      discriminator: "0",
-      global_name: "Alex",
-      avatar: null,
-      bot: false,
-      public_flags: 0,
-    });
-    host.state.channels.set("200", {
-      id: "200",
-      guild_id: "300",
-      name: "general",
-      channel_type: 0,
-      topic: null,
-      parent_id: null,
-      position: 0,
-      nsfw: false,
-    });
-    host.state.guilds.set("300", {
-      id: "300",
-      name: "Sunrise",
-      icon: null,
-      owner_id: "42",
-      member_count: 10,
-      features: [],
-      roles: {},
-      hydration: "Full",
-    });
-    host.state.messages.set("900", {
-      id: "900",
-      channel_id: "200",
-      guild_id: "300",
-      author_id: "42",
-      content: "hello",
-      timestamp: "2026-12-20T00:00:00Z",
-      edited_timestamp: null,
-      message_type: 0,
-      referenced_message_id: null,
-      attachments_json: "[]",
-      embeds_json: "[]",
-      deleted: false,
-      received_at_ms: 1,
-    });
-
-    viewRaw.start();
-    expect(host.runCommand("viewraw", { type: "message", id: "900" }).ok).toBe(true);
-    expect(host.runCommand("viewraw", { type: "user", id: "42" }).ok).toBe(true);
-    expect(host.runCommand("viewraw", { type: "channel", id: "200" }).ok).toBe(true);
-    expect(host.runCommand("viewraw", { type: "guild", id: "300" }).ok).toBe(true);
-    expect(host.state.mountedSlots.has("message.accessory")).toBe(true);
-    expect(host.state.mountedSlots.has("settings.page")).toBe(true);
-
-    await verifyPluginLifecycle({
-      plugin: viewRaw,
-      host,
-    });
-  });
-
-  test("member-count: stopping removes memberCount and onlineCount metadata and unmounts headerbar.action", async () => {
-    const host = track(createMockHost("member-count", memberCount.permissions));
-    memberCount.start();
-
-    host.emitGateway("GUILD_CREATE", {
-      id: "300",
-      member_count: 100,
-      presences: [{ user: { id: "1" }, status: "online" }],
-      voice_states: [],
-    });
-    host.emitGateway("GUILD_CREATE", {
-      id: "301",
-      member_count: 25,
-      presences: [],
-      voice_states: [],
-    });
-    expect(host.state.meta.get("member-count")?.get("300")?.get("memberCount")).toBe("100");
-    expect(host.state.meta.get("member-count")?.get("301")?.get("onlineCount")).toBe("0");
-
-    await verifyPluginLifecycle({
-      plugin: memberCount,
-      host,
-    });
-  });
-
-  test("typing-indicator: clearing one channel preserves others and stop() clears all typingCount metadata", async () => {
-    const host = track(createMockHost("typing-indicator", typingIndicator.permissions));
-    host.state.users.set("55", {
-      id: "55",
-      username: "maya",
-      discriminator: "0",
-      global_name: "Maya",
-      avatar: null,
-      bot: false,
-      public_flags: 0,
-    });
-    host.state.users.set("56", {
-      id: "56",
-      username: "sam",
-      discriminator: "0",
-      global_name: "Sam",
-      avatar: null,
-      bot: false,
-      public_flags: 0,
-    });
-
-    typingIndicator.start();
-    host.emitGateway("TYPING_START", { channel_id: "200", user_id: "55" });
-    host.emitGateway("TYPING_START", { channel_id: "201", user_id: "56" });
-    expect(host.state.mountedTargets.has("channel_list.decorator:200")).toBe(true);
-    expect(host.state.mountedTargets.has("channel_list.decorator:201")).toBe(true);
-
-    // Clearing channel 200 must keep channel 201 mounted
-    host.emitGateway("MESSAGE_CREATE", { channel_id: "200", author: { id: "55" } });
-    expect(host.state.mountedTargets.has("channel_list.decorator:200")).toBe(false);
-    expect(host.state.mountedTargets.has("channel_list.decorator:201")).toBe(true);
-    expect(host.state.meta.get("typing-indicator")?.get("201")?.get("typingCount")).toBe("1");
-
-    await verifyPluginLifecycle({
-      plugin: typingIndicator,
-      host,
-    });
-  });
-
   test("read-all-notifications: stopping before markAllRead resolves suppresses both success and failure notices", async () => {
     const host = track(createMockHost("read-all-notifications", readAll.permissions));
     readAll.start();
@@ -345,50 +210,6 @@ describe("Built-in plugin teardown lifecycle", () => {
     expect(host.state.endpointRules.get("silent-typing:drop-typing")?.action).toBe("pass");
     expect(host.state.chatbarButtons.size).toBe(0);
     silentTyping.stop();
-  });
-
-  test("quick-css: onSettingChange after stop() persists settings without injecting or toggling stylesheets", async () => {
-    const host = track(createMockHost("quick-css", quickCss.permissions));
-    quickCss.start();
-
-    await verifyPluginLifecycle({
-      plugin: quickCss,
-      host,
-      settingChanges: [
-        ["css", "@layer user { :root { --gap: 8px; } }"],
-        ["enabled", false],
-      ],
-    });
-
-    // Restarting loads the updated CSS and enabled state from storage
-    quickCss.start();
-    expect(host.state.styles.get("quick-css.user")?.source).toBe("@layer user { :root { --gap: 8px; } }");
-    expect(host.state.styles.get("quick-css.user")?.enabled).toBe(false);
-    quickCss.stop();
-  });
-
-  test("custom-rpc: onSettingChange after stop() persists settings without publishing or clearing RPC activity", async () => {
-    const host = track(createMockHost("custom-rpc", customRpc.permissions));
-    customRpc.start();
-
-    await verifyPluginLifecycle({
-      plugin: customRpc,
-      host,
-      settingChanges: [
-        ["appName", "UpdatedApp"],
-        ["details", "In Menu"],
-        ["enabled", true],
-      ],
-    });
-
-    expect(customRpcSettings.store.appName).toBe("UpdatedApp");
-    expect(customRpcSettings.store.details).toBe("In Menu");
-
-    // Restarting publishes the updated activity
-    customRpc.start();
-    expect(host.state.rpcActivity?.name).toBe("UpdatedApp");
-    expect(host.state.rpcActivity?.details).toBe("In Menu");
-    customRpc.stop();
   });
 
   test("volume-booster: onSettingChange after stop() persists max without raising voice limit", async () => {

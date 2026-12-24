@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import silentTyping, { getBlockedTypingCount } from "../builtin/silent-typing.ts";
-import clearUrls, { cleanSingleUrl } from "../builtin/clear-urls.ts";
 import noTrack, { getBlockedTelemetryCount } from "../builtin/no-track.ts";
-import viewRaw from "../builtin/view-raw.ts";
-import relationshipNotifier from "../builtin/relationship-notifier.ts";
 import { createMockHost } from "./mock-host.ts";
 
 describe("Tier 1 built-in plugins", () => {
@@ -58,31 +55,6 @@ describe("Tier 1 built-in plugins", () => {
     host.cleanup();
   });
 
-  test("ClearURLs strips tracker params on incoming gateway and outgoing REST", () => {
-    const host = createMockHost("clear-urls");
-    expect(cleanSingleUrl("https://example.com/a?utm_source=x&id=42&fbclid=abc#top")).toBe(
-      "https://example.com/a?id=42#top",
-    );
-    clearUrls.start();
-    const gwOut = host.emitGateway("MESSAGE_CREATE", {
-      id: "1",
-      content: "check https://x.com/post/1?s=20&t=abc",
-    });
-    const parsedGw = JSON.parse(gwOut);
-    expect(JSON.parse(parsedGw.MutateJson).content).toBe("check https://x.com/post/1");
-
-    const restOut = host.emitRestRequest({
-      method: "POST",
-      path: "/channels/200/messages",
-      headers: {},
-      body: JSON.stringify({ content: "visit https://site.test/?gclid=123&page=2" }),
-    });
-    expect(restOut).not.toBe(false);
-    expect(JSON.parse((restOut as any).body!).content).toBe("visit https://site.test/?page=2");
-    clearUrls.stop();
-    host.cleanup();
-  });
-
   test("NoTrack blocks science, metrics, and Sentry telemetry requests", () => {
     const host = createMockHost("no-track");
     noTrack.start();
@@ -92,43 +64,6 @@ describe("Tier 1 built-in plugins", () => {
     expect(host.emitRestRequest({ method: "GET", path: "/api/v10/users/@me", headers: {}, body: null })).not.toBe(false);
     expect(getBlockedTelemetryCount()).toBe(3);
     noTrack.stop();
-    host.cleanup();
-  });
-
-  test("ViewRaw renders JSON CodeBlock from store cache and REST fallback", () => {
-    const host = createMockHost("view-raw");
-    host.state.restResponder = () => ({
-      status: 200,
-      headers: {},
-      body: JSON.stringify([{ id: "8888", content: "fetched from rest" }]),
-    });
-    viewRaw.start();
-    const res = host.runCommand("viewraw", { type: "message", id: "8888" }, "200");
-    expect(res.ok).toBe(true);
-    expect(res.reply_text).toContain("fetched from rest");
-    const slot = host.state.mountedSlots.get("message.accessory");
-    expect(slot?.nodes.some((n) => typeof n.widget_type === "object" && "CodeBlock" in n.widget_type)).toBe(true);
-    viewRaw.stop();
-    host.cleanup();
-  });
-
-  test("RelationshipNotifier alerts on removals and ignores unavailable guild outages", () => {
-    const host = createMockHost("relationship-notifier");
-    relationshipNotifier.start();
-    host.state.users.set("42", { id: "42", username: "Sam" });
-    host.state.relationships.push({ id: "42", user_id: "42", relationship_type: 1, nickname: null });
-    host.emitGateway("READY", {});
-    host.state.users.clear();
-    host.emitGateway("GUILD_DELETE", { id: "300", unavailable: true });
-    expect(host.state.notices.length).toBe(0);
-
-    host.emitGateway("RELATIONSHIP_REMOVE", { id: "42" });
-    host.emitGateway("GUILD_DELETE", { id: "300", unavailable: false });
-    host.emitGateway("CHANNEL_DELETE", { id: "901", type: 3, name: "Weekend Squad" });
-    expect(host.state.notices.length).toBe(3);
-    expect(host.state.notices[0].message).toContain("Sam (42)");
-    expect(host.runCommand("relhistory").reply_text).toContain("Weekend Squad");
-    relationshipNotifier.stop();
     host.cleanup();
   });
 });

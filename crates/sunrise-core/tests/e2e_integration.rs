@@ -105,6 +105,34 @@ fn build_default_session(
     SunriseCoreSession::new(cfg).expect("create core session")
 }
 
+fn load_test_plugins(session: &SunriseCoreSession) {
+    for (id, source) in [
+        ("clean-links", include_str!("plugins/clean-links.js")),
+        ("slow-badge", include_str!("plugins/slow-badge.js")),
+    ] {
+        let manifest = sunrise_abi::PluginManifest {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            description: String::new(),
+            authors: Vec::new(),
+            entry: format!("{id}.js"),
+            builtin: false,
+            is_wasm: false,
+            permissions: sunrise_abi::PluginPermission::GATEWAY_LISTEN
+                | sunrise_abi::PluginPermission::GATEWAY_MUTATE
+                | sunrise_abi::PluginPermission::REST_INTERCEPT
+                | sunrise_abi::PluginPermission::UI_SLOTS
+                | sunrise_abi::PluginPermission::COMMANDS,
+            subscribed_events: vec!["MESSAGE_CREATE".to_owned()],
+        };
+        session
+            .runtime()
+            .load_js_plugin(manifest, source, &format!("{id}.js"))
+            .unwrap_or_else(|e| panic!("load test plugin {id}: {e}"));
+    }
+}
+
 fn build_full_session(
     data_dir: &Path,
     transport: Option<Arc<dyn RestTransport>>,
@@ -122,12 +150,13 @@ fn build_full_session(
         .filter(|p| p.source_path.starts_with("plugins/builtin/"))
         .map(|p| p.id)
         .collect();
-    assert_eq!(catalog_ids.len(), 24, "24 built-in catalog plugins expected");
+    assert_eq!(catalog_ids.len(), 10, "10 built-in catalog plugins expected");
     for id in catalog_ids {
         session
             .install_marketplace_plugin(&id)
             .unwrap_or_else(|e| panic!("install marketplace plugin {id}: {e}"));
     }
+    load_test_plugins(&session);
 
     let wasm_path = root.join(
         "plugins/wasm-code-highlight/target/wasm32-unknown-unknown/release/sunrise_wasm_code_highlight.wasm",
@@ -145,7 +174,7 @@ fn build_full_session(
 }
 
 #[test]
-fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
+fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -154,13 +183,13 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
 
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
-        24,
-        "all 24 JS plugins must load"
+        12,
+        "10 built-in and 2 test plugins must load"
     );
     assert_eq!(
         session.loaded_manifests().len(),
-        25,
-        "24 JS + 1 WASM plugin manifests expected"
+        11,
+        "10 built-in and 1 WASM plugin manifests expected"
     );
     assert_eq!(
         session.loaded_themes().len(),
@@ -274,7 +303,7 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     let (slow_outcome, slow_effective) = session.process_gateway_event(&slow_msg_evt);
     let mutated_json = match slow_outcome {
         GatewayInterceptOutcome::MutateJson(j) => j,
-        other => panic!("expected ClearURLs MutateJson on MESSAGE_CREATE, got {other:?}"),
+        other => panic!("expected clean-links MutateJson on MESSAGE_CREATE, got {other:?}"),
     };
     assert!(
         !mutated_json.contains("utm_source") && !mutated_json.contains("fbclid"),
@@ -286,7 +315,7 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     );
     assert!(
         !mutated_json.contains("3.4s"),
-        "MessageLatency must never mutate message.content"
+        "a template must never change the message"
     );
     let stored_slow = session
         .bridge()
@@ -321,19 +350,19 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     let latency_rendered = slow_templates
         .iter()
         .find_map(|res| match res {
-            SlotEvalResult::Template(t) if t.plugin_id == "message-latency" => Some(t),
+            SlotEvalResult::Template(t) if t.plugin_id == "slow-badge" => Some(t),
             _ => None,
         })
-        .expect("MessageLatency Path A2 template must render for 3.4s delta");
+        .expect("the template must render for a 3.4s delta");
     assert_eq!(latency_rendered.text, "3.4s");
 
     let fast_templates = session.evaluate_slot("message.time", fast_msg_id);
     assert!(
         !fast_templates.iter().any(|res| matches!(
             res,
-            SlotEvalResult::Template(t) if t.plugin_id == "message-latency"
+            SlotEvalResult::Template(t) if t.plugin_id == "slow-badge"
         )),
-        "MessageLatency must suppress badge below 2.0s threshold"
+        "no badge below 2.0s"
     );
 
     let update_evt = GatewayEvent {
@@ -493,26 +522,26 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     let mutated_req = match session.process_rest_request("client", Some("discord.com"), &outbound_msg)
     {
         RestHookOutcome::MutateRequest(req) => req,
-        other => panic!("expected MutateRequest from SendTimestamps + TextReplace + ClearURLs, got {other:?}"),
+        other => panic!("expected MutateRequest from slow-badge + clean-links, got {other:?}"),
     };
     let body_json: Value =
         serde_json::from_str(mutated_req.body.as_deref().unwrap()).expect("parse body");
     let content = body_json["content"].as_str().unwrap();
     assert!(
         content.contains("<t:1700000000:R>"),
-        "SendTimestamps failed: {content}"
+        "timestamp missing: {content}"
     );
     assert!(
         content.contains("¯\\_(ツ)_/¯"),
-        "TextReplace failed outside code block: {content}"
+        "text outside the code block must change: {content}"
     );
     assert!(
         content.contains("```:shrug:```"),
-        "TextReplace must preserve fenced code blocks: {content}"
+        "the code block must stay: {content}"
     );
     assert!(
         !content.contains("utm_medium") && content.contains("ok=1"),
-        "ClearURLs failed on outbound message: {content}"
+        "clean-links failed on outbound message: {content}"
     );
 
     let cmd_res = session
@@ -574,7 +603,7 @@ fn e2e_loads_all_25_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots()
     assert!(frame_out.overlay_active);
     let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
     assert!(diag.telemetry_shield_enabled);
-    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 25);
+    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 11);
     assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
 }
 
@@ -1089,7 +1118,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             let parsed: Value = serde_json::from_slice(&plain).unwrap();
             assert_eq!(parsed["s"], 1);
             let content = parsed["d"]["content"].as_str().unwrap();
-            assert!(!content.contains("utm_source"), "ClearURLs must strip ws link: {content}");
+            assert!(!content.contains("utm_source"), "clean-links must change the ws message: {content}");
             assert!(content.contains("v=7"));
         }
     });
@@ -1215,9 +1244,7 @@ fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let session = build_default_session(tmp.path(), None, false, None);
 
-    session
-        .install_marketplace_plugin("message-latency")
-        .expect("install message-latency");
+    load_test_plugins(&session);
 
     let base_ms = 1_730_000_000_000u64;
     let slow_nonce = snowflake_for_unix_ms(base_ms, 10);
@@ -1243,7 +1270,7 @@ fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let time_id = format!("message-time-{slow_msg_id}");
     assert!(
         !gpui.mutations.match_element_id(&time_id).is_empty(),
-        "MessageLatency must register live GUI mutation on {time_id}"
+        "slow-badge must register live GUI mutation on {time_id}"
     );
 
     let host = gpui.splicer.host();
@@ -1264,11 +1291,8 @@ fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let any_div = host.gpui_div_into_any(&mut div_buf);
     host.release_any_element(any_div);
 
-    assert!(
-        session
-            .uninstall_marketplace_plugin("message-latency")
-            .expect("uninstall message-latency")
-    );
+    session.runtime().unload_plugin("slow-badge").expect("unload slow-badge");
+    assert!(gpui.mutations.match_element_id(&time_id).is_empty());
 }
 
 #[test]
@@ -1338,7 +1362,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     assert_eq!(st["data"]["silent_typing"], true);
     assert_eq!(st["data"]["plugins_loaded"], 1);
     let catalog_len = session.marketplace().cached_index().unwrap().plugins.len();
-    assert!(catalog_len >= 20);
+    assert!(catalog_len >= 10);
     assert_eq!(st["data"]["marketplace_count"], catalog_len);
 
     let mp_list = roundtrip(r#"{"cmd":"marketplace-list"}"#);
@@ -1349,15 +1373,15 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     assert_eq!(tab_mp["ok"], true);
     assert_eq!(tab_mp["data"]["active_settings_tab"], "marketplace");
 
-    let mp_open = roundtrip(r#"{"cmd":"marketplace-open","id":"clear-urls"}"#);
+    let mp_open = roundtrip(r#"{"cmd":"marketplace-open","id":"quick-reply"}"#);
     assert_eq!(mp_open["ok"], true);
     assert_eq!(mp_open["data"]["opened"], true);
 
-    let mp_inst = roundtrip(r#"{"cmd":"marketplace-install","id":"clear-urls"}"#);
+    let mp_inst = roundtrip(r#"{"cmd":"marketplace-install","id":"quick-reply"}"#);
     assert_eq!(mp_inst["ok"], true);
     assert_eq!(mp_inst["data"]["plugins_loaded"], 2);
 
-    let mp_uninst = roundtrip(r#"{"cmd":"marketplace-uninstall","id":"clear-urls"}"#);
+    let mp_uninst = roundtrip(r#"{"cmd":"marketplace-uninstall","id":"quick-reply"}"#);
     assert_eq!(mp_uninst["ok"], true);
     assert_eq!(mp_uninst["data"]["plugins_loaded"], 1);
 
@@ -2393,27 +2417,27 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
         assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
     };
     let install = || {
-        click("sunrise-market-install-clear-urls");
+        click("sunrise-market-install-quick-reply");
         // The progress bar would stay for a moment.
-        sunrise_gpui::animations::global_motion_engine().lock().cancel_install("clear-urls");
+        sunrise_gpui::animations::global_motion_engine().lock().cancel_install("quick-reply");
     };
-    let toggle = || click("sunrise-plugin-toggle-clear-urls");
+    let toggle = || click("sunrise-plugin-toggle-quick-reply");
     let is_running = || {
         session
             .runtime()
             .js_host()
             .loaded_plugin_ids()
-            .contains(&"clear-urls".to_owned())
+            .contains(&"quick-reply".to_owned())
     };
     let version = || {
         let installed = session.marketplace().list_installed().unwrap();
-        installed.iter().find(|p| p.id == "clear-urls").map(|p| p.version.clone())
+        installed.iter().find(|p| p.id == "quick-reply").map(|p| p.version.clone())
     };
     reset_settings_ui_state_for_tests();
     set_active_settings_tab(SunriseSettingsTab::Marketplace);
     let has_install_button =
-        || build_settings_page().contains_id("sunrise-market-install-clear-urls");
-    let has_card = || build_settings_page().contains_id("sunrise-market-open-clear-urls");
+        || build_settings_page().contains_id("sunrise-market-install-quick-reply");
+    let has_card = || build_settings_page().contains_id("sunrise-market-open-quick-reply");
 
     assert!(has_install_button());
     install();
@@ -2422,7 +2446,7 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
 
     let set_version = |new: &'static str| {
         edit_catalog(&move |plugins| {
-            let plugin = plugins.iter_mut().find(|p| p["id"] == "clear-urls").unwrap();
+            let plugin = plugins.iter_mut().find(|p| p["id"] == "quick-reply").unwrap();
             plugin["version"] = new.into();
         });
     };
@@ -2442,16 +2466,16 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
 
     // Without GitHub every change counts, for people who write a plugin.
     let set_code = |code: &str| {
-        let name = "packages/clear-urls/test.js";
+        let name = "packages/quick-reply/test.js";
         std::fs::write(tmp.path().join("marketplace").join(name), code).unwrap();
         let sha256 = sunrise_data::compute_sha256_hex(code.as_bytes());
         edit_catalog(&move |plugins| {
-            let plugin = plugins.iter_mut().find(|p| p["id"] == "clear-urls").unwrap();
+            let plugin = plugins.iter_mut().find(|p| p["id"] == "quick-reply").unwrap();
             plugin["bundle_path_or_url"] = name.into();
             plugin["sha256"] = sha256.as_str().into();
         });
     };
-    set_code("export default { id: 'clear-urls', start() {} };");
+    set_code("export default { id: 'quick-reply', start() {} };");
     assert!(has_install_button());
     install();
     assert!(is_running());
@@ -2464,12 +2488,12 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
     assert!(!has_install_button());
     {
         let drawer = session.bridge().gpui().drawer.lock();
-        assert!(!drawer.plugins.iter().any(|p| p.manifest.id == "clear-urls" && p.enabled));
+        assert!(!drawer.plugins.iter().any(|p| p.manifest.id == "quick-reply" && p.enabled));
     }
 
-    edit_catalog(&|plugins| plugins.retain(|p| p["id"] != "clear-urls"));
+    edit_catalog(&|plugins| plugins.retain(|p| p["id"] != "quick-reply"));
     assert!(has_card());
-    click("sunrise-overflow-item-uninstall-clear-urls");
+    click("sunrise-overflow-item-uninstall-quick-reply");
     assert_eq!(version(), None);
     assert!(!is_running());
     assert!(!has_card());
