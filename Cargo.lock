@@ -6232,6 +6232,7 @@ dependencies = [
  "bitflags",
  "crossbeam-channel",
  "hex",
+ "http",
  "oxc_allocator",
  "oxc_codegen",
  "oxc_parser",

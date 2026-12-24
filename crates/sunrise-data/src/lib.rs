@@ -21,8 +21,8 @@ use std::sync::Arc;
 use sunrise_abi::{BridgeError, StorageProvider};
 
 pub use ca::{
-    ALLOWED_PROXY_HOSTS, EphemeralCa, LeafCertBundle, is_allowed_proxy_host, normalize_dns_host,
-    sha256_bytes,
+    ALLOWED_PROXY_HOSTS, EphemeralCa, LeafCertBundle, is_allowed_proxy_host,
+    is_valid_dns_hostname, normalize_dns_host, sha256_bytes,
 };
 pub use error::DataError;
 pub use fetch::{FETCH_TIMEOUT, FetchOptions, FetchReply, PluginHttp};

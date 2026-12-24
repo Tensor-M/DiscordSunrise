@@ -10,7 +10,8 @@ use parking_lot::RwLock;
 use regex::Regex;
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse, is_sensitive_header,
+    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse,
+    is_forbidden_plugin_header, is_sensitive_header, is_sensitive_rest_path,
 };
 
 use crate::error::DataError;
@@ -20,16 +21,7 @@ use crate::http_client::{
 use crate::telemetry_blocker::TelemetryBlocker;
 
 pub fn is_scrubbed_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    is_sensitive_header(&lower)
-        || matches!(
-            lower.as_str(),
-            "x-super-properties"
-                | "x-discord-properties"
-                | "x-fingerprint"
-                | "x-installation-id"
-                | "x-debug-options"
-        )
+    is_sensitive_header(name)
 }
 
 pub fn scrub_btree_headers(headers: &mut BTreeMap<String, String>) {
@@ -136,7 +128,13 @@ impl RestAllowlist {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let lower = path_part.to_ascii_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") || lower.contains("%2f") {
+        if lower.contains("..")
+            || lower.contains("%2e%2e")
+            || lower.contains(".%2e")
+            || lower.contains("%2e.")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let api_version = Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex");
@@ -491,6 +489,9 @@ impl RestPipeline {
         ) {
             return RestHookOutcome::Cancel(blocked_resp);
         }
+        if is_sensitive_rest_path(&raw_request.path) {
+            return RestHookOutcome::Pass;
+        }
         let mut current = scrub_request_for_plugin(raw_request);
         let mut mutated = false;
         let hooks: Vec<RequestHookFn> = self
@@ -503,7 +504,13 @@ impl RestPipeline {
             match hook(caller, &current) {
                 RestHookOutcome::Pass => {}
                 RestHookOutcome::MutateRequest(next) => {
+                    if is_sensitive_rest_path(&next.path) {
+                        continue;
+                    }
                     current = scrub_request_for_plugin(&next);
+                    current
+                        .headers
+                        .retain(|name, _| !name.eq_ignore_ascii_case("host"));
                     mutated = true;
                 }
                 RestHookOutcome::Cancel(resp) => {
@@ -512,6 +519,14 @@ impl RestPipeline {
             }
         }
         if mutated {
+            if let Some(blocked_resp) = self.telemetry_blocker.check_request_full(
+                host,
+                Some(current.method),
+                &current.path,
+                &current.headers,
+            ) {
+                return RestHookOutcome::Cancel(blocked_resp);
+            }
             RestHookOutcome::MutateRequest(current)
         } else {
             RestHookOutcome::Pass
@@ -524,6 +539,9 @@ impl RestPipeline {
         raw_request: &RestRequest,
         raw_response: &RestResponse,
     ) -> RestResponse {
+        if is_sensitive_rest_path(&raw_request.path) {
+            return raw_response.clone();
+        }
         let scrubbed_req = scrub_request_for_plugin(raw_request);
         let mut current = scrub_response_for_plugin(raw_response);
         let hooks: Vec<ResponseHookFn> = self
@@ -632,9 +650,10 @@ impl TokenBlindRestClient {
             &raw_response.body,
             Instant::now(),
         );
-        Ok(self
+        let response = self
             .pipeline
-            .run_response_hooks(plugin_id, &effective_req, &raw_response))
+            .run_response_hooks(plugin_id, &effective_req, &raw_response);
+        Ok(scrub_response_for_plugin(&response))
     }
 }
 
@@ -678,6 +697,36 @@ impl HttpRestTransport {
         })
     }
 
+    fn build_request(
+        host: &str,
+        api_prefix: &str,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+    ) -> Result<hyper::Request<Full<Bytes>>, DataError> {
+        let uri_path = if request.path.starts_with("/api/") {
+            request.path.clone()
+        } else {
+            format!("{api_prefix}{}", request.path)
+        };
+        let mut builder = hyper::Request::builder()
+            .method(request.method.as_str())
+            .uri(uri_path)
+            .header(http::header::HOST, host);
+        for (name, value) in &request.headers {
+            if is_sensitive_header(name) || is_forbidden_plugin_header(name) {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        for (name, value) in &host_headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
+        builder
+            .body(Full::new(body_bytes))
+            .map_err(|err| DataError::Proxy(err.to_string()))
+    }
+
     async fn send_async(
         host: String,
         port: u16,
@@ -686,27 +735,11 @@ impl HttpRestTransport {
         request: RestRequest,
         host_headers: BTreeMap<String, String>,
     ) -> Result<RestResponse, DataError> {
-        let uri_path = if request.path.starts_with("/api/") {
-            request.path.clone()
-        } else {
-            format!("{api_prefix}{}", request.path)
-        };
+        let mut req = Self::build_request(&host, &api_prefix, request, host_headers)?;
         let authority = format_authority(&host, port, true);
-        let full_uri = format!("https://{authority}{uri_path}");
-        let mut builder = hyper::Request::builder()
-            .method(request.method.as_str())
-            .uri(full_uri)
-            .header(http::header::HOST, host);
-        for (name, value) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        for (name, value) in &host_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
-        let req = builder
-            .body(Full::new(body_bytes))
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        *req.uri_mut() = format!("https://{authority}{}", req.uri())
+            .parse()
+            .map_err(|err: http::uri::InvalidUri| DataError::Proxy(err.to_string()))?;
         let resp = send_request(&client, req, |err| DataError::Proxy(err.to_string())).await?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
@@ -937,5 +970,87 @@ mod tests {
         assert_eq!(tls_handshakes.load(Ordering::SeqCst), 4);
         assert_ne!(tcp_accepts.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn http_rest_transport_skips_sensitive_and_forbidden_plugin_headers() {
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/123/messages".to_owned(),
+            headers: BTreeMap::from([
+                ("Host".to_owned(), "evil.example".to_owned()),
+                ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+                ("Content-Length".to_owned(), "0".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
+                ("Upgrade".to_owned(), "websocket".to_owned()),
+                ("TE".to_owned(), "trailers".to_owned()),
+                ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+                ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+                ("Trailer".to_owned(), "Expires".to_owned()),
+                ("Authorization".to_owned(), "Bot FAKE".to_owned()),
+                ("X-Discord-MFA-Authorization".to_owned(), "mfa-fake".to_owned()),
+                ("X-Super-Properties".to_owned(), "fake-super".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-Audit-Log-Reason".to_owned(), "clean".to_owned()),
+            ]),
+            body: Some(r#"{"content":"hello"}"#.to_owned()),
+        };
+        let host_headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bot REAL".to_owned()),
+            ("X-Super-Properties".to_owned(), "real-super".to_owned()),
+        ]);
+
+        let built = HttpRestTransport::build_request("discord.com", "/api/v10", req, host_headers)
+            .expect("build_request");
+
+        let host_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::HOST)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(host_vals, vec!["discord.com"]);
+
+        for forbidden in [
+            "transfer-encoding",
+            "content-length",
+            "connection",
+            "upgrade",
+            "te",
+            "keep-alive",
+            "proxy-connection",
+            "trailer",
+            "x-discord-mfa-authorization",
+        ] {
+            assert!(
+                !built.headers().contains_key(forbidden),
+                "forbidden header {forbidden} must not be forwarded"
+            );
+        }
+
+        let auth_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bot REAL"]);
+
+        let super_vals: Vec<&str> = built
+            .headers()
+            .get_all("x-super-properties")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(super_vals, vec!["real-super"]);
+
+        assert_eq!(
+            built.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            built.headers().get("x-audit-log-reason").and_then(|v| v.to_str().ok()),
+            Some("clean")
+        );
     }
 }

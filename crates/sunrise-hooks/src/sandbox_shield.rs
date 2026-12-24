@@ -515,34 +515,46 @@ impl SandboxShield {
         }
         for slot in unsafe { find_iat_slots_any_dll(module_base, &reg_dlls, "RegCreateKeyExW") } {
             let h = unsafe {
-                IatHook::install_slot(slot, hook_reg_create_key_ex_w as *const () as usize)?
+                IatHook::install_slot_with_publisher(
+                    slot,
+                    hook_reg_create_key_ex_w as *const () as usize,
+                    |orig| ORIG_REG_CREATE_KEY_EX_W.store(orig, Ordering::Release),
+                )?
             };
-            ORIG_REG_CREATE_KEY_EX_W.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         for slot in
             unsafe { find_iat_slots_any_dll(module_base, &reg_dlls, "RegCreateKeyTransactedW") }
         {
             let h = unsafe {
-                IatHook::install_slot(slot, hook_reg_create_key_transacted_w as *const () as usize)?
+                IatHook::install_slot_with_publisher(
+                    slot,
+                    hook_reg_create_key_transacted_w as *const () as usize,
+                    |orig| ORIG_REG_CREATE_KEY_TRANSACTED_W.store(orig, Ordering::Release),
+                )?
             };
-            ORIG_REG_CREATE_KEY_TRANSACTED_W.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         for slot in unsafe { find_iat_slots_any_dll(module_base, &reg_dlls, "RegSetValueExW") } {
             let h = unsafe {
-                IatHook::install_slot(slot, hook_reg_set_value_ex_w as *const () as usize)?
+                IatHook::install_slot_with_publisher(
+                    slot,
+                    hook_reg_set_value_ex_w as *const () as usize,
+                    |orig| ORIG_REG_SET_VALUE_EX_W.store(orig, Ordering::Release),
+                )?
             };
-            ORIG_REG_SET_VALUE_EX_W.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         for slot in unsafe {
             find_iat_slots_any_dll(module_base, &["shell32.dll"], "SHGetKnownFolderPath")
         } {
             let h = unsafe {
-                IatHook::install_slot(slot, hook_sh_get_known_folder_path as *const () as usize)?
+                IatHook::install_slot_with_publisher(
+                    slot,
+                    hook_sh_get_known_folder_path as *const () as usize,
+                    |orig| ORIG_SH_GET_KNOWN_FOLDER_PATH.store(orig, Ordering::Release),
+                )?
             };
-            ORIG_SH_GET_KNOWN_FOLDER_PATH.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         for slot in unsafe {

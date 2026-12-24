@@ -7,6 +7,7 @@ import { createPresences, type PresencesClient } from "./api/presences.ts";
 import { createTimers, type TimersClient } from "./api/timers.ts";
 import { createTitleBar, type TitleBarClient } from "./api/title-bar.ts";
 import { createVoice, type VoiceClient } from "./api/voice.ts";
+import { parseJsonOrNull } from "./json.ts";
 import type {
   ActivityRecord,
   ChannelRecord,
@@ -79,15 +80,6 @@ export function hasRawHost(): boolean {
   if (hostOverride) return true;
   const g = globalThis as { __sunrise_host?: RawSunriseHost };
   return Boolean(g.__sunrise_host);
-}
-
-function parseJsonOrNull<T>(raw: string | null | undefined): T | null {
-  if (raw === null || raw === undefined || raw === "") return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
 }
 
 export interface GatewayClient {
@@ -454,7 +446,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     getVoiceState: (userId) => parseJsonOrNull<VoiceStateRecord>(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull<PresenceRecord>(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull<RelationshipRecord[]>(resolveHost().store.getRelationships()) ?? [],
-    isMessageDeleted: (id) => resolveHost().store.isMessageDeleted(toSnowflake(id)),
+    isMessageDeleted: (id) => Boolean(resolveHost().store.isMessageDeleted(toSnowflake(id))),
     getMessageEdits: (id) => parseJsonOrNull<MessageEdit[]>(resolveHost().store.getMessageEdits(toSnowflake(id))) ?? [],
     getReadState: (channelId) =>
       parseJsonOrNull<ReadStateRecord>(resolveHost().store.getReadState(toSnowflake(channelId))),
@@ -625,7 +617,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       setIcon: applyIconRef,
     }),
     ...createDecorate({
-      raw: () => resolveHost().gui!,
+      raw: () => resolveHost().gui,
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
       flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
       logError: (message) => resolveHost().log("error", message),
@@ -931,7 +923,9 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
     fetch: async (url, options) =>
-      JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)) as FetchResponse,
+      parseJsonOrNull<FetchResponse>(
+        await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined),
+      ) ?? { status: 0, headers: {}, body: "" },
     gateway,
     rest,
     net,

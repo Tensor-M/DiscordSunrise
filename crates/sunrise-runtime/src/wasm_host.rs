@@ -791,8 +791,9 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn fetch_url(&mut self, url: String, options_json: Option<String>) -> Result<String, String> {
-        self.broker
-            .check_network_url(&url)
+        let access = self
+            .broker
+            .check_network_url_access(&url)
             .map_err(|e| e.to_string())?;
         self.wait_for(|state| {
             let Some(handler) = &state.external_fetch else {
@@ -800,7 +801,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             };
             let (done, answer) = std::sync::mpsc::channel();
             let done = Box::new(move |reply| drop(done.send(reply)));
-            handler.fetch(&state.plugin_id, &url, options_json.as_deref(), done);
+            handler.fetch(
+                &state.plugin_id,
+                &url,
+                options_json.as_deref(),
+                access.allow_private_ips,
+                done,
+            );
             answer
                 .recv_timeout(state.wait_left)
                 .unwrap_or_else(|_| Err("there was no answer in time".to_owned()))
