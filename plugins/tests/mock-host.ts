@@ -83,7 +83,7 @@ export interface MockHostState {
   mountedSlots: Map<string, MountedSlot>;
   mountedTargets: Map<string, MountedSlot>;
   templates: TemplateDef[];
-  guiRules: Map<string, { ruleId: string; selector: string; mode: string; payload: any }>;
+  guiRules: Map<string, { ruleId: string; selector: string; mode: string; name?: string; payload: any }>;
   svgAssets: Map<string, string>;
   chatbarButtons: Map<string, any>;
   contextMenuItems: any[];
@@ -431,6 +431,9 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
       append(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "append", payload: JSON.parse(nodesJson) });
+      },
+      insertBefore(ruleId, selector, name, nodesJson) {
+        state.guiRules.set(ruleId, { ruleId, selector, mode: "insertBefore", name, payload: JSON.parse(nodesJson) });
       },
       replaceChildren(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "replaceChildren", payload: JSON.parse(nodesJson) });

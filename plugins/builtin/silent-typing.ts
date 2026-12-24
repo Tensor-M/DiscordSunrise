@@ -113,7 +113,7 @@ export function getBlockedTypingCount(): number {
 export default definePlugin({
   id: "silent-typing",
   name: "SilentTyping",
-  version: "1.0.1",
+  version: "1.0.2",
   description: "Prevents Discord from broadcasting your typing status in channels and DMs.",
   authors: ["Sunrise"],
   permissions: ["REST_INTERCEPT", "COMMANDS", "UI_SLOTS"],

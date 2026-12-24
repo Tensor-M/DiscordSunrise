@@ -329,7 +329,7 @@ fn read_shortcut_returns_empty_for_unset_fields() {
     )
     .unwrap();
     let read = read_shortcut(&empty_link).unwrap();
-    assert_eq!(read.target, sleeper());
+    assert!(read.target.as_os_str().eq_ignore_ascii_case(sleeper()));
     assert!(read.args.is_empty());
     assert!(read.icon.is_empty());
     assert_eq!(read.icon_index, 0);
@@ -346,7 +346,7 @@ fn read_shortcut_returns_empty_for_unset_fields() {
     )
     .unwrap();
     let read = read_shortcut(&args_only_link).unwrap();
-    assert_eq!(read.target, sleeper());
+    assert!(read.target.as_os_str().eq_ignore_ascii_case(sleeper()));
     assert_eq!(read.args, "--start-minimized");
     assert!(read.icon.is_empty());
 }

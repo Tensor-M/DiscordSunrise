@@ -38,7 +38,7 @@ function raiseLimit(ctx: SunriseClient): void {
 export default definePlugin({
   id: "volume-booster",
   name: "VolumeBooster",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Make quiet people and streams louder than Discord's 200%.",
   authors: ["Sunrise"],
   permissions: ["VOICE_VOLUME", "STORAGE_KV"],

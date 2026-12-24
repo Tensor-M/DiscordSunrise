@@ -362,11 +362,12 @@ impl StylePatch {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
     End,
     At(usize),
     AfterName,
+    Before(Arc<str>),
 }
 
 #[derive(Default)]
@@ -514,35 +515,39 @@ impl<'a> NodeRef<'a> {
         }
     }
 
-    unsafe fn wanted_names(self) -> SmallVec<[(&'a str, bool); 4]> {
-        let mut names = SmallVec::new();
-        let rules = mutation_engine().filter(|engine| engine.has_rules());
-        let decorations = global_decorations();
-        let mut add = |at: usize, is_element_name: bool| {
-            let Some(name) = (unsafe { shared_text(at) }) else {
-                return;
-            };
-            let is_wanted = rules.is_some_and(|engine| engine.filter().may_have(name))
-                || decorations.filter().may_have(name);
-            if is_wanted {
-                names.extend(std::str::from_utf8(name).ok().map(|name| (name, is_element_name)));
-            }
-        };
+    unsafe fn names(self) -> impl Iterator<Item = (&'a [u8], bool)> {
+        let mut places = [None; 4];
         unsafe {
             if read_at::<u32>(self.at, 0) == KEY_TEXT {
-                add(self.at + KEY_TEXT_OFFSET, false);
+                places[0] = Some((self.at + KEY_TEXT_OFFSET, false));
             }
             let rare = self.part(self.layout.rare);
             if rare != 0 {
-                add(rare + self.layout.id, true);
-                add(rare + self.layout.group, false);
+                places[1] = Some((rare + self.layout.id, true));
+                places[2] = Some((rare + self.layout.group, false));
             }
             let labels = self.part(self.layout.labels);
             if labels != 0 {
-                add(labels + self.layout.label, false);
+                places[3] = Some((labels + self.layout.label, false));
             }
         }
-        names
+        places.into_iter().flatten().filter_map(|(at, is_element_name)| {
+            unsafe { shared_text(at) }.map(|name| (name, is_element_name))
+        })
+    }
+
+    unsafe fn wanted_names(self) -> SmallVec<[(&'a str, bool); 4]> {
+        let rules = mutation_engine().filter(|engine| engine.has_rules());
+        let decorations = global_decorations();
+        unsafe { self.names() }
+            .filter(|(name, _)| {
+                rules.is_some_and(|engine| engine.filter().may_have(name))
+                    || decorations.filter().may_have(name)
+            })
+            .filter_map(|(name, is_element_name)| {
+                std::str::from_utf8(name).ok().map(|name| (name, is_element_name))
+            })
+            .collect()
     }
 
     unsafe fn children(self) -> Option<(usize, usize)> {
@@ -576,14 +581,19 @@ impl<'a> NodeRef<'a> {
         })
     }
 
-    unsafe fn add_host(self, bindings: &NodeBindings, id: HostId, place: Place) {
-        if place == Place::AfterName {
-            return match unsafe { self.after_name(bindings) } {
+    unsafe fn add_host(self, bindings: &NodeBindings, id: HostId, place: &Place) {
+        let found = match place {
+            Place::End | Place::At(_) => None,
+            Place::AfterName => Some(unsafe { self.after_name(bindings) }),
+            Place::Before(name) => Some(unsafe { self.before(bindings, name.as_bytes()) }),
+        };
+        if let Some(found) = found {
+            return match found {
                 Some((parent, index)) => unsafe {
-                    parent.add_host(bindings, id, Place::At(index));
+                    parent.add_host(bindings, id, &Place::At(index));
                 },
-                None if unsafe { self.is_row(bindings) } => unsafe {
-                    self.add_host(bindings, id, Place::End);
+                None if *place != Place::AfterName || unsafe { self.is_row(bindings) } => unsafe {
+                    self.add_host(bindings, id, &Place::End);
                 },
                 None => {}
             };
@@ -607,7 +617,7 @@ impl<'a> NodeRef<'a> {
             };
             (bindings.push_child)(self.at as *mut u8, &child);
         }
-        let Place::At(index) = place else {
+        let &Place::At(index) = place else {
             return;
         };
         if let Some((start, len)) = unsafe { self.children() } {
@@ -626,7 +636,7 @@ pub(crate) unsafe fn add_to_node(node: *mut c_void, id: HostId) {
     };
     let node = (node as usize).wrapping_add(COUNTS_SIZE) as *const u8;
     if let Some(node) = unsafe { NodeRef::check(node, &bindings.layout) } {
-        unsafe { node.add_host(bindings, id, Place::End) };
+        unsafe { node.add_host(bindings, id, &Place::End) };
     }
 }
 
@@ -728,6 +738,50 @@ impl<'a> NodeRef<'a> {
         field("display") == Some(FLEX) && field("flex_direction") != Some(COLUMN)
     }
 
+    unsafe fn find_child(self, name: &[u8], path: &mut NamePath, left: &mut usize) -> bool {
+        let count = unsafe { self.children() }.map_or(0, |(_, len)| len);
+        for index in 0..count {
+            let Some(child) = (unsafe { self.child(index) }) else {
+                continue;
+            };
+            let Some(rest) = left.checked_sub(1) else {
+                return false;
+            };
+            *left = rest;
+            path.push(index);
+            let is_found = unsafe {
+                child.names().any(|(own, _)| own == name)
+                    || (path.len() < MAX_NAME_DEPTH && child.find_child(name, path, left))
+            };
+            if is_found {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+
+    unsafe fn own_parent(self, names: &NameBindings, path: &[usize]) -> Option<Self> {
+        let mut parent = self;
+        for &index in path {
+            let own = unsafe { (names.own)(parent.child_slot(index)? as *mut usize) };
+            parent = unsafe { Self::check(own, self.layout) }?;
+        }
+        Some(parent)
+    }
+
+    #[inline(never)]
+    unsafe fn before(self, bindings: &NodeBindings, name: &[u8]) -> Option<(Self, usize)> {
+        let names = bindings.names.as_ref()?;
+        let mut path = NamePath::new();
+        let mut left = MAX_SEARCHED_NODES;
+        if !unsafe { self.find_child(name, &mut path, &mut left) } {
+            return None;
+        }
+        let index = path.pop()?;
+        Some((unsafe { self.own_parent(names, &path) }?, index))
+    }
+
     #[inline(never)]
     unsafe fn after_name(self, bindings: &NodeBindings) -> Option<(Self, usize)> {
         let names = bindings.names.as_ref()?;
@@ -751,12 +805,7 @@ impl<'a> NodeRef<'a> {
             line = Some((path.len(), AFTER_NAME_IN_TEXT));
         }
         let (depth, place) = line?;
-        let mut parent = self;
-        for &index in &path[..depth] {
-            let own = unsafe { (names.own)(parent.child_slot(index)? as *mut usize) };
-            parent = unsafe { Self::check(own, self.layout) }?;
-        }
-        Some((parent, place))
+        Some((unsafe { self.own_parent(names, &path[..depth]) }?, place))
     }
 }
 
@@ -860,8 +909,8 @@ unsafe fn visit_named_node(
         is_inside_parent = engine.plan_node(&names, &mut plan);
     }
     global_decorations().plan_node(&names, window, &mut plan);
-    for &(id, place) in &plan.hosts {
-        unsafe { this.add_host(bindings, id, place) };
+    for (id, place) in &plan.hosts {
+        unsafe { this.add_host(bindings, *id, place) };
     }
     if !plan.styles.is_empty() {
         unsafe { this.change_style(bindings, &plan.styles) };

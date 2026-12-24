@@ -179,6 +179,12 @@ pub enum GuiMutationOp {
         root: NodeId,
         nodes: Vec<UiNode>,
     },
+    /// Before the first thing inside with this name, or at the end if there is none.
+    InsertBeforeName {
+        name: Arc<str>,
+        root: NodeId,
+        nodes: Vec<UiNode>,
+    },
     ReplaceChildren {
         root: NodeId,
         nodes: Vec<UiNode>,
@@ -215,6 +221,9 @@ impl GuiMutationOp {
                 root,
                 nodes,
             } => Some((*root, nodes, Place::At(anchor_child_index.saturating_add(1)))),
+            Self::InsertBeforeName { name, root, nodes } => {
+                Some((*root, nodes, Place::Before(name.clone())))
+            }
             Self::ReplaceChildren { .. } | Self::Remove | Self::Hide | Self::PatchStyle { .. } => {
                 None
             }
@@ -615,7 +624,8 @@ fn apply_rules(
             materializer.materialize_tree_live(host, nodes, root, owner, tokens, window, app)
         };
         match &rule.op {
-            GuiMutationOp::Append { root, nodes } => {
+            GuiMutationOp::Append { root, nodes }
+            | GuiMutationOp::InsertBeforeName { root, nodes, .. } => {
                 if let Ok(child) =
                     materialize(nodes, *root)
                 {

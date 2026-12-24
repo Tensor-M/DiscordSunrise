@@ -689,6 +689,7 @@ export interface RawSunriseHost {
   gui?: RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;
     append(ruleId: string, selector: string, nodesJson: string): void;
+    insertBefore(ruleId: string, selector: string, name: string, nodesJson: string): void;
     replaceChildren(ruleId: string, selector: string, nodesJson: string): void;
     removeChildren(ruleId: string, selector: string): void;
     hide(ruleId: string, selector: string): void;

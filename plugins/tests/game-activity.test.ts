@@ -26,10 +26,11 @@ describe("GameActivityToggle", () => {
   };
   const click = () => host.fireUiEvent(drawn().button.on_click);
 
-  test("sits with mute, deafen and the settings", () => {
+  test("sits between deafen and the settings", () => {
     expect(host.state.guiRules.get(BUTTON)).toMatchObject({
-      mode: "append",
+      mode: "insertBefore",
       selector: "#account-row",
+      name: "settings",
     });
     expect(drawn().button.style).toMatchObject({ width: 32, height: 32, radius: 8, hide_below: 320 });
   });

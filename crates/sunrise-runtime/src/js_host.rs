@@ -3117,6 +3117,47 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
 
     let st = state.clone();
     gui.set(
+        "insertBefore",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String, selector_raw: String, name: String, nodes_json: String| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::UI_SLOTS, "gui.insertBefore")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let selector = GuiSelector::parse(&selector_raw).ok_or_else(|| {
+                throw_js(
+                    &ctx,
+                    RuntimeError::InvalidArgument(format!("invalid gui selector: {selector_raw}")),
+                )
+            })?;
+            let name = name.trim().trim_start_matches('#').to_owned();
+            if name.is_empty() {
+                let err = RuntimeError::InvalidArgument("insertBefore needs a name".to_owned());
+                return Err(throw_js(&ctx, err));
+            }
+            let mut nodes: Vec<UiNode> = serde_json::from_str(&nodes_json)
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            sanitize_ui_nodes(&mut nodes, &st.plugin_id);
+            let root = nodes.last().map(|n| n.id);
+            let rule = GuiMutationRule {
+                rule_id,
+                plugin_id: st.plugin_id.clone(),
+                selector,
+                action: GuiMutationAction::InsertBefore { name, root, nodes },
+            };
+            if st.is_staging() {
+                st.pending.lock().gui_rules.push(rule);
+                Ok(())
+            } else {
+                st.bridge
+                    .upsert_gui_mutation(rule)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
         "removeChildren",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, rule_id: String, selector_raw: String| -> rquickjs::Result<()> {
             st.broker

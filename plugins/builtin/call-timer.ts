@@ -25,7 +25,7 @@ const timeSince = (call: CurrentCall) => formatDuration(Date.now() - call.since_
 export default definePlugin({
   id: "call-timer",
   name: "CallTimer",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Shows how long you have been in a voice call.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "STORE_READ", "UI_SLOTS", "COMMANDS"],

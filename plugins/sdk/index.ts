@@ -22,6 +22,7 @@ const guiFacade: GuiClient = {
   canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
   prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
+  insertBefore: (selector, name, tree, ruleId) => guiClient().insertBefore(selector, name, tree, ruleId),
   replaceChildren: (selector, tree, ruleId) => guiClient().replaceChildren(selector, tree, ruleId),
   removeChildren: (selector, ruleId) => guiClient().removeChildren(selector, ruleId),
   hide: (selector, ruleId) => guiClient().hide(selector, ruleId),

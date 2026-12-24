@@ -73,7 +73,7 @@ function markAllRead(ctx: SunriseClient, isActive: () => boolean): void {
 export default definePlugin({
   id: "read-all-notifications",
   name: "ReadAllNotificationsButton",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Adds a button to the title bar that marks every server and DM as read.",
   authors: ["Sunrise"],
   permissions: ["ACCOUNT_ACTIONS", "UI_SLOTS"],

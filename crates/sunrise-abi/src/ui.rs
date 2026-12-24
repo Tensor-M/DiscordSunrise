@@ -510,6 +510,7 @@ impl GuiSelector {
 pub enum GuiMutationAction {
     Prepend { root: Option<NodeId>, nodes: Vec<UiNode> },
     Append { root: Option<NodeId>, nodes: Vec<UiNode> },
+    InsertBefore { name: String, root: Option<NodeId>, nodes: Vec<UiNode> },
     ReplaceChildren { root: Option<NodeId>, nodes: Vec<UiNode> },
     RemoveChildren,
     Hide,

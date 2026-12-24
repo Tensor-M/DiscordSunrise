@@ -312,6 +312,8 @@ export interface OpenModalOptions {
 export interface GuiClient extends DecorateClient, TitleBarClient {
   prepend(selector: string, tree: VNode, ruleId?: string): () => void;
   append(selector: string, tree: VNode, ruleId?: string): () => void;
+  /** Before the first element inside that has this name, or at the end if there is none. */
+  insertBefore(selector: string, name: string, tree: VNode, ruleId?: string): () => void;
   replaceChildren(selector: string, tree: VNode, ruleId?: string): () => void;
   removeChildren(selector: string, ruleId?: string): () => void;
   hide(selector: string, ruleId?: string): () => void;
@@ -689,6 +691,13 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       const id = makeRuleId("append", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.append(id, selector, JSON.stringify(flat.nodes));
+      return keepRule(host, id, flat);
+    },
+    insertBefore(selector, name, tree, ruleId) {
+      const host = resolveHost();
+      const id = makeRuleId("insert", ruleId);
+      const flat = bindTreeHandlers(host, tree);
+      host.gui?.insertBefore(id, selector, name, JSON.stringify(flat.nodes));
       return keepRule(host, id, flat);
     },
     replaceChildren(selector, tree, ruleId) {

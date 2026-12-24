@@ -2466,6 +2466,18 @@ globalThis.__sunrise_register({
             on_change: null,
             children: []
         }]));
+        ctx.gui.insertBefore("r-before", "#account-row", "#settings", JSON.stringify([{
+            id: 1,
+            widget_type: { Text: "x" },
+            style: {},
+            classes: [],
+            on_click: null,
+            on_change: null,
+            children: []
+        }]));
+        try {
+            ctx.gui.insertBefore("r-nameless", "#account-row", " ", "[]");
+        } catch {}
         ctx.gui.hide("r-hide", "[id^=\"upsell-\"]");
         ctx.gui.registerSvgAsset("icons/my-plug.svg", "<svg viewBox=\"0 0 24 24\"></svg>");
         ctx.gui.addChatbarButton(JSON.stringify({
@@ -2508,7 +2520,11 @@ globalThis.__sunrise_register({
         .load_js_plugin(manifest("gui-plug", true, perms), script, "index.js")
         .expect("load gui plugin");
 
-    assert_eq!(bridge.gui_rules.lock().len(), 2);
+    assert_eq!(bridge.gui_rules.lock().len(), 3);
+    assert!(bridge.gui_rules.lock().iter().any(|rule| matches!(
+        &rule.action,
+        sunrise_abi::GuiMutationAction::InsertBefore { name, root: Some(1), .. } if name == "settings"
+    )));
     assert_eq!(bridge.svg_assets.lock().len(), 1);
     assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
     assert_eq!(bridge.context_menu_items.lock().len(), 1);

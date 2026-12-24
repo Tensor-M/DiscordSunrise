@@ -363,7 +363,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.0.0",
+  version: "1.0.1",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],

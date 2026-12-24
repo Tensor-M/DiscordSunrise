@@ -655,6 +655,19 @@ impl SlotCommitSink for SunriseHostBridge {
                     nodes,
                 }
             }
+            GuiMutationAction::InsertBefore { name, root, nodes } => {
+                Self::register_node_owners(&rule.plugin_id, &nodes);
+                let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
+                    BridgeError::InvalidArgument(
+                        "insertBefore rule requires at least one node".to_owned(),
+                    )
+                })?;
+                GpuiGuiMutationOp::InsertBeforeName {
+                    name: name.into(),
+                    root: root_id,
+                    nodes,
+                }
+            }
             GuiMutationAction::ReplaceChildren { root, nodes } => {
                 Self::register_node_owners(&rule.plugin_id, &nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {

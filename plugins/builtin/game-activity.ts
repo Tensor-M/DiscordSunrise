@@ -2,6 +2,7 @@ import { definePlugin, ui, type SunriseClient } from "@sunrise/sdk";
 
 const BUTTON_ID = "game-activity-toggle";
 const ACCOUNT_ROW = "#account-row";
+const SETTINGS = "settings";
 const MIN_ROW_WIDTH = 320;
 const MAX_WAIT_MS = 5000;
 
@@ -49,7 +50,6 @@ function drawButton(ctx: SunriseClient): void {
       style: {
         width: 32,
         height: 32,
-        margin: { top: 0, right: 0, bottom: 0, left: 8 },
         radius: 8,
         hideBelow: MIN_ROW_WIDTH,
         alignItems: "center",
@@ -64,13 +64,13 @@ function drawButton(ctx: SunriseClient): void {
     },
     ui.icon(isHidden ? icons.hidden : icons.shown, { style: { width: 20, hoverMotion: "swing" } }),
   );
-  ctx.gui.append(ACCOUNT_ROW, button, BUTTON_ID);
+  ctx.gui.insertBefore(ACCOUNT_ROW, SETTINGS, button, BUTTON_ID);
 }
 
 export default definePlugin({
   id: "game-activity",
   name: "GameActivityToggle",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Shows or hides what you are playing with one click.",
   authors: ["Sunrise"],
   permissions: ["ACCOUNT_ACTIONS", "UI_SLOTS"],

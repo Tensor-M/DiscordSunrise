@@ -507,6 +507,55 @@ fn additions_go_where_the_rule_says() {
 }
 
 #[test]
+fn a_name_deeper_inside_can_be_the_place() {
+    let (_guard, discord) = discord();
+    let before = |name: &str| GuiMutationOp::InsertBeforeName {
+        name: name.into(),
+        root: 1,
+        nodes: text_node("A"),
+    };
+    let place = |names: &[&str]| {
+        names.iter().position(|name| name.starts_with("snr-r"))
+    };
+    discord.engine.register_rule(rule("add", "#account-row", before("settings")));
+    let account = || {
+        let row = node(Named { key: Some(ACCOUNT), children: 1, ..Default::default() });
+        let buttons = node(Named { key: Some("buttons"), children: 2, ..Default::default() });
+        let settings = node(Named { key: Some("settings"), ..Default::default() });
+        unsafe {
+            mock_push_child(inner(buttons), &[0, settings as u64, 0, 0]);
+            mock_push_child(inner(row), &[0, buttons as u64, 0, 0]);
+        }
+        (row, buttons)
+    };
+    let inside = |row: *mut u64| unsafe {
+        let [_, buttons, ..] = children_of(inner(row))[1];
+        shown(inner(buttons as *mut u64))
+    };
+
+    let (row, _) = account();
+    for _ in 0..2 {
+        assert_eq!(draw(row).unwrap().len(), 2, "nothing is added to the row itself");
+        let buttons = inside(row);
+        let names: Vec<&str> = buttons.iter().map(String::as_str).collect();
+        assert_eq!((names.len(), place(&names)), (4, Some(2)), "{names:?}");
+    }
+    assert_eq!(lay_out(discord, &inside(row)[2]), 1);
+
+    let (row, shared) = account();
+    unsafe { *shared += 1 };
+    draw(row);
+    assert_eq!(inside(row).len(), 4);
+    assert_eq!(shown(inner(shared)).len(), 3, "somebody else still uses it");
+
+    discord.engine.register_rule(rule("add", "#account-row", before("missing")));
+    let (row, _) = account();
+    let names = draw(row).unwrap();
+    assert_eq!(names.len(), 3);
+    assert!(names[2].starts_with("snr-r"), "{names:?}");
+}
+
+#[test]
 fn an_element_that_was_a_node_gets_its_addition_once() {
     let (_guard, discord) = discord();
     discord.engine.register_rule(rule("add", "#account-row", append("A")));
