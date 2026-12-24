@@ -7508,3 +7508,157 @@ fn github_links_only_contain_what_belongs_in_them() {
         assert_eq!(plugin_source_url(&package("a", path)), None, "{path}");
     }
 }
+
+#[test]
+fn patch_live_arc_palette_enforces_unique_ownership_and_clones_shared_palettes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sunrise_gpui::seams::SeamCoordinator;
+
+    let seams = SeamCoordinator::from_locators(&LocatorTable::default());
+    let mut offsets = BTreeMap::new();
+    offsets.insert("bg.primary".to_owned(), 64);
+    seams.set_palette_token_offsets(offsets);
+    let mut theme = BTreeMap::new();
+    theme.insert("bg.primary".to_owned(), "#ff0000ff".to_owned());
+    seams.update_theme_tokens(&theme, Some(0.5), None);
+
+    let alloc_size = (16 + MANA_PALETTE_STRUCT_SIZE).next_multiple_of(8);
+    let make_arc_buf = |strong_init: usize, weak_init: usize| -> Vec<u64> {
+        let mut words = vec![0u64; alloc_size / 8];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, alloc_size)
+        };
+        bytes[16..16 + MANA_PALETTE_STRUCT_SIZE].fill(0x55);
+        unsafe {
+            (words.as_mut_ptr() as *mut AtomicUsize).write(AtomicUsize::new(strong_init));
+            (words.as_mut_ptr().add(1) as *mut AtomicUsize).write(AtomicUsize::new(weak_init));
+        }
+        words
+    };
+
+    let host = SimulatedPhoenixHostOps::new(64);
+
+    // 1. Uniquely owned Arc (strong == 1, weak == 1) is patched in place.
+    let mut unique = make_arc_buf(1, 1);
+    let unique_ptr = unique.as_mut_ptr() as *mut u8;
+    let (out_ptr, patched) =
+        unsafe { seams.patch_live_arc_palette_with_host(unique_ptr, Some(&host)) };
+    assert_eq!(out_ptr, unique_ptr);
+    assert_eq!(patched, 1);
+    let unique_bytes =
+        unsafe { std::slice::from_raw_parts(unique_ptr.add(16), MANA_PALETTE_STRUCT_SIZE) };
+    assert_ne!(&unique_bytes[64..80], &[0x55; 16]);
+    assert_eq!(&unique_bytes[0..16], &[0x55; 16]);
+    assert_eq!(host.read_live_bytes(), 0);
+
+    // 2. Shared Arc (strong == 2, weak == 1) is cloned via tracking_alloc, leaving original untouched.
+    let mut shared = make_arc_buf(2, 1);
+    let shared_ptr = shared.as_mut_ptr() as *mut u8;
+    let (cloned_ptr, patched) =
+        unsafe { seams.patch_live_arc_palette_with_host(shared_ptr, Some(&host)) };
+    assert_ne!(cloned_ptr, shared_ptr);
+    assert_eq!(patched, 1);
+    let orig_strong = unsafe { &*(shared_ptr as *const AtomicUsize) };
+    let orig_weak = unsafe { &*(shared_ptr.add(8) as *const AtomicUsize) };
+    assert_eq!(orig_strong.load(Ordering::Acquire), 1);
+    assert_eq!(orig_weak.load(Ordering::Acquire), 1);
+    let orig_bytes =
+        unsafe { std::slice::from_raw_parts(shared_ptr.add(16), MANA_PALETTE_STRUCT_SIZE) };
+    assert_eq!(&orig_bytes[64..80], &[0x55; 16]);
+
+    let cloned_strong = unsafe { &*(cloned_ptr as *const AtomicUsize) };
+    let cloned_weak = unsafe { &*(cloned_ptr.add(8) as *const AtomicUsize) };
+    assert_eq!(cloned_strong.load(Ordering::Acquire), 1);
+    assert_eq!(cloned_weak.load(Ordering::Acquire), 1);
+    let cloned_bytes =
+        unsafe { std::slice::from_raw_parts(cloned_ptr.add(16), MANA_PALETTE_STRUCT_SIZE) };
+    assert_ne!(&cloned_bytes[64..80], &[0x55; 16]);
+    assert_eq!(&cloned_bytes[0..16], &[0x55; 16]);
+    host.tracking_dealloc(cloned_ptr, alloc_size, 8);
+    assert_eq!(host.read_live_bytes(), 0);
+
+    // 3. Shared Arc with tracking_alloc unavailable skips mutation and returns original untouched.
+    let mut shared_no_host = make_arc_buf(2, 1);
+    let shared_no_host_ptr = shared_no_host.as_mut_ptr() as *mut u8;
+    let (out_ptr, patched) =
+        unsafe { seams.patch_live_arc_palette_with_host(shared_no_host_ptr, None) };
+    assert_eq!(out_ptr, shared_no_host_ptr);
+    assert_eq!(patched, 0);
+    let no_host_strong = unsafe { &*(shared_no_host_ptr as *const AtomicUsize) };
+    assert_eq!(no_host_strong.load(Ordering::Acquire), 2);
+    let no_host_bytes = unsafe {
+        std::slice::from_raw_parts(shared_no_host_ptr.add(16), MANA_PALETTE_STRUCT_SIZE)
+    };
+    assert_eq!(&no_host_bytes[64..80], &[0x55; 16]);
+
+    // 4. Arc with live Weak reference (strong == 1, weak == 2) is cloned rather than mutated in place.
+    let mut weak_held = make_arc_buf(1, 2);
+    let weak_held_ptr = weak_held.as_mut_ptr() as *mut u8;
+    let (cloned_weak_ptr, patched) =
+        unsafe { seams.patch_live_arc_palette_with_host(weak_held_ptr, Some(&host)) };
+    assert_ne!(cloned_weak_ptr, weak_held_ptr);
+    assert_eq!(patched, 1);
+    let weak_orig_strong = unsafe { &*(weak_held_ptr as *const AtomicUsize) };
+    let weak_orig_weak = unsafe { &*(weak_held_ptr.add(8) as *const AtomicUsize) };
+    assert_eq!(weak_orig_strong.load(Ordering::Acquire), 0);
+    assert_eq!(weak_orig_weak.load(Ordering::Acquire), 1);
+    let weak_orig_bytes =
+        unsafe { std::slice::from_raw_parts(weak_held_ptr.add(16), MANA_PALETTE_STRUCT_SIZE) };
+    assert_eq!(&weak_orig_bytes[64..80], &[0x55; 16]);
+    host.tracking_dealloc(cloned_weak_ptr, alloc_size, 8);
+    assert_eq!(host.read_live_bytes(), 0);
+
+    // 5. Misaligned pointer is rejected without dereferencing.
+    let misaligned = unsafe { unique_ptr.add(1) };
+    let (out_ptr, patched) =
+        unsafe { seams.patch_live_arc_palette_with_host(misaligned, Some(&host)) };
+    assert_eq!(out_ptr, misaligned);
+    assert_eq!(patched, 0);
+}
+
+#[test]
+fn shared_texts_sweep_keeps_entries_with_live_weak_references() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sunrise_gpui::settings_nav::read_phoenix_shared_string_24;
+    use sunrise_gpui::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
+
+    let counters = |s: &PhoenixSharedString24| {
+        let memory = usize::from_le_bytes(s.0[8..16].try_into().unwrap());
+        let strong = unsafe { &*(memory as *const AtomicUsize) };
+        let weak = unsafe { &*((memory + std::mem::size_of::<AtomicUsize>()) as *const AtomicUsize) };
+        (strong, weak)
+    };
+
+    let text = "a shared text kept alive solely by a downgraded weak reference";
+    let first = make_counted_shared_string_24(text);
+    let (strong, weak) = counters(&first);
+
+    // Simulate Phoenix downgrading to Weak<str> (weak: 1 -> 2) and dropping its Arc (strong: 2 -> 1).
+    weak.fetch_add(1, Ordering::AcqRel);
+    strong.fetch_sub(1, Ordering::AcqRel);
+    assert_eq!(strong.load(Ordering::Acquire), 1);
+    assert_eq!(weak.load(Ordering::Acquire), 2);
+
+    // Trigger sweeps with unrelated strings that are immediately released by Phoenix.
+    for i in 0..600 {
+        let transient = make_counted_shared_string_24(&format!(
+            "transient sweep string exceeding inline capacity #{i}"
+        ));
+        let (t_strong, _) = counters(&transient);
+        t_strong.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    // Re-sharing the same text must reuse the retained allocation instead of having freed it.
+    let reused = make_counted_shared_string_24(text);
+    assert_eq!(reused.0[8..16], first.0[8..16]);
+    assert_eq!(strong.load(Ordering::Acquire), 2);
+    assert_eq!(weak.load(Ordering::Acquire), 2);
+    assert_eq!(
+        unsafe { read_phoenix_shared_string_24(reused.0.as_ptr()) },
+        Some(text)
+    );
+
+    // Clean up simulated Phoenix handles.
+    weak.fetch_sub(1, Ordering::AcqRel);
+    strong.fetch_sub(1, Ordering::AcqRel);
+}

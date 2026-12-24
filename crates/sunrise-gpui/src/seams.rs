@@ -1,7 +1,7 @@
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
     A11yMeta, AlignValue, ColorValue, DisplayValue, FlexDir, JustifyValue, LengthValue,
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
 use crate::scope_tree::{PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree};
+use crate::splicer::{PhoenixHostOps, global_materializer};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
 pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
@@ -38,6 +39,10 @@ pub const STYLE_REFINEMENT_SIZE: usize = 640;
 pub const MAX_STYLE_REFINEMENT_SIZE: usize = 2048;
 pub const INTERACTIVITY_STYLE_PTR_OFFSET: usize = 0x448;
 pub const MANA_PALETTE_STRUCT_SIZE: usize = 3012;
+const ARC_INNER_HEADER_SIZE: usize = 2 * std::mem::size_of::<AtomicUsize>();
+const ARC_PALETTE_ALLOC_ALIGN: usize = std::mem::align_of::<AtomicUsize>();
+const ARC_PALETTE_ALLOC_SIZE: usize =
+    (ARC_INNER_HEADER_SIZE + MANA_PALETTE_STRUCT_SIZE).next_multiple_of(ARC_PALETTE_ALLOC_ALIGN);
 pub const MANA_PALETTE_POOL_80_STRIDE: usize = 80;
 pub const MANA_PALETTE_POOL_64_STRIDE: usize = 64;
 pub const TAFFY_SLOTMAP_NODE_STRIDE: usize = 1144;
@@ -1172,18 +1177,76 @@ impl SeamCoordinator {
         set_seam1_patch_active(has_offsets);
     }
 
-    pub unsafe fn patch_live_arc_palette(&self, arc_inner_ptr: *mut u8) -> usize {
-        if (arc_inner_ptr as usize) < 0x10000 {
-            return 0;
+    pub unsafe fn patch_live_arc_palette(&self, arc_inner_ptr: *mut u8) -> (*mut u8, usize) {
+        let materializer = global_materializer();
+        let host = materializer.as_deref().map(|m| m.host().as_ref());
+        unsafe { self.patch_live_arc_palette_with_host(arc_inner_ptr, host) }
+    }
+
+    pub unsafe fn patch_live_arc_palette_with_host(
+        &self,
+        arc_inner_ptr: *mut u8,
+        host: Option<&dyn PhoenixHostOps>,
+    ) -> (*mut u8, usize) {
+        if (arc_inner_ptr as usize) < 0x10000
+            || (arc_inner_ptr as usize) % ARC_PALETTE_ALLOC_ALIGN != 0
+        {
+            return (arc_inner_ptr, 0);
         }
         let offsets = self.palette_token_offsets.read();
         if offsets.is_empty() {
-            return 0;
+            return (arc_inner_ptr, 0);
         }
         let tokens = self.theme_tokens.read();
-        let data_ptr = unsafe { arc_inner_ptr.add(16) };
+        let strong = unsafe { &*(arc_inner_ptr as *const AtomicUsize) };
+        let weak = unsafe {
+            &*(arc_inner_ptr.add(std::mem::size_of::<AtomicUsize>()) as *const AtomicUsize)
+        };
+        let strong_count = strong.load(Ordering::Acquire);
+        let weak_count = weak.load(Ordering::Acquire);
+        if strong_count == 0 {
+            return (arc_inner_ptr, 0);
+        }
+        if strong_count == 1 && weak_count == 1 {
+            let data_ptr = unsafe { arc_inner_ptr.add(ARC_INNER_HEADER_SIZE) };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(data_ptr, MANA_PALETTE_STRUCT_SIZE) };
+            let patched = patch_mana_palette_buffer(slice, &tokens, &offsets);
+            return (arc_inner_ptr, patched);
+        }
+
+        let Some(host) = host else {
+            return (arc_inner_ptr, 0);
+        };
+        let cloned = host.tracking_alloc(ARC_PALETTE_ALLOC_SIZE, ARC_PALETTE_ALLOC_ALIGN);
+        if cloned.is_null() || (cloned as usize) % ARC_PALETTE_ALLOC_ALIGN != 0 {
+            return (arc_inner_ptr, 0);
+        }
+        unsafe {
+            (cloned as *mut AtomicUsize).write(AtomicUsize::new(1));
+            (cloned.add(std::mem::size_of::<AtomicUsize>()) as *mut AtomicUsize)
+                .write(AtomicUsize::new(1));
+            std::ptr::copy_nonoverlapping(
+                arc_inner_ptr.add(ARC_INNER_HEADER_SIZE),
+                cloned.add(ARC_INNER_HEADER_SIZE),
+                MANA_PALETTE_STRUCT_SIZE,
+            );
+        }
+        let data_ptr = unsafe { cloned.add(ARC_INNER_HEADER_SIZE) };
         let slice = unsafe { std::slice::from_raw_parts_mut(data_ptr, MANA_PALETTE_STRUCT_SIZE) };
-        patch_mana_palette_buffer(slice, &tokens, &offsets)
+        let patched = patch_mana_palette_buffer(slice, &tokens, &offsets);
+
+        if strong.fetch_sub(1, Ordering::Release) == 1 {
+            fence(Ordering::Acquire);
+            if weak.fetch_sub(1, Ordering::AcqRel) == 1 {
+                host.tracking_dealloc(
+                    arc_inner_ptr,
+                    ARC_PALETTE_ALLOC_SIZE,
+                    ARC_PALETTE_ALLOC_ALIGN,
+                );
+            }
+        }
+        (cloned, patched)
     }
 
     pub fn has_palette_token_offsets(&self) -> bool {
@@ -1311,9 +1374,17 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
     let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
     if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
         if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-            if !res.is_null() && seams.has_palette_token_offsets() {
-                let arc_ptr = unsafe { *(res as *const *mut u8) };
-                let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+            if !res.is_null()
+                && (res as usize) >= 0x10000
+                && (res as usize) % std::mem::align_of::<*mut u8>() == 0
+                && seams.has_palette_token_offsets()
+            {
+                let sret_slot = res as *mut *mut u8;
+                let arc_ptr = unsafe { *sret_slot };
+                let (patched_ptr, _) = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+                if patched_ptr != arc_ptr {
+                    unsafe { *sret_slot = patched_ptr };
+                }
             }
             if let Some(mut pool) = seams.palette_pool_state.try_write() {
                 pool.patched_palettes += 1;
@@ -1336,9 +1407,17 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
     let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
     if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
         if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-            if !res.is_null() && seams.has_palette_token_offsets() {
-                let arc_ptr = unsafe { *(res as *const *mut u8) };
-                let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+            if !res.is_null()
+                && (res as usize) >= 0x10000
+                && (res as usize) % std::mem::align_of::<*mut u8>() == 0
+                && seams.has_palette_token_offsets()
+            {
+                let sret_slot = res as *mut *mut u8;
+                let arc_ptr = unsafe { *sret_slot };
+                let (patched_ptr, _) = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+                if patched_ptr != arc_ptr {
+                    unsafe { *sret_slot = patched_ptr };
+                }
             }
             if let Some(mut pool) = seams.palette_pool_state.try_write() {
                 pool.patched_palettes += 1;

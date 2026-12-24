@@ -389,6 +389,8 @@ pub unsafe extern "C" fn sunrise_title_bar_button_detour(
     };
     let shared = BINDINGS.get().filter(|bindings| {
         is_update_ready()
+            && !id.is_null()
+            && id_len == DISCORD_BUTTON.len()
             && unsafe { std::slice::from_raw_parts(id, id_len) } == DISCORD_BUTTON
             && unsafe { (bindings.update_state)(app) } == DISCORD_READY
     });
@@ -410,6 +412,9 @@ pub unsafe extern "C" fn sunrise_title_bar_button_detour(
 }
 
 unsafe fn replace_tooltip(host: &dyn PhoenixHostOps, tooltip: *mut PhoenixSharedString24) {
+    if tooltip.is_null() || !tooltip.is_aligned() {
+        return;
+    }
     let new = make_phoenix_shared_string_24("Update Discord and Sunrise");
     let old = unsafe { tooltip.replace(new) }.0;
     if old[0] != SHARED_STRING_ARC_TAG {
@@ -417,11 +422,20 @@ unsafe fn replace_tooltip(host: &dyn PhoenixHostOps, tooltip: *mut PhoenixShared
     }
     let word = |at: usize| usize::from_le_bytes(old[at..at + 8].try_into().unwrap());
     let (text, len) = (word(8) as *mut u8, word(16));
-    let counters = unsafe { &*text.cast::<ClickCounters>() };
+    let counters_ptr = text.cast::<ClickCounters>();
+    if counters_ptr.is_null() || !counters_ptr.is_aligned() {
+        return;
+    }
+    let counters = unsafe { &*counters_ptr };
     if counters.strong.fetch_sub(1, Ordering::AcqRel) == 1
         && counters.weak.fetch_sub(1, Ordering::AcqRel) == 1
     {
-        host.tracking_dealloc(text, (16 + len).next_multiple_of(8), 8);
+        if let Some(size) = 16usize
+            .checked_add(len)
+            .and_then(|total| total.checked_next_multiple_of(8))
+        {
+            host.tracking_dealloc(text, size, 8);
+        }
     }
 }
 
@@ -498,5 +512,62 @@ mod tests {
             unsafe { read_phoenix_shared_string_24(tooltip.0.as_ptr()) },
             Some("Update Discord and Sunrise")
         );
+    }
+
+    #[test]
+    fn replace_tooltip_ignores_null_and_misaligned_tooltip_pointers() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        unsafe { replace_tooltip(&host, std::ptr::null_mut()) };
+
+        let mut buf = [0u64; 5];
+        let misaligned = unsafe { (buf.as_mut_ptr() as *mut u8).add(1) } as *mut PhoenixSharedString24;
+        assert!(!misaligned.is_aligned());
+        unsafe { replace_tooltip(&host, misaligned) };
+        assert_eq!(buf, [0u64; 5]);
+        assert_eq!(host.read_live_bytes(), 0);
+    }
+
+    #[test]
+    fn replace_tooltip_ignores_null_and_misaligned_arc_text_pointers() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        for bad_ptr in [0usize, 0x10001usize] {
+            let mut raw = [0u8; 24];
+            raw[0] = SHARED_STRING_ARC_TAG;
+            raw[8..16].copy_from_slice(&bad_ptr.to_le_bytes());
+            raw[16..24].copy_from_slice(&32usize.to_le_bytes());
+            let mut tooltip = PhoenixSharedString24(raw);
+            unsafe { replace_tooltip(&host, &mut tooltip) };
+            assert_eq!(
+                unsafe { read_phoenix_shared_string_24(tooltip.0.as_ptr()) },
+                Some("Update Discord and Sunrise")
+            );
+            assert_eq!(host.read_live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn replace_tooltip_skips_dealloc_when_length_overflows() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        for bad_len in [usize::MAX - 10, usize::MAX - 16] {
+            let counters = ClickCounters {
+                strong: AtomicUsize::new(1),
+                weak: AtomicUsize::new(1),
+            };
+            let mut raw = [0u8; 24];
+            raw[0] = SHARED_STRING_ARC_TAG;
+            raw[8..16].copy_from_slice(&((&counters as *const ClickCounters) as usize).to_le_bytes());
+            raw[16..24].copy_from_slice(&bad_len.to_le_bytes());
+            let mut tooltip = PhoenixSharedString24(raw);
+
+            unsafe { replace_tooltip(&host, &mut tooltip) };
+
+            assert_eq!(counters.strong.load(Ordering::Acquire), 0);
+            assert_eq!(counters.weak.load(Ordering::Acquire), 0);
+            assert_eq!(
+                unsafe { read_phoenix_shared_string_24(tooltip.0.as_ptr()) },
+                Some("Update Discord and Sunrise")
+            );
+            assert_eq!(host.read_live_bytes(), 0);
+        }
     }
 }

@@ -362,11 +362,15 @@ impl SharedTexts {
         memory
     }
 
-    /// Phoenix can only copy a reference it holds, so a text with one reference left cannot get
-    /// another one behind our back.
+    /// Phoenix can only copy a reference it holds, so a text with only our strong and implicit
+    /// weak reference left (`strong == 1 && weak == 1`) cannot get another reference behind our
+    /// back.
     fn sweep(&mut self) {
         self.by_text.retain(|text, memory| {
-            if header_of(*memory).strong.load(Ordering::Acquire) > 1 {
+            let header = header_of(*memory);
+            if header.strong.load(Ordering::Acquire) != 1
+                || header.weak.load(Ordering::Acquire) != 1
+            {
                 return true;
             }
             unsafe { std::alloc::dealloc(*memory as *mut u8, shared_text_layout(text.len())) };
@@ -1017,4 +1021,40 @@ pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
         return unsafe { orig(copy.as_ptr(), a2, a3, a4) };
     }
     unsafe { orig(hdr_ptr, a2, a3, a4) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_texts_sweep_retains_entries_with_live_weak_references() {
+        let mut texts = SharedTexts::default();
+        let text = "a shared text with a downgraded weak reference";
+        let ptr = texts.share(text) as usize;
+        let header = header_of(ptr);
+
+        // Simulate Phoenix downgrading to Weak<str> (weak: 1 -> 2) and dropping its Arc (strong: 2 -> 1).
+        header.weak.fetch_add(1, Ordering::AcqRel);
+        header.strong.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(header.strong.load(Ordering::Acquire), 1);
+        assert_eq!(header.weak.load(Ordering::Acquire), 2);
+
+        texts.sweep();
+        assert_eq!(
+            texts.by_text.get(text).copied(),
+            Some(ptr),
+            "entry with live weak reference must be retained during sweep"
+        );
+        assert_eq!(header.strong.load(Ordering::Acquire), 1);
+        assert_eq!(header.weak.load(Ordering::Acquire), 2);
+
+        // Once Phoenix drops the Weak<str> (weak: 2 -> 1), sweep frees the entry.
+        header.weak.fetch_sub(1, Ordering::AcqRel);
+        texts.sweep();
+        assert!(
+            !texts.by_text.contains_key(text),
+            "entry with strong == 1 && weak == 1 should be freed during sweep"
+        );
+    }
 }
