@@ -305,6 +305,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_VOLUME_MAX_DRAG, 0x04add745),
         (RVA_VOLUME_MAX_KEYS, 0x04ae0944),
         (RVA_VOLUME_MAX_FILL, 0x04add9ff),
+        (sunrise_abi::RVA_ZOOMED_SIZE, 0x0d3b3358),
     ];
 
     assert_eq!(expected_rvas.len(), CANONICAL_RVA_KEYS.len());
