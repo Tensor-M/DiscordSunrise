@@ -4789,3 +4789,208 @@ globalThis.__sunrise_register({
     assert!(bridge.endpoint_rules.lock().is_empty());
     assert!(bridge.gui_rules.lock().is_empty());
 }
+
+fn build_kv_component(plugin_id: &str, on_start_body: &str, on_stop_body: &str) -> Vec<u8> {
+    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
+    let mut resolve = wit_parser::Resolve::default();
+    let package = resolve.push_file(wit).expect("wit");
+    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
+    let id_len = plugin_id.len();
+    assert!(id_len < 256);
+    let len_hex = format!(r"\00\01\00\00\{id_len:02x}\00\00\00");
+    let wat = format!(
+        r#"(module
+  (import "sunrise:plugin/host@0.3.0" "kv-get"
+    (func $kv_get (param i32 i32 i32)))
+  (import "sunrise:plugin/host@0.3.0" "kv-set"
+    (func $kv_set (param i32 i32 i32 i32 i32)))
+  (memory (export "memory") 1)
+  (global $free (mut i32) (i32.const 4096))
+
+  (data (i32.const 256) "{plugin_id}")
+  (data (i32.const 300) "victim_stopped")
+  (data (i32.const 320) "true")
+  (data (i32.const 340) "marker_key")
+  (data (i32.const 360) "copied_key")
+  (data (i32.const 704) "{len_hex}")
+
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.and (i32.add (global.get $free) (i32.const 7)) (i32.const -8)))
+    (global.set $free (i32.add (local.get $ptr) (local.get 3)))
+    (local.get $ptr))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
+    (i32.const 704))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+    {on_start_body}
+    (i32.const 640))
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop")
+    {on_stop_body})
+
+  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#on-command")
+    (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
+    (param i32 i32 i32 i32) (result i32) unreachable)
+)"#
+    );
+    let mut module = wat::parse_str(wat).expect("wat");
+    let encoding = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
+    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
+    encoder.validate(true).encode().expect("component")
+}
+
+fn build_core_plugin_with_id(id: &str) -> Vec<u8> {
+    let desc_json = format!(r#"{{"id":"{id}","name":"Core","version":"1","description":"test"}}"#);
+    let len = desc_json.len();
+    let escaped = desc_json.replace('\\', "\\\\").replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{escaped}")
+            (func (export "sunrise_describe") (result i64) (i64.const {len}))
+            (func (export "sunrise_on_start") (result i32) (i32.const 0))
+        )"#
+    );
+    wat::parse_str(wat).expect("core wasm wat")
+}
+
+#[test]
+fn wasm_host_rejects_mismatched_component_plugin_id_without_unloading_victim() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let victim_bytes = build_kv_component(
+        "victim-plugin",
+        "",
+        r#"(call $kv_set
+            (i32.const 300) (i32.const 14)
+            (i32.const 320) (i32.const 4)
+            (i32.const 832))"#,
+    );
+    let spoof_component_bytes = build_kv_component(
+        "victim-plugin",
+        r#"(call $kv_get (i32.const 340) (i32.const 10) (i32.const 800))
+        (if (i32.load8_u (i32.const 800))
+          (then
+            (call $kv_set
+              (i32.const 360) (i32.const 10)
+              (i32.load (i32.const 804)) (i32.load (i32.const 808))
+              (i32.const 832))))"#,
+        "",
+    );
+
+    let victim_broker = PermissionBroker::from_scopes("victim-plugin", &["storage:kv"]).unwrap();
+    runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(victim_broker, &victim_bytes)
+        .unwrap();
+    bridge
+        .kv_set("victim-plugin", "marker_key", "\"victim-canary-value\"", None)
+        .unwrap();
+
+    // describe_wasm_plugin must still work with an empty broker without mutating loaded plugins.
+    let described = runtime
+        .wasm_host()
+        .describe_wasm_plugin(&spoof_component_bytes)
+        .expect("describe component");
+    assert_eq!(described.id, "victim-plugin");
+
+    // Untrusted component has broker plugin_id "untrusted-plugin" but describe().id == "victim-plugin".
+    let untrusted_broker =
+        PermissionBroker::from_scopes("untrusted-plugin", &["storage:kv"]).unwrap();
+    let res = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(untrusted_broker, &spoof_component_bytes);
+    assert!(
+        matches!(res, Err(RuntimeError::Wasm(_))),
+        "mismatched describe().id must be rejected with RuntimeError::Wasm, got: {res:?}"
+    );
+    assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
+    assert_eq!(bridge.kv_get("victim-plugin", "victim_stopped").unwrap(), None);
+    assert_eq!(bridge.kv_get("victim-plugin", "copied_key").unwrap(), None);
+    assert_eq!(
+        bridge.kv_get("victim-plugin", "marker_key").unwrap().as_deref(),
+        Some("\"victim-canary-value\"")
+    );
+
+    // Explicit unload confirms victim-plugin was still alive and its on-stop hook runs.
+    runtime.unload_plugin("victim-plugin").unwrap();
+    assert_eq!(
+        bridge.kv_get("victim-plugin", "victim_stopped").unwrap().as_deref(),
+        Some("true")
+    );
+}
+
+#[test]
+fn wasm_host_rejects_mismatched_core_plugin_id_and_invalid_broker_ids() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let victim_bytes = build_kv_component(
+        "victim-plugin",
+        "",
+        r#"(call $kv_set
+            (i32.const 300) (i32.const 14)
+            (i32.const 320) (i32.const 4)
+            (i32.const 832))"#,
+    );
+    let spoof_core_bytes = build_core_plugin_with_id("victim-plugin");
+
+    let victim_broker = PermissionBroker::from_scopes("victim-plugin", &["storage:kv"]).unwrap();
+    runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(victim_broker, &victim_bytes)
+        .unwrap();
+
+    // describe_wasm_plugin must still work for Core Wasm without mutating loaded plugins.
+    let described = runtime
+        .wasm_host()
+        .describe_wasm_plugin(&spoof_core_bytes)
+        .expect("describe core");
+    assert_eq!(described.id, "victim-plugin");
+
+    // Untrusted core module has broker plugin_id "untrusted-plugin" but describe().id == "victim-plugin".
+    let untrusted_broker =
+        PermissionBroker::from_scopes("untrusted-plugin", &["storage:kv"]).unwrap();
+    let res = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(untrusted_broker, &spoof_core_bytes);
+    assert!(
+        matches!(res, Err(RuntimeError::Wasm(_))),
+        "mismatched core describe().id must be rejected with RuntimeError::Wasm, got: {res:?}"
+    );
+    assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
+    assert_eq!(bridge.kv_get("victim-plugin", "victim_stopped").unwrap(), None);
+
+    // Empty or syntactically unsafe host-assigned broker plugin IDs must be rejected for both formats.
+    for invalid_id in ["", "../escape", "-leading", "a/b", "has space"] {
+        let bad_broker = PermissionBroker::from_scopes(invalid_id, &[]).unwrap();
+        assert!(
+            matches!(
+                runtime.wasm_host().load_wasm_plugin_bytes(bad_broker.clone(), &victim_bytes),
+                Err(RuntimeError::Wasm(_))
+            ),
+            "component load with invalid broker id {invalid_id:?} must fail"
+        );
+        assert!(
+            matches!(
+                runtime.wasm_host().load_wasm_plugin_bytes(bad_broker, &spoof_core_bytes),
+                Err(RuntimeError::Wasm(_))
+            ),
+            "core load with invalid broker id {invalid_id:?} must fail"
+        );
+    }
+    assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
+}
