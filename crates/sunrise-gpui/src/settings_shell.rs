@@ -16,7 +16,7 @@ use crate::settings_nav::{
     write_inline_shared_string_24,
 };
 use crate::splicer::{
-    FnTrackingAlloc, PHOENIX_DIV_SIZE, PhoenixHostOps, div_style_ptr, global_materializer,
+    PHOENIX_DIV_SIZE, PhoenixHostOps, div_style_ptr, global_materializer,
 };
 use crate::wndproc::subclassed_hwnd;
 
@@ -257,36 +257,13 @@ pub static SUNRISE_NATIVE_ACTION_VTABLE: NativeActionClickVtable = NativeActionC
 pub struct NativeSettingsBindings {
     pub us_content: Option<FnUsContent>,
     pub us_frame: Option<FnUsFrame>,
-    pub settings_page_title: Option<FnSettingsPageText>,
-    pub settings_page_desc: Option<FnSettingsPageText>,
-    pub settings_row_build: Option<FnSettingsRowBuild>,
     pub settings_row_wrap: Option<FnSettingsRowWrap>,
-    pub settings_page_section: Option<FnSettingsPageSection>,
-    pub settings_section_append: Option<FnSettingsSectionAppend>,
-    pub native_badge_a: Option<FnNativeBadgeA>,
-    pub native_badge_b: Option<FnNativeBadgeB>,
-    pub settings_secondary_btn_a: Option<FnSettingsSecondaryBtnA>,
-    pub settings_secondary_btn_b: Option<FnSettingsSecondaryBtnB>,
     pub node_v_flex: Option<FnNodeFlex>,
-    pub node_h_flex: Option<FnNodeFlex>,
-    pub node_set_id: Option<FnNodeSetId>,
-    pub node_push_any: Option<FnNodePushAny>,
-    pub tracking_alloc: Option<FnTrackingAlloc>,
 }
 
 impl NativeSettingsBindings {
     pub fn can_build_section(&self) -> bool {
-        let can_host = self.node_v_flex.is_some() && self.settings_row_wrap.is_some();
-        let can_legacy = self.settings_page_title.is_some()
-            && self.settings_page_desc.is_some()
-            && self.settings_row_build.is_some()
-            && self.settings_row_wrap.is_some()
-            && self.settings_page_section.is_some()
-            && self.settings_section_append.is_some()
-            && self.native_badge_a.is_some()
-            && self.native_badge_b.is_some()
-            && self.tracking_alloc.is_some();
-        can_host || can_legacy
+        self.node_v_flex.is_some() && self.settings_row_wrap.is_some()
     }
 }
 

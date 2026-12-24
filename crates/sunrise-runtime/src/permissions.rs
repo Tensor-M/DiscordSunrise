@@ -1,19 +1,28 @@
+use http::Uri;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use sunrise_abi::{
-    HttpMethod, PluginManifest, PluginPermission, RestRequest, is_sensitive_header,
+    BindTarget, HttpMethod, PluginManifest, PluginPermission, RestRequest, UiNode, UiOp,
+    is_forbidden_plugin_header,
+    is_sensitive_header,
 };
 
 use crate::error::RuntimeError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAccess {
+    pub host: String,
+    pub allow_private_ips: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TypedServer(Arc<RwLock<Option<String>>>);
 
 impl TypedServer {
     pub fn set(&self, url: &str) {
-        let is_url = ["https://", "http://"].iter().any(|scheme| url.trim().starts_with(scheme));
-        *self.0.write() = normalize_host(url).ok().filter(|_| is_url);
+        *self.0.write() = parse_http_url(url).ok().map(|parsed| parsed.host);
     }
 
     pub fn host(&self) -> Option<String> {
@@ -299,44 +308,59 @@ impl PermissionBroker {
                 req.path
             )));
         }
+        for name in req.headers.keys() {
+            if !is_valid_http_header_name(name) {
+                return Err(RuntimeError::InvalidArgument(
+                    "invalid rest header name".to_owned(),
+                ));
+            }
+        }
         let mut scrubbed = req.clone();
-        scrubbed.headers.retain(|k, _| !is_sensitive_header(k));
+        scrubbed
+            .headers
+            .retain(|k, _| !is_sensitive_header(k) && !is_forbidden_plugin_header(k));
         Ok(scrubbed)
     }
 
     pub fn check_network_url(&self, raw_url: &str) -> Result<String, RuntimeError> {
+        self.check_network_url_access(raw_url)
+            .map(|access| access.host)
+    }
+
+    pub fn check_network_url_access(&self, raw_url: &str) -> Result<NetworkAccess, RuntimeError> {
         self.require(PluginPermission::EXTERNAL_FETCH, "fetch")?;
-        let trimmed = raw_url.trim();
-        let after_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .ok_or_else(|| {
-                RuntimeError::PermissionDenied(format!(
-                    "{}: fetch requires http(s) scheme",
-                    self.plugin_id
-                ))
-            })?;
-        let authority = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if authority.contains('@') {
-            return Err(RuntimeError::PermissionDenied(format!(
-                "{}: userinfo in url is forbidden",
-                self.plugin_id
-            )));
+        let parsed = parse_http_url(raw_url).map_err(|err| match err {
+            RuntimeError::PermissionDenied(msg) => {
+                RuntimeError::PermissionDenied(format!("{}: {msg}", self.plugin_id))
+            }
+            RuntimeError::InvalidArgument(msg) => {
+                RuntimeError::InvalidArgument(format!("{}: {msg}", self.plugin_id))
+            }
+            other => other,
+        })?;
+        if self.typed_server.host().as_ref() == Some(&parsed.host) {
+            return Ok(NetworkAccess {
+                host: parsed.host,
+                allow_private_ips: true,
+            });
         }
-        let host = if authority.starts_with('[') {
-            authority
-                .split(']')
-                .next()
-                .map(|s| format!("{s}]"))
-                .unwrap_or_default()
-        } else {
-            authority.split(':').next().unwrap_or_default().to_owned()
-        };
-        let normalized = self.check_network_host(&host)?;
-        Ok(normalized)
+        if self.allowed_hosts.contains(&parsed.host) {
+            let is_local = is_local_host(&parsed.host);
+            if !parsed.is_https && !is_local {
+                return Err(RuntimeError::PermissionDenied(format!(
+                    "{}: external network scope 'network:{}' requires https:// scheme",
+                    self.plugin_id, parsed.host
+                )));
+            }
+            return Ok(NetworkAccess {
+                host: parsed.host,
+                allow_private_ips: is_local,
+            });
+        }
+        Err(RuntimeError::PermissionDenied(format!(
+            "{}: undeclared scope 'network:{}'",
+            self.plugin_id, parsed.host
+        )))
     }
 
     pub fn check_network_host(&self, raw_host: &str) -> Result<String, RuntimeError> {
@@ -417,25 +441,291 @@ impl PermissionBroker {
     }
 }
 
-fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let stripped = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(&trimmed);
-    let authority = stripped
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host = if authority.starts_with('[') {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or_default()
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_local_host(host: &str) -> bool {
+    let name = host.trim_matches(['[', ']']);
+    match name.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => {
+            !name.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+        }
+    }
+}
+
+struct ParsedHttpUrl {
+    is_https: bool,
+    host: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, RuntimeError> {
+    if raw.chars().any(|c| c.is_ascii_control()) {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid url: '{raw}'"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\\')
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid url: '{raw}'"
+        )));
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|_| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    let is_https = match uri.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
+        _ => {
+            return Err(RuntimeError::PermissionDenied(
+                "fetch requires http(s) scheme".to_owned(),
+            ));
+        }
     };
-    if host.is_empty() || host.contains('*') || host.contains(' ') {
+    let authority = uri
+        .authority()
+        .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    let authority_str = authority.as_str();
+    if authority_str.contains('@') {
+        return Err(RuntimeError::PermissionDenied(
+            "userinfo in url is forbidden".to_owned(),
+        ));
+    }
+    let raw_host = authority.host();
+    let rest = authority_str
+        .strip_prefix(raw_host)
+        .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+    if !rest.is_empty() {
+        let port_str = rest
+            .strip_prefix(':')
+            .ok_or_else(|| RuntimeError::InvalidArgument(format!("invalid url: '{raw}'")))?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid port in url: '{raw}'"
+            )));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| RuntimeError::InvalidArgument(format!("invalid port in url: '{raw}'")))?;
+        if port == 0 {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid port in url: '{raw}'"
+            )));
+        }
+    }
+    let host = validate_and_normalize_host(raw_host, raw)?;
+    Ok(ParsedHttpUrl { is_https, host })
+}
+
+fn validate_and_normalize_host(raw_host: &str, original: &str) -> Result<String, RuntimeError> {
+    if raw_host.is_empty()
+        || raw_host.contains('*')
+        || raw_host.starts_with('.')
+        || raw_host.ends_with('.')
+        || raw_host.contains("..")
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid host scope: '{original}'"
+        )));
+    }
+    if raw_host.starts_with('[') || raw_host.ends_with(']') {
+        let inner = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("invalid host scope: '{original}'"))
+            })?;
+        let addr: Ipv6Addr = inner.parse().map_err(|_| {
+            RuntimeError::InvalidArgument(format!("invalid host scope: '{original}'"))
+        })?;
+        return Ok(format!("[{addr}]"));
+    }
+    Ok(raw_host.to_ascii_lowercase())
+}
+
+fn normalize_host(raw: &str) -> Result<String, RuntimeError> {
+    if raw.chars().any(|c| c.is_ascii_control()) {
         return Err(RuntimeError::InvalidArgument(format!(
             "invalid host scope: '{raw}'"
         )));
     }
-    Ok(host.to_owned())
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\\')
+    {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "invalid host scope: '{raw}'"
+        )));
+    }
+    let parsed = if trimmed.contains("://") {
+        parse_http_url(trimmed)
+    } else {
+        parse_http_url(&format!("https://{trimmed}"))
+    };
+    parsed
+        .map(|p| p.host)
+        .map_err(|_| RuntimeError::InvalidArgument(format!("invalid host scope: '{raw}'")))
+}
+
+/// Validates that a caller-supplied namespace/scope either omits the scope
+/// (`None` or `Some("")`) or matches the authenticated `caller_id`.
+/// Returns `caller_id` on success, or `RuntimeError::PermissionDenied` if the
+/// caller attempted to target another plugin's namespace.
+pub fn enforce_caller_scope<'a>(
+    caller_id: &'a str,
+    requested_scope: Option<&str>,
+) -> Result<&'a str, RuntimeError> {
+    match requested_scope {
+        None | Some("") => Ok(caller_id),
+        Some(scope) if scope == caller_id => Ok(caller_id),
+        Some(other) => Err(RuntimeError::PermissionDenied(format!(
+            "{caller_id}: cross-plugin scope '{other}' is not allowed"
+        ))),
+    }
+}
+
+/// Forces any `BindTarget::Setting` on a `UiNode` to be bound to `caller_id`.
+pub fn sanitize_ui_node(node: &mut UiNode, caller_id: &str) {
+    if let Some(BindTarget::Setting { plugin_id, .. }) = &mut node.bind {
+        *plugin_id = caller_id.to_owned();
+    }
+}
+
+/// Forces any `BindTarget::Setting` across a slice of `UiNode`s to `caller_id`.
+pub fn sanitize_ui_nodes(nodes: &mut [UiNode], caller_id: &str) {
+    for node in nodes {
+        sanitize_ui_node(node, caller_id);
+    }
+}
+
+/// Forces any `BindTarget::Setting` inside a slice of `UiOp`s to `caller_id`.
+pub fn sanitize_ui_ops(ops: &mut [UiOp], caller_id: &str) {
+    for op in ops {
+        match op {
+            UiOp::ReplaceTree { nodes, .. } => sanitize_ui_nodes(nodes, caller_id),
+            UiOp::UpsertNode(node) => sanitize_ui_node(node, caller_id),
+            UiOp::RemoveNode(_) | UiOp::PatchStyle { .. } | UiOp::SetChildren { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforce_caller_scope_allows_empty_or_self_and_rejects_other() {
+        assert_eq!(enforce_caller_scope("plugin-a", None).unwrap(), "plugin-a");
+        assert_eq!(
+            enforce_caller_scope("plugin-a", Some("")).unwrap(),
+            "plugin-a"
+        );
+        assert_eq!(
+            enforce_caller_scope("plugin-a", Some("plugin-a")).unwrap(),
+            "plugin-a"
+        );
+        let err = enforce_caller_scope("plugin-a", Some("plugin-b")).unwrap_err();
+        assert!(matches!(err, RuntimeError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn sanitize_ui_ops_forces_setting_bind_plugin_id_and_preserves_local() {
+        let mut ops = vec![
+            UiOp::ReplaceTree {
+                root: Some(1),
+                nodes: vec![
+                    UiNode {
+                        id: 1,
+                        bind: Some(BindTarget::Setting {
+                            plugin_id: "plugin-b".to_owned(),
+                            key: "secret_key".to_owned(),
+                        }),
+                        ..UiNode::default()
+                    },
+                    UiNode {
+                        id: 2,
+                        bind: Some(BindTarget::Local {
+                            surface_id: "surf".to_owned(),
+                            key: "k".to_owned(),
+                        }),
+                        ..UiNode::default()
+                    },
+                ],
+            },
+            UiOp::UpsertNode(UiNode {
+                id: 3,
+                bind: Some(BindTarget::Setting {
+                    plugin_id: String::new(),
+                    key: "empty_id".to_owned(),
+                }),
+                ..UiNode::default()
+            }),
+        ];
+
+        sanitize_ui_ops(&mut ops, "plugin-a");
+
+        match &ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => {
+                assert_eq!(
+                    nodes[0].bind,
+                    Some(BindTarget::Setting {
+                        plugin_id: "plugin-a".to_owned(),
+                        key: "secret_key".to_owned(),
+                    })
+                );
+                assert_eq!(
+                    nodes[1].bind,
+                    Some(BindTarget::Local {
+                        surface_id: "surf".to_owned(),
+                        key: "k".to_owned(),
+                    })
+                );
+            }
+            _ => panic!("expected ReplaceTree"),
+        }
+        match &ops[1] {
+            UiOp::UpsertNode(node) => {
+                assert_eq!(
+                    node.bind,
+                    Some(BindTarget::Setting {
+                        plugin_id: "plugin-a".to_owned(),
+                        key: "empty_id".to_owned(),
+                    })
+                );
+            }
+            _ => panic!("expected UpsertNode"),
+        }
+    }
 }

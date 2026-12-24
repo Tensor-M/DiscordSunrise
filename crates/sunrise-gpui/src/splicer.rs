@@ -93,8 +93,14 @@ pub const ALIGN_ITEMS_START: u8 = 0;
 pub const ALIGN_ITEMS_CENTER: u8 = 4;
 pub const ALIGN_ITEMS_STRETCH: u8 = 6;
 
+#[repr(C, align(8))]
+struct AlignedDivBuf([u8; PHOENIX_DIV_SIZE]);
+
+#[repr(C, align(8))]
+struct AlignedStyleBuf([u8; STYLE_REFINEMENT_SIZE]);
+
 unsafe fn div_interactivity_ptr(div_buf: &mut [u8; PHOENIX_DIV_SIZE]) -> Option<*mut u8> {
-    let inter_ptr = unsafe { *(div_buf.as_ptr().add(8) as *const *mut u8) };
+    let inter_ptr = unsafe { std::ptr::read_unaligned(div_buf.as_ptr().add(8) as *const *mut u8) };
     (inter_ptr as usize >= 0x10000).then_some(inter_ptr)
 }
 
@@ -794,7 +800,6 @@ pub struct LivePhoenixHostOps {
     alloc_fn: FnTrackingAlloc,
     dealloc_fn: FnTrackingDealloc,
     live_bytes_ptr: *const AtomicI64,
-    div_size: usize,
     div_children_offset: usize,
     interactivity_style_ptr_offset: usize,
     native_components: NativeComponentFns,
@@ -827,8 +832,7 @@ impl LivePhoenixHostOps {
         let inter_size = locators
             .offset(OFF_INTERACTIVITY_SIZE)
             .unwrap_or(PHOENIX_INTERACTIVITY_SIZE);
-        if div_size < PHOENIX_DIV_SIZE
-            || div_size > MAX_PHOENIX_DIV_SIZE
+        if div_size != PHOENIX_DIV_SIZE
             || inter_size < style_ptr_off + 8
             || inter_size > 8192
         {
@@ -839,7 +843,7 @@ impl LivePhoenixHostOps {
         let style_size = locators
             .offset(OFF_STYLE_SIZE)
             .unwrap_or(STYLE_REFINEMENT_SIZE);
-        if style_size < STYLE_REFINEMENT_SIZE || style_size > MAX_STYLE_REFINEMENT_SIZE {
+        if style_size != STYLE_REFINEMENT_SIZE {
             return Err(GpuiError::MissingLocator(format!(
                 "unexpected StyleRefinement size {style_size}"
             )));
@@ -907,7 +911,6 @@ impl LivePhoenixHostOps {
                 } else {
                     std::ptr::null()
                 },
-                div_size,
                 div_children_offset,
                 interactivity_style_ptr_offset: style_ptr_off,
                 native_components: NativeComponentFns::default(),
@@ -1028,57 +1031,60 @@ impl PhoenixHostOps for LivePhoenixHostOps {
     }
 
     fn gpui_div_new(&self, out_div: &mut [u8; PHOENIX_DIV_SIZE]) {
-        if self.div_size <= PHOENIX_DIV_SIZE {
-            unsafe {
-                (self.div_new)(out_div.as_mut_ptr());
-            }
-        } else {
-            let mut staging = [0u8; MAX_PHOENIX_DIV_SIZE];
-            unsafe {
-                (self.div_new)(staging.as_mut_ptr());
-            }
-            out_div.copy_from_slice(&staging[..PHOENIX_DIV_SIZE]);
+        let mut aligned = AlignedDivBuf([0u8; PHOENIX_DIV_SIZE]);
+        unsafe {
+            (self.div_new)(aligned.0.as_mut_ptr());
         }
+        *out_div = aligned.0;
     }
 
     fn gpui_div_into_any(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE]) -> PhoenixAnyElement {
+        let mut aligned = AlignedDivBuf(*div_buf);
         let mut out = PhoenixAnyElement::empty();
         unsafe {
-            (self.div_into_any)(&mut out as *mut PhoenixAnyElement as *mut u8, div_buf.as_mut_ptr());
+            (self.div_into_any)(
+                &mut out as *mut PhoenixAnyElement as *mut u8,
+                aligned.0.as_mut_ptr(),
+            );
         }
+        *div_buf = aligned.0;
         out
     }
 
     fn gpui_style_default(&self, out_style: &mut [u8; STYLE_REFINEMENT_SIZE]) {
+        let mut aligned = AlignedStyleBuf([0u8; STYLE_REFINEMENT_SIZE]);
         unsafe {
-            (self.style_default)(out_style.as_mut_ptr());
+            (self.style_default)(aligned.0.as_mut_ptr());
         }
+        *out_style = aligned.0;
     }
 
     fn gpui_div_set_id_str(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], id: &str) {
         if let Some(set_id) = self.native_components.div_set_id_str {
             let static_id = intern_static_str(id);
-            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            let mut in_div = AlignedDivBuf(*div_buf);
+            let mut out_div = AlignedDivBuf([0u8; PHOENIX_DIV_SIZE]);
             unsafe {
                 set_id(
-                    out_div.as_mut_ptr(),
-                    div_buf.as_mut_ptr(),
+                    out_div.0.as_mut_ptr(),
+                    in_div.0.as_mut_ptr(),
                     static_id.as_ptr(),
                     static_id.len(),
                 );
             }
-            *div_buf = out_div;
+            *div_buf = out_div.0;
         }
     }
 
     fn gpui_div_set_text(&self, div_buf: &mut [u8; PHOENIX_DIV_SIZE], text: &str) {
         if let Some(set_text) = self.native_components.div_set_text {
             let ss = make_counted_shared_string_24(text);
-            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            let mut in_div = AlignedDivBuf(*div_buf);
+            let mut out_div = AlignedDivBuf([0u8; PHOENIX_DIV_SIZE]);
             unsafe {
-                set_text(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss);
+                set_text(out_div.0.as_mut_ptr(), in_div.0.as_mut_ptr(), &ss);
             }
-            *div_buf = out_div;
+            *div_buf = out_div.0;
         }
     }
 
@@ -1247,20 +1253,27 @@ impl PhoenixHostOps for LivePhoenixHostOps {
         }
         if let Some(set_label) = self.tier_a.div_set_label {
             let ss = make_counted_shared_string_24(text);
-            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            let mut in_div = AlignedDivBuf(*div_buf);
+            let mut out_div = AlignedDivBuf([0u8; PHOENIX_DIV_SIZE]);
             unsafe {
-                set_label(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss);
+                set_label(out_div.0.as_mut_ptr(), in_div.0.as_mut_ptr(), &ss);
             }
-            *div_buf = out_div;
+            *div_buf = out_div.0;
         }
         if let Some(set_tooltip) = self.tier_a.div_set_tooltip {
             let ss = make_counted_shared_string_24(text);
             let options = TooltipOptions264::default();
-            let mut out_div = [0u8; PHOENIX_DIV_SIZE];
+            let mut in_div = AlignedDivBuf(*div_buf);
+            let mut out_div = AlignedDivBuf([0u8; PHOENIX_DIV_SIZE]);
             unsafe {
-                set_tooltip(out_div.as_mut_ptr(), div_buf.as_mut_ptr(), &ss, &options);
+                set_tooltip(
+                    out_div.0.as_mut_ptr(),
+                    in_div.0.as_mut_ptr(),
+                    &ss,
+                    &options,
+                );
             }
-            *div_buf = out_div;
+            *div_buf = out_div.0;
         }
     }
 
@@ -1548,7 +1561,7 @@ impl PhoenixHostOps for SimulatedPhoenixHostOps {
             self.gpui_style_default(&mut def);
             style_slice.copy_from_slice(&def);
             *(inter_ptr.add(INTERACTIVITY_STYLE_PTR_OFFSET) as *mut usize) = style_ptr as usize;
-            *(out_div.as_mut_ptr().add(8) as *mut usize) = inter_ptr as usize;
+            std::ptr::write_unaligned(out_div.as_mut_ptr().add(8) as *mut usize, inter_ptr as usize);
         }
     }
 
@@ -1753,7 +1766,7 @@ impl PhoenixHostOps for SimulatedPhoenixHostOps {
             } else {
                 let spilled_ptr = *(children_base as *const *mut PhoenixAnyElement);
                 let spilled_len = *(children_base.add(8) as *const usize);
-                if !spilled_ptr.is_null() {
+                if !spilled_ptr.is_null() && spilled_len <= tag && tag <= 4096 {
                     for i in 0..spilled_len {
                         self.release_any_element(*spilled_ptr.add(i));
                     }
@@ -1800,12 +1813,12 @@ pub fn push_child_into_phoenix_div(
         let tag_ptr = div_buf
             .as_mut_ptr()
             .add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *mut usize;
-        let tag = *tag_ptr;
+        let tag = std::ptr::read_unaligned(tag_ptr);
 
         if tag < PHOENIX_DIV_CHILDREN_INLINE_CAP {
             let slot = base.add(tag * PHOENIX_ANY_ELEMENT_SIZE) as *mut PhoenixAnyElement;
-            *slot = child;
-            *tag_ptr = tag + 1;
+            std::ptr::write_unaligned(slot, child);
+            std::ptr::write_unaligned(tag_ptr, tag + 1);
             return Ok(());
         }
 
@@ -1818,40 +1831,55 @@ pub fn push_child_into_phoenix_div(
                     "tracking_alloc returned null on SmallVec spill".to_owned(),
                 ));
             }
-            let c0 = *(base as *const PhoenixAnyElement);
-            let c1 = *(base.add(PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement);
+            let c0 = std::ptr::read_unaligned(base as *const PhoenixAnyElement);
+            let c1 = std::ptr::read_unaligned(
+                base.add(PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement,
+            );
             *buf.add(0) = c0;
             *buf.add(1) = c1;
             *buf.add(2) = child;
-            *(base as *mut *mut PhoenixAnyElement) = buf;
-            *(base.add(8) as *mut usize) = 3;
-            *tag_ptr = new_cap;
+            std::ptr::write_unaligned(base as *mut *mut PhoenixAnyElement, buf);
+            std::ptr::write_unaligned(base.add(8) as *mut usize, 3);
+            std::ptr::write_unaligned(tag_ptr, new_cap);
             return Ok(());
         }
 
-        let mut ptr = *(base as *const *mut PhoenixAnyElement);
-        let len = *(base.add(8) as *const usize);
+        let mut ptr = std::ptr::read_unaligned(base as *const *mut PhoenixAnyElement);
+        let len = std::ptr::read_unaligned(base.add(8) as *const usize);
         let mut cap = tag;
-        if len >= cap {
-            let next_cap = cap.saturating_mul(2).max(4);
-            let next_buf = host.tracking_alloc(next_cap * PHOENIX_ANY_ELEMENT_SIZE, 8)
-                as *mut PhoenixAnyElement;
+        if ptr.is_null() || len > cap {
+            return Err(GpuiError::Slot(format!(
+                "corrupted spilled SmallVec state (ptr_null={}, len={len}, cap={cap})",
+                ptr.is_null()
+            )));
+        }
+        if len == cap {
+            let next_cap = cap
+                .checked_mul(2)
+                .map(|c| c.max(4))
+                .ok_or_else(|| {
+                    GpuiError::AllocatorUnavailable("SmallVec capacity overflow".to_owned())
+                })?;
+            let next_bytes = next_cap
+                .checked_mul(PHOENIX_ANY_ELEMENT_SIZE)
+                .ok_or_else(|| {
+                    GpuiError::AllocatorUnavailable("SmallVec byte-size overflow".to_owned())
+                })?;
+            let next_buf = host.tracking_alloc(next_bytes, 8) as *mut PhoenixAnyElement;
             if next_buf.is_null() {
                 return Err(GpuiError::AllocatorUnavailable(
                     "tracking_alloc returned null on SmallVec grow".to_owned(),
                 ));
             }
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(ptr, next_buf, len);
-                host.tracking_dealloc(ptr as *mut u8, cap * PHOENIX_ANY_ELEMENT_SIZE, 8);
-            }
+            std::ptr::copy_nonoverlapping(ptr, next_buf, len);
+            host.tracking_dealloc(ptr as *mut u8, cap * PHOENIX_ANY_ELEMENT_SIZE, 8);
             ptr = next_buf;
             cap = next_cap;
-            *(base as *mut *mut PhoenixAnyElement) = ptr;
-            *tag_ptr = cap;
+            std::ptr::write_unaligned(base as *mut *mut PhoenixAnyElement, ptr);
+            std::ptr::write_unaligned(tag_ptr, cap);
         }
         *ptr.add(len) = child;
-        *(base.add(8) as *mut usize) = len + 1;
+        std::ptr::write_unaligned(base.add(8) as *mut usize, len + 1);
     }
     Ok(())
 }

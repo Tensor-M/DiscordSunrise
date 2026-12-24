@@ -94,6 +94,108 @@ describe("@sunrise/sdk", () => {
     host.cleanup();
   });
 
+  test("handles exceptions thrown in start() and stop() cleanup callbacks", () => {
+    const host = createMockHost("throw-plugin");
+    let stopHookCalls = 0;
+    const throwingStart = definePlugin({
+      id: "throw-start",
+      name: "ThrowStart",
+      description: "Throws inside start()",
+      managedStyle: ".throw-start { display: block; }",
+      start() {
+        throw new Error("boom in start");
+      },
+      stop() {
+        stopHookCalls += 1;
+      },
+    });
+    expect(() => throwingStart.start()).toThrow("boom in start");
+    expect(host.state.styles.has("throw-start.managed")).toBe(true);
+    throwingStart.stop();
+    expect(host.state.styles.has("throw-start.managed")).toBe(false);
+    expect(stopHookCalls).toBe(1);
+
+    let cleanupCalls = 0;
+    let stopAfterCleanupCalls = 0;
+    const throwingCleanup = definePlugin({
+      id: "throw-cleanup",
+      name: "ThrowCleanup",
+      description: "Throws inside stop() cleanup callback",
+      managedStyle: ".throw-cleanup { display: block; }",
+      start() {
+        return () => {
+          cleanupCalls += 1;
+          throw new Error("boom in cleanup");
+        };
+      },
+      stop() {
+        stopAfterCleanupCalls += 1;
+      },
+    });
+    throwingCleanup.start();
+    expect(host.state.styles.has("throw-cleanup.managed")).toBe(true);
+    expect(() => throwingCleanup.stop()).toThrow("boom in cleanup");
+    expect(cleanupCalls).toBe(1);
+    // cleanup was cleared in finally, so a subsequent stop() completes managedStyle removal and def.stop() without re-throwing.
+    expect(() => throwingCleanup.stop()).not.toThrow();
+    expect(cleanupCalls).toBe(1);
+    expect(host.state.styles.has("throw-cleanup.managed")).toBe(false);
+    expect(stopAfterCleanupCalls).toBe(1);
+    host.cleanup();
+  });
+
+  test("supports repeated stop() to start() remount cycles cleanly", () => {
+    const host = createMockHost("remount-plugin");
+    const settings = definePluginSettings({
+      count: { type: OptionType.NUMBER, default: 1 },
+    });
+    let starts = 0;
+    let cleanups = 0;
+    let stops = 0;
+
+    const plugin = definePlugin({
+      id: "remount-plugin",
+      name: "RemountPlugin",
+      description: "Verifies repeated stop() -> start() remount cycles",
+      settings,
+      managedStyle: ".remount { opacity: 1; }",
+      start(ctx) {
+        starts += 1;
+        const offCmd = ctx.commands.register(
+          { name: "remount-ping", description: "Ping", options: [] },
+          () => ({ ok: true, reply_text: `pong-${starts}`, send_content: null }),
+        );
+        return () => {
+          cleanups += 1;
+          offCmd();
+        };
+      },
+      stop() {
+        stops += 1;
+      },
+    });
+
+    for (let cycle = 1; cycle <= 3; cycle += 1) {
+      plugin.start();
+      expect(starts).toBe(cycle);
+      expect(host.state.styles.has("remount-plugin.managed")).toBe(true);
+      expect(host.state.commands.has("remount-ping")).toBe(true);
+      expect(host.runCommand("remount-ping").reply_text).toBe(`pong-${cycle}`);
+
+      plugin.stop();
+      expect(cleanups).toBe(cycle);
+      expect(stops).toBe(cycle);
+      expect(host.state.styles.has("remount-plugin.managed")).toBe(false);
+      expect(host.state.commands.size).toBe(0);
+    }
+
+    // Calling stop() when already stopped does not re-run cleanup.
+    plugin.stop();
+    expect(cleanups).toBe(3);
+    expect(stops).toBe(4);
+    host.cleanup();
+  });
+
   test("exposes universal programmatic GUI mutations, chatbar buttons and SVG assets", () => {
     const host = createMockHost("gui-tester");
     let clicks = 0;
@@ -425,5 +527,80 @@ describe("@sunrise/sdk", () => {
     });
     plugin.start();
     host.cleanup();
+  });
+
+  test("preserves stateful title bar buttons, chatbar buttons, and unique anonymous rule IDs across ui.gui calls", () => {
+    const hostA = createMockHost("gui-facade-a");
+
+    // Title bar button mount + update preserves unspecified fields and handler IDs
+    let titleClicks = 0;
+    const unmountTitle = ui.gui.mountTitleBarButton({
+      id: "tb-btn",
+      icon: "icons/Inbox.svg",
+      tooltip: "Initial",
+      onClick: () => {
+        titleClicks += 1;
+      },
+    });
+    const initialTitle = hostA.titleBar.buttons.get("tb-btn")!;
+    expect(initialTitle).toBeDefined();
+
+    ui.gui.updateTitleBarButton({ id: "tb-btn", active: true, tooltip: "Updated" });
+    const updatedTitle = hostA.titleBar.buttons.get("tb-btn")!;
+    expect(updatedTitle).toEqual({ ...initialTitle, active: true, tooltip: "Updated" });
+    hostA.fireUiEvent(updatedTitle.handler_id, "Click");
+    expect(titleClicks).toBe(1);
+    unmountTitle();
+    expect(hostA.titleBar.buttons.size).toBe(0);
+
+    // Chatbar button mount + update preserves icon, anchor, and handler IDs
+    let chatClicks = 0;
+    const iconA = ui.gui.registerSvgIcon("eye", "<svg viewBox=\"0 0 24 24\"></svg>");
+    const iconB = ui.gui.registerSvgIcon("eye-off", "<svg viewBox=\"0 0 24 24\"></svg>");
+    const unmountChat = ui.gui.mountChatbarButton({
+      id: "cb-btn",
+      anchor: "left-of-gift",
+      icon: iconA,
+      activeIcon: iconB,
+      active: true,
+      tooltip: "Chat ON",
+      onClick: () => {
+        chatClicks += 1;
+      },
+    });
+    const initialChat = hostA.state.chatbarButtons.get("cb-btn")!;
+    ui.gui.updateChatbarButton({ id: "cb-btn", active: false, tooltip: "Chat OFF" });
+    const updatedChat = hostA.state.chatbarButtons.get("cb-btn")!;
+    expect(updatedChat.active).toBe(false);
+    expect(updatedChat.tooltip).toBe("Chat OFF");
+    expect(updatedChat.svg_asset_path).toBe(iconA);
+    expect(updatedChat.active_svg_asset_path).toBe(iconB);
+    expect(updatedChat.handler_id).toBe(initialChat.handler_id);
+    hostA.fireUiEvent(updatedChat.handler_id, "Click");
+    expect(chatClicks).toBe(1);
+    unmountChat();
+    expect(hostA.state.chatbarButtons.size).toBe(0);
+
+    // Repeated anonymous ui.gui.append calls allocate distinct rule IDs
+    const off1 = ui.gui.append("#slot-1", ui.badge("one"));
+    const off2 = ui.gui.append("#slot-2", ui.badge("two"));
+    expect(hostA.state.guiRules.size).toBe(2);
+    const ruleIdsA = [...hostA.state.guiRules.keys()];
+    expect(ruleIdsA[0]).not.toBe(ruleIdsA[1]);
+    off1();
+    off2();
+    expect(hostA.state.guiRules.size).toBe(0);
+
+    // Swapping hosts invalidates the cached client so state never leaks across hosts
+    ui.gui.mountTitleBarButton({ id: "leaked", icon: 1, tooltip: "Host A" });
+    hostA.cleanup();
+
+    const hostB = createMockHost("gui-facade-b");
+    ui.gui.updateTitleBarButton({ id: "leaked", tooltip: "Should not appear on Host B" });
+    expect(hostB.titleBar.buttons.size).toBe(0);
+    const offB = ui.gui.append("#slot-b", ui.badge("b"));
+    expect([...hostB.state.guiRules.keys()]).toEqual(["gui-facade-b:append:1"]);
+    offB();
+    hostB.cleanup();
   });
 });

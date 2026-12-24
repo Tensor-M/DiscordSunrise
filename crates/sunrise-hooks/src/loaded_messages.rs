@@ -13,6 +13,7 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, single};
 use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
+use crate::solver::TextXrefIndex;
 use crate::removed_messages::solve_remove_message;
 use crate::timeline::{
     solve_message_size, solve_timeline, solve_timeline_clock, solve_timeline_update,
@@ -83,8 +84,12 @@ unsafe extern "C" fn message_from_json_detour(
     )
 }
 
-pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
-    let Some(message_from_json) = solve_message_from_json(pe) else {
+pub(crate) fn insert_messages(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
+    let Some(message_from_json) = solve_message_from_json(pe, xref_index) else {
         return;
     };
     table.rvas.insert(RVA_MESSAGE_FROM_JSON.to_owned(), message_from_json.into());
@@ -95,10 +100,12 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
     let Some(timeline) = timeline else {
         return;
     };
-    let Some(message_size) = solve_message_size(pe, message_from_json, timeline.message_id_off) else {
+    let Some(message_size) =
+        solve_message_size(pe, xref_index, message_from_json, timeline.message_id_off)
+    else {
         return;
     };
-    let update = solve_timeline_update(pe, timeline.rows);
+    let update = solve_timeline_update(pe, xref_index, timeline.rows);
     let clock = update.and_then(|update| solve_timeline_clock(pe, update));
     for (key, rva) in [
         (RVA_TIMELINE_ROWS, Some(timeline.rows)),
@@ -124,8 +131,8 @@ pub(crate) fn insert_messages(pe: &PeImage, table: &mut LocatorTable) {
     }
 }
 
-fn solve_message_from_json(pe: &PeImage) -> Option<u32> {
-    let [functions] = functions_with_texts(pe, [READING_FAILED]);
+fn solve_message_from_json(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32> {
+    let [functions] = functions_with_texts(pe, xref_index, [READING_FAILED]);
     let readers = functions.iter().filter_map(|&rva| {
         let code = decode(pe, pe.find_function(rva)?);
         single(

@@ -279,6 +279,75 @@ fn rest_header_scrubbing_and_sandbox_helpers() {
 }
 
 #[test]
+fn sandbox_path_and_registry_canonicalization_blocks_bypasses() {
+    let forbidden_root = Path::new(r"C:\Users\alice\AppData\Roaming\discord");
+    let sandbox_root = Path::new(r"C:\sandbox");
+
+    // Verified bypass cases: NT prefixes, .. traversal, repeated separators, double-backslash registry
+    assert!(is_path_inside(
+        Path::new(r"\\?\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"C:\safe\..\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(!is_path_inside(
+        Path::new(r"C:\sandbox\..\Users\alice\AppData\Roaming\discord"),
+        sandbox_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"C:\\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_blocked_registry_subkey(r"SOFTWARE\\Classes\Discord"));
+
+    // Additional NT/device prefixes and UNC paths
+    assert!(is_path_inside(
+        Path::new(r"\\.\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert!(is_path_inside(
+        Path::new(r"\??\C:\Users\alice\AppData\Roaming\discord\Local Storage"),
+        forbidden_root,
+    ));
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(
+            r"\\?\UNC\server\share\dir\..\discord\Local Storage\"
+        )),
+        r"\\server\share\discord\local storage"
+    );
+    assert!(is_path_inside(
+        Path::new(r"\\?\UNC\server\share\dir\..\discord\Local Storage"),
+        Path::new(r"\\server\share\discord"),
+    ));
+    assert!(is_path_inside(
+        Path::new(r"\\server\\share\\\discord\.\sub\..\Local Storage"),
+        Path::new(r"\\server\share\discord"),
+    ));
+    // Clamping .. at drive and UNC roots
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(r"C:\..\..\Users\.\alice\")),
+        r"c:\users\alice"
+    );
+    assert_eq!(
+        sunrise_abi::sandbox::normalize_win_path(Path::new(r"\\server\share\..\..\foo")),
+        r"\\server\share\foo"
+    );
+
+    // Registry subkey normalization and component boundary matching
+    assert!(is_blocked_registry_subkey(r"SOFTWARE/\Classes\Discord"));
+    assert!(is_blocked_registry_subkey(r"\SOFTWARE\\Classes\Discord\"));
+    assert!(is_blocked_registry_subkey(
+        r"Software\Microsoft\Windows\\Windows Error Reporting//RuntimeExceptionHelperModules"
+    ));
+    assert!(is_blocked_registry_subkey(r"///Windows Error Reporting///"));
+    assert!(!is_blocked_registry_subkey(r"Software\ClassesExtra\Discord"));
+    assert!(!is_blocked_registry_subkey(r"Software\MyWindows Error Reporting"));
+    assert!(!is_blocked_registry_subkey(""));
+}
+
+#[test]
 fn boot_state_pod_layout_and_atomic_fault_recording() {
     let mut state = BootState::new(4242, 1_000_000);
     state.set_active_hook(3, "gateway_dispatch_single");
@@ -391,5 +460,172 @@ fn shortcuts_are_parsed_and_the_ones_others_need_are_refused() {
     }
     for text in ["ctrl-shift-f4", "ctrl-shift-c", "ctrl-alt-s"] {
         assert!(parse(text).is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn sensitive_and_forbidden_plugin_header_classification_and_scrubbing() {
+    for name in [
+        "Authorization",
+        " authorization ",
+        "\tAuthorization\r\n",
+        "Cookie",
+        "Set-Cookie",
+        "Set-Cookie2",
+        "Proxy-Authorization",
+        "X-Discord-MFA-Authorization",
+        "X-Super-Properties",
+        "X-Discord-Properties",
+        "X-Fingerprint",
+        "X-Installation-Id",
+        "X-Debug-Options",
+        "X-Context-Properties",
+        " x-discord-mfa-authorization ",
+    ] {
+        assert!(is_sensitive_header(name), "expected sensitive: {name:?}");
+    }
+    for name in ["Content-Type", "Accept", "X-Audit-Log-Reason", "User-Agent"] {
+        assert!(!is_sensitive_header(name), "expected non-sensitive: {name:?}");
+    }
+
+    for name in [
+        "Host",
+        " host ",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Trailer",
+    ] {
+        assert!(is_forbidden_plugin_header(name), "expected forbidden: {name:?}");
+    }
+    for name in ["Content-Type", "Accept", "X-Audit-Log-Reason", "X-Custom"] {
+        assert!(!is_forbidden_plugin_header(name), "expected allowed: {name:?}");
+    }
+
+    let sensitive_headers = BTreeMap::from([
+        ("Authorization".to_owned(), "secret".to_owned()),
+        (" authorization ".to_owned(), "padded".to_owned()),
+        ("Cookie".to_owned(), "sid=1".to_owned()),
+        ("Set-Cookie".to_owned(), "sid=2".to_owned()),
+        ("Set-Cookie2".to_owned(), "sid=3".to_owned()),
+        ("Proxy-Authorization".to_owned(), "Basic abc".to_owned()),
+        ("X-Discord-MFA-Authorization".to_owned(), "mfa-token".to_owned()),
+        ("X-Super-Properties".to_owned(), "super".to_owned()),
+        ("X-Discord-Properties".to_owned(), "props".to_owned()),
+        ("X-Fingerprint".to_owned(), "fp".to_owned()),
+        ("X-Installation-Id".to_owned(), "install".to_owned()),
+        ("X-Debug-Options".to_owned(), "dbg".to_owned()),
+        ("X-Context-Properties".to_owned(), "ctx".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("X-Audit-Log-Reason".to_owned(), "moderation".to_owned()),
+    ]);
+
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/1/messages".to_owned(),
+        headers: sensitive_headers.clone(),
+        body: Some("{}".to_owned()),
+    }
+    .scrubbed();
+    assert_eq!(req.headers.len(), 3);
+    assert_eq!(req.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(req.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(req.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("moderation"));
+
+    let resp = RestResponse {
+        status: 200,
+        headers: sensitive_headers,
+        body: "{}".to_owned(),
+    }
+    .scrubbed();
+    assert_eq!(resp.headers.len(), 3);
+    assert_eq!(resp.headers.get("Content-Type").map(String::as_str), Some("application/json"));
+    assert_eq!(resp.headers.get("Accept").map(String::as_str), Some("application/json"));
+    assert_eq!(resp.headers.get("X-Audit-Log-Reason").map(String::as_str), Some("moderation"));
+}
+
+#[test]
+fn sensitive_rest_path_detection_covers_auth_mfa_and_fail_closed_variants() {
+    let sensitive = [
+        "/api/v9/auth/login",
+        "/api/v10/auth/login",
+        "/api/v10/auth/mfa/totp",
+        "/api/auth/login",
+        "/auth/login",
+        "/auth",
+        "auth",
+        "auth/",
+        "/api/v9/oauth2/authorize",
+        "/api/v10/oauth2/token",
+        "/api/v9/users/@me/mfa",
+        "/api/v9/users/@me/mfa/codes",
+        "/api/v10/users/@me/mfa/totp/enable",
+        "/api/v9/users/@me/tokens",
+        "/api/v9/users/@me/billing/payment-sources",
+        "/api/v9/users/@me/connections",
+        "/api/v9/users/@me/sessions",
+        "/api/v9/users/@me/phone",
+        "/api/v9/users/@me/email",
+        "/api/v9/users/@me/delete",
+        "/api/v9/users/@me/disable",
+        "/api/v9/users/@me/harvest",
+        "/api/v9/users/@me/remote-auth",
+        "/api/v9/remote-auth/login",
+        "/remote-auth/",
+        "/api/v9/mfa/finish",
+        "/api/v9/phone-verifications/verify",
+        "/api/v9/billing/orders/1",
+        "/api/v9/connections/steam/authorize",
+        "/api/v9/users/@me",
+        "/api/v9/users/@me?with_analytics_token=true",
+        // Case variants
+        "/API/V9/AUTH/LOGIN",
+        "/Api/V10/Users/@Me/MFA/Codes",
+        "/API/OAuth2/Authorize",
+        // Query strings and fragments
+        "/api/v9/auth/login?undelete=false",
+        "/api/v9/users/@me/mfa/codes#section",
+        // Duplicate and trailing slashes
+        "//api/v9//auth/login/",
+        "///auth///mfa/totp",
+        // Traversal, percent-encoded separators, and malformed paths (fail closed)
+        "/api/v9/channels/../auth/login",
+        "/api/v9/channels/%2e%2e/auth/login",
+        "/api/v9/channels/%2E%2E/auth/login",
+        "/api/v9/auth%2flogin",
+        "/api/v9/auth%2Flogin",
+        "/api/v9/./channels/123",
+        "/api/v9/users/%40me/mfa/codes",
+        "/api/v9/channels\\123",
+        "https://discord.com/api/v9/channels/123",
+        "",
+        "   ",
+        "?only=query",
+    ];
+    for path in sensitive {
+        assert!(is_sensitive_rest_path(path), "expected sensitive: {path}");
+    }
+
+    let benign = [
+        "/api/v9/channels/123456",
+        "/api/v10/channels/123456/messages",
+        "/api/v9/channels/123456/typing",
+        "/api/v9/guilds/123456/channels",
+        "/api/v9/users/@me/guilds",
+        "/api/v9/users/@me/channels",
+        "/api/v9/users/@me/relationships",
+        "/api/v9/users/123456/profile",
+        "/api/v9/invites/abc123",
+        "/api/v9/channels/123/messages/456/reactions/%F0%9F%91%8D/@me",
+        "/api/v9/channels/123/messages/search?content=a%2fb&q=..",
+        "/channels/123456/messages",
+    ];
+    for path in benign {
+        assert!(!is_sensitive_rest_path(path), "expected benign: {path}");
     }
 }

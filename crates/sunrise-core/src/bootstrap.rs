@@ -35,7 +35,7 @@ use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use crate::hooks_bridge::{
     ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
 };
-use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer};
+use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer, should_enable_qa_pipe};
 use crate::session::{SunriseCoreSession, SunriseSessionConfig};
 use crate::updates::watch_for_updates;
 
@@ -320,6 +320,7 @@ fn run_entrypoint_bootstrap() {
         let native_fns = resolve_native_component_fns(host_base, &locators);
         let tier_a_fns = resolve_tier_a_component_fns(host_base, &locators);
         LivePhoenixHostOps::resolve(host_base, &locators)
+            .inspect_err(|error| tracing::warn!(%error, "cannot draw in this version of Discord"))
             .ok()
             .map(|ops| {
                 Arc::new(
@@ -331,6 +332,14 @@ fn run_entrypoint_bootstrap() {
     } else {
         None
     };
+    if host_ops.is_none() {
+        locators.disable_cap(
+            SunriseCaps::NATIVE_DIV_SPLICE
+                | SunriseCaps::SETTINGS_PAGE
+                | SunriseCaps::NODE_RENDER
+                | SunriseCaps::TITLE_BAR_UPDATE,
+        );
+    }
 
     let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
         .map(|v| v == "1")
@@ -467,17 +476,27 @@ fn run_entrypoint_bootstrap() {
             boot_plugins_and_themes_background(&bg_session, &bg_data, bg_boot.as_ref());
         });
 
-    // A sandboxed Discord runs next to the real one, so it gets a pipe of its own.
-    let pipe_name = if isolated {
-        format!("{QA_CONTROL_PIPE_NAME}-{}", std::process::id())
+    let qa_pipe = if should_enable_qa_pipe() {
+        // A sandboxed Discord runs next to the real one, so it gets a pipe of its own.
+        let pipe_name = if isolated {
+            format!("{QA_CONTROL_PIPE_NAME}-{}", std::process::id())
+        } else {
+            QA_CONTROL_PIPE_NAME.to_owned()
+        };
+        match QaPipeServer::start_named(pipe_name.clone(), session.clone(), boot_state.clone()) {
+            Ok(server) => Some(server),
+            Err(err) => {
+                tracing::error!(
+                    pipe = %pipe_name,
+                    error = %err,
+                    "failed to start QA control pipe"
+                );
+                None
+            }
+        }
     } else {
-        QA_CONTROL_PIPE_NAME.to_owned()
+        None
     };
-    let qa_pipe = Some(QaPipeServer::start_named(
-        pipe_name,
-        session.clone(),
-        boot_state.clone(),
-    ));
 
     store_live_runtime(LiveCoreRuntime {
         boot_state,
@@ -571,7 +590,7 @@ fn boot_plugins_and_themes_background(
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
-        .cached_index()
+        .cached_index_arc()
         .map_or(0, |index| index.plugins.len());
 
     tracing::info!(

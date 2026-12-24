@@ -7,7 +7,14 @@ const MAX_REQUESTS: usize = 8;
 pub type FetchDone = Box<dyn FnOnce(Result<String, String>) + Send>;
 
 pub trait ExternalFetchHandler: Send + Sync {
-    fn fetch(&self, plugin_id: &str, url: &str, options_json: Option<&str>, done: FetchDone);
+    fn fetch(
+        &self,
+        plugin_id: &str,
+        url: &str,
+        options_json: Option<&str>,
+        allow_private_ips: bool,
+        done: FetchDone,
+    );
 }
 
 pub(super) fn add_to<'js>(
@@ -25,25 +32,35 @@ pub(super) fn add_to<'js>(
             let options = opt_null_string(options)?;
             let id = state.alloc_listener_id();
             let promise = PluginPromises::start(&ctx, id)?;
-            let refused = match state.broker.check_network_url(&url) {
-                Err(err) => Some(err.to_string()),
+            let decision = match state.broker.check_network_url_access(&url) {
+                Err(err) => Err(err.to_string()),
                 Ok(_) if Arc::strong_count(&running) > MAX_REQUESTS => {
-                    Some(format!("a plugin can have {MAX_REQUESTS} requests at a time"))
+                    Err(format!("a plugin can have {MAX_REQUESTS} requests at a time"))
                 }
-                Ok(_) => None,
+                Ok(access) => Ok(access),
             };
-            match (&state.external_fetch, refused) {
-                (Some(handler), None) => {
+            match (&state.external_fetch, decision) {
+                (Some(handler), Ok(access)) => {
                     let (promises, running) = (state.promises.clone(), running.clone());
                     let done = move |answer| {
                         drop(running);
                         promises.answer(id, answer);
                     };
-                    handler.fetch(&state.plugin_id, &url, options.as_deref(), Box::new(done));
+                    handler.fetch(
+                        &state.plugin_id,
+                        &url,
+                        options.as_deref(),
+                        access.allow_private_ips,
+                        Box::new(done),
+                    );
                 }
-                (_, refused) => {
-                    let why = refused.unwrap_or_else(|| "there is no network here".to_owned());
+                (_, Err(why)) => {
                     state.promises.answer(id, Err(why));
+                }
+                (None, Ok(_)) => {
+                    state
+                        .promises
+                        .answer(id, Err("there is no network here".to_owned()));
                 }
             }
             Ok(promise)

@@ -1,6 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ use sunrise_css::{
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
-    MarketplaceConfig, MarketplacePackage, MarketplaceSource, RestHookOutcome,
+    MarketplaceConfig, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
     RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
     validate_plugin_id, version_satisfies,
 };
@@ -236,6 +236,7 @@ pub struct SunriseCoreSession {
     typed_servers: TypedServers,
     outgoing: OutgoingMessages,
     slow_plugins: SlowPlugins,
+    snapshot_sync_count: AtomicU64,
 }
 
 impl SunriseCoreSession {
@@ -425,6 +426,7 @@ impl SunriseCoreSession {
             typed_servers,
             outgoing: OutgoingMessages::default(),
             slow_plugins: SlowPlugins::default(),
+            snapshot_sync_count: AtomicU64::new(0),
         });
         session.outgoing.set_session(Arc::downgrade(&session));
 
@@ -457,7 +459,7 @@ impl SunriseCoreSession {
     pub fn refresh_marketplace(&self) -> Result<usize, CoreError> {
         let mut checked_at = self.catalog_checked_at.lock();
         *checked_at = Some(Instant::now());
-        if self.marketplace.cached_index().is_none() {
+        if self.marketplace.cached_index_arc().is_none() {
             LOADING_CATALOG.clone_into(&mut self.marketplace_status.write());
             self.sync_native_settings_snapshot();
         }
@@ -490,6 +492,10 @@ impl SunriseCoreSession {
         let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         let mut loaded_ids = Vec::new();
         for rec in records {
+            if let Err(err) = validate_plugin_id(&rec.id) {
+                tracing::warn!(plugin = %rec.id, error = %err, "skipping installed marketplace plugin with invalid id");
+                continue;
+            }
             let dir = PathBuf::from(&rec.installed_dir);
             let manifest_path = dir.join("manifest.json");
             let entry_path = if dir.join(&rec.entry).is_file() {
@@ -506,6 +512,10 @@ impl SunriseCoreSession {
             let Ok(entry) = serde_json::from_str::<DistManifestEntry>(&raw_manifest) else {
                 continue;
             };
+            if let Err(err) = validate_plugin_id(&entry.id) {
+                tracing::warn!(plugin = %entry.id, error = %err, "skipping marketplace plugin manifest with invalid id");
+                continue;
+            }
             let Ok(source) = std::fs::read_to_string(&entry_path) else {
                 continue;
             };
@@ -766,12 +776,13 @@ impl SunriseCoreSession {
     }
 
     fn lookup_catalog_category(&self, plugin_id: &str) -> Option<String> {
-        self.marketplace.cached_index().and_then(|idx| {
-            idx.plugins
-                .iter()
-                .find(|e| e.id == plugin_id)
-                .map(|e| e.category.as_str().to_owned())
-        })
+        self.marketplace
+            .cached_index_arc()
+            .and_then(|idx| catalog_category(&idx, plugin_id))
+    }
+
+    pub fn snapshot_sync_count(&self) -> u64 {
+        self.snapshot_sync_count.load(Ordering::Relaxed)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -824,6 +835,10 @@ impl SunriseCoreSession {
 
         let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         for entry in entries {
+            if let Err(err) = validate_plugin_id(&entry.id) {
+                tracing::warn!(plugin = %entry.id, error = %err, "skipping dist plugin with invalid id");
+                continue;
+            }
             let bundle_path = dist_dir.join(&entry.entry);
             let source = match std::fs::read_to_string(&bundle_path) {
                 Ok(s) => s,
@@ -1016,19 +1031,21 @@ impl SunriseCoreSession {
         }
     }
 
-    fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
+    fn sync_plugin_settings_to_drawer(&self, plugin_id: &str) {
         let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
-        {
-            let mut drawer = self.bridge.gpui().drawer.lock();
-            if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
-                if !defs.is_empty() {
-                    entry.settings_defs = defs;
-                }
-                if !vals.is_empty() {
-                    entry.settings_values = vals;
-                }
+        let mut drawer = self.bridge.gpui().drawer.lock();
+        if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
+            if !defs.is_empty() {
+                entry.settings_defs = defs;
+            }
+            if !vals.is_empty() {
+                entry.settings_values = vals;
             }
         }
+    }
+
+    fn refresh_plugin_settings_shown(&self, plugin_id: &str) {
+        self.sync_plugin_settings_to_drawer(plugin_id);
         self.sync_native_settings_snapshot();
     }
 
@@ -1172,7 +1189,9 @@ impl SunriseCoreSession {
     }
 
     pub fn load_wasm_plugin(&self, scopes: &[&str], wasm_path: &Path) -> Result<String, CoreError> {
-        self.load_wasm_plugin_unless_disabled(scopes, wasm_path, &[])
+        let id = self.load_wasm_plugin_unless_disabled(scopes, wasm_path, &[])?;
+        self.sync_native_settings_snapshot();
+        Ok(id)
     }
 
     fn load_wasm_plugin_unless_disabled(
@@ -1185,6 +1204,17 @@ impl SunriseCoreSession {
         let host = self.runtime.wasm_host();
         let mut info = host.describe_wasm_plugin(&bytes)?;
         validate_plugin_id(&info.id)?;
+        let is_taken = self
+            .plugin_sources
+            .read()
+            .get(&info.id)
+            .is_some_and(|source| !source.is_wasm);
+        if is_taken {
+            return Err(CoreError::Runtime(RuntimeError::Wasm(format!(
+                "there already is a plugin with the id {:?}",
+                info.id
+            ))));
+        }
         if info.name.trim().is_empty() {
             info.name.clone_from(&info.id);
         }
@@ -1278,7 +1308,6 @@ impl SunriseCoreSession {
             list.retain(|m| m.id != manifest.id);
             list.push(manifest);
         }
-        self.sync_native_settings_snapshot();
         Ok(info.id)
     }
 
@@ -1306,10 +1335,23 @@ impl SunriseCoreSession {
             allowed.retain(|id, _| loaded.contains(id));
             self.save_allowed_permissions(&allowed);
         }
+        if !loaded.is_empty() {
+            self.sync_native_settings_snapshot();
+        }
         Ok(loaded)
     }
 
     pub fn load_theme_file(&self, path: &Path, enabled: bool) -> Result<LoadedThemeInfo, CoreError> {
+        let info = self.load_theme_file_inner(path, enabled)?;
+        self.sync_native_settings_snapshot();
+        Ok(info)
+    }
+
+    fn load_theme_file_inner(
+        &self,
+        path: &Path,
+        enabled: bool,
+    ) -> Result<LoadedThemeInfo, CoreError> {
         let source = std::fs::read_to_string(path)?;
         let file_name = path
             .file_name()
@@ -1376,7 +1418,6 @@ impl SunriseCoreSession {
             list.retain(|t| t.id != id);
             list.push(info.clone());
         }
-        self.sync_native_settings_snapshot();
         Ok(info)
     }
 
@@ -1412,7 +1453,10 @@ impl SunriseCoreSession {
             if enable {
                 enabled_any = true;
             }
-            results.push(self.load_theme_file(&path, enable)?);
+            results.push(self.load_theme_file_inner(&path, enable)?);
+        }
+        if !results.is_empty() {
+            self.sync_native_settings_snapshot();
         }
         Ok(results)
     }
@@ -1552,10 +1596,12 @@ impl SunriseCoreSession {
     }
 
     pub fn sync_native_settings_snapshot(&self) {
+        self.snapshot_sync_count.fetch_add(1, Ordering::Relaxed);
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let guard_blocks = blocked_telemetry_count();
         let quarantined_count = self.bridge.gpui().locators.read().quarantined_hooks.len();
         let categories = self.plugin_categories.read().clone();
+        let catalog_index = self.marketplace.cached_index_arc();
         let (plugins, themes, installed_ids) = {
             let drawer = self.bridge.gpui().drawer.lock();
             let installed_ids: Vec<String> =
@@ -1567,7 +1613,11 @@ impl SunriseCoreSession {
                     let cat = categories
                         .get(&p.manifest.id)
                         .cloned()
-                        .or_else(|| self.lookup_catalog_category(&p.manifest.id))
+                        .or_else(|| {
+                            catalog_index
+                                .as_deref()
+                                .and_then(|idx| catalog_category(idx, &p.manifest.id))
+                        })
                         .unwrap_or_else(|| infer_plugin_category(&p.manifest.id).to_owned());
                     let settings = p
                         .settings_defs
@@ -1676,12 +1726,11 @@ impl SunriseCoreSession {
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
-        let mut marketplace_rows: Vec<NativeMarketplaceEntry> = self
-            .marketplace
-            .cached_index()
+        let mut marketplace_rows: Vec<NativeMarketplaceEntry> = catalog_index
+            .as_deref()
             .map(|idx| {
                 idx.plugins
-                    .into_iter()
+                    .iter()
                     .map(|e| {
                         let record = records.remove(&e.id);
                         let installed =
@@ -1703,21 +1752,23 @@ impl SunriseCoreSession {
                                 role: a.role,
                             })
                             .collect();
-                        let (version, sha256) =
-                            record.map_or((e.version, e.sha256), |r| (r.version, r.sha256));
+                        let (version, sha256) = record.map_or_else(
+                            || (e.version.clone(), e.sha256.clone()),
+                            |r| (r.version, r.sha256),
+                        );
                         NativeMarketplaceEntry {
-                            id: e.id,
-                            name: e.name,
+                            id: e.id.clone(),
+                            name: e.name.clone(),
                             version,
                             new_version,
-                            description: e.description,
-                            readme_markdown: e.readme_markdown,
+                            description: e.description.clone(),
+                            readme_markdown: e.readme_markdown.clone(),
                             category: e.category.as_str().to_owned(),
                             authors,
-                            discord_server: e.discord_server,
-                            permissions: e.permissions,
+                            discord_server: e.discord_server.clone(),
+                            permissions: e.permissions.clone(),
                             sha256,
-                            source_path: e.source_path,
+                            source_path: e.source_path.clone(),
                             installed,
                         }
                     })
@@ -2175,13 +2226,35 @@ impl SunriseCoreSession {
     }
 
     pub fn handle_plugin_click(&self, handler_id: HandlerId) {
+        let mut changed_owners = BTreeSet::new();
         if let Some(owner) = self.resolve_handler_owner(handler_id) {
-            let _ = self
-                .runtime
-                .dispatch_ui_event(&owner, handler_id, UiEvent::Click);
+            let (_, has_changed) = self.saving_plugin_settings(&owner, || {
+                let _ = self
+                    .runtime
+                    .dispatch_ui_event(&owner, handler_id, UiEvent::Click);
+            });
+            if has_changed {
+                changed_owners.insert(owner);
+            }
         }
-        self.drain_and_dispatch_ui_events();
-        self.sync_native_settings_snapshot();
+        for (drained_handler_id, event) in self.bridge.gpui().drain_ui_events() {
+            if let Some(owner) = self.resolve_handler_owner(drained_handler_id) {
+                let (_, has_changed) = self.saving_plugin_settings(&owner, || {
+                    let _ = self
+                        .runtime
+                        .dispatch_ui_event(&owner, drained_handler_id, event);
+                });
+                if has_changed {
+                    changed_owners.insert(owner);
+                }
+            }
+        }
+        if !changed_owners.is_empty() {
+            for owner in changed_owners {
+                self.sync_plugin_settings_to_drawer(&owner);
+            }
+            self.sync_native_settings_snapshot();
+        }
     }
 
     pub fn install_global_ui_callbacks(self: &Arc<Self>) {
@@ -2672,9 +2745,17 @@ fn infer_plugin_category(plugin_id: &str) -> &'static str {
     }
 }
 
+fn catalog_category(index: &MarketplaceIndex, plugin_id: &str) -> Option<String> {
+    index
+        .plugins
+        .iter()
+        .find(|e| e.id == plugin_id)
+        .map(|e| e.category.as_str().to_owned())
+}
+
 /// `was_asked` says whether GitHub had the chance to answer.
 fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String {
-    let Some(index) = marketplace.cached_index() else {
+    let Some(index) = marketplace.cached_index_arc() else {
         return LOADING_CATALOG.to_owned();
     };
     let source = match (marketplace.last_source(), marketplace.registry_url()) {

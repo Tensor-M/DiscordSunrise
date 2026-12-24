@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -369,8 +370,8 @@ pub fn resolve_binary_with_report(
     let reloc_and_strings_ms = stage12_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage2_start = Instant::now();
-    let (xrefs_by_tag, heavy_callers) = rayon::join(
-        || harvest_text_rdata_xrefs(&pe, &target_rdata, &rdata_bloom),
+    let ((xrefs_by_tag, xref_index), heavy_callers) = rayon::join(
+        || harvest_text_xrefs(&pe, &target_rdata, &rdata_bloom),
         || sample_heavy_hitters(&pe),
     );
     let text_xref_harvest_ms = stage2_start.elapsed().as_secs_f64() * 1000.0;
@@ -620,7 +621,8 @@ pub fn resolve_binary_with_report(
         })
         .collect();
 
-    let lazylock_force_fn = lazylock_vtable_rva.and_then(|vt| find_single_rdata_lea_func(&pe, vt));
+    let lazylock_force_fn =
+        lazylock_vtable_rva.and_then(|vt| find_single_rdata_lea_func(&pe, &xref_index, vt));
 
     let text_style_debug_fmt = solve_text_style_debug_fmt(&pe, &xrefs_by_tag);
     if let Some(rva) = text_style_debug_fmt {
@@ -664,7 +666,7 @@ pub fn resolve_binary_with_report(
     caller_query_targets.sort_unstable();
     caller_query_targets.dedup();
 
-    let batch_callers = find_direct_callers_batch(&pe, &caller_query_targets);
+    let batch_callers = find_direct_callers_batch(&pe, &xref_index, &caller_query_targets);
 
     let gpui_div_new = pick_highest_caller(&div_new_candidates, &batch_callers);
     if let Some(rva) = gpui_div_new {
@@ -941,7 +943,7 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    if let Some(toast) = solve_toast(&pe, &xrefs_by_tag) {
+    if let Some(toast) = solve_toast(&pe, &xref_index, &xrefs_by_tag) {
         for (key, rva) in [
             (RVA_TOAST_NEW, toast.new),
             (RVA_TOAST_SHOW_FOR, toast.show_for),
@@ -989,9 +991,9 @@ pub fn resolve_binary_with_report(
     }
 
     if let Some(commands) = find_command_table(&pe) {
-        if let Some(rva) = solve_command_list(&pe, commands) {
+        if let Some(rva) = solve_command_list(&pe, &xref_index, commands) {
             table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
-            if let Some(lookup) = solve_command_lookup(&pe, commands, rva) {
+            if let Some(lookup) = solve_command_lookup(&pe, &xref_index, commands, rva) {
                 for (key, rva) in [
                     (RVA_TYPED_COMMAND, lookup.typed),
                     (RVA_COMMAND_BY_ID, lookup.by_id),
@@ -1001,10 +1003,10 @@ pub fn resolve_binary_with_report(
                 }
             }
         }
-        if let Some(rva) = solve_command_selected_event(&pe) {
+        if let Some(rva) = solve_command_selected_event(&pe, &xref_index) {
             table.rvas.insert(RVA_COMMAND_SELECTED_EVENT.to_owned(), rva as u64);
         }
-        if let Some(chat) = solve_chat_submit(&pe, commands) {
+        if let Some(chat) = solve_chat_submit(&pe, &xref_index, commands) {
             for (key, rva) in [
                 (RVA_CHAT_SUBMIT, chat.submit),
                 (RVA_CHAT_PLAN, chat.plan),
@@ -1032,7 +1034,7 @@ pub fn resolve_binary_with_report(
             ] {
                 table.struct_offsets.insert(key.to_owned(), off);
             }
-            if let Some(reply) = solve_chat_reply(&pe, chat.entity) {
+            if let Some(reply) = solve_chat_reply(&pe, &xref_index, chat.entity) {
                 for (key, rva) in [
                     (RVA_WINDOW_DISPATCH_ACTION, reply.dispatch_action),
                     (RVA_EDIT_LAST_ACTION, reply.edit_last_action),
@@ -1062,7 +1064,7 @@ pub fn resolve_binary_with_report(
                 ] {
                     table.struct_offsets.insert(key.to_owned(), off);
                 }
-                if let Some(edits) = solve_chat_edits(&pe, chat.submit, reply.state_off) {
+                if let Some(edits) = solve_chat_edits(&pe, &xref_index, chat.submit, reply.state_off) {
                     for (key, rva) in [
                         (RVA_EDIT_SAVE, edits.save),
                         (RVA_EDIT_PLAN, edits.plan),
@@ -1076,16 +1078,16 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    insert_messages(&pe, &mut table);
+    insert_messages(&pe, &xref_index, &mut table);
 
-    account_actions::add_account_locators(&pe, &mut table);
-    read_all::add_read_all_locators(&pe, &mut table);
-    voice_volume::add_volume_locators(&pe, &mut table);
+    account_actions::add_account_locators(&pe, &xref_index, &mut table);
+    read_all::add_read_all_locators(&pe, &xref_index, &mut table);
+    voice_volume::add_volume_locators(&pe, &xref_index, &mut table);
 
-    insert_node_render(&pe, &mut table);
+    insert_node_render(&pe, &xref_index, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
-    if let Some(image) = solve_image_element(&pe) {
+    if let Some(image) = solve_image_element(&pe, &xref_index) {
         for (key, rva) in [
             (RVA_GPUI_IMAGE_NEW, image.new),
             (RVA_GPUI_IMAGE_INTO_ANY, image.into_any),
@@ -1147,7 +1149,7 @@ pub fn resolve_binary_with_report(
     }
 
     if let Some(lookup_rva) = gateway_lookup {
-        let lookup_callers_map = find_direct_callers_batch(&pe, &[lookup_rva]);
+        let lookup_callers_map = find_direct_callers_batch(&pe, &xref_index, &[lookup_rva]);
         if let Some(lookup_callers) = lookup_callers_map.get(&lookup_rva) {
             if let Some(dispatch_rva) = solve_gateway_dispatch_single(
                 &pe,
@@ -1162,8 +1164,9 @@ pub fn resolve_binary_with_report(
             }
         }
     }
-    add_login_locators(&pe, &mut table);
-    add_cached_server_locators(&pe, &mut table);
+    add_login_locators(&pe, &xref_index, &mut table);
+    add_cached_server_locators(&pe, &xref_index, &mut table);
+    drop(xref_index);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage5_start = Instant::now();
@@ -1571,74 +1574,217 @@ fn harvest_rdata_strings(pe: &PeImage) -> Vec<(u16, Vec<u32>)> {
         .collect()
 }
 
-fn harvest_text_rdata_xrefs(
+static TEXT_XREF_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Default)]
+pub(crate) struct TextXrefIndex {
+    /// Sorted by `(target_rva, site_rva)` and deduplicated.
+    leas: Vec<(u32, u32)>,
+    /// Sorted by `(target_rva, site_rva)` and deduplicated.
+    calls: Vec<(u32, u32)>,
+}
+
+impl TextXrefIndex {
+    #[inline]
+    fn range_for(entries: &[(u32, u32)], target_rva: u32) -> &[(u32, u32)] {
+        let start = entries.partition_point(|&(t, _)| t < target_rva);
+        if start == entries.len() || entries[start].0 != target_rva {
+            return &[];
+        }
+        let rest = &entries[start..];
+        let len = rest.partition_point(|&(t, _)| t == target_rva);
+        &rest[..len]
+    }
+
+    pub(crate) fn lea_sites_for_target(&self, target_rva: u32) -> Vec<u32> {
+        Self::range_for(&self.leas, target_rva)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn lea_sites_for_targets(
+        &self,
+        targets: impl IntoIterator<Item = u32>,
+    ) -> Vec<(u32, u32)> {
+        let mut unique: Vec<u32> = targets.into_iter().collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = Vec::new();
+        for target in unique {
+            for &(_, site) in Self::range_for(&self.leas, target) {
+                out.push((site, target));
+            }
+        }
+        out.sort_unstable_by_key(|&(site, target)| (site, target));
+        out
+    }
+
+    pub(crate) fn direct_callers_batch(
+        &self,
+        pe: &PeImage,
+        targets: &[u32],
+    ) -> FxHashMap<u32, Vec<u32>> {
+        let mut result: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        if targets.is_empty() {
+            return result;
+        }
+        let mut unique: Vec<u32> = targets.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+
+        for target in unique {
+            let hits = Self::range_for(&self.calls, target);
+            if hits.is_empty() {
+                continue;
+            }
+            let mut callers = Vec::new();
+            for &(_, site) in hits {
+                if let Some(f) = pe.find_function(site) {
+                    callers.push(f.begin_rva);
+                }
+            }
+            if !callers.is_empty() {
+                callers.sort_unstable();
+                callers.dedup();
+                result.insert(target, callers);
+            }
+        }
+        result
+    }
+}
+
+#[inline]
+fn in_valid_section(rva: u32, min_va: u32, max_va: u32, ranges: &[(u32, u32)]) -> bool {
+    if rva < min_va || rva >= max_va {
+        return false;
+    }
+    ranges.iter().any(|&(start, end)| rva >= start && rva < end)
+}
+
+fn harvest_text_xrefs(
     pe: &PeImage,
     target_rdata: &FxHashMap<u32, Vec<u16>>,
     bloom: &[u64; BLOOM_WORDS],
-) -> FxHashMap<u16, Vec<RdataXref>> {
+) -> (FxHashMap<u16, Vec<RdataXref>>, TextXrefIndex) {
+    TEXT_XREF_SCAN_PASSES.fetch_add(1, Ordering::Relaxed);
+
     let text = pe.text_bytes();
     let text_va = pe.text.virtual_address;
     let rdata_start = pe.rdata.virtual_address;
     let rdata_end = rdata_start.saturating_add(pe.rdata.virtual_size);
+    let section_ranges: Vec<(u32, u32)> = pe
+        .sections
+        .iter()
+        .map(|s| {
+            let start = s.virtual_address;
+            let end = start.saturating_add(s.virtual_size.max(s.raw_size));
+            (start, end)
+        })
+        .collect();
+    let min_sec_va = section_ranges.iter().map(|&(s, _)| s).min().unwrap_or(0);
+    let max_sec_va = section_ranges.iter().map(|&(_, e)| e).max().unwrap_or(0);
+
     let chunk_size = 4 * 1024 * 1024;
     let num_chunks = text.len().div_ceil(chunk_size);
 
-    let partials: Vec<Vec<RdataXref>> = (0..num_chunks)
+    let partials: Vec<(Vec<RdataXref>, Vec<(u32, u32)>, Vec<(u32, u32)>)> = (0..num_chunks)
         .into_par_iter()
         .map(|cidx| {
             let start = cidx * chunk_size;
             let end = (start + chunk_size + 16).min(text.len());
             let slice = &text[start..end];
             let valid_limit = (start + chunk_size).min(text.len()) - start;
-            let mut local = Vec::new();
+            let mut local_xrefs = Vec::new();
+            let mut local_leas = Vec::with_capacity(valid_limit / 256);
+            let mut local_calls = Vec::with_capacity(valid_limit / 128);
 
-            for pos in memchr::memchr_iter(0x8D, slice) {
-                if pos == 0 || pos >= valid_limit || pos + 6 > slice.len() {
-                    continue;
-                }
-                let rex = slice[pos - 1];
-                if rex != 0x48 && rex != 0x4C {
-                    continue;
-                }
-                if (slice[pos + 1] & 0xC7) != 0x05 {
-                    continue;
-                }
-                let disp = i32::from_le_bytes([
-                    slice[pos + 2],
-                    slice[pos + 3],
-                    slice[pos + 4],
-                    slice[pos + 5],
-                ]);
-                let site_rva = text_va + (start + pos - 1) as u32;
-                let target_rva = (site_rva + 7).wrapping_add(disp as u32);
-                if target_rva < rdata_start || target_rva >= rdata_end {
-                    continue;
-                }
-                if !bloom_contains(bloom, target_rva) {
-                    continue;
-                }
-                if let Some(tags) = target_rdata.get(&target_rva) {
-                    let fat_len = extract_adjacent_fat_len(slice, pos + 6);
-                    for &tag in tags {
-                        local.push(RdataXref {
-                            site_rva,
-                            tag,
-                            fat_len,
-                        });
+            for pos in memchr::memchr2_iter(0x8D, 0xE8, slice) {
+                if slice[pos] == 0x8D {
+                    if pos == 0 || pos >= valid_limit || pos + 6 > slice.len() {
+                        continue;
+                    }
+                    let rex = slice[pos - 1];
+                    if rex != 0x48 && rex != 0x4C {
+                        continue;
+                    }
+                    if (slice[pos + 1] & 0xC7) != 0x05 {
+                        continue;
+                    }
+                    let disp = i32::from_le_bytes([
+                        slice[pos + 2],
+                        slice[pos + 3],
+                        slice[pos + 4],
+                        slice[pos + 5],
+                    ]);
+                    let site_rva = text_va + (start + pos - 1) as u32;
+                    let target_rva = (site_rva + 7).wrapping_add(disp as u32);
+                    if in_valid_section(target_rva, min_sec_va, max_sec_va, &section_ranges) {
+                        local_leas.push((target_rva, site_rva));
+                    }
+                    if target_rva < rdata_start || target_rva >= rdata_end {
+                        continue;
+                    }
+                    if !bloom_contains(bloom, target_rva) {
+                        continue;
+                    }
+                    if let Some(tags) = target_rdata.get(&target_rva) {
+                        let fat_len = extract_adjacent_fat_len(slice, pos + 6);
+                        for &tag in tags {
+                            local_xrefs.push(RdataXref {
+                                site_rva,
+                                tag,
+                                fat_len,
+                            });
+                        }
+                    }
+                } else {
+                    if pos >= valid_limit || pos + 5 > slice.len() {
+                        continue;
+                    }
+                    let disp = i32::from_le_bytes([
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                        slice[pos + 4],
+                    ]);
+                    let site_rva = text_va + (start + pos) as u32;
+                    let target_rva = (site_rva + 5).wrapping_add(disp as u32);
+                    if in_valid_section(target_rva, min_sec_va, max_sec_va, &section_ranges) {
+                        local_calls.push((target_rva, site_rva));
                     }
                 }
             }
-            local
+            (local_xrefs, local_leas, local_calls)
         })
         .collect();
 
+    let total_leas: usize = partials.iter().map(|(_, leas, _)| leas.len()).sum();
+    let total_calls: usize = partials.iter().map(|(_, _, calls)| calls.len()).sum();
     let mut by_tag: FxHashMap<u16, Vec<RdataXref>> = FxHashMap::default();
-    for chunk_vec in partials {
-        for xref in chunk_vec {
+    let mut leas = Vec::with_capacity(total_leas);
+    let mut calls = Vec::with_capacity(total_calls);
+
+    for (chunk_xrefs, chunk_leas, chunk_calls) in partials {
+        for xref in chunk_xrefs {
             by_tag.entry(xref.tag).or_default().push(xref);
         }
+        leas.extend_from_slice(&chunk_leas);
+        calls.extend_from_slice(&chunk_calls);
     }
-    by_tag
+
+    rayon::join(
+        || {
+            leas.par_sort_unstable();
+            leas.dedup();
+        },
+        || {
+            calls.par_sort_unstable();
+            calls.dedup();
+        },
+    );
+
+    (by_tag, TextXrefIndex { leas, calls })
 }
 
 fn extract_adjacent_fat_len(slice: &[u8], after_lea: usize) -> Option<u32> {
@@ -1714,119 +1860,32 @@ fn sample_heavy_hitters(pe: &PeImage) -> Vec<(u32, u32)> {
     ranked
 }
 
-pub(crate) fn find_direct_callers_batch(pe: &PeImage, targets: &[u32]) -> FxHashMap<u32, Vec<u32>> {
-    let mut result: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    if targets.is_empty() {
-        return result;
-    }
-    let target_set: FxHashSet<u32> = targets.iter().copied().collect();
-    let mut bloom = [0u64; BLOOM_WORDS];
-    for &t in targets {
-        bloom_insert(&mut bloom, t);
-    }
-
-    let text = pe.text_bytes();
-    let text_va = pe.text.virtual_address;
-    let chunk_size = 4 * 1024 * 1024;
-    let num_chunks = text.len().div_ceil(chunk_size);
-
-    let partials: Vec<Vec<(u32, u32)>> = (0..num_chunks)
-        .into_par_iter()
-        .map(|cidx| {
-            let start = cidx * chunk_size;
-            let end = (start + chunk_size + 8).min(text.len());
-            let valid_limit = (start + chunk_size).min(text.len()) - start;
-            let slice = &text[start..end];
-            let mut hits = Vec::new();
-            for pos in memchr::memchr_iter(0xE8, slice) {
-                if pos >= valid_limit || pos + 5 > slice.len() {
-                    continue;
-                }
-                let disp = i32::from_le_bytes([
-                    slice[pos + 1],
-                    slice[pos + 2],
-                    slice[pos + 3],
-                    slice[pos + 4],
-                ]);
-                let site = text_va + (start + pos) as u32;
-                let target = (site + 5).wrapping_add(disp as u32);
-                if !bloom_contains(&bloom, target) {
-                    continue;
-                }
-                if target_set.contains(&target) {
-                    hits.push((target, site));
-                }
-            }
-            hits
-        })
-        .collect();
-
-    for chunk_hits in partials {
-        for (target, site) in chunk_hits {
-            if let Some(f) = pe.find_function(site) {
-                result.entry(target).or_default().push(f.begin_rva);
-            }
-        }
-    }
-    for callers in result.values_mut() {
-        callers.sort_unstable();
-        callers.dedup();
-    }
-    result
+pub(crate) fn find_direct_callers_batch(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    targets: &[u32],
+) -> FxHashMap<u32, Vec<u32>> {
+    xref_index.direct_callers_batch(pe, targets)
 }
 
 /// Where `lea reg, [rip+target]` takes the address of something in `.rdata`.
-pub(crate) fn rdata_lea_sites(pe: &PeImage, target_rdata_rva: u32) -> Vec<u32> {
-    lea_sites(pe, |target| target == target_rdata_rva)
-        .into_iter()
-        .map(|(site, _)| site)
-        .collect()
+pub(crate) fn rdata_lea_sites(xref_index: &TextXrefIndex, target_rdata_rva: u32) -> Vec<u32> {
+    xref_index.lea_sites_for_target(target_rdata_rva)
 }
 
-pub(crate) fn lea_sites(pe: &PeImage, is_wanted: impl Fn(u32) -> bool + Sync) -> Vec<(u32, u32)> {
-    let text = pe.text_bytes();
-    let text_va = pe.text.virtual_address;
-    let chunk_size = 4 * 1024 * 1024;
-    let num_chunks = text.len().div_ceil(chunk_size);
-
-    (0..num_chunks)
-        .into_par_iter()
-        .flat_map_iter(|cidx| {
-            let start = cidx * chunk_size;
-            let end = (start + chunk_size + 16).min(text.len());
-            let valid_limit = (start + chunk_size).min(text.len()) - start;
-            let slice = &text[start..end];
-            let mut local = Vec::new();
-            for pos in memchr::memchr_iter(0x8D, slice) {
-                if pos == 0 || pos >= valid_limit || pos + 6 > slice.len() {
-                    continue;
-                }
-                let rex = slice[pos - 1];
-                if rex != 0x48 && rex != 0x4C {
-                    continue;
-                }
-                if (slice[pos + 1] & 0xC7) != 0x05 {
-                    continue;
-                }
-                let disp = i32::from_le_bytes([
-                    slice[pos + 2],
-                    slice[pos + 3],
-                    slice[pos + 4],
-                    slice[pos + 5],
-                ]);
-                let site_rva = text_va + (start + pos - 1) as u32;
-                let tgt = (site_rva + 7).wrapping_add(disp as u32);
-                if is_wanted(tgt) {
-                    local.push((site_rva, tgt));
-                }
-            }
-            local
-        })
-        .collect()
+pub(crate) fn lea_sites(
+    xref_index: &TextXrefIndex,
+    targets: impl IntoIterator<Item = u32>,
+) -> Vec<(u32, u32)> {
+    xref_index.lea_sites_for_targets(targets)
 }
 
-fn find_single_rdata_lea_func(pe: &PeImage, target_rdata_rva: u32) -> Option<u32> {
-    for site in rdata_lea_sites(pe, target_rdata_rva) {
+fn find_single_rdata_lea_func(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    target_rdata_rva: u32,
+) -> Option<u32> {
+    for site in rdata_lea_sites(xref_index, target_rdata_rva) {
         if let Some(f) = pe.find_function(site) {
             if f.len() <= 256 {
                 return Some(f.begin_rva);
@@ -5009,7 +5068,11 @@ struct ToastLocators {
 /// Discord tells you that an image was saved with a toast, and ends that function with
 /// `Toast::new(message)`, setting its kind, and `show_toast(window, toast, app)`. The variant
 /// that also takes how long to show it is the other small function that calls the same one.
-fn solve_toast(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<ToastLocators> {
+fn solve_toast(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
+) -> Option<ToastLocators> {
     // movups xmm0, [rdx+70h]: the last 16 bytes of the 80h that both copy.
     const COPIES_TOAST: &[u8] = &[0x0F, 0x10, 0x42, 0x70];
     const STORES_THREE_SECONDS: &[u8] = &[0xA0, 0, 0, 0, 3, 0, 0, 0];
@@ -5032,7 +5095,7 @@ fn solve_toast(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<T
     let &[core] = core.as_slice() else {
         return None;
     };
-    let show_for: Vec<u32> = find_direct_callers_batch(pe, &[core])
+    let show_for: Vec<u32> = find_direct_callers_batch(pe, xref_index, &[core])
         .remove(&core)?
         .into_iter()
         .filter(|&rva| {
@@ -5536,5 +5599,351 @@ mod tests {
         let degraded = compute_resolved_caps(&table);
         assert!(!degraded.contains(SunriseCaps::NATIVE_DIV_SPLICE));
         assert!(!degraded.contains(SunriseCaps::SETTINGS_PAGE));
+    }
+
+    static TEST_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn legacy_lea_sites(
+        pe: &PeImage,
+        is_wanted: impl Fn(u32) -> bool + Sync,
+    ) -> Vec<(u32, u32)> {
+        let text = pe.text_bytes();
+        let text_va = pe.text.virtual_address;
+        let chunk_size = 4 * 1024 * 1024;
+        let num_chunks = text.len().div_ceil(chunk_size);
+
+        (0..num_chunks)
+            .into_par_iter()
+            .flat_map_iter(|cidx| {
+                let start = cidx * chunk_size;
+                let end = (start + chunk_size + 16).min(text.len());
+                let valid_limit = (start + chunk_size).min(text.len()) - start;
+                let slice = &text[start..end];
+                let mut local = Vec::new();
+                for pos in memchr::memchr_iter(0x8D, slice) {
+                    if pos == 0 || pos >= valid_limit || pos + 6 > slice.len() {
+                        continue;
+                    }
+                    let rex = slice[pos - 1];
+                    if rex != 0x48 && rex != 0x4C {
+                        continue;
+                    }
+                    if (slice[pos + 1] & 0xC7) != 0x05 {
+                        continue;
+                    }
+                    let disp = i32::from_le_bytes([
+                        slice[pos + 2],
+                        slice[pos + 3],
+                        slice[pos + 4],
+                        slice[pos + 5],
+                    ]);
+                    let site_rva = text_va + (start + pos - 1) as u32;
+                    let tgt = (site_rva + 7).wrapping_add(disp as u32);
+                    if is_wanted(tgt) {
+                        local.push((site_rva, tgt));
+                    }
+                }
+                local
+            })
+            .collect()
+    }
+
+    fn legacy_find_direct_callers_batch(
+        pe: &PeImage,
+        targets: &[u32],
+    ) -> FxHashMap<u32, Vec<u32>> {
+        let mut result: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        if targets.is_empty() {
+            return result;
+        }
+        let target_set: FxHashSet<u32> = targets.iter().copied().collect();
+        let text = pe.text_bytes();
+        let text_va = pe.text.virtual_address;
+        let chunk_size = 4 * 1024 * 1024;
+        let num_chunks = text.len().div_ceil(chunk_size);
+
+        let partials: Vec<Vec<(u32, u32)>> = (0..num_chunks)
+            .into_par_iter()
+            .map(|cidx| {
+                let start = cidx * chunk_size;
+                let end = (start + chunk_size + 8).min(text.len());
+                let valid_limit = (start + chunk_size).min(text.len()) - start;
+                let slice = &text[start..end];
+                let mut hits = Vec::new();
+                for pos in memchr::memchr_iter(0xE8, slice) {
+                    if pos >= valid_limit || pos + 5 > slice.len() {
+                        continue;
+                    }
+                    let disp = i32::from_le_bytes([
+                        slice[pos + 1],
+                        slice[pos + 2],
+                        slice[pos + 3],
+                        slice[pos + 4],
+                    ]);
+                    let site = text_va + (start + pos) as u32;
+                    let target = (site + 5).wrapping_add(disp as u32);
+                    if target_set.contains(&target) {
+                        hits.push((target, site));
+                    }
+                }
+                hits
+            })
+            .collect();
+
+        for chunk_hits in partials {
+            for (target, site) in chunk_hits {
+                if let Some(f) = pe.find_function(site) {
+                    result.entry(target).or_default().push(f.begin_rva);
+                }
+            }
+        }
+        for callers in result.values_mut() {
+            callers.sort_unstable();
+            callers.dedup();
+        }
+        result
+    }
+
+    struct SyntheticPeFixture {
+        _file: tempfile::NamedTempFile,
+        path: std::path::PathBuf,
+        rdata_targets: Vec<u32>,
+        data_target: u32,
+        func_rvas: Vec<u32>,
+    }
+
+    fn build_synthetic_pe_fixture() -> SyntheticPeFixture {
+        // Multi-chunk .text (> 4 MiB) to exercise parallel chunked Rayon indexing.
+        let text_raw_off: u32 = 0x1000;
+        let text_size: u32 = 4 * 1024 * 1024 + 0x4000;
+        let text_va: u32 = 0x1000;
+
+        let rdata_raw_off: u32 = text_raw_off + text_size;
+        let rdata_size: u32 = 0x4000;
+        let rdata_va: u32 = text_va + text_size;
+
+        let data_raw_off: u32 = rdata_raw_off + rdata_size;
+        let data_size: u32 = 0x1000;
+        let data_va: u32 = rdata_va + rdata_size;
+
+        let pdata_raw_off: u32 = data_raw_off + data_size;
+        let pdata_raw_size: u32 = 0x1000;
+        let pdata_vsize: u32 = 6 * 12;
+        let pdata_va: u32 = data_va + data_size;
+
+        let size_of_image = pdata_va + pdata_raw_size;
+        let mut buf = vec![0u8; (pdata_raw_off + pdata_raw_size) as usize];
+
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        let e_lfanew: usize = 0x80;
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+        let coff = e_lfanew + 4;
+        buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[coff + 2..coff + 4].copy_from_slice(&4u16.to_le_bytes());
+        let opt_size: u16 = 0xF0;
+        buf[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[opt + 16..opt + 20].copy_from_slice(&text_va.to_le_bytes());
+        buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let sections: [(&[u8; 8], u32, u32, u32, u32, u32); 4] = [
+            (b".text\0\0\0", text_size, text_va, text_size, text_raw_off, 0x6000_0020),
+            (b".rdata\0\0", rdata_size, rdata_va, rdata_size, rdata_raw_off, 0x4000_0040),
+            (b".data\0\0\0", data_size, data_va, data_size, data_raw_off, 0xC000_0040),
+            (b".pdata\0\0", pdata_vsize, pdata_va, pdata_raw_size, pdata_raw_off, 0x4000_0040),
+        ];
+        let sec_table = opt + opt_size as usize;
+        for (i, &(name, vsize, va, rsize, roff, chars)) in sections.iter().enumerate() {
+            let off = sec_table + i * 40;
+            buf[off..off + 8].copy_from_slice(name);
+            buf[off + 8..off + 12].copy_from_slice(&vsize.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&va.to_le_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&rsize.to_le_bytes());
+            buf[off + 20..off + 24].copy_from_slice(&roff.to_le_bytes());
+            buf[off + 36..off + 40].copy_from_slice(&chars.to_le_bytes());
+        }
+
+        // Write anchor strings into .rdata (repeated twice to exercise flat_map paths).
+        let anchors: &[&[u8]] = &[
+            b"call isn't bound to an account window; using the first account",
+            b"sharing-popout-switch",
+            b"mark-folder-read",
+            b"user-volume",
+            b"Image failed to load.",
+            b"struct GuildRecord with ",
+        ];
+        let mut rdata_cursor = 0x100usize;
+        let mut rdata_targets = Vec::new();
+        for &anchor in anchors {
+            for _ in 0..2 {
+                let raw = rdata_raw_off as usize + rdata_cursor;
+                buf[raw..raw + anchor.len()].copy_from_slice(anchor);
+                rdata_targets.push(rdata_va + rdata_cursor as u32);
+                rdata_cursor = (rdata_cursor + anchor.len() + 16) & !15;
+            }
+        }
+        let data_target = data_va + 0x40;
+
+        // Place functions in both chunk 0 and chunk 1.
+        let func_offsets: [u32; 6] = [
+            0x0000_0100,
+            0x0000_0300,
+            0x0000_0500,
+            0x003F_FE00, // near end of chunk 0
+            0x0040_0100, // in chunk 1
+            0x0040_0300, // in chunk 1
+        ];
+        let func_len: u32 = 0x100;
+        let func_rvas: Vec<u32> = func_offsets.iter().map(|&off| text_va + off).collect();
+
+        for (i, &f_va) in func_rvas.iter().enumerate() {
+            let pd_off = pdata_raw_off as usize + i * 12;
+            buf[pd_off..pd_off + 4].copy_from_slice(&f_va.to_le_bytes());
+            buf[pd_off + 4..pd_off + 8].copy_from_slice(&(f_va + func_len).to_le_bytes());
+            buf[pd_off + 8..pd_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        }
+
+        let emit_lea = |buf: &mut [u8], f_off: u32, cur: u32, rex: u8, reg: u8, target: u32| {
+            let site_rva = text_va + f_off + cur;
+            let raw = (text_raw_off + f_off + cur) as usize;
+            let disp = target.wrapping_sub(site_rva + 7) as i32;
+            buf[raw] = rex;
+            buf[raw + 1] = 0x8D;
+            buf[raw + 2] = 0x05 | ((reg & 7) << 3);
+            buf[raw + 3..raw + 7].copy_from_slice(&disp.to_le_bytes());
+        };
+        let emit_call = |buf: &mut [u8], f_off: u32, cur: u32, target: u32| {
+            let site_rva = text_va + f_off + cur;
+            let raw = (text_raw_off + f_off + cur) as usize;
+            let disp = target.wrapping_sub(site_rva + 5) as i32;
+            buf[raw] = 0xE8;
+            buf[raw + 1..raw + 5].copy_from_slice(&disp.to_le_bytes());
+        };
+
+        // Emit valid LEAs (0x48 and 0x4C) to .rdata, .data, .text, plus an out-of-section decoy.
+        emit_lea(&mut buf, func_offsets[0], 0x10, 0x48, 0, rdata_targets[0]);
+        emit_lea(&mut buf, func_offsets[0], 0x20, 0x4C, 2, rdata_targets[1]);
+        emit_lea(&mut buf, func_offsets[1], 0x10, 0x48, 1, rdata_targets[0]);
+        emit_lea(&mut buf, func_offsets[2], 0x10, 0x4C, 3, data_target);
+        emit_lea(&mut buf, func_offsets[3], 0x10, 0x48, 0, func_rvas[0]);
+        emit_lea(&mut buf, func_offsets[4], 0x10, 0x4C, 4, rdata_targets[0]);
+        emit_lea(&mut buf, func_offsets[4], 0x20, 0x48, 5, rdata_targets[2]);
+        emit_lea(&mut buf, func_offsets[5], 0x10, 0x48, 0, 0x7FFF_0000); // out-of-section decoy
+
+        // Emit direct CALLs (including duplicate calls from same caller & cross-chunk calls).
+        emit_call(&mut buf, func_offsets[0], 0x40, func_rvas[1]);
+        emit_call(&mut buf, func_offsets[0], 0x50, func_rvas[1]); // duplicate caller
+        emit_call(&mut buf, func_offsets[2], 0x40, func_rvas[1]);
+        emit_call(&mut buf, func_offsets[3], 0x40, func_rvas[4]);
+        emit_call(&mut buf, func_offsets[4], 0x40, func_rvas[1]);
+        emit_call(&mut buf, func_offsets[5], 0x40, func_rvas[4]);
+        emit_call(&mut buf, func_offsets[5], 0x50, 0x7FFF_1234); // out-of-section decoy
+        // Call from an address outside any .pdata function to verify lazy .pdata filtering.
+        emit_call(&mut buf, 0x0000_0900, 0x10, func_rvas[1]);
+
+        let file = tempfile::NamedTempFile::new().expect("create temp PE");
+        fs::write(file.path(), &buf).expect("write temp PE");
+        let path = file.path().to_path_buf();
+        SyntheticPeFixture {
+            _file: file,
+            path,
+            rdata_targets,
+            data_target,
+            func_rvas,
+        }
+    }
+
+    #[test]
+    fn text_xref_index_matches_legacy_linear_scanners() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap();
+        let fixture = build_synthetic_pe_fixture();
+        let pe = PeImage::open_readonly(&fixture.path).expect("open synthetic PE");
+
+        let target_rdata: FxHashMap<u32, Vec<u16>> = FxHashMap::default();
+        let bloom = [0u64; BLOOM_WORDS];
+        let (_xrefs, xref_index) = harvest_text_xrefs(&pe, &target_rdata, &bloom);
+
+        // Single-target LEA equivalence (.rdata, .data, .text, and miss).
+        let single_targets = [
+            fixture.rdata_targets[0],
+            fixture.rdata_targets[1],
+            fixture.rdata_targets[2],
+            fixture.data_target,
+            fixture.func_rvas[0],
+            fixture.rdata_targets[5], // unreferenced
+        ];
+        for target in single_targets {
+            let expected: Vec<u32> = legacy_lea_sites(&pe, |t| t == target)
+                .into_iter()
+                .map(|(site, _)| site)
+                .collect();
+            let actual = rdata_lea_sites(&xref_index, target);
+            assert_eq!(actual, expected, "LEA mismatch for target {target:#x}");
+        }
+
+        // Multi-target LEA equivalence (including duplicate target inputs).
+        let multi_targets = [
+            fixture.rdata_targets[0],
+            fixture.rdata_targets[2],
+            fixture.data_target,
+            fixture.func_rvas[0],
+            fixture.rdata_targets[0],
+        ];
+        let multi_set: FxHashSet<u32> = multi_targets.iter().copied().collect();
+        let expected_multi = legacy_lea_sites(&pe, |t| multi_set.contains(&t));
+        let actual_multi = lea_sites(&xref_index, multi_targets);
+        assert_eq!(actual_multi, expected_multi);
+        assert!(!actual_multi.is_empty());
+
+        // Direct caller batch equivalence (including duplicates, non-.pdata sites, and misses).
+        let call_targets = [
+            fixture.func_rvas[1],
+            fixture.func_rvas[4],
+            fixture.func_rvas[5], // uncalled
+            fixture.func_rvas[1], // duplicate target
+        ];
+        let expected_callers = legacy_find_direct_callers_batch(&pe, &call_targets);
+        let actual_callers = find_direct_callers_batch(&pe, &xref_index, &call_targets);
+        assert_eq!(actual_callers, expected_callers);
+        assert_eq!(
+            actual_callers.get(&fixture.func_rvas[1]).map(Vec::as_slice),
+            Some(&[fixture.func_rvas[0], fixture.func_rvas[2], fixture.func_rvas[4]][..]),
+        );
+        assert_eq!(
+            actual_callers.get(&fixture.func_rvas[4]).map(Vec::as_slice),
+            Some(&[fixture.func_rvas[3], fixture.func_rvas[5]][..]),
+        );
+        assert!(!actual_callers.contains_key(&fixture.func_rvas[5]));
+    }
+
+    #[test]
+    fn resolve_binary_with_report_runs_single_text_xref_pass() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap();
+        let fixture = build_synthetic_pe_fixture();
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache_dir.path().join("locators.cache.json");
+
+        let before = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        let cold = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
+            .expect("cold resolve");
+        let after_cold = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        assert!(!cold.cache_hit);
+        assert_eq!(
+            after_cold - before,
+            1,
+            "resolve_binary_with_report must perform exactly 1 full-.text LEA/CALL pass in Stage 2 and 0 in Stages 3-4"
+        );
+
+        let warm = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
+            .expect("warm resolve");
+        let after_warm = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        assert!(warm.cache_hit);
+        assert_eq!(after_warm - after_cold, 0);
+        assert_eq!(warm.locators, cold.locators);
     }
 }

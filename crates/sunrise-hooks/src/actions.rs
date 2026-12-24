@@ -484,9 +484,12 @@ impl ProcessLaunchHook {
         ];
         for slot in unsafe { find_iat_slots_any_dll(module_base, &dlls, "CreateProcessW") } {
             let h = unsafe {
-                IatHook::install_slot(slot, hook_create_process_w as *const () as usize)?
+                IatHook::install_slot_with_publisher(
+                    slot,
+                    hook_create_process_w as *const () as usize,
+                    |orig| ORIG_CREATE_PROCESS_W.store(orig, Ordering::Release),
+                )?
             };
-            ORIG_CREATE_PROCESS_W.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         Ok(Self { hooks })
