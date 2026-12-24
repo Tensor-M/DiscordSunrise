@@ -307,6 +307,7 @@ fn run_entrypoint_bootstrap() {
         let native_fns = resolve_native_component_fns(host_base, &locators);
         let tier_a_fns = resolve_tier_a_component_fns(host_base, &locators);
         LivePhoenixHostOps::resolve(host_base, &locators)
+            .inspect_err(|error| tracing::warn!(%error, "cannot draw in this version of Discord"))
             .ok()
             .map(|ops| {
                 Arc::new(
@@ -318,6 +319,14 @@ fn run_entrypoint_bootstrap() {
     } else {
         None
     };
+    if host_ops.is_none() {
+        locators.disable_cap(
+            SunriseCaps::NATIVE_DIV_SPLICE
+                | SunriseCaps::SETTINGS_PAGE
+                | SunriseCaps::NODE_RENDER
+                | SunriseCaps::TITLE_BAR_UPDATE,
+        );
+    }
 
     let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
         .map(|v| v == "1")
@@ -568,7 +577,7 @@ fn boot_plugins_and_themes_background(
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
-        .cached_index()
+        .cached_index_arc()
         .map_or(0, |index| index.plugins.len());
 
     tracing::info!(

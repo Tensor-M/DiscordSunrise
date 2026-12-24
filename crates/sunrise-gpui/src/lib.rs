@@ -481,7 +481,7 @@ impl GpuiSubsystem {
                 let mut emit = |handler: HandlerId, ev: UiEvent| {
                     let _ = tx.send((handler, ev));
                 };
-                render_scissor_ui_batches_in_egui(ctx, &fallback_batches, &mut emit);
+                render_scissor_ui_batches_in_egui(ctx, &fallback_batches, &tokens, &mut emit);
                 let mut drawer = self.drawer.lock();
                 drawer_commands = drawer.show(ctx, &tokens);
                 let picker = self.picker.lock();

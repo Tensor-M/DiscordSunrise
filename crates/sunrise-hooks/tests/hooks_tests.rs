@@ -651,7 +651,13 @@ fn sandbox_shield_registry_and_known_folder_filters() {
         hkcu,
         r"Software\Microsoft\Windows\Windows Error Reporting\RuntimeExceptionHelperModules"
     ));
+    assert!(should_block_hkcu_registry(
+        hkcu,
+        r"Software\Microsoft\Windows\\Windows Error Reporting//RuntimeExceptionHelperModules"
+    ));
     assert!(should_block_hkcu_registry(hkcu, r"SOFTWARE\Classes\discord"));
+    assert!(should_block_hkcu_registry(hkcu, r"SOFTWARE\\Classes\discord"));
+    assert!(should_block_hkcu_registry(hkcu, r"SOFTWARE/\Classes\discord"));
     assert!(!should_block_hkcu_registry(hkcu, r"Software\DiscordSunrise\Settings"));
     assert!(!should_block_hkcu_registry(
         hklm,

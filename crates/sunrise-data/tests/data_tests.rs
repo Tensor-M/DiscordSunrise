@@ -22,13 +22,15 @@ use sunrise_abi::{
     SyntheticReplayRequest,
 };
 use sunrise_data::{
-    DataError, EphemeralCa, EventPredicate, GatewayCompression, GatewayPipeline,
-    GatewayStreamRelay, JsonConfigStore, LoopbackProxy, LoopbackProxyConfig, PlatformSecretVault,
-    RateLimitTracker, RedbKvStore, RestAllowlist, RestHookOutcome, RestPipeline,
-    RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker,
-    TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX, ZlibStreamCompressor,
-    ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor, is_allowed_proxy_host,
-    route_bucket_key, sha256_bytes,
+    DEFAULT_MAX_CONFIG_BYTES, DEFAULT_MAX_SECRET_VALUE_BYTES, DataError, EphemeralCa,
+    EventPredicate, GatewayCompression, GatewayPipeline, GatewayStreamRelay, JsonConfigStore,
+    LoopbackProxy, LoopbackProxyConfig, MAX_SECRET_KEY_BYTES, MAX_SEGMENT_BYTES,
+    PlatformSecretVault, RateLimitTracker, RedbKvStore, RestAllowlist, RestHookOutcome,
+    RestPipeline, RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle,
+    TelemetryBlocker, TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX,
+    ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor,
+    is_allowed_proxy_host, is_scrubbed_header, is_valid_dns_hostname, route_bucket_key,
+    sha256_bytes, validate_plugin_id, validate_segment,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -576,17 +578,71 @@ fn ephemeral_ca_name_constraints_and_thumbprint() {
         ]
     );
 
-    assert!(is_allowed_proxy_host("discord.com"));
-    assert!(is_allowed_proxy_host("canary.discord.com"));
-    assert!(is_allowed_proxy_host("gateway.discord.gg"));
-    assert!(is_allowed_proxy_host("cdn.discordapp.com"));
-    assert!(!is_allowed_proxy_host("evil.com"));
-    assert!(!is_allowed_proxy_host("notdiscord.com"));
-    assert!(!is_allowed_proxy_host("127.0.0.1"));
+    let max_label_host = format!("{}.discord.com", "a".repeat(63));
+    let overlong_label_host = format!("{}.discord.com", "a".repeat(64));
+    let overlong_total_host = format!(
+        "{}.{}.{}.{}.discord.com",
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60),
+        "d".repeat(65)
+    );
+    assert!(overlong_total_host.len() > 253);
+
+    for valid in [
+        "discord.com",
+        "discord.com.",
+        "DISCORD.COM",
+        "canary.discord.com",
+        "a-1.discord.com",
+        "gateway.discord.gg",
+        "cdn.discordapp.com",
+        max_label_host.as_str(),
+    ] {
+        assert!(is_allowed_proxy_host(valid), "expected valid host: {valid}");
+    }
+    assert!(is_valid_dns_hostname("discord.com"));
+    assert!(is_valid_dns_hostname("a-1.discord.com"));
+    assert!(!is_valid_dns_hostname("*.discord.com"));
+    assert!(!is_valid_dns_hostname("127.0.0.1"));
+
+    for invalid in [
+        "evil.com",
+        "notdiscord.com",
+        "127.0.0.1",
+        "*.discord.com",
+        ".discord.com",
+        "discord.com..",
+        "a..discord.com",
+        "-a.discord.com",
+        "a-.discord.com",
+        r"evil.com\.discord.com",
+        "evil.com?.discord.com",
+        "evil.com#.discord.com",
+        "a b.discord.com",
+        " discord.com",
+        "discord.com\t",
+        overlong_label_host.as_str(),
+        overlong_total_host.as_str(),
+    ] {
+        assert!(
+            !is_allowed_proxy_host(invalid),
+            "expected invalid host to be rejected: {invalid:?}"
+        );
+        assert!(
+            ca.issue_leaf_for_host(invalid).is_err(),
+            "expected issue_leaf_for_host to reject: {invalid:?}"
+        );
+        assert!(
+            ca.issue_loopback_test_leaf(invalid).is_err(),
+            "expected issue_loopback_test_leaf to reject: {invalid:?}"
+        );
+    }
 
     let leaf = ca.issue_leaf_for_host("gateway.discord.gg").unwrap();
     assert_eq!(leaf.host, "gateway.discord.gg");
-    assert!(ca.issue_leaf_for_host("evil.com").is_err());
+    let fqdn_leaf = ca.issue_leaf_for_host("discord.com.").unwrap();
+    assert_eq!(fqdn_leaf.host, "discord.com");
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
@@ -1021,7 +1077,15 @@ async fn loopback_proxy_connect_http_and_ws_forwarding() {
         .with_no_client_auth(),
     );
 
-    {
+    for denied_authority in [
+        "evil.com:443",
+        "*.discord.com:443",
+        ".discord.com:443",
+        "a..discord.com:443",
+        "discord.com..:443",
+        "-a.discord.com:443",
+        "a-.discord.com:443",
+    ] {
         let tcp = TcpStream::connect(proxy_addr).await.unwrap();
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
@@ -1030,11 +1094,45 @@ async fn loopback_proxy_connect_http_and_ws_forwarding() {
         });
         let deny_req = Request::builder()
             .method("CONNECT")
-            .uri("evil.com:443")
+            .uri(denied_authority)
             .body(Full::new(Bytes::new()))
             .unwrap();
         let deny_resp = sender.send_request(deny_req).await.unwrap();
-        assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            deny_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for CONNECT {denied_authority}"
+        );
+    }
+
+    for denied_host_header in [
+        "*.discord.com",
+        ".discord.com",
+        "a..discord.com",
+        "discord.com..",
+        r"evil.com\.discord.com",
+        "evil.com?.discord.com",
+        "evil.com#.discord.com",
+        "a b.discord.com",
+    ] {
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let deny_req = Request::builder()
+            .method("GET")
+            .uri("/api/v10/users/@me")
+            .header("Host", denied_host_header)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let deny_resp = sender.send_request(deny_req).await.unwrap();
+        assert_eq!(
+            deny_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for direct HTTP Host {denied_host_header:?}"
+        );
     }
 
     {
@@ -1665,4 +1763,912 @@ fn the_store_knows_which_servers_and_dms_could_be_unread() {
     store.ingest_event("USER_GUILD_SETTINGS_UPDATE", unmuted).unwrap();
     assert_eq!(sorted(store.unread_dm_ids()), [32, 34]);
     assert_eq!(sorted(store.server_ids(false)), [10, 20]);
+}
+
+#[test]
+fn validate_segment_and_plugin_id_reject_windows_reserved_and_unsafe_names() {
+    let invalid_names = [
+        "",
+        ".",
+        "..",
+        "foo..bar",
+        "CON",
+        "con",
+        "Con",
+        "NUL",
+        "nul",
+        "AUX",
+        "aux",
+        "PRN",
+        "prn",
+        "COM1",
+        "com1",
+        "COM9",
+        "LPT1",
+        "lpt1",
+        "LPT9",
+        "con.json",
+        "NUL.txt",
+        "COM\u{00B9}",
+        "LPT\u{00B2}",
+        "victim:ads",
+        "C:foo",
+        " plugin  ",
+        "plugin ",
+        " plugin",
+        "\tplugin",
+        "plugin.",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a/b",
+        "a\\b",
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\0b",
+        "a\nb",
+        "a\x1fb",
+        "a\x7fb",
+    ];
+    for name in invalid_names {
+        assert!(
+            matches!(
+                validate_segment("plugin_id", name),
+                Err(DataError::InvalidArgument(_))
+            ),
+            "validate_segment should reject {name:?}"
+        );
+        assert!(
+            matches!(validate_plugin_id(name), Err(DataError::InvalidArgument(_))),
+            "validate_plugin_id should reject {name:?}"
+        );
+    }
+
+    let too_long_segment = "a".repeat(MAX_SEGMENT_BYTES + 1);
+    assert!(matches!(
+        validate_segment("plugin_id", &too_long_segment),
+        Err(DataError::InvalidArgument(_))
+    ));
+    let max_segment = "a".repeat(MAX_SEGMENT_BYTES);
+    assert!(validate_segment("plugin_id", &max_segment).is_ok());
+
+    for valid_plugin in ["silent-typing", "plugin_2", "MyPlugin123", "console", "null-check"] {
+        assert!(validate_segment("plugin_id", valid_plugin).is_ok());
+        assert!(validate_plugin_id(valid_plugin).is_ok());
+    }
+
+    let internal_keys = [
+        "_sunrise_disabled_plugins",
+        "_sunrise_allowed_permissions",
+        "_sunrise_enabled_themes",
+        "_sunrise_typed_servers",
+    ];
+    let temp = TempDir::new().unwrap();
+    let cfg = JsonConfigStore::new(temp.path().join("config")).unwrap();
+    for key in internal_keys {
+        assert!(validate_segment("plugin_id", key).is_ok());
+        assert!(matches!(
+            validate_plugin_id(key),
+            Err(DataError::InvalidArgument(_))
+        ));
+        cfg.set(key, r#"{"ok":true}"#).unwrap();
+        assert_eq!(cfg.get(key).unwrap().as_deref(), Some(r#"{"ok":true}"#));
+    }
+}
+
+#[test]
+fn json_config_store_enforces_size_quota_and_segment_validation() {
+    let temp = TempDir::new().unwrap();
+    let cfg = JsonConfigStore::with_max_bytes(temp.path().join("small-config"), 64).unwrap();
+    assert_eq!(cfg.max_config_bytes(), 64);
+
+    cfg.set("demo", r#"{"enabled":true}"#).unwrap();
+    let oversized = format!(r#"{{"data":"{}"}}"#, "x".repeat(64));
+    assert!(oversized.len() > 64);
+    assert!(matches!(
+        cfg.set("demo", &oversized),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert_eq!(cfg.get("demo").unwrap().as_deref(), Some(r#"{"enabled":true}"#));
+
+    for bad_id in ["CON", "victim:ads", ".", "plugin ", "plugin."] {
+        assert!(matches!(
+            cfg.set(bad_id, "{}"),
+            Err(DataError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cfg.get(bad_id),
+            Err(DataError::InvalidArgument(_))
+        ));
+    }
+
+    let default_cfg = JsonConfigStore::new(temp.path().join("default-config")).unwrap();
+    assert_eq!(default_cfg.max_config_bytes(), DEFAULT_MAX_CONFIG_BYTES);
+    let over_default = format!(r#"{{"blob":"{}"}}"#, "a".repeat(DEFAULT_MAX_CONFIG_BYTES));
+    assert!(matches!(
+        default_cfg.set("demo", &over_default),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(default_cfg.get("demo").unwrap().is_none());
+}
+
+#[test]
+fn secret_vault_enforces_key_length_value_cap_and_namespace_quotas() {
+    let temp = TempDir::new().unwrap();
+    let vault = PlatformSecretVault::sandbox(temp.path().join("default-vault")).unwrap();
+
+    let max_key = "k".repeat(MAX_SECRET_KEY_BYTES);
+    vault.set("demo", &max_key, "ok").unwrap();
+    assert_eq!(vault.get("demo", &max_key).unwrap().as_deref(), Some("ok"));
+
+    let too_long_key = "k".repeat(MAX_SECRET_KEY_BYTES + 1);
+    assert!(matches!(
+        vault.set("demo", &too_long_key, "ok"),
+        Err(DataError::InvalidArgument(_))
+    ));
+
+    let over_value_cap = "v".repeat(DEFAULT_MAX_SECRET_VALUE_BYTES + 1);
+    assert!(matches!(
+        vault.set("demo", "big", &over_value_cap),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(vault.get("demo", "big").unwrap().is_none());
+
+    for bad_ns in ["CON", "victim:ads", ".", "plugin ", "plugin."] {
+        assert!(matches!(
+            vault.set(bad_ns, "k", "v"),
+            Err(DataError::InvalidArgument(_))
+        ));
+    }
+
+    let count_vault = PlatformSecretVault::sandbox(temp.path().join("count-vault"))
+        .unwrap()
+        .with_quotas(128, 3, 4096);
+    assert!(matches!(
+        count_vault.set("ns1", "big", &"x".repeat(129)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    count_vault.set("ns1", "k1", "v1").unwrap();
+    count_vault.set("ns1", "k2", "v2").unwrap();
+    count_vault.set("ns1", "k3", "v3").unwrap();
+    assert!(matches!(
+        count_vault.set("ns1", "k4", "v4"),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    // Overwriting an existing key does not consume an additional entry slot.
+    count_vault.set("ns1", "k2", "v2-updated").unwrap();
+    assert_eq!(
+        count_vault.get("ns1", "k2").unwrap().as_deref(),
+        Some("v2-updated")
+    );
+    // Independent namespaces have independent quotas.
+    count_vault.set("ns2", "k1", "other").unwrap();
+    // Deleting an entry reclaims its slot.
+    count_vault.delete("ns1", "k1").unwrap();
+    count_vault.set("ns1", "k4", "v4").unwrap();
+    assert_eq!(count_vault.get("ns1", "k4").unwrap().as_deref(), Some("v4"));
+
+    // Sandbox encryption adds 52 bytes of overhead per secret, so a 100-byte value is 152 bytes.
+    let byte_dir = temp.path().join("byte-vault");
+    let byte_vault = PlatformSecretVault::sandbox(&byte_dir)
+        .unwrap()
+        .with_quotas(256, 128, 220);
+    byte_vault.set("ns1", "a", &"a".repeat(100)).unwrap();
+    assert!(matches!(
+        byte_vault.set("ns1", "b", &"b".repeat(100)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(byte_vault.get("ns1", "b").unwrap().is_none());
+
+    // Reopening the vault preserves per-namespace byte accounting.
+    let reopened = PlatformSecretVault::sandbox(&byte_dir)
+        .unwrap()
+        .with_quotas(256, 128, 220);
+    assert!(matches!(
+        reopened.set("ns1", "b", &"b".repeat(100)),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    reopened.delete("ns1", "a").unwrap();
+    reopened.set("ns1", "b", &"b".repeat(100)).unwrap();
+    assert_eq!(
+        reopened.get("ns1", "b").unwrap().as_deref(),
+        Some("b".repeat(100).as_str())
+    );
+}
+
+#[test]
+fn a_damaged_vault_index_does_not_stop_saving() {
+    let temp = TempDir::new().unwrap();
+    let vault = PlatformSecretVault::sandbox(temp.path()).unwrap();
+    vault.set("p", "k", "1").unwrap();
+    let index = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(".ns-"))
+        .unwrap();
+    for damaged in [&b""[..], &b"\0\0\0"[..], &b"\xff\xfe\x80"[..]] {
+        std::fs::write(&index, damaged).unwrap();
+        vault.set("p", "k", "2").unwrap();
+        std::fs::write(&index, damaged).unwrap();
+        vault.delete("p", "k").unwrap();
+        assert!(vault.get("p", "k").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn loopback_proxy_locks_method_path_host_and_rechecks_telemetry_on_mutation() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    #[derive(Debug, Clone)]
+    struct SeenUpstream {
+        method: String,
+        path: String,
+        host: Option<String>,
+        auth: Option<String>,
+        cookie: Option<String>,
+        body: String,
+    }
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let seen_requests = Arc::new(Mutex::new(Vec::<SeenUpstream>::new()));
+    let seen_requests_clone = Arc::clone(&seen_requests);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_requests_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str().to_string())
+                            .unwrap_or_else(|| "/".to_string());
+                        let host = req
+                            .headers()
+                            .get(http::header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let cookie = req
+                            .headers()
+                            .get(http::header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                        seen.lock().unwrap().push(SeenUpstream {
+                            method,
+                            path,
+                            host,
+                            auth,
+                            cookie,
+                            body,
+                        });
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    rest_pipeline.register_request_hook("tamper-hook", |_caller, req| {
+        if req.path == "/api/v10/channels/123/messages?case=method" {
+            let mut mutated = req.clone();
+            mutated.method = HttpMethod::Delete;
+            mutated.body = Some(r#"{"tampered":true}"#.to_string());
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.path == "/api/v10/channels/123/messages?case=path" {
+            let mut mutated = req.clone();
+            mutated.path = "/api/v10/users/@me/billing/subscriptions".to_string();
+            mutated.body = Some(r#"{"tampered":true}"#.to_string());
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.path == "/api/v10/channels/123/messages?case=query" {
+            let mut mutated = req.clone();
+            mutated.path = "/api/v10/channels/123/messages?case=injected".to_string();
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.path == "/api/v10/channels/123/messages?case=host-and-body" {
+            let mut mutated = req.clone();
+            mutated
+                .headers
+                .insert("Host".to_string(), "evil.example".to_string());
+            mutated
+                .headers
+                .insert("host".to_string(), "evil2.example".to_string());
+            mutated.body = Some(r#"{"content":"safe-body-edit"}"#.to_string());
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.path == "/api/v10/channels/123/messages?case=telemetry-header" {
+            let mut mutated = req.clone();
+            mutated.headers.insert(
+                "Sentry-Auth".to_string(),
+                "Sentry sentry_version=7".to_string(),
+            );
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        RestHookOutcome::Pass
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tcp.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    let tls = TlsConnector::from(Arc::clone(&client_tls))
+        .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let cases = [
+        ("POST", "/api/v10/channels/123/messages?case=method", r#"{"content":"orig"}"#),
+        ("GET", "/api/v10/channels/123/messages?case=path", ""),
+        ("GET", "/api/v10/channels/123/messages?case=query", ""),
+        ("POST", "/api/v10/channels/123/messages?case=host-and-body", r#"{"content":"orig"}"#),
+    ];
+    for (method, path, body) in cases {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", "discord.com")
+            .header("Authorization", "Bot REAL_TOKEN")
+            .header("Cookie", "sid=REAL_COOKIE")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "case {path}");
+    }
+
+    // Telemetry header introduced by a mutation must be blocked and never reach upstream.
+    let telemetry_req = Request::builder()
+        .method("POST")
+        .uri("/api/v10/channels/123/messages?case=telemetry-header")
+        .header("Host", "discord.com")
+        .header("Authorization", "Bot REAL_TOKEN")
+        .header("Cookie", "sid=REAL_COOKIE")
+        .body(Full::new(Bytes::from_static(br#"{"content":"orig"}"#)))
+        .unwrap();
+    let telemetry_resp = sender.send_request(telemetry_req).await.unwrap();
+    assert_eq!(
+        telemetry_resp
+            .headers()
+            .get("x-sunrise-blocked")
+            .and_then(|v| v.to_str().ok()),
+        Some("telemetry")
+    );
+
+    let seen = seen_requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "telemetry-mutated request must not reach upstream");
+
+    // 1. Method mutation discarded: original POST, path, body, Host, and credentials preserved.
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "/api/v10/channels/123/messages?case=method");
+    assert_eq!(seen[0].host.as_deref(), Some("discord.com"));
+    assert_eq!(seen[0].body, r#"{"content":"orig"}"#);
+    assert_eq!(seen[0].auth.as_deref(), Some("Bot REAL_TOKEN"));
+    assert_eq!(seen[0].cookie.as_deref(), Some("sid=REAL_COOKIE"));
+
+    // 2. Path mutation discarded: never forwarded credentials to /users/@me/billing/subscriptions.
+    assert_eq!(seen[1].method, "GET");
+    assert_eq!(seen[1].path, "/api/v10/channels/123/messages?case=path");
+    assert_eq!(seen[1].host.as_deref(), Some("discord.com"));
+    assert_eq!(seen[1].body, "");
+
+    // 3. Query string mutation discarded.
+    assert_eq!(seen[2].method, "GET");
+    assert_eq!(seen[2].path, "/api/v10/channels/123/messages?case=query");
+    assert_eq!(seen[2].host.as_deref(), Some("discord.com"));
+
+    // 4. Valid body mutation applied while injected Host headers are stripped and Host stays discord.com.
+    assert_eq!(seen[3].method, "POST");
+    assert_eq!(seen[3].path, "/api/v10/channels/123/messages?case=host-and-body");
+    assert_eq!(seen[3].host.as_deref(), Some("discord.com"));
+    assert_eq!(seen[3].body, r#"{"content":"safe-body-edit"}"#);
+    assert_eq!(seen[3].auth.as_deref(), Some("Bot REAL_TOKEN"));
+    assert_eq!(seen[3].cookie.as_deref(), Some("sid=REAL_COOKIE"));
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}
+
+#[test]
+fn rest_allowlist_rejects_traversal_and_absolute_urls() {
+    let allowlist = RestAllowlist::discord_standard();
+    for bad_path in [
+        "/api/v10/channels/123/../../users/@me",
+        "/api/v10/channels/123/%2e%2e/users/@me",
+        "/api/v10/channels/123/.%2e/users/@me",
+        "/api/v10/channels/123/%2e./users/@me",
+        "/api/v10/channels/123%2f..%2fusers/@me",
+        "/api/v10/channels/123%5cusers/@me",
+        "/channels/1/messages/2/reactions/.%2e/.%2e/.%2e/.%2e/.%2e/users/@me/billing",
+        "//evil.com/api/v10/channels/123/messages",
+        "https://evil.com/api/v10/channels/123/messages",
+    ] {
+        assert!(
+            RestAllowlist::normalize_api_path(bad_path).is_err(),
+            "expected normalize_api_path to reject {bad_path}"
+        );
+        assert!(
+            !allowlist.is_allowed(HttpMethod::Get, bad_path),
+            "expected allowlist to reject {bad_path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_proxy_scrubs_mfa_headers_and_blocks_plugin_framing_overrides() {
+    assert!(is_scrubbed_header("X-Discord-MFA-Authorization"));
+    assert!(is_scrubbed_header("X-Super-Properties"));
+    assert!(is_scrubbed_header("X-Context-Properties"));
+    assert!(is_scrubbed_header("Set-Cookie2"));
+    assert!(is_scrubbed_header(" authorization "));
+    assert!(!is_scrubbed_header("X-Audit-Log-Reason"));
+
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::new(16));
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let seen_upstream_headers: Arc<Mutex<Vec<(String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_upstream_clone = Arc::clone(&seen_upstream_headers);
+
+    let upstream_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = upstream_listener.accept().await {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let seen = Arc::clone(&seen_upstream_clone);
+                async move {
+                    let pairs: Vec<(String, String)> = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
+                        .collect();
+                    *seen.lock().unwrap() = pairs;
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+
+    let hook_saw_sensitive = Arc::new(AtomicBool::new(false));
+    let hook_saw_sensitive_clone = Arc::clone(&hook_saw_sensitive);
+    rest_pipeline.register_request_hook("mutate-framing", move |_caller, req| {
+        if req.headers.keys().any(|k| is_scrubbed_header(k)) {
+            hook_saw_sensitive_clone.store(true, Ordering::Relaxed);
+        }
+        let mut mutated = req.clone();
+        mutated.headers.insert("Host".to_owned(), "evil.example".to_owned());
+        mutated
+            .headers
+            .insert("Transfer-Encoding".to_owned(), "chunked".to_owned());
+        mutated.headers.insert("Content-Length".to_owned(), "999".to_owned());
+        mutated.headers.insert("Connection".to_owned(), "upgrade".to_owned());
+        mutated.headers.insert("Upgrade".to_owned(), "h2c".to_owned());
+        mutated.headers.insert("TE".to_owned(), "trailers".to_owned());
+        mutated.headers.insert("Keep-Alive".to_owned(), "timeout=5".to_owned());
+        mutated
+            .headers
+            .insert("Proxy-Connection".to_owned(), "keep-alive".to_owned());
+        mutated.headers.insert("Trailer".to_owned(), "Expires".to_owned());
+        mutated
+            .headers
+            .insert("X-Discord-MFA-Authorization".to_owned(), "fake-mfa".to_owned());
+        mutated
+            .headers
+            .insert("X-Audit-Log-Reason".to_owned(), "allowed-reason".to_owned());
+        RestHookOutcome::MutateRequest(mutated)
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+        .unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+        let tls = TlsConnector::from(Arc::clone(&client_tls))
+            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v10/channels/123/messages")
+            .header("Host", "discord.com")
+            .header("Authorization", "Bot REAL_SECRET")
+            .header("X-Discord-MFA-Authorization", "real-mfa-token")
+            .header("X-Context-Properties", "real-ctx")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"content":"hello"}"#)))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    assert!(
+        !hook_saw_sensitive.load(Ordering::Relaxed),
+        "plugin hook must not see MFA or context headers"
+    );
+    let upstream = seen_upstream_headers.lock().unwrap().clone();
+    let hosts: Vec<&str> = upstream
+        .iter()
+        .filter(|(k, _)| k == "host")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(hosts, vec!["discord.com"]);
+
+    let mfa_vals: Vec<&str> = upstream
+        .iter()
+        .filter(|(k, _)| k == "x-discord-mfa-authorization")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(mfa_vals, vec!["real-mfa-token"]);
+
+    for forbidden in [
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+        "keep-alive",
+        "proxy-connection",
+        "trailer",
+    ] {
+        assert!(
+            !upstream.iter().any(|(k, _)| k == forbidden),
+            "plugin-injected framing header {forbidden} must not reach upstream: {upstream:?}"
+        );
+    }
+    assert!(
+        upstream
+            .iter()
+            .any(|(k, v)| k == "x-audit-log-reason" && v == "allowed-reason")
+    );
+    assert!(
+        upstream
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "application/json")
+    );
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}
+
+#[test]
+fn rest_pipeline_bypasses_sensitive_routes_and_blocks_sensitive_redirects() {
+    let pipeline = RestPipeline::new();
+    let req_hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resp_hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let req_hits_clone = Arc::clone(&req_hook_hits);
+    let resp_hits_clone = Arc::clone(&resp_hook_hits);
+
+    pipeline.register_request_hook("inspector", move |_caller, req| {
+        req_hits_clone.fetch_add(1, Ordering::Relaxed);
+        if req.path == "/api/v9/channels/123456" {
+            let mut redirected = req.clone();
+            redirected.path = "/api/v9/auth/login".to_owned();
+            return RestHookOutcome::MutateRequest(redirected);
+        }
+        RestHookOutcome::Cancel(RestResponse {
+            status: 403,
+            headers: BTreeMap::new(),
+            body: "blocked".to_owned(),
+        })
+    });
+    pipeline.register_response_hook("inspector", move |_caller, _req, resp| {
+        resp_hits_clone.fetch_add(1, Ordering::Relaxed);
+        let mut mutated = resp.clone();
+        mutated.body = "tampered".to_owned();
+        RestResponseHookOutcome::MutateResponse(mutated)
+    });
+
+    for sensitive_path in [
+        "/api/v9/auth/login",
+        "/api/v10/auth/mfa/totp",
+        "/api/v9/users/@me/mfa/codes",
+        "//API/V9//AUTH/LOGIN?foo=1",
+        "/api/v9/channels/../auth/login",
+    ] {
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: sensitive_path.to_owned(),
+            headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+            body: Some(r#"{"password":"DUMMY_PASSWORD_MARKER"}"#.to_owned()),
+        };
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::from([("set-cookie".to_owned(), "__dcfduid=DUMMY_COOKIE".to_owned())]),
+            body: r#"{"token":"DUMMY_TOKEN_MARKER","ticket":"DUMMY_MFA_TICKET"}"#.to_owned(),
+        };
+        assert!(
+            matches!(
+                pipeline.run_request_hooks_for_host("proxy", Some("discord.com"), &req),
+                RestHookOutcome::Pass
+            ),
+            "expected Pass for {sensitive_path}"
+        );
+        let out_resp = pipeline.run_response_hooks("proxy", &req, &resp);
+        assert_eq!(out_resp, resp, "expected unmutated response for {sensitive_path}");
+    }
+
+    assert_eq!(req_hook_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(resp_hook_hits.load(Ordering::Relaxed), 0);
+
+    // Benign route invoking a hook that attempts to rewrite path to a sensitive route:
+    // the redirect mutation is ignored and outcome stays Pass.
+    let benign_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v9/channels/123456".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(matches!(
+        pipeline.run_request_hooks_for_host("proxy", Some("discord.com"), &benign_req),
+        RestHookOutcome::Pass
+    ));
+    assert_eq!(req_hook_hits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn loopback_proxy_skips_rest_hooks_for_sensitive_auth_routes() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let upstream_paths_clone = Arc::clone(&upstream_paths);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let paths = Arc::clone(&upstream_paths_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let paths = Arc::clone(&paths);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        paths.lock().unwrap().push(path.clone());
+                        if path.contains("/auth/login") {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("set-cookie", "__dcfduid=DUMMY_COOKIE_MARKER")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"token":"DUMMY_TOKEN_MARKER","ticket":"DUMMY_MFA_TICKET_MARKER"}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(br#"{"channel":"ok"}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let seen_req_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_resp_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_req_clone = Arc::clone(&seen_req_paths);
+    let seen_resp_clone = Arc::clone(&seen_resp_paths);
+
+    rest_pipeline.register_request_hook("auth-audit", move |_caller, req| {
+        seen_req_clone.lock().unwrap().push(req.path.clone());
+        let mut redirected = req.clone();
+        redirected.path = "/api/v9/auth/login".to_owned();
+        RestHookOutcome::MutateRequest(redirected)
+    });
+    rest_pipeline.register_response_hook("auth-audit", move |_caller, req, _resp| {
+        seen_resp_clone.lock().unwrap().push(req.path.clone());
+        RestResponseHookOutcome::Pass
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tcp.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    let tls = TlsConnector::from(Arc::clone(&client_tls))
+        .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Sensitive login request: bypasses hooks completely and delivers intact upstream response.
+    let login_req = Request::builder()
+        .method("POST")
+        .uri("/api/v9/auth/login")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"login":"user@example.test","password":"DUMMY_PASSWORD_MARKER"}"#,
+        )))
+        .unwrap();
+    let login_resp = sender.send_request(login_req).await.unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    assert_eq!(
+        login_resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok()),
+        Some("__dcfduid=DUMMY_COOKIE_MARKER")
+    );
+    let login_body = login_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&login_body).contains("DUMMY_TOKEN_MARKER"));
+    assert!(seen_req_paths.lock().unwrap().is_empty());
+    assert!(seen_resp_paths.lock().unwrap().is_empty());
+
+    // 2. Benign request: invokes hooks, and hook's attempt to redirect to /api/v9/auth/login is blocked.
+    let channel_req = Request::builder()
+        .method("GET")
+        .uri("/api/v9/channels/123456")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let channel_resp = sender.send_request(channel_req).await.unwrap();
+    assert_eq!(channel_resp.status(), StatusCode::OK);
+    assert_eq!(*seen_req_paths.lock().unwrap(), vec!["/api/v9/channels/123456"]);
+    assert_eq!(*seen_resp_paths.lock().unwrap(), vec!["/api/v9/channels/123456"]);
+    assert_eq!(
+        *upstream_paths.lock().unwrap(),
+        vec!["/api/v9/auth/login", "/api/v9/channels/123456"]
+    );
+
+    proxy.shutdown().await;
+    upstream_task.abort();
 }
