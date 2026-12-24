@@ -5,7 +5,8 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use sunrise_abi::{
     BindTarget, HttpMethod, PluginManifest, PluginPermission, RestRequest, UiNode, UiOp,
-    is_forbidden_plugin_header, is_sensitive_header,
+    is_forbidden_plugin_header,
+    is_sensitive_header,
 };
 
 use crate::error::RuntimeError;

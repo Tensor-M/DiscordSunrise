@@ -122,6 +122,7 @@ static COMMIT_CALLBACK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(
 static COMMIT_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
 static CREATE_TARGET_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
 static SET_ROOT_VTABLE_ORIGS: OnceLock<Mutex<FxHashMap<usize, usize>>> = OnceLock::new();
+static VTABLE_PATCH_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static IN_SET_ROOT: Cell<bool> = const { Cell::new(false) };
@@ -1061,8 +1062,10 @@ pub unsafe fn patch_com_vtable_slot_dedup(
         if map.contains_key(&vtable_key) {
             return true;
         }
+        let _patch_guard = VTABLE_PATCH_LOCK.lock();
         let slot_ptr = vtable.add(slot_index);
-        let current = *slot_ptr;
+        let slot_atomic = AtomicPtr::from_ptr(slot_ptr);
+        let current = slot_atomic.load(Ordering::Acquire);
         let current_addr = current as usize;
         if current == detour || is_own_thunk(current_addr) {
             return true;
@@ -1085,7 +1088,7 @@ pub unsafe fn patch_com_vtable_slot_dedup(
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        std::ptr::write_volatile(slot_ptr, detour);
+        slot_atomic.store(detour, Ordering::Release);
         let mut ignored = PAGE_PROTECTION_FLAGS(0);
         let _ = VirtualProtect(
             slot_ptr as *const c_void,
@@ -1502,4 +1505,137 @@ pub unsafe extern "system" fn sunrise_dxgi_create_swapchain_for_composition(
         return unsafe { orig(factory, device, &patched, restrict_to_output, out_swapchain) };
     }
     unsafe { orig(factory, device, desc, restrict_to_output, out_swapchain) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    #[test]
+    fn concurrent_vtable_slot_patching_across_separate_maps_is_serialized() {
+        const NUM_THREADS: usize = 8;
+        const VTABLES_PER_THREAD: usize = 16;
+        const SLOTS_PER_VTABLE: usize = 4;
+        const SLOT_INDEX: usize = 2;
+        const TOTAL_VTABLES: usize = NUM_THREADS * VTABLES_PER_THREAD;
+
+        let page_size = 4096usize;
+        assert!(
+            TOTAL_VTABLES * SLOTS_PER_VTABLE * std::mem::size_of::<*mut c_void>() <= page_size
+        );
+
+        let page = unsafe {
+            VirtualAlloc(
+                None,
+                page_size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!page.is_null(), "VirtualAlloc failed");
+
+        let vtable_slots = page as *mut *mut c_void;
+        for i in 0..TOTAL_VTABLES {
+            let orig_fn = (0x1000_0000usize + i * 0x10) as *mut c_void;
+            unsafe {
+                *vtable_slots.add(i * SLOTS_PER_VTABLE + SLOT_INDEX) = orig_fn;
+            }
+        }
+
+        let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+        unsafe {
+            VirtualProtect(page, page_size, PAGE_READONLY, &mut old_protect)
+                .expect("protect page PAGE_READONLY");
+        }
+
+        let barrier = Arc::new(Barrier::new(NUM_THREADS));
+        let maps: Vec<Arc<Mutex<FxHashMap<usize, usize>>>> = (0..NUM_THREADS)
+            .map(|_| Arc::new(Mutex::new(FxHashMap::default())))
+            .collect();
+        let orig_stores: Vec<Arc<AtomicPtr<c_void>>> = (0..NUM_THREADS)
+            .map(|_| Arc::new(AtomicPtr::new(std::ptr::null_mut())))
+            .collect();
+
+        let page_addr = page as usize;
+        let mut handles = Vec::with_capacity(NUM_THREADS);
+        for tid in 0..NUM_THREADS {
+            let barrier = barrier.clone();
+            let map = maps[tid].clone();
+            let orig_store = orig_stores[tid].clone();
+            handles.push(std::thread::spawn(move || {
+                let detour = (0x2000_0000usize + tid * 0x100) as *mut c_void;
+                let base_slots = page_addr as *mut *mut c_void;
+                barrier.wait();
+                for local_idx in 0..VTABLES_PER_THREAD {
+                    let global_idx = tid * VTABLES_PER_THREAD + local_idx;
+                    let mut vtable_ptr = unsafe { base_slots.add(global_idx * SLOTS_PER_VTABLE) };
+                    let fake_object = (&mut vtable_ptr as *mut *mut *mut c_void) as *mut c_void;
+                    let patched = unsafe {
+                        patch_com_vtable_slot_dedup(
+                            fake_object,
+                            SLOT_INDEX,
+                            detour,
+                            &orig_store,
+                            &map,
+                            |_| false,
+                        )
+                    };
+                    assert!(patched, "patch_com_vtable_slot_dedup failed for {global_idx}");
+
+                    // Re-patching the same vtable must be idempotent and preserve the original.
+                    let repatched = unsafe {
+                        patch_com_vtable_slot_dedup(
+                            fake_object,
+                            SLOT_INDEX,
+                            detour,
+                            &orig_store,
+                            &map,
+                            |_| false,
+                        )
+                    };
+                    assert!(repatched);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        for tid in 0..NUM_THREADS {
+            let expected_detour = (0x2000_0000usize + tid * 0x100) as *mut c_void;
+            let map = maps[tid].lock();
+            assert_eq!(map.len(), VTABLES_PER_THREAD);
+            assert!(!orig_stores[tid].load(Ordering::Acquire).is_null());
+
+            for local_idx in 0..VTABLES_PER_THREAD {
+                let global_idx = tid * VTABLES_PER_THREAD + local_idx;
+                let vtable_ptr = unsafe { vtable_slots.add(global_idx * SLOTS_PER_VTABLE) };
+                let expected_orig = 0x1000_0000usize + global_idx * 0x10;
+                assert_eq!(map.get(&(vtable_ptr as usize)).copied(), Some(expected_orig));
+                let actual_slot = unsafe { *vtable_ptr.add(SLOT_INDEX) };
+                assert_eq!(actual_slot, expected_detour);
+            }
+        }
+
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let queried = unsafe {
+            VirtualQuery(
+                Some(page),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(queried, 0);
+        assert_eq!(mbi.Protect, PAGE_READONLY);
+
+        unsafe {
+            let _ = VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
 }

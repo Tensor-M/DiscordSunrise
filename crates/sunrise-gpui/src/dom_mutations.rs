@@ -997,24 +997,33 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
     }
 }
 
+const MAX_SPILLED_DIV_CHILDREN: usize = 4096;
+
 pub fn read_div_children(
     host: &dyn PhoenixHostOps,
     div_buf: &[u8; PHOENIX_DIV_SIZE],
 ) -> Vec<PhoenixAnyElement> {
     let off = host.div_children_offset();
+    if off + PHOENIX_DIV_CHILDREN_INLINE_CAP * PHOENIX_ANY_ELEMENT_SIZE > PHOENIX_DIV_SIZE {
+        return Vec::new();
+    }
     unsafe {
         let base = div_buf.as_ptr().add(off);
-        let tag = *(div_buf.as_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *const usize);
+        let tag = std::ptr::read_unaligned(
+            div_buf.as_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *const usize,
+        );
         if tag <= PHOENIX_DIV_CHILDREN_INLINE_CAP {
             let mut out = Vec::with_capacity(tag);
             for i in 0..tag {
-                out.push(*(base.add(i * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement));
+                out.push(std::ptr::read_unaligned(
+                    base.add(i * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement,
+                ));
             }
             out
         } else {
-            let ptr = *(base as *const *const PhoenixAnyElement);
-            let len = *(base.add(8) as *const usize);
-            if ptr.is_null() || len > 4096 {
+            let ptr = std::ptr::read_unaligned(base as *const *const PhoenixAnyElement);
+            let len = std::ptr::read_unaligned(base.add(8) as *const usize);
+            if ptr.is_null() || len > tag || len > MAX_SPILLED_DIV_CHILDREN {
                 return Vec::new();
             }
             std::slice::from_raw_parts(ptr, len).to_vec()
@@ -1032,18 +1041,34 @@ pub fn insert_child_into_phoenix_div(
     let off = host.div_children_offset();
     unsafe {
         let base = div_buf.as_mut_ptr().add(off);
-        let tag = *(div_buf.as_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *const usize);
+        let tag = std::ptr::read_unaligned(
+            div_buf.as_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *const usize,
+        );
         if tag <= PHOENIX_DIV_CHILDREN_INLINE_CAP {
             let len = tag;
             let clamped = index.min(len.saturating_sub(1));
             if clamped < len.saturating_sub(1) {
-                let slice = std::slice::from_raw_parts_mut(base as *mut PhoenixAnyElement, len);
-                slice[clamped..len].rotate_right(1);
+                let last = std::ptr::read_unaligned(
+                    base.add((len - 1) * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement,
+                );
+                for i in (clamped..len - 1).rev() {
+                    let elem = std::ptr::read_unaligned(
+                        base.add(i * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement,
+                    );
+                    std::ptr::write_unaligned(
+                        base.add((i + 1) * PHOENIX_ANY_ELEMENT_SIZE) as *mut PhoenixAnyElement,
+                        elem,
+                    );
+                }
+                std::ptr::write_unaligned(
+                    base.add(clamped * PHOENIX_ANY_ELEMENT_SIZE) as *mut PhoenixAnyElement,
+                    last,
+                );
             }
         } else {
-            let ptr = *(base as *const *mut PhoenixAnyElement);
-            let len = *(base.add(8) as *const usize);
-            if !ptr.is_null() && len > 1 {
+            let ptr = std::ptr::read_unaligned(base as *const *mut PhoenixAnyElement);
+            let len = std::ptr::read_unaligned(base.add(8) as *const usize);
+            if !ptr.is_null() && len > 1 && len <= tag {
                 let clamped = index.min(len - 1);
                 if clamped < len - 1 {
                     let slice = std::slice::from_raw_parts_mut(ptr, len);
@@ -1060,30 +1085,34 @@ pub fn clear_children_of_phoenix_div(
     div_buf: &mut [u8; PHOENIX_DIV_SIZE],
 ) {
     let off = host.div_children_offset();
+    if off + PHOENIX_DIV_CHILDREN_INLINE_CAP * PHOENIX_ANY_ELEMENT_SIZE > PHOENIX_DIV_SIZE {
+        return;
+    }
     unsafe {
         let base = div_buf.as_mut_ptr().add(off);
         let tag_ptr =
             div_buf.as_mut_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *mut usize;
-        let tag = *tag_ptr;
+        let tag = std::ptr::read_unaligned(tag_ptr);
         if tag <= PHOENIX_DIV_CHILDREN_INLINE_CAP {
             for i in 0..tag {
-                let elem =
-                    *(base.add(i * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement);
+                let elem = std::ptr::read_unaligned(
+                    base.add(i * PHOENIX_ANY_ELEMENT_SIZE) as *const PhoenixAnyElement,
+                );
                 host.release_any_element(elem);
             }
-            *tag_ptr = 0;
+            std::ptr::write_unaligned(tag_ptr, 0);
         } else {
-            let ptr = *(base as *const *mut PhoenixAnyElement);
-            let len = *(base.add(8) as *const usize);
-            if !ptr.is_null() {
+            let ptr = std::ptr::read_unaligned(base as *const *mut PhoenixAnyElement);
+            let len = std::ptr::read_unaligned(base.add(8) as *const usize);
+            if !ptr.is_null() && len <= tag && tag <= MAX_SPILLED_DIV_CHILDREN {
                 for i in 0..len {
                     host.release_any_element(*ptr.add(i));
                 }
                 host.tracking_dealloc(ptr as *mut u8, tag * PHOENIX_ANY_ELEMENT_SIZE, 8);
             }
-            *(base as *mut usize) = 0;
-            *(base.add(8) as *mut usize) = 0;
-            *tag_ptr = 0;
+            std::ptr::write_unaligned(base as *mut usize, 0);
+            std::ptr::write_unaligned(base.add(8) as *mut usize, 0);
+            std::ptr::write_unaligned(tag_ptr, 0);
         }
     }
 }
