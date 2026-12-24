@@ -35,33 +35,16 @@ export const PERMISSION_FLAGS: [string, bigint][] = [
 
 const ADMINISTRATOR_BIT = 1n << 3n;
 
-function parsePermissionBits(raw: unknown): bigint {
-  if (typeof raw === "bigint") return raw;
-  if (typeof raw === "number") return Number.isFinite(raw) && Number.isInteger(raw) ? BigInt(raw) : 0n;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return 0n;
-    try {
-      return BigInt(trimmed);
-    } catch {
-      return 0n;
-    }
-  }
-  return 0n;
-}
-
 export function computeMemberPermissions(guild: GuildRecord, member: MemberRecord): bigint {
-  if (guild.owner_id != null && member.user_id != null && String(guild.owner_id) === String(member.user_id)) {
+  if (String(guild.owner_id) === String(member.user_id)) {
     return PERMISSION_FLAGS.reduce((acc, [, bit]) => acc | bit, 0n);
   }
   let bits = 0n;
-  const roles = guild.roles ?? {};
-  const everyone = roles[String(guild.id)];
-  if (everyone) bits |= parsePermissionBits(everyone.permissions);
-  const memberRoles = Array.isArray(member.roles) ? member.roles : [];
-  for (const roleId of memberRoles) {
-    const role = roles[String(roleId)];
-    if (role) bits |= parsePermissionBits(role.permissions);
+  const everyone = guild.roles[String(guild.id)];
+  if (everyone) bits |= BigInt(everyone.permissions);
+  for (const roleId of member.roles) {
+    const role = guild.roles[String(roleId)];
+    if (role) bits |= BigInt(role.permissions);
   }
   if ((bits & ADMINISTRATOR_BIT) !== 0n) {
     return PERMISSION_FLAGS.reduce((acc, [, bit]) => acc | bit, 0n);

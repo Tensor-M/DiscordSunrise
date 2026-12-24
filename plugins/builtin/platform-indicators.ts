@@ -128,9 +128,8 @@ function authorOf(ctx: SunriseClient, messageId: Snowflake): Snowflake | null {
 
 function recipientOf(ctx: SunriseClient, channelId: Snowflake): Snowflake | null {
   const channel = ctx.store.getChannel(channelId);
-  const recipients = channel?.recipient_ids;
-  if (channel?.channel_type !== DIRECT_MESSAGE || !Array.isArray(recipients) || recipients.length !== 1) return null;
-  return String(recipients[0]);
+  if (channel?.channel_type !== DIRECT_MESSAGE || channel.recipient_ids.length !== 1) return null;
+  return String(channel.recipient_ids[0]);
 }
 
 interface ShownDevice {
@@ -143,8 +142,7 @@ interface ShownDevice {
 }
 
 export function devicesOf(presence: PresenceRecord): ShownDevice[] {
-  const activities = Array.isArray(presence.activities) ? presence.activities : [];
-  const isStreaming = activities.some((activity) => activity?.activity_type === STREAMING);
+  const isStreaming = presence.activities.some((activity) => activity.activity_type === STREAMING);
   return DEVICES.flatMap(({ field, name, icon }) => {
     const status = presence[field] ?? "";
     const known = STATUSES[status];
