@@ -31,6 +31,8 @@ interface MarketplaceEntry {
 
 const DEFAULT_INSTALLED_IDS = new Set(["silent-typing"]);
 const INTERNAL_CORE_IDS = new Set(["no-track"]);
+const PLUGIN_EXTERNALS = ["@sunrise/sdk", "@sunrise/sdk/jsx-runtime"];
+const DEFAULT_MIN_SUNRISE_VERSION = "0.3.0";
 const MAX_PACKAGE_BYTES = 512 * 1024;
 // Sunrise downloads up to 8 MiB.
 const MAX_INDEX_BYTES = 6 * 1024 * 1024;
@@ -65,7 +67,7 @@ const sdkBuild = await Bun.build({
   naming: "sdk.js",
   format: "esm",
   target: "browser",
-  minify: false,
+  minify: true,
 });
 if (!sdkBuild.success) {
   console.error("sdk build failed", sdkBuild.logs);
@@ -79,7 +81,7 @@ const compatBuild = await Bun.build({
   naming: "vencord-compat.js",
   format: "esm",
   target: "browser",
-  minify: false,
+  minify: true,
 });
 if (!compatBuild.success) {
   console.error("vencord-compat build failed", compatBuild.logs);
@@ -131,7 +133,8 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
       naming: `${plugin.id}.js`,
       format: "esm",
       target: "browser",
-      minify: false,
+      minify: true,
+      external: PLUGIN_EXTERNALS,
     });
     if (!result.success) {
       console.error(`plugin build failed: ${plugin.id}`, result.logs);
@@ -165,7 +168,8 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
     naming: `${plugin.id}.js`,
     format: "esm",
     target: "browser",
-    minify: false,
+    minify: true,
+    external: PLUGIN_EXTERNALS,
   });
   if (!result.success) {
     console.error(`marketplace plugin build failed: ${plugin.id}`, result.logs);
@@ -197,7 +201,7 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
     discord_server: meta.discord_server,
     bundle_path_or_url: packagePath,
     assets: [],
-    min_sunrise_version: meta.min_sunrise_version ?? "0.2.0",
+    min_sunrise_version: meta.min_sunrise_version ?? DEFAULT_MIN_SUNRISE_VERSION,
   });
 }
 

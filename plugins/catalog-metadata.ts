@@ -27,7 +27,6 @@ export const TESTED_IDS = new Set([
 ]);
 
 export const SILENT_TYPING_META: PluginCatalogMeta = {
-  min_sunrise_version: "0.1.0",
   category: "Privacy",
   authors: [{ name: "Sunrise Team", role: "Maintainer" }],
   discord_server: null,
