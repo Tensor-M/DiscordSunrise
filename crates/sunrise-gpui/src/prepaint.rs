@@ -1012,15 +1012,29 @@ pub unsafe extern "C" fn sunrise_div_prepaint_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut u8 {
-    unsafe { record_drawable_div_hitbox(drawable_div, window, app) };
-    unsafe { measure_scroll_box(drawable_div) };
+    sunrise_abi::ffi_guard!(
+        "sunrise_div_prepaint_detour",
+        {
+            unsafe { record_drawable_div_hitbox(drawable_div, window, app) };
+            unsafe { measure_scroll_box(drawable_div) };
 
-    let orig_raw = ORIG_DIV_PREPAINT.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(sret, drawable_div, window, app) };
-    }
-    sret
+            let orig_raw = ORIG_DIV_PREPAINT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(sret, drawable_div, window, app) };
+            }
+            sret
+        },
+        fallback => {
+            let orig_raw = ORIG_DIV_PREPAINT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(sret, drawable_div, window, app) }
+            } else {
+                sret
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_stateful_div_paint_detour(
@@ -1029,12 +1043,26 @@ pub unsafe extern "C" fn sunrise_stateful_div_paint_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut u8 {
-    unsafe { record_drawable_div_hitbox(drawable_div, window, app) };
+    sunrise_abi::ffi_guard!(
+        "sunrise_stateful_div_paint_detour",
+        {
+            unsafe { record_drawable_div_hitbox(drawable_div, window, app) };
 
-    let orig_raw = ORIG_STATEFUL_DIV_PAINT.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(sret, drawable_div, window, app) };
-    }
-    sret
+            let orig_raw = ORIG_STATEFUL_DIV_PAINT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(sret, drawable_div, window, app) };
+            }
+            sret
+        },
+        fallback => {
+            let orig_raw = ORIG_STATEFUL_DIV_PAINT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivPrepaint = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(sret, drawable_div, window, app) }
+            } else {
+                sret
+            }
+        },
+    )
 }

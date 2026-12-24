@@ -350,23 +350,29 @@ pub unsafe extern "system" fn sunrise_dwrite_create_factory(
     iid: *const GUID,
     out_factory: *mut *mut c_void,
 ) -> HRESULT {
-    let orig_raw = ORIG_DWRITE_CREATE_FACTORY.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return E_POINTER;
-    }
-    let orig: FnDWriteCreateFactory = unsafe { std::mem::transmute(orig_raw) };
-    let hr = unsafe { orig(factory_type, iid, out_factory) };
-    if hr.is_ok() && !out_factory.is_null() {
-        let raw = unsafe { *out_factory };
-        if !raw.is_null() {
-            if let Some(manager) = GLOBAL_FONT_MANAGER.get() {
-                if let Some(unk) = unsafe { IUnknown::from_raw_borrowed(&raw) } {
-                    if let Ok(factory) = unk.cast::<IDWriteFactory>() {
-                        let _ = manager.attach_factory(factory);
+    sunrise_abi::ffi_guard!(
+        "sunrise_dwrite_create_factory",
+        {
+        let orig_raw = ORIG_DWRITE_CREATE_FACTORY.load(Ordering::Acquire);
+        if orig_raw.is_null() {
+            return E_POINTER;
+        }
+        let orig: FnDWriteCreateFactory = unsafe { std::mem::transmute(orig_raw) };
+        let hr = unsafe { orig(factory_type, iid, out_factory) };
+        if hr.is_ok() && !out_factory.is_null() {
+            let raw = unsafe { *out_factory };
+            if !raw.is_null() {
+                if let Some(manager) = GLOBAL_FONT_MANAGER.get() {
+                    if let Some(unk) = unsafe { IUnknown::from_raw_borrowed(&raw) } {
+                        if let Ok(factory) = unk.cast::<IDWriteFactory>() {
+                            let _ = manager.attach_factory(factory);
+                        }
                     }
                 }
             }
         }
-    }
-    hr
+        hr
+    },
+        fallback => E_POINTER,
+    )
 }

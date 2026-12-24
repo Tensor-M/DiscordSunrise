@@ -954,17 +954,10 @@ fn trigger_overlay_render_sync(hwnd: HWND) {
         stop_overlay_timer(hwnd);
         return;
     }
-    let reentrant = IN_OVERLAY_RENDER.with(|f| {
-        if f.get() {
-            true
-        } else {
-            f.set(true);
-            false
-        }
-    });
-    if reentrant {
+    let Some(_render_guard) = sunrise_abi::ThreadLocalFlagGuard::try_enter(&IN_OVERLAY_RENDER)
+    else {
         return;
-    }
+    };
     let callback = OVERLAY_RENDER_CALLBACK.lock().clone();
     let keep_active = callback.is_some_and(|render| render(hwnd));
     let next_ms = crate::live_overlay::desired_timer_interval_ms();
@@ -979,7 +972,6 @@ fn trigger_overlay_render_sync(hwnd: HWND) {
     } else {
         stop_overlay_timer(hwnd);
     }
-    IN_OVERLAY_RENDER.with(|f| f.set(false));
 }
 
 pub fn peek_message_w_hook_target() -> *const c_void {
@@ -1174,14 +1166,20 @@ pub unsafe extern "system" fn sunrise_getmsg_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32 & PM_REMOVE.0) != 0 && lparam.0 != 0 {
-        let msg_ptr = lparam.0 as *mut MSG;
-        if !msg_ptr.is_null() {
-            let msg = unsafe { &mut *msg_ptr };
-            let _ = intercept_queued_message(msg);
-        }
-    }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    sunrise_abi::ffi_guard!(
+        "sunrise_getmsg_hook",
+        {
+            if code >= 0 && (wparam.0 as u32 & PM_REMOVE.0) != 0 && lparam.0 != 0 {
+                let msg_ptr = lparam.0 as *mut MSG;
+                if !msg_ptr.is_null() {
+                    let msg = unsafe { &mut *msg_ptr };
+                    let _ = intercept_queued_message(msg);
+                }
+            }
+            unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        },
+        fallback => unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    )
 }
 
 pub unsafe extern "system" fn sunrise_peek_message_w(
@@ -1191,17 +1189,31 @@ pub unsafe extern "system" fn sunrise_peek_message_w(
     msg_filter_max: u32,
     remove_msg: PEEK_MESSAGE_REMOVE_TYPE,
 ) -> BOOL {
-    let orig_raw = ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return BOOL(0);
-    }
-    let orig: FnPeekMessageW = unsafe { std::mem::transmute(orig_raw) };
-    let res = unsafe { orig(lpmsg, hwnd, msg_filter_min, msg_filter_max, remove_msg) };
-    if res.as_bool() && !lpmsg.is_null() && (remove_msg.0 & PM_REMOVE.0) != 0 {
-        let msg = unsafe { &mut *lpmsg };
-        let _ = intercept_queued_message(msg);
-    }
-    res
+    sunrise_abi::ffi_guard!(
+        "sunrise_peek_message_w",
+        {
+            let orig_raw = ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire);
+            if orig_raw.is_null() {
+                return BOOL(0);
+            }
+            let orig: FnPeekMessageW = unsafe { std::mem::transmute(orig_raw) };
+            let res = unsafe { orig(lpmsg, hwnd, msg_filter_min, msg_filter_max, remove_msg) };
+            if res.as_bool() && !lpmsg.is_null() && (remove_msg.0 & PM_REMOVE.0) != 0 {
+                let msg = unsafe { &mut *lpmsg };
+                let _ = intercept_queued_message(msg);
+            }
+            res
+        },
+        fallback => {
+            let orig_raw = ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire);
+            if orig_raw.is_null() {
+                BOOL(0)
+            } else {
+                let orig: FnPeekMessageW = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(lpmsg, hwnd, msg_filter_min, msg_filter_max, remove_msg) }
+            }
+        }
+    )
 }
 
 fn current_module_hinstance() -> HINSTANCE {
@@ -1320,12 +1332,15 @@ pub unsafe extern "system" fn sunrise_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let orig_raw = ORIG_WNDPROC.load(Ordering::Acquire);
-    let orig: WNDPROC = if orig_raw != 0 {
-        Some(unsafe { std::mem::transmute(orig_raw as usize) })
-    } else {
-        None
-    };
+    sunrise_abi::ffi_guard!(
+        "sunrise_wndproc",
+        {
+            let orig_raw = ORIG_WNDPROC.load(Ordering::Acquire);
+            let orig: WNDPROC = if orig_raw != 0 {
+                Some(unsafe { std::mem::transmute(orig_raw as usize) })
+            } else {
+                None
+            };
 
     if msg == WM_DESTROY || (msg == WM_ENDSESSION && wparam.0 != 0) {
         let callback = BEFORE_EXIT_CB.lock().clone();
@@ -1622,5 +1637,16 @@ pub unsafe extern "system" fn sunrise_wndproc(
         }
     }
 
-    unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+            unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+        },
+        fallback => {
+            let orig_raw = ORIG_WNDPROC.load(Ordering::Acquire);
+            let orig: WNDPROC = if orig_raw != 0 {
+                Some(unsafe { std::mem::transmute(orig_raw as usize) })
+            } else {
+                None
+            };
+            unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+        }
+    )
 }

@@ -44,19 +44,25 @@ fn main_window(program: &str) -> Option<HWND> {
     }
 
     unsafe extern "system" fn check(window: HWND, search: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(search.0 as *mut Search<'_>) };
-        let mut process = 0;
-        let is_wanted = unsafe {
-            GetWindowThreadProcessId(window, Some(&mut process));
-            IsWindowVisible(window).as_bool()
-                && GetWindowTextLengthW(window) > 0
-                && GetWindow(window, GW_OWNER).is_err()
-        };
-        if is_wanted && program_of(process).as_deref() == Some(search.program) {
-            search.found = Some(window);
-            return BOOL(0);
-        }
-        TRUE
+        sunrise_abi::ffi_guard!(
+            "media_window_enum_check",
+            {
+                let search = unsafe { &mut *(search.0 as *mut Search<'_>) };
+                let mut process = 0;
+                let is_wanted = unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut process));
+                    IsWindowVisible(window).as_bool()
+                        && GetWindowTextLengthW(window) > 0
+                        && GetWindow(window, GW_OWNER).is_err()
+                };
+                if is_wanted && program_of(process).as_deref() == Some(search.program) {
+                    search.found = Some(window);
+                    return BOOL(0);
+                }
+                TRUE
+            },
+            fallback => TRUE
+        )
     }
 
     let mut search = Search {

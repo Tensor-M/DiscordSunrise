@@ -898,77 +898,98 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
     elem_id_opt: *const u8,
     ctx: *mut u8,
 ) -> u64 {
-    let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
-    let dom_active = are_dom_mutations_active();
-    if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
-        let div_ptr = unsafe { *(ctx as *const *mut u8) };
-        let app_ptr = unsafe { *(ctx.add(0x20) as *const *mut c_void) };
-        if (div_ptr as usize) >= MIN_VALID_USER_PTR {
-            let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
-            let id_opt = if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-                unsafe { read_phoenix_element_id_borrowed(inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET)) }
-            } else {
-                None
+    sunrise_abi::ffi_guard!(
+        "sunrise_div_layout_core_detour",
+        {
+            let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
+            let dom_active = are_dom_mutations_active();
+            if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
+                let div_ptr = unsafe { *(ctx as *const *mut u8) };
+                let app_ptr = unsafe { *(ctx.add(0x20) as *const *mut c_void) };
+                if (div_ptr as usize) >= MIN_VALID_USER_PTR {
+                    let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
+                    let id_opt = if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
+                        unsafe {
+                            read_phoenix_element_id_borrowed(
+                                inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET),
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if (elem_id_opt as usize) >= MIN_VALID_USER_PTR {
+                            unsafe { read_phoenix_element_id_borrowed(elem_id_opt) }
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(id_str) = id_opt {
+                        if sunrise_page
+                            && id_str
+                                .contains(crate::native_settings::SUNRISE_NATIVE_PAGE_HOST_ID)
+                        {
+                            let div_buf =
+                                unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+                            unsafe {
+                                crate::native_settings::populate_sunrise_native_page_div(
+                                    div_buf, window, app_ptr,
+                                );
+                            }
+                        } else if sunrise_page
+                            && (id_str == "us-page"
+                                || id_str.contains("us-panel-room")
+                                || id_str.contains("user-settings-content-anchor"))
+                        {
+                            let div_buf =
+                                unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+                            unsafe {
+                                crate::native_settings::neutralize_settings_frame_div(div_buf);
+                            }
+                        } else if dom_active {
+                            unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
+                        }
+                    } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
+                        unsafe {
+                            let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+                            if let Some(name) = numbered_name(elem_id_ptr) {
+                                draw_on_div(div_ptr, &name, window, app_ptr);
+                            }
+                        }
+                    }
+                }
             }
-            .or_else(|| {
-                if (elem_id_opt as usize) >= MIN_VALID_USER_PTR {
-                    unsafe { read_phoenix_element_id_borrowed(elem_id_opt) }
+
+            let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
+                let div_ptr = if sunrise_page && (ctx as usize) >= MIN_VALID_USER_PTR {
+                    unsafe { *(ctx as *const *const u8) }
                 } else {
-                    None
-                }
-            });
-
-            if let Some(id_str) = id_opt {
-                if sunrise_page
-                    && id_str.contains(crate::native_settings::SUNRISE_NATIVE_PAGE_HOST_ID)
-                {
-                    let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+                    std::ptr::null()
+                };
+                let out = unsafe { orig(window, elem_id_opt, ctx) };
+                if (div_ptr as usize) >= MIN_VALID_USER_PTR {
                     unsafe {
-                        crate::native_settings::populate_sunrise_native_page_div(
-                            div_buf, window, app_ptr,
-                        );
-                    }
-                } else if sunrise_page
-                    && (id_str == "us-page"
-                        || id_str.contains("us-panel-room")
-                        || id_str.contains("user-settings-content-anchor"))
-                {
-                    let div_buf = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
-                    unsafe {
-                        crate::native_settings::neutralize_settings_frame_div(div_buf);
-                    }
-                } else if dom_active {
-                    unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
-                }
-            } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-                unsafe {
-                    let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-                    if let Some(name) = numbered_name(elem_id_ptr) {
-                        draw_on_div(div_ptr, &name, window, app_ptr);
+                        let inter_ptr = *(div_ptr.add(8) as *const *const u8);
+                        crate::smooth_scroll::place_box(inter_ptr, window);
                     }
                 }
+                return out;
             }
-        }
-    }
-
-    let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
-        let div_ptr = if sunrise_page && (ctx as usize) >= MIN_VALID_USER_PTR {
-            unsafe { *(ctx as *const *const u8) }
-        } else {
-            std::ptr::null()
-        };
-        let out = unsafe { orig(window, elem_id_opt, ctx) };
-        if (div_ptr as usize) >= MIN_VALID_USER_PTR {
-            unsafe {
-                let inter_ptr = *(div_ptr.add(8) as *const *const u8);
-                crate::smooth_scroll::place_box(inter_ptr, window);
+            0
+        },
+        fallback => {
+            let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(window, elem_id_opt, ctx) }
+            } else {
+                0
             }
-        }
-        return out;
-    }
-    0
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_div_request_layout_detour(
@@ -976,25 +997,37 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) {
-    if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
-        let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
-        let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
-        if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
-            let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
-            unsafe {
-                if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr) {
-                    draw_on_div(div_ptr, id_str, window, app);
-                } else if let Some(name) = numbered_name(elem_id_ptr) {
-                    draw_on_div(div_ptr, &name, window, app);
+    sunrise_abi::ffi_guard!(
+        "sunrise_div_request_layout_detour",
+        {
+            if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
+                let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
+                let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };
+                if (inter_ptr as usize) >= MIN_VALID_USER_PTR {
+                    let elem_id_ptr = unsafe { inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET) };
+                    unsafe {
+                        if let Some(id_str) = read_phoenix_element_id_borrowed(elem_id_ptr) {
+                            draw_on_div(div_ptr, id_str, window, app);
+                        } else if let Some(name) = numbered_name(elem_id_ptr) {
+                            draw_on_div(div_ptr, &name, window, app);
+                        }
+                    }
                 }
             }
-        }
-    }
-    let orig_raw = ORIG_DIV_REQUEST_LAYOUT.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnDrawableDivRequestLayout = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(drawable_div, window, app) };
-    }
+            let orig_raw = ORIG_DIV_REQUEST_LAYOUT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivRequestLayout = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(drawable_div, window, app) };
+            }
+        },
+        fallback => {
+            let orig_raw = ORIG_DIV_REQUEST_LAYOUT.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnDrawableDivRequestLayout = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(drawable_div, window, app) };
+            }
+        },
+    )
 }
 
 pub fn read_div_children(

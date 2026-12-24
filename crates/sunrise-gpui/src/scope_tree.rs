@@ -952,43 +952,67 @@ pub fn install_seam3_orig_ptrs(
 }
 
 pub unsafe extern "C" fn sunrise_elem_id_push_detour(stack: *mut u8, elem_id: *const u8) {
-    if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-            if let Some(name) = unsafe { read_phoenix_element_id(elem_id) } {
-                if let Some(mut guard) = tree.try_write() {
-                    if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
-                        guard.begin_frame();
+    sunrise_abi::ffi_guard!(
+        "sunrise_elem_id_push_detour",
+        {
+            if SEAM3_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
+                    if let Some(name) = unsafe { read_phoenix_element_id(elem_id) } {
+                        if let Some(mut guard) = tree.try_write() {
+                            if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
+                                guard.begin_frame();
+                            }
+                            guard.on_scope_push(name);
+                        }
                     }
-                    guard.on_scope_push(name);
                 }
             }
-        }
-    }
-    let orig_raw = ORIG_ELEM_ID_PUSH.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnElemIdPush = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(stack, elem_id) };
-    }
+            let orig_raw = ORIG_ELEM_ID_PUSH.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnElemIdPush = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(stack, elem_id) };
+            }
+        },
+        fallback => {
+            let orig_raw = ORIG_ELEM_ID_PUSH.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnElemIdPush = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(stack, elem_id) };
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_elem_id_guard_drop_detour(guard: *mut u8) {
-    if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-            if let Some(mut tree_guard) = tree.try_write() {
-                if !guard.is_null() {
-                    let saved_depth = unsafe { *(guard.add(8) as *const usize) };
-                    tree_guard.on_scope_drop_to_depth(saved_depth);
-                } else {
-                    tree_guard.on_scope_drop();
+    sunrise_abi::ffi_guard!(
+        "sunrise_elem_id_guard_drop_detour",
+        {
+            if SEAM3_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
+                    if let Some(mut tree_guard) = tree.try_write() {
+                        if !guard.is_null() {
+                            let saved_depth = unsafe { *(guard.add(8) as *const usize) };
+                            tree_guard.on_scope_drop_to_depth(saved_depth);
+                        } else {
+                            tree_guard.on_scope_drop();
+                        }
+                    }
                 }
             }
-        }
-    }
-    let orig_raw = ORIG_ELEM_ID_GUARD_DROP.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnElemIdGuardDrop = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(guard) };
-    }
+            let orig_raw = ORIG_ELEM_ID_GUARD_DROP.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnElemIdGuardDrop = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(guard) };
+            }
+        },
+        fallback => {
+            let orig_raw = ORIG_ELEM_ID_GUARD_DROP.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnElemIdGuardDrop = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(guard) };
+            }
+        },
+    )
 }
 
 pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
@@ -1000,29 +1024,36 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
     children_ptr: *const u64,
     children_len: usize,
 ) -> u64 {
-    let orig_raw = ORIG_TAFFY_NODE_STYLE.load(Ordering::Acquire);
-    let node_id = if !orig_raw.is_null() {
-        let orig: FnTaffyNodeStyle = unsafe { std::mem::transmute(orig_raw) };
-        unsafe { orig(engine, key, style, rem_size, scale_factor, children_ptr, children_len) }
-    } else {
-        key
-    };
-    if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-            let children = if !children_ptr.is_null() && children_len > 0 && children_len < 65_536 {
-                unsafe { std::slice::from_raw_parts(children_ptr, children_len) }
-            } else {
-                &[]
-            };
-            if let Some(mut guard) = tree.try_write() {
-                if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
-                    guard.begin_frame();
+    sunrise_abi::ffi_guard!(
+        "sunrise_taffy_node_style_detour",
+        {
+        let orig_raw = ORIG_TAFFY_NODE_STYLE.load(Ordering::Acquire);
+        let node_id = if !orig_raw.is_null() {
+            let orig: FnTaffyNodeStyle = unsafe { std::mem::transmute(orig_raw) };
+            unsafe { orig(engine, key, style, rem_size, scale_factor, children_ptr, children_len) }
+        } else {
+            key
+        };
+        if SEAM3_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
+                let children =
+                    if !children_ptr.is_null() && children_len > 0 && children_len < 65_536 {
+                        unsafe { std::slice::from_raw_parts(children_ptr, children_len) }
+                    } else {
+                        &[]
+                    };
+                if let Some(mut guard) = tree.try_write() {
+                    if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
+                        guard.begin_frame();
+                    }
+                    guard.on_taffy_node_sync(node_id, children, TaffyGeometrySnapshot::default());
                 }
-                guard.on_taffy_node_sync(node_id, children, TaffyGeometrySnapshot::default());
             }
         }
-    }
-    node_id
+        node_id
+    },
+        fallback => key,
+    )
 }
 
 pub unsafe extern "C" fn sunrise_taffy_compute_child_layout_detour(
@@ -1032,22 +1063,36 @@ pub unsafe extern "C" fn sunrise_taffy_compute_child_layout_detour(
     node_id: u64,
     inputs: *const u8,
 ) -> *mut u8 {
-    if SEAM3_ACTIVE.load(Ordering::Relaxed)
-        && !SEAM3_FRAME_EVALUATED.swap(true, Ordering::AcqRel)
-    {
-        if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-            if let Some(mut guard) = tree.try_write() {
-                if !guard.nodes().is_empty() && guard.has_active_rules_or_gutters() {
-                    SEAM3_EVAL_COUNT.fetch_add(1, Ordering::Relaxed);
-                    let _ = guard.evaluate_top_down_before_compute();
+    sunrise_abi::ffi_guard!(
+        "sunrise_taffy_compute_child_layout_detour",
+        {
+            if SEAM3_ACTIVE.load(Ordering::Relaxed)
+                && !SEAM3_FRAME_EVALUATED.swap(true, Ordering::AcqRel)
+            {
+                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
+                    if let Some(mut guard) = tree.try_write() {
+                        if !guard.nodes().is_empty() && guard.has_active_rules_or_gutters() {
+                            SEAM3_EVAL_COUNT.fetch_add(1, Ordering::Relaxed);
+                            let _ = guard.evaluate_top_down_before_compute();
+                        }
+                    }
                 }
             }
-        }
-    }
-    let orig_raw = ORIG_TAFFY_COMPUTE_CHILD.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnTaffyComputeChildLayout = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(out_layout, ctx_arg, taffy_tree_ref, node_id, inputs) };
-    }
-    out_layout
+            let orig_raw = ORIG_TAFFY_COMPUTE_CHILD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnTaffyComputeChildLayout = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(out_layout, ctx_arg, taffy_tree_ref, node_id, inputs) };
+            }
+            out_layout
+        },
+        fallback => {
+            let orig_raw = ORIG_TAFFY_COMPUTE_CHILD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnTaffyComputeChildLayout = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out_layout, ctx_arg, taffy_tree_ref, node_id, inputs) }
+            } else {
+                out_layout
+            }
+        },
+    )
 }

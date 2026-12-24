@@ -460,55 +460,77 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     path_ptr: *const u8,
     path_len: usize,
 ) -> *mut [u64; 3] {
-    let mut edited = None;
-    if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
-        && !out.is_null()
-        && (path_ptr as usize) >= MIN_VALID_USER_PTR
-        && path_len > 0
-        && path_len <= MAX_ASSET_PATH_LEN
-    {
-        let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-        if let Ok(path_str) = std::str::from_utf8(raw) {
-            if let Some(cow) = picture(path_str).and_then(|bytes| owned_cow(&bytes)) {
-                unsafe { *out = cow };
-                return out;
+    sunrise_abi::ffi_guard!(
+        "sunrise_composite_asset_load_detour",
+        {
+            let mut edited = None;
+            if ASSET_HOOK_ACTIVE.load(Ordering::Relaxed)
+                && !out.is_null()
+                && (path_ptr as usize) >= MIN_VALID_USER_PTR
+                && path_len > 0
+                && path_len <= MAX_ASSET_PATH_LEN
+            {
+                let raw = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+                if let Ok(path_str) = std::str::from_utf8(raw) {
+                    if let Some(cow) = picture(path_str).and_then(|bytes| owned_cow(&bytes)) {
+                        unsafe { *out = cow };
+                        return out;
+                    }
+                    edited =
+                        split_edited_path(path_str).map(|(base, edit)| (path_str, base, edit));
+                    let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
+                        Some(SUNRISE_ICON_SVG_BYTES)
+                    } else if path_str.starts_with("sunrise/") || path_str.starts_with("icons/") {
+                        let custom = registry().try_read().and_then(|g| g.lookup(path_str));
+                        custom.or_else(|| edited.and_then(|(path, ..)| edited_icon(path)))
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = matched {
+                        unsafe { *out = borrowed_cow(bytes) };
+                        ASSET_INTERCEPT_HITS.fetch_add(1, Ordering::Relaxed);
+                        return out;
+                    }
+                }
             }
-            edited = split_edited_path(path_str).map(|(base, edit)| (path_str, base, edit));
-            let matched = if path_str == SUNRISE_ICON_ASSET_PATH {
-                Some(SUNRISE_ICON_SVG_BYTES)
-            } else if path_str.starts_with("sunrise/") || path_str.starts_with("icons/") {
-                let custom = registry().try_read().and_then(|g| g.lookup(path_str));
-                custom.or_else(|| edited.and_then(|(path, ..)| edited_icon(path)))
+            let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
+                if let Some((path, base, edit)) = edited {
+                    unsafe {
+                        orig(out, self_ptr, base.as_ptr(), base.len());
+                        edit_loaded_icon(&mut *out, path, edit);
+                    }
+                    return out;
+                }
+                return unsafe { orig(out, self_ptr, path_ptr, path_len) };
+            }
+            if !out.is_null() {
+                unsafe {
+                    (*out)[0] = COW_OPTION_NONE_TAG;
+                    (*out)[1] = 0;
+                    (*out)[2] = 0;
+                }
+            }
+            out
+        },
+        fallback => {
+            let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out, self_ptr, path_ptr, path_len) }
             } else {
-                None
-            };
-            if let Some(bytes) = matched {
-                unsafe { *out = borrowed_cow(bytes) };
-                ASSET_INTERCEPT_HITS.fetch_add(1, Ordering::Relaxed);
-                return out;
+                if !out.is_null() {
+                    unsafe {
+                        (*out)[0] = COW_OPTION_NONE_TAG;
+                        (*out)[1] = 0;
+                        (*out)[2] = 0;
+                    }
+                }
+                out
             }
         }
-    }
-    let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
-        if let Some((path, base, edit)) = edited {
-            unsafe {
-                orig(out, self_ptr, base.as_ptr(), base.len());
-                edit_loaded_icon(&mut *out, path, edit);
-            }
-            return out;
-        }
-        return unsafe { orig(out, self_ptr, path_ptr, path_len) };
-    }
-    if !out.is_null() {
-        unsafe {
-            (*out)[0] = COW_OPTION_NONE_TAG;
-            (*out)[1] = 0;
-            (*out)[2] = 0;
-        }
-    }
-    out
+    )
 }
 
 #[cfg(test)]

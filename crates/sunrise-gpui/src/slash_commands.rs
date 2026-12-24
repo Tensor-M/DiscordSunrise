@@ -407,23 +407,29 @@ pub unsafe extern "C" fn sunrise_chat_submit_detour(
     window: *mut c_void,
     cx: *mut ViewContext,
 ) {
-    let orig = ORIG_CHAT_SUBMIT.load(Ordering::Acquire);
-    if orig.is_null() {
-        return;
-    }
-    let orig: FnChatSubmit = unsafe { std::mem::transmute(orig) };
-    let typed_in = Chat {
-        window: window as usize,
-        flag,
-        cx: unsafe { cx.read() },
-    };
-    let outer = SUBMITTING.replace(Some(Submitting::Typed {
-        chat: typed_in,
-        view: chat,
-        cx,
-    }));
-    unsafe { orig(chat, flag, window, cx) };
-    SUBMITTING.set(outer);
+    sunrise_abi::ffi_guard!(
+        "sunrise_chat_submit_detour",
+        {
+        let orig = ORIG_CHAT_SUBMIT.load(Ordering::Acquire);
+        if orig.is_null() {
+            return;
+        }
+        let orig: FnChatSubmit = unsafe { std::mem::transmute(orig) };
+        let typed_in = Chat {
+            window: window as usize,
+            flag,
+            cx: unsafe { cx.read() },
+        };
+        let outer = SUBMITTING.replace(Some(Submitting::Typed {
+            chat: typed_in,
+            view: chat,
+            cx,
+        }));
+        unsafe { orig(chat, flag, window, cx) };
+        SUBMITTING.set(outer);
+    },
+        fallback => (),
+    )
 }
 
 /// Enter picks a row while the list of commands is open. Discord opens it again for every colon
@@ -434,22 +440,36 @@ pub unsafe extern "C" fn sunrise_chat_enter_detour(
     window: *mut c_void,
     cx: *mut ViewContext,
 ) -> u8 {
-    let orig = ORIG_CHAT_ENTER.load(Ordering::Acquire);
-    if orig.is_null() {
-        return 0;
-    }
-    let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
-    let bindings = *BINDINGS.lock();
-    if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed()) {
-        unsafe {
-            let row = *((chat as usize + bindings.row_off) as *const usize);
-            let text = text_in_box(bindings, chat, (*cx).app);
-            if row == 0 && text.is_some_and(is_command_with_more) {
-                *((chat as usize + bindings.picks_off) as *mut u8) = 0;
+    sunrise_abi::ffi_guard!(
+        "sunrise_chat_enter_detour",
+        {
+            let orig = ORIG_CHAT_ENTER.load(Ordering::Acquire);
+            if orig.is_null() {
+                return 0;
             }
-        }
-    }
-    unsafe { orig(chat, window, cx) }
+            let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
+            let bindings = *BINDINGS.lock();
+            if let Some(bindings) = bindings.filter(|_| !are_option_fields_installed()) {
+                unsafe {
+                    let row = *((chat as usize + bindings.row_off) as *const usize);
+                    let text = text_in_box(bindings, chat, (*cx).app);
+                    if row == 0 && text.is_some_and(is_command_with_more) {
+                        *((chat as usize + bindings.picks_off) as *mut u8) = 0;
+                    }
+                }
+            }
+            unsafe { orig(chat, window, cx) }
+        },
+        fallback => {
+            let orig = ORIG_CHAT_ENTER.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnChatEnter = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(chat, window, cx) }
+            } else {
+                0
+            }
+        },
+    )
 }
 
 unsafe fn entity(bindings: Bindings, app: usize, index: u32, generation: u32) -> *mut c_void {
@@ -482,95 +502,106 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
     text: *const u8,
     text_len: usize,
 ) -> *mut Plan {
-    let orig = ORIG_CHAT_PLAN.load(Ordering::Acquire);
-    if orig.is_null() {
-        return plan;
-    }
-    let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
-    let plan_for = |text: &str| unsafe {
-        IS_PLANNING.set(true);
-        orig(plan, state, channel_id, text.as_ptr(), text.len());
-        IS_PLANNING.set(false);
-        (*plan).tag
-    };
-    let bindings = *BINDINGS.lock();
-    let typed = match text.is_null() {
-        true => None,
-        false => std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) }).ok(),
-    };
-    let (Some(bindings), Some(typed), Some(submitting)) = (bindings, typed, SUBMITTING.take())
-    else {
-        IS_PLANNING.set(true);
-        unsafe { orig(plan, state, channel_id, text, text_len) };
-        IS_PLANNING.set(false);
-        if IS_HOLDING.load(Ordering::Acquire) {
-            unsafe { (*plan).tag = PLAN_BLOCKED };
+    sunrise_abi::ffi_guard!(
+        "sunrise_chat_plan_detour",
+        {
+        let orig = ORIG_CHAT_PLAN.load(Ordering::Acquire);
+        if orig.is_null() {
+            return plan;
         }
-        return plan;
-    };
-    SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
-    let answer = |tag: i64| unsafe { (*plan).tag = tag };
+        let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
+        let plan_for = |text: &str| unsafe {
+            let _planning = sunrise_abi::ThreadLocalFlagGuard::set(&IS_PLANNING, true);
+            orig(plan, state, channel_id, text.as_ptr(), text.len());
+            (*plan).tag
+        };
+        let bindings = *BINDINGS.lock();
+        let typed = match text.is_null() {
+            true => None,
+            false => {
+                std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) }).ok()
+            }
+        };
+        let (Some(bindings), Some(typed), Some(submitting)) = (bindings, typed, SUBMITTING.take())
+        else {
+            {
+                let _planning = sunrise_abi::ThreadLocalFlagGuard::set(&IS_PLANNING, true);
+                unsafe { orig(plan, state, channel_id, text, text_len) };
+            }
+            if IS_HOLDING.load(Ordering::Acquire) {
+                unsafe { (*plan).tag = PLAN_BLOCKED };
+            }
+            return plan;
+        };
+        SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        let answer = |tag: i64| unsafe { (*plan).tag = tag };
 
-    match submitting {
-        Submitting::Typed { chat, view, cx } => {
-            let tag = plan_for(typed);
-            LAST_PLAN.store(tag, Ordering::Relaxed);
-            let command = TypedCommand {
-                chat: Some(chat),
-                is_correction: tag == PLAN_CORRECTION,
-                ..TypedCommand::new(typed, channel_id)
-            };
-            let has_text = !typed.trim().is_empty();
-            let is_discords = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
-            if let Some(host) = host().filter(|host| !is_discords && host.is_command(typed)) {
-                unsafe { drop_plan(bindings, plan) };
-                answer(PLAN_NOTHING);
-                let shows_wrong_option = !host.is_complete(typed)
-                    && unsafe { show_wrong_option(bindings, state, view, cx, channel_id, typed) };
-                if !shows_wrong_option && start_running(&command) {
-                    host.run(command);
-                }
-            } else if has_text && (is_message(tag) || command.is_correction) && wants_messages() {
-                unsafe { drop_plan(bindings, plan) };
-                answer(PLAN_NOTHING);
-                hand_to_plugins(command);
-            }
-            unsafe { hold_message(bindings, plan, typed) };
-        }
-        Submitting::Finishing {
-            command, content, ..
-        } => {
-            // Someone went on typing, or to another channel.
-            let is_same = command.text == typed && command.channel_id == channel_id;
-            let is_done = match &content {
-                _ if !is_same => false,
-                None => {
-                    answer(PLAN_CLEAR);
-                    true
-                }
-                Some(content) => {
-                    let tag = plan_for(content);
-                    // Discord says itself why it did not send something.
-                    let is_taken =
-                        is_message(tag) || matches!(tag, PLAN_TOO_LONG | PLAN_BLOCKED);
-                    if !is_taken {
-                        unsafe { drop_plan(bindings, plan) };
+        match submitting {
+            Submitting::Typed { chat, view, cx } => {
+                let tag = plan_for(typed);
+                LAST_PLAN.store(tag, Ordering::Relaxed);
+                let command = TypedCommand {
+                    chat: Some(chat),
+                    is_correction: tag == PLAN_CORRECTION,
+                    ..TypedCommand::new(typed, channel_id)
+                };
+                let has_text = !typed.trim().is_empty();
+                let is_discords = matches!(tag, PLAN_BOT_COMMAND | PLAN_DISCORD_COMMAND);
+                if let Some(host) = host().filter(|host| !is_discords && host.is_command(typed)) {
+                    unsafe { drop_plan(bindings, plan) };
+                    answer(PLAN_NOTHING);
+                    let shows_wrong_option = !host.is_complete(typed)
+                        && unsafe {
+                            show_wrong_option(bindings, state, view, cx, channel_id, typed)
+                        };
+                    if !shows_wrong_option && start_running(&command) {
+                        host.run(command);
                     }
-                    is_taken
+                } else if has_text && (is_message(tag) || command.is_correction) && wants_messages()
+                {
+                    unsafe { drop_plan(bindings, plan) };
+                    answer(PLAN_NOTHING);
+                    hand_to_plugins(command);
                 }
-            };
-            if !is_done {
-                answer(PLAN_NOTHING);
+                unsafe { hold_message(bindings, plan, typed) };
             }
-            unsafe { hold_message(bindings, plan, content.as_deref().unwrap_or_default()) };
-            SUBMITTING.set(Some(Submitting::Finishing {
-                command,
-                content,
-                is_done,
-            }));
+            Submitting::Finishing {
+                command, content, ..
+            } => {
+                // Someone went on typing, or to another channel.
+                let is_same = command.text == typed && command.channel_id == channel_id;
+                let is_done = match &content {
+                    _ if !is_same => false,
+                    None => {
+                        answer(PLAN_CLEAR);
+                        true
+                    }
+                    Some(content) => {
+                        let tag = plan_for(content);
+                        // Discord says itself why it did not send something.
+                        let is_taken =
+                            is_message(tag) || matches!(tag, PLAN_TOO_LONG | PLAN_BLOCKED);
+                        if !is_taken {
+                            unsafe { drop_plan(bindings, plan) };
+                        }
+                        is_taken
+                    }
+                };
+                if !is_done {
+                    answer(PLAN_NOTHING);
+                }
+                unsafe { hold_message(bindings, plan, content.as_deref().unwrap_or_default()) };
+                SUBMITTING.set(Some(Submitting::Finishing {
+                    command,
+                    content,
+                    is_done,
+                }));
+            }
         }
-    }
-    plan
+        plan
+    },
+        fallback => plan,
+    )
 }
 
 type ChatOptions = [u64; 21];
@@ -919,17 +950,31 @@ pub unsafe extern "C" fn sunrise_command_list_detour(
     list: *mut c_void,
     rows: *mut CommandRows,
 ) -> *mut c_void {
-    let orig = ORIG_COMMAND_LIST.load(Ordering::Acquire);
-    if orig.is_null() {
-        return list;
-    }
-    let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
-    unsafe {
-        if let Some(longer) = with_plugin_commands(*rows) {
-            *rows = longer;
-        }
-        orig(list, rows)
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_command_list_detour",
+        {
+            let orig = ORIG_COMMAND_LIST.load(Ordering::Acquire);
+            if orig.is_null() {
+                return list;
+            }
+            let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
+            unsafe {
+                if let Some(longer) = with_plugin_commands(*rows) {
+                    *rows = longer;
+                }
+                orig(list, rows)
+            }
+        },
+        fallback => {
+            let orig = ORIG_COMMAND_LIST.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(list, rows) }
+            } else {
+                list
+            }
+        },
+    )
 }
 
 unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
@@ -1094,43 +1139,51 @@ pub unsafe extern "C" fn sunrise_typed_command_detour(
     language: *mut c_void,
     language_vtable: *const c_void,
 ) -> *mut FoundCommand {
-    let orig = ORIG_TYPED_COMMAND.load(Ordering::Acquire);
-    if orig.is_null() {
-        return found;
-    }
-    let orig: FnTypedCommand = unsafe { std::mem::transmute(orig) };
-    unsafe {
-        orig(
-            found,
-            state,
-            channel_id,
-            text,
-            text_len,
-            now,
-            is_fixed_time,
-            language,
-            language_vtable,
-        );
-        if (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+    sunrise_abi::ffi_guard!(
+        "sunrise_typed_command_detour",
+        {
+        let orig = ORIG_TYPED_COMMAND.load(Ordering::Acquire);
+        if orig.is_null() {
             return found;
         }
-        let typed = StaticStr {
-            ptr: text,
-            len: text_len,
-        };
-        let typed = typed.as_str().unwrap_or_default().trim_start();
-        let name_len = typed.find(char::is_whitespace).unwrap_or(typed.len());
-        let (name, options) = typed.split_at(name_len);
-        let row = find_plugin_row(|row| {
-            row.name.as_str().is_some_and(|other| other.eq_ignore_ascii_case(name))
-        });
-        if make_command(&mut (*found).command, state, row, language, language_vtable) {
-            (*found).section = "".into();
-            (*found).match_rank = 0;
-            (*found).options = options.into();
+        let orig: FnTypedCommand = unsafe { std::mem::transmute(orig) };
+        unsafe {
+            orig(
+                found,
+                state,
+                channel_id,
+                text,
+                text_len,
+                now,
+                is_fixed_time,
+                language,
+                language_vtable,
+            );
+            if (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+                return found;
+            }
+            let typed = StaticStr {
+                ptr: text,
+                len: text_len,
+            };
+            let typed = typed.as_str().unwrap_or_default().trim_start();
+            let name_len = typed.find(char::is_whitespace).unwrap_or(typed.len());
+            let (name, options) = typed.split_at(name_len);
+            let row = find_plugin_row(|row| {
+                row.name
+                    .as_str()
+                    .is_some_and(|other| other.eq_ignore_ascii_case(name))
+            });
+            if make_command(&mut (*found).command, state, row, language, language_vtable) {
+                (*found).section = "".into();
+                (*found).match_rank = 0;
+                (*found).options = options.into();
+            }
         }
-    }
-    found
+        found
+    },
+        fallback => found,
+    )
 }
 
 pub unsafe extern "C" fn sunrise_command_by_id_detour(
@@ -1142,24 +1195,30 @@ pub unsafe extern "C" fn sunrise_command_by_id_detour(
     language: *mut c_void,
     language_vtable: *const c_void,
 ) -> *mut Command {
-    let orig = ORIG_COMMAND_BY_ID.load(Ordering::Acquire);
-    if orig.is_null() {
-        return command;
-    }
-    let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
-    unsafe {
-        orig(command, state, channel_id, id, id_len, language, language_vtable);
-        if (*command)[0] != NO_COMMAND {
+    sunrise_abi::ffi_guard!(
+        "sunrise_command_by_id_detour",
+        {
+        let orig = ORIG_COMMAND_BY_ID.load(Ordering::Acquire);
+        if orig.is_null() {
             return command;
         }
-        let id = StaticStr {
-            ptr: id,
-            len: id_len,
-        };
-        let row = own_command_id(id).and_then(|id| find_plugin_row(|row| row.id == id));
-        make_command(command, state, row, language, language_vtable);
-    }
-    command
+        let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
+        unsafe {
+            orig(command, state, channel_id, id, id_len, language, language_vtable);
+            if (*command)[0] != NO_COMMAND {
+                return command;
+            }
+            let id = StaticStr {
+                ptr: id,
+                len: id_len,
+            };
+            let row = own_command_id(id).and_then(|id| find_plugin_row(|row| row.id == id));
+            make_command(command, state, row, language, language_vtable);
+        }
+        command
+    },
+        fallback => command,
+    )
 }
 
 pub unsafe extern "C" fn sunrise_command_selected_detour(
@@ -1171,19 +1230,31 @@ pub unsafe extern "C" fn sunrise_command_selected_detour(
     list_len: u64,
     query_len: u64,
 ) {
-    let orig = ORIG_COMMAND_SELECTED.load(Ordering::Acquire);
-    if orig.is_null() {
-        return;
-    }
-    let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
-    let [_, id, id_len, ..] = unsafe { *command };
-    let id = StaticStr {
-        ptr: id as *const u8,
-        len: id_len as usize,
-    };
-    if !own_command_id(id).is_some_and(is_plugins_id) {
-        unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_command_selected_detour",
+        {
+            let orig = ORIG_COMMAND_SELECTED.load(Ordering::Acquire);
+            if orig.is_null() {
+                return;
+            }
+            let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
+            let [_, id, id_len, ..] = unsafe { *command };
+            let id = StaticStr {
+                ptr: id as *const u8,
+                len: id_len as usize,
+            };
+            if !own_command_id(id).is_some_and(is_plugins_id) {
+                unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
+            }
+        },
+        fallback => {
+            let orig = ORIG_COMMAND_SELECTED.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
+            }
+        },
+    )
 }
 
 /// Commands that do not belong to a bot have negative numbers.

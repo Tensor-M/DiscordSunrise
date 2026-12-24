@@ -301,128 +301,154 @@ unsafe extern "system" fn hook_create_process_w(
     startup_info: *const c_void,
     process_information: *mut c_void,
 ) -> BOOL {
-    let orig_addr = ORIG_CREATE_PROCESS_W.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return FALSE;
-    }
-    let orig: CreateProcessWFn = unsafe { std::mem::transmute(orig_addr) };
-
-    let app_str = unsafe { read_wide_opt(application_name.0) };
-    let cmd_str = unsafe { read_wide_opt(command_line.0 as *const u16) };
-    let env_entries = unsafe {
-        parse_windows_env_block(
-            environment,
-            (creation_flags & CREATE_UNICODE_ENVIRONMENT_FLAG) != 0,
-        )
-    };
-    let launcher = LAUNCHER_PATH.lock().clone();
-    let block_crash = BLOCK_CRASH_HANDLERS_FLAG.load(Ordering::Acquire);
-
-    let restart_env = launcher
-        .as_deref()
-        .and_then(|launcher| restart_through_launcher(&env_entries, launcher));
-    if let Some(entries) = restart_env {
-        tracing::info!("Discord is restarting through Sunrise");
-        let mut block: Vec<u16> = Vec::new();
-        for entry in &entries {
-            block.extend(entry.encode_utf16());
-            block.push(0);
-        }
-        block.push(0);
-        return unsafe {
-            orig(
-                application_name,
-                command_line,
-                process_attributes,
-                thread_attributes,
-                inherit_handles,
-                creation_flags | CREATE_UNICODE_ENVIRONMENT_FLAG,
-                block.as_ptr().cast(),
-                current_directory,
-                startup_info,
-                process_information,
-            )
-        };
-    }
-
-    let mut decision = classify_process_launch_with_env(
-        app_str.as_deref(),
-        cmd_str.as_deref(),
-        &env_entries,
-        launcher.as_deref(),
-        block_crash,
-    );
-    if matches!(decision, ProcessLaunchDecision::BounceThroughLauncher { .. })
-        && (creation_flags & CREATE_NO_WINDOW_FLAG) != 0
-    {
-        decision = if block_crash {
-            ProcessLaunchDecision::BlockCrashReporter {
-                target: app_str
-                    .clone()
-                    .or_else(|| cmd_str.clone())
-                    .unwrap_or_else(|| "discord_no_window_child".to_owned()),
+    sunrise_abi::ffi_guard!(
+        "hook_create_process_w",
+        {
+            let orig_addr = ORIG_CREATE_PROCESS_W.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return FALSE;
             }
-        } else {
-            ProcessLaunchDecision::PassThrough
-        };
-    }
+            let orig: CreateProcessWFn = unsafe { std::mem::transmute(orig_addr) };
 
-    let crash_keys: Vec<String> = env_entries
-        .iter()
-        .filter_map(|e| e.split_once('=').map(|(k, _)| k))
-        .filter(|k| {
-            let kl = k.to_ascii_lowercase();
-            kl.contains("crash") || kl.contains("sentry") || kl.contains("errmon")
-        })
-        .map(str::to_owned)
-        .collect();
-    tracing::info!(
-        app = ?app_str,
-        cmd = ?cmd_str,
-        creation_flags,
-        env_null = environment.is_null(),
-        env_count = env_entries.len(),
-        crash_keys = ?crash_keys,
-        decision = ?decision,
-        "CreateProcessW intercepted"
-    );
+            let app_str = unsafe { read_wide_opt(application_name.0) };
+            let cmd_str = unsafe { read_wide_opt(command_line.0 as *const u16) };
+            let env_entries = unsafe {
+                parse_windows_env_block(
+                    environment,
+                    (creation_flags & CREATE_UNICODE_ENVIRONMENT_FLAG) != 0,
+                )
+            };
+            let launcher = LAUNCHER_PATH.lock().clone();
+            let block_crash = BLOCK_CRASH_HANDLERS_FLAG.load(Ordering::Acquire);
 
-    match decision {
-        ProcessLaunchDecision::PassThrough => unsafe {
-            orig(
-                application_name,
-                command_line,
-                process_attributes,
-                thread_attributes,
-                inherit_handles,
-                creation_flags,
-                environment,
-                current_directory,
-                startup_info,
-                process_information,
-            )
-        },
-        ProcessLaunchDecision::BlockCrashReporter { target } => {
-            record_telemetry_block("CreateProcessW", &target);
-            unsafe { SetLastError(ERROR_ACCESS_DENIED) };
-            FALSE
-        }
-        ProcessLaunchDecision::BounceThroughLauncher {
-            launcher_exe,
-            command_line: bounced_cmd,
-        } => {
-            let mut app_w: Vec<u16> = launcher_exe
-                .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
+            let restart_env = launcher
+                .as_deref()
+                .and_then(|launcher| restart_through_launcher(&env_entries, launcher));
+            if let Some(entries) = restart_env {
+                tracing::info!("Discord is restarting through Sunrise");
+                let mut block: Vec<u16> = Vec::new();
+                for entry in &entries {
+                    block.extend(entry.encode_utf16());
+                    block.push(0);
+                }
+                block.push(0);
+                return unsafe {
+                    orig(
+                        application_name,
+                        command_line,
+                        process_attributes,
+                        thread_attributes,
+                        inherit_handles,
+                        creation_flags | CREATE_UNICODE_ENVIRONMENT_FLAG,
+                        block.as_ptr().cast(),
+                        current_directory,
+                        startup_info,
+                        process_information,
+                    )
+                };
+            }
+
+            let mut decision = classify_process_launch_with_env(
+                app_str.as_deref(),
+                cmd_str.as_deref(),
+                &env_entries,
+                launcher.as_deref(),
+                block_crash,
+            );
+            if matches!(decision, ProcessLaunchDecision::BounceThroughLauncher { .. })
+                && (creation_flags & CREATE_NO_WINDOW_FLAG) != 0
+            {
+                decision = if block_crash {
+                    ProcessLaunchDecision::BlockCrashReporter {
+                        target: app_str
+                            .clone()
+                            .or_else(|| cmd_str.clone())
+                            .unwrap_or_else(|| "discord_no_window_child".to_owned()),
+                    }
+                } else {
+                    ProcessLaunchDecision::PassThrough
+                };
+            }
+
+            let crash_keys: Vec<String> = env_entries
+                .iter()
+                .filter_map(|e| e.split_once('=').map(|(k, _)| k))
+                .filter(|k| {
+                    let kl = k.to_ascii_lowercase();
+                    kl.contains("crash") || kl.contains("sentry") || kl.contains("errmon")
+                })
+                .map(str::to_owned)
                 .collect();
-            app_w.push(0);
-            let mut cmd_w: Vec<u16> = bounced_cmd.encode_utf16().collect();
-            cmd_w.push(0);
+            tracing::info!(
+                app = ?app_str,
+                cmd = ?cmd_str,
+                creation_flags,
+                env_null = environment.is_null(),
+                env_count = env_entries.len(),
+                crash_keys = ?crash_keys,
+                decision = ?decision,
+                "CreateProcessW intercepted"
+            );
+
+            match decision {
+                ProcessLaunchDecision::PassThrough => unsafe {
+                    orig(
+                        application_name,
+                        command_line,
+                        process_attributes,
+                        thread_attributes,
+                        inherit_handles,
+                        creation_flags,
+                        environment,
+                        current_directory,
+                        startup_info,
+                        process_information,
+                    )
+                },
+                ProcessLaunchDecision::BlockCrashReporter { target } => {
+                    record_telemetry_block("CreateProcessW", &target);
+                    unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+                    FALSE
+                }
+                ProcessLaunchDecision::BounceThroughLauncher {
+                    launcher_exe,
+                    command_line: bounced_cmd,
+                } => {
+                    let mut app_w: Vec<u16> = launcher_exe
+                        .as_os_str()
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .collect();
+                    app_w.push(0);
+                    let mut cmd_w: Vec<u16> = bounced_cmd.encode_utf16().collect();
+                    cmd_w.push(0);
+                    unsafe {
+                        orig(
+                            PCWSTR(app_w.as_ptr()),
+                            PWSTR(cmd_w.as_mut_ptr()),
+                            process_attributes,
+                            thread_attributes,
+                            inherit_handles,
+                            creation_flags,
+                            environment,
+                            current_directory,
+                            startup_info,
+                            process_information,
+                        )
+                    }
+                }
+            }
+        },
+        fallback => {
+            let orig_addr = ORIG_CREATE_PROCESS_W.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return FALSE;
+            }
+            let orig: CreateProcessWFn = unsafe { std::mem::transmute(orig_addr) };
             unsafe {
                 orig(
-                    PCWSTR(app_w.as_ptr()),
-                    PWSTR(cmd_w.as_mut_ptr()),
+                    application_name,
+                    command_line,
                     process_attributes,
                     thread_attributes,
                     inherit_handles,
@@ -434,7 +460,7 @@ unsafe extern "system" fn hook_create_process_w(
                 )
             }
         }
-    }
+    )
 }
 
 pub struct ProcessLaunchHook {

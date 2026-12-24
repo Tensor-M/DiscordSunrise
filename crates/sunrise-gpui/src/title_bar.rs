@@ -200,7 +200,9 @@ pub fn register_update_callback(callback: impl Fn() + Send + Sync + 'static) {
     *ON_UPDATE.lock() = Some(Arc::new(callback));
 }
 
-pub(crate) unsafe extern "C" fn drop_nothing(_data: *mut c_void) {}
+pub(crate) unsafe extern "C" fn drop_nothing(_data: *mut c_void) {
+    sunrise_abi::ffi_guard!("drop_nothing", {}, fallback => ())
+}
 
 unsafe extern "C" fn sunrise_update_clicked(
     _data: *mut c_void,
@@ -208,10 +210,16 @@ unsafe extern "C" fn sunrise_update_clicked(
     _window: *mut c_void,
     _app: *mut c_void,
 ) {
-    let callback = ON_UPDATE.lock().clone();
-    if let Some(update) = callback {
-        update();
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_update_clicked",
+        {
+        let callback = ON_UPDATE.lock().clone();
+        if let Some(update) = callback {
+            update();
+        }
+    },
+        fallback => (),
+    )
 }
 
 fn title_bar_button() -> Option<FnTitleBarButton> {
@@ -226,16 +234,22 @@ pub unsafe extern "C" fn sunrise_title_bar_detour(
     window: *mut c_void,
     cx: *mut *mut c_void,
 ) -> *mut c_void {
-    let orig = ORIG_TITLE_BAR.load(Ordering::Acquire);
-    if orig.is_null() {
-        return out;
-    }
-    let orig: FnTitleBar = unsafe { std::mem::transmute(orig) };
-    let returned = unsafe { orig(out, view, flags, window, cx) };
-    if is_update_ready() || has_title_bar_buttons() {
-        unsafe { add_sunrise_buttons(&mut *out.cast(), *cx) };
-    }
-    returned
+    sunrise_abi::ffi_guard!(
+        "sunrise_title_bar_detour",
+        {
+        let orig = ORIG_TITLE_BAR.load(Ordering::Acquire);
+        if orig.is_null() {
+            return out;
+        }
+        let orig: FnTitleBar = unsafe { std::mem::transmute(orig) };
+        let returned = unsafe { orig(out, view, flags, window, cx) };
+        if is_update_ready() || has_title_bar_buttons() {
+            unsafe { add_sunrise_buttons(&mut *out.cast(), *cx) };
+        }
+        returned
+    },
+        fallback => out,
+    )
 }
 
 unsafe fn add_sunrise_buttons(title_bar: &mut [u8; PHOENIX_DIV_SIZE], app: *mut c_void) {
@@ -365,48 +379,78 @@ pub unsafe extern "C" fn sunrise_title_bar_button_detour(
     custom_size: usize,
     app: *mut c_void,
 ) -> *mut c_void {
-    let Some(build) = title_bar_button() else {
-        return out;
-    };
-    let build_with = |color: usize| unsafe {
-        build(
-            out,
-            id,
-            id_len,
-            icon,
-            tooltip,
-            selected,
-            disabled,
-            color_type,
-            color,
-            offset_type,
-            offset,
-            badge,
-            size,
-            custom_size,
-            app,
-        )
-    };
-    let shared = BINDINGS.get().filter(|bindings| {
-        is_update_ready()
-            && unsafe { std::slice::from_raw_parts(id, id_len) } == DISCORD_BUTTON
-            && unsafe { (bindings.update_state)(app) } == DISCORD_READY
-    });
-    let Some(bindings) = shared else {
-        return build_with(color);
-    };
-    let green = (color as u32).to_be_bytes();
-    let Some([left, right]) = build_icon_halves(green) else {
-        return build_with(color);
-    };
-    if let Some(materializer) = global_materializer() {
-        unsafe { replace_tooltip(materializer.host().as_ref(), tooltip) };
-    }
-    let returned = build_with(0);
-    for mut half in [left, right] {
-        unsafe { (bindings.push_child)(out, &mut half) };
-    }
-    returned
+    sunrise_abi::ffi_guard!(
+        "sunrise_title_bar_button_detour",
+        {
+            let Some(build) = title_bar_button() else {
+                return out;
+            };
+            let build_with = |color: usize| unsafe {
+                build(
+                    out,
+                    id,
+                    id_len,
+                    icon,
+                    tooltip,
+                    selected,
+                    disabled,
+                    color_type,
+                    color,
+                    offset_type,
+                    offset,
+                    badge,
+                    size,
+                    custom_size,
+                    app,
+                )
+            };
+            let shared = BINDINGS.get().filter(|bindings| {
+                is_update_ready()
+                    && unsafe { std::slice::from_raw_parts(id, id_len) } == DISCORD_BUTTON
+                    && unsafe { (bindings.update_state)(app) } == DISCORD_READY
+            });
+            let Some(bindings) = shared else {
+                return build_with(color);
+            };
+            let green = (color as u32).to_be_bytes();
+            let Some([left, right]) = build_icon_halves(green) else {
+                return build_with(color);
+            };
+            if let Some(materializer) = global_materializer() {
+                unsafe { replace_tooltip(materializer.host().as_ref(), tooltip) };
+            }
+            let returned = build_with(0);
+            for mut half in [left, right] {
+                unsafe { (bindings.push_child)(out, &mut half) };
+            }
+            returned
+        },
+        fallback => {
+            if let Some(build) = title_bar_button() {
+                unsafe {
+                    build(
+                        out,
+                        id,
+                        id_len,
+                        icon,
+                        tooltip,
+                        selected,
+                        disabled,
+                        color_type,
+                        color,
+                        offset_type,
+                        offset,
+                        badge,
+                        size,
+                        custom_size,
+                        app,
+                    )
+                }
+            } else {
+                out
+            }
+        },
+    )
 }
 
 unsafe fn replace_tooltip(host: &dyn PhoenixHostOps, tooltip: *mut PhoenixSharedString24) {
