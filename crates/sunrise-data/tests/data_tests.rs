@@ -1503,6 +1503,8 @@ async fn loopback_proxy_blocks_telemetry_and_crash_reports_by_default() {
 fn download_follows_redirects_and_stops_at_the_limit() {
     use std::io::{Read, Write};
 
+    let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other_listener.local_addr().unwrap().port();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -1512,22 +1514,63 @@ fn download_follows_redirects_and_stops_at_the_limit() {
             let len = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..len]).into_owned();
             let reply = match request.split(' ').nth(1).unwrap() {
-                "/app" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
-                "/old" => "HTTP/1.1 302 Found\r\nLocation: /app\r\nContent-Length: 0\r\n\r\n",
-                "/loop" => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
-                _ => "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/app\r\nContent-Length: 0\r\n\r\n",
+                "/app" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone".to_owned(),
+                "/old" => "HTTP/1.1 302 Found\r\nLocation: /app\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned(),
+                "/loop" => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned(),
+                "/proto-rel" => {
+                    "HTTP/1.1 302 Found\r\nLocation: //evil.example/app\r\nContent-Length: 0\r\n\r\n"
+                        .to_owned()
+                }
+                "/other-port" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/app\r\nContent-Length: 0\r\n\r\n"
+                ),
+                _ => "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/app\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned(),
             };
             stream.write_all(reply.as_bytes()).unwrap();
         }
     });
+
+    // Default download() must reject loopback HTTP.
+    assert!(matches!(
+        sunrise_data::download(&format!("{address}/app"), 4, Duration::from_secs(5)),
+        Err(DataError::DisallowedHost(_))
+    ));
+
     let get = |path: &str, limit| {
-        sunrise_data::download(&format!("{address}{path}"), limit, Duration::from_secs(5))
+        let mut opts = sunrise_data::DownloadOptions::new(limit, Duration::from_secs(5));
+        opts.allow_loopback_http = true;
+        sunrise_data::download_with_options(&format!("{address}{path}"), &opts)
     };
     assert_eq!(get("/app", 4).unwrap(), b"done");
     assert_eq!(get("/old", 4).unwrap(), b"done");
     assert!(get("/app", 3).is_err());
     assert!(get("/loop", 4).is_err());
-    assert!(get("/away", 4).is_err());
+    assert!(matches!(get("/away", 4), Err(DataError::DisallowedHost(_))));
+    assert!(matches!(get("/proto-rel", 4), Err(DataError::DisallowedHost(_))));
+    assert!(matches!(get("/other-port", 4), Err(DataError::DisallowedHost(_))));
+    drop(other_listener);
+}
+
+#[test]
+fn download_blocks_private_and_loopback_ips_by_default() {
+    for url in [
+        "http://127.0.0.1:80/secret",
+        "https://127.0.0.1:443/secret",
+        "https://[::1]:443/secret",
+        "https://10.0.0.1/secret",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://0.0.0.0/secret",
+        "https://[::ffff:127.0.0.1]/secret",
+    ] {
+        let err = sunrise_data::download(url, 1024, Duration::from_secs(2)).unwrap_err();
+        assert!(
+            matches!(err, DataError::DisallowedHost(_)),
+            "expected DisallowedHost for {url}, got {err}"
+        );
+    }
 }
 
 fn loaded_message(id: u64, content: &str, edited: Option<&str>) -> String {

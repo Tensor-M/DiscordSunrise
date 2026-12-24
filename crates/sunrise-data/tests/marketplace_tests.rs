@@ -12,10 +12,11 @@ use hyper_util::rt::TokioIo;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::CertificateDer;
 use sunrise_data::{
-    DataError, MARKETPLACE_SCHEMA_VERSION, MarketplaceAsset, MarketplaceAuthor,
+    DataError, DownloadOptions, MARKETPLACE_SCHEMA_VERSION, MarketplaceAsset, MarketplaceAuthor,
     MarketplaceCategory, MarketplaceClient, MarketplaceConfig, MarketplaceEntry, MarketplaceIndex,
-    MarketplaceSource, compute_sha256_hex, filter_entries, sanitize_discord_invite,
-    validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
+    MarketplaceSource, compute_sha256_hex, download_with_options, filter_entries,
+    sanitize_discord_invite, validate_plugin_id, validate_relative_path, verify_sha256_hex,
+    version_satisfies,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -431,6 +432,7 @@ async fn reads_the_catalog_from_the_registry_and_keeps_it_for_later() {
     let client = |branch: &str| {
         let mut cfg = MarketplaceConfig::new(&data_dir);
         cfg.registry_url = Some(url(branch));
+        cfg.allow_loopback_http = true;
         cfg.tls_config = Some(tls.clone());
         cfg.request_timeout = Duration::from_secs(5);
         MarketplaceClient::new(cfg).unwrap()
@@ -515,4 +517,399 @@ fn the_built_catalog_loads_and_installs() {
     assert_eq!(client.list_installed().unwrap().len(), count);
     assert!(client.uninstall("clear-urls").unwrap());
     assert_eq!(client.list_installed().unwrap().len(), count - 1);
+}
+
+#[test]
+fn rejects_reserved_and_duplicate_asset_paths() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let catalog_dir = data_dir.join("marketplace");
+    let bundle = b"export default { safe: true };";
+    let evil = b"export default { safe: false };";
+    let icon = b"<svg></svg>";
+
+    let asset = |path: &str, bytes: &[u8]| MarketplaceAsset {
+        path: path.to_owned(),
+        sha256: compute_sha256_hex(bytes),
+        source: "asset.bin".to_owned(),
+    };
+
+    let bad_entries = vec![
+        make_entry("collide-plugin", "CollidePlugin", MarketplaceCategory::Utility, bundle, vec![asset("plugin.js", evil)], "ok.js"),
+        make_entry("collide-upper", "CollideUpper", MarketplaceCategory::Utility, bundle, vec![asset("PLUGIN.JS", evil)], "ok.js"),
+        make_entry("collide-manifest", "CollideManifest", MarketplaceCategory::Utility, bundle, vec![asset("manifest.json", evil)], "ok.js"),
+        make_entry("collide-manifest-mixed", "CollideManifestMixed", MarketplaceCategory::Utility, bundle, vec![asset("Manifest.JSON", evil)], "ok.js"),
+        make_entry("collide-nested", "CollideNested", MarketplaceCategory::Utility, bundle, vec![asset("plugin.js/nested.txt", evil)], "ok.js"),
+        make_entry(
+            "dup-case",
+            "DupCase",
+            MarketplaceCategory::Utility,
+            bundle,
+            vec![asset("assets/Icon.svg", icon), asset("assets/icon.svg", icon)],
+            "ok.js",
+        ),
+        make_entry(
+            "dup-slash",
+            "DupSlash",
+            MarketplaceCategory::Utility,
+            bundle,
+            vec![asset("assets\\icon.svg", icon), asset("assets/ICON.SVG", icon)],
+            "ok.js",
+        ),
+    ];
+    let good_entry = make_entry(
+        "good-plugin",
+        "GoodPlugin",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![asset("assets/icon.svg", icon)],
+        "ok.js",
+    );
+
+    let mut all = bad_entries.clone();
+    all.push(good_entry);
+    write_local_catalog(
+        &catalog_dir,
+        all,
+        &[("ok.js", bundle), ("asset.bin", icon)],
+    );
+
+    let client = MarketplaceClient::from_data_dir(&data_dir).unwrap();
+    for bad in &bad_entries {
+        assert!(
+            matches!(client.verify_entry(bad), Err(DataError::InvalidArgument(_))),
+            "expected invalid asset path for {}",
+            bad.id
+        );
+    }
+
+    let index = client.load_local_index().unwrap();
+    let ids: Vec<_> = index.plugins.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["good-plugin"]);
+}
+
+#[test]
+fn rejects_unpinned_and_insecure_catalog_resource_urls() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let bundle = b"export default {};";
+    let icon = b"<svg></svg>";
+
+    let mut cfg = MarketplaceConfig::new(&data_dir);
+    cfg.registry_url = Some("https://registry.example.test/catalog/index.json".to_owned());
+    cfg.allowed_hosts = vec!["cdn.example.test".to_owned()];
+    let client = MarketplaceClient::new(cfg).unwrap();
+
+    let same_origin = make_entry(
+        "same-origin",
+        "SameOrigin",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![MarketplaceAsset {
+            path: "assets/icon.svg".to_owned(),
+            sha256: compute_sha256_hex(icon),
+            source: "https://registry.example.test/catalog/icon.svg".to_owned(),
+        }],
+        "https://registry.example.test/catalog/plugin.js",
+    );
+    assert!(client.verify_entry(&same_origin).is_ok());
+
+    let allowlisted = make_entry(
+        "allowlisted",
+        "Allowlisted",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![MarketplaceAsset {
+            path: "assets/icon.svg".to_owned(),
+            sha256: compute_sha256_hex(icon),
+            source: "https://cdn.example.test/icon.svg".to_owned(),
+        }],
+        "https://cdn.example.test/plugin.js",
+    );
+    assert!(client.verify_entry(&allowlisted).is_ok());
+
+    for bad_bundle_url in [
+        "http://registry.example.test/catalog/plugin.js",
+        "https://evil.example.test/plugin.js",
+        "https://registry.example.test:8443/catalog/plugin.js",
+        "ftp://registry.example.test/catalog/plugin.js",
+    ] {
+        let entry = make_entry(
+            "bad-bundle",
+            "BadBundle",
+            MarketplaceCategory::Utility,
+            bundle,
+            vec![],
+            bad_bundle_url,
+        );
+        assert!(
+            matches!(client.verify_entry(&entry), Err(DataError::DisallowedHost(_))),
+            "expected DisallowedHost for bundle url {bad_bundle_url}"
+        );
+    }
+
+    let file_entry = make_entry(
+        "file-bundle",
+        "FileBundle",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![],
+        "file:///etc/passwd",
+    );
+    assert!(client.verify_entry(&file_entry).is_err());
+
+    for bad_asset_url in [
+        "https://evil.example.test/icon.svg",
+        "http://cdn.example.test/icon.svg",
+        "https://registry.example.test:8443/icon.svg",
+    ] {
+        let entry = make_entry(
+            "bad-asset-url",
+            "BadAssetUrl",
+            MarketplaceCategory::Utility,
+            bundle,
+            vec![MarketplaceAsset {
+                path: "assets/icon.svg".to_owned(),
+                sha256: compute_sha256_hex(icon),
+                source: bad_asset_url.to_owned(),
+            }],
+            "plugins/ok.js",
+        );
+        assert!(
+            matches!(client.verify_entry(&entry), Err(DataError::DisallowedHost(_))),
+            "expected DisallowedHost for asset source {bad_asset_url}"
+        );
+    }
+
+    // Without a configured registry or allowed hosts, any URL-like resource is rejected.
+    let local_client = MarketplaceClient::from_data_dir(&data_dir).unwrap();
+    assert!(matches!(
+        local_client.verify_entry(&same_origin),
+        Err(DataError::DisallowedHost(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn https_redirects_reject_cross_origin_protocol_relative_and_downgrades() {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der.into())
+            .unwrap(),
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let listener_b = TcpListener::bind("localhost:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let acceptor_b = TlsAcceptor::from(Arc::clone(&server_cfg));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_b.accept().await {
+            let Ok(tls_stream) = acceptor_b.accept(stream).await else {
+                continue;
+            };
+            let service = service_fn(|_req: Request<Incoming>| {
+                let answer = Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"other")))
+                    .unwrap();
+                std::future::ready(Ok::<_, hyper::Error>(answer))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        }
+    });
+
+    let listener_a = TcpListener::bind("localhost:0").await.unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let acceptor_a = TlsAcceptor::from(server_cfg);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener_a.accept().await {
+            let Ok(tls_stream) = acceptor_a.accept(stream).await else {
+                continue;
+            };
+            let service = service_fn(move |req: Request<Incoming>| {
+                let answer = match req.uri().path() {
+                    "/ok" => Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from_static(b"ok")))
+                        .unwrap(),
+                    "/same-origin" => Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(http::header::LOCATION, "/ok")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    "/proto-rel" => Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(http::header::LOCATION, "//evil.example/ok")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    "/downgrade" => Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            http::header::LOCATION,
+                            format!("http://localhost:{port_a}/ok"),
+                        )
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    "/cross-origin" => Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            http::header::LOCATION,
+                            format!("https://localhost:{port_b}/ok"),
+                        )
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    _ => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                };
+                std::future::ready(Ok::<_, hyper::Error>(answer))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        }
+    });
+
+    // Without allow_loopback_http, even HTTPS to localhost is blocked post-DNS.
+    let mut strict_opts = DownloadOptions::new(1024, Duration::from_secs(5));
+    strict_opts.tls_config = Some(Arc::clone(&client_tls));
+    assert!(matches!(
+        download_with_options(&format!("https://localhost:{port_a}/ok"), &strict_opts),
+        Err(DataError::DisallowedHost(_))
+    ));
+
+    let mut opts = DownloadOptions::new(1024, Duration::from_secs(5));
+    opts.allow_loopback_http = true;
+    opts.tls_config = Some(Arc::clone(&client_tls));
+
+    assert_eq!(
+        download_with_options(&format!("https://localhost:{port_a}/same-origin"), &opts).unwrap(),
+        b"ok"
+    );
+    assert!(matches!(
+        download_with_options(&format!("https://localhost:{port_a}/proto-rel"), &opts),
+        Err(DataError::DisallowedHost(_))
+    ));
+    assert!(matches!(
+        download_with_options(&format!("https://localhost:{port_a}/downgrade"), &opts),
+        Err(DataError::DisallowedHost(_))
+    ));
+    assert!(matches!(
+        download_with_options(&format!("https://localhost:{port_a}/cross-origin"), &opts),
+        Err(DataError::DisallowedHost(_))
+    ));
+
+    // Explicitly allowlisting the redirect host permits HTTPS redirect.
+    opts.allowed_redirect_hosts = vec!["localhost".to_owned()];
+    assert_eq!(
+        download_with_options(&format!("https://localhost:{port_a}/cross-origin"), &opts).unwrap(),
+        b"other"
+    );
+}
+
+#[test]
+fn verify_installed_integrity_checks_assets_and_record_paths() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let catalog_dir = data_dir.join("marketplace");
+    let bundle = b"export default { id: 'integrity-demo' };";
+    let icon = b"<svg>clean</svg>";
+
+    let with_asset = make_entry(
+        "integrity-demo",
+        "IntegrityDemo",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![MarketplaceAsset {
+            path: "assets/icon.svg".to_owned(),
+            sha256: compute_sha256_hex(icon),
+            source: "plugins/integrity-demo/icon.svg".to_owned(),
+        }],
+        "plugins/integrity-demo.js",
+    );
+    let no_asset = make_entry(
+        "no-asset-demo",
+        "NoAssetDemo",
+        MarketplaceCategory::Utility,
+        bundle,
+        vec![],
+        "plugins/no-asset.js",
+    );
+    write_local_catalog(
+        &catalog_dir,
+        vec![with_asset, no_asset],
+        &[
+            ("plugins/integrity-demo.js", bundle),
+            ("plugins/integrity-demo/icon.svg", icon),
+            ("plugins/no-asset.js", bundle),
+        ],
+    );
+
+    let client = MarketplaceClient::from_data_dir(&data_dir).unwrap();
+    client.load_local_index().unwrap();
+    let pkg = client.install("integrity-demo").unwrap();
+    let _ = client.install("no-asset-demo").unwrap();
+    assert!(client.verify_installed_integrity("integrity-demo").unwrap());
+    assert_eq!(
+        pkg.record.asset_sha256.get("assets/icon.svg").map(String::as_str),
+        Some(compute_sha256_hex(icon).as_str())
+    );
+
+    // Tampering with an installed asset fails integrity verification.
+    fs::write(&pkg.asset_paths[0], b"<svg>tampered</svg>").unwrap();
+    assert!(!client.verify_installed_integrity("integrity-demo").unwrap());
+
+    // Restoring the asset restores integrity.
+    fs::write(&pkg.asset_paths[0], icon).unwrap();
+    assert!(client.verify_installed_integrity("integrity-demo").unwrap());
+
+    // Tampering with record.entry to traverse outside fails integrity verification.
+    let state_path = client.installed_state_path();
+    let original_state = fs::read(&state_path).unwrap();
+    let mut state_json: serde_json::Value = serde_json::from_slice(&original_state).unwrap();
+    state_json["plugins"]["integrity-demo"]["entry"] = "../../outside.js".into();
+    fs::write(&state_path, serde_json::to_vec_pretty(&state_json).unwrap()).unwrap();
+    assert!(!client.verify_installed_integrity("integrity-demo").unwrap());
+
+    // Tampering with record.id fails integrity verification.
+    let mut state_json: serde_json::Value = serde_json::from_slice(&original_state).unwrap();
+    state_json["plugins"]["integrity-demo"]["id"] = "../escape".into();
+    fs::write(&state_path, serde_json::to_vec_pretty(&state_json).unwrap()).unwrap();
+    assert!(!client.verify_installed_integrity("integrity-demo").unwrap());
+
+    // Legacy installed.json records without asset_sha256 deserialize cleanly.
+    let mut legacy_json: serde_json::Value = serde_json::from_slice(&original_state).unwrap();
+    legacy_json["plugins"]["integrity-demo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("asset_sha256");
+    legacy_json["plugins"]["no-asset-demo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("asset_sha256");
+    fs::write(&state_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+    let loaded = client.load_installed_registry().unwrap();
+    assert!(loaded.plugins["integrity-demo"].asset_sha256.is_empty());
+    // Missing asset hash fails closed for plugins with assets, while asset-less plugins still verify.
+    assert!(!client.verify_installed_integrity("integrity-demo").unwrap());
+    assert!(client.verify_installed_integrity("no-asset-demo").unwrap());
 }

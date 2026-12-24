@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sunrise_abi::{NoticeLevel, NoticeRequest, PluginNotifier, ShadowStoreReader};
-use sunrise_data::download;
+use sunrise_data::{DownloadOptions, download_with_options};
 use sunrise_gpui::title_bar::{register_update_callback, set_update_ready};
 use sunrise_hooks::update::{
     Update, UpdateSource, get_saved_app, get_saved_update, get_update_source, is_newer, read_update, save_update,
@@ -21,6 +21,11 @@ const INFO_TIMEOUT: Duration = Duration::from_secs(30);
 const APP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_INFO_BYTES: usize = 64 * 1024;
 const MAX_APP_BYTES: usize = 256 * 1024 * 1024;
+const UPDATE_REDIRECT_HOSTS: &[&str] = &[
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
 
 pub fn watch_for_updates(bridge: Arc<SunriseHostBridge>, data_dir: PathBuf) {
     let app = data_dir.join("sunrise.exe");
@@ -64,13 +69,27 @@ fn download_update(
     data_dir: &Path,
     source: &UpdateSource,
 ) -> Result<Option<Update>, Box<dyn std::error::Error>> {
-    let json = download(source.url, MAX_INFO_BYTES, INFO_TIMEOUT)?;
+    let update_download_options = |max_bytes: usize, timeout: Duration| {
+        let mut opts = DownloadOptions::new(max_bytes, timeout);
+        opts.allowed_redirect_hosts = UPDATE_REDIRECT_HOSTS
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect();
+        opts
+    };
+    let json = download_with_options(
+        source.url,
+        &update_download_options(MAX_INFO_BYTES, INFO_TIMEOUT),
+    )?;
     let update = read_update(&json, &source.key)?;
     if !is_newer(&update.version, VERSION) {
         return Ok(None);
     }
     if saved_update(data_dir, source).as_ref() != Some(&update) {
-        let app = download(&update.url, MAX_APP_BYTES, APP_TIMEOUT)?;
+        let app = download_with_options(
+            &update.url,
+            &update_download_options(MAX_APP_BYTES, APP_TIMEOUT),
+        )?;
         save_update(data_dir, &update, &app)?;
     }
     Ok(Some(update))
