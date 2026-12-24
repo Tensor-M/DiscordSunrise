@@ -5795,6 +5795,40 @@ fn the_page_is_closed_once_discord_renders_everything_without_its_settings() {
 }
 
 #[test]
+fn settings_buttons_stay_while_only_the_chat_redraws() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, list_committed_close_hitboxes, list_committed_hitboxes,
+        note_settings_modal_div_painted, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame, record_settings_close_hitbox_for_frame,
+    };
+
+    clear_committed_hitboxes();
+    let paint = |id: &str| {
+        record_native_hitbox_for_frame(id, ClipRectF::new(400.0, 300.0, 700.0, 420.0));
+    };
+    let is_there = |id: &str| list_committed_hitboxes().iter().any(|h| h.element_id == id);
+
+    paint("sunrise-market-open-card");
+    record_settings_close_hitbox_for_frame("us-close", ClipRectF::new(1180.0, 40.0, 1216.0, 76.0));
+    on_prepaint_frame_committed();
+    for _ in 0..200 {
+        paint("sunrise-chatbar-button");
+        note_settings_modal_div_painted(false);
+        on_prepaint_frame_committed();
+    }
+    assert!(is_there("sunrise-market-open-card"));
+    assert_eq!(list_committed_close_hitboxes().len(), 1);
+
+    paint("sunrise-tab-plugins");
+    on_prepaint_frame_committed();
+    assert!(!is_there("sunrise-market-open-card"));
+    assert!(is_there("sunrise-tab-plugins"));
+    assert!(is_there("sunrise-chatbar-button"));
+    clear_committed_hitboxes();
+}
+
+#[test]
 fn a_closed_menu_no_longer_takes_the_clicks_on_the_page() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;

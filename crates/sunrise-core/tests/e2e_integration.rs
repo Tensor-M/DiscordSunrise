@@ -1279,6 +1279,37 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     let session = build_default_session(tmp.path(), None, false, None);
     let gpui = session.bridge().gpui();
 
+    let sunrise_icon = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg");
+    assert!(sunrise_icon.is_some());
+    assert_eq!(
+        sunrise_gpui::assets::lookup_custom_asset("icons/PaymentTypeEpsUberweisung.svg"),
+        sunrise_icon
+    );
+
+    let has_icon = || {
+        sunrise_gpui::assets::lookup_custom_asset("sunrise/icons/silent-typing/keyboard.svg")
+            .is_some()
+    };
+    let has_button = || {
+        let buttons = gpui.chatbar.list_buttons();
+        buttons.iter().any(|b| b.id == "silent-typing-toggle")
+    };
+    let blocks_typing =
+        || sunrise_hooks::should_drop_endpoint("POST", "/channels/4001/typing");
+    assert_eq!(
+        session.runtime().js_host().loaded_plugin_ids(),
+        vec!["silent-typing".to_owned()]
+    );
+    for is_on in [true, false, true] {
+        session.handle_native_settings_action(
+            &sunrise_gpui::native_settings::NativeSettingsAction::TogglePlugin {
+                plugin_id: "silent-typing".to_owned(),
+                next_enabled: is_on,
+            },
+        );
+        assert_eq!((has_icon(), has_button(), blocks_typing()), (is_on, is_on, is_on));
+    }
+
     let pipe_name = format!(r"\\.\pipe\sunrise-qa-test-{}", std::process::id());
     let mut qa_server =
         sunrise_core::QaPipeServer::start_named(pipe_name.clone(), session.clone(), None);
