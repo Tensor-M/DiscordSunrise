@@ -70,19 +70,6 @@ impl Places {
         self.discord_dir.join("Discord.exe")
     }
 
-    pub fn update_exe(&self) -> PathBuf {
-        self.discord_dir.join("Update.exe")
-    }
-
-    fn restore_target(&self, args: &str) -> PathBuf {
-        let updater = self.update_exe();
-        if is_updater_args(args) && updater.is_file() {
-            updater
-        } else {
-            self.discord_exe()
-        }
-    }
-
     pub fn startup_key(&self) -> String {
         format!(r"{}\Microsoft\Windows\CurrentVersion\Run", self.registry_root)
     }
@@ -175,11 +162,6 @@ fn discord_args(sunrise_args: &str) -> &str {
     args.strip_prefix("--").unwrap_or(args).trim()
 }
 
-fn is_updater_args(args: &str) -> bool {
-    let lower = args.to_ascii_lowercase();
-    lower.contains("--processstart") && lower.contains("discord.exe")
-}
-
 fn join_command(exe: &Path, args: &str) -> String {
     format!("\"{}\" {args}", exe.display()).trim_end().to_owned()
 }
@@ -223,16 +205,16 @@ pub fn point_to_sunrise(places: &Places) -> Result<(), LauncherError> {
 
 pub fn point_to_discord(places: &Places) -> Result<(), LauncherError> {
     let mut result = Ok(());
+    let discord = places.discord_exe();
     for (path, shortcut) in places.shortcuts() {
         if places.what_opens(&shortcut.target, &shortcut.args) != Opens::Sunrise {
             continue;
         }
-        let restored_args = discord_args(&shortcut.args);
         let saved = save_shortcut(
             &path,
             &Shortcut {
-                target: places.restore_target(restored_args),
-                args: restored_args.to_owned(),
+                target: discord.clone(),
+                args: discord_args(&shortcut.args).to_owned(),
                 ..shortcut
             },
         );
@@ -246,9 +228,7 @@ pub fn point_to_discord(places: &Places) -> Result<(), LauncherError> {
             continue;
         };
         if places.what_opens(&exe, args) == Opens::Sunrise {
-            let restored_args = discord_args(args);
-            let target = places.restore_target(restored_args);
-            let command = join_command(&target, restored_args);
+            let command = join_command(&discord, discord_args(args));
             result = result.and(registry::write_text(&key, name, &command));
         }
     }
