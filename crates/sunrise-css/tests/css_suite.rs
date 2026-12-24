@@ -1143,3 +1143,140 @@ fn font_face_files_only_load_from_base_dir() {
         enabled_traversal.diagnostics
     );
 }
+
+#[test]
+fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
+    // 1. Root lookup, local shadowing (including indirect chain), and duplicate local overrides
+    let css = r#"
+        :root {
+            --accent: #112233;
+            --derived: var(--accent);
+            --pad: 6px;
+            --bg-file: "wallpapers/root-bg.png";
+            background-image: url(var(--bg-file));
+        }
+
+        #uses-root {
+            color: var(--accent);
+            padding: var(--pad);
+        }
+
+        #shadows-local {
+            --accent: #445566;
+            --pad: 10px;
+            --pad: 14px;
+            color: var(--derived);
+            padding: var(--pad);
+        }
+
+        #after-shadow {
+            color: var(--accent);
+            padding: var(--pad);
+        }
+    "#;
+
+    let sheet = compile_stylesheet(css);
+    assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
+
+    // :root background-image: url(var(--bg-file)) must resolve and update sheet.wallpaper
+    let wp = sheet.wallpaper.as_ref().expect("root wallpaper extracted");
+    assert_eq!(wp.url_or_path, "wallpapers/root-bg.png");
+
+    // 3 non-root rules + 1 :root rule (which has background-image non-var decl)
+    // Find rules by expected values in declaration order:
+    // rules[0]: #uses-root, rules[1]: #shadows-local, rules[2]: #after-shadow
+    // (Note: :root has background-image which yields empty visual/taffy/effect patches, so skipped)
+    assert_eq!(sheet.rules.len(), 3);
+
+    assert_eq!(sheet.rules[0].visual.text_color, Some(ColorValue::Rgba(0x11, 0x22, 0x33, 0xFF)));
+    assert_eq!(sheet.rules[0].taffy.padding, Some([Some(LengthValue::Px(6.0)); 4]));
+
+    // Local shadowing updates --accent (including through --derived) and duplicate --pad keeps last value (14px)
+    assert_eq!(sheet.rules[1].visual.text_color, Some(ColorValue::Rgba(0x44, 0x55, 0x66, 0xFF)));
+    assert_eq!(sheet.rules[1].taffy.padding, Some([Some(LengthValue::Px(14.0)); 4]));
+
+    // Subsequent rules still see the original root values without mutation
+    assert_eq!(sheet.rules[2].visual.text_color, Some(ColorValue::Rgba(0x11, 0x22, 0x33, 0xFF)));
+    assert_eq!(sheet.rules[2].taffy.padding, Some([Some(LengthValue::Px(6.0)); 4]));
+
+    // 2. Self-referential local variable cycle
+    let self_cycle = compile_stylesheet("#self-cycle { --loop: var(--loop); color: var(--loop); }");
+    assert!(
+        self_cycle.diagnostics.iter().any(|d| d.message.contains("cycle") && d.message.contains("--loop")),
+        "expected self-referential cycle diagnostic, got {:?}",
+        self_cycle.diagnostics
+    );
+
+    // 3. Mutually recursive local variable cycle (including across root and local scope)
+    let mutual_cycle = compile_stylesheet(
+        ":root { --a: var(--b); } #mutual { --b: var(--a); color: var(--a); }",
+    );
+    assert!(
+        mutual_cycle.diagnostics.iter().any(|d| d.message.contains("cycle")),
+        "expected mutual cycle diagnostic, got {:?}",
+        mutual_cycle.diagnostics
+    );
+
+    // 4. :root with local override before background-image: url(...)
+    let root_override_bg = compile_stylesheet(
+        r#"
+        :root {
+            --img: "wallpapers/first.png";
+            --img: "wallpapers/second.gif";
+            background-image: url(var(--img));
+        }
+        "#,
+    );
+    let wp2 = root_override_bg.wallpaper.as_ref().expect("root wallpaper extracted");
+    assert_eq!(wp2.url_or_path, "wallpapers/second.gif");
+    assert!(wp2.animated);
+}
+
+#[test]
+fn compile_ast_1000_rules_300_root_vars_benchmark() {
+    use sunrise_css::{compile_ast, parse_stylesheet_with_options, ParseOptions};
+
+    let mut css = String::with_capacity(64 * 1024);
+    css.push_str(":root {\n");
+    for v in 0..300 {
+        css.push_str(&format!("  --token-{v}: #{:02x}{:02x}{:02x};\n", (v * 3) % 256, (v * 7) % 256, (v * 11) % 256));
+    }
+    css.push_str("}\n");
+
+    for r in 0..1000 {
+        let var_idx = r % 300;
+        if r % 20 == 0 {
+            css.push_str(&format!(
+                "#rule-{r} {{ --local-pad: {}px; color: var(--token-{var_idx}); padding: var(--local-pad); }}\n",
+                (r % 16) + 2
+            ));
+        } else {
+            css.push_str(&format!(
+                "#rule-{r} {{ color: var(--token-{var_idx}); padding: {}px; }}\n",
+                (r % 16) + 2
+            ));
+        }
+    }
+
+    let ast = parse_stylesheet_with_options(&css, ParseOptions::default());
+    let options = CompileOptions::default();
+
+    // Warmup
+    let warmed = compile_ast(black_box(&ast), &options);
+    assert_eq!(warmed.rules.len(), 1000);
+    assert_eq!(warmed.tokens.len(), 300);
+    assert!(warmed.diagnostics.is_empty());
+
+    let iterations = 25usize;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let sheet = compile_ast(black_box(&ast), &options);
+        black_box(sheet.rules.len());
+    }
+    let elapsed = start.elapsed();
+    let ms_per_compile = elapsed.as_secs_f64() * 1000.0 / iterations as f64;
+    eprintln!(
+        "compile_ast_1000_rules_300_vars: {iterations} runs in {elapsed:?} => {ms_per_compile:.3} ms/compile"
+    );
+}
+
