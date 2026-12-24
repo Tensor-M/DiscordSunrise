@@ -3032,3 +3032,194 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+fn pack_guest_str(ptr: u32, len: u32) -> i64 {
+    (((ptr as u64) << 32) | (len as u64)) as i64
+}
+
+fn malformed_packed_string_cases() -> Vec<(&'static str, i64)> {
+    let cap = sunrise_runtime::MAX_CORE_PACKED_STRING_BYTES as u32;
+    vec![
+        ("max u32 len", pack_guest_str(0, u32::MAX)),
+        ("len above max cap", pack_guest_str(0, cap + 1)),
+        ("ptr + len u32 overflow", pack_guest_str(u32::MAX - 15, 32)),
+        ("ptr + len past memory size", pack_guest_str(65_536 - 8, 16)),
+        ("non-zero oob ptr with len 0", pack_guest_str(65_536 + 16, 0)),
+    ]
+}
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_describe() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    for (label, packed) in malformed_packed_string_cases() {
+        let wat = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {packed})
+            )"#
+        );
+        let wasm = wat::parse_str(&wat).expect("parse wat");
+        let err = runtime.wasm_host().describe_wasm_plugin(&wasm).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Wasm(_)),
+            "sunrise_describe ({label}) should return RuntimeError::Wasm, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_commands() {
+    let desc = r#"{"id":"bad-cmds","name":"Bad","version":"1","description":"bad"}"#;
+    let desc_packed = pack_guest_str(0, desc.len() as u32);
+    let desc_escaped = desc.replace('"', "\\\"");
+    for (label, packed) in malformed_packed_string_cases() {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let wat = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{desc_escaped}")
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {desc_packed})
+                (func (export "sunrise_on_start") (result i32)
+                    i32.const 0)
+                (func (export "sunrise_commands") (result i64)
+                    i64.const {packed})
+            )"#
+        );
+        let wasm = wat::parse_str(&wat).expect("parse wat");
+        let broker = PermissionBroker::from_scopes("bad-cmds", &["commands"]).expect("broker");
+        let err = runtime.wasm_host().load_wasm_plugin_bytes(broker, &wasm).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Wasm(_)),
+            "sunrise_commands ({label}) should return RuntimeError::Wasm, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_on_command() {
+    let desc = r#"{"id":"bad-on-cmd","name":"Bad","version":"1","description":"bad"}"#;
+    let cmds = r#"[{"name":"boom","description":"bad","options":[]}]"#;
+    let desc_packed = pack_guest_str(0, desc.len() as u32);
+    let cmds_offset = 256u32;
+    let cmds_packed = pack_guest_str(cmds_offset, cmds.len() as u32);
+    let desc_escaped = desc.replace('"', "\\\"");
+    let cmds_escaped = cmds.replace('"', "\\\"");
+    for (label, packed) in malformed_packed_string_cases() {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let wat = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{desc_escaped}")
+                (data (i32.const {cmds_offset}) "{cmds_escaped}")
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {desc_packed})
+                (func (export "sunrise_on_start") (result i32)
+                    i32.const 0)
+                (func (export "sunrise_commands") (result i64)
+                    i64.const {cmds_packed})
+                (func (export "sunrise_alloc") (param i32) (result i32)
+                    i32.const 1024)
+                (func (export "sunrise_on_command")
+                    (param i32 i32 i32 i32 i64 i64) (result i64)
+                    i64.const {packed})
+            )"#
+        );
+        let wasm = wat::parse_str(&wat).expect("parse wat");
+        let broker = PermissionBroker::from_scopes("bad-on-cmd", &["commands"]).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &wasm).expect("load plugin");
+        let err = runtime.execute_command("/boom", Some(10), None).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Wasm(_)),
+            "sunrise_on_command ({label}) should return RuntimeError::Wasm, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_transform_code_block_and_handles_edge_cases() {
+    let desc = r#"{"id":"bad-code","name":"Bad","version":"1","description":"bad"}"#;
+    let desc_packed = pack_guest_str(0, desc.len() as u32);
+    let desc_escaped = desc.replace('"', "\\\"");
+    for (label, packed) in malformed_packed_string_cases() {
+        let (runtime, _bridge, _frames) = make_runtime();
+        let bad_ptr = ((packed as u64) >> 32) as i32;
+        let bad_len = ((packed as u64) & 0xffff_ffff) as i32;
+        let wat = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (global $bad_dealloc (mut i32) (i32.const 0))
+                (data (i32.const 0) "{desc_escaped}")
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {desc_packed})
+                (func (export "sunrise_on_start") (result i32)
+                    i32.const 0)
+                (func (export "sunrise_alloc") (param i32) (result i32)
+                    i32.const 1024)
+                (func (export "sunrise_dealloc") (param $p i32) (param $l i32)
+                    (if (i32.and (i32.eq (local.get $p) (i32.const {bad_ptr}))
+                                 (i32.eq (local.get $l) (i32.const {bad_len})))
+                        (then (global.set $bad_dealloc (i32.const 1)))))
+                (func (export "sunrise_transform_code_block")
+                    (param $lp i32) (param $ll i32) (param i32) (param i32) (result i64)
+                    ;; Return empty string when probing whether dealloc was improperly called.
+                    (if (i32.eq (local.get $ll) (i32.const 5))
+                        (then
+                            (if (i32.eq (global.get $bad_dealloc) (i32.const 0))
+                                (then (return (i64.const {empty_valid})))
+                                (else (return (i64.const 0))))))
+                    i64.const {packed})
+            )"#,
+            empty_valid = pack_guest_str(16, 0),
+        );
+        let wasm = wat::parse_str(&wat).expect("parse wat");
+        let broker = PermissionBroker::from_scopes("bad-code", &[]).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &wasm).expect("load plugin");
+        let err = runtime
+            .wasm_host()
+            .transform_code_block("bad-code", "rs", "fn main() {}")
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Wasm(_)),
+            "sunrise_transform_code_block ({label}) should return RuntimeError::Wasm, got {err:?}"
+        );
+        // Probe with 5-byte language ("probe") to confirm bad pointer was never passed to sunrise_dealloc
+        // and that len == 0 with non-zero in-bounds ptr returns Ok(Some("")).
+        let probe = runtime
+            .wasm_host()
+            .transform_code_block("bad-code", "probe", "")
+            .expect("probe should succeed");
+        assert_eq!(
+            probe.as_deref(),
+            Some(""),
+            "sunrise_dealloc should not be called on malformed pointer ({label})"
+        );
+    }
+
+    // Also verify packed == 0 returns Ok(None).
+    let (runtime, _bridge, _frames) = make_runtime();
+    let wat_null = format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{desc_escaped}")
+            (func (export "sunrise_describe") (result i64)
+                i64.const {desc_packed})
+            (func (export "sunrise_on_start") (result i32)
+                i32.const 0)
+            (func (export "sunrise_alloc") (param i32) (result i32)
+                i32.const 1024)
+            (func (export "sunrise_transform_code_block")
+                (param i32 i32 i32 i32) (result i64)
+                i64.const 0)
+        )"#
+    );
+    let wasm_null = wat::parse_str(&wat_null).expect("parse wat");
+    let broker = PermissionBroker::from_scopes("bad-code", &[]).expect("broker");
+    runtime.wasm_host().load_wasm_plugin_bytes(broker, &wasm_null).expect("load plugin");
+    let res = runtime
+        .wasm_host()
+        .transform_code_block("bad-code", "rs", "fn main() {}")
+        .expect("packed == 0 should succeed");
+    assert_eq!(res, None);
+}

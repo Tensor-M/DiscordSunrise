@@ -38,6 +38,7 @@ wasmtime::component::bindgen!({
 pub const DEFAULT_WASM_MEMORY_RESERVATION: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_WASM_MEMORY_GUARD_SIZE: u64 = 64 * 1024;
 pub const DEFAULT_WASM_STORE_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+pub const MAX_CORE_PACKED_STRING_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_WASM_TABLE_ELEMENT_LIMIT: usize = 10_000;
 pub const DEFAULT_EPOCH_TICK_MS: u64 = 10;
 pub const DEFAULT_EPOCH_DEADLINE_TICKS: u64 = 5;
@@ -1744,16 +1745,42 @@ fn read_and_free_packed_string(
     }
     let ptr = (packed >> 32) as usize;
     let len = (packed & 0xffff_ffff) as usize;
+    if len > MAX_CORE_PACKED_STRING_BYTES {
+        return Err(RuntimeError::Wasm(format!(
+            "core wasm packed string length {len} exceeds maximum {MAX_CORE_PACKED_STRING_BYTES} bytes"
+        )));
+    }
     let memory = instance
         .get_memory(&mut *store, "memory")
         .ok_or_else(|| RuntimeError::Wasm("core wasm missing memory export".to_owned()))?;
-    let mut buf = vec![0u8; len];
-    memory
-        .read(&mut *store, ptr, &mut buf)
-        .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
+    let mem_size = memory.data_size(&*store);
+    let end = ptr.checked_add(len).ok_or_else(|| {
+        RuntimeError::Wasm(format!(
+            "core wasm packed string range {ptr}..+{len} overflows address space"
+        ))
+    })?;
+    if end > mem_size {
+        return Err(RuntimeError::Wasm(format!(
+            "core wasm packed string range {ptr}..{end} out of bounds for memory size {mem_size}"
+        )));
+    }
+    let text_result = {
+        let bytes = &memory.data(&*store)[ptr..end];
+        std::str::from_utf8(bytes)
+            .map_err(|e| RuntimeError::Wasm(e.to_string()))
+            .and_then(|s| {
+                let mut text = String::new();
+                text.try_reserve_exact(s.len()).map_err(|e| {
+                    RuntimeError::Wasm(format!(
+                        "failed to allocate host string for core wasm output: {e}"
+                    ))
+                })?;
+                text.push_str(s);
+                Ok(text)
+            })
+    };
     free_guest_bytes(store, instance, ptr as i32, len as i32);
-    let text = String::from_utf8(buf).map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-    Ok(Some(text))
+    Ok(Some(text_result?))
 }
 
 fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<(), RuntimeError> {
