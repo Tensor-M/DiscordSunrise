@@ -226,7 +226,7 @@
     {
       "id": "translate",
       "name": "Translate",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -235,7 +235,7 @@
         }
       ],
       "description": "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
-      "readme_markdown": "# Translate\n\nTranslates messages, and what you write before it is sent. The text goes to the service that you choose, which is Google at first.\n\n## Features\n- Point at a message and click the language symbol. The translation shows under the message.\n- Translates every message you see by itself, if you turn that on.\n- A button in the chat bar translates your own messages and edits before Discord sends them. If that fails, nothing is sent and your text stays where it is.\n- `/translate` shows a translation that only you can see.\n- Leaves mentions, links, emojis and code alone. Slash commands are sent as you write them.\n- Works with Google without a key. Google Cloud, DeepL and a LibreTranslate server of your own work too.\n\n> Google, or the service that you choose, gets the text of everything that you translate.\n\n```text\n/translate Guten Morgen\n```",
+      "readme_markdown": "# Translate\n\nTranslates messages, and what you write before it is sent. The text goes to the service that you choose, which is Google at first.\n\n## Features\n- Point at a message and click the language symbol. The translation shows under the message.\n- Or put Translate into the menu of the three dots, in the settings. There you can also pick a language for one message. The symbol then only shows while you hold Shift.\n- Translates every message you see by itself, if you turn that on.\n- A button in the chat bar translates your own messages and edits before Discord sends them. If that fails, nothing is sent and your text stays where it is.\n- `/translate` shows a translation that only you can see.\n- Leaves mentions, links, emojis and code alone. Slash commands are sent as you write them.\n- Works with Google without a key. Google Cloud, DeepL and a LibreTranslate server of your own work too.\n\n> Google, or the service that you choose, gets the text of everything that you translate.\n\n```text\n/translate Guten Morgen\n```",
       "category": "Utility",
       "permissions": [
         "EXTERNAL_FETCH",
@@ -249,10 +249,10 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "7625bbc9b41f9b1ab119707244dde0553f50a5df36f43752ea1e2ca69d4bd927",
+      "sha256": "1cbe030f249b973b5a6cb2e5c812c9d713677d30640898127dda377fb20543bc",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/7625bbc9b41f9b1a.js",
+      "bundle_path_or_url": "packages/translate/1cbe030f249b973b.js",
       "assets": [],
       "min_sunrise_version": "0.3.0"
     },
