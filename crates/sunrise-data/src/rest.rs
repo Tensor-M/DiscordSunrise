@@ -7,18 +7,17 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
 use regex::Regex;
-use rustls::pki_types::ServerName;
 use serde_json::Value;
 use sunrise_abi::{
     BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse, is_sensitive_header,
 };
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 use crate::error::DataError;
+use crate::http_client::{
+    PooledClient, TlsConnectorService, build_pooled_client, format_authority, send_with_stale_retry,
+};
 use crate::telemetry_blocker::TelemetryBlocker;
 
 pub fn is_scrubbed_header(name: &str) -> bool {
@@ -654,7 +653,7 @@ pub struct HttpRestTransport {
     host: String,
     port: u16,
     api_prefix: String,
-    tls_config: Arc<rustls::ClientConfig>,
+    client: PooledClient<TlsConnectorService>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -670,11 +669,12 @@ impl HttpRestTransport {
         .map_err(|err| DataError::Tls(err.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        let connector = TlsConnectorService::new(Arc::new(tls_config));
         Ok(Self {
             host: "discord.com".to_string(),
             port: 443,
             api_prefix: "/api/v10".to_string(),
-            tls_config: Arc::new(tls_config),
+            client: build_pooled_client(connector),
             runtime,
         })
     }
@@ -683,49 +683,42 @@ impl HttpRestTransport {
         host: String,
         port: u16,
         api_prefix: String,
-        tls_config: Arc<rustls::ClientConfig>,
+        client: PooledClient<TlsConnectorService>,
         request: RestRequest,
         host_headers: BTreeMap<String, String>,
     ) -> Result<RestResponse, DataError> {
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|err| DataError::Tls(err.to_string()))?;
-        let connector = TlsConnector::from(tls_config);
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|err| DataError::Tls(err.to_string()))?;
-        let io = TokioIo::new(tls);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
         let uri_path = if request.path.starts_with("/api/") {
             request.path.clone()
         } else {
             format!("{api_prefix}{}", request.path)
         };
-        let mut builder = hyper::Request::builder()
-            .method(request.method.as_str())
-            .uri(uri_path)
-            .header(http::header::HOST, host);
-        for (name, value) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        for (name, value) in &host_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
+        let authority = format_authority(&host, port, true);
+        let full_uri = format!("https://{authority}{uri_path}");
         let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
-        let req = builder
-            .body(Full::new(body_bytes))
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
-        let resp: hyper::Response<Incoming> = sender
-            .send_request(req)
-            .await
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        let method = request.method.as_str().to_string();
+        let req_headers = request.headers;
+
+        let resp: hyper::Response<Incoming> = send_with_stale_retry(
+            &client,
+            || {
+                let mut builder = hyper::Request::builder()
+                    .method(method.as_str())
+                    .uri(full_uri.as_str())
+                    .header(http::header::HOST, host.as_str());
+                for (name, value) in &req_headers {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+                for (name, value) in &host_headers {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+                builder
+                    .body(Full::new(body_bytes.clone()))
+                    .map_err(|err| DataError::Proxy(err.to_string()))
+            },
+            |err| DataError::Proxy(err.to_string()),
+        )
+        .await?;
+
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (name, value) in resp.headers() {
@@ -757,10 +750,293 @@ impl RestTransport for HttpRestTransport {
             self.host.clone(),
             self.port,
             self.api_prefix.clone(),
-            Arc::clone(&self.tls_config),
+            self.client.clone(),
             request.clone(),
             host_headers.clone(),
         );
         self.runtime.block_on(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use rustls::pki_types::CertificateDer;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+    use crate::http_client::{
+        DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_IDLE_PER_HOST, build_pooled_client_with_pool,
+    };
+
+    impl HttpRestTransport {
+        fn with_endpoint(
+            host: String,
+            port: u16,
+            api_prefix: String,
+            tls_config: Arc<rustls::ClientConfig>,
+            runtime: tokio::runtime::Handle,
+            max_idle_per_host: usize,
+        ) -> Self {
+            let connector = TlsConnectorService::new(tls_config);
+            let idle_timeout = if max_idle_per_host == 0 {
+                Some(Duration::ZERO)
+            } else {
+                Some(DEFAULT_POOL_IDLE_TIMEOUT)
+            };
+            Self {
+                host,
+                port,
+                api_prefix,
+                client: build_pooled_client_with_pool(connector, max_idle_per_host, idle_timeout),
+                runtime,
+            }
+        }
+    }
+
+    async fn spawn_localhost_tls_server() -> (
+        u16,
+        Arc<rustls::ClientConfig>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+
+        #[allow(deprecated)]
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap(),
+        );
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        #[allow(deprecated)]
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let tls_handshakes = Arc::new(AtomicUsize::new(0));
+        let tcp_clone = Arc::clone(&tcp_accepts);
+        let tls_clone = Arc::clone(&tls_handshakes);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tcp_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let tls_clone = Arc::clone(&tls_clone);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    tls_clone.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(|req: hyper::Request<Incoming>| async move {
+                        let body = format!(r#"{{"path":"{}"}}"#, req.uri().path());
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        (port, client_tls, tcp_accepts, tls_handshakes, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_rest_transport_reuses_tls_connection_and_regression_without_pool() {
+        let (port, client_tls, tcp_accepts, tls_handshakes, server) =
+            spawn_localhost_tls_server().await;
+        let handle = tokio::runtime::Handle::current();
+
+        let pooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            Arc::clone(&client_tls),
+            handle.clone(),
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        ));
+
+        let pooled_clone = Arc::clone(&pooled);
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..4 {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = pooled_clone.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+                assert!(resp.body.contains(&format!("/api/v10/channels/{i}")));
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tcp_accepts.load(Ordering::SeqCst),
+            1,
+            "HttpRestTransport should reuse 1 TCP connection across sequential requests"
+        );
+        assert_eq!(
+            tls_handshakes.load(Ordering::SeqCst),
+            1,
+            "HttpRestTransport should perform only 1 TLS handshake across sequential requests"
+        );
+
+        // Regression check: reverting to per-request connections (max_idle_per_host = 0)
+        // opens a fresh TCP + TLS connection for every request.
+        tcp_accepts.store(0, Ordering::SeqCst);
+        tls_handshakes.store(0, Ordering::SeqCst);
+        let unpooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            client_tls,
+            handle,
+            0,
+        ));
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..4 {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = unpooled.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 4);
+        assert_eq!(tls_handshakes.load(Ordering::SeqCst), 4);
+        assert_ne!(tcp_accepts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn bench_pooled_vs_per_request_tls_connections() {
+        const ITERATIONS: usize = 50;
+        let (port, client_tls, tcp_accepts, tls_handshakes, server) =
+            spawn_localhost_tls_server().await;
+        let handle = tokio::runtime::Handle::current();
+
+        // Before: per-request connections (no idle pool)
+        let unpooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            Arc::clone(&client_tls),
+            handle.clone(),
+            0,
+        ));
+        let before_start = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..ITERATIONS {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = unpooled.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+            }
+        })
+        .await
+        .unwrap();
+        let before_elapsed = before_start.elapsed();
+        let before_tcp = tcp_accepts.swap(0, Ordering::SeqCst);
+        let before_tls = tls_handshakes.swap(0, Ordering::SeqCst);
+
+        // After: shared pooled client
+        let pooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            client_tls,
+            handle,
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        ));
+        let after_start = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..ITERATIONS {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = pooled.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+            }
+        })
+        .await
+        .unwrap();
+        let after_elapsed = after_start.elapsed();
+        let after_tcp = tcp_accepts.load(Ordering::SeqCst);
+        let after_tls = tls_handshakes.load(Ordering::SeqCst);
+
+        println!(
+            "BENCH ({ITERATIONS} sequential TLS requests):\n\
+             - Before (per-request): total={:.2}ms avg={:.3}ms/req tcp_accepts={before_tcp} tls_handshakes={before_tls}\n\
+             - After  (pooled):      total={:.2}ms avg={:.3}ms/req tcp_accepts={after_tcp} tls_handshakes={after_tls}\n\
+             - Speedup: {:.2}x",
+            before_elapsed.as_secs_f64() * 1000.0,
+            before_elapsed.as_secs_f64() * 1000.0 / ITERATIONS as f64,
+            after_elapsed.as_secs_f64() * 1000.0,
+            after_elapsed.as_secs_f64() * 1000.0 / ITERATIONS as f64,
+            before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64(),
+        );
+        assert_eq!(before_tcp, ITERATIONS);
+        assert_eq!(before_tls, ITERATIONS);
+        assert_eq!(after_tcp, 1);
+        assert_eq!(after_tls, 1);
+        server.abort();
     }
 }
