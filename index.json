@@ -25,10 +25,10 @@
       "subscribed_events": [
         "VOICE_STATE_UPDATE"
       ],
-      "sha256": "fa40c124f7e5069e22c2b3199d2297e736566be7089707b360bbdd0a79450c33",
+      "sha256": "2b4a86e58ff08a71382c9d3750ff818d235f1ed2e5cf56d13274160a048783d0",
       "source_path": "plugins/builtin/call-timer.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/call-timer/fa40c124f7e5069e.js",
+      "bundle_path_or_url": "packages/call-timer/2b4a86e58ff08a71.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -51,10 +51,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "2d7f436bd75c50780bba513c2516af4e0d983543b61bb0b54c8a7eab56fb18b9",
+      "sha256": "d8fc021eb03b55ec5d795d411a6ee45fa7e2f20a18fc66700342544c5914f178",
       "source_path": "plugins/builtin/game-activity.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/game-activity/2d7f436bd75c5078.js",
+      "bundle_path_or_url": "packages/game-activity/d8fc021eb03b55ec.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -85,10 +85,10 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "bf0d951667556bdbcdc0fd482d8a6b0c29968f6b173b9fb810e3f667f5f408b1",
+      "sha256": "35d55b2ec107cf37d34923bc9535704583b3166a406b6d750784bd4979363782",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/bf0d951667556bdb.js",
+      "bundle_path_or_url": "packages/message-logger/35d55b2ec107cf37.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -111,10 +111,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "0fdc4e40f2184f0626b44664f1570798a794fb2308205248010457c57e620683",
+      "sha256": "68458de418df2e3e4fba21c801a947010297fd6484a90ca1bd136af7582c72d6",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/0fdc4e40f2184f06.js",
+      "bundle_path_or_url": "packages/platform-indicators/68458de418df2e3e.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -137,10 +137,10 @@
         "MESSAGE_BOX"
       ],
       "subscribed_events": [],
-      "sha256": "93f83ad59ba64cc69a639756928852928bb93199be54fb4c016da269b0278dd6",
+      "sha256": "9293f5b63cdd50ffdc619bdd23826407ae1a7eb8f1a3916e85672bdf495b0360",
       "source_path": "plugins/builtin/quick-reply.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/quick-reply/93f83ad59ba64cc6.js",
+      "bundle_path_or_url": "packages/quick-reply/9293f5b63cdd50ff.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -163,10 +163,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "d3fb806aee57883cf9e14ebf7b2426c94e8e4f9f0afcc89ef551cf09b2ebc1b9",
+      "sha256": "6105417eb464e17ce061a7269e84e01e593781a4b72dd9de01dd6e4f5615e84a",
       "source_path": "plugins/builtin/read-all-notifications.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/read-all-notifications/d3fb806aee57883c.js",
+      "bundle_path_or_url": "packages/read-all-notifications/6105417eb464e17c.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -190,10 +190,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "974abd5eab1ad23b22786e7924d65b95edd25323d77ef4d6a35ae8f69d9370fc",
+      "sha256": "a8b00b6ab64b463fac0ec7bbde23bff1a5b0e9ec93bbdb5c873cd86caf6025f7",
       "source_path": "plugins/builtin/silent-typing.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/silent-typing/974abd5eab1ad23b.js",
+      "bundle_path_or_url": "packages/silent-typing/a8b00b6ab64b463f.js",
       "assets": [],
       "min_sunrise_version": "0.1.0"
     },
@@ -216,10 +216,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "8cb889d59ef9cd47bf86d121c2e41e9c0951621a3df6db5f3c15e55f192170a1",
+      "sha256": "c652bdfafcf8225bd489ab3c89bb1cdb9efcf719d637ed7dbc170db6dcb64109",
       "source_path": "plugins/builtin/spotify-controls.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/spotify-controls/8cb889d59ef9cd47.js",
+      "bundle_path_or_url": "packages/spotify-controls/c652bdfafcf8225b.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -249,10 +249,10 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "95ffd37e6e42eaccfee81ec09a67c804f6cac459bd12de3189604bf1d1b37de6",
+      "sha256": "c4dc5b38e687c9816aaeaa109a4cd50b0576fef729d2f7e999be19e73d412d2b",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/95ffd37e6e42eacc.js",
+      "bundle_path_or_url": "packages/translate/c4dc5b38e687c981.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
@@ -275,10 +275,10 @@
         "STORAGE_KV"
       ],
       "subscribed_events": [],
-      "sha256": "b6c3aab824b5cdd8cdb104aa1707089382c6949ded4447916650ff00b9f133e5",
+      "sha256": "c687c12a1fc78aa41cd6e0cc638b86cba59b613b27cfb98bcd71d9e55634122c",
       "source_path": "plugins/builtin/volume-booster.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/volume-booster/b6c3aab824b5cdd8.js",
+      "bundle_path_or_url": "packages/volume-booster/c687c12a1fc78aa4.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     }
