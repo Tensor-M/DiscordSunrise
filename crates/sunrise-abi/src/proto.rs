@@ -72,8 +72,34 @@ impl HttpMethod {
 
 pub fn is_sensitive_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "proxy-authorization"
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "set-cookie2"
+            | "proxy-authorization"
+            | "x-discord-mfa-authorization"
+            | "x-super-properties"
+            | "x-discord-properties"
+            | "x-fingerprint"
+            | "x-installation-id"
+            | "x-debug-options"
+            | "x-context-properties"
+    )
+}
+
+pub fn is_forbidden_plugin_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "keep-alive"
+            | "proxy-connection"
+            | "trailer"
     )
 }
 

@@ -28,7 +28,7 @@ use sunrise_data::{
     RestResponseHookOutcome, RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker,
     TokenBlindRestClient, UpstreamOverride, VaultBackend, ZLIB_FLUSH_SUFFIX, ZlibStreamCompressor,
     ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor, is_allowed_proxy_host,
-    is_valid_dns_hostname, route_bucket_key, sha256_bytes,
+    is_scrubbed_header, is_valid_dns_hostname, route_bucket_key, sha256_bytes,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -2021,4 +2021,191 @@ fn rest_allowlist_rejects_traversal_and_absolute_urls() {
             "expected allowlist to reject {bad_path}"
         );
     }
+}
+
+#[tokio::test]
+async fn loopback_proxy_scrubs_mfa_headers_and_blocks_plugin_framing_overrides() {
+    assert!(is_scrubbed_header("X-Discord-MFA-Authorization"));
+    assert!(is_scrubbed_header("X-Super-Properties"));
+    assert!(is_scrubbed_header("X-Context-Properties"));
+    assert!(is_scrubbed_header("Set-Cookie2"));
+    assert!(is_scrubbed_header(" authorization "));
+    assert!(!is_scrubbed_header("X-Audit-Log-Reason"));
+
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::new(16));
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let seen_upstream_headers: Arc<Mutex<Vec<(String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_upstream_clone = Arc::clone(&seen_upstream_headers);
+
+    let upstream_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = upstream_listener.accept().await {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let seen = Arc::clone(&seen_upstream_clone);
+                async move {
+                    let pairs: Vec<(String, String)> = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
+                        .collect();
+                    *seen.lock().unwrap() = pairs;
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+
+    let hook_saw_sensitive = Arc::new(AtomicBool::new(false));
+    let hook_saw_sensitive_clone = Arc::clone(&hook_saw_sensitive);
+    rest_pipeline.register_request_hook("mutate-framing", move |_caller, req| {
+        if req.headers.keys().any(|k| is_scrubbed_header(k)) {
+            hook_saw_sensitive_clone.store(true, Ordering::Relaxed);
+        }
+        let mut mutated = req.clone();
+        mutated.headers.insert("Host".to_owned(), "evil.example".to_owned());
+        mutated
+            .headers
+            .insert("Transfer-Encoding".to_owned(), "chunked".to_owned());
+        mutated.headers.insert("Content-Length".to_owned(), "999".to_owned());
+        mutated.headers.insert("Connection".to_owned(), "upgrade".to_owned());
+        mutated.headers.insert("Upgrade".to_owned(), "h2c".to_owned());
+        mutated.headers.insert("TE".to_owned(), "trailers".to_owned());
+        mutated.headers.insert("Keep-Alive".to_owned(), "timeout=5".to_owned());
+        mutated
+            .headers
+            .insert("Proxy-Connection".to_owned(), "keep-alive".to_owned());
+        mutated.headers.insert("Trailer".to_owned(), "Expires".to_owned());
+        mutated
+            .headers
+            .insert("X-Discord-MFA-Authorization".to_owned(), "fake-mfa".to_owned());
+        mutated
+            .headers
+            .insert("X-Audit-Log-Reason".to_owned(), "allowed-reason".to_owned());
+        RestHookOutcome::MutateRequest(mutated)
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+        .unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+        let tls = TlsConnector::from(Arc::clone(&client_tls))
+            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v10/channels/123/messages")
+            .header("Host", "discord.com")
+            .header("Authorization", "Bot REAL_SECRET")
+            .header("X-Discord-MFA-Authorization", "real-mfa-token")
+            .header("X-Context-Properties", "real-ctx")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"content":"hello"}"#)))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    assert!(
+        !hook_saw_sensitive.load(Ordering::Relaxed),
+        "plugin hook must not see MFA or context headers"
+    );
+    let upstream = seen_upstream_headers.lock().unwrap().clone();
+    let hosts: Vec<&str> = upstream
+        .iter()
+        .filter(|(k, _)| k == "host")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(hosts, vec!["discord.com"]);
+
+    let mfa_vals: Vec<&str> = upstream
+        .iter()
+        .filter(|(k, _)| k == "x-discord-mfa-authorization")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(mfa_vals, vec!["real-mfa-token"]);
+
+    for forbidden in [
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+        "keep-alive",
+        "proxy-connection",
+        "trailer",
+    ] {
+        assert!(
+            !upstream.iter().any(|(k, _)| k == forbidden),
+            "plugin-injected framing header {forbidden} must not reach upstream: {upstream:?}"
+        );
+    }
+    assert!(
+        upstream
+            .iter()
+            .any(|(k, v)| k == "x-audit-log-reason" && v == "allowed-reason")
+    );
+    assert!(
+        upstream
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "application/json")
+    );
+
+    proxy.shutdown().await;
+    upstream_task.abort();
 }

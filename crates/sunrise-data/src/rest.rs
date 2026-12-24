@@ -13,7 +13,8 @@ use regex::Regex;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse, is_sensitive_header,
+    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse,
+    is_forbidden_plugin_header, is_sensitive_header,
 };
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -22,16 +23,7 @@ use crate::error::DataError;
 use crate::telemetry_blocker::TelemetryBlocker;
 
 pub fn is_scrubbed_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    is_sensitive_header(&lower)
-        || matches!(
-            lower.as_str(),
-            "x-super-properties"
-                | "x-discord-properties"
-                | "x-fingerprint"
-                | "x-installation-id"
-                | "x-debug-options"
-        )
+    is_sensitive_header(name)
 }
 
 pub fn scrub_btree_headers(headers: &mut BTreeMap<String, String>) {
@@ -696,6 +688,36 @@ impl HttpRestTransport {
         })
     }
 
+    fn build_request(
+        host: &str,
+        api_prefix: &str,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+    ) -> Result<hyper::Request<Full<Bytes>>, DataError> {
+        let uri_path = if request.path.starts_with("/api/") {
+            request.path.clone()
+        } else {
+            format!("{api_prefix}{}", request.path)
+        };
+        let mut builder = hyper::Request::builder()
+            .method(request.method.as_str())
+            .uri(uri_path)
+            .header(http::header::HOST, host);
+        for (name, value) in &request.headers {
+            if is_sensitive_header(name) || is_forbidden_plugin_header(name) {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        for (name, value) in &host_headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
+        builder
+            .body(Full::new(body_bytes))
+            .map_err(|err| DataError::Proxy(err.to_string()))
+    }
+
     async fn send_async(
         host: String,
         port: u16,
@@ -720,25 +742,7 @@ impl HttpRestTransport {
             let _ = conn.await;
         });
 
-        let uri_path = if request.path.starts_with("/api/") {
-            request.path.clone()
-        } else {
-            format!("{api_prefix}{}", request.path)
-        };
-        let mut builder = hyper::Request::builder()
-            .method(request.method.as_str())
-            .uri(uri_path)
-            .header(http::header::HOST, host);
-        for (name, value) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        for (name, value) in &host_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
-        let req = builder
-            .body(Full::new(body_bytes))
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
+        let req = Self::build_request(&host, &api_prefix, request, host_headers)?;
         let resp: hyper::Response<Incoming> = sender
             .send_request(req)
             .await
@@ -779,5 +783,92 @@ impl RestTransport for HttpRestTransport {
             host_headers.clone(),
         );
         self.runtime.block_on(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_rest_transport_skips_sensitive_and_forbidden_plugin_headers() {
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/123/messages".to_owned(),
+            headers: BTreeMap::from([
+                ("Host".to_owned(), "evil.example".to_owned()),
+                ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+                ("Content-Length".to_owned(), "0".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
+                ("Upgrade".to_owned(), "websocket".to_owned()),
+                ("TE".to_owned(), "trailers".to_owned()),
+                ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+                ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+                ("Trailer".to_owned(), "Expires".to_owned()),
+                ("Authorization".to_owned(), "Bot FAKE".to_owned()),
+                ("X-Discord-MFA-Authorization".to_owned(), "mfa-fake".to_owned()),
+                ("X-Super-Properties".to_owned(), "fake-super".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-Audit-Log-Reason".to_owned(), "clean".to_owned()),
+            ]),
+            body: Some(r#"{"content":"hello"}"#.to_owned()),
+        };
+        let host_headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bot REAL".to_owned()),
+            ("X-Super-Properties".to_owned(), "real-super".to_owned()),
+        ]);
+
+        let built = HttpRestTransport::build_request("discord.com", "/api/v10", req, host_headers)
+            .expect("build_request");
+
+        let host_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::HOST)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(host_vals, vec!["discord.com"]);
+
+        for forbidden in [
+            "transfer-encoding",
+            "content-length",
+            "connection",
+            "upgrade",
+            "te",
+            "keep-alive",
+            "proxy-connection",
+            "trailer",
+            "x-discord-mfa-authorization",
+        ] {
+            assert!(
+                !built.headers().contains_key(forbidden),
+                "forbidden header {forbidden} must not be forwarded"
+            );
+        }
+
+        let auth_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bot REAL"]);
+
+        let super_vals: Vec<&str> = built
+            .headers()
+            .get_all("x-super-properties")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(super_vals, vec!["real-super"]);
+
+        assert_eq!(
+            built.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            built.headers().get("x-audit-log-reason").and_then(|v| v.to_str().ok()),
+            Some("clean")
+        );
     }
 }
