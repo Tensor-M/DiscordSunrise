@@ -520,37 +520,69 @@ impl ActiveHooksBundle {
         if !is_hook_quarantined(quarantined, "dcomp_iat") {
             set_active(boot_state, 1, "dcomp_iat");
             let targets = dcomp_iat_hook_targets();
-            let mut orig_dev = std::ptr::null_mut::<c_void>();
-            let mut orig_dev2 = std::ptr::null_mut::<c_void>();
-            let mut orig_dev3 = std::ptr::null_mut::<c_void>();
 
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice") } {
-                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device as usize) } {
-                    orig_dev = hook.original() as *mut c_void;
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        targets.dcomp_create_device as usize,
+                        |orig| {
+                            install_dcomp_orig_ptrs(
+                                orig as *mut c_void,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            );
+                        },
+                    )
+                } {
                     unsafe { self.dcomp_iat.push_hook(hook) };
                 }
             }
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice2") } {
-                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device2 as usize) } {
-                    orig_dev2 = hook.original() as *mut c_void;
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        targets.dcomp_create_device2 as usize,
+                        |orig| {
+                            install_dcomp_orig_ptrs(
+                                std::ptr::null_mut(),
+                                orig as *mut c_void,
+                                std::ptr::null_mut(),
+                            );
+                        },
+                    )
+                } {
                     unsafe { self.dcomp_iat.push_hook(hook) };
                 }
             }
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["dcomp.dll"], "DCompositionCreateDevice3") } {
-                if let Ok(hook) = unsafe { IatHook::install_slot(slot, targets.dcomp_create_device3 as usize) } {
-                    orig_dev3 = hook.original() as *mut c_void;
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        targets.dcomp_create_device3 as usize,
+                        |orig| {
+                            install_dcomp_orig_ptrs(
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                orig as *mut c_void,
+                            );
+                        },
+                    )
+                } {
                     unsafe { self.dcomp_iat.push_hook(hook) };
                 }
             }
-            install_dcomp_orig_ptrs(orig_dev, orig_dev2, orig_dev3);
         }
 
         if !is_hook_quarantined(quarantined, "dwrite_iat") {
             set_active(boot_state, 2, "dwrite_iat");
             let target = dwrite_hook_target();
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["dwrite.dll"], "DWriteCreateFactory") } {
-                if let Ok(hook) = unsafe { IatHook::install_slot(slot, target as usize) } {
-                    install_dwrite_orig_ptr(hook.original() as *mut c_void);
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(slot, target as usize, |orig| {
+                        install_dwrite_orig_ptr(orig as *mut c_void);
+                    })
+                } {
                     unsafe { self.dwrite_iat.push_hook(hook) };
                 }
             }
@@ -569,8 +601,11 @@ impl ActiveHooksBundle {
             set_active(boot_state, 4, "peek_message_iat");
             let target = peek_message_w_hook_target();
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "PeekMessageW") } {
-                if let Ok(hook) = unsafe { IatHook::install_slot(slot, target as usize) } {
-                    install_peek_message_orig_ptr(hook.original() as *mut c_void);
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(slot, target as usize, |orig| {
+                        install_peek_message_orig_ptr(orig as *mut c_void);
+                    })
+                } {
                     unsafe { self.peek_message_iat.push_hook(hook) };
                 }
             }
@@ -584,35 +619,49 @@ impl ActiveHooksBundle {
                 Ordering::Release,
             );
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "ShowWindow") } {
-                if let Ok(hook) =
-                    unsafe { IatHook::install_slot(slot, sunrise_bg_show_window as *const () as usize) }
-                {
-                    ORIG_SHOW_WINDOW.store(hook.original() as *mut c_void, Ordering::Release);
+                if let Ok(hook) = unsafe {
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        sunrise_bg_show_window as *const () as usize,
+                        |orig| ORIG_SHOW_WINDOW.store(orig as *mut c_void, Ordering::Release),
+                    )
+                } {
                     unsafe { self.background_focus_iat.push_hook(hook) };
                 }
             }
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetForegroundWindow") } {
                 if let Ok(hook) = unsafe {
-                    IatHook::install_slot(slot, sunrise_bg_set_foreground_window as *const () as usize)
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        sunrise_bg_set_foreground_window as *const () as usize,
+                        |orig| {
+                            ORIG_SET_FOREGROUND_WINDOW
+                                .store(orig as *mut c_void, Ordering::Release);
+                        },
+                    )
                 } {
-                    ORIG_SET_FOREGROUND_WINDOW
-                        .store(hook.original() as *mut c_void, Ordering::Release);
                     unsafe { self.background_focus_iat.push_hook(hook) };
                 }
             }
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetActiveWindow") } {
                 if let Ok(hook) = unsafe {
-                    IatHook::install_slot(slot, sunrise_bg_set_active_window as *const () as usize)
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        sunrise_bg_set_active_window as *const () as usize,
+                        |orig| ORIG_SET_ACTIVE_WINDOW.store(orig as *mut c_void, Ordering::Release),
+                    )
                 } {
-                    ORIG_SET_ACTIVE_WINDOW.store(hook.original() as *mut c_void, Ordering::Release);
                     unsafe { self.background_focus_iat.push_hook(hook) };
                 }
             }
             for slot in unsafe { find_iat_slots_any_dll(module_base, &["user32.dll"], "SetWindowPos") } {
                 if let Ok(hook) = unsafe {
-                    IatHook::install_slot(slot, sunrise_bg_set_window_pos as *const () as usize)
+                    IatHook::install_slot_with_publisher(
+                        slot,
+                        sunrise_bg_set_window_pos as *const () as usize,
+                        |orig| ORIG_SET_WINDOW_POS.store(orig as *mut c_void, Ordering::Release),
+                    )
                 } {
-                    ORIG_SET_WINDOW_POS.store(hook.original() as *mut c_void, Ordering::Release);
                     unsafe { self.background_focus_iat.push_hook(hook) };
                 }
             }
@@ -1719,6 +1768,34 @@ impl ActiveHooksBundle {
     }
 }
 
+fn install_detour_with_rollback<D, E>(
+    detour: D,
+    trampoline_va: usize,
+    install_fn: impl FnOnce(&D) -> Result<(), E>,
+    mut on_trampoline: impl FnMut(usize),
+) -> Option<D> {
+    on_trampoline(trampoline_va);
+    if install_fn(&detour).is_ok() {
+        Some(detour)
+    } else {
+        on_trampoline(0);
+        drop(detour);
+        None
+    }
+}
+
+fn rollback_detour_group<D>(
+    detours: Vec<D>,
+    mut remove_detour: impl FnMut(&D),
+    clear_origs: impl FnOnce(),
+) {
+    for detour in &detours {
+        remove_detour(detour);
+    }
+    clear_origs();
+    drop(detours);
+}
+
 fn install_tracked_detour(
     module_base: usize,
     rva: u64,
@@ -1726,7 +1803,7 @@ fn install_tracked_detour(
     hook_id: u32,
     hook_name: &str,
     boot_state: Option<&Arc<BootStateHandle>>,
-    on_trampoline: impl FnOnce(usize),
+    on_trampoline: impl FnMut(usize),
 ) -> Option<InlineDetour> {
     if rva == 0 {
         return None;
@@ -1734,13 +1811,9 @@ fn install_tracked_detour(
     set_active(boot_state, hook_id, hook_name);
     let target_va = module_base.wrapping_add(rva as usize);
     let detour = unsafe { InlineDetour::new(target_va, detour_va).ok()? };
-    on_trampoline(detour.trampoline_va());
+    let trampoline_va = detour.trampoline_va();
     let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
-    if detour.install().is_ok() {
-        Some(detour)
-    } else {
-        None
-    }
+    install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
 }
 
 fn install_avatar_hooks(
@@ -1820,35 +1893,60 @@ fn install_volume_hooks(
     locators: &LocatorTable,
     boot_state: Option<&Arc<BootStateHandle>>,
 ) -> Vec<InlineDetour> {
-    let hooks: Option<Vec<_>> = volume_hooks()
-        .iter()
-        .map(|hook| {
-            install_tracked_detour(
-                module_base,
-                locators.rva(hook.rva)?,
-                hook.detour as usize,
-                hook.id,
-                hook.name,
-                boot_state,
-                |tramp| hook.set_orig(tramp as *mut c_void),
-            )
-        })
-        .collect();
+    let specs = volume_hooks();
+    let rollback = |installed: Vec<InlineDetour>| {
+        rollback_detour_group(
+            installed,
+            |detour| {
+                let _ = detour.remove();
+            },
+            || {
+                for spec in &specs {
+                    spec.set_orig(std::ptr::null_mut());
+                }
+            },
+        );
+    };
+
     let places = |keys: &[&str]| -> Option<Vec<usize>> {
         keys.iter()
             .map(|key| Some(module_base.wrapping_add(locators.rva(key)? as usize)))
             .collect()
     };
-    let floats = places(&[
-        RVA_VOLUME_MAX_MENU,
-        RVA_VOLUME_MAX_DRAG,
-        RVA_VOLUME_MAX_KEYS,
-        RVA_VOLUME_MAX_FILL,
-    ]);
-    let doubles = places(&[RVA_VOLUME_MAX_PERCENT]);
-    let (Some(hooks), Some(floats), Some(doubles)) = (hooks, floats, doubles) else {
+    let (Some(floats), Some(doubles)) = (
+        places(&[
+            RVA_VOLUME_MAX_MENU,
+            RVA_VOLUME_MAX_DRAG,
+            RVA_VOLUME_MAX_KEYS,
+            RVA_VOLUME_MAX_FILL,
+        ]),
+        places(&[RVA_VOLUME_MAX_PERCENT]),
+    ) else {
+        rollback(Vec::new());
         return Vec::new();
     };
+
+    let mut hooks = Vec::with_capacity(specs.len());
+    for hook in &specs {
+        let Some(rva) = locators.rva(hook.rva) else {
+            rollback(hooks);
+            return Vec::new();
+        };
+        let Some(detour) = install_tracked_detour(
+            module_base,
+            rva,
+            hook.detour as usize,
+            hook.id,
+            hook.name,
+            boot_state,
+            |tramp| hook.set_orig(tramp as *mut c_void),
+        ) else {
+            rollback(hooks);
+            return Vec::new();
+        };
+        hooks.push(detour);
+    }
+
     match unsafe { SharedNumber::install(&floats, &doubles, DISCORD_MAX_VOLUME) } {
         Ok(max) => {
             set_slider_max(move |percent| max.set(percent));
@@ -1856,6 +1954,7 @@ fn install_volume_hooks(
         }
         Err(error) => {
             tracing::warn!(%error, "volume sliders keep their 200%");
+            rollback(hooks);
             Vec::new()
         }
     }
@@ -1910,5 +2009,103 @@ fn resolve_native_settings_bindings(
         node_set_id: resolve_fn(module_base, locators, RVA_NODE_SET_ID),
         node_push_any: resolve_fn(module_base, locators, RVA_NODE_PUSH_ANY),
         tracking_alloc: resolve_fn(module_base, locators, RVA_TRACKING_ALLOC),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct FakeDetour {
+        id: usize,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for FakeDetour {
+        fn drop(&mut self) {
+            self.events.borrow_mut().push(format!("drop:{}", self.id));
+        }
+    }
+
+    #[test]
+    fn install_detour_with_rollback_clears_trampoline_before_drop_on_error() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let orig = std::sync::atomic::AtomicUsize::new(0);
+        let detour = FakeDetour {
+            id: 1,
+            events: events.clone(),
+        };
+
+        let result = install_detour_with_rollback(
+            detour,
+            0xDEAD_BEEF,
+            |_| {
+                events.borrow_mut().push("install:err".to_owned());
+                Err::<(), _>("simulated patch failure")
+            },
+            |va| {
+                orig.store(va, Ordering::Release);
+                events.borrow_mut().push(format!("publish:{va:#x}"));
+            },
+        );
+
+        assert!(result.is_none());
+        assert_eq!(orig.load(Ordering::Acquire), 0);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "publish:0xdeadbeef".to_owned(),
+                "install:err".to_owned(),
+                "publish:0x0".to_owned(),
+                "drop:1".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rollback_detour_group_removes_and_clears_origs_before_dropping_slabs() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let origs = [
+            std::sync::atomic::AtomicUsize::new(0x1000),
+            std::sync::atomic::AtomicUsize::new(0x2000),
+        ];
+        let detours = vec![
+            FakeDetour {
+                id: 0,
+                events: events.clone(),
+            },
+            FakeDetour {
+                id: 1,
+                events: events.clone(),
+            },
+        ];
+
+        rollback_detour_group(
+            detours,
+            |d| {
+                events.borrow_mut().push(format!("remove:{}", d.id));
+            },
+            || {
+                for orig in &origs {
+                    orig.store(0, Ordering::Release);
+                }
+                events.borrow_mut().push("clear_origs".to_owned());
+            },
+        );
+
+        assert_eq!(origs[0].load(Ordering::Acquire), 0);
+        assert_eq!(origs[1].load(Ordering::Acquire), 0);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "remove:0".to_owned(),
+                "remove:1".to_owned(),
+                "clear_origs".to_owned(),
+                "drop:0".to_owned(),
+                "drop:1".to_owned(),
+            ]
+        );
     }
 }

@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import type { HandlerId, NodeId, Snowflake, StyleProps, UiEvent, UiNode } from "../types.ts";
 import { allocateHandlerId, normalizeStyle, type VNode, type VNodeStyle } from "../ui.ts";
 
@@ -34,7 +35,7 @@ export interface RawDecorate {
 }
 
 interface DecorateHost {
-  raw(): RawDecorate;
+  raw(): RawDecorate | undefined;
   onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
   flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[] };
   logError(message: string): void;
@@ -45,8 +46,15 @@ const STATUS_DOT = "avatar-status-";
 export function createDecorate(host: DecorateHost): DecorateClient {
   const client: DecorateClient = {
     replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
-    canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
+    canReplaceStatusDots: () => Boolean(host.raw()?.canReplaceStatusDots()),
     decorate(prefix, draw, options) {
+      const raw = host.raw();
+      if (!raw) {
+        return {
+          refresh() {},
+          stop() {},
+        };
+      }
       const handlerId = allocateHandlerId();
       const drawOne = (id: Snowflake): DrawnDecoration => {
         try {
@@ -65,16 +73,17 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       };
       host.onEvent(handlerId, (event) => {
         if (typeof event !== "object" || !("Submit" in event)) return;
-        const ids: Snowflake[] = JSON.parse(event.Submit);
-        host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+        const ids = parseJsonOrNull<Snowflake[]>(event.Submit);
+        if (!ids) return;
+        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
       });
-      host.raw().addDecorator(prefix, handlerId, options?.beside);
+      raw.addDecorator(prefix, handlerId, options?.beside);
       return {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
-          host.raw().refreshDecorations(handlerId, ids);
+          host.raw()?.refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw().removeDecorator(handlerId),
+        stop: () => host.raw()?.removeDecorator(handlerId),
       };
     },
   };

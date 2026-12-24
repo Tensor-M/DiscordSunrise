@@ -1,3 +1,5 @@
+import { parseJsonOrNull } from "../json.ts";
+
 export type MediaApp = "spotify";
 export type RepeatMode = "off" | "one" | "all";
 
@@ -42,10 +44,7 @@ export interface RawMedia {
 const REPEAT_MODES: RepeatMode[] = ["off", "one", "all"];
 
 export function createMedia(raw: () => RawMedia): MediaClient {
-  const current = (app: MediaApp): MediaState | null => {
-    const json = raw().current(app);
-    return json ? JSON.parse(json) : null;
-  };
+  const current = (app: MediaApp): MediaState | null => parseJsonOrNull<MediaState>(raw().current(app));
   const control = (command: string) => (app: MediaApp) => raw().control(app, command);
   return {
     current,
