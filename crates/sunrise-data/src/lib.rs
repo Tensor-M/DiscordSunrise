@@ -51,7 +51,8 @@ pub use shadow_store::{
     ShadowStore,
 };
 pub use storage::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, JsonConfigStore, RedbKvStore, atomic_write_file, validate_segment,
+    DEFAULT_MAX_CONFIG_BYTES, DEFAULT_PLUGIN_QUOTA_BYTES, JsonConfigStore, MAX_SEGMENT_BYTES,
+    RedbKvStore, atomic_write_file, validate_segment,
 };
 pub use stream_codec::{
     GatewayCompression, GatewayStreamRelay, InboundWireResult, SeqTracker, ZLIB_FLUSH_SUFFIX,
@@ -61,7 +62,10 @@ pub use telemetry_blocker::{
     BLOCKED_TELEMETRY_HOSTS, BLOCKED_TELEMETRY_PATH_PREFIXES, BlockedCategory, TelemetryBlockStats,
     TelemetryBlocker,
 };
-pub use vault::{PlatformSecretVault, VaultBackend};
+pub use vault::{
+    DEFAULT_MAX_NAMESPACE_SECRET_BYTES, DEFAULT_MAX_SECRET_VALUE_BYTES,
+    DEFAULT_MAX_SECRETS_PER_NAMESPACE, MAX_SECRET_KEY_BYTES, PlatformSecretVault, VaultBackend,
+};
 
 pub struct SunriseStorageBundle {
     pub configs: Arc<JsonConfigStore>,
