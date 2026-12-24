@@ -10,14 +10,18 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, single};
 use crate::gateway::gateway_interceptor;
 use crate::pe::PeImage;
-use crate::solver::rdata_lea_sites;
+use crate::solver::{TextXrefIndex, rdata_lea_sites};
 
 const READY: &str = "READY";
 const READY_SUPPLEMENTAL: &str = "READY_SUPPLEMENTAL";
 const READY_TEXT: &[u8] = b"READY's apply panicked in a guard";
 const MAX_JSON_LEN: usize = 256 * 1024 * 1024;
 
-pub(crate) fn add_login_locators(pe: &PeImage, table: &mut LocatorTable) {
+pub(crate) fn add_login_locators(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
     let Some(dispatch) = table.rva(RVA_GATEWAY_DISPATCH_SINGLE) else {
         return;
     };
@@ -25,16 +29,21 @@ pub(crate) fn add_login_locators(pe: &PeImage, table: &mut LocatorTable) {
         (RVA_GATEWAY_READY, READY_TEXT),
         (RVA_GATEWAY_READY_SUPPLEMENTAL, READY_SUPPLEMENTAL.as_bytes()),
     ] {
-        if let Some(rva) = function_with_text_that_calls(pe, text, dispatch as u32) {
+        if let Some(rva) = function_with_text_that_calls(pe, xref_index, text, dispatch as u32) {
             table.rvas.insert(key.to_owned(), rva.into());
         }
     }
 }
 
-fn function_with_text_that_calls(pe: &PeImage, text: &[u8], callee: u32) -> Option<u32> {
+fn function_with_text_that_calls(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    text: &[u8],
+    callee: u32,
+) -> Option<u32> {
     let rdata_rva = pe.rdata.virtual_address;
     let users: FxHashSet<u32> = memmem::find_iter(pe.rdata_bytes(), text)
-        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     single(users.into_iter().filter(|&rva| {

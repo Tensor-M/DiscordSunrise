@@ -11,7 +11,7 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::node_render::TextUsers;
 use crate::pe::PeImage;
-use crate::solver::find_direct_callers_batch;
+use crate::solver::{TextXrefIndex, find_direct_callers_batch};
 
 const GPUI_TEXTS: [&[u8]; 2] = [b"{}-status-morph", b"{}-status-pulse"];
 const NODE_TEXTS: [&[u8]; 4] = [b"mh-av-hole", b"mh-av-glyph", b"mh-av-dots", b"mh-av-pulse"];
@@ -27,7 +27,12 @@ pub(crate) fn texts() -> impl Iterator<Item = &'static [u8]> {
     GPUI_TEXTS.into_iter().chain(NODE_TEXTS).chain(PANEL_TEXTS).chain([NATIVE_TEXT, PROFILE_TEXT, GPUI_TYPE_TEXT])
 }
 
-pub(crate) fn insert_avatars(pe: &PeImage, texts: &TextUsers, table: &mut LocatorTable) {
+pub(crate) fn insert_avatars(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: &TextUsers,
+    table: &mut LocatorTable,
+) {
     let fields = |layout: AvatarLayout| {
         [
             layout.name,
@@ -50,7 +55,7 @@ pub(crate) fn insert_avatars(pe: &PeImage, texts: &TextUsers, table: &mut Locato
     });
     let native = solve_native(pe, texts);
     let in_panel = solve_in_panel(pe, texts);
-    if let Some(drop_picture) = solve_person_picture(pe, texts) {
+    if let Some(drop_picture) = solve_person_picture(pe, xref_index, texts) {
         table.globals.insert(GLOBAL_PERSON_PICTURE.to_owned(), drop_picture.into());
     }
     for (key, found) in [
@@ -67,16 +72,23 @@ pub(crate) fn insert_avatars(pe: &PeImage, texts: &TextUsers, table: &mut Locato
         (RVA_PROFILE_NAME, RVA_PROFILE_AVATAR),
         (RVA_PROFILE_NAME_OTHER, RVA_PROFILE_AVATAR_OTHER),
     ] {
-        let found = table.rva(name).and_then(|name| solve_in_profile(pe, texts, name as u32));
+        let found = table
+            .rva(name)
+            .and_then(|name| solve_in_profile(pe, xref_index, texts, name as u32));
         if let Some(rva) = found {
             table.rvas.insert(avatar.to_owned(), rva.into());
         }
     }
 }
 
-fn solve_in_profile(pe: &PeImage, texts: &TextUsers, name: u32) -> Option<u32> {
-    let callers = |rva: u32| functions_calling(pe, &[rva].into_iter().collect());
-    let whole = functions_calling(pe, &callers(name));
+fn solve_in_profile(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: &TextUsers,
+    name: u32,
+) -> Option<u32> {
+    let callers = |rva: u32| functions_calling(pe, xref_index, &[rva].into_iter().collect());
+    let whole = functions_calling(pe, xref_index, &callers(name));
     single(texts.functions(PROFILE_TEXT).into_iter().filter(|&avatar| !callers(avatar).is_disjoint(&whole)))
 }
 
@@ -121,9 +133,13 @@ pub(crate) fn picture_tables(pe: &PeImage) -> Vec<u32> {
     tables.map(|(at, _)| pe.rdata.virtual_address + 8 * at as u32).collect()
 }
 
-fn functions_calling(pe: &PeImage, targets: &FxHashSet<u32>) -> FxHashSet<u32> {
+fn functions_calling(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    targets: &FxHashSet<u32>,
+) -> FxHashSet<u32> {
     let targets: Vec<u32> = targets.iter().copied().collect();
-    let sites = find_direct_callers_batch(pe, &targets);
+    let sites = find_direct_callers_batch(pe, xref_index, &targets);
     let sites = sites.values().flatten();
     sites.filter_map(|&site| Some(pe.find_function(site)?.begin_rva)).collect()
 }
@@ -145,17 +161,23 @@ fn has_number(code: &[Instruction], number: usize) -> bool {
     })
 }
 
-fn solve_person_picture(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
+fn solve_person_picture(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: &TextUsers,
+) -> Option<u32> {
     const ID_OFFSET: u64 = (PERSON_PICTURE_USER - RC_HEADER) as u64;
     single(texts.sites(PICTURE_TABLE).iter().filter_map(|&(site, f)| {
         let code = decode(pe, f);
         if !has_number(&code, PERSON_PICTURE_SIZE) || !has_number(&code, PICTURE_TO_LOAD) {
             return None;
         }
-        let makes_picture = single(functions_calling(pe, &[f.begin_rva].into_iter().collect()).into_iter())?;
-        let for_person = functions_calling(pe, &[makes_picture].into_iter().collect());
+        let makes_picture = single(
+            functions_calling(pe, xref_index, &[f.begin_rva].into_iter().collect()).into_iter(),
+        )?;
+        let for_person = functions_calling(pe, xref_index, &[makes_picture].into_iter().collect());
         let gets_person = for_person.iter().any(|&rva| keeps_third_argument_at(pe, rva, ID_OFFSET));
-        if !gets_person || !goes_into_avatars(pe, &for_person) {
+        if !gets_person || !goes_into_avatars(pe, xref_index, &for_person) {
             return None;
         }
         let table = rdata_lea(pe, code.iter().find(|instr| instr.ip() as u32 == site)?)?;
@@ -163,9 +185,13 @@ fn solve_person_picture(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     }))
 }
 
-fn goes_into_avatars(pe: &PeImage, for_person: &FxHashSet<u32>) -> bool {
+fn goes_into_avatars(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    for_person: &FxHashSet<u32>,
+) -> bool {
     const MAX_SETTER_LEN: u32 = 0xC0;
-    let candidates: FxHashSet<u32> = functions_calling(pe, for_person)
+    let candidates: FxHashSet<u32> = functions_calling(pe, xref_index, for_person)
         .into_iter()
         .flat_map(|rva| functions_called_by(pe, rva))
         .collect();

@@ -5,7 +5,7 @@ use memchr::memmem;
 use rustc_hash::FxHashSet;
 
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{find_direct_callers_batch, rdata_lea_sites};
+use crate::solver::{TextXrefIndex, find_direct_callers_batch, rdata_lea_sites};
 
 /// One of Discord's commands: when it is available, its name, the key and the text of its
 /// description, its options, and two bytes.
@@ -164,8 +164,12 @@ pub(crate) fn find_command_table(pe: &PeImage) -> Option<CommandTable> {
 
 /// Every list of Discord's own commands is made by the same function. It gets the table as an
 /// iterator, whose first two fields are where it starts and ends.
-pub(crate) fn solve_command_list(pe: &PeImage, table: CommandTable) -> Option<u32> {
-    let calls: Vec<u32> = rdata_lea_sites(pe, table.start)
+pub(crate) fn solve_command_list(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: CommandTable,
+) -> Option<u32> {
+    let calls: Vec<u32> = rdata_lea_sites(xref_index, table.start)
         .into_iter()
         .filter_map(|site| {
             let code = decode(pe, pe.find_function(site)?);
@@ -189,6 +193,7 @@ pub(crate) fn solve_command_list(pe: &PeImage, table: CommandTable) -> Option<u3
 
 pub(crate) fn solve_command_lookup(
     pe: &PeImage,
+    xref_index: &TextXrefIndex,
     table: CommandTable,
     list: u32,
 ) -> Option<CommandLookup> {
@@ -198,7 +203,7 @@ pub(crate) fn solve_command_lookup(
             .unwrap_or_default()
     };
     let list_calls = calls(list);
-    let (from_row, by_name) = single(rdata_lea_sites(pe, table.start).into_iter().filter_map(
+    let (from_row, by_name) = single(rdata_lea_sites(xref_index, table.start).into_iter().filter_map(
         |site| {
             let reader = pe.find_function(site)?.begin_rva;
             let from_row = calls(reader)
@@ -209,13 +214,13 @@ pub(crate) fn solve_command_lookup(
         },
     ))?;
 
-    let by_id = single(find_callers(pe, from_row).into_iter().filter(|&rva| {
+    let by_id = single(find_callers(pe, xref_index, from_row).into_iter().filter(|&rva| {
         ![list, by_name].contains(&rva) && !list_calls.contains(&rva) && checks_for_minus(pe, rva)
     }))?;
 
     let mut typed = by_name;
     for _ in 0..MAX_LOOKUP_DEPTH {
-        let callers = find_callers(pe, typed);
+        let callers = find_callers(pe, xref_index, typed);
         if let [caller] = callers[..] {
             typed = caller;
             continue;
@@ -232,11 +237,14 @@ pub(crate) fn solve_command_lookup(
 
 /// Discord tells its servers which command someone selected. Returns the function that only does
 /// that.
-pub(crate) fn solve_command_selected_event(pe: &PeImage) -> Option<u32> {
+pub(crate) fn solve_command_selected_event(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+) -> Option<u32> {
     let rdata = pe.rdata_bytes();
     let rdata_rva = pe.rdata.virtual_address;
     let events = memmem::find_iter(rdata, SELECTED_EVENT)
-        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
         .flat_map(|name| {
             let name = (pe.image_base + u64::from(name)).to_le_bytes();
             memmem::find_iter(rdata, &name).map(|at| at as u32).collect::<Vec<_>>()
@@ -244,13 +252,13 @@ pub(crate) fn solve_command_selected_event(pe: &PeImage) -> Option<u32> {
         .filter_map(|at| (rdata_rva + at).checked_sub(EVENT_NAME_OFF));
     single(
         events
-            .flat_map(|event| rdata_lea_sites(pe, event))
+            .flat_map(|event| rdata_lea_sites(xref_index, event))
             .filter_map(|site| Some(pe.find_function(site)?.begin_rva)),
     )
 }
 
-fn find_callers(pe: &PeImage, rva: u32) -> Vec<u32> {
-    find_direct_callers_batch(pe, &[rva]).into_values().flatten().collect()
+fn find_callers(pe: &PeImage, xref_index: &TextXrefIndex, rva: u32) -> Vec<u32> {
+    find_direct_callers_batch(pe, xref_index, &[rva]).into_values().flatten().collect()
 }
 
 fn checks_for_minus(pe: &PeImage, rva: u32) -> bool {
@@ -311,14 +319,18 @@ fn passes_typed_text(pe: &PeImage, caller: u32, callee: u32) -> bool {
 
 /// Sending starts in the chat's `submit`. It asks `plan` what the text is, and that has to look
 /// for Discord's own commands, so both are among the callers of whatever reads their table.
-pub(crate) fn solve_chat_submit(pe: &PeImage, table: CommandTable) -> Option<ChatSubmit> {
-    let mut level: Vec<u32> = rdata_lea_sites(pe, table.anchor)
+pub(crate) fn solve_chat_submit(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: CommandTable,
+) -> Option<ChatSubmit> {
+    let mut level: Vec<u32> = rdata_lea_sites(xref_index, table.anchor)
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     let mut known: FxHashSet<u32> = level.iter().copied().collect();
     for _ in 0..MAX_CALLER_DEPTH {
-        level = find_direct_callers_batch(pe, &level)
+        level = find_direct_callers_batch(pe, xref_index, &level)
             .into_values()
             .flatten()
             .filter(|&caller| known.insert(caller))
