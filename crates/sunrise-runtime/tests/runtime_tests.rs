@@ -3657,3 +3657,212 @@ fn rest_intercept_plugins_never_receive_sensitive_auth_or_mfa_routes() {
     assert!(!all_logs.contains("DUMMY_COOKIE_MARKER"));
     assert!(!all_logs.contains("DUMMY_HEADER_SECRET"));
 }
+
+#[test]
+fn hot_reload_updates_gateway_and_rest_hook_presence() {
+    let (runtime, _bridge, _) = make_runtime();
+    let perms = PluginPermission::GATEWAY_LISTEN
+        | PluginPermission::GATEWAY_MUTATE
+        | PluginPermission::REST_INTERCEPT;
+
+    // Initial version defines no hooks and registers no listeners.
+    let v1 = r#"
+        export default {
+            start() {}
+        };
+    "#;
+    runtime
+        .load_js_plugin(manifest("reload-hooks", true, perms), v1, "index.js")
+        .expect("load v1");
+
+    let evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: r#"{"content":"orig"}"#.to_owned(),
+        seq: Some(1),
+        synthetic: false,
+    };
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/1/messages".to_owned(),
+        headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([("set-cookie".to_owned(), "sid=secret".to_owned())]),
+        body: "orig".to_owned(),
+    };
+
+    assert_eq!(runtime.dispatch_gateway_event(&evt).unwrap(), GatewayInterceptOutcome::Pass);
+    let r1 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r1.path, "/channels/1/messages");
+    assert!(!r1.headers.contains_key("authorization"));
+    let resp1 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp1.body, "orig");
+    assert!(!resp1.headers.contains_key("set-cookie"));
+
+    // Reload adding all three hooks: they must immediately take effect.
+    let v2 = r#"
+        export default {
+            onGatewayEvent(e) {
+                const p = JSON.parse(e.payload_json);
+                p.content = "mutated-v2";
+                return { MutateJson: JSON.stringify(p) };
+            },
+            onRestRequest(r) {
+                return { ...r, body: "v2" };
+            },
+            onRestResponse(_r, rp) {
+                return { ...rp, body: rp.body + "-v2" };
+            }
+        };
+    "#;
+    runtime
+        .reload_js_plugin("reload-hooks", v2, "index.js")
+        .expect("reload v2");
+
+    assert_eq!(
+        runtime.dispatch_gateway_event(&evt).unwrap(),
+        GatewayInterceptOutcome::MutateJson(r#"{"content":"mutated-v2"}"#.to_owned())
+    );
+    let r2 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r2.body.as_deref(), Some("v2"));
+    let resp2 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp2.body, "orig-v2");
+
+    // Reload removing all three hooks: dispatch must revert to pass-through immediately.
+    runtime
+        .reload_js_plugin("reload-hooks", v1, "index.js")
+        .expect("reload v3");
+
+    assert_eq!(runtime.dispatch_gateway_event(&evt).unwrap(), GatewayInterceptOutcome::Pass);
+    let r3 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r3.path, "/channels/1/messages");
+    let resp3 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp3.body, "orig");
+}
+
+#[test]
+fn dispatch_preserves_order_permissions_cancellation_and_error_recording() {
+    let (runtime, bridge, _) = make_runtime();
+
+    // Plugin 0: lacks GATEWAY_MUTATE, attempts to Drop and MutateJson — must be ignored.
+    let listen_only = PluginPermission::GATEWAY_LISTEN;
+    runtime
+        .load_js_plugin(
+            manifest("00-no-mutate", true, listen_only),
+            r#"
+            export default {
+                onGatewayEvent() {
+                    return { MutateJson: JSON.stringify({ content: "unauthorized" }) };
+                }
+            };
+            "#,
+            "00.js",
+        )
+        .expect("load 00");
+
+    // Plugin 01: throws in gateway hook — error must be logged & recorded, pipeline continues.
+    let gw_perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+    runtime
+        .load_js_plugin(
+            manifest("01-thrower", true, gw_perms),
+            r#"
+            export default {
+                onGatewayEvent() {
+                    throw new Error("boom-gw");
+                }
+            };
+            "#,
+            "01.js",
+        )
+        .expect("load 01");
+
+    // Plugin 02: has two listeners; first mutates, second observes mutated payload.
+    runtime
+        .load_js_plugin(
+            manifest("02-chain", true, gw_perms),
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.content = p.content + "+L1";
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                    ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.content = p.content + "+L2";
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                }
+            };
+            "#,
+            "02.js",
+        )
+        .expect("load 02");
+
+    let evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: r#"{"content":"seed"}"#.to_owned(),
+        seq: Some(10),
+        synthetic: false,
+    };
+    let outcome = runtime.dispatch_gateway_event(&evt).expect("gw dispatch");
+    assert_eq!(
+        outcome,
+        GatewayInterceptOutcome::MutateJson(r#"{"content":"seed+L1+L2"}"#.to_owned())
+    );
+    assert!(
+        bridge
+            .logs
+            .lock()
+            .iter()
+            .any(|(id, level, msg)| id == "01-thrower" && level == "error" && msg.contains("boom-gw"))
+    );
+    let statuses = runtime.js_host().plugin_statuses();
+    let thrower_status = statuses.iter().find(|s| s.id == "01-thrower").unwrap();
+    assert!(
+        thrower_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("boom-gw"))
+    );
+
+    // REST request cancellation from hook vs listener.
+    runtime
+        .load_js_plugin(
+            manifest("03-rest-cancel", true, PluginPermission::REST_INTERCEPT),
+            r#"
+            export default {
+                onRestRequest(req) {
+                    if (req.path.includes("cancel-me")) return "cancel";
+                    return { ...req, body: "hooked" };
+                }
+            };
+            "#,
+            "03.js",
+        )
+        .expect("load 03");
+
+    let cancel_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/1/cancel-me".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(runtime.dispatch_rest_request(&cancel_req).unwrap().is_none());
+
+    let ok_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/channels/1/messages".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime.dispatch_rest_request(&ok_req).unwrap().unwrap();
+    assert_eq!(out.body.as_deref(), Some("hooked"));
+}
