@@ -1,4 +1,6 @@
 function toSnowflake(id) {
+  if (id === null || id === undefined)
+    return "";
   return String(id);
 }
 var nextHandlerSeed = 1000;
