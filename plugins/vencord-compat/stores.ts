@@ -19,29 +19,10 @@ import {
 export type StoreChangeListener = () => void;
 type MaybeId = Snowflake | number | null | undefined;
 
-export type PermissionContext =
-  | GuildRecord
-  | ChannelRecord
-  | Snowflake
-  | number
-  | {
-      guild?: GuildRecord | null;
-      guildId?: MaybeId;
-      channel?: ChannelRecord | null;
-      channelId?: MaybeId;
-      user?: UserRecord | null;
-      userId?: MaybeId;
-    }
-  | null
-  | undefined;
-
 export const MAX_MESSAGES_PER_CHANNEL = 100;
 export const MAX_CACHED_CHANNELS = 100;
 export const MAX_KNOWN_GUILDS = 500;
 export const MAX_KNOWN_USERS = 1000;
-
-const ADMINISTRATOR_PERMISSION = 1n << 3n;
-const ALL_PERMISSIONS = (1n << 64n) - 1n;
 
 let selectedChannelId: Snowflake | null = null;
 let selectedGuildId: Snowflake | null = null;
@@ -85,17 +66,9 @@ function registerStoreListeners(): StoreListenerRegistry {
 
 const userStoreListeners = registerStoreListeners();
 const guildStoreListeners = registerStoreListeners();
-const channelStoreListeners = registerStoreListeners();
-const guildMemberStoreListeners = registerStoreListeners();
 const messageStoreListeners = registerStoreListeners();
-const voiceStateStoreListeners = registerStoreListeners();
-const presenceStoreListeners = registerStoreListeners();
-const relationshipStoreListeners = registerStoreListeners();
 const selectedChannelStoreListeners = registerStoreListeners();
 const selectedGuildStoreListeners = registerStoreListeners();
-const readStateStoreListeners = registerStoreListeners();
-const typingStoreListeners = registerStoreListeners();
-const permissionStoreListeners = registerStoreListeners();
 
 function safeClient() {
   return hasRawHost() ? createSunriseClient() : null;
@@ -116,25 +89,6 @@ function addBoundedSet(set: Set<Snowflake>, value: Snowflake, limit: number): bo
     set.delete(oldest);
   }
   return true;
-}
-
-function parsePermissionBits(raw: number | string | bigint | null | undefined): bigint {
-  if (typeof raw === "bigint") {
-    return raw >= 0n ? raw : 0n;
-  }
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) && Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : 0n;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!/^\d+$/.test(trimmed)) return 0n;
-    try {
-      return BigInt(trimmed);
-    } catch {
-      return 0n;
-    }
-  }
-  return 0n;
 }
 
 export function setSelectedContext(guildId: MaybeId, channelId: MaybeId): void {
@@ -310,8 +264,6 @@ export const ChannelStore = {
     }
     return null;
   },
-  addChangeListener: channelStoreListeners.addChangeListener,
-  removeChangeListener: channelStoreListeners.removeChangeListener,
 };
 
 export const GuildMemberStore = {
@@ -359,8 +311,6 @@ export const GuildMemberStore = {
     }
     return best;
   },
-  addChangeListener: guildMemberStoreListeners.addChangeListener,
-  removeChangeListener: guildMemberStoreListeners.removeChangeListener,
 };
 
 export const MessageStore = {
@@ -414,8 +364,6 @@ export const VoiceStateStore = {
     const vs = c.store.getVoiceState(uId);
     return Boolean(vs && vs.channel_id != null && normalizeId(vs.channel_id) === chId);
   },
-  addChangeListener: voiceStateStoreListeners.addChangeListener,
-  removeChangeListener: voiceStateStoreListeners.removeChangeListener,
 };
 
 export const PresenceStore = {
@@ -454,8 +402,6 @@ export const PresenceStore = {
     const activities = c.store.getPresence(uId)?.activities;
     return Array.isArray(activities) ? activities : [];
   },
-  addChangeListener: presenceStoreListeners.addChangeListener,
-  removeChangeListener: presenceStoreListeners.removeChangeListener,
 };
 
 export const RelationshipStore = {
@@ -485,8 +431,6 @@ export const RelationshipStore = {
       .filter((r) => r.relationship_type === 1 && normalizeId(r.user_id) !== null)
       .map((r) => String(r.user_id));
   },
-  addChangeListener: relationshipStoreListeners.addChangeListener,
-  removeChangeListener: relationshipStoreListeners.removeChangeListener,
 };
 
 export const SelectedChannelStore = {
@@ -535,8 +479,6 @@ export const ReadStateStore = {
     const c = safeClient();
     return c ? (c.store.getReadState(chId)?.mention_count ?? 0) : 0;
   },
-  addChangeListener: readStateStoreListeners.addChangeListener,
-  removeChangeListener: readStateStoreListeners.removeChangeListener,
 };
 
 export const TypingStore = {
@@ -554,131 +496,4 @@ export const TypingStore = {
     if (!c) return false;
     return c.store.getTyping(chId).some((t) => normalizeId(t.user_id) === target);
   },
-  addChangeListener: typingStoreListeners.addChangeListener,
-  removeChangeListener: typingStoreListeners.removeChangeListener,
-};
-
-function resolvePermissionGuild(
-  c: NonNullable<ReturnType<typeof safeClient>>,
-  context: PermissionContext,
-): GuildRecord | null {
-  if (context === null || context === undefined) return null;
-
-  if (typeof context === "string" || typeof context === "number") {
-    const id = normalizeId(context);
-    if (!id) return null;
-    const guild = c.store.getGuild(id);
-    if (guild) return guild;
-    const channel = c.store.getChannel(id);
-    const channelGuildId = channel ? normalizeId(channel.guild_id) : null;
-    return channelGuildId ? c.store.getGuild(channelGuildId) : null;
-  }
-
-  if (typeof context === "object") {
-    if ("guild" in context && context.guild) {
-      return context.guild;
-    }
-    if ("guildId" in context && context.guildId != null) {
-      const gId = normalizeId(context.guildId);
-      return gId ? c.store.getGuild(gId) : null;
-    }
-    if ("channel" in context && context.channel) {
-      const chGuildId = normalizeId(context.channel.guild_id);
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-    if ("channelId" in context && context.channelId != null) {
-      const chId = normalizeId(context.channelId);
-      const ch = chId ? c.store.getChannel(chId) : null;
-      const chGuildId = ch ? normalizeId(ch.guild_id) : null;
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-    if ("owner_id" in context || "roles" in context) {
-      return context as GuildRecord;
-    }
-    if ("guild_id" in context) {
-      const chGuildId = normalizeId((context as ChannelRecord).guild_id);
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-  }
-
-  return null;
-}
-
-function resolvePermissionUserId(
-  c: NonNullable<ReturnType<typeof safeClient>>,
-  context: PermissionContext,
-  userOverride?: UserRecord | MaybeId,
-): Snowflake | null {
-  if (userOverride !== undefined && userOverride !== null) {
-    if (typeof userOverride === "object" && "id" in userOverride) {
-      return normalizeId(userOverride.id);
-    }
-    return normalizeId(userOverride as MaybeId);
-  }
-  if (context && typeof context === "object") {
-    if ("userId" in context && context.userId != null) {
-      return normalizeId(context.userId);
-    }
-    if ("user" in context && context.user) {
-      return normalizeId(context.user.id);
-    }
-  }
-  return normalizeId(c.store.currentUserId());
-}
-
-export const PermissionStore = {
-  computePermissions(context: PermissionContext, user?: UserRecord | MaybeId): bigint {
-    if (context === null || context === undefined) return 0n;
-    const c = safeClient();
-    if (!c) return 0n;
-
-    const userId = resolvePermissionUserId(c, context, user);
-    if (!userId) return 0n;
-
-    const guild = resolvePermissionGuild(c, context);
-    if (!guild) return 0n;
-
-    const ownerId = normalizeId(guild.owner_id);
-    if (ownerId && ownerId === userId) {
-      return ALL_PERMISSIONS;
-    }
-
-    const guildId = normalizeId(guild.id);
-    if (!guildId) return 0n;
-
-    const member = c.store.getMember(guildId, userId);
-    if (!member) return 0n;
-
-    let bits = 0n;
-    const roles = guild.roles;
-    if (roles && typeof roles === "object") {
-      const everyone = roles[guildId];
-      if (everyone) {
-        bits |= parsePermissionBits(everyone.permissions);
-      }
-      if (Array.isArray(member.roles)) {
-        for (const roleId of member.roles) {
-          const rId = normalizeId(roleId);
-          if (!rId) continue;
-          const role = roles[rId];
-          if (role) {
-            bits |= parsePermissionBits(role.permissions);
-          }
-        }
-      }
-    }
-
-    if ((bits & ADMINISTRATOR_PERMISSION) === ADMINISTRATOR_PERMISSION) {
-      return ALL_PERMISSIONS;
-    }
-    return bits;
-  },
-  can(permission: bigint | number | string | null | undefined, context: PermissionContext, user?: UserRecord | MaybeId): boolean {
-    const required = parsePermissionBits(permission);
-    if (required === 0n) return false;
-    const computed = PermissionStore.computePermissions(context, user);
-    return (computed & required) === required;
-  },
-  addChangeListener: permissionStoreListeners.addChangeListener,
-  removeChangeListener: permissionStoreListeners.removeChangeListener,
 };

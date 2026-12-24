@@ -18,7 +18,6 @@ export {
   MAX_KNOWN_USERS,
   MAX_MESSAGES_PER_CHANNEL,
   MessageStore,
-  PermissionStore,
   PresenceStore,
   ReadStateStore,
   RelationshipStore,
@@ -32,7 +31,6 @@ export {
   indexUserId,
   resetCompatStoreState,
   setSelectedContext,
-  type PermissionContext,
   type StoreChangeListener,
 } from "./stores.ts";
 export {

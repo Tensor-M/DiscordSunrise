@@ -773,8 +773,7 @@ export function snowflakeDeltaMs(
   return Number(tb - ta);
 }
 
-export function toSnowflake(id: string | number | bigint | null | undefined): Snowflake {
-  if (id === null || id === undefined) return "";
+export function toSnowflake(id: string | number | bigint): Snowflake {
   return String(id);
 }
 

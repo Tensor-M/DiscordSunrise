@@ -60,8 +60,6 @@ function snowflakeDeltaMs(a, b) {
   return Number(tb - ta);
 }
 function toSnowflake(id) {
-  if (id === null || id === undefined)
-    return "";
   return String(id);
 }
 function toSafeU64Number(id) {

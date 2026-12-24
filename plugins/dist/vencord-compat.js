@@ -1,6 +1,4 @@
 function toSnowflake(id) {
-  if (id === null || id === undefined)
-    return "";
   return String(id);
 }
 var nextHandlerSeed = 1000;
@@ -2000,8 +1998,6 @@ var MAX_MESSAGES_PER_CHANNEL = 100;
 var MAX_CACHED_CHANNELS = 100;
 var MAX_KNOWN_GUILDS = 500;
 var MAX_KNOWN_USERS = 1000;
-var ADMINISTRATOR_PERMISSION = 1n << 3n;
-var ALL_PERMISSIONS = (1n << 64n) - 1n;
 var selectedChannelId = null;
 var selectedGuildId = null;
 var lastSelectedGuildId = null;
@@ -2034,17 +2030,9 @@ function registerStoreListeners() {
 }
 var userStoreListeners = registerStoreListeners();
 var guildStoreListeners = registerStoreListeners();
-var channelStoreListeners = registerStoreListeners();
-var guildMemberStoreListeners = registerStoreListeners();
 var messageStoreListeners = registerStoreListeners();
-var voiceStateStoreListeners = registerStoreListeners();
-var presenceStoreListeners = registerStoreListeners();
-var relationshipStoreListeners = registerStoreListeners();
 var selectedChannelStoreListeners = registerStoreListeners();
 var selectedGuildStoreListeners = registerStoreListeners();
-var readStateStoreListeners = registerStoreListeners();
-var typingStoreListeners = registerStoreListeners();
-var permissionStoreListeners = registerStoreListeners();
 function safeClient() {
   return hasRawHost() ? createSunriseClient() : null;
 }
@@ -2065,25 +2053,6 @@ function addBoundedSet(set, value, limit) {
     set.delete(oldest);
   }
   return true;
-}
-function parsePermissionBits(raw) {
-  if (typeof raw === "bigint") {
-    return raw >= 0n ? raw : 0n;
-  }
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) && Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : 0n;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!/^\d+$/.test(trimmed))
-      return 0n;
-    try {
-      return BigInt(trimmed);
-    } catch {
-      return 0n;
-    }
-  }
-  return 0n;
 }
 function setSelectedContext(guildId, channelId) {
   const nextGuild = normalizeId(guildId);
@@ -2265,9 +2234,7 @@ var ChannelStore = {
         return ch;
     }
     return null;
-  },
-  addChangeListener: channelStoreListeners.addChangeListener,
-  removeChangeListener: channelStoreListeners.removeChangeListener
+  }
 };
 var GuildMemberStore = {
   getMember(guildId, userId) {
@@ -2323,9 +2290,7 @@ var GuildMemberStore = {
       }
     }
     return best;
-  },
-  addChangeListener: guildMemberStoreListeners.addChangeListener,
-  removeChangeListener: guildMemberStoreListeners.removeChangeListener
+  }
 };
 var MessageStore = {
   getMessage(_channelId, messageId) {
@@ -2384,9 +2349,7 @@ var VoiceStateStore = {
       return false;
     const vs = c.store.getVoiceState(uId);
     return Boolean(vs && vs.channel_id != null && normalizeId(vs.channel_id) === chId);
-  },
-  addChangeListener: voiceStateStoreListeners.addChangeListener,
-  removeChangeListener: voiceStateStoreListeners.removeChangeListener
+  }
 };
 var PresenceStore = {
   getPresence(userId) {
@@ -2435,9 +2398,7 @@ var PresenceStore = {
       return [];
     const activities = c.store.getPresence(uId)?.activities;
     return Array.isArray(activities) ? activities : [];
-  },
-  addChangeListener: presenceStoreListeners.addChangeListener,
-  removeChangeListener: presenceStoreListeners.removeChangeListener
+  }
 };
 var RelationshipStore = {
   getRelationships() {
@@ -2465,9 +2426,7 @@ var RelationshipStore = {
     if (!c)
       return [];
     return c.store.getRelationships().filter((r) => r.relationship_type === 1 && normalizeId(r.user_id) !== null).map((r) => String(r.user_id));
-  },
-  addChangeListener: relationshipStoreListeners.addChangeListener,
-  removeChangeListener: relationshipStoreListeners.removeChangeListener
+  }
 };
 var SelectedChannelStore = {
   getChannelId() {
@@ -2516,9 +2475,7 @@ var ReadStateStore = {
       return 0;
     const c = safeClient();
     return c ? c.store.getReadState(chId)?.mention_count ?? 0 : 0;
-  },
-  addChangeListener: readStateStoreListeners.addChangeListener,
-  removeChangeListener: readStateStoreListeners.removeChangeListener
+  }
 };
 var TypingStore = {
   getTypingUsers(channelId) {
@@ -2537,125 +2494,7 @@ var TypingStore = {
     if (!c)
       return false;
     return c.store.getTyping(chId).some((t) => normalizeId(t.user_id) === target);
-  },
-  addChangeListener: typingStoreListeners.addChangeListener,
-  removeChangeListener: typingStoreListeners.removeChangeListener
-};
-function resolvePermissionGuild(c, context) {
-  if (context === null || context === undefined)
-    return null;
-  if (typeof context === "string" || typeof context === "number") {
-    const id = normalizeId(context);
-    if (!id)
-      return null;
-    const guild = c.store.getGuild(id);
-    if (guild)
-      return guild;
-    const channel = c.store.getChannel(id);
-    const channelGuildId = channel ? normalizeId(channel.guild_id) : null;
-    return channelGuildId ? c.store.getGuild(channelGuildId) : null;
   }
-  if (typeof context === "object") {
-    if ("guild" in context && context.guild) {
-      return context.guild;
-    }
-    if ("guildId" in context && context.guildId != null) {
-      const gId = normalizeId(context.guildId);
-      return gId ? c.store.getGuild(gId) : null;
-    }
-    if ("channel" in context && context.channel) {
-      const chGuildId = normalizeId(context.channel.guild_id);
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-    if ("channelId" in context && context.channelId != null) {
-      const chId = normalizeId(context.channelId);
-      const ch = chId ? c.store.getChannel(chId) : null;
-      const chGuildId = ch ? normalizeId(ch.guild_id) : null;
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-    if ("owner_id" in context || "roles" in context) {
-      return context;
-    }
-    if ("guild_id" in context) {
-      const chGuildId = normalizeId(context.guild_id);
-      return chGuildId ? c.store.getGuild(chGuildId) : null;
-    }
-  }
-  return null;
-}
-function resolvePermissionUserId(c, context, userOverride) {
-  if (userOverride !== undefined && userOverride !== null) {
-    if (typeof userOverride === "object" && "id" in userOverride) {
-      return normalizeId(userOverride.id);
-    }
-    return normalizeId(userOverride);
-  }
-  if (context && typeof context === "object") {
-    if ("userId" in context && context.userId != null) {
-      return normalizeId(context.userId);
-    }
-    if ("user" in context && context.user) {
-      return normalizeId(context.user.id);
-    }
-  }
-  return normalizeId(c.store.currentUserId());
-}
-var PermissionStore = {
-  computePermissions(context, user) {
-    if (context === null || context === undefined)
-      return 0n;
-    const c = safeClient();
-    if (!c)
-      return 0n;
-    const userId = resolvePermissionUserId(c, context, user);
-    if (!userId)
-      return 0n;
-    const guild = resolvePermissionGuild(c, context);
-    if (!guild)
-      return 0n;
-    const ownerId = normalizeId(guild.owner_id);
-    if (ownerId && ownerId === userId) {
-      return ALL_PERMISSIONS;
-    }
-    const guildId = normalizeId(guild.id);
-    if (!guildId)
-      return 0n;
-    const member = c.store.getMember(guildId, userId);
-    if (!member)
-      return 0n;
-    let bits = 0n;
-    const roles = guild.roles;
-    if (roles && typeof roles === "object") {
-      const everyone = roles[guildId];
-      if (everyone) {
-        bits |= parsePermissionBits(everyone.permissions);
-      }
-      if (Array.isArray(member.roles)) {
-        for (const roleId of member.roles) {
-          const rId = normalizeId(roleId);
-          if (!rId)
-            continue;
-          const role = roles[rId];
-          if (role) {
-            bits |= parsePermissionBits(role.permissions);
-          }
-        }
-      }
-    }
-    if ((bits & ADMINISTRATOR_PERMISSION) === ADMINISTRATOR_PERMISSION) {
-      return ALL_PERMISSIONS;
-    }
-    return bits;
-  },
-  can(permission, context, user) {
-    const required = parsePermissionBits(permission);
-    if (required === 0n)
-      return false;
-    const computed = PermissionStore.computePermissions(context, user);
-    return (computed & required) === required;
-  },
-  addChangeListener: permissionStoreListeners.addChangeListener,
-  removeChangeListener: permissionStoreListeners.removeChangeListener
 };
 export {
   setSelectedContext,
@@ -2680,7 +2519,6 @@ export {
   RelationshipStore,
   ReadStateStore,
   PresenceStore,
-  PermissionStore,
   OptionType,
   Notices,
   MessageUpdater,
