@@ -50,8 +50,6 @@ const DEFAULT_PERMISSIONS = [
   "STYLESHEETS",
   "COMMANDS",
   "STORAGE_KV",
-  "GATEWAY_LISTEN",
-  "GATEWAY_REPLAY",
 ];
 
 export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
@@ -79,7 +77,7 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
     name: def.name,
     description: def.description,
     authors,
-    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS],
+    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS, ...(def.flux ? ["GATEWAY_LISTEN"] : [])],
     subscribedEvents: def.flux ? Object.keys(def.flux) : undefined,
     settings: def.settings,
     managedStyle: def.managedStyle,

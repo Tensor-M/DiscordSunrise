@@ -1921,9 +1921,7 @@ var DEFAULT_PERMISSIONS = [
   "UI_SLOTS",
   "STYLESHEETS",
   "COMMANDS",
-  "STORAGE_KV",
-  "GATEWAY_LISTEN",
-  "GATEWAY_REPLAY"
+  "STORAGE_KV"
 ];
 function definePlugin2(def) {
   const disposers = [];
@@ -1947,7 +1945,7 @@ function definePlugin2(def) {
     name: def.name,
     description: def.description,
     authors,
-    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS],
+    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS, ...def.flux ? ["GATEWAY_LISTEN"] : []],
     subscribedEvents: def.flux ? Object.keys(def.flux) : undefined,
     settings: def.settings,
     managedStyle: def.managedStyle,
