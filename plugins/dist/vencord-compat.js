@@ -579,6 +579,16 @@ function flattenTree(rootNode, startId = 1) {
   return { root, nodes, handlers };
 }
 
+function parseJsonOrNull(raw) {
+  if (typeof raw !== "string" || raw === "")
+    return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 function createAccount(raw, listen) {
   return {
     getShowActivity: () => raw().getShowActivity() ?? null,
@@ -590,7 +600,7 @@ function createAccount(raw, listen) {
     markAllRead({ dms = true, mutedServers = true }, done) {
       const handlerId = listen((event) => {
         if (typeof event === "object" && "Input" in event)
-          done?.(JSON.parse(event.Input));
+          done?.(parseJsonOrNull(event.Input));
       });
       raw().markAllRead(dms, mutedServers, handlerId);
     }
@@ -601,8 +611,15 @@ var STATUS_DOT = "avatar-status-";
 function createDecorate(host) {
   const client = {
     replaceStatusDots: (draw) => client.decorate(STATUS_DOT, draw),
-    canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
+    canReplaceStatusDots: () => Boolean(host.raw()?.canReplaceStatusDots()),
     decorate(prefix, draw, options) {
+      const raw = host.raw();
+      if (!raw) {
+        return {
+          refresh() {},
+          stop() {}
+        };
+      }
       const handlerId = allocateHandlerId();
       const drawOne = (id) => {
         try {
@@ -622,16 +639,18 @@ function createDecorate(host) {
       host.onEvent(handlerId, (event) => {
         if (typeof event !== "object" || !("Submit" in event))
           return;
-        const ids = JSON.parse(event.Submit);
-        host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
+        const ids = parseJsonOrNull(event.Submit);
+        if (!ids)
+          return;
+        host.raw()?.setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
       });
-      host.raw().addDecorator(prefix, handlerId, options?.beside);
+      raw.addDecorator(prefix, handlerId, options?.beside);
       return {
         refresh(id) {
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
-          host.raw().refreshDecorations(handlerId, ids);
+          host.raw()?.refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw().removeDecorator(handlerId)
+        stop: () => host.raw()?.removeDecorator(handlerId)
       };
     }
   };
@@ -640,13 +659,17 @@ function createDecorate(host) {
 
 function createLoaded(raw) {
   return {
-    loaded: (channelId) => JSON.parse(raw().loaded(channelId)),
-    get: (id) => JSON.parse(raw().get(id) ?? "null"),
+    loaded: (channelId) => parseJsonOrNull(raw().loaded(channelId)) ?? [],
+    get: (id) => parseJsonOrNull(raw().get(id)),
     keep: (id) => raw().keep(id),
     forget: (id) => raw().forget(id),
     onLoaded(handler) {
       const host = raw();
-      const id = host.onLoaded((messagesJson) => handler(JSON.parse(messagesJson)));
+      const id = host.onLoaded((messagesJson) => {
+        const messages = parseJsonOrNull(messagesJson);
+        if (messages)
+          handler(messages);
+      });
       return () => host.offLoaded(id);
     }
   };
@@ -654,10 +677,7 @@ function createLoaded(raw) {
 
 var REPEAT_MODES = ["off", "one", "all"];
 function createMedia(raw) {
-  const current = (app) => {
-    const json = raw().current(app);
-    return json ? JSON.parse(json) : null;
-  };
+  const current = (app) => parseJsonOrNull(raw().current(app));
   const control = (command) => (app) => raw().control(app, command);
   return {
     current,
@@ -684,7 +704,9 @@ function createOutgoing(raw) {
   return {
     onSend(handler) {
       const id = raw().onSend((messageJson) => {
-        const message = JSON.parse(messageJson);
+        const message = parseJsonOrNull(messageJson);
+        if (!message)
+          return null;
         const toRaw = (answer2) => answer2 === null ? false : answer2 ? answer2.content : null;
         const answer = handler(message);
         return answer instanceof Promise ? answer.then(toRaw) : toRaw(answer);
@@ -697,7 +719,7 @@ function createOutgoing(raw) {
 var COLLECT_MS = 100;
 function createPresences(host) {
   return {
-    listPresences: (userIds) => JSON.parse(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))),
+    listPresences: (userIds) => parseJsonOrNull(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))) ?? [],
     onPresences(run) {
       const handlerId = allocateHandlerId();
       let isWatching = true;
@@ -784,7 +806,9 @@ function createVoice(raw) {
     setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
     raiseLimit({ max, saved, onChange }) {
       raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
-        onChange?.(JSON.parse(raw().boosts()));
+        const boosts = parseJsonOrNull(raw().boosts());
+        if (boosts)
+          onChange?.(boosts);
       });
       const raise = ++raises;
       return () => {
@@ -805,14 +829,11 @@ function getRawHost() {
   }
   return g.__sunrise_host;
 }
-function parseJsonOrNull(raw) {
-  if (raw === null || raw === undefined || raw === "")
-    return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+function hasRawHost() {
+  if (hostOverride)
+    return true;
+  const g = globalThis;
+  return Boolean(g.__sunrise_host);
 }
 function normalizeOutcome(result) {
   if (result === null || result === undefined || result === "Pass")
@@ -925,7 +946,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     getVoiceState: (userId) => parseJsonOrNull(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull(resolveHost().store.getRelationships()) ?? [],
-    isMessageDeleted: (id) => resolveHost().store.isMessageDeleted(toSnowflake(id)),
+    isMessageDeleted: (id) => Boolean(resolveHost().store.isMessageDeleted(toSnowflake(id))),
     getMessageEdits: (id) => parseJsonOrNull(resolveHost().store.getMessageEdits(toSnowflake(id))) ?? [],
     getReadState: (channelId) => parseJsonOrNull(resolveHost().store.getReadState(toSnowflake(channelId))),
     getTyping: (channelId) => parseJsonOrNull(resolveHost().store.getTyping(toSnowflake(channelId))) ?? [],
@@ -1381,7 +1402,7 @@ function createSunriseClient(pluginIdOverride, defaultMetaScope) {
     },
     capabilities: () => resolveHost().capabilities(),
     log: (level, message) => resolveHost().log(level, message),
-    fetch: async (url, options) => JSON.parse(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)),
+    fetch: async (url, options) => parseJsonOrNull(await resolveHost().fetch(url, options ? JSON.stringify(options) : undefined)) ?? { status: 0, headers: {}, body: "" },
     gateway,
     rest,
     net,
@@ -1489,6 +1510,8 @@ function definePluginSettings(def) {
       return store;
     },
     load(values) {
+      if (!values || typeof values !== "object" || Array.isArray(values))
+        return;
       for (const [key, value] of Object.entries(values)) {
         if (key in def) {
           backing[key] = value;
@@ -1627,72 +1650,104 @@ function definePlugin(def) {
   };
 }
 
+var cachedHost = null;
+var cachedClient = null;
+function guiClient() {
+  const host = getRawHost();
+  if (host !== cachedHost || !cachedClient) {
+    cachedHost = host;
+    cachedClient = createSunriseClient();
+  }
+  return cachedClient.gui;
+}
 var guiFacade = {
-  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
-  replaceStatusDots: (draw) => createSunriseClient().gui.replaceStatusDots(draw),
-  canReplaceStatusDots: () => createSunriseClient().gui.canReplaceStatusDots(),
-  prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
-  append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
-  replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
-  removeChildren: (selector, ruleId) => createSunriseClient().gui.removeChildren(selector, ruleId),
-  hide: (selector, ruleId) => createSunriseClient().gui.hide(selector, ruleId),
-  patchStyle: (selector, style, ruleId) => createSunriseClient().gui.patchStyle(selector, style, ruleId),
-  removeRule: (ruleId) => createSunriseClient().gui.removeRule(ruleId),
-  registerSvgAsset: (assetPath, svgSource) => createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
-  registerSvgIcon: (name, svgXml) => createSunriseClient().gui.registerSvgIcon(name, svgXml),
-  addChatbarButton: (opts) => createSunriseClient().gui.addChatbarButton(opts),
-  removeChatbarButton: (buttonId) => createSunriseClient().gui.removeChatbarButton(buttonId),
-  mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
-  updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
-  unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
-  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
-  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
-  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
-  addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
-  registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
-  openModal: (opts) => createSunriseClient().gui.openModal(opts),
-  closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  clearAll: () => createSunriseClient().gui.clearAll()
+  decorate: (prefix, draw, options) => guiClient().decorate(prefix, draw, options),
+  replaceStatusDots: (draw) => guiClient().replaceStatusDots(draw),
+  canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
+  prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
+  append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
+  replaceChildren: (selector, tree, ruleId) => guiClient().replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector, ruleId) => guiClient().removeChildren(selector, ruleId),
+  hide: (selector, ruleId) => guiClient().hide(selector, ruleId),
+  patchStyle: (selector, style, ruleId) => guiClient().patchStyle(selector, style, ruleId),
+  removeRule: (ruleId) => guiClient().removeRule(ruleId),
+  registerSvgAsset: (assetPath, svgSource) => guiClient().registerSvgAsset(assetPath, svgSource),
+  registerSvgIcon: (name, svgXml) => guiClient().registerSvgIcon(name, svgXml),
+  addChatbarButton: (opts) => guiClient().addChatbarButton(opts),
+  removeChatbarButton: (buttonId) => guiClient().removeChatbarButton(buttonId),
+  mountChatbarButton: (opts) => guiClient().mountChatbarButton(opts),
+  updateChatbarButton: (opts) => guiClient().updateChatbarButton(opts),
+  unmountChatbarButton: (buttonId) => guiClient().unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => guiClient().mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => guiClient().updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => guiClient().unmountTitleBarButton(buttonId),
+  addContextMenuItem: (opts) => guiClient().addContextMenuItem(opts),
+  registerSettingsSection: (opts) => guiClient().registerSettingsSection(opts),
+  openModal: (opts) => guiClient().openModal(opts),
+  closeModal: (modalId) => guiClient().closeModal(modalId),
+  clearAll: () => guiClient().clearAll()
 };
 var ui2 = Object.assign({}, ui, { gui: guiFacade });
 
 var preSendListeners = [];
 var preEditListeners = [];
+var slotResetters = [];
 function slotRegistry(slotId) {
   const entries = new Map;
+  slotResetters.push(() => entries.clear());
+  function removeEntry(id, expected) {
+    const prev = entries.get(id);
+    if (!prev)
+      return;
+    if (expected && prev !== expected)
+      return;
+    entries.delete(id);
+    if (prev.targetId !== undefined && hasRawHost()) {
+      createSunriseClient().slots.unmount(slotId, prev.targetId);
+    }
+  }
   return {
     add(id, render, opts) {
-      entries.set(id, { id, render, ...opts });
-      if (opts?.targetId !== undefined) {
+      const entry = { id, render, ...opts };
+      entries.set(id, entry);
+      if (opts?.targetId !== undefined && hasRawHost()) {
         const node = render({ id, targetId: opts.targetId });
         createSunriseClient().slots.mount(slotId, opts.targetId, node, {
           intrinsicSize: opts.intrinsicSize,
           scrollPolicy: opts.scrollPolicy
         });
       }
+      let disposed = false;
       return () => {
-        entries.delete(id);
-        createSunriseClient().slots.unmount(slotId, opts?.targetId);
+        if (disposed)
+          return;
+        disposed = true;
+        removeEntry(id, entry);
       };
     },
     remove(id) {
-      const prev = entries.get(id);
-      entries.delete(id);
-      createSunriseClient().slots.unmount(slotId, prev?.targetId);
+      removeEntry(id);
     },
     list() {
       return Array.from(entries.values());
     },
     renderAll(targetId, props = {}) {
       const results = [];
-      for (const entry of entries.values()) {
-        const node = entry.render({ ...props, targetId });
+      for (const entry of Array.from(entries.values())) {
+        let node;
+        try {
+          node = entry.render({ ...props, targetId });
+        } catch {
+          continue;
+        }
         if (node) {
           results.push(node);
-          createSunriseClient().slots.mount(slotId, targetId, node, {
-            intrinsicSize: entry.intrinsicSize,
-            scrollPolicy: entry.scrollPolicy
-          });
+          if (hasRawHost()) {
+            createSunriseClient().slots.mount(slotId, targetId, node, {
+              intrinsicSize: entry.intrinsicSize,
+              scrollPolicy: entry.scrollPolicy
+            });
+          }
         }
       }
       return results;
@@ -1701,36 +1756,58 @@ function slotRegistry(slotId) {
 }
 var MessageEvents = {
   addPreSendListener(listener) {
-    preSendListeners.push(listener);
-    return () => MessageEvents.removePreSendListener(listener);
+    const entry = { listener };
+    preSendListeners.push(entry);
+    let disposed = false;
+    return () => {
+      if (disposed)
+        return;
+      disposed = true;
+      const idx = preSendListeners.indexOf(entry);
+      if (idx >= 0)
+        preSendListeners.splice(idx, 1);
+    };
   },
   removePreSendListener(listener) {
-    const idx = preSendListeners.indexOf(listener);
+    const idx = preSendListeners.findIndex((entry) => entry.listener === listener);
     if (idx >= 0)
       preSendListeners.splice(idx, 1);
   },
   addPreEditListener(listener) {
-    preEditListeners.push(listener);
-    return () => MessageEvents.removePreEditListener(listener);
+    const entry = { listener };
+    preEditListeners.push(entry);
+    let disposed = false;
+    return () => {
+      if (disposed)
+        return;
+      disposed = true;
+      const idx = preEditListeners.indexOf(entry);
+      if (idx >= 0)
+        preEditListeners.splice(idx, 1);
+    };
   },
   removePreEditListener(listener) {
-    const idx = preEditListeners.indexOf(listener);
+    const idx = preEditListeners.findIndex((entry) => entry.listener === listener);
     if (idx >= 0)
       preEditListeners.splice(idx, 1);
   },
   runPreSend(channelId, message) {
-    for (const listener of preSendListeners) {
-      const res = listener(channelId, message);
-      if (res?.cancel)
-        return false;
+    for (const entry of preSendListeners.slice()) {
+      try {
+        const res = entry.listener(channelId, message);
+        if (res?.cancel)
+          return false;
+      } catch {}
     }
     return true;
   },
   runPreEdit(channelId, messageId, message) {
-    for (const listener of preEditListeners) {
-      const res = listener(channelId, messageId, message);
-      if (res?.cancel)
-        return false;
+    for (const entry of preEditListeners.slice()) {
+      try {
+        const res = entry.listener(channelId, messageId, message);
+        if (res?.cancel)
+          return false;
+      } catch {}
     }
     return true;
   }
@@ -1792,25 +1869,46 @@ var contextMenuHandlers = new Map;
 var ContextMenu = {
   addContextMenuPatch(navId, patch) {
     const list = contextMenuHandlers.get(navId) ?? [];
-    list.push(patch);
+    const entry = { patch };
+    list.push(entry);
     contextMenuHandlers.set(navId, list);
-    return () => ContextMenu.removeContextMenuPatch(navId, patch);
+    let disposed = false;
+    return () => {
+      if (disposed)
+        return;
+      disposed = true;
+      const current = contextMenuHandlers.get(navId);
+      if (!current)
+        return;
+      const idx = current.indexOf(entry);
+      if (idx >= 0)
+        current.splice(idx, 1);
+      if (current.length === 0)
+        contextMenuHandlers.delete(navId);
+    };
   },
   removeContextMenuPatch(navId, patch) {
     const list = contextMenuHandlers.get(navId);
     if (!list)
       return;
-    const idx = list.indexOf(patch);
+    const idx = list.findIndex((entry) => entry.patch === patch);
     if (idx >= 0)
       list.splice(idx, 1);
+    if (list.length === 0)
+      contextMenuHandlers.delete(navId);
+  },
+  listNavIds() {
+    return Array.from(contextMenuHandlers.keys());
   },
   build(navId, base = [], data = {}) {
-    const patches = contextMenuHandlers.get(navId) ?? [];
+    const patches = contextMenuHandlers.get(navId)?.slice() ?? [];
     let current = base.slice();
-    for (const patch of patches) {
-      const next = patch(current, data);
-      if (Array.isArray(next))
-        current = next;
+    for (const entry of patches) {
+      try {
+        const next = entry.patch(current, data);
+        if (Array.isArray(next))
+          current = next;
+      } catch {}
     }
     return current;
   }
@@ -1835,6 +1933,12 @@ function mapOptionType(type) {
       return "String";
   }
 }
+var registeredCommands = new Map;
+function registerTrackedCommand(entry) {
+  if (!hasRawHost())
+    return;
+  createSunriseClient(entry.pluginId).commands.register(entry.def, entry.handler);
+}
 var Commands = {
   registerCommand(cmd, pluginId) {
     const options = (cmd.options ?? []).map((opt) => ({
@@ -1847,29 +1951,62 @@ var Commands = {
         value: choice.value
       }))
     }));
-    return createSunriseClient(pluginId).commands.register({
-      plugin_id: pluginId,
-      name: cmd.name,
-      description: cmd.description,
-      options
-    }, (invocation, rawArgs) => {
-      const argList = Object.entries(rawArgs).map(([name, value]) => ({ name, value }));
-      const out = cmd.execute(argList, {
-        channelId: invocation.channel_id !== null ? String(invocation.channel_id) : null,
-        guildId: invocation.guild_id !== null ? String(invocation.guild_id) : null,
-        invocation
-      });
-      if (!out)
-        return { ok: true, reply_text: null, send_content: null };
-      if (typeof out === "string")
-        return { ok: true, reply_text: out, send_content: null };
-      return out;
-    });
+    const entry = {
+      pluginId,
+      def: {
+        plugin_id: pluginId,
+        name: cmd.name,
+        description: cmd.description,
+        options
+      },
+      handler: (invocation, rawArgs) => {
+        const argList = Object.entries(rawArgs).map(([name, value]) => ({ name, value }));
+        const out = cmd.execute(argList, {
+          channelId: invocation.channel_id != null ? String(invocation.channel_id) : null,
+          guildId: invocation.guild_id != null ? String(invocation.guild_id) : null,
+          invocation
+        });
+        if (!out)
+          return { ok: true, reply_text: null, send_content: null };
+        if (typeof out === "string")
+          return { ok: true, reply_text: out, send_content: null };
+        return out;
+      }
+    };
+    registerTrackedCommand(entry);
+    registeredCommands.set(cmd.name, entry);
+    let disposed = false;
+    return () => {
+      if (disposed)
+        return;
+      disposed = true;
+      if (registeredCommands.get(cmd.name) !== entry)
+        return;
+      registeredCommands.delete(cmd.name);
+      if (!hasRawHost())
+        return;
+      createSunriseClient(pluginId).commands.unregisterAll();
+      for (const other of registeredCommands.values()) {
+        registerTrackedCommand(other);
+      }
+    };
   },
   unregisterAll(pluginId) {
-    createSunriseClient(pluginId).commands.unregisterAll();
+    registeredCommands.clear();
+    if (hasRawHost()) {
+      createSunriseClient(pluginId).commands.unregisterAll();
+    }
   }
 };
+function resetCompatApiState() {
+  preSendListeners.length = 0;
+  preEditListeners.length = 0;
+  contextMenuHandlers.clear();
+  registeredCommands.clear();
+  for (const clearSlot of slotResetters) {
+    clearSlot();
+  }
+}
 var Styles = {
   enableStyle(id, css, layer = 1) {
     return createSunriseClient().styles.add(id, css, layer);
@@ -1916,67 +2053,116 @@ var MessageUpdater = {
   }
 };
 
+var DEFAULT_PERMISSIONS = [
+  "STORE_READ",
+  "UI_SLOTS",
+  "STYLESHEETS",
+  "COMMANDS",
+  "STORAGE_KV"
+];
 function definePlugin2(def) {
   const disposers = [];
+  let started = false;
   const authors = (def.authors ?? []).map((a) => typeof a === "string" ? a : a.name);
+  const drainDisposers = () => {
+    const errors = [];
+    while (disposers.length > 0) {
+      const fn = disposers.pop();
+      if (!fn)
+        continue;
+      try {
+        fn();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    return errors;
+  };
   return definePlugin({
     name: def.name,
     description: def.description,
     authors,
-    permissions: def.permissions ?? ["STORE_READ", "UI_SLOTS", "STYLESHEETS", "COMMANDS", "STORAGE_KV"],
+    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS, ...def.flux ? ["GATEWAY_LISTEN"] : []],
+    subscribedEvents: def.flux ? Object.keys(def.flux) : undefined,
     settings: def.settings,
     managedStyle: def.managedStyle,
     start(ctx) {
-      if (def.commands) {
-        for (const cmd of def.commands) {
-          disposers.push(Commands.registerCommand(cmd, ctx.pluginId));
+      if (started)
+        return;
+      try {
+        if (def.commands) {
+          for (const cmd of def.commands) {
+            disposers.push(Commands.registerCommand(cmd, ctx.pluginId));
+          }
         }
-      }
-      if (def.contextMenus) {
-        for (const [navId, patch] of Object.entries(def.contextMenus)) {
-          disposers.push(ContextMenu.addContextMenuPatch(navId, patch));
+        if (def.contextMenus) {
+          for (const [navId, patch] of Object.entries(def.contextMenus)) {
+            disposers.push(ContextMenu.addContextMenuPatch(navId, patch));
+          }
         }
-      }
-      if (def.renderMessageAccessory) {
-        disposers.push(MessageAccessories.add(ctx.pluginId, def.renderMessageAccessory));
-      }
-      if (def.renderMessageDecoration) {
-        disposers.push(MessageDecorations.add(ctx.pluginId, def.renderMessageDecoration));
-      }
-      if (def.renderMessagePopoverButton) {
-        disposers.push(MessagePopover.add(ctx.pluginId, def.renderMessagePopoverButton));
-      }
-      if (def.renderChatBarButton) {
-        disposers.push(ChatButtons.add(ctx.pluginId, def.renderChatBarButton));
-      }
-      if (def.renderHeaderBarButton) {
-        disposers.push(HeaderBar.add(ctx.pluginId, def.renderHeaderBarButton));
-      }
-      if (def.renderUserAreaButton) {
-        disposers.push(UserArea.buttons.add(ctx.pluginId, def.renderUserAreaButton));
-      }
-      if (def.renderUserAreaPanel) {
-        disposers.push(UserArea.panels.add(ctx.pluginId, def.renderUserAreaPanel));
-      }
-      if (def.renderServerListItem) {
-        disposers.push(ServerList.add(ctx.pluginId, def.renderServerListItem));
-      }
-      if (def.badges) {
-        for (const badge of def.badges) {
-          disposers.push(Badges.add(badge.id, badge.render));
+        if (def.renderMessageAccessory) {
+          disposers.push(MessageAccessories.add(ctx.pluginId, def.renderMessageAccessory));
         }
-      }
-      const ret = def.start?.(ctx);
-      if (typeof ret === "function") {
-        disposers.push(ret);
+        if (def.renderMessageDecoration) {
+          disposers.push(MessageDecorations.add(ctx.pluginId, def.renderMessageDecoration));
+        }
+        if (def.renderMessagePopoverButton) {
+          disposers.push(MessagePopover.add(ctx.pluginId, def.renderMessagePopoverButton));
+        }
+        if (def.renderChatBarButton) {
+          disposers.push(ChatButtons.add(ctx.pluginId, def.renderChatBarButton));
+        }
+        if (def.renderHeaderBarButton) {
+          disposers.push(HeaderBar.add(ctx.pluginId, def.renderHeaderBarButton));
+        }
+        if (def.renderUserAreaButton) {
+          disposers.push(UserArea.buttons.add(ctx.pluginId, def.renderUserAreaButton));
+        }
+        if (def.renderUserAreaPanel) {
+          disposers.push(UserArea.panels.add(ctx.pluginId, def.renderUserAreaPanel));
+        }
+        if (def.renderServerListItem) {
+          disposers.push(ServerList.add(ctx.pluginId, def.renderServerListItem));
+        }
+        if (def.badges) {
+          for (const badge of def.badges) {
+            disposers.push(Badges.add(badge.id, badge.render));
+          }
+        }
+        if (def.flux) {
+          for (const [eventName, handler] of Object.entries(def.flux)) {
+            disposers.push(ctx.gateway.on(eventName, (payload) => {
+              handler(payload);
+            }));
+          }
+        }
+        const ret = def.start?.(ctx);
+        if (typeof ret === "function") {
+          disposers.push(ret);
+        }
+        started = true;
+      } catch (err) {
+        drainDisposers();
+        started = false;
+        throw err;
       }
     },
     stop() {
-      while (disposers.length > 0) {
-        const fn = disposers.pop();
-        fn?.();
+      if (!started)
+        return;
+      started = false;
+      const errors = drainDisposers();
+      try {
+        def.stop?.();
+      } catch (err) {
+        errors.push(err);
       }
-      def.stop?.();
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, `Plugin "${def.name}" encountered ${errors.length} errors during stop`);
+      }
     }
   });
 }
@@ -1988,100 +2174,242 @@ var Devs = {
 function makeDev(name, id) {
   return { name, id: typeof id === "bigint" ? id : BigInt(id) };
 }
+var MAX_MESSAGES_PER_CHANNEL = 100;
+var MAX_CACHED_CHANNELS = 100;
+var MAX_KNOWN_GUILDS = 500;
+var MAX_KNOWN_USERS = 1000;
 var selectedChannelId = null;
 var selectedGuildId = null;
+var lastSelectedGuildId = null;
 var channelMessageCache = new Map;
 var knownGuildIds = new Set;
 var knownUserIds = new Set;
-function client() {
-  return createSunriseClient();
+var allStoreListeners = [];
+function registerStoreListeners() {
+  const listeners = new Set;
+  const registry = {
+    addChangeListener(listener) {
+      if (typeof listener === "function") {
+        listeners.add(listener);
+      }
+    },
+    removeChangeListener(listener) {
+      listeners.delete(listener);
+    },
+    emitChange() {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    clear() {
+      listeners.clear();
+    }
+  };
+  allStoreListeners.push(registry);
+  return registry;
+}
+var userStoreListeners = registerStoreListeners();
+var guildStoreListeners = registerStoreListeners();
+var messageStoreListeners = registerStoreListeners();
+var selectedChannelStoreListeners = registerStoreListeners();
+var selectedGuildStoreListeners = registerStoreListeners();
+function safeClient() {
+  return hasRawHost() ? createSunriseClient() : null;
+}
+function normalizeId(id) {
+  if (id === null || id === undefined)
+    return null;
+  const str = String(id).trim();
+  return str.length > 0 ? str : null;
+}
+function addBoundedSet(set, value, limit) {
+  if (set.has(value))
+    return false;
+  set.add(value);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined)
+      break;
+    set.delete(oldest);
+  }
+  return true;
 }
 function setSelectedContext(guildId, channelId) {
-  selectedGuildId = guildId;
-  selectedChannelId = channelId;
+  const nextGuild = normalizeId(guildId);
+  const nextChannel = normalizeId(channelId);
+  const guildChanged = nextGuild !== selectedGuildId;
+  const channelChanged = nextChannel !== selectedChannelId;
+  selectedGuildId = nextGuild;
+  if (nextGuild !== null) {
+    lastSelectedGuildId = nextGuild;
+  }
+  selectedChannelId = nextChannel;
+  if (guildChanged) {
+    selectedGuildStoreListeners.emitChange();
+  }
+  if (channelChanged || guildChanged) {
+    selectedChannelStoreListeners.emitChange();
+  }
 }
 function indexMessage(message) {
-  const ch = String(message.channel_id);
+  if (!message)
+    return;
+  const ch = normalizeId(message.channel_id);
+  if (!ch)
+    return;
   const existing = channelMessageCache.get(ch) ?? [];
-  const idx = existing.findIndex((m) => String(m.id) === String(message.id));
+  const msgId = normalizeId(message.id);
+  const idx = msgId ? existing.findIndex((m) => normalizeId(m.id) === msgId) : -1;
   if (idx >= 0) {
     existing[idx] = message;
   } else {
     existing.push(message);
+    if (existing.length > MAX_MESSAGES_PER_CHANNEL) {
+      existing.splice(0, existing.length - MAX_MESSAGES_PER_CHANNEL);
+    }
   }
   channelMessageCache.set(ch, existing);
-  if (message.guild_id !== null)
-    knownGuildIds.add(String(message.guild_id));
-  knownUserIds.add(String(message.author_id));
+  while (channelMessageCache.size > MAX_CACHED_CHANNELS) {
+    const oldestChannel = channelMessageCache.keys().next().value;
+    if (oldestChannel === undefined)
+      break;
+    channelMessageCache.delete(oldestChannel);
+  }
+  messageStoreListeners.emitChange();
+  if (message.guild_id != null) {
+    const gId = normalizeId(message.guild_id);
+    if (gId && addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS)) {
+      guildStoreListeners.emitChange();
+    }
+  }
+  const authorId = normalizeId(message.author_id);
+  if (authorId && addBoundedSet(knownUserIds, authorId, MAX_KNOWN_USERS)) {
+    userStoreListeners.emitChange();
+  }
 }
 function indexGuildId(guildId) {
-  knownGuildIds.add(String(guildId));
+  const gId = normalizeId(guildId);
+  if (!gId)
+    return;
+  if (addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS)) {
+    guildStoreListeners.emitChange();
+  }
 }
 function indexUserId(userId) {
-  knownUserIds.add(String(userId));
+  const uId = normalizeId(userId);
+  if (!uId)
+    return;
+  if (addBoundedSet(knownUserIds, uId, MAX_KNOWN_USERS)) {
+    userStoreListeners.emitChange();
+  }
 }
 function resetCompatStoreState() {
   selectedChannelId = null;
   selectedGuildId = null;
+  lastSelectedGuildId = null;
   channelMessageCache.clear();
   knownGuildIds.clear();
   knownUserIds.clear();
+  for (const reg of allStoreListeners) {
+    reg.clear();
+  }
 }
 var UserStore = {
   getCurrentUser() {
-    const id = client().store.currentUserId();
-    return id ? client().store.getUser(id) : null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const id = normalizeId(c.store.currentUserId());
+    return id ? c.store.getUser(id) : null;
   },
   getUser(id) {
-    return client().store.getUser(id);
+    const uId = normalizeId(id);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getUser(uId) : null;
   },
   getUsers() {
+    const c = safeClient();
+    if (!c)
+      return {};
     const out = {};
     for (const id of knownUserIds) {
-      const user = client().store.getUser(id);
+      const user = c.store.getUser(id);
       if (user)
         out[id] = user;
     }
-    const selfId = client().store.currentUserId();
+    const selfId = normalizeId(c.store.currentUserId());
     if (selfId) {
-      const self = client().store.getUser(selfId);
+      const self = c.store.getUser(selfId);
       if (self)
         out[selfId] = self;
     }
     return out;
-  }
+  },
+  addChangeListener: userStoreListeners.addChangeListener,
+  removeChangeListener: userStoreListeners.removeChangeListener
 };
 var GuildStore = {
   getGuild(id) {
-    return client().store.getGuild(id);
+    const gId = normalizeId(id);
+    if (!gId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getGuild(gId) : null;
   },
   getGuilds() {
+    const c = safeClient();
+    if (!c)
+      return {};
     const out = {};
     for (const id of knownGuildIds) {
-      const guild = client().store.getGuild(id);
+      const guild = c.store.getGuild(id);
       if (guild)
         out[id] = guild;
     }
     return out;
   },
   getRoles(guildId) {
-    return client().store.getGuild(guildId)?.roles ?? {};
+    const gId = normalizeId(guildId);
+    if (!gId)
+      return {};
+    const c = safeClient();
+    return c ? c.store.getGuild(gId)?.roles ?? {} : {};
   },
   getRole(guildId, roleId) {
-    const roles = client().store.getGuild(guildId)?.roles;
+    const gId = normalizeId(guildId);
+    const rId = normalizeId(roleId);
+    if (!gId || !rId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const roles = c.store.getGuild(gId)?.roles;
     if (!roles)
       return null;
-    return roles[String(roleId)] ?? null;
-  }
+    return roles[rId] ?? null;
+  },
+  addChangeListener: guildStoreListeners.addChangeListener,
+  removeChangeListener: guildStoreListeners.removeChangeListener
 };
 var ChannelStore = {
   getChannel(id) {
-    return client().store.getChannel(id);
+    const chId = normalizeId(id);
+    if (!chId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getChannel(chId) : null;
   },
   getDMFromUserId(userId) {
-    const target = String(userId);
+    const target = normalizeId(userId);
+    if (!target)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
     for (const id of channelMessageCache.keys()) {
-      const ch = client().store.getChannel(id);
+      const ch = c.store.getChannel(id);
       if (ch && ch.guild_id === null && ch.name === target)
         return ch;
     }
@@ -2090,25 +2418,51 @@ var ChannelStore = {
 };
 var GuildMemberStore = {
   getMember(guildId, userId) {
-    return client().store.getMember(guildId, userId);
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMember(gId, uId) : null;
   },
   getNick(guildId, userId) {
-    return client().store.getMember(guildId, userId)?.nick ?? null;
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMember(gId, uId)?.nick ?? null : null;
   },
   getSelfMember(guildId) {
-    const selfId = client().store.currentUserId();
+    const gId = normalizeId(guildId);
+    if (!gId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const selfId = normalizeId(c.store.currentUserId());
     if (!selfId)
       return null;
-    return client().store.getMember(guildId, selfId);
+    return c.store.getMember(gId, selfId);
   },
   getMemberHighestRole(guildId, userId) {
-    const guild = client().store.getGuild(guildId);
-    const member = client().store.getMember(guildId, userId);
-    if (!guild || !member)
+    const gId = normalizeId(guildId);
+    const uId = normalizeId(userId);
+    if (!gId || !uId)
+      return null;
+    const c = safeClient();
+    if (!c)
+      return null;
+    const guild = c.store.getGuild(gId);
+    const member = c.store.getMember(gId, uId);
+    if (!guild || !member || !guild.roles || !Array.isArray(member.roles))
       return null;
     let best = null;
     for (const roleId of member.roles) {
-      const role = guild.roles[String(roleId)];
+      const rId = normalizeId(roleId);
+      if (!rId)
+        continue;
+      const role = guild.roles[rId];
       if (!role)
         continue;
       if (!best || role.position > best.position) {
@@ -2120,39 +2474,86 @@ var GuildMemberStore = {
 };
 var MessageStore = {
   getMessage(_channelId, messageId) {
-    return client().store.getMessage(messageId);
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getMessage(mId) : null;
   },
   getMessages(channelId) {
-    return channelMessageCache.get(String(channelId)) ?? [];
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return [];
+    const list = channelMessageCache.get(chId);
+    return list ? [...list] : [];
   },
   isDeleted(messageId) {
-    return client().store.isMessageDeleted(messageId);
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return false;
+    const c = safeClient();
+    return c ? c.store.isMessageDeleted(mId) : false;
   },
   getEdits(messageId) {
-    return client().store.getMessageEdits(messageId);
-  }
+    const mId = normalizeId(messageId);
+    if (!mId)
+      return [];
+    const c = safeClient();
+    return c ? c.store.getMessageEdits(mId) : [];
+  },
+  addChangeListener: messageStoreListeners.addChangeListener,
+  removeChangeListener: messageStoreListeners.removeChangeListener
 };
 var VoiceStateStore = {
   getVoiceStateForUser(userId) {
-    return client().store.getVoiceState(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getVoiceState(uId) : null;
   },
   getVoiceState(_guildId, userId) {
-    return client().store.getVoiceState(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getVoiceState(uId) : null;
   },
   isInChannel(userId, channelId) {
-    const vs = client().store.getVoiceState(userId);
-    return Boolean(vs && vs.channel_id !== null && String(vs.channel_id) === String(channelId));
+    const uId = normalizeId(userId);
+    const chId = normalizeId(channelId);
+    if (!uId || !chId)
+      return false;
+    const c = safeClient();
+    if (!c)
+      return false;
+    const vs = c.store.getVoiceState(uId);
+    return Boolean(vs && vs.channel_id != null && normalizeId(vs.channel_id) === chId);
   }
 };
 var PresenceStore = {
   getPresence(userId) {
-    return client().store.getPresence(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getPresence(uId) : null;
   },
   getStatus(userId) {
-    return client().store.getPresence(userId)?.status ?? "offline";
+    const uId = normalizeId(userId);
+    if (!uId)
+      return "offline";
+    const c = safeClient();
+    return c ? c.store.getPresence(uId)?.status ?? "offline" : "offline";
   },
   getClientStatus(userId) {
-    const p = client().store.getPresence(userId);
+    const uId = normalizeId(userId);
+    if (!uId)
+      return {};
+    const c = safeClient();
+    if (!c)
+      return {};
+    const p = c.store.getPresence(uId);
     if (!p)
       return {};
     const out = {};
@@ -2169,16 +2570,29 @@ var PresenceStore = {
     return out;
   },
   getActivities(userId) {
-    return client().store.getPresence(userId)?.activities ?? [];
+    const uId = normalizeId(userId);
+    if (!uId)
+      return [];
+    const c = safeClient();
+    if (!c)
+      return [];
+    const activities = c.store.getPresence(uId)?.activities;
+    return Array.isArray(activities) ? activities : [];
   }
 };
 var RelationshipStore = {
   getRelationships() {
-    return client().store.getRelationships();
+    const c = safeClient();
+    return c ? c.store.getRelationships() : [];
   },
   getRelationshipType(userId) {
-    const target = String(userId);
-    const rel = client().store.getRelationships().find((r) => String(r.user_id) === target);
+    const target = normalizeId(userId);
+    if (!target)
+      return 0;
+    const c = safeClient();
+    if (!c)
+      return 0;
+    const rel = c.store.getRelationships().find((r) => normalizeId(r.user_id) === target);
     return rel ? rel.relationship_type : 0;
   },
   isFriend(userId) {
@@ -2188,7 +2602,10 @@ var RelationshipStore = {
     return RelationshipStore.getRelationshipType(userId) === 2;
   },
   getFriendIDs() {
-    return client().store.getRelationships().filter((r) => r.relationship_type === 1).map((r) => String(r.user_id));
+    const c = safeClient();
+    if (!c)
+      return [];
+    return c.store.getRelationships().filter((r) => r.relationship_type === 1 && normalizeId(r.user_id) !== null).map((r) => String(r.user_id));
   }
 };
 var SelectedChannelStore = {
@@ -2202,33 +2619,67 @@ var SelectedChannelStore = {
     return selectedGuildId;
   },
   getVoiceChannelId() {
-    const selfId = client().store.currentUserId();
+    const c = safeClient();
+    if (!c)
+      return null;
+    const selfId = normalizeId(c.store.currentUserId());
     if (!selfId)
       return null;
-    const vs = client().store.getVoiceState(selfId);
-    return vs?.channel_id !== null && vs?.channel_id !== undefined ? String(vs.channel_id) : null;
-  }
+    const vs = c.store.getVoiceState(selfId);
+    return vs?.channel_id != null ? normalizeId(vs.channel_id) : null;
+  },
+  addChangeListener: selectedChannelStoreListeners.addChangeListener,
+  removeChangeListener: selectedChannelStoreListeners.removeChangeListener
+};
+var SelectedGuildStore = {
+  getGuildId() {
+    return selectedGuildId;
+  },
+  getLastSelectedGuildId() {
+    return lastSelectedGuildId;
+  },
+  addChangeListener: selectedGuildStoreListeners.addChangeListener,
+  removeChangeListener: selectedGuildStoreListeners.removeChangeListener
 };
 var ReadStateStore = {
   getReadState(channelId) {
-    return client().store.getReadState(channelId);
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return null;
+    const c = safeClient();
+    return c ? c.store.getReadState(chId) : null;
   },
   getMentionCount(channelId) {
-    return client().store.getReadState(channelId)?.mention_count ?? 0;
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return 0;
+    const c = safeClient();
+    return c ? c.store.getReadState(chId)?.mention_count ?? 0 : 0;
   }
 };
 var TypingStore = {
   getTypingUsers(channelId) {
-    return client().store.getTyping(channelId);
+    const chId = normalizeId(channelId);
+    if (!chId)
+      return [];
+    const c = safeClient();
+    return c ? c.store.getTyping(chId) : [];
   },
   isTyping(channelId, userId) {
-    const target = String(userId);
-    return client().store.getTyping(channelId).some((t) => String(t.user_id) === target);
+    const chId = normalizeId(channelId);
+    const target = normalizeId(userId);
+    if (!chId || !target)
+      return false;
+    const c = safeClient();
+    if (!c)
+      return false;
+    return c.store.getTyping(chId).some((t) => normalizeId(t.user_id) === target);
   }
 };
 export {
   setSelectedContext,
   resetCompatStoreState,
+  resetCompatApiState,
   openModal,
   makeDev,
   indexUserId,
@@ -2244,6 +2695,7 @@ export {
   TypingStore,
   Styles,
   ServerList,
+  SelectedGuildStore,
   SelectedChannelStore,
   RelationshipStore,
   ReadStateStore,
@@ -2257,6 +2709,10 @@ export {
   MessageDecorations,
   MessageAccessories,
   MemberListDecorators,
+  MAX_MESSAGES_PER_CHANNEL,
+  MAX_KNOWN_USERS,
+  MAX_KNOWN_GUILDS,
+  MAX_CACHED_CHANNELS,
   HeaderBar,
   GuildStore,
   GuildMemberStore,

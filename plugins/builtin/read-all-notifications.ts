@@ -55,17 +55,18 @@ function askAgain(ctx: SunriseClient): void {
   });
 }
 
-function markAllRead(ctx: SunriseClient): void {
+function markAllRead(ctx: SunriseClient, isActive: () => boolean): void {
   const { includeDMs, includeMutedServers } = settings.store;
   const fail = () => ctx.notices.error("Discord could not mark everything as read", 4000);
   try {
     ctx.account.markAllRead({ dms: includeDMs, mutedServers: includeMutedServers }, (marked) => {
+      if (!isActive()) return;
       if (marked) ctx.notices.info(describe(marked), 3000);
       else fail();
     });
   } catch (error) {
     ctx.log("error", String(error));
-    fail();
+    if (isActive()) fail();
   }
 }
 
@@ -79,21 +80,24 @@ export default definePlugin({
   settings,
 
   start(ctx) {
+    let active = true;
     question = null;
     const unmount = ctx.gui.mountTitleBarButton({
       id: BUTTON_ID,
       icon: ICON,
       tooltip: TOOLTIP,
       onClick: () => {
+        if (!active) return;
         if (!question) {
           askAgain(ctx);
         } else if (question.canConfirm) {
           reset(ctx);
-          markAllRead(ctx);
+          markAllRead(ctx, () => active);
         }
       },
     });
     return () => {
+      active = false;
       question?.stop();
       question = null;
       unmount();

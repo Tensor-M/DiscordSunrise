@@ -6,32 +6,22 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
 use regex::Regex;
-use rustls::pki_types::ServerName;
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse, is_sensitive_header,
+    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse,
+    is_forbidden_plugin_header, is_sensitive_header, is_sensitive_rest_path,
 };
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 use crate::error::DataError;
+use crate::http_client::{
+    PooledClient, TlsConnectorService, build_pooled_client, format_authority, send_request,
+};
 use crate::telemetry_blocker::TelemetryBlocker;
 
 pub fn is_scrubbed_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    is_sensitive_header(&lower)
-        || matches!(
-            lower.as_str(),
-            "x-super-properties"
-                | "x-discord-properties"
-                | "x-fingerprint"
-                | "x-installation-id"
-                | "x-debug-options"
-        )
+    is_sensitive_header(name)
 }
 
 pub fn scrub_btree_headers(headers: &mut BTreeMap<String, String>) {
@@ -138,7 +128,13 @@ impl RestAllowlist {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let lower = path_part.to_ascii_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") || lower.contains("%2f") {
+        if lower.contains("..")
+            || lower.contains("%2e%2e")
+            || lower.contains(".%2e")
+            || lower.contains("%2e.")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let api_version = Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex");
@@ -493,6 +489,9 @@ impl RestPipeline {
         ) {
             return RestHookOutcome::Cancel(blocked_resp);
         }
+        if is_sensitive_rest_path(&raw_request.path) {
+            return RestHookOutcome::Pass;
+        }
         let mut current = scrub_request_for_plugin(raw_request);
         let mut mutated = false;
         let hooks: Vec<RequestHookFn> = self
@@ -505,7 +504,13 @@ impl RestPipeline {
             match hook(caller, &current) {
                 RestHookOutcome::Pass => {}
                 RestHookOutcome::MutateRequest(next) => {
+                    if is_sensitive_rest_path(&next.path) {
+                        continue;
+                    }
                     current = scrub_request_for_plugin(&next);
+                    current
+                        .headers
+                        .retain(|name, _| !name.eq_ignore_ascii_case("host"));
                     mutated = true;
                 }
                 RestHookOutcome::Cancel(resp) => {
@@ -514,6 +519,14 @@ impl RestPipeline {
             }
         }
         if mutated {
+            if let Some(blocked_resp) = self.telemetry_blocker.check_request_full(
+                host,
+                Some(current.method),
+                &current.path,
+                &current.headers,
+            ) {
+                return RestHookOutcome::Cancel(blocked_resp);
+            }
             RestHookOutcome::MutateRequest(current)
         } else {
             RestHookOutcome::Pass
@@ -526,6 +539,9 @@ impl RestPipeline {
         raw_request: &RestRequest,
         raw_response: &RestResponse,
     ) -> RestResponse {
+        if is_sensitive_rest_path(&raw_request.path) {
+            return raw_response.clone();
+        }
         let scrubbed_req = scrub_request_for_plugin(raw_request);
         let mut current = scrub_response_for_plugin(raw_response);
         let hooks: Vec<ResponseHookFn> = self
@@ -634,9 +650,10 @@ impl TokenBlindRestClient {
             &raw_response.body,
             Instant::now(),
         );
-        Ok(self
+        let response = self
             .pipeline
-            .run_response_hooks(plugin_id, &effective_req, &raw_response))
+            .run_response_hooks(plugin_id, &effective_req, &raw_response);
+        Ok(scrub_response_for_plugin(&response))
     }
 }
 
@@ -654,7 +671,7 @@ pub struct HttpRestTransport {
     host: String,
     port: u16,
     api_prefix: String,
-    tls_config: Arc<rustls::ClientConfig>,
+    client: PooledClient<TlsConnectorService>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -670,39 +687,22 @@ impl HttpRestTransport {
         .map_err(|err| DataError::Tls(err.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        let connector = TlsConnectorService::new(Arc::new(tls_config));
         Ok(Self {
             host: "discord.com".to_string(),
             port: 443,
             api_prefix: "/api/v10".to_string(),
-            tls_config: Arc::new(tls_config),
+            client: build_pooled_client(connector),
             runtime,
         })
     }
 
-    async fn send_async(
-        host: String,
-        port: u16,
-        api_prefix: String,
-        tls_config: Arc<rustls::ClientConfig>,
+    fn build_request(
+        host: &str,
+        api_prefix: &str,
         request: RestRequest,
         host_headers: BTreeMap<String, String>,
-    ) -> Result<RestResponse, DataError> {
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|err| DataError::Tls(err.to_string()))?;
-        let connector = TlsConnector::from(tls_config);
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|err| DataError::Tls(err.to_string()))?;
-        let io = TokioIo::new(tls);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
+    ) -> Result<hyper::Request<Full<Bytes>>, DataError> {
         let uri_path = if request.path.starts_with("/api/") {
             request.path.clone()
         } else {
@@ -713,19 +713,34 @@ impl HttpRestTransport {
             .uri(uri_path)
             .header(http::header::HOST, host);
         for (name, value) in &request.headers {
+            if is_sensitive_header(name) || is_forbidden_plugin_header(name) {
+                continue;
+            }
             builder = builder.header(name.as_str(), value.as_str());
         }
         for (name, value) in &host_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
         let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
-        let req = builder
+        builder
             .body(Full::new(body_bytes))
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
-        let resp: hyper::Response<Incoming> = sender
-            .send_request(req)
-            .await
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
+            .map_err(|err| DataError::Proxy(err.to_string()))
+    }
+
+    async fn send_async(
+        host: String,
+        port: u16,
+        api_prefix: String,
+        client: PooledClient<TlsConnectorService>,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+    ) -> Result<RestResponse, DataError> {
+        let mut req = Self::build_request(&host, &api_prefix, request, host_headers)?;
+        let authority = format_authority(&host, port, true);
+        *req.uri_mut() = format!("https://{authority}{}", req.uri())
+            .parse()
+            .map_err(|err: http::uri::InvalidUri| DataError::Proxy(err.to_string()))?;
+        let resp = send_request(&client, req, |err| DataError::Proxy(err.to_string())).await?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (name, value) in resp.headers() {
@@ -757,10 +772,285 @@ impl RestTransport for HttpRestTransport {
             self.host.clone(),
             self.port,
             self.api_prefix.clone(),
-            Arc::clone(&self.tls_config),
+            self.client.clone(),
             request.clone(),
             host_headers.clone(),
         );
         self.runtime.block_on(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use rustls::pki_types::CertificateDer;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+    use crate::http_client::{
+        DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_IDLE_PER_HOST, build_pooled_client_with_pool,
+    };
+
+    impl HttpRestTransport {
+        fn with_endpoint(
+            host: String,
+            port: u16,
+            api_prefix: String,
+            tls_config: Arc<rustls::ClientConfig>,
+            runtime: tokio::runtime::Handle,
+            max_idle_per_host: usize,
+        ) -> Self {
+            let connector = TlsConnectorService::new(tls_config);
+            let idle_timeout = if max_idle_per_host == 0 {
+                Some(Duration::ZERO)
+            } else {
+                Some(DEFAULT_POOL_IDLE_TIMEOUT)
+            };
+            Self {
+                host,
+                port,
+                api_prefix,
+                client: build_pooled_client_with_pool(connector, max_idle_per_host, idle_timeout),
+                runtime,
+            }
+        }
+    }
+
+    async fn spawn_localhost_tls_server() -> (
+        u16,
+        Arc<rustls::ClientConfig>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+
+        #[allow(deprecated)]
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap(),
+        );
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        #[allow(deprecated)]
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+        let tls_handshakes = Arc::new(AtomicUsize::new(0));
+        let tcp_clone = Arc::clone(&tcp_accepts);
+        let tls_clone = Arc::clone(&tls_handshakes);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tcp_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let tls_clone = Arc::clone(&tls_clone);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    tls_clone.fetch_add(1, Ordering::SeqCst);
+                    let svc = service_fn(|req: hyper::Request<Incoming>| async move {
+                        let body = format!(r#"{{"path":"{}"}}"#, req.uri().path());
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        (port, client_tls, tcp_accepts, tls_handshakes, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_rest_transport_reuses_tls_connection_and_regression_without_pool() {
+        let (port, client_tls, tcp_accepts, tls_handshakes, server) =
+            spawn_localhost_tls_server().await;
+        let handle = tokio::runtime::Handle::current();
+
+        let pooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            Arc::clone(&client_tls),
+            handle.clone(),
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        ));
+
+        let pooled_clone = Arc::clone(&pooled);
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..4 {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = pooled_clone.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+                assert!(resp.body.contains(&format!("/api/v10/channels/{i}")));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(tls_handshakes.load(Ordering::SeqCst), 1);
+
+        // Regression check: reverting to per-request connections (max_idle_per_host = 0)
+        // opens a fresh TCP + TLS connection for every request.
+        tcp_accepts.store(0, Ordering::SeqCst);
+        tls_handshakes.store(0, Ordering::SeqCst);
+        let unpooled = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            client_tls,
+            handle,
+            0,
+        ));
+        tokio::task::spawn_blocking(move || {
+            let host_headers = BTreeMap::new();
+            for i in 0..4 {
+                let req = RestRequest {
+                    method: HttpMethod::Get,
+                    path: format!("/channels/{i}"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                };
+                let resp = unpooled.send(&req, &host_headers).unwrap();
+                assert_eq!(resp.status, 200);
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 4);
+        assert_eq!(tls_handshakes.load(Ordering::SeqCst), 4);
+        assert_ne!(tcp_accepts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn http_rest_transport_skips_sensitive_and_forbidden_plugin_headers() {
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/123/messages".to_owned(),
+            headers: BTreeMap::from([
+                ("Host".to_owned(), "evil.example".to_owned()),
+                ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+                ("Content-Length".to_owned(), "0".to_owned()),
+                ("Connection".to_owned(), "keep-alive".to_owned()),
+                ("Upgrade".to_owned(), "websocket".to_owned()),
+                ("TE".to_owned(), "trailers".to_owned()),
+                ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+                ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+                ("Trailer".to_owned(), "Expires".to_owned()),
+                ("Authorization".to_owned(), "Bot FAKE".to_owned()),
+                ("X-Discord-MFA-Authorization".to_owned(), "mfa-fake".to_owned()),
+                ("X-Super-Properties".to_owned(), "fake-super".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-Audit-Log-Reason".to_owned(), "clean".to_owned()),
+            ]),
+            body: Some(r#"{"content":"hello"}"#.to_owned()),
+        };
+        let host_headers = BTreeMap::from([
+            ("Authorization".to_owned(), "Bot REAL".to_owned()),
+            ("X-Super-Properties".to_owned(), "real-super".to_owned()),
+        ]);
+
+        let built = HttpRestTransport::build_request("discord.com", "/api/v10", req, host_headers)
+            .expect("build_request");
+
+        let host_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::HOST)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(host_vals, vec!["discord.com"]);
+
+        for forbidden in [
+            "transfer-encoding",
+            "content-length",
+            "connection",
+            "upgrade",
+            "te",
+            "keep-alive",
+            "proxy-connection",
+            "trailer",
+            "x-discord-mfa-authorization",
+        ] {
+            assert!(
+                !built.headers().contains_key(forbidden),
+                "forbidden header {forbidden} must not be forwarded"
+            );
+        }
+
+        let auth_vals: Vec<&str> = built
+            .headers()
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bot REAL"]);
+
+        let super_vals: Vec<&str> = built
+            .headers()
+            .get_all("x-super-properties")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(super_vals, vec!["real-super"]);
+
+        assert_eq!(
+            built.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            built.headers().get("x-audit-log-reason").and_then(|v| v.to_str().ok()),
+            Some("clean")
+        );
     }
 }

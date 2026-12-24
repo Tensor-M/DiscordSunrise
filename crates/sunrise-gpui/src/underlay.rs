@@ -450,9 +450,9 @@ impl D3D11UnderlayRenderer {
             self.context.ClearRenderTargetView(&rtv, &clear);
         }
 
-        if let Some(frame) = wallpaper.current().cloned() {
+        if let Some(frame) = wallpaper.current() {
             if wallpaper.opacity > 0.001 {
-                self.upload_frame(&frame, wallpaper.current_frame)?;
+                self.upload_frame(frame, wallpaper.current_frame)?;
                 let (uv_scale, uv_offset) =
                     wallpaper.compute_uv_transform(self.width as f32, self.height as f32);
                 let constants = UnderlayConstants {
