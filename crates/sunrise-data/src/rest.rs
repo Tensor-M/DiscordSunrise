@@ -506,6 +506,9 @@ impl RestPipeline {
                 RestHookOutcome::Pass => {}
                 RestHookOutcome::MutateRequest(next) => {
                     current = scrub_request_for_plugin(&next);
+                    current
+                        .headers
+                        .retain(|name, _| !name.eq_ignore_ascii_case("host"));
                     mutated = true;
                 }
                 RestHookOutcome::Cancel(resp) => {
@@ -514,6 +517,14 @@ impl RestPipeline {
             }
         }
         if mutated {
+            if let Some(blocked_resp) = self.telemetry_blocker.check_request_full(
+                host,
+                Some(current.method),
+                &current.path,
+                &current.headers,
+            ) {
+                return RestHookOutcome::Cancel(blocked_resp);
+            }
             RestHookOutcome::MutateRequest(current)
         } else {
             RestHookOutcome::Pass

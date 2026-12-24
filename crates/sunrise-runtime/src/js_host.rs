@@ -966,7 +966,25 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        current = next.scrubbed();
+                        if next.method != current.method || next.path != current.path {
+                            self.bridge.log_plugin(
+                                &plugin_id,
+                                "warn",
+                                &format!(
+                                    "permission violation: REST_INTERCEPT plugin attempted to mutate request target from {} {} to {} {}",
+                                    current.method.as_str(),
+                                    current.path,
+                                    next.method.as_str(),
+                                    next.path
+                                ),
+                            );
+                        } else {
+                            let mut sanitized = next.scrubbed();
+                            sanitized
+                                .headers
+                                .retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                            current = sanitized;
+                        }
                     }
                 }
             }
@@ -988,7 +1006,25 @@ export const jsxDEV = jsx;
                     return Ok(None);
                 }
                 if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                    current = next.scrubbed();
+                    if next.method != current.method || next.path != current.path {
+                        self.bridge.log_plugin(
+                            &plugin_id,
+                            "warn",
+                            &format!(
+                                "permission violation: REST_INTERCEPT plugin attempted to mutate request target from {} {} to {} {}",
+                                current.method.as_str(),
+                                current.path,
+                                next.method.as_str(),
+                                next.path
+                            ),
+                        );
+                    } else {
+                        let mut sanitized = next.scrubbed();
+                        sanitized
+                            .headers
+                            .retain(|k, _| !k.eq_ignore_ascii_case("host"));
+                        current = sanitized;
+                    }
                 }
             }
         }
