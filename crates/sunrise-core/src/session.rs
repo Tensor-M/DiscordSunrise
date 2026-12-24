@@ -1971,12 +1971,47 @@ impl SunriseCoreSession {
                 self.bridge.gpui().open_drawer_live();
                 return;
             }
+            NativeSettingsAction::ProduceDiagnostics => {
+                self.produce_diagnostics();
+                return;
+            }
             NativeSettingsAction::StartElementPicker => {
                 self.apply_drawer_command(&DrawerCommand::StartElementPicker);
                 return;
             }
         }
         self.sync_native_settings_snapshot();
+    }
+
+    fn produce_diagnostics(&self) {
+        let (level, message) = match crate::diagnostics::save(self) {
+            Ok(path) => {
+                if !sunrise_abi::is_sandbox_isolated() {
+                    crate::diagnostics::show_in_explorer(&path);
+                }
+                let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
+                let folder = folder.to_string_lossy();
+                (NoticeLevel::Info, format!("Saved the diagnostics log to {folder}"))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not save the diagnostics log");
+                (NoticeLevel::Error, "Could not save the diagnostics log".to_owned())
+            }
+        };
+        self.bridge.show_notice(NoticeRequest {
+            plugin_id: "sunrise".to_owned(),
+            level,
+            message,
+            duration_ms: 0,
+        });
+    }
+
+    pub(crate) fn boot_stage(&self) -> BootStage {
+        self.boot_stage
+    }
+
+    pub(crate) fn build_version(&self) -> &str {
+        &self.build_version
     }
 
     pub(crate) fn run_ui_job(&self, job: &UiJob) {

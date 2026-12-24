@@ -32,6 +32,7 @@ pub mod telemetry_guard;
 mod timeline;
 pub mod veh;
 mod voice_volume;
+mod zoom;
 
 pub use actions::{
     ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,

@@ -37,6 +37,7 @@ use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixHostOps, patch_div_style_with, push_child_into_phoenix_div,
 };
 use crate::theme_tokens::{ColorToken, current_live_tokens, mana, sync_live_tokens_if_changed};
+use crate::zoom::unzoomed;
 use crate::ui_kit::{
     ControlSize, InputView, ModalStage, RetainedNode, Select, SelectOption, SwitchStyleMode,
     UiStyle, VnodeContext, badge, banner, button, card, col, divider, field_label, fill_col,
@@ -305,13 +306,13 @@ fn visible_stage() -> ModalStage {
         return ModalStage::default();
     };
     ModalStage {
-        top: pane.top - host.top,
-        height: pane.height().max(320.0),
+        top: unzoomed(pane.top - host.top),
+        height: unzoomed(pane.height()).max(320.0),
         margins: Edges {
-            top: (host.top - pane.top).max(0.0),
-            right: (pane.right - host.right).max(0.0),
-            bottom: (pane.bottom - host.bottom).max(0.0),
-            left: (host.left - pane.left).max(0.0),
+            top: unzoomed(host.top - pane.top).max(0.0),
+            right: unzoomed(pane.right - host.right).max(0.0),
+            bottom: unzoomed(pane.bottom - host.bottom).max(0.0),
+            left: unzoomed(host.left - pane.left).max(0.0),
         },
     }
 }
@@ -1007,6 +1008,12 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
             button("sunrise-market-refresh", "Refresh", "secondary", false),
         ))
         .child(setting_row(
+            "sunrise-tool-diagnostics",
+            "Diagnostics Log",
+            Some("Saves a text file you can send when something does not work. Your messages, logins and names are not in it."),
+            button("sunrise-diagnostics", "Produce Diagnostics Log", "secondary", false),
+        ))
+        .child(setting_row(
             "sunrise-tool-build",
             "Discord Version",
             None,
@@ -1318,9 +1325,9 @@ fn page_rect(element_id: &str) -> Option<ClipRectF> {
     let rect = get_measured_anchor(element_id)?;
     let host = get_measured_anchor(SUNRISE_NATIVE_PAGE_HOST_ID)?;
     Some(ClipRectF::new(
-        rect.left - host.left,
-        rect.top - host.top,
-        rect.right - host.left,
-        rect.bottom - host.top,
+        unzoomed(rect.left - host.left),
+        unzoomed(rect.top - host.top),
+        unzoomed(rect.right - host.left),
+        unzoomed(rect.bottom - host.top),
     ))
 }

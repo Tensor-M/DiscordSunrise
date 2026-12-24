@@ -228,7 +228,9 @@ fn run_entrypoint_bootstrap() {
         telemetry_enabled,
         ?stage,
         quarantined_count = quarantined.len(),
-        "sunrise entrypoint bootstrap started"
+        version = crate::diagnostics::VERSION,
+        "{}",
+        crate::diagnostics::SESSION_START
     );
 
     if stage == BootStage::VanillaFallback {

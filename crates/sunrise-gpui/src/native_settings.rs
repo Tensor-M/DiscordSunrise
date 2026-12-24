@@ -190,6 +190,7 @@ pub enum NativeSettingsAction {
     OpenSafeModeDrawer,
     StartElementPicker,
     OpenRuntimeConsole,
+    ProduceDiagnostics,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1003,6 +1004,9 @@ fn dispatch_view_control(element_id: &str) -> bool {
         }
         "sunrise-quickcss-drawer" => {
             emit_native_settings_action(NativeSettingsAction::OpenSafeModeDrawer);
+        }
+        "sunrise-diagnostics" => {
+            emit_native_settings_action(NativeSettingsAction::ProduceDiagnostics);
         }
         "sunrise-element-picker" => {
             emit_native_settings_action(NativeSettingsAction::StartElementPicker);

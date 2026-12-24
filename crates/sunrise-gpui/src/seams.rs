@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
 use crate::scope_tree::{PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree};
+use crate::zoom::{zoomed, zoomed_line};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
 pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
@@ -234,16 +235,20 @@ pub fn canonical_phoenix_style_map() -> StyleOffsetMap {
 pub fn encode_gpui_length(value: LengthValue) -> u64 {
     match value {
         LengthValue::Auto => 0xFFFF_FFFF_FFFF_FFFEu64,
-        LengthValue::Px(px) => ((px.to_bits() as u64) << 32) | 0u64,
+        LengthValue::Px(px) => encode_px(zoomed(px)),
         LengthValue::Percent(pct) => (((pct / 100.0).to_bits() as u64) << 32) | 2u64,
         LengthValue::Calc { percent, px } => {
             if percent.abs() > 1e-4 {
                 (((percent / 100.0).to_bits() as u64) << 32) | 2u64
             } else {
-                ((px.to_bits() as u64) << 32) | 0u64
+                encode_px(zoomed(px))
             }
         }
     }
+}
+
+fn encode_px(px: f32) -> u64 {
+    u64::from(px.to_bits()) << 32
 }
 
 #[derive(Debug, Clone, Default)]
@@ -447,7 +452,7 @@ impl StyleRefinementPatcher {
         if let Some(fs) = visual.font_size {
             if let Some(off) = self.text_field_abs("font_size") {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, (fs.to_bits() as u64) << 32);
+                    write_u64_le(buf, off, encode_px(zoomed(fs)));
                     writes += 1;
                 }
             }
@@ -466,7 +471,7 @@ impl StyleRefinementPatcher {
         if let Some(lh) = visual.line_height {
             if let Some(off) = self.text_field_abs("line_height") {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, (lh.to_bits() as u64) << 32);
+                    write_u64_le(buf, off, encode_px(zoomed(lh)));
                     writes += 1;
                 }
             }
@@ -511,22 +516,10 @@ impl StyleRefinementPatcher {
         if let Some(borders) = visual.border_widths {
             if let Some(off) = self.map.field("border_widths") {
                 if off + 32 <= buf.len() {
-                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Px(borders.top)));
-                    write_u64_le(
-                        buf,
-                        off + 8,
-                        encode_gpui_length(LengthValue::Px(borders.right)),
-                    );
-                    write_u64_le(
-                        buf,
-                        off + 16,
-                        encode_gpui_length(LengthValue::Px(borders.bottom)),
-                    );
-                    write_u64_le(
-                        buf,
-                        off + 24,
-                        encode_gpui_length(LengthValue::Px(borders.left)),
-                    );
+                    let sides = [borders.top, borders.right, borders.bottom, borders.left];
+                    for (idx, px) in sides.into_iter().enumerate() {
+                        write_u64_le(buf, off + idx * 8, encode_px(zoomed_line(px)));
+                    }
                     writes += 1;
                 }
             }
@@ -739,7 +732,7 @@ impl StyleRefinementPatcher {
                     for (idx, edge) in edges.iter().enumerate() {
                         if let Some(px) = edge {
                             if *px > 0.0 {
-                                write_u64_le(buf, off + idx * 8, encode_gpui_length(LengthValue::Px(*px)));
+                                write_u64_le(buf, off + idx * 8, encode_px(zoomed_line(*px)));
                                 writes += 1;
                             }
                         }

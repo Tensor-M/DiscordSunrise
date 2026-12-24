@@ -30,6 +30,7 @@ use crate::settings_shell::{
     PhoenixSharedString24, intern_static_str, make_element_id_name_40,
     make_counted_shared_string_24, make_phoenix_shared_string_24,
 };
+use crate::zoom::zoomed;
 
 pub const PHOENIX_DIV_SIZE: usize = 136;
 pub const MAX_PHOENIX_DIV_SIZE: usize = 512;
@@ -1122,7 +1123,7 @@ impl PhoenixHostOps for LivePhoenixHostOps {
                 id_static.as_ptr(),
                 id_static.len(),
                 icon_id,
-                size_px,
+                zoomed(size_px),
                 if active { 1u8 } else { 0u8 },
                 app,
             );
@@ -1195,9 +1196,10 @@ impl PhoenixHostOps for LivePhoenixHostOps {
             image_new(image.0.as_mut_ptr(), &mut *source);
             let style: *mut u8 = *image.0.as_ptr().add(SVG_STYLE_PTR_OFFSET).cast();
             if (style as usize) >= 0x10000 {
+                let size_px = zoomed(size_px);
                 style_set_size_px(style, Some(size_px), Some(size_px));
                 style_set_flex_grow_shrink_basis(style, None, Some(0.0), None);
-                style_set_radius(style, radius_px);
+                style_set_radius(style, zoomed(radius_px));
             }
             image_into_any(&mut out, image.0.as_mut_ptr());
         }
@@ -1374,8 +1376,8 @@ impl PhoenixHostOps for LivePhoenixHostOps {
             custom_colors_flag: 0,
             custom_colors: [0u8; 31],
             element_id,
-            size_px,
-            inner_size_px,
+            size_px: zoomed(size_px),
+            inner_size_px: zoomed(inner_size_px),
             reserve_u32: 0,
             checked: if checked { 1 } else { 0 },
             disabled: if disabled { 1 } else { 0 },

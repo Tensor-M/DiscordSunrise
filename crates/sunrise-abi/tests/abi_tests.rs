@@ -67,8 +67,8 @@ fn locator_table_and_style_map_validation() {
         ("visibility", 1),
     ]));
 
-    assert_eq!(LOCATOR_SCHEMA_VERSION, 31);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 185);
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 32);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 186);
     assert_eq!(CANONICAL_OFFSET_KEYS.len(), 70);
 
     let mut table = LocatorTable {

@@ -17,7 +17,7 @@ pub mod keybinds;
 pub mod live_overlay;
 pub mod markdown;
 pub mod native_settings;
-mod narrow;
+pub mod narrow;
 pub mod node_tree;
 pub mod picker;
 pub mod pictures;
@@ -42,6 +42,7 @@ pub mod underlay;
 pub mod voice_volume;
 pub mod webview_studio;
 pub mod wndproc;
+pub mod zoom;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Context, FullOutput, RawInput, Rect, Vec2};
@@ -212,6 +213,7 @@ impl GpuiSubsystem {
         );
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
         crate::smooth_scroll::install_from_locators(&locators);
+        crate::zoom::install_from_locators(module_base, &locators, wrap);
         crate::toast::install_toasts_from_locators(module_base, &locators, wrap);
         crate::title_bar::install_title_bar_from_locators(module_base, &locators, wrap);
         crate::title_bar_buttons::install_icon_table_from_locators(module_base, &locators);

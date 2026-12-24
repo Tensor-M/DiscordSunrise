@@ -1101,7 +1101,8 @@ pub unsafe extern "C" fn sunrise_composer_gift_detour(
             unsafe {
                 splice_chatbar_buttons_around_any(
                     ret,
-                    true,
+                    // Discord can leave the gift button out. The others stay.
+                    false,
                     Some(ChatbarAnchor::LeftOfGift),
                     window,
                     app_ptr,

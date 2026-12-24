@@ -3041,8 +3041,8 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
             std::ptr::null_mut(),
         );
     }
-    assert!(!none_out.is_valid());
-    assert_eq!(chatbar_splice_count(), splices_none_before);
+    assert!(none_out.is_valid(), "the buttons stay without the gift button");
+    assert_eq!(chatbar_splice_count(), splices_none_before + 1);
 
     let mut fake_app_ctx = [0u8; 64];
     install_composer_gift_orig_ptr(mock_gift_valid as *mut c_void);
@@ -5616,6 +5616,7 @@ fn native_settings_page_controls_take_the_pointer() {
         "sunrise-element-picker",
         "sunrise-runtime-console",
         "sunrise-market-refresh",
+        "sunrise-diagnostics",
     ]);
 
     deactivate_sunrise_settings_page();
