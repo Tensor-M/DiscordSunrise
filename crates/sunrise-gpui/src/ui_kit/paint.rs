@@ -33,6 +33,7 @@ use crate::splicer::{
     push_child_into_phoenix_div,
 };
 use crate::theme_tokens::{ManaThemeTokens, is_reduced_motion_enabled, mana};
+use crate::zoom::zoomed;
 use sunrise_abi::MotionPreset;
 
 const MAX_DEPTH: usize = 128;
@@ -1088,7 +1089,7 @@ impl Emitter<'_> {
             self.host.gpui_div_set_tooltip(&mut div.buf, tip);
         }
         if node.style.taffy.overflow_y == Some(OverflowValue::Scroll) {
-            note_box(&node.id, vertical_padding(&node.style));
+            note_box(&node.id, zoomed(vertical_padding(&node.style)));
         }
         if node.blocks_clicks {
             self.host
@@ -1221,9 +1222,9 @@ impl Emitter<'_> {
                         .and_then(|c| self.tokens.resolve_color(c))
                         .unwrap_or([0, 0, 0, 61]),
                 ),
-                offset: [spec.offset_x, spec.offset_y],
-                blur_radius: spec.blur_radius,
-                spread_radius: spec.spread_radius,
+                offset: [zoomed(spec.offset_x), zoomed(spec.offset_y)],
+                blur_radius: zoomed(spec.blur_radius),
+                spread_radius: zoomed(spec.spread_radius),
                 inset: 0,
             })
             .collect();

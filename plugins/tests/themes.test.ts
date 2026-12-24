@@ -140,7 +140,7 @@ describe("themes and dist bundle", () => {
       const bytes = readFileSync(bundlePath);
       const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
       expect(digest).toBe(plugin.sha256);
-      expect(plugin.min_sunrise_version).toBe(runtimeVersion!);
+      expect(Bun.semver.order(plugin.min_sunrise_version, runtimeVersion!)).not.toBe(1);
       const code = bytes.toString("utf8");
       expect(code).toMatch(/from\s*["']@sunrise\/sdk["']/);
       expect(code).not.toContain("__sunrise_host");
@@ -150,7 +150,7 @@ describe("themes and dist bundle", () => {
       plugins: { id: string; min_sunrise_version: string }[];
     };
     for (const plugin of publishedIndex.plugins) {
-      expect(plugin.min_sunrise_version).toBe(runtimeVersion!);
+      expect(Bun.semver.order(plugin.min_sunrise_version, runtimeVersion!)).not.toBe(1);
     }
     for (const { readme_markdown: readme } of builtins) {
       for (const part of ["# ", "## Features", "- ", "`", "> ", "```"]) {

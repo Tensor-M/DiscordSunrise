@@ -52,6 +52,7 @@ use sunrise_hooks::{
 };
 use sunrise_runtime::{FastMetaStore, IpcRpcClient, parse_expr_value_json};
 
+use crate::diagnostics::in_one_line;
 use crate::error::CoreError;
 
 const MAX_RETAINED_NOTICES: usize = 256;
@@ -1090,12 +1091,13 @@ impl SyntheticGatewayInjector for SunriseHostBridge {
 
 impl PluginNotifier for SunriseHostBridge {
     fn log_plugin(&self, plugin_id: &str, level: &str, message: &str) {
+        let line = in_one_line(message);
         match level.to_ascii_lowercase().as_str() {
-            "error" => tracing::error!(plugin = plugin_id, "{message}"),
-            "warn" | "warning" => tracing::warn!(plugin = plugin_id, "{message}"),
-            "debug" => tracing::debug!(plugin = plugin_id, "{message}"),
-            "trace" => tracing::trace!(plugin = plugin_id, "{message}"),
-            _ => tracing::info!(plugin = plugin_id, "{message}"),
+            "error" => tracing::error!(said_by = plugin_id, "{line}"),
+            "warn" | "warning" => tracing::warn!(said_by = plugin_id, "{line}"),
+            "debug" => tracing::debug!(said_by = plugin_id, "{line}"),
+            "trace" => tracing::trace!(said_by = plugin_id, "{line}"),
+            _ => tracing::info!(said_by = plugin_id, "{line}"),
         }
         let mut guard = self.logs.lock();
         if guard.len() >= MAX_RETAINED_LOGS {
@@ -1110,10 +1112,10 @@ impl PluginNotifier for SunriseHostBridge {
 
     fn show_notice(&self, notice: NoticeRequest) {
         tracing::info!(
-            plugin = %notice.plugin_id,
+            said_by = %notice.plugin_id,
             level = ?notice.level,
             "{}",
-            notice.message
+            in_one_line(&notice.message)
         );
         sunrise_gpui::toast::show_notice(&notice);
         let mut guard = self.notices.lock();

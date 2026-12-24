@@ -10,6 +10,7 @@ use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixHostOps, patch_div_style_with, push_child_into_phoenix_div,
 };
 use crate::wndproc::{post_ui_thread_task, subclassed_hwnd};
+use crate::zoom::{unzoomed, zoom};
 
 const RULER_PREFIX: &str = "sunrise-ruler-";
 const SLACK: f32 = 8.0;
@@ -20,6 +21,7 @@ struct Room {
     needed: f32,
     width: Option<f32>,
     is_hidden: bool,
+    measured: u32,
 }
 
 static ROOMS: Mutex<Vec<Room>> = Mutex::new(Vec::new());
@@ -31,18 +33,33 @@ impl Room {
             window,
             needed: 0.0,
             width: None,
-            is_hidden: true,
+            is_hidden: false,
+            measured: 0,
         }
     }
 
     fn update(&mut self, needed: f32, width: Option<f32>) -> bool {
-        let was_too_narrow = self.is_hidden && self.width.is_some();
-        let slack = if was_too_narrow { SLACK } else { 0.0 };
+        let slack = if self.is_hidden { SLACK } else { 0.0 };
         self.needed = needed;
         self.width = width;
-        let is_hidden = width.is_none_or(|width| width < needed + slack);
-        std::mem::replace(&mut self.is_hidden, is_hidden) != is_hidden
+        let is_hidden = width.is_some_and(|width| width < needed + slack);
+        let has_changed = std::mem::replace(&mut self.is_hidden, is_hidden) != is_hidden;
+        if has_changed {
+            let rule = self.rule_id.as_str();
+            tracing::info!(rule, is_hidden, ?width, needed, zoom = zoom(), "hides without room");
+        }
+        has_changed
     }
+}
+
+/// What is known about the room for each rule, for the diagnostics log.
+pub fn overview() -> Vec<String> {
+    let rooms = ROOMS.lock();
+    let line = |room: &Room| {
+        let Room { rule_id, needed, width, is_hidden, measured, .. } = room;
+        format!("{rule_id}: hidden {is_hidden}, width {width:?}, needs {needed}, measured {measured} times")
+    };
+    rooms.iter().map(line).collect()
 }
 
 fn with_room<T>(rule_id: &str, window: usize, run: impl FnOnce(&mut Room) -> T) -> T {
@@ -97,7 +114,7 @@ pub(crate) fn fill_ruler(
     }
 }
 
-fn lay_flat(
+pub(crate) fn lay_flat(
     host: &dyn PhoenixHostOps,
     div: &mut [u8; PHOENIX_DIV_SIZE],
     patcher: &StyleRefinementPatcher,
@@ -117,9 +134,11 @@ pub(crate) fn measure(element_id: &str, width: f32, window: *mut c_void) -> bool
     let Some(rule_id) = element_id.strip_prefix(RULER_PREFIX) else {
         return false;
     };
+    let width = unzoomed(width);
     let has_changed = width.is_finite()
         && with_room(rule_id, window as usize, |room| {
             let needed = room.needed;
+            room.measured = room.measured.saturating_add(1);
             room.update(needed, Some(width))
         });
     if let Some(hwnd) = subclassed_hwnd().filter(|_| has_changed) {
@@ -134,6 +153,7 @@ mod tests {
     use crate::dom_mutations::{GuiMutationEngine, GuiMutationOp, read_div_children};
     use crate::node_tree::{HostId, NodePlan};
     use crate::splicer::{SimulatedPhoenixHostOps, VNodeMaterializer};
+    use crate::zoom::with_zoom_for_tests;
     use std::sync::Arc;
     use sunrise_abi::{StyleProps, UiNode};
 
@@ -168,7 +188,7 @@ mod tests {
             assert!(measure("sunrise-ruler-narrow-test", width, window));
             is_too_narrow(&rule, window)
         };
-        assert!(is_too_narrow(&rule, window), "shown before it was measured");
+        assert!(!is_too_narrow(&rule, window), "hidden before it was measured");
         assert!(!hidden_at(300.0), "enough room");
         assert!(hidden_at(299.0));
         for width in [300.0, 299.0, 307.0] {
@@ -177,9 +197,24 @@ mod tests {
         assert!(!hidden_at(308.0));
         assert!(!hidden_at(300.0));
         assert!(hidden_at(200.0));
-        assert!(is_too_narrow(&rule, 0x2000 as *mut c_void));
+        assert!(!is_too_narrow(&rule, 0x2000 as *mut c_void), "another window");
         assert!(!hidden_at(400.0));
-        assert!(is_too_narrow(&rule, 0x2000 as *mut c_void));
+    }
+
+    #[test]
+    fn what_counts_is_the_room_at_this_zoom() {
+        let rule = rule(ElementSelector::parse("#account-row"), Some(300.0));
+        let window = 0x4000 as *mut c_void;
+        let hidden_at = |width: f32, zoom: f32| {
+            with_zoom_for_tests(zoom, || {
+                assert!(measure("sunrise-ruler-narrow-test", width, window));
+                is_too_narrow(&rule, window)
+            })
+        };
+        assert!(!hidden_at(230.0, 0.75), "everything in the row is smaller too");
+        assert!(hidden_at(230.0, 1.0));
+        assert!(!hidden_at(470.0, 1.5));
+        assert!(hidden_at(440.0, 1.5));
     }
 
     #[test]
@@ -227,6 +262,7 @@ mod tests {
         ] {
             let rule = rule(ElementSelector::parse(selector), hide_below);
             assert_eq!(needed_width(&rule), needed, "{selector}");
+            measure("sunrise-ruler-narrow-test", 100.0, window);
             assert_eq!(is_too_narrow(&rule, window), needed.is_some());
         }
         assert!(!measure("account-row", 100.0, window));

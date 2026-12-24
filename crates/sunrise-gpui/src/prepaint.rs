@@ -962,7 +962,7 @@ unsafe fn record_drawable_div_hitbox(
         && h < 16384.0
     {
         if track_pane_width && w >= 240.0 {
-            crate::native_settings::record_live_settings_pane_width(w);
+            crate::native_settings::record_live_settings_pane_width(crate::zoom::unzoomed(w));
         }
         let rect = ClipRectF::new(x, y, x + w, y + h);
         if id_str.contains(crate::native_settings::SUNRISE_NATIVE_PAGE_HOST_ID) {

@@ -6,6 +6,7 @@ use sunrise_abi::{BindTarget, HandlerId, OwnedUiEvent, UiEvent};
 
 use crate::dcomp::ClipRectF;
 use crate::picker::copy_text_to_windows_clipboard;
+use crate::zoom::zoomed;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -935,7 +936,7 @@ pub fn begin_slider_drag_at(element_id: &str, rect: ClipRectF, logical_x: f32) -
 
 /// Where the thumb's middle can go, as the left end and the length of the way.
 fn slider_travel(rect: ClipRectF) -> (f32, f32) {
-    let inset = crate::ui_kit::SLIDER_THUMB_INSET.min(rect.width() * 0.25);
+    let inset = zoomed(crate::ui_kit::SLIDER_THUMB_INSET).min(rect.width() * 0.25);
     (rect.left + inset, (rect.width() - 2.0 * inset).max(1.0))
 }
 
@@ -943,7 +944,7 @@ fn grab_offset(spec: &SliderDragSpec, rect: ClipRectF, x: f32) -> f32 {
     let (left, length) = slider_travel(rect);
     let ratio = (spec.value - spec.min) / (spec.max - spec.min).max(1e-4);
     let from_thumb = x - (left + ratio.clamp(0.0, 1.0) * length);
-    if from_thumb.abs() <= SLIDER_THUMB_RADIUS {
+    if from_thumb.abs() <= zoomed(SLIDER_THUMB_RADIUS) {
         from_thumb
     } else {
         0.0

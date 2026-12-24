@@ -10,7 +10,7 @@ use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
-use crate::narrow::{fill_ruler, is_too_narrow, needed_width};
+use crate::narrow::{fill_ruler, is_too_narrow, lay_flat, needed_width};
 use crate::node_tree::{
     HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, shared_text,
 };
@@ -353,6 +353,15 @@ pub struct GuiMutationEngine {
     filter: NameFilter,
     has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
+    draws: Mutex<FxHashMap<String, Draws>>,
+}
+
+/// How often an addition was drawn, had no room and could not be drawn.
+#[derive(Default)]
+struct Draws {
+    drawn: u32,
+    hidden: u32,
+    failed: u32,
 }
 
 impl Default for GuiMutationEngine {
@@ -370,6 +379,7 @@ impl GuiMutationEngine {
             filter: NameFilter::default(),
             has_colors: AtomicBool::new(false),
             drawing: Mutex::new(Drawing::default()),
+            draws: Mutex::default(),
         }
     }
 
@@ -417,6 +427,33 @@ impl GuiMutationEngine {
 
     pub fn rule_count(&self) -> usize {
         self.rules.read().len()
+    }
+
+    /// Every addition and how its drawing went, for the diagnostics log.
+    pub fn overview(&self) -> Vec<String> {
+        let draws = self.draws.lock();
+        let mut lines: Vec<String> = self
+            .list_rules()
+            .iter()
+            .map(|rule| {
+                let place = rule.selector.canonical_text();
+                let counts = match draws.get(&rule.rule_id) {
+                    Some(Draws { drawn, hidden, failed }) => {
+                        format!("drawn {drawn}, no room {hidden}, failed {failed}")
+                    }
+                    None => "never asked for".to_owned(),
+                };
+                format!("{} {} in {place}: {counts}", rule.plugin_id, rule.rule_id)
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    fn count_draw(&self, host: u32, count: impl FnOnce(&mut Draws)) {
+        if let Some((rule, _)) = self.tree(host) {
+            count(self.draws.lock().entry(rule.rule_id.clone()).or_default());
+        }
     }
 
     pub fn list_rules(&self) -> Vec<Arc<GuiMutationRule>> {
@@ -863,7 +900,13 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
         }
         let tree = match id {
             HostId::Rule(number) => engine.tree(number).and_then(|(rule, tree)| {
-                (!is_too_narrow(&rule, window)).then_some(tree)
+                if is_too_narrow(&rule, window) {
+                    // Without this, the row leaves a gap for it.
+                    lay_flat(host, div_buf, &patcher, &tokens);
+                    engine.count_draw(number, |draws| draws.hidden = draws.hidden.wrapping_add(1));
+                    return None;
+                }
+                Some(tree)
             }),
             HostId::Ruler(number) => {
                 if let Some((rule, _)) = engine.tree(number) {
@@ -874,10 +917,18 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
             HostId::Decoration(host) | HostId::Dot { host, .. } => decorations.tree(host),
         };
         let started = Instant::now();
-        if tree.is_some_and(|tree| {
-            fill_host_div(host, div_buf, &patcher, &tokens, id, &tree, window, app)
-        }) {
-            decorations.count_drawn(started);
+        crate::zoom::note_zoom();
+        if let Some(tree) = tree {
+            let is_drawn = fill_host_div(host, div_buf, &patcher, &tokens, id, &tree, window, app);
+            if is_drawn {
+                decorations.count_drawn(started);
+            }
+            if let HostId::Rule(number) = id {
+                engine.count_draw(number, |draws| {
+                    let count = if is_drawn { &mut draws.drawn } else { &mut draws.failed };
+                    *count = count.wrapping_add(1);
+                });
+            }
         }
         return;
     }

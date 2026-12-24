@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 31;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 32;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -213,6 +213,7 @@ pub const RVA_VOLUME_MAX_PERCENT: &str = "volume_max_percent";
 pub const RVA_VOLUME_MAX_DRAG: &str = "volume_max_drag";
 pub const RVA_VOLUME_MAX_KEYS: &str = "volume_max_keys";
 pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
+pub const RVA_ZOOMED_SIZE: &str = "zoomed_size";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
 pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
@@ -465,6 +466,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_VOLUME_MAX_DRAG,
     RVA_VOLUME_MAX_KEYS,
     RVA_VOLUME_MAX_FILL,
+    RVA_ZOOMED_SIZE,
 ];
 
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
