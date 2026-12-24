@@ -336,11 +336,8 @@ unsafe extern "C" fn timeline_rows_detour(
     old_len: usize,
     changed: usize,
 ) -> usize {
-    let orig = ORIG_TIMELINE_ROWS.load(Ordering::Acquire);
-    if orig == 0 {
-        return 0;
-    }
-    let orig: FnTimelineRows = unsafe { std::mem::transmute(orig) };
+    let orig: FnTimelineRows =
+        unsafe { std::mem::transmute(ORIG_TIMELINE_ROWS.load(Ordering::Acquire)) };
     let shown = catch_unwind(AssertUnwindSafe(|| {
         let rows = match old_rows {
             0 => &[],
@@ -375,12 +372,8 @@ unsafe extern "C" fn message_slices_detour(
     slices: *mut [usize; 4],
     messages: *const c_void,
 ) -> usize {
-    let orig = ORIG_MESSAGE_SLICES.load(Ordering::Acquire);
-    if orig == 0 {
-        IS_WAITING.set(false);
-        return 0;
-    }
-    let orig: FnMessageSlices = unsafe { std::mem::transmute(orig) };
+    let orig: FnMessageSlices =
+        unsafe { std::mem::transmute(ORIG_MESSAGE_SLICES.load(Ordering::Acquire)) };
     let answer = unsafe { orig(slices, messages) };
     if IS_WAITING.replace(false) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -494,11 +487,8 @@ unsafe extern "C" fn timeline_update_detour(
     client: *const c_void,
     force: u8,
 ) -> usize {
-    let orig = ORIG_TIMELINE_UPDATE.load(Ordering::Acquire);
-    if orig == 0 {
-        return 0;
-    }
-    let orig: FnTimelineUpdate = unsafe { std::mem::transmute(orig) };
+    let orig: FnTimelineUpdate =
+        unsafe { std::mem::transmute(ORIG_TIMELINE_UPDATE.load(Ordering::Acquire)) };
     let is_changed =
         catch_unwind(AssertUnwindSafe(|| unsafe { before_update(timeline) })).unwrap_or(false);
     let answer = unsafe { orig(timeline, client, u8::from(force != 0 || is_changed)) };
@@ -598,53 +588,14 @@ unsafe extern "C" fn message_action_detour(
     if !COPY_ACTIONS.contains(&action) && is_message_kept(message_id) {
         return 0;
     }
-    let orig = ORIG_MESSAGE_ACTION.load(Ordering::Acquire);
-    if orig == 0 {
-        return 0;
-    }
-    let orig: FnMessageAction = unsafe { std::mem::transmute(orig) };
+    let orig: FnMessageAction =
+        unsafe { std::mem::transmute(ORIG_MESSAGE_ACTION.load(Ordering::Acquire)) };
     unsafe { orig(chat, action, message_id, no_ping) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detours_return_zero_when_orig_is_uninitialized() {
-        install_timeline_rows_orig(0);
-        install_message_slices_orig(0);
-        install_timeline_update_orig(0);
-        install_message_action_orig(0);
-
-        assert_eq!(
-            unsafe {
-                timeline_rows_detour(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-            },
-            0
-        );
-        let mut slices = [0usize; 4];
-        assert_eq!(
-            unsafe { message_slices_detour(&mut slices, std::ptr::null()) },
-            0
-        );
-        assert_eq!(
-            unsafe { timeline_update_detour(std::ptr::null_mut(), std::ptr::null(), 0) },
-            0
-        );
-        assert_eq!(
-            unsafe { message_action_detour(std::ptr::null(), 5, 42, 0) },
-            0
-        );
-    }
 
     fn drawn(window: &[(u64, bool)], kept: &[u64], live: &[u64]) -> Option<Vec<u64>> {
         let has_nothing_between = |a: u64, b: u64| !live.iter().any(|id| *id > a && *id < b);
