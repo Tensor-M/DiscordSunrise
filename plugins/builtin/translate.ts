@@ -390,6 +390,8 @@ export default definePlugin({
     const settled = new Promise<void>((resolve) => (settle = resolve));
     let isBusy = false;
     let breakUntil = 0;
+    let offBreak: (() => void) | null = null;
+    const slowTimers = new Set<() => void>();
     let offSend: (() => void) | null = null;
     let isButtonShown = false;
 
@@ -461,9 +463,14 @@ export default definePlugin({
         }
       } catch (err) {
         waiting.length = 0;
+        if (!isRunning) return;
         breakUntil = Date.now() + SHORT_BREAK;
         ctx.notices.error(`Automatic translation stops for a minute. ${reason(err)}.`, 6000);
-        ctx.timers.after(SHORT_BREAK, () => translations.refresh());
+        offBreak?.();
+        offBreak = ctx.timers.after(SHORT_BREAK, () => {
+          offBreak = null;
+          if (isRunning) translations.refresh();
+        });
       } finally {
         isBusy = false;
       }
@@ -549,13 +556,18 @@ export default definePlugin({
     const isWriting = () => offSend !== null;
     const translateOwn = async (message: OutgoingMessage) => {
       await settled;
-      if (!isWriting() || !hasWords(message.content)) return;
+      if (!isRunning || !isWriting() || !hasWords(message.content)) return;
       const to = settings.store.writeLanguage;
-      const offSlow = ctx.timers.after(SLOW, () => ctx.notices.info("Translating your message…", 2000));
+      const offSlow = ctx.timers.after(SLOW, () => {
+        slowTimers.delete(offSlow);
+        if (isRunning) ctx.notices.info("Translating your message…", 2000);
+      });
+      slowTimers.add(offSlow);
       try {
         const { text, from } = await translate(message.content, to);
         if (!isLanguage(from, to)) return { ...message, content: text };
       } finally {
+        slowTimers.delete(offSlow);
         offSlow();
       }
     };
@@ -628,15 +640,20 @@ export default definePlugin({
       (_invocation, args) => {
         const text = String(args.text ?? "").trim();
         translate(text, settings.store.language).then(
-          (translation) => ctx.notices.info(translation.text, 10_000),
-          (err) => ctx.notices.error(`${reason(err)}.`, 6000),
+          (translation) => {
+            if (isRunning) ctx.notices.info(translation.text, 10_000);
+          },
+          (err) => {
+            if (isRunning) ctx.notices.error(`${reason(err)}.`, 6000);
+          },
         );
         return { ok: true, reply_text: null, send_content: null };
       },
     );
 
     if (ctx.storage.get<boolean>(WRITING) === true) listen();
-    ctx.timers.after(SETTLE, () => {
+    const offSettle = ctx.timers.after(SETTLE, () => {
+      if (!isRunning) return;
       isReady = true;
       remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
       setWriting(settings.store.button && isWriting());
@@ -660,13 +677,23 @@ export default definePlugin({
     return () => {
       isRunning = false;
       changed = () => {};
+      offSettle();
+      offBreak?.();
+      offBreak = null;
+      for (const cancel of slowTimers) cancel();
+      slowTimers.clear();
+      settle();
       offSend?.();
+      offSend = null;
       offUpdate();
       offLoaded();
       offCommand();
       translations.stop();
       barButtons.stop();
-      if (isButtonShown) ctx.gui.unmountChatbarButton(BUTTON_ID);
+      if (isButtonShown) {
+        ctx.gui.unmountChatbarButton(BUTTON_ID);
+        isButtonShown = false;
+      }
     };
   },
 

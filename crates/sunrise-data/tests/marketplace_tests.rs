@@ -793,3 +793,80 @@ async fn rejects_untrusted_remote_catalog_resource_urls() {
     let installed = client.install_package(&ok_pkg).unwrap();
     assert_eq!(fs::read(installed.entry_path).unwrap(), bundle);
 }
+
+#[test]
+fn installed_registry_is_cached_and_kept_consistent_on_mutations_and_failures() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let catalog_dir = data_dir.join("marketplace");
+    let bundle_a = b"export default { id: 'cache-a' };";
+    let bundle_b = b"export default { id: 'cache-b' };";
+
+    write_local_catalog(
+        &catalog_dir,
+        vec![
+            make_entry(
+                "cache-a",
+                "CacheA",
+                MarketplaceCategory::Utility,
+                bundle_a,
+                vec![],
+                "plugins/cache-a.js",
+            ),
+            make_entry(
+                "cache-b",
+                "CacheB",
+                MarketplaceCategory::Chat,
+                bundle_b,
+                vec![],
+                "plugins/cache-b.js",
+            ),
+        ],
+        &[
+            ("plugins/cache-a.js", bundle_a),
+            ("plugins/cache-b.js", bundle_b),
+        ],
+    );
+
+    let client = MarketplaceClient::from_data_dir(&data_dir).unwrap();
+    let loaded_index = client.load_index().unwrap();
+    let arc_a = client.cached_index_arc().expect("cached arc index");
+    let arc_b = client.cached_index_arc().expect("second cached arc index");
+    assert!(Arc::ptr_eq(&arc_a, &arc_b), "cached_index_arc must share one Arc allocation");
+    assert_eq!(*arc_a, loaded_index);
+    assert_eq!(client.cached_index().as_ref(), Some(&loaded_index));
+
+    // Install cache-a and verify cache reflects it even if installed.json on disk is corrupted.
+    client.install("cache-a").unwrap();
+    assert_eq!(client.list_installed().unwrap().len(), 1);
+    fs::write(client.installed_state_path(), b"{corrupted json").unwrap();
+    let cached_after_corrupt = client.list_installed().unwrap();
+    assert_eq!(cached_after_corrupt.len(), 1);
+    assert_eq!(cached_after_corrupt[0].id, "cache-a");
+
+    // Cold-load from disk on a fresh client, then corrupt disk to verify lazy caching on first read.
+    client.install("cache-b").unwrap();
+    assert_eq!(client.list_installed().unwrap().len(), 2);
+    let fresh = MarketplaceClient::from_data_dir(&data_dir).unwrap();
+    assert_eq!(fresh.list_installed().unwrap().len(), 2);
+    fs::write(fresh.installed_state_path(), b"{corrupted json").unwrap();
+    let still_cached = fresh.list_installed().unwrap();
+    assert_eq!(still_cached.len(), 2);
+
+    // Uninstall updates the cache after writing to disk.
+    assert!(client.uninstall("cache-a").unwrap());
+    let after_uninstall = client.list_installed().unwrap();
+    assert_eq!(after_uninstall.len(), 1);
+    assert_eq!(after_uninstall[0].id, "cache-b");
+    fs::write(client.installed_state_path(), b"{corrupted json").unwrap();
+    assert_eq!(client.list_installed().unwrap().len(), 1);
+
+    // If save_installed_registry fails, the in-memory cache must stay unchanged.
+    let state_path = client.installed_state_path();
+    fs::remove_file(&state_path).unwrap();
+    fs::create_dir(&state_path).unwrap();
+    assert!(client.uninstall("cache-b").is_err());
+    let after_failed_save = client.list_installed().unwrap();
+    assert_eq!(after_failed_save.len(), 1);
+    assert_eq!(after_failed_save[0].id, "cache-b");
+}

@@ -268,7 +268,7 @@ impl MarketplaceConfig {
 }
 
 struct Catalog {
-    index: MarketplaceIndex,
+    index: Arc<MarketplaceIndex>,
     source: MarketplaceSource,
 }
 
@@ -329,6 +329,7 @@ pub struct MarketplaceClient {
     runtime: Option<tokio::runtime::Handle>,
     registry_url: Option<String>,
     catalog: RwLock<Option<Catalog>>,
+    installed_registry: RwLock<Option<InstalledRegistry>>,
 }
 
 pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
@@ -776,6 +777,7 @@ impl MarketplaceClient {
             runtime,
             registry_url: config.registry_url.map(|u| u.trim().to_owned()),
             catalog: RwLock::new(None),
+            installed_registry: RwLock::new(None),
         })
     }
 
@@ -803,9 +805,13 @@ impl MarketplaceClient {
         self.catalog.read().as_ref().map(|catalog| catalog.source)
     }
 
-    pub fn cached_index(&self) -> Option<MarketplaceIndex> {
+    pub fn cached_index_arc(&self) -> Option<Arc<MarketplaceIndex>> {
         let catalog = self.catalog.read();
-        catalog.as_ref().map(|catalog| catalog.index.clone())
+        catalog.as_ref().map(|catalog| Arc::clone(&catalog.index))
+    }
+
+    pub fn cached_index(&self) -> Option<MarketplaceIndex> {
+        self.cached_index_arc().map(|index| (*index).clone())
     }
 
     fn run_blocking<F, T>(&self, fut: F) -> Result<T, DataError>
@@ -1018,7 +1024,7 @@ impl MarketplaceClient {
 
     fn show_index(&self, index: &MarketplaceIndex, source: MarketplaceSource) {
         *self.catalog.write() = Some(Catalog {
-            index: index.clone(),
+            index: Arc::new(index.clone()),
             source,
         });
     }
@@ -1362,18 +1368,29 @@ impl MarketplaceClient {
     }
 
     pub fn load_installed_registry(&self) -> Result<InstalledRegistry, DataError> {
-        let path = self.installed_state_path();
-        if !path.exists() {
-            return Ok(InstalledRegistry::default());
+        if let Some(cached) = self.installed_registry.read().as_ref() {
+            return Ok(cached.clone());
         }
-        let bytes = fs::read(path)?;
-        let registry: InstalledRegistry = serde_json::from_slice(&bytes)?;
+        let path = self.installed_state_path();
+        let registry = if !path.exists() {
+            InstalledRegistry::default()
+        } else {
+            let bytes = fs::read(path)?;
+            serde_json::from_slice(&bytes)?
+        };
+        let mut cache = self.installed_registry.write();
+        if let Some(cached) = cache.as_ref() {
+            return Ok(cached.clone());
+        }
+        *cache = Some(registry.clone());
         Ok(registry)
     }
 
     fn save_installed_registry(&self, registry: &InstalledRegistry) -> Result<(), DataError> {
         let bytes = serde_json::to_vec_pretty(registry)?;
-        atomic_write_file(&self.installed_state_path(), &bytes)
+        atomic_write_file(&self.installed_state_path(), &bytes)?;
+        *self.installed_registry.write() = Some(registry.clone());
+        Ok(())
     }
 
     pub fn list_installed(&self) -> Result<Vec<InstalledPluginRecord>, DataError> {

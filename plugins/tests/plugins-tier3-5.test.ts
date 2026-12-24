@@ -46,18 +46,224 @@ describe("Tier 3, 4, and 5 built-in plugins", () => {
     expect(host.state.templates.some((t) => t.slot_id === "username.badges")).toBe(true);
     host.emitGateway("MESSAGE_CREATE", { id: "900", author: { id: "77", bot: false } });
     host.emitGateway("MESSAGE_CREATE", { id: "901", author: { id: "77", bot: false } });
+    expect(host.state.fetchCalls.length).toBe(0);
+    host.timers.advance(50);
     await Bun.sleep(1);
     const pronounsOf = (id: string) => host.state.meta.get("pronoun-db")?.get(id)?.get("pronouns");
     expect(pronounsOf("900")).toBe('"she/her"');
     expect(pronounsOf("901")).toBe('"she/her"');
     expect(host.state.fetchCalls.length).toBe(1);
+    expect(new URL(host.state.fetchCalls[0]!.url).searchParams.get("ids")).toBe("77");
 
     host.state.fetchResponder = () => {
       throw new Error("no network");
     };
     host.emitGateway("MESSAGE_CREATE", { id: "902", author: { id: "78", bot: false } });
+    host.timers.advance(50);
     await Bun.sleep(1);
     expect(pronounsOf("902")).toBeUndefined();
+    expect(host.state.storage.has("pdb:u:78")).toBe(false);
+    pronounDb.stop();
+    host.cleanup();
+  });
+
+  test("PronounDB batches 10 distinct uncached users into 1 request", async () => {
+    const host = createMockHost("pronoun-db");
+    host.state.fetchResponder = (url) => {
+      const ids = (new URL(url).searchParams.get("ids") ?? "").split(",").filter(Boolean);
+      const body = Object.fromEntries(ids.map((id) => [id, { sets: { en: ["they"] } }]));
+      return { status: 200, headers: {}, body: JSON.stringify(body) };
+    };
+    pronounDb.start();
+
+    for (let i = 1; i <= 10; i++) {
+      host.emitGateway("MESSAGE_CREATE", { id: `m${i}`, author: { id: `u${i}`, bot: false } });
+    }
+    expect(host.state.fetchCalls.length).toBe(0);
+
+    host.timers.advance(50);
+    await Bun.sleep(1);
+
+    expect(host.state.fetchCalls.length).toBe(1);
+    const requestedIds = (new URL(host.state.fetchCalls[0]!.url).searchParams.get("ids") ?? "").split(",");
+    expect(requestedIds).toEqual(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10"]);
+    for (let i = 1; i <= 10; i++) {
+      expect(host.state.meta.get("pronoun-db")?.get(`m${i}`)?.get("pronouns")).toBe('"they/them"');
+      expect(host.state.guiRules.has(`pdb-m${i}`)).toBe(true);
+    }
+
+    pronounDb.stop();
+    host.cleanup();
+  });
+
+  test("PronounDB splits bursts larger than 50 distinct users into chunks of at most 50 IDs", async () => {
+    const host = createMockHost("pronoun-db");
+    host.state.fetchResponder = (url) => {
+      const ids = (new URL(url).searchParams.get("ids") ?? "").split(",").filter(Boolean);
+      const body = Object.fromEntries(ids.map((id) => [id, { sets: { en: ["he"] } }]));
+      return { status: 200, headers: {}, body: JSON.stringify(body) };
+    };
+    pronounDb.start();
+
+    for (let i = 1; i <= 65; i++) {
+      host.emitGateway("MESSAGE_CREATE", { id: `burst-${i}`, author: { id: `user-${i}`, bot: false } });
+    }
+    // First 50 flush immediately when the batch fills to 50 unique IDs.
+    expect(host.state.fetchCalls.length).toBe(1);
+    const firstChunk = (new URL(host.state.fetchCalls[0]!.url).searchParams.get("ids") ?? "").split(",");
+    expect(firstChunk.length).toBe(50);
+
+    // Remaining 15 flush when the coalescing timer fires.
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(2);
+    const secondChunk = (new URL(host.state.fetchCalls[1]!.url).searchParams.get("ids") ?? "").split(",");
+    expect(secondChunk.length).toBe(15);
+
+    for (let i = 1; i <= 65; i++) {
+      expect(host.state.meta.get("pronoun-db")?.get(`burst-${i}`)?.get("pronouns")).toBe('"he/him"');
+    }
+
+    pronounDb.stop();
+    host.cleanup();
+  });
+
+  test("PronounDB remembers in memory who has no pronouns", async () => {
+    const host = createMockHost("pronoun-db");
+    host.state.fetchResponder = () => ({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({
+        "pos-user": { sets: { en: ["she"] } },
+        "empty-user": { sets: {} },
+      }),
+    });
+    pronounDb.start();
+
+    host.emitGateway("MESSAGE_CREATE", { id: "p1", author: { id: "pos-user", bot: false } });
+    host.emitGateway("MESSAGE_CREATE", { id: "e1", author: { id: "empty-user", bot: false } });
+    host.emitGateway("MESSAGE_CREATE", { id: "e2", author: { id: "empty-user", bot: false } });
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    // Three more consecutive messages from empty-user trigger zero additional HTTP fetches.
+    for (const msgId of ["e3", "e4", "e5"]) {
+      host.emitGateway("MESSAGE_CREATE", { id: msgId, author: { id: "empty-user", bot: false } });
+      host.timers.advance(50);
+      await Bun.sleep(1);
+    }
+    expect(host.state.fetchCalls.length).toBe(1);
+    expect(host.state.meta.get("pronoun-db")?.get("e1")?.get("pronouns")).toBeUndefined();
+
+    expect(host.state.storage.has("pdb:u:pos-user")).toBe(true);
+    expect(host.state.storage.has("pdb:u:empty-user")).toBe(false);
+
+    pronounDb.stop();
+    host.cleanup();
+  });
+
+  test("PronounDB skips negative caching on HTTP errors and thrown fetches so later messages retry", async () => {
+    const host = createMockHost("pronoun-db");
+    pronounDb.start();
+
+    host.state.fetchResponder = () => ({ status: 503, headers: {}, body: "unavailable" });
+    host.emitGateway("MESSAGE_CREATE", { id: "err-http-1", author: { id: "flaky-http", bot: false } });
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(1);
+    expect(host.state.storage.has("pdb:u:flaky-http")).toBe(false);
+
+    host.state.fetchResponder = () => ({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ "flaky-http": { sets: { en: ["they"] } } }),
+    });
+    host.emitGateway("MESSAGE_CREATE", { id: "err-http-2", author: { id: "flaky-http", bot: false } });
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(2);
+    expect(host.state.meta.get("pronoun-db")?.get("err-http-2")?.get("pronouns")).toBe('"they/them"');
+
+    host.state.fetchResponder = () => {
+      throw new Error("timeout");
+    };
+    host.emitGateway("MESSAGE_CREATE", { id: "err-throw-1", author: { id: "flaky-throw", bot: false } });
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(3);
+    expect(host.state.storage.has("pdb:u:flaky-throw")).toBe(false);
+
+    host.state.fetchResponder = () => ({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ "flaky-throw": { sets: { en: ["he"] } } }),
+    });
+    host.emitGateway("MESSAGE_CREATE", { id: "err-throw-2", author: { id: "flaky-throw", bot: false } });
+    host.timers.advance(50);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(4);
+    expect(host.state.meta.get("pronoun-db")?.get("err-throw-2")?.get("pronouns")).toBe('"he/him"');
+
+    pronounDb.stop();
+    host.cleanup();
+  });
+
+  test("PronounDB cancels pending batch timer on stop and emits no stray fetch or GUI rules", async () => {
+    const host = createMockHost("pronoun-db");
+    host.state.fetchResponder = () => ({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ "stop-user": { sets: { en: ["she"] } } }),
+    });
+    pronounDb.start();
+
+    host.emitGateway("MESSAGE_CREATE", { id: "stop-msg", author: { id: "stop-user", bot: false } });
+    expect(host.timers.running).toBe(1);
+    expect(host.state.fetchCalls.length).toBe(0);
+
+    pronounDb.stop();
+    expect(host.timers.running).toBe(0);
+
+    host.timers.advance(100);
+    await Bun.sleep(1);
+    expect(host.state.fetchCalls.length).toBe(0);
+    expect(host.state.guiRules.size).toBe(0);
+
+    host.cleanup();
+  });
+
+  test("PronounDB deduplicates repeated messages for a user while a batch is in flight", async () => {
+    const host = createMockHost("pronoun-db");
+    let resolveFetch!: (resp: { status: number; headers: Record<string, string>; body: string }) => void;
+    host.state.fetchResponder = () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    pronounDb.start();
+
+    host.emitGateway("MESSAGE_CREATE", { id: "inf-1", author: { id: "inflight-u", bot: false } });
+    host.timers.advance(50);
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    // Second message arrives while the first batch request is still in flight.
+    host.emitGateway("MESSAGE_CREATE", { id: "inf-2", author: { id: "inflight-u", bot: false } });
+    host.timers.advance(50);
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    resolveFetch({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ "inflight-u": { sets: { en: ["she"] } } }),
+    });
+    await Bun.sleep(1);
+
+    expect(host.state.fetchCalls.length).toBe(1);
+    expect(host.state.meta.get("pronoun-db")?.get("inf-1")?.get("pronouns")).toBe('"she/her"');
+    expect(host.state.meta.get("pronoun-db")?.get("inf-2")?.get("pronouns")).toBe('"she/her"');
+    expect(host.state.guiRules.has("pdb-inf-1")).toBe(true);
+    expect(host.state.guiRules.has("pdb-inf-2")).toBe(true);
+
     pronounDb.stop();
     host.cleanup();
   });

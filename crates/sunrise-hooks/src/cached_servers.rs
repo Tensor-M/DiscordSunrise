@@ -10,7 +10,7 @@ use sunrise_abi::{LocatorTable, RVA_CACHED_CHANNEL, RVA_CACHED_SERVER};
 
 use crate::chat_commands::{decode, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::{find_direct_callers_batch, lea_sites};
+use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const SERVER_FIELDS: &[u8] = b"struct GuildRecord with ";
 const CHANNEL_FIELDS: &[u8] = b"struct WireChannel with ";
@@ -34,25 +34,29 @@ pub fn set_cached_row_callback(callback: impl Fn(CachedRow<'_>) + Send + Sync + 
     *ON_ROW.write() = Some(Arc::new(callback));
 }
 
-pub(crate) fn add_cached_server_locators(pe: &PeImage, table: &mut LocatorTable) {
-    if let Some((server, channel)) = solve(pe) {
+pub(crate) fn add_cached_server_locators(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
+    if let Some((server, channel)) = solve(pe, xref_index) {
         table.rvas.insert(RVA_CACHED_SERVER.to_owned(), server.into());
         table.rvas.insert(RVA_CACHED_CHANNEL.to_owned(), channel.into());
     }
 }
 
-fn solve(pe: &PeImage) -> Option<(u32, u32)> {
-    let [server, channel] = functions_with_strs(pe, [SERVER_FIELDS, CHANNEL_FIELDS])?;
-    let callers = find_direct_callers_batch(pe, &[server, channel]);
+fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32)> {
+    let [server, channel] = functions_with_strs(pe, xref_index, [SERVER_FIELDS, CHANNEL_FIELDS])?;
+    let callers = find_direct_callers_batch(pe, xref_index, &[server, channel]);
     let only_caller = |rva: u32| single(callers.get(&rva)?.iter().copied());
     let (server_from_json, channel_fast_path) = (only_caller(server)?, only_caller(channel)?);
 
-    let callers = find_direct_callers_batch(pe, &[server_from_json, channel_fast_path]);
+    let callers = find_direct_callers_batch(pe, xref_index, &[server_from_json, channel_fast_path]);
     let places = pointers_to(pe, callers.get(&server_from_json)?);
     let (closure, server_row) = single(places.into_iter())?;
     let closure = closure.checked_sub(CLOSURE_CALL_OFF)?;
     let loads = single(
-        lea_sites(pe, |target| target == closure)
+        lea_sites(xref_index, [closure])
             .into_iter()
             .filter_map(|(site, _)| Some(pe.find_function(site)?.begin_rva)),
     )?;
@@ -62,7 +66,7 @@ fn solve(pe: &PeImage) -> Option<(u32, u32)> {
         .collect();
 
     let readers = callers.get(&channel_fast_path)?;
-    let callers = find_direct_callers_batch(pe, readers);
+    let callers = find_direct_callers_batch(pe, xref_index, readers);
     let reads_rows = |reader: &&u32| {
         callers.get(*reader).is_some_and(|callers| callers.iter().any(|rva| rows.contains(rva)))
     };
@@ -70,7 +74,11 @@ fn solve(pe: &PeImage) -> Option<(u32, u32)> {
     Some((server_row, *channel_from_json))
 }
 
-fn functions_with_strs<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> Option<[u32; N]> {
+fn functions_with_strs<const N: usize>(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: [&[u8]; N],
+) -> Option<[u32; N]> {
     let rdata_rva = pe.rdata.virtual_address;
     let places: Vec<(usize, u32)> = texts
         .iter()
@@ -85,7 +93,7 @@ fn functions_with_strs<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> Optio
         places.iter().find(|(_, rva)| rva == text).map(|(which, _)| *which)
     };
     let mut functions = [(); N].map(|_| FxHashSet::default());
-    for (site, target) in lea_sites(pe, |target| which(target).is_some()) {
+    for (site, target) in lea_sites(xref_index, strs.iter().map(|&(place, _)| place)) {
         if let (Some(which), Some(f)) = (which(target), pe.find_function(site)) {
             functions[which].insert(f.begin_rva);
         }

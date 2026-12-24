@@ -101,8 +101,27 @@ pub struct IatHook {
 unsafe impl Send for IatHook {}
 unsafe impl Sync for IatHook {}
 
+pub(crate) unsafe fn swap_iat_slot_prepublish(
+    slot: *mut usize,
+    replacement: usize,
+    mut publish_original: impl FnMut(usize),
+) -> usize {
+    let atomic_slot = unsafe { &*(slot as *const AtomicUsize) };
+    let pre_original = atomic_slot.load(Ordering::Acquire);
+    publish_original(pre_original);
+    let original = atomic_slot.swap(replacement, Ordering::SeqCst);
+    if original != pre_original {
+        publish_original(original);
+    }
+    original
+}
+
 impl IatHook {
-    pub unsafe fn install_slot(slot: *mut usize, replacement: usize) -> Result<Self, HooksError> {
+    pub unsafe fn install_slot_with_publisher(
+        slot: *mut usize,
+        replacement: usize,
+        publish_original: impl FnMut(usize),
+    ) -> Result<Self, HooksError> {
         if slot.is_null() || replacement == 0 {
             return Err(HooksError::Iat("null IAT slot or replacement".to_owned()));
         }
@@ -116,8 +135,7 @@ impl IatHook {
             )
             .map_err(|e| HooksError::Iat(format!("VirtualProtect IAT failed: {e}")))?;
         }
-        let atomic_slot = unsafe { &*(slot as *const AtomicUsize) };
-        let original = atomic_slot.swap(replacement, Ordering::SeqCst);
+        let original = unsafe { swap_iat_slot_prepublish(slot, replacement, publish_original) };
         let mut discard = PAGE_PROTECTION_FLAGS(0);
         unsafe {
             let _ = VirtualProtect(
@@ -132,6 +150,10 @@ impl IatHook {
             original,
             active: AtomicBool::new(true),
         })
+    }
+
+    pub unsafe fn install_slot(slot: *mut usize, replacement: usize) -> Result<Self, HooksError> {
+        unsafe { Self::install_slot_with_publisher(slot, replacement, |_| {}) }
     }
 
     pub unsafe fn install(
@@ -222,4 +244,70 @@ unsafe fn read_cstr_ptr(ptr: *const u8) -> String {
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf8_lossy(slice).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepublish_runs_before_slot_swap() {
+        let mut slot: usize = 0x1111_2222;
+        let replacement: usize = 0x3333_4444;
+        let published = AtomicUsize::new(0);
+        let mut slot_during_publish = None;
+
+        let slot_ptr: *mut usize = &mut slot;
+        let orig = unsafe {
+            swap_iat_slot_prepublish(slot_ptr, replacement, |addr| {
+                // Observe the live slot value while publishing the original address.
+                let live = (&*(slot_ptr as *const AtomicUsize)).load(Ordering::Acquire);
+                slot_during_publish = Some(live);
+                published.store(addr, Ordering::Release);
+            })
+        };
+
+        assert_eq!(orig, 0x1111_2222);
+        assert_eq!(slot_during_publish, Some(0x1111_2222));
+        assert_eq!(published.load(Ordering::Acquire), 0x1111_2222);
+        assert_eq!(slot, replacement);
+    }
+
+    #[test]
+    fn install_slot_with_publisher_rejects_null_slot_without_publishing() {
+        let mut called = false;
+        let res = unsafe {
+            IatHook::install_slot_with_publisher(std::ptr::null_mut(), 0x1234, |_| {
+                called = true;
+            })
+        };
+        assert!(res.is_err());
+        assert!(!called);
+    }
+
+    #[test]
+    fn install_slot_with_publisher_publishes_before_swapping() {
+        let mut slot: usize = 0x5555_6666;
+        let replacement: usize = 0x7777_8888;
+        let published = AtomicUsize::new(0);
+        let mut slot_during_publish = None;
+
+        let slot_ptr: *mut usize = &mut slot;
+        let hook = unsafe {
+            IatHook::install_slot_with_publisher(slot_ptr, replacement, |addr| {
+                let live = (&*(slot_ptr as *const AtomicUsize)).load(Ordering::Acquire);
+                slot_during_publish = Some(live);
+                published.store(addr, Ordering::Release);
+            })
+        }
+        .expect("install_slot_with_publisher should succeed on stack slot");
+
+        assert_eq!(slot_during_publish, Some(0x5555_6666));
+        assert_eq!(published.load(Ordering::Acquire), 0x5555_6666);
+        assert_eq!(hook.original(), 0x5555_6666);
+        assert_eq!(slot, replacement);
+
+        drop(hook);
+        assert_eq!(slot, 0x5555_6666);
+    }
 }

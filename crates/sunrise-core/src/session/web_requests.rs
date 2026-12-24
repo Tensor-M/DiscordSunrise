@@ -107,7 +107,14 @@ impl WebRequests {
 }
 
 impl ExternalFetchHandler for WebRequests {
-    fn fetch(&self, _plugin_id: &str, url: &str, options_json: Option<&str>, done: FetchDone) {
+    fn fetch(
+        &self,
+        _plugin_id: &str,
+        url: &str,
+        options_json: Option<&str>,
+        allow_private_ips: bool,
+        done: FetchDone,
+    ) {
         let Some(http) = self.http.clone() else {
             return done(Err("there is no network here".to_owned()));
         };
@@ -120,7 +127,7 @@ impl ExternalFetchHandler for WebRequests {
         };
         let url = url.to_owned();
         self.runtime.spawn(async move {
-            let reply = http.send(&url, &options).await.map_err(plain);
+            let reply = http.send(&url, &options, allow_private_ips).await.map_err(plain);
             done(reply.and_then(|reply| serde_json::to_string(&reply).map_err(|err| err.to_string())));
         });
     }
