@@ -50,6 +50,7 @@ export {
   closeAllModals,
   closeModal,
   openModal,
+  resetCompatApiState,
   type PreEditListener,
   type PreSendListener,
   type VencordCommand,

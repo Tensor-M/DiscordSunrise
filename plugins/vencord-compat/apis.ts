@@ -1,5 +1,6 @@
 import {
   createSunriseClient,
+  hasRawHost,
   ui,
   type ButtonProps,
   type CheckboxProps,
@@ -46,48 +47,77 @@ export interface RegisteredRenderEntry<T> {
   scrollPolicy?: ScrollPolicy;
 }
 
-const preSendListeners: PreSendListener[] = [];
-const preEditListeners: PreEditListener[] = [];
+interface PreSendEntry {
+  listener: PreSendListener;
+}
+
+interface PreEditEntry {
+  listener: PreEditListener;
+}
+
+const preSendListeners: PreSendEntry[] = [];
+const preEditListeners: PreEditEntry[] = [];
+const slotResetters: (() => void)[] = [];
 
 function slotRegistry(slotId: SlotId) {
   const entries = new Map<string, RegisteredRenderEntry<any>>();
+  slotResetters.push(() => entries.clear());
+
+  function removeEntry(id: string, expected?: RegisteredRenderEntry<any>) {
+    const prev = entries.get(id);
+    if (!prev) return;
+    if (expected && prev !== expected) return;
+    entries.delete(id);
+    if (prev.targetId !== undefined && hasRawHost()) {
+      createSunriseClient().slots.unmount(slotId, prev.targetId);
+    }
+  }
+
   return {
     add(
       id: string,
       render: (props: any) => VNode | null,
       opts?: { targetId?: Snowflake; intrinsicSize?: IntrinsicSize; scrollPolicy?: ScrollPolicy },
     ) {
-      entries.set(id, { id, render, ...opts });
-      if (opts?.targetId !== undefined) {
+      const entry: RegisteredRenderEntry<any> = { id, render, ...opts };
+      entries.set(id, entry);
+      if (opts?.targetId !== undefined && hasRawHost()) {
         const node = render({ id, targetId: opts.targetId });
         createSunriseClient().slots.mount(slotId, opts.targetId, node, {
           intrinsicSize: opts.intrinsicSize,
           scrollPolicy: opts.scrollPolicy,
         });
       }
+      let disposed = false;
       return () => {
-        entries.delete(id);
-        createSunriseClient().slots.unmount(slotId, opts?.targetId);
+        if (disposed) return;
+        disposed = true;
+        removeEntry(id, entry);
       };
     },
     remove(id: string) {
-      const prev = entries.get(id);
-      entries.delete(id);
-      createSunriseClient().slots.unmount(slotId, prev?.targetId);
+      removeEntry(id);
     },
     list() {
       return Array.from(entries.values());
     },
     renderAll(targetId: Snowflake, props: Record<string, any> = {}) {
       const results: VNode[] = [];
-      for (const entry of entries.values()) {
-        const node = entry.render({ ...props, targetId });
+      for (const entry of Array.from(entries.values())) {
+        let node: VNode | null;
+        try {
+          node = entry.render({ ...props, targetId });
+        } catch {
+          continue;
+        }
         if (node) {
           results.push(node);
-          createSunriseClient().slots.mount(slotId, targetId, node, {
-            intrinsicSize: entry.intrinsicSize,
-            scrollPolicy: entry.scrollPolicy,
-          });
+          if (hasRawHost()) {
+            createSunriseClient().slots.mount(slotId, targetId, node, {
+              intrinsicSize: entry.intrinsicSize,
+              scrollPolicy: entry.scrollPolicy,
+            });
+          }
         }
       }
       return results;
@@ -97,32 +127,54 @@ function slotRegistry(slotId: SlotId) {
 
 export const MessageEvents = {
   addPreSendListener(listener: PreSendListener) {
-    preSendListeners.push(listener);
-    return () => MessageEvents.removePreSendListener(listener);
+    const entry: PreSendEntry = { listener };
+    preSendListeners.push(entry);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const idx = preSendListeners.indexOf(entry);
+      if (idx >= 0) preSendListeners.splice(idx, 1);
+    };
   },
   removePreSendListener(listener: PreSendListener) {
-    const idx = preSendListeners.indexOf(listener);
+    const idx = preSendListeners.findIndex((entry) => entry.listener === listener);
     if (idx >= 0) preSendListeners.splice(idx, 1);
   },
   addPreEditListener(listener: PreEditListener) {
-    preEditListeners.push(listener);
-    return () => MessageEvents.removePreEditListener(listener);
+    const entry: PreEditEntry = { listener };
+    preEditListeners.push(entry);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const idx = preEditListeners.indexOf(entry);
+      if (idx >= 0) preEditListeners.splice(idx, 1);
+    };
   },
   removePreEditListener(listener: PreEditListener) {
-    const idx = preEditListeners.indexOf(listener);
+    const idx = preEditListeners.findIndex((entry) => entry.listener === listener);
     if (idx >= 0) preEditListeners.splice(idx, 1);
   },
   runPreSend(channelId: Snowflake, message: { content: string; [key: string]: any }): boolean {
-    for (const listener of preSendListeners) {
-      const res = listener(channelId, message);
-      if (res?.cancel) return false;
+    for (const entry of preSendListeners.slice()) {
+      try {
+        const res = entry.listener(channelId, message);
+        if (res?.cancel) return false;
+      } catch {
+        // Isolate throwing listener so remaining listeners still run.
+      }
     }
     return true;
   },
   runPreEdit(channelId: Snowflake, messageId: Snowflake, message: { content: string; [key: string]: any }): boolean {
-    for (const listener of preEditListeners) {
-      const res = listener(channelId, messageId, message);
-      if (res?.cancel) return false;
+    for (const entry of preEditListeners.slice()) {
+      try {
+        const res = entry.listener(channelId, messageId, message);
+        if (res?.cancel) return false;
+      } catch {
+        // Isolate throwing listener so remaining listeners still run.
+      }
     }
     return true;
   },
@@ -200,27 +252,51 @@ export const UserArea = {
 export const ServerList = slotRegistry("server_list.item");
 export const Badges = slotRegistry("profile.badge");
 
-const contextMenuHandlers = new Map<string, ((children: VNode[], data: any) => VNode[] | void)[]>();
+type ContextMenuPatch = (children: VNode[], data: any) => VNode[] | void;
+
+interface ContextMenuPatchEntry {
+  patch: ContextMenuPatch;
+}
+
+const contextMenuHandlers = new Map<string, ContextMenuPatchEntry[]>();
 
 export const ContextMenu = {
-  addContextMenuPatch(navId: string, patch: (children: VNode[], data: any) => VNode[] | void) {
+  addContextMenuPatch(navId: string, patch: ContextMenuPatch) {
     const list = contextMenuHandlers.get(navId) ?? [];
-    list.push(patch);
+    const entry: ContextMenuPatchEntry = { patch };
+    list.push(entry);
     contextMenuHandlers.set(navId, list);
-    return () => ContextMenu.removeContextMenuPatch(navId, patch);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const current = contextMenuHandlers.get(navId);
+      if (!current) return;
+      const idx = current.indexOf(entry);
+      if (idx >= 0) current.splice(idx, 1);
+      if (current.length === 0) contextMenuHandlers.delete(navId);
+    };
   },
-  removeContextMenuPatch(navId: string, patch: (children: VNode[], data: any) => VNode[] | void) {
+  removeContextMenuPatch(navId: string, patch: ContextMenuPatch) {
     const list = contextMenuHandlers.get(navId);
     if (!list) return;
-    const idx = list.indexOf(patch);
+    const idx = list.findIndex((entry) => entry.patch === patch);
     if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) contextMenuHandlers.delete(navId);
+  },
+  listNavIds(): string[] {
+    return Array.from(contextMenuHandlers.keys());
   },
   build(navId: string, base: VNode[] = [], data: any = {}): VNode[] {
-    const patches = contextMenuHandlers.get(navId) ?? [];
+    const patches = contextMenuHandlers.get(navId)?.slice() ?? [];
     let current = base.slice();
-    for (const patch of patches) {
-      const next = patch(current, data);
-      if (Array.isArray(next)) current = next;
+    for (const entry of patches) {
+      try {
+        const next = entry.patch(current, data);
+        if (Array.isArray(next)) current = next;
+      } catch {
+        // Isolate throwing patch so remaining patches still run.
+      }
     }
     return current;
   },
@@ -271,6 +347,24 @@ function mapOptionType(type: CommandOptionType | number): CommandOptionType {
   }
 }
 
+interface TrackedCommand {
+  pluginId?: string;
+  def: {
+    plugin_id?: string;
+    name: string;
+    description: string;
+    options: CommandOption[];
+  };
+  handler: (invocation: CommandInvocation, rawArgs: Record<string, any>) => CommandResult;
+}
+
+const registeredCommands = new Map<string, TrackedCommand>();
+
+function registerTrackedCommand(entry: TrackedCommand): void {
+  if (!hasRawHost()) return;
+  createSunriseClient(entry.pluginId).commands.register(entry.def, entry.handler);
+}
+
 export const Commands = {
   registerCommand(cmd: VencordCommand, pluginId?: string) {
     const options: CommandOption[] = (cmd.options ?? []).map((opt) => ({
@@ -283,30 +377,58 @@ export const Commands = {
         value: choice.value,
       })),
     }));
-    return createSunriseClient(pluginId).commands.register(
-      {
+    const entry: TrackedCommand = {
+      pluginId,
+      def: {
         plugin_id: pluginId,
         name: cmd.name,
         description: cmd.description,
         options,
       },
-      (invocation, rawArgs) => {
+      handler: (invocation, rawArgs) => {
         const argList = Object.entries(rawArgs).map(([name, value]) => ({ name, value }));
         const out = cmd.execute(argList, {
-          channelId: invocation.channel_id !== null ? String(invocation.channel_id) : null,
-          guildId: invocation.guild_id !== null ? String(invocation.guild_id) : null,
+          channelId: invocation.channel_id != null ? String(invocation.channel_id) : null,
+          guildId: invocation.guild_id != null ? String(invocation.guild_id) : null,
           invocation,
         });
         if (!out) return { ok: true, reply_text: null, send_content: null };
         if (typeof out === "string") return { ok: true, reply_text: out, send_content: null };
         return out;
       },
-    );
+    };
+    registerTrackedCommand(entry);
+    registeredCommands.set(cmd.name, entry);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      if (registeredCommands.get(cmd.name) !== entry) return;
+      registeredCommands.delete(cmd.name);
+      if (!hasRawHost()) return;
+      createSunriseClient(pluginId).commands.unregisterAll();
+      for (const other of registeredCommands.values()) {
+        registerTrackedCommand(other);
+      }
+    };
   },
   unregisterAll(pluginId?: string) {
-    createSunriseClient(pluginId).commands.unregisterAll();
+    registeredCommands.clear();
+    if (hasRawHost()) {
+      createSunriseClient(pluginId).commands.unregisterAll();
+    }
   },
 };
+
+export function resetCompatApiState(): void {
+  preSendListeners.length = 0;
+  preEditListeners.length = 0;
+  contextMenuHandlers.clear();
+  registeredCommands.clear();
+  for (const clearSlot of slotResetters) {
+    clearSlot();
+  }
+}
 
 export const Styles = {
   enableStyle(id: string, css: string, layer: StyleLayer = 1) {
