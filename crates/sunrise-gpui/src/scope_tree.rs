@@ -2,6 +2,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -1024,6 +1025,7 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
     children_ptr: *const u64,
     children_len: usize,
 ) -> u64 {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_taffy_node_style_detour",
         {
@@ -1034,6 +1036,7 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
         } else {
             key
         };
+        done.set(Some(node_id));
         if SEAM3_ACTIVE.load(Ordering::Relaxed) {
             if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
                 let children =
@@ -1052,7 +1055,7 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
         }
         node_id
     },
-        fallback => key,
+        fallback => done.get().unwrap_or(key)
     )
 }
 

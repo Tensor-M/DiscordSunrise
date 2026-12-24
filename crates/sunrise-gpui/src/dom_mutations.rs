@@ -2,6 +2,7 @@ use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -898,6 +899,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
     elem_id_opt: *const u8,
     ctx: *mut u8,
 ) -> u64 {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_div_layout_core_detour",
         {
@@ -970,6 +972,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                     std::ptr::null()
                 };
                 let out = unsafe { orig(window, elem_id_opt, ctx) };
+                done.set(Some(out));
                 if (div_ptr as usize) >= MIN_VALID_USER_PTR {
                     unsafe {
                         let inter_ptr = *(div_ptr.add(8) as *const *const u8);
@@ -980,7 +983,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
             }
             0
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
             if !orig_raw.is_null() {
                 let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
@@ -988,7 +991,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
             } else {
                 0
             }
-        },
+        })
     )
 }
 

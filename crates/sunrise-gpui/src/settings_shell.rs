@@ -1,5 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -902,6 +903,7 @@ pub unsafe extern "C" fn sunrise_us_nav_item_on_click_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_us_nav_item_on_click_detour",
         {
@@ -915,17 +917,18 @@ pub unsafe extern "C" fn sunrise_us_nav_item_on_click_detour(
                 let orig: FnUsNavItemOnClick = unsafe { std::mem::transmute(orig_raw) };
                 unsafe { orig(closure_data, window, app) };
             }
+            done.set(Some(()));
             if was_sunrise {
                 let _ = trigger_gpui_app_refresh_now(app);
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig_raw = ORIG_US_NAV_ITEM_ON_CLICK.load(Ordering::Acquire);
             if !orig_raw.is_null() {
                 let orig: FnUsNavItemOnClick = unsafe { std::mem::transmute(orig_raw) };
                 unsafe { orig(closure_data, window, app) };
             }
-        },
+        })
     )
 }
 

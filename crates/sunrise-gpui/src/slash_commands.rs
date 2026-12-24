@@ -600,7 +600,12 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         }
         plan
     },
-        fallback => plan,
+        fallback => {
+            if !plan.is_null() {
+                unsafe { (*plan).tag = PLAN_BLOCKED };
+            }
+            plan
+        },
     )
 }
 
@@ -1867,6 +1872,34 @@ pub(crate) mod tests {
         assert_eq!(sent(), ["<t:1700000000:R>"]);
         assert_eq!(message_box(), "");
         assert_eq!(plugins.ran.lock().len(), 1);
+    }
+
+    struct Crashing;
+    impl CommandHost for Crashing {
+        fn is_command(&self, _text: &str) -> bool {
+            panic!("the plugins crashed")
+        }
+        fn is_complete(&self, _text: &str) -> bool {
+            true
+        }
+        fn run(&self, _command: TypedCommand) {}
+        fn commands(&self) -> Vec<CommandDef> {
+            Vec::new()
+        }
+        fn wants_messages(&self) -> bool {
+            false
+        }
+        fn check_message(&self, _message: TypedCommand) {}
+    }
+
+    #[test]
+    fn a_command_is_not_sent_as_text_if_the_plugins_crash() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        register_command_host(Arc::new(Crashing));
+        type_in_box("/timestamp now");
+        press_enter();
+        assert_eq!(sent(), Vec::<String>::new());
     }
 
     #[test]

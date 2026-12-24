@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -235,6 +236,7 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     tag: *mut c_void,
     badges: *mut c_void,
 ) -> *mut c_void {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_profile_name_detour",
         {
@@ -245,6 +247,7 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
         let user = unsafe { user_of_profile(profile) };
         let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
         let node = unsafe { orig(profile, app, tag, badges) };
+        done.set(Some(node));
         if user != 0 && !node.is_null() {
             let mut known = PROFILE_NAMES.lock();
             known.rotate_right(1);
@@ -253,7 +256,7 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
         }
         node
     },
-        fallback => std::ptr::null_mut(),
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
     )
 }
 
@@ -954,6 +957,7 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_render_detour",
         {
@@ -964,11 +968,13 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
             unsafe {
                 let orig: FnNodeRender = std::mem::transmute(orig);
                 render_node(out, node, window, || {
-                    orig(out, node, flag, limits, path, scope, window, app)
+                    let result = orig(out, node, flag, limits, path, scope, window, app);
+                    done.set(Some(result));
+                    result
                 })
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_RENDER.load(Ordering::Acquire);
             if !orig.is_null() {
                 let orig: FnNodeRender = unsafe { std::mem::transmute(orig) };
@@ -976,7 +982,7 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
             } else {
                 out
             }
-        },
+        })
     )
 }
 
@@ -989,6 +995,7 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_render_plain_detour",
         {
@@ -999,11 +1006,13 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
             unsafe {
                 let orig: FnNodeRenderPlain = std::mem::transmute(orig);
                 render_node(out, node, window, || {
-                    orig(out, node, limits, path, scope, window, app)
+                    let result = orig(out, node, limits, path, scope, window, app);
+                    done.set(Some(result));
+                    result
                 })
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_RENDER_PLAIN.load(Ordering::Acquire);
             if !orig.is_null() {
                 let orig: FnNodeRenderPlain = unsafe { std::mem::transmute(orig) };
@@ -1011,7 +1020,7 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
             } else {
                 out
             }
-        },
+        })
     )
 }
 

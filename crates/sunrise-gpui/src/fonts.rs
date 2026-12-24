@@ -1,4 +1,5 @@
 use parking_lot::RwLock;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -350,6 +351,7 @@ pub unsafe extern "system" fn sunrise_dwrite_create_factory(
     iid: *const GUID,
     out_factory: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dwrite_create_factory",
         {
@@ -359,6 +361,7 @@ pub unsafe extern "system" fn sunrise_dwrite_create_factory(
         }
         let orig: FnDWriteCreateFactory = unsafe { std::mem::transmute(orig_raw) };
         let hr = unsafe { orig(factory_type, iid, out_factory) };
+        done.set(Some(hr));
         if hr.is_ok() && !out_factory.is_null() {
             let raw = unsafe { *out_factory };
             if !raw.is_null() {
@@ -373,6 +376,6 @@ pub unsafe extern "system" fn sunrise_dwrite_create_factory(
         }
         hr
     },
-        fallback => E_POINTER,
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }

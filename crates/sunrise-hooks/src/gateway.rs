@@ -217,30 +217,20 @@ unsafe extern "C" fn gateway_dispatch_single_detour(
     let mut phase = DispatchPhase::BeforeOrig;
     sunrise_abi::ffi_guard!(
         "gateway_dispatch_single_detour",
-        {
-            unsafe {
-                dispatch_single_inner(out_sret, state, lookup, json_ptr, json_len, &mut phase);
-            }
-            if read_phase(&phase) == DispatchPhase::BeforeOrig {
-                let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
-                if orig_addr != 0 {
-                    let orig: GwDispatchSingleFn = unsafe { std::mem::transmute(orig_addr) };
-                    return unsafe { orig(out_sret, state, lookup, json_ptr, json_len) };
-                }
-            }
-            out_sret
+        unsafe {
+            dispatch_single_inner(out_sret, state, lookup, json_ptr, json_len, &mut phase);
         },
-        fallback => {
-            if read_phase(&phase) == DispatchPhase::BeforeOrig {
-                let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
-                if orig_addr != 0 {
-                    let orig: GwDispatchSingleFn = unsafe { std::mem::transmute(orig_addr) };
-                    return unsafe { orig(out_sret, state, lookup, json_ptr, json_len) };
-                }
-            }
-            out_sret
+        fallback => ()
+    );
+
+    if read_phase(&phase) == DispatchPhase::BeforeOrig {
+        let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let orig: GwDispatchSingleFn = unsafe { std::mem::transmute(orig_addr) };
+            return unsafe { orig(out_sret, state, lookup, json_ptr, json_len) };
         }
-    )
+    }
+    out_sret
 }
 
 pub unsafe fn dispatch_single_with_fns(
@@ -650,30 +640,19 @@ unsafe extern "C" fn gw_thunk<const SLOT: usize>(
     let mut phase = DispatchPhase::BeforeOrig;
     sunrise_abi::ffi_guard!(
         "gw_thunk",
-        {
-            unsafe {
-                dispatch_thunk_slot(SLOT, out_ret, state, payload, events_vec, &mut phase);
-            }
-            if read_phase(&phase) == DispatchPhase::BeforeOrig {
-                let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
-                if orig_addr != 0 {
-                    let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
-                    return unsafe { orig(out_ret, state, payload, events_vec) };
-                }
-            }
-            out_ret
+        unsafe {
+            dispatch_thunk_slot(SLOT, out_ret, state, payload, events_vec, &mut phase);
         },
-        fallback => {
-            if read_phase(&phase) == DispatchPhase::BeforeOrig {
-                let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
-                if orig_addr != 0 {
-                    let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
-                    return unsafe { orig(out_ret, state, payload, events_vec) };
-                }
-            }
-            out_ret
+        fallback => ()
+    );
+    if read_phase(&phase) == DispatchPhase::BeforeOrig {
+        let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
+            return unsafe { orig(out_ret, state, payload, events_vec) };
         }
-    )
+    }
+    out_ret
 }
 
 macro_rules! define_gw_thunks {

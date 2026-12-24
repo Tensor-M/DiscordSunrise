@@ -1,4 +1,5 @@
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
@@ -263,6 +264,7 @@ pub unsafe extern "C" fn sunrise_apply_user_settings_detour(
     flag: usize,
     checks_version: usize,
 ) -> *mut c_void {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_apply_user_settings_detour",
         {
@@ -273,12 +275,13 @@ pub unsafe extern "C" fn sunrise_apply_user_settings_detour(
             let orig: FnApplyUserSettings = unsafe { std::mem::transmute(orig) };
             let returned =
                 unsafe { orig(data, kind, text, len, is_partial, events, flag, checks_version) };
+        done.set(Some(returned));
             if kind == PRELOADED_SETTINGS {
                 refresh_shows_activity();
             }
             returned
         },
-        fallback => std::ptr::null_mut(),
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
     )
 }
 

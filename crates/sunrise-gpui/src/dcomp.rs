@@ -1210,6 +1210,7 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device",
         {
@@ -1219,13 +1220,14 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device(
             }
             let orig: FnDCompCreateDevice = unsafe { std::mem::transmute(orig_raw) };
             let hr = unsafe { orig(dxgi_device, iid, out_device) };
+            done.set(Some(hr));
             if hr.is_ok() && !out_device.is_null() {
                 let dev = unsafe { *out_device };
                 unsafe { attach_dcomp_device_hooks(dev, iid) };
             }
             hr
         },
-        fallback => E_POINTER
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }
 
@@ -1234,6 +1236,7 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device2(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device2",
         {
@@ -1243,13 +1246,14 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device2(
             }
             let orig: FnDCompCreateDevice2 = unsafe { std::mem::transmute(orig_raw) };
             let hr = unsafe { orig(rendering_device, iid, out_device) };
+            done.set(Some(hr));
             if hr.is_ok() && !out_device.is_null() {
                 let dev = unsafe { *out_device };
                 unsafe { attach_dcomp_device_hooks(dev, iid) };
             }
             hr
         },
-        fallback => E_POINTER
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }
 
@@ -1258,6 +1262,7 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device3(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device3",
         {
@@ -1267,13 +1272,14 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device3(
             }
             let orig: FnDCompCreateDevice3 = unsafe { std::mem::transmute(orig_raw) };
             let hr = unsafe { orig(rendering_device, iid, out_device) };
+            done.set(Some(hr));
             if hr.is_ok() && !out_device.is_null() {
                 let dev = unsafe { *out_device };
                 unsafe { attach_dcomp_device_hooks(dev, iid) };
             }
             hr
         },
-        fallback => E_POINTER
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }
 
@@ -1316,6 +1322,7 @@ pub unsafe extern "system" fn sunrise_dcomp_create_target_for_hwnd(
     topmost: BOOL,
     out_target: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_target_for_hwnd",
         {
@@ -1327,12 +1334,13 @@ pub unsafe extern "system" fn sunrise_dcomp_create_target_for_hwnd(
             }
             let orig: FnCreateTargetForHwnd = unsafe { std::mem::transmute(orig_raw) };
             let hr = unsafe { orig(this, hwnd, topmost, out_target) };
+            done.set(Some(hr));
             if hr.is_ok() {
                 unsafe { hook_created_target(this, hwnd, out_target) };
             }
             hr
         },
-        fallback => E_POINTER
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }
 
@@ -1342,6 +1350,7 @@ pub unsafe extern "system" fn sunrise_dcomp_desktop_create_target_for_hwnd(
     topmost: BOOL,
     out_target: *mut *mut c_void,
 ) -> HRESULT {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_desktop_create_target_for_hwnd",
         {
@@ -1357,12 +1366,13 @@ pub unsafe extern "system" fn sunrise_dcomp_desktop_create_target_for_hwnd(
             }
             let orig: FnCreateTargetForHwnd = unsafe { std::mem::transmute(orig_raw) };
             let hr = unsafe { orig(this, hwnd, topmost, out_target) };
+            done.set(Some(hr));
             if hr.is_ok() {
                 unsafe { hook_created_target(this, hwnd, out_target) };
             }
             hr
         },
-        fallback => E_POINTER
+        fallback => done.get().unwrap_or(E_POINTER)
     )
 }
 
@@ -1420,7 +1430,9 @@ pub unsafe extern "system" fn sunrise_dcomp_target_set_root(
             final_hr
         },
         fallback => {
-            let orig_raw = ORIG_TARGET_SET_ROOT.load(Ordering::Acquire);
+            let orig_raw = unsafe {
+                lookup_vtable_orig(target_raw, set_root_vtable_map(), &ORIG_TARGET_SET_ROOT)
+            };
             if orig_raw.is_null() {
                 E_POINTER
             } else {
@@ -1453,7 +1465,9 @@ pub unsafe extern "system" fn sunrise_dcomp_device_commit(device_raw: *mut c_voi
         "sunrise_dcomp_device_commit",
         unsafe { run_commit_hook(device_raw, &ORIG_DEVICE_COMMIT) },
         fallback => {
-            let orig_raw = ORIG_DEVICE_COMMIT.load(Ordering::Acquire);
+            let orig_raw = unsafe {
+                lookup_vtable_orig(device_raw, commit_vtable_map(), &ORIG_DEVICE_COMMIT)
+            };
             if orig_raw.is_null() {
                 S_OK
             } else {
@@ -1469,7 +1483,9 @@ pub unsafe extern "system" fn sunrise_dcomp_device2_commit(device_raw: *mut c_vo
         "sunrise_dcomp_device2_commit",
         unsafe { run_commit_hook(device_raw, &ORIG_DEVICE2_COMMIT) },
         fallback => {
-            let orig_raw = ORIG_DEVICE2_COMMIT.load(Ordering::Acquire);
+            let orig_raw = unsafe {
+                lookup_vtable_orig(device_raw, commit_vtable_map(), &ORIG_DEVICE2_COMMIT)
+            };
             if orig_raw.is_null() {
                 S_OK
             } else {
@@ -1485,7 +1501,9 @@ pub unsafe extern "system" fn sunrise_dcomp_device3_commit(device_raw: *mut c_vo
         "sunrise_dcomp_device3_commit",
         unsafe { run_commit_hook(device_raw, &ORIG_DEVICE3_COMMIT) },
         fallback => {
-            let orig_raw = ORIG_DEVICE3_COMMIT.load(Ordering::Acquire);
+            let orig_raw = unsafe {
+                lookup_vtable_orig(device_raw, commit_vtable_map(), &ORIG_DEVICE3_COMMIT)
+            };
             if orig_raw.is_null() {
                 S_OK
             } else {
@@ -1503,7 +1521,9 @@ pub unsafe extern "system" fn sunrise_dcomp_desktop_device_commit(
         "sunrise_dcomp_desktop_device_commit",
         unsafe { run_commit_hook(device_raw, &ORIG_DESKTOP_DEVICE_COMMIT) },
         fallback => {
-            let orig_raw = ORIG_DESKTOP_DEVICE_COMMIT.load(Ordering::Acquire);
+            let orig_raw = unsafe {
+                lookup_vtable_orig(device_raw, commit_vtable_map(), &ORIG_DESKTOP_DEVICE_COMMIT)
+            };
             if orig_raw.is_null() {
                 S_OK
             } else {
@@ -1618,6 +1638,7 @@ pub unsafe extern "system" fn sunrise_dxgi_create_swapchain_for_composition(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicU32;
     use windows::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
         VirtualAlloc, VirtualFree, VirtualQuery,
@@ -1744,5 +1765,42 @@ mod tests {
         unsafe {
             let _ = VirtualFree(page, 0, MEM_RELEASE);
         }
+    }
+
+    static FIRST: AtomicU32 = AtomicU32::new(0);
+    static SECOND: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn first_commit(_device: *mut c_void) -> HRESULT {
+        FIRST.fetch_add(1, Ordering::Relaxed);
+        S_OK
+    }
+
+    unsafe extern "system" fn second_commit(_device: *mut c_void) -> HRESULT {
+        SECOND.fetch_add(1, Ordering::Relaxed);
+        S_OK
+    }
+
+    #[test]
+    fn a_failed_frame_is_committed_by_the_device_it_belongs_to() {
+        let mut vtables = [[first_commit as *mut c_void; 4], [second_commit as *mut c_void; 4]];
+        let mut devices = [vtables[0].as_mut_ptr(), vtables[1].as_mut_ptr()];
+        let [first, second] = devices.each_mut().map(|device| (&raw mut *device).cast::<c_void>());
+        for device in [first, second] {
+            assert!(unsafe {
+                patch_com_vtable_slot_dedup(
+                    device,
+                    DCOMP_DEVICE_COMMIT_SLOT,
+                    sunrise_dcomp_device_commit as *mut c_void,
+                    &ORIG_DEVICE_COMMIT,
+                    commit_vtable_map(),
+                    is_our_commit_thunk,
+                )
+            });
+        }
+        register_commit_callback(|| panic!("Sunrise could not draw"));
+        assert!(unsafe { sunrise_dcomp_device_commit(second) }.is_ok());
+        *COMMIT_CALLBACK.lock() = None;
+        let calls = [&FIRST, &SECOND].map(|count| count.load(Ordering::Relaxed));
+        assert_eq!(calls, [0, 1]);
     }
 }

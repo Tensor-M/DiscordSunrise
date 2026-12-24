@@ -1,4 +1,5 @@
 use parking_lot::RwLock;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -1283,6 +1284,7 @@ pub fn latest_gpui_app_ptr() -> *mut c_void {
 }
 
 pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_mana_cx_theme_detour",
         {
@@ -1295,12 +1297,13 @@ pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
         }
         let orig: FnManaCxTheme = unsafe { std::mem::transmute(orig_raw) };
         let res = unsafe { orig(cx) };
+        done.set(Some(res));
         if !res.is_null() {
             unsafe { crate::native_settings::record_wrapped_cx_theme(res) };
         }
         res
     },
-        fallback => std::ptr::null_mut(),
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
     )
 }
 

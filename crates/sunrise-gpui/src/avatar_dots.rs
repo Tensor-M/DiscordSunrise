@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -540,6 +541,7 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_gpui_avatar_detour",
         {
@@ -557,11 +559,12 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
             unsafe {
                 described.hide_dot();
                 let result = orig(out, avatar, window, app);
+                done.set(Some(result));
                 out.write(put_on(out.read(), cover));
                 result
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_GPUI.load(Ordering::Acquire);
             if orig.is_null() {
                 out as *mut c_void
@@ -569,7 +572,7 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
                 let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
                 unsafe { orig(out, avatar, window, app) }
             }
-        }
+        })
     )
 }
 
@@ -579,6 +582,7 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_native_avatar_detour",
         {
@@ -598,6 +602,7 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
             unsafe {
                 let before = described.hide_dot();
                 let result = orig(out, component, window, app);
+                done.set(Some(result));
                 described.restore_dot(before);
                 if (out as *const usize).read() == 0 {
                     with_styles(|host, _| host.release_any_element(cover));
@@ -607,7 +612,7 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
                 result
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_NATIVE.load(Ordering::Acquire);
             if orig.is_null() {
                 if !out.is_null() {
@@ -618,7 +623,7 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
                 let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
                 unsafe { orig(out, component, window, app) }
             }
-        }
+        })
     )
 }
 
@@ -627,6 +632,7 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
     colors: *mut u8,
     rest: usize,
 ) -> *mut c_void {
+    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_avatar_detour",
         {
@@ -649,12 +655,13 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
                 let before: u32 = read_at(colors_at, AVATAR_COLORS_DOT);
                 write_at(colors_at, AVATAR_COLORS_DOT, 0_u32);
                 let node = orig(avatar, colors, rest);
+                done.set(Some(node));
                 write_at(colors_at, AVATAR_COLORS_DOT, before);
                 add_to_node(node, cover.id);
                 node
             }
         },
-        fallback => {
+        fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_NODE.load(Ordering::Acquire);
             if orig.is_null() {
                 std::ptr::null_mut()
@@ -662,7 +669,7 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
                 let orig: FnNodeAvatar = unsafe { std::mem::transmute(orig) };
                 unsafe { orig(avatar, colors, rest) }
             }
-        }
+        })
     )
 }
 
