@@ -138,7 +138,13 @@ impl RestAllowlist {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let lower = path_part.to_ascii_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") || lower.contains("%2f") {
+        if lower.contains("..")
+            || lower.contains("%2e%2e")
+            || lower.contains(".%2e")
+            || lower.contains("%2e.")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let api_version = Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex");

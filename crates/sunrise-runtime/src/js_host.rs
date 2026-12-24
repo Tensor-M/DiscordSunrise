@@ -933,6 +933,33 @@ export const jsxDEV = jsx;
         }
     }
 
+    fn apply_rest_request_mutation(
+        &self,
+        plugin_id: &str,
+        original: &RestRequest,
+        current: &mut RestRequest,
+        next: RestRequest,
+    ) {
+        if next.method != original.method || next.path != original.path {
+            self.bridge.log_plugin(
+                plugin_id,
+                "warn",
+                &format!(
+                    "rest request hook attempted to change method/path from {} {} to {} {}; mutation rejected",
+                    original.method.as_str(),
+                    original.path,
+                    next.method.as_str(),
+                    next.path,
+                ),
+            );
+            return;
+        }
+        let mut sanitized = next.scrubbed();
+        sanitized.method = original.method;
+        sanitized.path = original.path.clone();
+        *current = sanitized;
+    }
+
     pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
             let plugins = self.plugins.lock();
@@ -966,7 +993,7 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        current = next.scrubbed();
+                        self.apply_rest_request_mutation(&plugin_id, req, &mut current, next);
                     }
                 }
             }
@@ -988,7 +1015,7 @@ export const jsxDEV = jsx;
                     return Ok(None);
                 }
                 if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                    current = next.scrubbed();
+                    self.apply_rest_request_mutation(&plugin_id, req, &mut current, next);
                 }
             }
         }

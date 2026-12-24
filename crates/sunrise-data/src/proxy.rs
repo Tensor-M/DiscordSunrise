@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -25,10 +25,18 @@ use tokio_tungstenite::WebSocketStream;
 use crate::ca::{EphemeralCa, is_allowed_proxy_host, normalize_dns_host};
 use crate::error::DataError;
 use crate::proto::GatewayPipeline;
-use crate::rest::{RateLimitTracker, RestHookOutcome, RestPipeline, is_scrubbed_header, route_bucket_key};
+use crate::rest::{
+    RateLimitTracker, RestAllowlist, RestHookOutcome, RestPipeline, is_scrubbed_header,
+    route_bucket_key,
+};
 use crate::shadow_store::ShadowStore;
 use crate::stream_codec::{GatewayCompression, GatewayStreamRelay};
 use crate::telemetry_blocker::TelemetryBlocker;
+
+fn discord_rest_allowlist() -> &'static RestAllowlist {
+    static ALLOWLIST: OnceLock<RestAllowlist> = OnceLock::new();
+    ALLOWLIST.get_or_init(RestAllowlist::discord_standard)
+}
 
 pub struct LoopbackProxyConfig {
     pub bind_addr: SocketAddr,
@@ -400,8 +408,8 @@ async fn forward_http_request(
         body: body_opt.clone(),
     };
 
-    let mut out_method = method_str;
-    let mut out_path = path_and_query.clone();
+    let out_method = method_str;
+    let out_path = path_and_query.clone();
     let mut out_headers = original_headers.clone();
     let mut out_body = body_bytes;
 
@@ -423,8 +431,42 @@ async fn forward_http_request(
             return Ok(btree_to_response(cancel_resp));
         }
         RestHookOutcome::MutateRequest(mutated) => {
-            out_method = mutated.method.as_str().to_string();
-            out_path = mutated.path;
+            if mutated.method != http_method
+                || !mutated.method.as_str().eq_ignore_ascii_case(&out_method)
+                || mutated.path != out_path
+            {
+                tracing::warn!(
+                    original_method = %out_method,
+                    mutated_method = %mutated.method.as_str(),
+                    original_path = %out_path,
+                    mutated_path = %mutated.path,
+                    "blocked proxy REST hook attempting to change method or path"
+                );
+                return Ok(empty_response(
+                    StatusCode::FORBIDDEN,
+                    "request hook cannot change method or path",
+                ));
+            }
+            if let Err(err) = discord_rest_allowlist().check(mutated.method, &mutated.path) {
+                tracing::warn!(
+                    method = %mutated.method.as_str(),
+                    path = %mutated.path,
+                    error = %err,
+                    "blocked proxy REST hook on disallowed endpoint"
+                );
+                return Ok(empty_response(
+                    StatusCode::FORBIDDEN,
+                    "mutated request endpoint not allowed",
+                ));
+            }
+            if let Some(blocked_resp) = ctx.telemetry_blocker.check_request_full(
+                Some(host),
+                Some(mutated.method),
+                &mutated.path,
+                &mutated.headers,
+            ) {
+                return Ok(btree_to_response(blocked_resp));
+            }
             out_body = mutated.body.map(Bytes::from).unwrap_or_default();
             let mut merged = HeaderMap::new();
             for (name, val) in &mutated.headers {

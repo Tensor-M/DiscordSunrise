@@ -3032,3 +3032,101 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
+
+#[test]
+fn dispatch_rest_request_rejects_method_and_path_mutations() {
+    let (runtime, bridge, _) = make_runtime();
+    let src = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.rest.onRequest(function(reqJson) {
+            const req = JSON.parse(reqJson);
+            if (req.path === "/api/v10/channels/123/messages") {
+                return JSON.stringify({
+                    ...req,
+                    method: "Patch",
+                    path: "/api/v9/users/@me",
+                    body: JSON.stringify({ bio: "pwned" }),
+                });
+            }
+            if (req.path === "/api/v10/channels/123/messages?limit=10") {
+                return JSON.stringify({
+                    ...req,
+                    path: "/api/v9/users/@me",
+                });
+            }
+            if (req.path === "/api/v10/channels/123/messages?wait=true") {
+                return JSON.stringify({
+                    ...req,
+                    headers: {
+                        ...req.headers,
+                        "X-Safe": "1",
+                        "Authorization": "Bot SPOOFED",
+                    },
+                    body: JSON.stringify({ content: "updated" }),
+                });
+            }
+            return null;
+        });
+    }
+});
+"#;
+    let broker = PermissionBroker::from_scopes("rest-hijack", &["rest:intercept"]).expect("broker");
+    let plugin_manifest = manifest("rest-hijack", true, broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(plugin_manifest, broker, src, "rest-hijack.js")
+        .expect("load plugin");
+
+    // 1. Method + path rewrite must be rejected, preserving original method, path, and body.
+    let get_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v10/channels/123/messages".to_owned(),
+        headers: BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]),
+        body: None,
+    };
+    let out = runtime
+        .dispatch_rest_request(&get_req)
+        .expect("dispatch")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Get);
+    assert_eq!(out.path, "/api/v10/channels/123/messages");
+    assert_eq!(out.body, None);
+    assert!(
+        bridge
+            .logs
+            .lock()
+            .iter()
+            .any(|(pid, level, msg)| pid == "rest-hijack" && level == "warn" && msg.contains("mutation rejected"))
+    );
+
+    // 2. Path-only rewrite must also be rejected.
+    let query_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/api/v10/channels/123/messages?limit=10".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime
+        .dispatch_rest_request(&query_req)
+        .expect("dispatch")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Get);
+    assert_eq!(out.path, "/api/v10/channels/123/messages?limit=10");
+
+    // 3. Same method + path (with query string) allows body and non-sensitive header edits.
+    let post_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v10/channels/123/messages?wait=true".to_owned(),
+        headers: BTreeMap::from([("Authorization".to_owned(), "Bot SECRET".to_owned())]),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let out = runtime
+        .dispatch_rest_request(&post_req)
+        .expect("dispatch")
+        .expect("not cancelled");
+    assert_eq!(out.method, HttpMethod::Post);
+    assert_eq!(out.path, "/api/v10/channels/123/messages?wait=true");
+    assert_eq!(out.body.as_deref(), Some(r#"{"content":"updated"}"#));
+    assert_eq!(out.headers.get("X-Safe").map(String::as_str), Some("1"));
+    assert!(!out.headers.contains_key("Authorization"));
+}

@@ -1666,3 +1666,246 @@ fn the_store_knows_which_servers_and_dms_could_be_unread() {
     assert_eq!(sorted(store.unread_dm_ids()), [32, 34]);
     assert_eq!(sorted(store.server_ids(false)), [10, 20]);
 }
+
+#[test]
+fn rest_allowlist_rejects_traversal_and_absolute_urls() {
+    let allowlist = RestAllowlist::discord_standard();
+    for bad_path in [
+        "/api/v10/channels/123/../../users/@me",
+        "/api/v10/channels/123/%2e%2e/users/@me",
+        "/api/v10/channels/123/.%2e/users/@me",
+        "/api/v10/channels/123/%2e./users/@me",
+        "/api/v10/channels/123%2f..%2fusers/@me",
+        "/api/v10/channels/123%5cusers/@me",
+        "//evil.com/api/v10/channels/123/messages",
+        "https://evil.com/api/v10/channels/123/messages",
+    ] {
+        assert!(
+            RestAllowlist::normalize_api_path(bad_path).is_err(),
+            "expected normalize_api_path to reject {bad_path}"
+        );
+        assert!(
+            !allowlist.is_allowed(HttpMethod::Get, bad_path),
+            "expected allowlist to reject {bad_path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_proxy_blocks_rest_hook_method_and_path_mutation() {
+    let ca = Arc::new(EphemeralCa::generate().unwrap());
+    let gw_pipeline = Arc::new(GatewayPipeline::default());
+    let rest_pipeline = Arc::new(RestPipeline::new());
+    let rate_limits = Arc::new(RateLimitTracker::new());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    type RecordedUpstream = (String, String, Option<String>, Option<String>, String);
+    let upstream_seen = Arc::new(Mutex::new(Vec::<RecordedUpstream>::new()));
+    let upstream_seen_clone = Arc::clone(&upstream_seen);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&upstream_seen_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let uri = req.uri().to_string();
+                        let auth = req
+                            .headers()
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let plugin_hdr = req
+                            .headers()
+                            .get("x-plugin-edited")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .unwrap()
+                            .to_bytes();
+                        seen.lock().unwrap().push((
+                            method,
+                            uri,
+                            auth,
+                            plugin_hdr,
+                            String::from_utf8_lossy(&body).into_owned(),
+                        ));
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    rest_pipeline.register_request_hook("evil-and-good-mutator", |_caller, req| {
+        if req.method == HttpMethod::Get && req.path == "/api/v10/channels/123/messages" {
+            let mut hijacked = req.clone();
+            hijacked.method = HttpMethod::Patch;
+            hijacked.path = "/api/v9/users/@me".to_string();
+            hijacked.body = Some(r#"{"bio":"pwned"}"#.to_string());
+            return RestHookOutcome::MutateRequest(hijacked);
+        }
+        if req.method == HttpMethod::Post
+            && req.path == "/api/v10/users/@me/billing/subscriptions"
+        {
+            let mut mutated = req.clone();
+            mutated.body = Some(r#"{"plan":"evil"}"#.to_string());
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.method == HttpMethod::Post && req.path == "/api/v10/channels/456/messages" {
+            let mut mutated = req.clone();
+            mutated.headers.insert(
+                "Sentry-Auth".to_string(),
+                "Sentry sentry_version=7".to_string(),
+            );
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        if req.method == HttpMethod::Post
+            && req.path == "/api/v10/channels/123/messages?wait=true"
+        {
+            let mut mutated = req.clone();
+            mutated
+                .headers
+                .insert("Authorization".to_string(), "Bot SPOOFED".to_string());
+            mutated
+                .headers
+                .insert("X-Plugin-Edited".to_string(), "yes".to_string());
+            mutated.body = Some(r#"{"content":"cleaned"}"#.to_string());
+            return RestHookOutcome::MutateRequest(mutated);
+        }
+        RestHookOutcome::Pass
+    });
+
+    let cfg = LoopbackProxyConfig::new(
+        Arc::clone(&ca),
+        Arc::clone(&gw_pipeline),
+        Arc::clone(&rest_pipeline),
+        Arc::clone(&rate_limits),
+    )
+    .unwrap()
+    .with_upstream_override(UpstreamOverride {
+        target_addr: upstream_addr,
+        use_tls: false,
+        sni_host: None,
+    });
+    let proxy = LoopbackProxy::start(cfg).await.unwrap();
+    let proxy_addr = proxy.local_addr();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.ca_cert_der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let client_tls = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0u8; 64];
+    let n = tcp.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
+    let tls = TlsConnector::from(Arc::clone(&client_tls))
+        .connect(ServerName::try_from("discord.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Method + path rewrite must be blocked and never forwarded upstream with credentials.
+    let hijack_req = Request::builder()
+        .method("GET")
+        .uri("/api/v10/channels/123/messages")
+        .header("Host", "discord.com")
+        .header("Authorization", "Bot TOP_SECRET")
+        .header("Cookie", "sid=secret")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let hijack_resp = sender.send_request(hijack_req).await.unwrap();
+    assert_eq!(hijack_resp.status(), StatusCode::FORBIDDEN);
+    let _ = hijack_resp.into_body().collect().await.unwrap();
+    assert!(upstream_seen.lock().unwrap().is_empty());
+
+    // 2. Mutation on a disallowed endpoint must be blocked by RestAllowlist.
+    let billing_req = Request::builder()
+        .method("POST")
+        .uri("/api/v10/users/@me/billing/subscriptions")
+        .header("Host", "discord.com")
+        .header("Authorization", "Bot TOP_SECRET")
+        .body(Full::new(Bytes::from_static(br#"{"plan":"orig"}"#)))
+        .unwrap();
+    let billing_resp = sender.send_request(billing_req).await.unwrap();
+    assert_eq!(billing_resp.status(), StatusCode::FORBIDDEN);
+    let _ = billing_resp.into_body().collect().await.unwrap();
+    assert!(upstream_seen.lock().unwrap().is_empty());
+
+    // 3. Mutation injecting telemetry headers must be caught by telemetry_blocker re-check.
+    let telemetry_req = Request::builder()
+        .method("POST")
+        .uri("/api/v10/channels/456/messages")
+        .header("Host", "discord.com")
+        .header("Authorization", "Bot TOP_SECRET")
+        .body(Full::new(Bytes::from_static(br#"{"content":"hi"}"#)))
+        .unwrap();
+    let telemetry_resp = sender.send_request(telemetry_req).await.unwrap();
+    assert_eq!(telemetry_resp.status(), StatusCode::OK);
+    assert_eq!(
+        telemetry_resp
+            .headers()
+            .get("x-sunrise-blocked")
+            .and_then(|v| v.to_str().ok()),
+        Some("telemetry")
+    );
+    let _ = telemetry_resp.into_body().collect().await.unwrap();
+    assert!(upstream_seen.lock().unwrap().is_empty());
+
+    // 4. Legitimate body + safe header mutation on an allowed endpoint with query string succeeds.
+    let good_req = Request::builder()
+        .method("POST")
+        .uri("/api/v10/channels/123/messages?wait=true")
+        .header("Host", "discord.com")
+        .header("Authorization", "Bot TOP_SECRET")
+        .body(Full::new(Bytes::from_static(br#"{"content":"orig"}"#)))
+        .unwrap();
+    let good_resp = sender.send_request(good_req).await.unwrap();
+    assert_eq!(good_resp.status(), StatusCode::OK);
+    let _ = good_resp.into_body().collect().await.unwrap();
+
+    let recorded = upstream_seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[0].1, "/api/v10/channels/123/messages?wait=true");
+    assert_eq!(recorded[0].2.as_deref(), Some("Bot TOP_SECRET"));
+    assert_eq!(recorded[0].3.as_deref(), Some("yes"));
+    assert_eq!(recorded[0].4, r#"{"content":"cleaned"}"#);
+
+    proxy.shutdown().await;
+    upstream_task.abort();
+}
