@@ -2760,3 +2760,182 @@ fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
     session.sync_plugin_settings_from_js("keyed");
     assert_eq!(in_plugin(&session), "made-up-key-1234");
 }
+
+#[test]
+fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Instant;
+    use sunrise_gpui::chatbar::ChatbarButtonSpec;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Multi-WASM and multi-theme directory loads each trigger a single snapshot sync.
+    let wasm_dir = tmp.path().join("wasm_batch");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    for id in ["echo-a", "echo-b", "echo-c"] {
+        let bytes = build_echo_plugin(|wat| {
+            wat.replace("\"echo\"", &format!("\"{id}\""))
+                .replace("\"Echo\"", &format!("\"{id}\""))
+        });
+        std::fs::write(wasm_dir.join(format!("{id}.wasm")), bytes).unwrap();
+    }
+
+    let themes_dir = tmp.path().join("themes_batch");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    for idx in 0..4 {
+        std::fs::write(
+            themes_dir.join(format!("theme-{idx}.sunrise.css")),
+            format!(":root {{ --sunrise-test-{idx}: #112233; }}\n"),
+        )
+        .unwrap();
+    }
+
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let before_wasm = session.snapshot_sync_count();
+    let t0 = Instant::now();
+    let loaded_wasm = session.load_wasm_plugins_from_dir(&wasm_dir).expect("load wasm dir");
+    let wasm_elapsed = t0.elapsed();
+    assert_eq!(loaded_wasm.len(), 3);
+    assert_eq!(
+        session.snapshot_sync_count() - before_wasm,
+        1,
+        "load_wasm_plugins_from_dir must batch snapshot sync to 1 rebuild"
+    );
+
+    let before_themes = session.snapshot_sync_count();
+    let t1 = Instant::now();
+    let loaded_themes = session
+        .load_themes_from_dir(&themes_dir, false)
+        .expect("load themes dir");
+    let themes_elapsed = t1.elapsed();
+    assert_eq!(loaded_themes.len(), 4);
+    assert_eq!(
+        session.snapshot_sync_count() - before_themes,
+        1,
+        "load_themes_from_dir must batch snapshot sync to 1 rebuild"
+    );
+
+    // Single-file loaders still sync immediately.
+    let before_single_theme = session.snapshot_sync_count();
+    session
+        .load_theme_file(&themes_dir.join("theme-0.sunrise.css"), true)
+        .expect("load single theme");
+    assert_eq!(session.snapshot_sync_count() - before_single_theme, 1);
+
+    let before_single_wasm = session.snapshot_sync_count();
+    session
+        .load_wasm_plugin(&["ui:slots", "commands"], &wasm_dir.join("echo-a.wasm"))
+        .expect("load single wasm");
+    assert_eq!(session.snapshot_sync_count() - before_single_wasm, 1);
+
+    // 2. Repeated handle_plugin_click skips snapshot rebuilds when settings do not change,
+    //    and rebuilds once when a click mutates plugin settings.
+    let click_plugin_source = r#"
+        const store = { toggled: false };
+        globalThis.__sunrise_register({
+            settings: {
+                def: { toggled: { type: 0, default: false } },
+                store,
+            },
+            start() {},
+            onUiEvent(handlerId) {
+                if (handlerId === 9002) {
+                    store.toggled = !store.toggled;
+                }
+            },
+        });
+    "#;
+    let manifest = sunrise_abi::PluginManifest {
+        id: "click-bench".to_owned(),
+        name: "ClickBench".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Click benchmark plugin".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "click-bench.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::empty(),
+        subscribed_events: Vec::new(),
+    };
+    let broker = sunrise_runtime::PermissionBroker::from_scopes("click-bench", &[]).unwrap();
+    session
+        .runtime()
+        .load_js_plugin_with_broker(manifest.clone(), broker, click_plugin_source, "click-bench.js")
+        .expect("load click-bench");
+    {
+        let (defs, vals) = session.sync_plugin_settings_from_js("click-bench");
+        let mut drawer = session.bridge().gpui().drawer.lock();
+        drawer.plugins.push(sunrise_gpui::drawer::DrawerPluginEntry {
+            manifest,
+            enabled: true,
+            settings_defs: defs,
+            settings_values: vals,
+        });
+    }
+    session
+        .bridge()
+        .gpui()
+        .chatbar
+        .upsert_button(ChatbarButtonSpec::custom_svg(
+            "click-bench-noop",
+            "click-bench",
+            "Noop",
+            "",
+            None,
+            false,
+            Some(9001),
+        ));
+    session
+        .bridge()
+        .gpui()
+        .chatbar
+        .upsert_button(ChatbarButtonSpec::custom_svg(
+            "click-bench-toggle",
+            "click-bench",
+            "Toggle",
+            "",
+            None,
+            false,
+            Some(9002),
+        ));
+    session.sync_native_settings_snapshot();
+
+    let before_noop_clicks = session.snapshot_sync_count();
+    let t2 = Instant::now();
+    for _ in 0..50 {
+        session.handle_plugin_click(9001);
+    }
+    let noop_clicks_elapsed = t2.elapsed();
+    assert_eq!(
+        session.snapshot_sync_count() - before_noop_clicks,
+        0,
+        "unchanged handle_plugin_click must skip snapshot rebuilds"
+    );
+
+    let before_mutating_click = session.snapshot_sync_count();
+    session.handle_plugin_click(9002);
+    assert_eq!(
+        session.snapshot_sync_count() - before_mutating_click,
+        1,
+        "mutating handle_plugin_click must rebuild snapshot once"
+    );
+    assert_eq!(
+        session.bridge().get_plugin_settings("click-bench").get("toggled"),
+        Some(&json!(true))
+    );
+    {
+        let drawer = session.bridge().gpui().drawer.lock();
+        let entry = drawer
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "click-bench")
+            .expect("click-bench in drawer");
+        assert_eq!(entry.settings_values.get("toggled"), Some(&json!(true)));
+    }
+
+    eprintln!(
+        "batch_boot_and_clicks metrics: wasm_dir(3)={wasm_elapsed:?}, themes_dir(4)={themes_elapsed:?}, 50_noop_clicks={noop_clicks_elapsed:?}"
+    );
+}
+

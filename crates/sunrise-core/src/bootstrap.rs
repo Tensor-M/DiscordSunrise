@@ -558,7 +558,7 @@ fn boot_plugins_and_themes_background(
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
-        .cached_index()
+        .cached_index_arc()
         .map_or(0, |index| index.plugins.len());
 
     tracing::info!(
