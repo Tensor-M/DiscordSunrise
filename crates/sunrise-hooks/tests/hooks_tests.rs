@@ -1516,3 +1516,181 @@ fn only_signed_newer_updates_are_used() {
     assert!(!is_newer("0.1.0", "0.1.0"));
     assert!(!is_newer("newest", "0.1.0"));
 }
+
+static VEH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[repr(C, align(8))]
+struct AlignedBootStateBuf([u8; BOOT_STATE_SIZE]);
+
+#[test]
+fn veh_stack_pointer_validation_and_overflow_skip() {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree,
+    };
+
+    let _lock = VEH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let expected_ret: u64 = 0x7FF7_1000_BEEF;
+    let valid_rsp = (&expected_ret as *const u64) as u64;
+    assert!(is_readable_stack_ptr(valid_rsp));
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, valid_rsp) },
+        expected_ret
+    );
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_STACK_OVERFLOW, valid_rsp) },
+        0
+    );
+
+    assert!(!is_readable_stack_ptr(0));
+    assert_eq!(unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, 0) }, 0);
+    assert!(!is_readable_stack_ptr(valid_rsp + 1));
+    assert!(!is_readable_stack_ptr(valid_rsp + 4));
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, valid_rsp + 1) },
+        0
+    );
+
+    let noaccess = unsafe { VirtualAlloc(None, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!noaccess.is_null());
+    assert!(!is_readable_stack_ptr(noaccess as u64));
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, noaccess as u64) },
+        0
+    );
+
+    let guard_page = unsafe {
+        VirtualAlloc(
+            None,
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE | PAGE_GUARD,
+        )
+    };
+    assert!(!guard_page.is_null());
+    assert!(!is_readable_stack_ptr(guard_page as u64));
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, guard_page as u64) },
+        0
+    );
+
+    let reserved = unsafe { VirtualAlloc(None, 4096, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!reserved.is_null());
+    assert!(!is_readable_stack_ptr(reserved as u64));
+    assert_eq!(
+        unsafe { try_read_stack_return_addr(STATUS_ACCESS_VIOLATION, reserved as u64) },
+        0
+    );
+
+    reset_prologue_registry();
+    let state = BootState::new(9002, 42);
+    let mut aligned = AlignedBootStateBuf(state.to_bytes());
+    configure_veh_context(
+        aligned.0.as_mut_ptr(),
+        0x7FF7_1000_0000,
+        0x0020_0000,
+        0x14000_0000,
+        false,
+    );
+
+    // On STATUS_STACK_OVERFLOW or unreadable RSP, RIP-based attribution still succeeds.
+    assert!(unsafe {
+        dispatch_veh_fault(STATUS_STACK_OVERFLOW, 0x7FF7_1000_1234, noaccess as u64)
+    });
+    let parsed = BootState::from_bytes(&aligned.0).expect("parse boot state");
+    assert_eq!(parsed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(parsed.fault_code, STATUS_STACK_OVERFLOW);
+    assert_eq!(parsed.fault_rip, 0x7FF7_1000_1234);
+
+    unsafe {
+        let _ = VirtualFree(noaccess, 0, MEM_RELEASE);
+        let _ = VirtualFree(guard_page, 0, MEM_RELEASE);
+        let _ = VirtualFree(reserved, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn veh_reentrancy_guard_suppresses_nested_faults() {
+    let _lock = VEH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_prologue_registry();
+
+    let state = BootState::new(9003, 99);
+    let mut aligned = AlignedBootStateBuf(state.to_bytes());
+    let core_rip = 0x7FF7_1000_2222u64;
+    let dummy_ret = 0u64;
+    let rsp = (&dummy_ret as *const u64) as u64;
+
+    configure_veh_context(
+        aligned.0.as_mut_ptr(),
+        0x7FF7_1000_0000,
+        0x0020_0000,
+        0x14000_0000,
+        false,
+    );
+
+    let active_guard = enter_veh_reentrancy_guard().expect("first reentrancy acquisition");
+    assert!(enter_veh_reentrancy_guard().is_none());
+    assert!(!unsafe { dispatch_veh_fault(STATUS_ACCESS_VIOLATION, core_rip, rsp) });
+    let still_clean = BootState::from_bytes(&aligned.0).expect("parse unmutated boot state");
+    assert_ne!(still_clean.boot_phase(), BootPhase::Crashed);
+    assert_eq!(still_clean.fault_code, 0);
+
+    drop(active_guard);
+
+    assert!(unsafe { dispatch_veh_fault(STATUS_ACCESS_VIOLATION, core_rip, rsp) });
+    let crashed = BootState::from_bytes(&aligned.0).expect("parse crashed boot state");
+    assert_eq!(crashed.boot_phase(), BootPhase::Crashed);
+    assert_eq!(crashed.fault_code, STATUS_ACCESS_VIOLATION);
+    assert_eq!(crashed.fault_rip, core_rip);
+
+    // Reentrancy flag must be cleared before returning.
+    assert!(enter_veh_reentrancy_guard().is_some());
+}
+
+#[test]
+fn veh_misaligned_boot_state_pointer_rejected() {
+    let _lock = VEH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_prologue_registry();
+
+    #[repr(C, align(8))]
+    struct PaddedBuf([u8; BOOT_STATE_SIZE + 8]);
+
+    let mut padded = PaddedBuf([0x5A; BOOT_STATE_SIZE + 8]);
+    let base = padded.0.as_mut_ptr();
+    register_patched_prologue(0x14CFA_6000, 16, 12, "misaligned_test_hook")
+        .expect("register prologue");
+    configure_veh_context(
+        std::ptr::null_mut(),
+        0x7FF7_1000_0000,
+        0x0020_0000,
+        0x14000_0000,
+        false,
+    );
+
+    let misaligned_1 = unsafe { base.add(1) };
+    let misaligned_4 = unsafe { base.add(4) };
+    assert!(!unsafe {
+        attribute_fault_raw(misaligned_1, STATUS_ACCESS_VIOLATION, 0x14CFA_6004, 0)
+    });
+    assert!(!unsafe {
+        attribute_fault_raw(misaligned_4, STATUS_ACCESS_VIOLATION, 0x14CFA_6004, 0)
+    });
+    assert!(padded.0.iter().all(|&b| b == 0x5A));
+}
+
+#[test]
+fn veh_guard_drop_clears_boot_state_ptr() {
+    let _lock = VEH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let state = BootState::new(9004, 77);
+    let mut aligned = AlignedBootStateBuf(state.to_bytes());
+    let ptr = aligned.0.as_mut_ptr();
+
+    let guard = VehGuard::install(ptr, 0x7FF7_1000_0000, 0x0020_0000, 0x14000_0000, false)
+        .expect("install VehGuard");
+    assert_eq!(veh_boot_state_ptr(), ptr);
+
+    drop(guard);
+    assert!(veh_boot_state_ptr().is_null());
+}

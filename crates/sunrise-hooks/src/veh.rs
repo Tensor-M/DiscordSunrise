@@ -1,10 +1,15 @@
 use std::ffi::c_void;
-use std::mem::offset_of;
+use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use sunrise_abi::{BootState, HOOK_NAME_CAP};
 use windows::Win32::System::Diagnostics::Debug::{
     EXCEPTION_CONTINUE_SEARCH, RemoveVectoredExceptionHandler,
+};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
 
 #[repr(C)]
@@ -76,8 +81,13 @@ static CORE_MODULE_END: AtomicUsize = AtomicUsize::new(0);
 static HOST_MODULE_BASE: AtomicUsize = AtomicUsize::new(0);
 static PROLOGUE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TERMINATE_LOCAL_ON_SUNRISE_FAULT: AtomicBool = AtomicBool::new(false);
+static IN_VEH_HANDLER: AtomicBool = AtomicBool::new(false);
 static PROLOGUE_RANGES: [PrologueRangeEntry; MAX_PROLOGUE_RANGES] =
     [const { PrologueRangeEntry::empty() }; MAX_PROLOGUE_RANGES];
+
+pub fn veh_boot_state_ptr() -> *mut u8 {
+    BOOT_STATE_PTR.load(Ordering::Acquire)
+}
 
 pub fn configure_veh_context(
     boot_state_mmap: *mut u8,
@@ -144,7 +154,10 @@ pub unsafe fn attribute_fault_raw(
     rip: u64,
     return_addr: u64,
 ) -> bool {
-    if boot_state_base.is_null() || !is_fatal_exception_code(exception_code) {
+    if boot_state_base.is_null()
+        || !(boot_state_base as usize).is_multiple_of(align_of::<BootState>())
+        || !is_fatal_exception_code(exception_code)
+    {
         return false;
     }
     let core_start = CORE_MODULE_START.load(Ordering::Acquire) as u64;
@@ -198,7 +211,14 @@ fn match_prologue_entry(addr: usize) -> Option<&'static PrologueRangeEntry> {
 }
 
 unsafe fn write_active_hook_atomic(base: *mut u8, entry: &PrologueRangeEntry) {
-    let active_ptr = unsafe { &*(base.add(offset_of!(BootState, active_hook_id)) as *const AtomicU32) };
+    if base.is_null() {
+        return;
+    }
+    let active_addr = unsafe { base.add(offset_of!(BootState, active_hook_id)) };
+    if !(active_addr as usize).is_multiple_of(align_of::<AtomicU32>()) {
+        return;
+    }
+    let active_ptr = unsafe { &*(active_addr as *const AtomicU32) };
     active_ptr.store(entry.hook_id.load(Ordering::Relaxed), Ordering::Release);
     let dst = unsafe { base.add(offset_of!(BootState, active_hook_name)) };
     for (i, slot) in entry.name.iter().enumerate() {
@@ -209,7 +229,114 @@ unsafe fn write_active_hook_atomic(base: *mut u8, entry: &PrologueRangeEntry) {
     }
 }
 
+pub struct VehReentrancyGuard;
+
+impl VehReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        if IN_VEH_HANDLER.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for VehReentrancyGuard {
+    fn drop(&mut self) {
+        IN_VEH_HANDLER.store(false, Ordering::Release);
+    }
+}
+
+pub fn enter_veh_reentrancy_guard() -> Option<VehReentrancyGuard> {
+    VehReentrancyGuard::try_enter()
+}
+
+pub fn is_readable_stack_ptr(addr: u64) -> bool {
+    if addr == 0 || (addr & 0x7) != 0 {
+        return false;
+    }
+    let Ok(addr_usize) = usize::try_from(addr) else {
+        return false;
+    };
+    let Some(end_usize) = addr_usize.checked_add(size_of::<u64>()) else {
+        return false;
+    };
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let queried = unsafe {
+        VirtualQuery(
+            Some(addr_usize as *const c_void),
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried < size_of::<MEMORY_BASIC_INFORMATION>() || mbi.State != MEM_COMMIT {
+        return false;
+    }
+    let protect = mbi.Protect;
+    if (protect & PAGE_GUARD) != PAGE_PROTECTION_FLAGS(0)
+        || (protect & PAGE_NOACCESS) != PAGE_PROTECTION_FLAGS(0)
+    {
+        return false;
+    }
+    let base_protect = PAGE_PROTECTION_FLAGS(protect.0 & 0xFF);
+    let readable = matches!(
+        base_protect,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    if !readable {
+        return false;
+    }
+    let region_start = mbi.BaseAddress as usize;
+    let Some(region_end) = region_start.checked_add(mbi.RegionSize) else {
+        return false;
+    };
+    addr_usize >= region_start && end_usize <= region_end
+}
+
+/// Reads a potential return address from `*rsp` when `exception_code` is not
+/// `STATUS_STACK_OVERFLOW` and `rsp` points to committed, readable, non-guard memory.
+///
+/// # Safety
+/// The caller must ensure that if `rsp` passes `VirtualQuery` validation, reading an
+/// aligned `u64` from `rsp` does not race with unmapping the underlying page.
+pub unsafe fn try_read_stack_return_addr(exception_code: u32, rsp: u64) -> u64 {
+    if exception_code == STATUS_STACK_OVERFLOW || !is_readable_stack_ptr(rsp) {
+        return 0;
+    }
+    unsafe { std::ptr::read_volatile(rsp as *const u64) }
+}
+
+unsafe fn dispatch_veh_fault_inner(code: u32, rip: u64, rsp: u64) -> bool {
+    if !is_fatal_exception_code(code) {
+        return false;
+    }
+    let return_addr = unsafe { try_read_stack_return_addr(code, rsp) };
+    let boot_ptr = BOOT_STATE_PTR.load(Ordering::Acquire);
+    unsafe { attribute_fault_raw(boot_ptr, code, rip, return_addr) }
+}
+
+/// Dispatches a fatal exception through the VEH reentrancy guard, stack validation,
+/// and `BootState` attribution pipeline without terminating the process.
+///
+/// # Safety
+/// The configured `BOOT_STATE_PTR` (if non-null and aligned) must point to a valid
+/// writable `BootState` buffer, and `rsp` (if valid) must remain mapped during the read.
+pub unsafe fn dispatch_veh_fault(code: u32, rip: u64, rsp: u64) -> bool {
+    let Some(_reentrancy) = VehReentrancyGuard::try_enter() else {
+        return false;
+    };
+    unsafe { dispatch_veh_fault_inner(code, rip, rsp) }
+}
+
 unsafe extern "system" fn sunrise_veh_handler(info: *mut WinExceptionPointers) -> i32 {
+    let Some(_reentrancy) = VehReentrancyGuard::try_enter() else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -224,13 +351,7 @@ unsafe extern "system" fn sunrise_veh_handler(info: *mut WinExceptionPointers) -
     }
     let rip = unsafe { (*ctx).rip };
     let rsp = unsafe { (*ctx).rsp };
-    let return_addr = if rsp != 0 && (rsp & 0x7) == 0 {
-        unsafe { std::ptr::read_volatile(rsp as *const u64) }
-    } else {
-        0
-    };
-    let boot_ptr = BOOT_STATE_PTR.load(Ordering::Acquire);
-    let attributed = unsafe { attribute_fault_raw(boot_ptr, code, rip, return_addr) };
+    let attributed = unsafe { dispatch_veh_fault_inner(code, rip, rsp) };
     if attributed && TERMINATE_LOCAL_ON_SUNRISE_FAULT.load(Ordering::Acquire) {
         unsafe {
             windows::Win32::System::Threading::TerminateProcess(
@@ -267,6 +388,7 @@ impl VehGuard {
         );
         let handle = unsafe { AddVectoredExceptionHandler(1, Some(sunrise_veh_handler)) };
         if handle.is_null() {
+            BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::Release);
             return Err(HooksError::Veh(
                 "AddVectoredExceptionHandler returned null".to_owned(),
             ));
@@ -283,5 +405,6 @@ impl Drop for VehGuard {
             }
             self.handle = std::ptr::null_mut();
         }
+        BOOT_STATE_PTR.store(std::ptr::null_mut(), Ordering::Release);
     }
 }
