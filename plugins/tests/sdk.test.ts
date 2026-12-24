@@ -426,4 +426,340 @@ describe("@sunrise/sdk", () => {
     plugin.start();
     host.cleanup();
   });
+
+  test("plugin.stop() automatically disposes all tracked resources without a manual cleanup function", () => {
+    const host = createMockHost("auto-dispose");
+    let restReqCalls = 0;
+    let restRespCalls = 0;
+    let timerTicks = 0;
+    let manualDecorator: { stop(): void } | null = null;
+    let manualStyleOff: (() => void) | null = null;
+
+    const plugin = definePlugin({
+      name: "AutoDispose",
+      id: "auto-dispose",
+      description: "Allocates resources across all client APIs without returning cleanup",
+      managedStyle: ".managed { color: red; }",
+      start(ctx) {
+        ctx.gateway.on("MESSAGE_CREATE", () => {});
+        ctx.rest.onRequest((req) => {
+          restReqCalls += 1;
+          return req;
+        });
+        ctx.rest.onResponse((_req, resp) => {
+          restRespCalls += 1;
+          return resp;
+        });
+        ctx.net.setEndpointRule({ id: "r1", method: "POST", pathPattern: "/typing", action: "drop" });
+        ctx.store.onPresences(() => {});
+        ctx.slots.mount("message.time", "1001", ui.badge("A"));
+        ctx.slots.mountTemplate("username.badges", { badgeText: expr.str("B") });
+        manualStyleOff = ctx.styles.add("custom-style", ".x { display: none; }");
+        ctx.commands.register({ name: "alpha", description: "Alpha", options: [] }, () => "ok");
+        ctx.keybinds.register({ action_id: "kb1", label: "KB1", shortcut: "ctrl-shift-1" }, () => {});
+
+        ctx.gui.mountTitleBarButton({ id: "tb1", icon: 1, tooltip: "TB" });
+        manualDecorator = ctx.gui.decorate("user-", () => ui.badge("D"));
+        ctx.gui.replaceStatusDots(() => ui.badge("S"));
+        ctx.gui.prepend("#a", ui.badge("1"), "g-prepend");
+        ctx.gui.append("#b", ui.badge("2"), "g-append");
+        ctx.gui.replaceChildren("#c", ui.badge("3"), "g-replace");
+        ctx.gui.removeChildren("#d", "g-clear");
+        ctx.gui.hide("#e", "g-hide");
+        ctx.gui.patchStyle("#f", { opacity: 0.5 }, "g-style");
+        ctx.gui.addChatbarButton({ id: "cb1", tooltip: "CB1" });
+        ctx.gui.mountChatbarButton({ id: "cb2", icon: 2, tooltip: "CB2" });
+        ctx.gui.openModal({ id: "m1", title: "Modal", body: ui.text("Body") });
+
+        ctx.account.onShowActivityChange(() => {});
+        ctx.media.onChange("spotify", () => {});
+        ctx.messages.onSend(() => {});
+        ctx.messages.onLoaded(() => {});
+        ctx.timers.every(250, () => { timerTicks += 1; });
+        ctx.timers.after(500, () => { timerTicks += 1; });
+        ctx.voice.raiseLimit({ max: 300 });
+      },
+    });
+
+    plugin.start();
+
+    expect(host.state.gatewayHandlers.length).toBe(1);
+    expect(host.state.endpointRules.size).toBe(1);
+    expect(host.presences.watchers).toBe(1);
+    expect(host.state.mountedTargets.size).toBe(1);
+    expect(host.state.styles.size).toBe(2);
+    expect(host.state.commands.size).toBe(1);
+    expect(host.state.keybinds.length).toBe(1);
+    expect(host.titleBar.buttons.size).toBe(1);
+    expect(host.decorate.prefixes.length).toBe(2);
+    expect(host.state.guiRules.size).toBe(6);
+    expect(host.state.chatbarButtons.size).toBe(2);
+    expect(host.state.modals.size).toBe(1);
+    expect(host.account.listeners.size).toBe(1);
+    expect(host.media.watching).toBe(1);
+    expect(host.outgoing.listening).toBe(1);
+    expect(host.loaded.listening).toBe(1);
+    expect(host.timers.running).toBe(2);
+    expect(host.voice.limit?.max).toBe(300);
+
+    // Manually disposing a style and decorator twice should be idempotent.
+    manualStyleOff!();
+    manualStyleOff!();
+    manualDecorator!.stop();
+    manualDecorator!.stop();
+    expect(host.state.styles.has("custom-style")).toBe(false);
+    expect(host.decorate.prefixes.length).toBe(1);
+
+    plugin.stop();
+
+    expect(host.state.gatewayHandlers.length).toBe(0);
+    expect(host.state.endpointRules.size).toBe(0);
+    expect(host.presences.watchers).toBe(0);
+    expect(host.state.mountedTargets.size).toBe(0);
+    expect(host.state.mountedSlots.size).toBe(0);
+    expect(host.state.styles.size).toBe(0);
+    expect(host.state.commands.size).toBe(0);
+    expect(host.state.keybinds.length).toBe(0);
+    expect(host.titleBar.buttons.size).toBe(0);
+    expect(host.decorate.prefixes.length).toBe(0);
+    expect(host.state.guiRules.size).toBe(0);
+    expect(host.state.chatbarButtons.size).toBe(0);
+    expect(host.state.modals.size).toBe(0);
+    expect(host.account.listeners.size).toBe(0);
+    expect(host.media.watching).toBe(0);
+    expect(host.outgoing.listening).toBe(0);
+    expect(host.loaded.listening).toBe(0);
+    expect(host.timers.running).toBe(0);
+    expect(host.voice.limit).toBeNull();
+
+    // REST interceptors and timers should no longer fire after stop.
+    host.emitRestRequest({ method: "GET", path: "/test", headers: {}, body: null });
+    host.emitRestResponse(
+      { method: "GET", path: "/test", headers: {}, body: null },
+      { status: 200, headers: {}, body: "{}" },
+    );
+    host.timers.advance(2000);
+    expect(restReqCalls).toBe(0);
+    expect(restRespCalls).toBe(0);
+    expect(timerTicks).toBe(0);
+
+    host.cleanup();
+  });
+
+  test("calling plugin.start() twice in a row disposes the first run before starting the second", () => {
+    const host = createMockHost("double-start");
+    let run = 0;
+    const events: string[] = [];
+
+    const plugin = definePlugin({
+      name: "DoubleStart",
+      id: "double-start",
+      description: "Starts twice without an explicit stop",
+      start(ctx) {
+        const current = ++run;
+        events.push(`start:${current}`);
+        ctx.styles.add(`style-${current}`, `.s${current} {}`);
+        ctx.gateway.on("MESSAGE_CREATE", () => {
+          events.push(`gw:${current}`);
+        });
+        return () => {
+          events.push(`cleanup:${current}`);
+        };
+      },
+      stop() {
+        events.push("stop");
+      },
+    });
+
+    plugin.start();
+    expect(host.state.styles.has("style-1")).toBe(true);
+    expect(host.state.gatewayHandlers.length).toBe(1);
+
+    plugin.start();
+    expect(host.state.styles.has("style-1")).toBe(false);
+    expect(host.state.styles.has("style-2")).toBe(true);
+    expect(host.state.gatewayHandlers.length).toBe(1);
+
+    host.emitGateway("MESSAGE_CREATE", {});
+    expect(events).toEqual(["start:1", "cleanup:1", "stop", "start:2", "gw:2"]);
+
+    plugin.stop();
+    expect(host.state.styles.size).toBe(0);
+    expect(host.state.gatewayHandlers.length).toBe(0);
+    host.cleanup();
+  });
+
+  test("throwing inside def.start rolls back managedStyle and prior resources, clears activeCtx, and rethrows", () => {
+    const host = createMockHost("start-throw");
+    const seenClients: unknown[] = [];
+    let shouldFail = true;
+
+    const plugin = definePlugin({
+      name: "StartThrow",
+      id: "start-throw",
+      description: "Fails midway through startup",
+      managedStyle: ".throw { opacity: 1; }",
+      start(ctx) {
+        seenClients.push(ctx);
+        ctx.styles.add("partial-style", ".partial {}");
+        ctx.gui.hide("#partial-rule", "partial-rule");
+        ctx.timers.every(250, () => {});
+        if (shouldFail) {
+          throw new Error("boom during start");
+        }
+      },
+      onSettingChange(_key, _value, ctx) {
+        seenClients.push(ctx);
+      },
+    });
+
+    expect(() => plugin.start()).toThrow("boom during start");
+    expect(host.state.styles.size).toBe(0);
+    expect(host.state.guiRules.size).toBe(0);
+    expect(host.timers.running).toBe(0);
+
+    // activeCtx was cleared on rollback, so subsequent handler receives a fresh client.
+    plugin.onSettingChange?.("k", "v");
+    expect(seenClients.length).toBe(2);
+    expect(seenClients[1]).not.toBe(seenClients[0]);
+
+    // Starting again after failure succeeds cleanly.
+    shouldFail = false;
+    plugin.start();
+    expect(host.state.styles.has("start-throw.managed")).toBe(true);
+    expect(host.state.styles.has("partial-style")).toBe(true);
+    plugin.stop();
+    expect(host.state.styles.size).toBe(0);
+    host.cleanup();
+  });
+
+  test("throwing inside cleanup does not prevent client disposal, managedStyle removal, def.stop, or clearing activeCtx", () => {
+    const host = createMockHost("cleanup-throw");
+    let defStopCalled = 0;
+    const seenClients: unknown[] = [];
+
+    const plugin = definePlugin({
+      name: "CleanupThrow",
+      id: "cleanup-throw",
+      description: "Throws during cleanup",
+      managedStyle: ".cleanup-throw { color: blue; }",
+      start(ctx) {
+        seenClients.push(ctx);
+        ctx.styles.add("extra-style", ".extra {}");
+        ctx.gui.mountChatbarButton({ id: "cleanup-btn", icon: 1, tooltip: "Btn" });
+        ctx.timers.every(250, () => {});
+        return () => {
+          // Verify cleanup runs before automatic resource disposal.
+          expect(host.state.styles.has("extra-style")).toBe(true);
+          throw new Error("cleanup exploded");
+        };
+      },
+      stop() {
+        defStopCalled += 1;
+      },
+      onSettingChange(_key, _value, ctx) {
+        seenClients.push(ctx);
+      },
+    });
+
+    plugin.start();
+    expect(() => plugin.stop()).not.toThrow();
+
+    expect(host.state.styles.size).toBe(0);
+    expect(host.state.chatbarButtons.size).toBe(0);
+    expect(host.timers.running).toBe(0);
+    expect(defStopCalled).toBe(1);
+    expect(host.state.logs.some((l) => l.level === "error" && l.message.includes("cleanup exploded"))).toBe(true);
+
+    // activeCtx was cleared, so next access creates a new client instance.
+    plugin.onSettingChange?.("k", "v");
+    expect(seenClients.length).toBe(2);
+    expect(seenClients[1]).not.toBe(seenClients[0]);
+    host.cleanup();
+  });
+
+  test("starting after stop() allocates a fresh client with reset closure state", () => {
+    const host = createMockHost("fresh-client");
+    const clients: unknown[] = [];
+    let staleVoiceRestore: (() => void) | null = null;
+    let run = 0;
+
+    const plugin = definePlugin({
+      name: "FreshClient",
+      id: "fresh-client",
+      description: "Verifies fresh client closures across stop/start cycles",
+      start(ctx) {
+        clients.push(ctx);
+        run += 1;
+        if (run === 1) {
+          ctx.gui.mountChatbarButton({ id: "cb", icon: 10, tooltip: "Run 1" });
+          ctx.gui.mountTitleBarButton({ id: "tb", icon: 20, tooltip: "Run 1" });
+          ctx.keybinds.register({ action_id: "kb", label: "KB", shortcut: "ctrl-shift-2" }, () => {});
+          staleVoiceRestore = ctx.voice.raiseLimit({ max: 250 });
+        } else {
+          // On run 2, mountedButtons and titleBar mounted maps should be empty.
+          ctx.gui.updateTitleBarButton({ id: "tb", tooltip: "ShouldNotMount" });
+          expect(host.titleBar.buttons.has("tb")).toBe(false);
+          ctx.gui.updateChatbarButton({ id: "cb", tooltip: "Fresh" });
+          expect(host.state.chatbarButtons.get("cb")?.icon_id).toBe(0);
+          // Keybinds map should be empty, so registering a new keybind does not revive run 1's keybind.
+          const offKb2 = ctx.keybinds.register({ action_id: "kb2", label: "KB2", shortcut: "ctrl-shift-3" }, () => {});
+          offKb2();
+          expect(host.state.keybinds.length).toBe(0);
+          // Voice raiseLimit on the fresh client starts with a fresh counter.
+          const restoreRun2 = ctx.voice.raiseLimit({ max: 350 });
+          staleVoiceRestore?.();
+          expect(host.voice.limit?.max).toBe(350);
+          restoreRun2();
+          expect(host.voice.limit).toBeNull();
+        }
+      },
+    });
+
+    plugin.start();
+    plugin.stop();
+    plugin.start();
+
+    expect(clients.length).toBe(2);
+    expect(clients[1]).not.toBe(clients[0]);
+
+    plugin.stop();
+    host.cleanup();
+  });
+
+  test("disposing one slash command leaves sibling commands registered and functional", () => {
+    const host = createMockHost("commands-plugin");
+    let offFirst: (() => void) | null = null;
+
+    const plugin = definePlugin({
+      name: "CommandsPlugin",
+      id: "commands-plugin",
+      description: "Registers two commands and disposes only the first",
+      start(ctx) {
+        offFirst = ctx.commands.register(
+          { name: "first", description: "First command", options: [] },
+          () => "from-first",
+        );
+        ctx.commands.register(
+          { name: "second", description: "Second command", options: [] },
+          () => "from-second",
+        );
+      },
+    });
+
+    plugin.start();
+    expect(host.runCommand("first").reply_text).toBe("from-first");
+    expect(host.runCommand("second").reply_text).toBe("from-second");
+
+    offFirst!();
+    // Idempotent second call should not affect remaining command.
+    offFirst!();
+    expect(host.state.commands.has("first")).toBe(false);
+    expect(host.state.commands.has("second")).toBe(true);
+    expect(host.runCommand("second").reply_text).toBe("from-second");
+
+    plugin.stop();
+    expect(host.state.commands.size).toBe(0);
+    host.cleanup();
+  });
 });

@@ -1,4 +1,4 @@
-import { createSunriseClient, type SunriseClient } from "./host.ts";
+import { createSunriseClient, getRawHost, hasRawHost, type SunriseClient } from "./host.ts";
 import { toPluginSettingDefs, type PluginSettings, type SettingsDefMap } from "./settings.ts";
 import type {
   CommandInvocation,
@@ -65,6 +65,7 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
   let cleanup: (() => void) | null = null;
   let managedStyleOff: (() => void) | null = null;
   let activeCtx: SunriseClient | null = null;
+  let started = false;
 
   const ensureCtx = (ctx?: SunriseClient): SunriseClient => {
     if (ctx) {
@@ -76,7 +77,19 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
     return activeCtx;
   };
 
-  return {
+  const logTeardownError = (client: SunriseClient | null, step: string, error: unknown) => {
+    try {
+      if (client) {
+        client.log("error", `${id}: ${step} failed: ${error}`);
+      } else if (hasRawHost()) {
+        getRawHost().log("error", `${id}: ${step} failed: ${error}`);
+      }
+    } catch {
+      // Ignore logging errors during teardown so remaining steps still execute.
+    }
+  };
+
+  const plugin: SunrisePlugin<S> = {
     id,
     name: def.name,
     version: def.version ?? "1.0.0",
@@ -87,34 +100,81 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
     settings: def.settings,
     managedStyle: def.managedStyle,
     start(ctx?: SunriseClient) {
-      const client = ensureCtx(ctx);
-      if (def.managedStyle) {
-        managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
+      if (started) {
+        plugin.stop();
       }
-      if (def.settings) {
-        client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
-      }
-      const res = def.start?.(client);
-      if (typeof res === "function") {
-        cleanup = res;
+      const client = ctx ?? createSunriseClient(id, id);
+      activeCtx = client;
+      try {
+        if (def.managedStyle) {
+          managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
+        }
+        if (def.settings) {
+          client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
+        }
+        const res = def.start?.(client);
+        if (typeof res === "function") {
+          cleanup = res;
+        }
+        started = true;
+      } catch (error) {
+        const removeManagedStyle = managedStyleOff;
+        cleanup = null;
+        managedStyleOff = null;
+        started = false;
+        try {
+          client.dispose?.();
+        } catch (disposeError) {
+          logTeardownError(client, "rollback dispose", disposeError);
+        }
+        if (removeManagedStyle) {
+          try {
+            removeManagedStyle();
+          } catch (styleError) {
+            logTeardownError(client, "rollback managedStyle", styleError);
+          }
+        }
+        activeCtx = null;
+        throw error;
       }
     },
     stop() {
-      if (cleanup) {
+      const client = activeCtx;
+      const runCleanup = cleanup;
+      const removeManagedStyle = managedStyleOff;
+      cleanup = null;
+      managedStyleOff = null;
+      started = false;
+
+      if (runCleanup) {
         try {
-          cleanup();
-        } finally {
-          cleanup = null;
+          runCleanup();
+        } catch (error) {
+          logTeardownError(client, "cleanup", error);
         }
       }
-      if (managedStyleOff) {
+      if (client) {
         try {
-          managedStyleOff();
-        } finally {
-          managedStyleOff = null;
+          client.dispose?.();
+        } catch (error) {
+          logTeardownError(client, "dispose", error);
         }
       }
-      def.stop?.();
+      if (removeManagedStyle) {
+        try {
+          removeManagedStyle();
+        } catch (error) {
+          logTeardownError(client, "managedStyle", error);
+        }
+      }
+      if (def.stop) {
+        try {
+          def.stop();
+        } catch (error) {
+          logTeardownError(client, "stop", error);
+        }
+      }
+      activeCtx = null;
     },
     onGatewayEvent: def.onGatewayEvent
       ? (event, ctx) => def.onGatewayEvent!(event, ensureCtx(ctx))
@@ -138,4 +198,6 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
       def.onSettingChange?.(key, value, ensureCtx(ctx));
     },
   };
+
+  return plugin;
 }

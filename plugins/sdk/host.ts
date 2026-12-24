@@ -1,5 +1,5 @@
 import { createAccount, type AccountClient } from "./api/account.ts";
-import { createDecorate, type DecorateClient } from "./api/decorate.ts";
+import { createDecorate, type DecorateClient, type Decorator } from "./api/decorate.ts";
 import { createLoaded, type LoadedClient } from "./api/loaded.ts";
 import { createMedia, type MediaClient } from "./api/media.ts";
 import { createOutgoing, type OutgoingClient } from "./api/outgoing.ts";
@@ -341,6 +341,7 @@ export interface SunriseClient {
   rpc: RpcClient;
   notices: NoticesClient;
   registerSettingsSchema?(defs: PluginSettingDef[]): void;
+  dispose(): void;
 }
 
 function normalizeOutcome(result: GatewayInterceptOutcome | Record<string, any> | void | null): string | null {
@@ -356,6 +357,34 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   const resolveHost = () => getRawHost();
   const scopeOf = (scope?: string) => scope ?? defaultMetaScope ?? pluginIdOverride ?? resolveHost().pluginId;
   const pluginIdOf = () => pluginIdOverride ?? resolveHost().pluginId;
+  const disposers = new Set<() => void>();
+  const track = (dispose: () => void): (() => void) => {
+    let disposed = false;
+    const wrapped = () => {
+      if (disposed) return;
+      disposed = true;
+      disposers.delete(wrapped);
+      dispose();
+    };
+    disposers.add(wrapped);
+    return wrapped;
+  };
+  const trackDecorator = (decorator: Decorator): Decorator => {
+    const stop = track(() => decorator.stop());
+    return {
+      refresh: (id) => decorator.refresh(id),
+      stop,
+    };
+  };
+  const logDisposeError = (error: unknown) => {
+    try {
+      if (hasRawHost()) {
+        resolveHost().log("error", `${pluginIdOf()}: resource disposal failed: ${error}`);
+      }
+    } catch {
+      // Ignore logging errors during disposal so remaining disposers still run.
+    }
+  };
 
   const gateway: GatewayClient = {
     on(eventName, handler) {
@@ -367,7 +396,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         const outcome = handler(payload, event);
         return normalizeOutcome(outcome);
       });
-      return () => host.gateway.off(id);
+      return track(() => host.gateway.off(id));
     },
     replay(eventName, payload) {
       const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -388,9 +417,9 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         if (!out) return null;
         return JSON.stringify(out);
       });
-      return () => {
+      return track(() => {
         active = false;
-      };
+      });
     },
     onResponse(handler) {
       const host = resolveHost();
@@ -404,9 +433,9 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         if (!out) return null;
         return JSON.stringify(out);
       });
-      return () => {
+      return track(() => {
         active = false;
-      };
+      });
     },
     send(method, path, options) {
       const host = resolveHost();
@@ -437,12 +466,15 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
   };
 
+  const rawPresences = createPresences({
+    raw: () => resolveHost().store,
+    onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+    after: (ms, run) => void resolveHost().timers.after(ms, run),
+  });
+
   const store: StoreClient = {
-    ...createPresences({
-      raw: () => resolveHost().store,
-      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
-      after: (ms, run) => void resolveHost().timers.after(ms, run),
-    }),
+    ...rawPresences,
+    onPresences: (run) => track(rawPresences.onPresences(run)),
     currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
     getGuild: (id) => parseJsonOrNull<GuildRecord>(resolveHost().store.getGuild(toSnowflake(id))),
@@ -487,7 +519,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       const sf = toSnowflake(targetId);
       const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
       host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
-      return () => host.slots.unmount(slotId, sf);
+      return track(() => host.slots.unmount(slotId, sf));
     },
     mountTemplate(slotId, def) {
       const host = resolveHost();
@@ -515,7 +547,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         intrinsic_size: def.intrinsicSize ?? null,
       };
       host.slots.mountTemplate(JSON.stringify(template));
-      return () => host.slots.unmount(slotId);
+      return track(() => host.slots.unmount(slotId));
     },
     unmount: (slotId, targetId) =>
       resolveHost().slots.unmount(slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
@@ -611,63 +643,69 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         action: opts.action,
       };
       host.net?.setEndpointRule(JSON.stringify(spec));
-      return () => host.net?.removeEndpointRule(opts.id);
+      return track(() => host.net?.removeEndpointRule(opts.id));
     },
     removeEndpointRule(ruleId) {
       resolveHost().net?.removeEndpointRule(ruleId);
     },
   };
 
+  const rawTitleBar = createTitleBar(() => resolveHost().gui, {
+    pluginId: pluginIdOf,
+    bindClick: (onClick) => bindClick(resolveHost(), onClick),
+    setIcon: applyIconRef,
+  });
+  const rawDecorate = createDecorate({
+    raw: () => resolveHost().gui!,
+    onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
+    flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
+    logError: (message) => resolveHost().log("error", message),
+  });
+
   const gui: GuiClient = {
-    ...createTitleBar(() => resolveHost().gui, {
-      pluginId: pluginIdOf,
-      bindClick: (onClick) => bindClick(resolveHost(), onClick),
-      setIcon: applyIconRef,
-    }),
-    ...createDecorate({
-      raw: () => resolveHost().gui!,
-      onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
-      flatten: (tree) => bindTreeHandlers(resolveHost(), tree),
-      logError: (message) => resolveHost().log("error", message),
-    }),
+    ...rawTitleBar,
+    mountTitleBarButton: (opts) => track(rawTitleBar.mountTitleBarButton(opts)),
+    ...rawDecorate,
+    decorate: (prefix, draw, options) => trackDecorator(rawDecorate.decorate(prefix, draw, options)),
+    replaceStatusDots: (draw) => trackDecorator(rawDecorate.replaceStatusDots(draw)),
     prepend(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("prepend", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.prepend(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     append(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("append", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.append(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     replaceChildren(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("replace", ruleId);
       const flat = bindTreeHandlers(host, tree);
       host.gui?.replaceChildren(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     removeChildren(selector, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("clear", ruleId);
       host.gui?.removeChildren(id, selector);
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     hide(selector, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("hide", ruleId);
       host.gui?.hide(id, selector);
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     patchStyle(selector, style, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("style", ruleId);
       host.gui?.patchStyle(id, selector, JSON.stringify(normalizeStyle(style)));
-      return () => host.gui?.removeRule(id);
+      return track(() => host.gui?.removeRule(id));
     },
     removeRule(ruleId) {
       resolveHost().gui?.removeRule(ruleId);
@@ -697,10 +735,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       };
       mountedButtons.set(opts.id, spec);
       host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
+      return track(() => {
         mountedButtons.delete(opts.id);
         host.gui?.removeChatbarButton(opts.id);
-      };
+      });
     },
     removeChatbarButton(buttonId) {
       mountedButtons.delete(buttonId);
@@ -725,10 +763,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       applyIconRef(opts.activeIcon, true, spec);
       mountedButtons.set(opts.id, spec);
       host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
+      return track(() => {
         mountedButtons.delete(opts.id);
         host.gui?.removeChatbarButton(opts.id);
-      };
+      });
     },
     updateChatbarButton(opts) {
       const host = resolveHost();
@@ -815,7 +853,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         on_close: onCloseId,
       };
       host.gui?.openModal?.(JSON.stringify(spec));
-      return () => host.gui?.closeModal?.(opts.id);
+      return track(() => host.gui?.closeModal?.(opts.id));
     },
     closeModal(modalId) {
       resolveHost().gui?.closeModal?.(modalId);
@@ -829,7 +867,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     add(styleId, cssSource, layer = 1) {
       const host = resolveHost();
       host.styles.add(styleId, cssSource, layer);
-      return () => host.styles.remove(styleId);
+      return track(() => host.styles.remove(styleId));
     },
     remove: (styleId) => resolveHost().styles.remove(styleId),
     setEnabled: (styleId, enabled) => resolveHost().styles.setEnabled(styleId, enabled),
@@ -849,6 +887,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     delete: (key) => resolveHost().secrets.delete(key),
   };
 
+  const registeredCommands = new Map<string, { full: CommandDef; rawHandler: (invJson: string) => string }>();
   const commands: CommandsClient = {
     register(def, handler) {
       const host = resolveHost();
@@ -858,7 +897,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         description: def.description,
         options: def.options,
       };
-      host.commands.register(JSON.stringify(full), (invJson) => {
+      const rawHandler = (invJson: string) => {
         const inv = parseJsonOrNull<CommandInvocation>(invJson);
         if (!inv) {
           return JSON.stringify({ ok: false, reply_text: "invalid invocation", send_content: null });
@@ -872,10 +911,23 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
           return JSON.stringify({ ok: true, reply_text: out, send_content: null });
         }
         return JSON.stringify(out);
+      };
+      const entry = { full, rawHandler };
+      host.commands.register(JSON.stringify(full), rawHandler);
+      registeredCommands.set(full.name, entry);
+      return track(() => {
+        if (registeredCommands.get(full.name) !== entry) return;
+        registeredCommands.delete(full.name);
+        host.commands.unregisterAll();
+        for (const other of registeredCommands.values()) {
+          host.commands.register(JSON.stringify(other.full), other.rawHandler);
+        }
       });
-      return () => host.commands.unregisterAll();
     },
-    unregisterAll: () => resolveHost().commands.unregisterAll(),
+    unregisterAll() {
+      registeredCommands.clear();
+      resolveHost().commands.unregisterAll();
+    },
   };
 
   const registeredKeybinds = new Map<string, KeybindDef>();
@@ -891,12 +943,12 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       };
       host.keybinds.register(JSON.stringify(full));
       registeredKeybinds.set(full.action_id, full);
-      return () => {
+      return track(() => {
         if (registeredKeybinds.get(full.action_id) !== full) return;
         registeredKeybinds.delete(full.action_id);
         host.keybinds.unregisterAll();
         for (const other of registeredKeybinds.values()) host.keybinds.register(JSON.stringify(other));
-      };
+      });
     },
     unregisterAll() {
       registeredKeybinds.clear();
@@ -924,6 +976,54 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     error: (message, durationMs) => resolveHost().notices.show("Error", message, durationMs),
   };
 
+  const rawAccount = createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run));
+  const account: AccountClient = {
+    ...rawAccount,
+    onShowActivityChange: (listener) => track(rawAccount.onShowActivityChange(listener)),
+  };
+
+  const rawMedia = createMedia(() => resolveHost().media);
+  const media: MediaClient = {
+    ...rawMedia,
+    onChange: (app, run) => track(rawMedia.onChange(app, run)),
+  };
+
+  const rawOutgoing = createOutgoing(() => resolveHost().messages);
+  const rawLoaded = createLoaded(() => resolveHost().messages);
+  const messages: OutgoingClient & LoadedClient = {
+    ...rawOutgoing,
+    onSend: (handler) => track(rawOutgoing.onSend(handler)),
+    ...rawLoaded,
+    onLoaded: (handler) => track(rawLoaded.onLoaded(handler)),
+  };
+
+  const rawTimers = createTimers(() => resolveHost().timers);
+  const timers: TimersClient = {
+    every: (ms, run) => track(rawTimers.every(ms, run)),
+    after: (ms, run) => track(rawTimers.after(ms, run)),
+  };
+
+  const rawVoice = createVoice(() => resolveHost().voice);
+  const voice: VoiceClient = {
+    ...rawVoice,
+    raiseLimit: (options) => track(rawVoice.raiseLimit(options)),
+  };
+
+  const dispose = () => {
+    const pending = Array.from(disposers).reverse();
+    disposers.clear();
+    for (const fn of pending) {
+      try {
+        fn();
+      } catch (error) {
+        logDisposeError(error);
+      }
+    }
+    mountedButtons.clear();
+    registeredCommands.clear();
+    registeredKeybinds.clear();
+  };
+
   return {
     get pluginId() {
       return pluginIdOf();
@@ -945,14 +1045,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
-    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
-    media: createMedia(() => resolveHost().media),
-    messages: {
-      ...createOutgoing(() => resolveHost().messages),
-      ...createLoaded(() => resolveHost().messages),
-    },
-    timers: createTimers(() => resolveHost().timers),
-    voice: createVoice(() => resolveHost().voice),
+    account,
+    media,
+    messages,
+    timers,
+    voice,
     rpc,
     notices,
     registerSettingsSchema(defs) {
@@ -964,5 +1061,6 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         host.gui?.registerSettingsSchema?.(json);
       }
     },
+    dispose,
   };
 }
