@@ -492,6 +492,10 @@ impl SunriseCoreSession {
         let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         let mut loaded_ids = Vec::new();
         for rec in records {
+            if let Err(err) = validate_plugin_id(&rec.id) {
+                tracing::warn!(plugin = %rec.id, error = %err, "skipping installed marketplace plugin with invalid id");
+                continue;
+            }
             let dir = PathBuf::from(&rec.installed_dir);
             let manifest_path = dir.join("manifest.json");
             let entry_path = if dir.join(&rec.entry).is_file() {
@@ -508,6 +512,10 @@ impl SunriseCoreSession {
             let Ok(entry) = serde_json::from_str::<DistManifestEntry>(&raw_manifest) else {
                 continue;
             };
+            if let Err(err) = validate_plugin_id(&entry.id) {
+                tracing::warn!(plugin = %entry.id, error = %err, "skipping marketplace plugin manifest with invalid id");
+                continue;
+            }
             let Ok(source) = std::fs::read_to_string(&entry_path) else {
                 continue;
             };
@@ -827,6 +835,10 @@ impl SunriseCoreSession {
 
         let disabled_plugins = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         for entry in entries {
+            if let Err(err) = validate_plugin_id(&entry.id) {
+                tracing::warn!(plugin = %entry.id, error = %err, "skipping dist plugin with invalid id");
+                continue;
+            }
             let bundle_path = dist_dir.join(&entry.entry);
             let source = match std::fs::read_to_string(&bundle_path) {
                 Ok(s) => s,
