@@ -122,6 +122,7 @@ export default definePlugin({
     return () => {
       offCmd();
       ctx.slots.unmount("message.accessory");
+      ctx.slots.unmount("settings.page");
     };
   },
 });

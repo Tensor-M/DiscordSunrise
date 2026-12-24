@@ -64,6 +64,8 @@ export const settings = definePluginSettings({
   },
 });
 
+let isRunning = false;
+
 function buildActivity(): RpcActivityInput {
   const buttons: { label: string; url: string }[] = [];
   if (settings.store.buttonLabel && settings.store.buttonUrl) {
@@ -103,6 +105,7 @@ export default definePlugin({
   settings,
 
   start(ctx) {
+    isRunning = true;
     syncActivity(ctx);
 
     const offCmd = ctx.commands.register(
@@ -154,6 +157,7 @@ export default definePlugin({
     );
 
     return () => {
+      isRunning = false;
       offCmd();
       try {
         ctx.rpc.clearActivity();
@@ -163,6 +167,7 @@ export default definePlugin({
   },
 
   onSettingChange(_key, _value, ctx) {
+    if (!isRunning) return;
     syncActivity(ctx);
   },
 });
