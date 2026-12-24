@@ -204,14 +204,23 @@ async fn serve_client_connection(
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), DataError> {
-    let trimmed = authority.trim();
-    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DataError::DisallowedHost(authority.to_string()));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(DataError::DisallowedHost(authority.to_string()));
+        }
         let port = port_str
             .parse::<u16>()
-            .map_err(|_| DataError::DisallowedHost(trimmed.to_string()))?;
+            .map_err(|_| DataError::DisallowedHost(authority.to_string()))?;
         Ok((normalize_dns_host(host), port))
     } else {
-        Ok((normalize_dns_host(trimmed), default_port))
+        Ok((normalize_dns_host(authority), default_port))
     }
 }
 
