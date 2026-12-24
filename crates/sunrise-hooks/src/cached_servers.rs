@@ -167,16 +167,23 @@ pub unsafe extern "C" fn sunrise_cached_server_detour(
     json: *const u8,
     json_len: usize,
 ) -> *mut i64 {
-    let orig: FnServerRow = unsafe { std::mem::transmute(ORIG_SERVER.load(Ordering::Acquire)) };
-    let result = unsafe { orig(out, closure, id, id_len, json, json_len) };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let is_ok = unsafe { out.read_unaligned() } == SERVER_OK;
-        let row = unsafe { text(id, id_len).zip(text(json, json_len)) };
-        if let (true, Some((id, json))) = (is_ok, row) {
-            tell(CachedRow::Server { id, json });
-        }
-    }));
-    result
+    sunrise_abi::ffi_guard!(
+        "sunrise_cached_server_detour",
+        {
+            let orig: FnServerRow =
+                unsafe { std::mem::transmute(ORIG_SERVER.load(Ordering::Acquire)) };
+            let result = unsafe { orig(out, closure, id, id_len, json, json_len) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let is_ok = unsafe { out.read_unaligned() } == SERVER_OK;
+                let row = unsafe { text(id, id_len).zip(text(json, json_len)) };
+                if let (true, Some((id, json))) = (is_ok, row) {
+                    tell(CachedRow::Server { id, json });
+                }
+            }));
+            result
+        },
+        fallback => out
+    )
 }
 
 pub unsafe extern "C" fn sunrise_cached_channel_detour(
@@ -184,14 +191,21 @@ pub unsafe extern "C" fn sunrise_cached_channel_detour(
     json: *const u8,
     json_len: usize,
 ) -> *mut i64 {
-    let orig: FnChannelFromJson =
-        unsafe { std::mem::transmute(ORIG_CHANNEL.load(Ordering::Acquire)) };
-    let result = unsafe { orig(out, json, json_len) };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let is_channel = unsafe { out.cast::<i32>().read_unaligned() } != NOT_A_CHANNEL as i32;
-        if let (true, Some(json)) = (is_channel, unsafe { text(json, json_len) }) {
-            tell(CachedRow::Channel { json });
-        }
-    }));
-    result
+    sunrise_abi::ffi_guard!(
+        "sunrise_cached_channel_detour",
+        {
+            let orig: FnChannelFromJson =
+                unsafe { std::mem::transmute(ORIG_CHANNEL.load(Ordering::Acquire)) };
+            let result = unsafe { orig(out, json, json_len) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let is_channel =
+                    unsafe { out.cast::<i32>().read_unaligned() } != NOT_A_CHANNEL as i32;
+                if let (true, Some(json)) = (is_channel, unsafe { text(json, json_len) }) {
+                    tell(CachedRow::Channel { json });
+                }
+            }));
+            result
+        },
+        fallback => out
+    )
 }

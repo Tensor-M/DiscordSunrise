@@ -174,15 +174,26 @@ type SendFn = unsafe extern "C" fn(out: *mut u64, future: *mut u8, cx: *mut u8) 
 type SendMetricsFn = unsafe extern "C" fn(future: *mut u8, cx: *mut u8) -> u8;
 
 unsafe extern "C" fn science_detour(out: *mut u64, future: *mut u8, cx: *mut u8) -> *mut u64 {
-    match unsafe { SCIENCE.let_through(future) } {
-        Some(original) => unsafe {
-            std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
+    sunrise_abi::ffi_guard!(
+        "science_detour",
+        {
+            match unsafe { SCIENCE.let_through(future) } {
+                Some(original) => unsafe {
+                    std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
+                },
+                None => {
+                    unsafe { out.cast::<[u64; 2]>().write([DONE; 2]) };
+                    out
+                }
+            }
         },
-        None => {
-            unsafe { out.cast::<[u64; 2]>().write([DONE; 2]) };
+        fallback => {
+            if !out.is_null() {
+                unsafe { out.cast::<[u64; 2]>().write([DONE; 2]) };
+            }
             out
         }
-    }
+    )
 }
 
 unsafe extern "C" fn client_telemetry_detour(
@@ -190,24 +201,41 @@ unsafe extern "C" fn client_telemetry_detour(
     future: *mut u8,
     cx: *mut u8,
 ) -> *mut u64 {
-    match unsafe { CLIENT_TELEMETRY.let_through(future) } {
-        Some(original) => unsafe {
-            std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
+    sunrise_abi::ffi_guard!(
+        "client_telemetry_detour",
+        {
+            match unsafe { CLIENT_TELEMETRY.let_through(future) } {
+                Some(original) => unsafe {
+                    std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
+                },
+                None => {
+                    unsafe { out.write(DONE) };
+                    out
+                }
+            }
         },
-        None => {
-            unsafe { out.write(DONE) };
+        fallback => {
+            if !out.is_null() {
+                unsafe { out.write(DONE) };
+            }
             out
         }
-    }
+    )
 }
 
 unsafe extern "C" fn metrics_detour(future: *mut u8, cx: *mut u8) -> u8 {
-    match unsafe { METRICS.let_through(future) } {
-        Some(original) => unsafe {
-            std::mem::transmute::<usize, SendMetricsFn>(original)(future, cx)
+    sunrise_abi::ffi_guard!(
+        "metrics_detour",
+        {
+            match unsafe { METRICS.let_through(future) } {
+                Some(original) => unsafe {
+                    std::mem::transmute::<usize, SendMetricsFn>(original)(future, cx)
+                },
+                None => 0,
+            }
         },
-        None => 0,
-    }
+        fallback => 0
+    )
 }
 
 pub fn unblocked_analytics() -> Vec<&'static str> {

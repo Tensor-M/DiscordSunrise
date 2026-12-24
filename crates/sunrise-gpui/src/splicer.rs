@@ -2156,25 +2156,40 @@ pub unsafe extern "C" fn sunrise_leyline_menu_copy_detour(
     out_any: *mut u8,
     desc_ptr: *const u8,
 ) -> *mut u8 {
-    if LEYLINE_MENU_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(mat) = GLOBAL_MATERIALIZER.get() {
-            if !desc_ptr.is_null() {
-                let mut copy = [0u8; LEYLINE_MENU_DESCRIPTOR_SIZE];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        desc_ptr,
-                        copy.as_mut_ptr(),
-                        LEYLINE_MENU_DESCRIPTOR_SIZE,
-                    );
+    sunrise_abi::ffi_guard!(
+        "sunrise_leyline_menu_copy_detour",
+        {
+            if LEYLINE_MENU_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(mat) = GLOBAL_MATERIALIZER.get() {
+                    if !desc_ptr.is_null() {
+                        let mut copy = [0u8; LEYLINE_MENU_DESCRIPTOR_SIZE];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                desc_ptr,
+                                copy.as_mut_ptr(),
+                                LEYLINE_MENU_DESCRIPTOR_SIZE,
+                            );
+                        }
+                        let _ = mat
+                            .splice_leyline_menu_descriptor(&mut copy, SunriseCaps::LEYLINE_MENUS);
+                    }
                 }
-                let _ = mat.splice_leyline_menu_descriptor(&mut copy, SunriseCaps::LEYLINE_MENUS);
             }
-        }
-    }
-    let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
-    if !orig_raw.is_null() {
-        let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
-        return unsafe { orig(out_any, desc_ptr) };
-    }
-    out_any
+            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
+                return unsafe { orig(out_any, desc_ptr) };
+            }
+            out_any
+        },
+        fallback => {
+            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
+            if !orig_raw.is_null() {
+                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
+                unsafe { orig(out_any, desc_ptr) }
+            } else {
+                out_any
+            }
+        },
+    )
 }

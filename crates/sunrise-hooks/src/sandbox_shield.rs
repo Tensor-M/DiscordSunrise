@@ -176,19 +176,40 @@ unsafe extern "system" fn hook_cred_read_w(
     _flags: u32,
     out_cred: *mut *mut c_void,
 ) -> BOOL {
-    if !out_cred.is_null() {
-        unsafe { *out_cred = std::ptr::null_mut() };
-    }
-    let target = unsafe { read_wide_str(target_name) };
-    record_event("CredReadW", "blocked", target);
-    unsafe { SetLastError(ERROR_NOT_FOUND) };
-    FALSE
+    sunrise_abi::ffi_guard!(
+        "hook_cred_read_w",
+        {
+            if !out_cred.is_null() {
+                unsafe { *out_cred = std::ptr::null_mut() };
+            }
+            let target = unsafe { read_wide_str(target_name) };
+            record_event("CredReadW", "blocked", target);
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        },
+        fallback => {
+            if !out_cred.is_null() {
+                unsafe { *out_cred = std::ptr::null_mut() };
+            }
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        }
+    )
 }
 
 unsafe extern "system" fn hook_cred_write_w(_cred: *const c_void, _flags: u32) -> BOOL {
-    record_event("CredWriteW", "blocked", "credential");
-    unsafe { SetLastError(ERROR_NOT_FOUND) };
-    FALSE
+    sunrise_abi::ffi_guard!(
+        "hook_cred_write_w",
+        {
+            record_event("CredWriteW", "blocked", "credential");
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        },
+        fallback => {
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        }
+    )
 }
 
 unsafe extern "system" fn hook_cred_delete_w(
@@ -196,10 +217,19 @@ unsafe extern "system" fn hook_cred_delete_w(
     _cred_type: u32,
     _flags: u32,
 ) -> BOOL {
-    let target = unsafe { read_wide_str(target_name) };
-    record_event("CredDeleteW", "blocked", target);
-    unsafe { SetLastError(ERROR_NOT_FOUND) };
-    FALSE
+    sunrise_abi::ffi_guard!(
+        "hook_cred_delete_w",
+        {
+            let target = unsafe { read_wide_str(target_name) };
+            record_event("CredDeleteW", "blocked", target);
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        },
+        fallback => {
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        }
+    )
 }
 
 unsafe extern "system" fn hook_cred_enumerate_w(
@@ -208,30 +238,57 @@ unsafe extern "system" fn hook_cred_enumerate_w(
     count: *mut u32,
     credentials: *mut *mut c_void,
 ) -> BOOL {
-    if !count.is_null() {
-        unsafe { *count = 0 };
-    }
-    if !credentials.is_null() {
-        unsafe { *credentials = std::ptr::null_mut() };
-    }
-    let target = unsafe { read_wide_str(filter) };
-    record_event("CredEnumerateW", "blocked", target);
-    unsafe { SetLastError(ERROR_NOT_FOUND) };
-    FALSE
+    sunrise_abi::ffi_guard!(
+        "hook_cred_enumerate_w",
+        {
+            if !count.is_null() {
+                unsafe { *count = 0 };
+            }
+            if !credentials.is_null() {
+                unsafe { *credentials = std::ptr::null_mut() };
+            }
+            let target = unsafe { read_wide_str(filter) };
+            record_event("CredEnumerateW", "blocked", target);
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        },
+        fallback => {
+            if !count.is_null() {
+                unsafe { *count = 0 };
+            }
+            if !credentials.is_null() {
+                unsafe { *credentials = std::ptr::null_mut() };
+            }
+            unsafe { SetLastError(ERROR_NOT_FOUND) };
+            FALSE
+        }
+    )
 }
 
 unsafe extern "system" fn hook_shell_notify_icon_w(message: u32, _data: *const c_void) -> BOOL {
-    record_event("Shell_NotifyIconW", "blocked", format!("msg={message}"));
-    TRUE
+    sunrise_abi::ffi_guard!(
+        "hook_shell_notify_icon_w",
+        {
+            record_event("Shell_NotifyIconW", "blocked", format!("msg={message}"));
+            TRUE
+        },
+        fallback => TRUE
+    )
 }
 
 unsafe extern "system" fn hook_wer_register_runtime_exception_module(
     out_of_process_callback_dll: PCWSTR,
     _context: *const c_void,
 ) -> HRESULT {
-    let target = unsafe { read_wide_str(out_of_process_callback_dll) };
-    record_event("WerRegisterRuntimeExceptionModule", "blocked", target);
-    S_OK
+    sunrise_abi::ffi_guard!(
+        "hook_wer_register_runtime_exception_module",
+        {
+            let target = unsafe { read_wide_str(out_of_process_callback_dll) };
+            record_event("WerRegisterRuntimeExceptionModule", "blocked", target);
+            S_OK
+        },
+        fallback => S_OK
+    )
 }
 
 unsafe extern "system" fn hook_reg_create_key_ex_w(
@@ -245,32 +302,43 @@ unsafe extern "system" fn hook_reg_create_key_ex_w(
     result: *mut HKEY,
     disposition: *mut u32,
 ) -> u32 {
-    let subkey_str = unsafe { read_wide_str(subkey) };
-    if should_block_hkcu_registry(hkey.0 as usize, &subkey_str) {
-        if !result.is_null() {
-            unsafe { *result = HKEY::default() };
+    sunrise_abi::ffi_guard!(
+        "hook_reg_create_key_ex_w",
+        {
+            let subkey_str = unsafe { read_wide_str(subkey) };
+            if should_block_hkcu_registry(hkey.0 as usize, &subkey_str) {
+                if !result.is_null() {
+                    unsafe { *result = HKEY::default() };
+                }
+                record_event("RegCreateKeyExW", "blocked", subkey_str);
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let orig = ORIG_REG_CREATE_KEY_EX_W.load(Ordering::Acquire);
+            if orig == 0 {
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let f: RegCreateKeyExWFn = unsafe { std::mem::transmute(orig) };
+            unsafe {
+                f(
+                    hkey,
+                    subkey,
+                    reserved,
+                    class,
+                    options,
+                    sam_desired,
+                    security_attrs,
+                    result,
+                    disposition,
+                )
+            }
+        },
+        fallback => {
+            if !result.is_null() {
+                unsafe { *result = HKEY::default() };
+            }
+            ERROR_ACCESS_DENIED.0
         }
-        record_event("RegCreateKeyExW", "blocked", subkey_str);
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let orig = ORIG_REG_CREATE_KEY_EX_W.load(Ordering::Acquire);
-    if orig == 0 {
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let f: RegCreateKeyExWFn = unsafe { std::mem::transmute(orig) };
-    unsafe {
-        f(
-            hkey,
-            subkey,
-            reserved,
-            class,
-            options,
-            sam_desired,
-            security_attrs,
-            result,
-            disposition,
-        )
-    }
+    )
 }
 
 unsafe extern "system" fn hook_reg_create_key_transacted_w(
@@ -286,34 +354,45 @@ unsafe extern "system" fn hook_reg_create_key_transacted_w(
     transaction: HANDLE,
     extended_parameter: *const c_void,
 ) -> u32 {
-    let subkey_str = unsafe { read_wide_str(subkey) };
-    if should_block_hkcu_registry(hkey.0 as usize, &subkey_str) {
-        if !result.is_null() {
-            unsafe { *result = HKEY::default() };
+    sunrise_abi::ffi_guard!(
+        "hook_reg_create_key_transacted_w",
+        {
+            let subkey_str = unsafe { read_wide_str(subkey) };
+            if should_block_hkcu_registry(hkey.0 as usize, &subkey_str) {
+                if !result.is_null() {
+                    unsafe { *result = HKEY::default() };
+                }
+                record_event("RegCreateKeyTransactedW", "blocked", subkey_str);
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let orig = ORIG_REG_CREATE_KEY_TRANSACTED_W.load(Ordering::Acquire);
+            if orig == 0 {
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let f: RegCreateKeyTransactedWFn = unsafe { std::mem::transmute(orig) };
+            unsafe {
+                f(
+                    hkey,
+                    subkey,
+                    reserved,
+                    class,
+                    options,
+                    sam_desired,
+                    security_attrs,
+                    result,
+                    disposition,
+                    transaction,
+                    extended_parameter,
+                )
+            }
+        },
+        fallback => {
+            if !result.is_null() {
+                unsafe { *result = HKEY::default() };
+            }
+            ERROR_ACCESS_DENIED.0
         }
-        record_event("RegCreateKeyTransactedW", "blocked", subkey_str);
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let orig = ORIG_REG_CREATE_KEY_TRANSACTED_W.load(Ordering::Acquire);
-    if orig == 0 {
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let f: RegCreateKeyTransactedWFn = unsafe { std::mem::transmute(orig) };
-    unsafe {
-        f(
-            hkey,
-            subkey,
-            reserved,
-            class,
-            options,
-            sam_desired,
-            security_attrs,
-            result,
-            disposition,
-            transaction,
-            extended_parameter,
-        )
-    }
+    )
 }
 
 unsafe extern "system" fn hook_reg_set_value_ex_w(
@@ -324,17 +403,23 @@ unsafe extern "system" fn hook_reg_set_value_ex_w(
     data: *const u8,
     cb_data: u32,
 ) -> u32 {
-    let val_str = unsafe { read_wide_str(value_name) };
-    if should_block_hkcu_registry(hkey.0 as usize, &val_str) {
-        record_event("RegSetValueExW", "blocked", val_str);
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let orig = ORIG_REG_SET_VALUE_EX_W.load(Ordering::Acquire);
-    if orig == 0 {
-        return ERROR_ACCESS_DENIED.0;
-    }
-    let f: RegSetValueExWFn = unsafe { std::mem::transmute(orig) };
-    unsafe { f(hkey, value_name, reserved, value_type, data, cb_data) }
+    sunrise_abi::ffi_guard!(
+        "hook_reg_set_value_ex_w",
+        {
+            let val_str = unsafe { read_wide_str(value_name) };
+            if should_block_hkcu_registry(hkey.0 as usize, &val_str) {
+                record_event("RegSetValueExW", "blocked", val_str);
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let orig = ORIG_REG_SET_VALUE_EX_W.load(Ordering::Acquire);
+            if orig == 0 {
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let f: RegSetValueExWFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(hkey, value_name, reserved, value_type, data, cb_data) }
+        },
+        fallback => ERROR_ACCESS_DENIED.0
+    )
 }
 
 unsafe extern "system" fn hook_sh_get_known_folder_path(
@@ -343,50 +428,56 @@ unsafe extern "system" fn hook_sh_get_known_folder_path(
     token: HANDLE,
     out_path: *mut PWSTR,
 ) -> HRESULT {
-    let root = KNOWN_FOLDERS_ROOT.lock().clone();
-    if let (Some(root_dir), false, false) = (root, rfid.is_null(), out_path.is_null()) {
-        let guid = unsafe { *rfid };
-        if is_readonly_system_known_folder(&guid) {
-            record_event(
-                "SHGetKnownFolderPath",
-                "passthrough_system",
-                format_guid_folder_name(&guid),
-            );
+    sunrise_abi::ffi_guard!(
+        "hook_sh_get_known_folder_path",
+        {
+            let root = KNOWN_FOLDERS_ROOT.lock().clone();
+            if let (Some(root_dir), false, false) = (root, rfid.is_null(), out_path.is_null()) {
+                let guid = unsafe { *rfid };
+                if is_readonly_system_known_folder(&guid) {
+                    record_event(
+                        "SHGetKnownFolderPath",
+                        "passthrough_system",
+                        format_guid_folder_name(&guid),
+                    );
+                    let orig = ORIG_SH_GET_KNOWN_FOLDER_PATH.load(Ordering::Acquire);
+                    if orig != 0 {
+                        let f: ShGetKnownFolderPathFn = unsafe { std::mem::transmute(orig) };
+                        return unsafe { f(rfid, flags, token, out_path) };
+                    }
+                }
+                let redirected = resolve_sandbox_known_folder(&root_dir, &guid);
+                let _ = std::fs::create_dir_all(&redirected);
+                let mut wide: Vec<u16> = redirected
+                    .as_os_str()
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .collect();
+                wide.push(0);
+                let byte_len = wide.len() * std::mem::size_of::<u16>();
+                let buf = unsafe { CoTaskMemAlloc(byte_len) as *mut u16 };
+                if !buf.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+                        *out_path = PWSTR(buf);
+                    }
+                    record_event(
+                        "SHGetKnownFolderPath",
+                        "redirected",
+                        redirected.to_string_lossy().into_owned(),
+                    );
+                    return S_OK;
+                }
+            }
             let orig = ORIG_SH_GET_KNOWN_FOLDER_PATH.load(Ordering::Acquire);
-            if orig != 0 {
-                let f: ShGetKnownFolderPathFn = unsafe { std::mem::transmute(orig) };
-                return unsafe { f(rfid, flags, token, out_path) };
+            if orig == 0 {
+                return HRESULT(-2147467259);
             }
-        }
-        let redirected = resolve_sandbox_known_folder(&root_dir, &guid);
-        let _ = std::fs::create_dir_all(&redirected);
-        let mut wide: Vec<u16> = redirected
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .collect();
-        wide.push(0);
-        let byte_len = wide.len() * std::mem::size_of::<u16>();
-        let buf = unsafe { CoTaskMemAlloc(byte_len) as *mut u16 };
-        if !buf.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
-                *out_path = PWSTR(buf);
-            }
-            record_event(
-                "SHGetKnownFolderPath",
-                "redirected",
-                redirected.to_string_lossy().into_owned(),
-            );
-            return S_OK;
-        }
-    }
-    let orig = ORIG_SH_GET_KNOWN_FOLDER_PATH.load(Ordering::Acquire);
-    if orig == 0 {
-        return HRESULT(-2147467259);
-    }
-    let f: ShGetKnownFolderPathFn = unsafe { std::mem::transmute(orig) };
-    unsafe { f(rfid, flags, token, out_path) }
+            let f: ShGetKnownFolderPathFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(rfid, flags, token, out_path) }
+        },
+        fallback => HRESULT(-2147467259)
+    )
 }
 
 unsafe extern "system" fn hook_get_user_profile_directory_w(
@@ -394,41 +485,50 @@ unsafe extern "system" fn hook_get_user_profile_directory_w(
     profile_dir: PWSTR,
     size: *mut u32,
 ) -> BOOL {
-    if size.is_null() {
-        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
-        return FALSE;
-    }
-    let root = KNOWN_FOLDERS_ROOT
-        .lock()
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("sunrise-sandbox-known-folders"));
-    let target_dir = sandbox_profile_dir(&root);
-    let _ = std::fs::create_dir_all(&target_dir);
-
-    let mut cur_size = unsafe { *size };
-    let buf_opt = if profile_dir.is_null() || cur_size == 0 {
-        None
-    } else {
-        Some(unsafe { std::slice::from_raw_parts_mut(profile_dir.0, cur_size as usize) })
-    };
-    match fill_wide_profile_buffer(&target_dir, buf_opt, &mut cur_size) {
-        Ok(()) => {
-            unsafe { *size = cur_size };
-            record_event(
-                "GetUserProfileDirectoryW",
-                "redirected",
-                target_dir.to_string_lossy().into_owned(),
-            );
-            TRUE
-        }
-        Err(err_code) => {
-            unsafe {
-                *size = cur_size;
-                SetLastError(windows::Win32::Foundation::WIN32_ERROR(err_code));
+    sunrise_abi::ffi_guard!(
+        "hook_get_user_profile_directory_w",
+        {
+            if size.is_null() {
+                unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+                return FALSE;
             }
+            let root = KNOWN_FOLDERS_ROOT
+                .lock()
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("sunrise-sandbox-known-folders"));
+            let target_dir = sandbox_profile_dir(&root);
+            let _ = std::fs::create_dir_all(&target_dir);
+
+            let mut cur_size = unsafe { *size };
+            let buf_opt = if profile_dir.is_null() || cur_size == 0 {
+                None
+            } else {
+                Some(unsafe { std::slice::from_raw_parts_mut(profile_dir.0, cur_size as usize) })
+            };
+            match fill_wide_profile_buffer(&target_dir, buf_opt, &mut cur_size) {
+                Ok(()) => {
+                    unsafe { *size = cur_size };
+                    record_event(
+                        "GetUserProfileDirectoryW",
+                        "redirected",
+                        target_dir.to_string_lossy().into_owned(),
+                    );
+                    TRUE
+                }
+                Err(err_code) => {
+                    unsafe {
+                        *size = cur_size;
+                        SetLastError(windows::Win32::Foundation::WIN32_ERROR(err_code));
+                    }
+                    FALSE
+                }
+            }
+        },
+        fallback => {
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
             FALSE
         }
-    }
+    )
 }
 
 pub struct SandboxShield {

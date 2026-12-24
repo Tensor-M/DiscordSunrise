@@ -336,28 +336,43 @@ unsafe extern "C" fn timeline_rows_detour(
     old_len: usize,
     changed: usize,
 ) -> usize {
-    let orig: FnTimelineRows =
-        unsafe { std::mem::transmute(ORIG_TIMELINE_ROWS.load(Ordering::Acquire)) };
-    let shown = catch_unwind(AssertUnwindSafe(|| {
-        let rows = match old_rows {
-            0 => &[],
-            _ if old_len > MAX_WINDOW => &[],
-            _ => unsafe { std::slice::from_raw_parts(old_rows as *const usize, old_len) },
-        };
-        kept_for(timeline, rows)
-    }))
-    .unwrap_or(None);
-    let has_kept = shown.is_some();
-    if has_kept {
-        SHOWN.set(shown);
-        IS_WAITING.set(true);
-    }
-    let answer = unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) };
-    if has_kept {
-        IS_WAITING.set(false);
-        drop(SHOWN.take());
-    }
-    answer
+    sunrise_abi::ffi_guard!(
+        "timeline_rows_detour",
+        {
+            let orig: FnTimelineRows =
+                unsafe { std::mem::transmute(ORIG_TIMELINE_ROWS.load(Ordering::Acquire)) };
+            let shown = catch_unwind(AssertUnwindSafe(|| {
+                let rows = match old_rows {
+                    0 => &[],
+                    _ if old_len > MAX_WINDOW => &[],
+                    _ => unsafe { std::slice::from_raw_parts(old_rows as *const usize, old_len) },
+                };
+                kept_for(timeline, rows)
+            }))
+            .unwrap_or(None);
+            let has_kept = shown.is_some();
+            let _waiting_guard = if has_kept {
+                SHOWN.set(shown);
+                Some(sunrise_abi::ThreadLocalFlagGuard::set(&IS_WAITING, true))
+            } else {
+                None
+            };
+            let answer = unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) };
+            if has_kept {
+                drop(SHOWN.take());
+            }
+            answer
+        },
+        fallback => {
+            let orig_addr = ORIG_TIMELINE_ROWS.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: FnTimelineRows = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) }
+            }
+        }
+    )
 }
 
 pub fn message_slices_hook_target() -> usize {
@@ -372,19 +387,35 @@ unsafe extern "C" fn message_slices_detour(
     slices: *mut [usize; 4],
     messages: *const c_void,
 ) -> usize {
-    let orig: FnMessageSlices =
-        unsafe { std::mem::transmute(ORIG_MESSAGE_SLICES.load(Ordering::Acquire)) };
-    let answer = unsafe { orig(slices, messages) };
-    if IS_WAITING.replace(false) {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            SHOWN.with_borrow_mut(|shown| unsafe {
-                if let Some(with_kept) = shown.as_mut().and_then(|shown| shown.add_to(*slices)) {
-                    *slices = with_kept;
-                }
-            });
-        }));
-    }
-    answer
+    sunrise_abi::ffi_guard!(
+        "message_slices_detour",
+        {
+            let orig: FnMessageSlices =
+                unsafe { std::mem::transmute(ORIG_MESSAGE_SLICES.load(Ordering::Acquire)) };
+            let answer = unsafe { orig(slices, messages) };
+            if IS_WAITING.replace(false) {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    SHOWN.with_borrow_mut(|shown| unsafe {
+                        if let Some(with_kept) =
+                            shown.as_mut().and_then(|shown| shown.add_to(*slices))
+                        {
+                            *slices = with_kept;
+                        }
+                    });
+                }));
+            }
+            answer
+        },
+        fallback => {
+            let orig_addr = ORIG_MESSAGE_SLICES.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: FnMessageSlices = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(slices, messages) }
+            }
+        }
+    )
 }
 
 impl Shown {
@@ -487,19 +518,34 @@ unsafe extern "C" fn timeline_update_detour(
     client: *const c_void,
     force: u8,
 ) -> usize {
-    let orig: FnTimelineUpdate =
-        unsafe { std::mem::transmute(ORIG_TIMELINE_UPDATE.load(Ordering::Acquire)) };
-    let is_changed =
-        catch_unwind(AssertUnwindSafe(|| unsafe { before_update(timeline) })).unwrap_or(false);
-    let answer = unsafe { orig(timeline, client, u8::from(force != 0 || is_changed)) };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        unsafe { set_alarm(timeline, client) };
-        let on_change = is_changed.then(|| *ON_SHOWN_CHANGE.read()).flatten();
-        if let Some(on_change) = on_change {
-            on_change();
+    sunrise_abi::ffi_guard!(
+        "timeline_update_detour",
+        {
+            let orig: FnTimelineUpdate =
+                unsafe { std::mem::transmute(ORIG_TIMELINE_UPDATE.load(Ordering::Acquire)) };
+            let is_changed =
+                catch_unwind(AssertUnwindSafe(|| unsafe { before_update(timeline) }))
+                    .unwrap_or(false);
+            let answer = unsafe { orig(timeline, client, u8::from(force != 0 || is_changed)) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                unsafe { set_alarm(timeline, client) };
+                let on_change = is_changed.then(|| *ON_SHOWN_CHANGE.read()).flatten();
+                if let Some(on_change) = on_change {
+                    on_change();
+                }
+            }));
+            answer
+        },
+        fallback => {
+            let orig_addr = ORIG_TIMELINE_UPDATE.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: FnTimelineUpdate = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(timeline, client, force) }
+            }
         }
-    }));
-    answer
+    )
 }
 
 #[derive(Default)]
@@ -585,12 +631,26 @@ unsafe extern "C" fn message_action_detour(
     message_id: u64,
     no_ping: u8,
 ) -> usize {
-    if !COPY_ACTIONS.contains(&action) && is_message_kept(message_id) {
-        return 0;
-    }
-    let orig: FnMessageAction =
-        unsafe { std::mem::transmute(ORIG_MESSAGE_ACTION.load(Ordering::Acquire)) };
-    unsafe { orig(chat, action, message_id, no_ping) }
+    sunrise_abi::ffi_guard!(
+        "message_action_detour",
+        {
+            if !COPY_ACTIONS.contains(&action) && is_message_kept(message_id) {
+                return 0;
+            }
+            let orig: FnMessageAction =
+                unsafe { std::mem::transmute(ORIG_MESSAGE_ACTION.load(Ordering::Acquire)) };
+            unsafe { orig(chat, action, message_id, no_ping) }
+        },
+        fallback => {
+            let orig_addr = ORIG_MESSAGE_ACTION.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: FnMessageAction = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(chat, action, message_id, no_ping) }
+            }
+        }
+    )
 }
 
 #[cfg(test)]

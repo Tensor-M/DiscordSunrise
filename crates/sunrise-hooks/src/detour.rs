@@ -477,12 +477,18 @@ pub fn restore_entrypoint_prologue() -> Result<(), HooksError> {
 }
 
 unsafe extern "C" fn entrypoint_dispatch_shim() {
-    let _ = restore_entrypoint_prologue();
-    let cb = ENTRY_CALLBACK.load(Ordering::Acquire);
-    if cb != 0 {
-        let f: EntryCallbackFn = unsafe { std::mem::transmute(cb) };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { f() }));
-    }
+    sunrise_abi::ffi_guard!(
+        "entrypoint_dispatch_shim",
+        {
+            let _ = restore_entrypoint_prologue();
+            let cb = ENTRY_CALLBACK.load(Ordering::Acquire);
+            if cb != 0 {
+                let f: EntryCallbackFn = unsafe { std::mem::transmute(cb) };
+                unsafe { f() };
+            }
+        },
+        fallback => ()
+    )
 }
 
 const CFG_THUNK_STRIDE: usize = 16;

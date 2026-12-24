@@ -68,71 +68,84 @@ pub unsafe extern "system" fn DllMain(
     reason: u32,
     reserved: *mut c_void,
 ) -> BOOL {
-    match reason {
-        DLL_PROCESS_ATTACH => {
-            unsafe {
-                let _ = DisableThreadLibraryCalls(hinst);
-            }
-            let dll_base = hinst.0 as usize;
-            CORE_MODULE_BASE.store(dll_base, Ordering::Release);
-            CORE_MODULE_SIZE.store(unsafe { read_pe_image_size(dll_base) }, Ordering::Release);
-
-            if std::env::var("SUNRISE_SKIP_ENTRYPOINT_HOOK")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-            {
-                return TRUE;
-            }
-
-            if let Ok(host_base) = current_exe_module_base() {
-                HOST_MODULE_BASE.store(host_base, Ordering::Release);
-                if let Ok(detour) = unsafe {
-                    EntryPointDetour::install_for_module(host_base, sunrise_entrypoint_hook)
-                } {
-                    let cell = ENTRY_DETOUR.get_or_init(|| Mutex::new(None));
-                    *cell.lock() = Some(detour);
-                }
-            }
-            TRUE
-        }
-        DLL_PROCESS_DETACH => {
-            if reserved.is_null() {
-                if let Some(cell) = ACTIVE_STATE.get() {
-                    if let Some(mut live) = cell.lock().take() {
-                        if let Some(mut pipe) = live.qa_pipe.take() {
-                            pipe.stop();
-                        }
-                        if let Some(ref session) = live.session {
-                            session.shutdown();
-                        }
-                        if let Some(ref bs) = live.boot_state {
-                            bs.set_phase(BootPhase::CleanExit);
-                        }
-                        live.session = None;
+    sunrise_abi::ffi_guard!(
+        "DllMain",
+        {
+            match reason {
+                DLL_PROCESS_ATTACH => {
+                    unsafe {
+                        let _ = DisableThreadLibraryCalls(hinst);
                     }
-                }
-            } else if let Some(cell) = ACTIVE_STATE.get() {
-                if let Some(guard) = cell.try_lock() {
-                    if let Some(ref live) = *guard {
-                        if let Some(ref bs) = live.boot_state {
-                            bs.set_phase(BootPhase::CleanExit);
+                    let dll_base = hinst.0 as usize;
+                    CORE_MODULE_BASE.store(dll_base, Ordering::Release);
+                    CORE_MODULE_SIZE
+                        .store(unsafe { read_pe_image_size(dll_base) }, Ordering::Release);
+
+                    if std::env::var("SUNRISE_SKIP_ENTRYPOINT_HOOK")
+                        .map(|v| v == "1")
+                        .unwrap_or(false)
+                    {
+                        return TRUE;
+                    }
+
+                    if let Ok(host_base) = current_exe_module_base() {
+                        HOST_MODULE_BASE.store(host_base, Ordering::Release);
+                        if let Ok(detour) = unsafe {
+                            EntryPointDetour::install_for_module(host_base, sunrise_entrypoint_hook)
+                        } {
+                            let cell = ENTRY_DETOUR.get_or_init(|| Mutex::new(None));
+                            *cell.lock() = Some(detour);
                         }
                     }
+                    TRUE
                 }
+                DLL_PROCESS_DETACH => {
+                    if reserved.is_null() {
+                        if let Some(cell) = ACTIVE_STATE.get() {
+                            if let Some(mut live) = cell.lock().take() {
+                                if let Some(mut pipe) = live.qa_pipe.take() {
+                                    pipe.stop();
+                                }
+                                if let Some(ref session) = live.session {
+                                    session.shutdown();
+                                }
+                                if let Some(ref bs) = live.boot_state {
+                                    bs.set_phase(BootPhase::CleanExit);
+                                }
+                                live.session = None;
+                            }
+                        }
+                    } else if let Some(cell) = ACTIVE_STATE.get() {
+                        if let Some(guard) = cell.try_lock() {
+                            if let Some(ref live) = *guard {
+                                if let Some(ref bs) = live.boot_state {
+                                    bs.set_phase(BootPhase::CleanExit);
+                                }
+                            }
+                        }
+                    }
+                    TRUE
+                }
+                _ => TRUE,
             }
-            TRUE
-        }
-        _ => TRUE,
-    }
+        },
+        fallback => TRUE
+    )
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sunrise_entrypoint_hook() {
-    if ENTRY_EXECUTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _ = restore_entrypoint_prologue();
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_entrypoint_bootstrap));
+    sunrise_abi::ffi_guard!(
+        "sunrise_entrypoint_hook",
+        {
+            if ENTRY_EXECUTED.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let _ = restore_entrypoint_prologue();
+            run_entrypoint_bootstrap();
+        },
+        fallback => ()
+    )
 }
 
 fn run_entrypoint_bootstrap() {

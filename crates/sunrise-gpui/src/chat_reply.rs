@@ -228,15 +228,27 @@ pub unsafe extern "C" fn sunrise_edit_last_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) {
-    let bindings = *BINDINGS.lock();
-    if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
-        return unsafe { move_reply_in(bindings, reply, chat, window, cx) };
-    }
-    let orig = ORIG_EDIT_LAST.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let orig: FnEditLast = unsafe { std::mem::transmute(orig) };
-        unsafe { orig(listener, chat, window, cx) };
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_edit_last_detour",
+        {
+            let bindings = *BINDINGS.lock();
+            if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
+                return unsafe { move_reply_in(bindings, reply, chat, window, cx) };
+            }
+            let orig = ORIG_EDIT_LAST.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnEditLast = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(listener, chat, window, cx) };
+            }
+        },
+        fallback => {
+            let orig = ORIG_EDIT_LAST.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnEditLast = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(listener, chat, window, cx) };
+            }
+        }
+    )
 }
 
 pub unsafe extern "C" fn sunrise_escape_channels_detour(
@@ -244,15 +256,27 @@ pub unsafe extern "C" fn sunrise_escape_channels_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) {
-    let bindings = *BINDINGS.lock();
-    if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
-        return unsafe { move_reply_in_main_chat(bindings, reply, workspace, window, cx) };
-    }
-    let orig = ORIG_ESCAPE_CHANNELS.load(Ordering::Acquire);
-    if !orig.is_null() {
-        let orig: FnEscapeChannels = unsafe { std::mem::transmute(orig) };
-        unsafe { orig(workspace, window, cx) };
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_escape_channels_detour",
+        {
+            let bindings = *BINDINGS.lock();
+            if let (Some(reply), Some(bindings)) = (MOVING.take(), bindings) {
+                return unsafe { move_reply_in_main_chat(bindings, reply, workspace, window, cx) };
+            }
+            let orig = ORIG_ESCAPE_CHANNELS.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnEscapeChannels = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(workspace, window, cx) };
+            }
+        },
+        fallback => {
+            let orig = ORIG_ESCAPE_CHANNELS.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnEscapeChannels = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(workspace, window, cx) };
+            }
+        }
+    )
 }
 
 pub unsafe extern "C" fn sunrise_scroll_detour(
@@ -261,20 +285,26 @@ pub unsafe extern "C" fn sunrise_scroll_detour(
     cx: *mut c_void,
     extra: usize,
 ) {
-    let orig = ORIG_SCROLL.load(Ordering::Acquire);
-    if orig.is_null() {
-        return;
-    }
-    let orig: FnScroll = unsafe { std::mem::transmute(orig) };
-    unsafe { orig(chat, window, cx, extra) };
-    let bindings = *BINDINGS.lock();
-    if let Some(bindings) = bindings.filter(|_| SCROLLING_CHAT.get() == chat as usize) {
-        let takes_focus = (chat as usize + bindings.focus_off) as *mut u64;
-        if unsafe { *takes_focus } == 1 {
-            unsafe { *takes_focus = 0 };
-            SCROLLING_CHAT.set(0);
-        }
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_scroll_detour",
+        {
+            let orig = ORIG_SCROLL.load(Ordering::Acquire);
+            if orig.is_null() {
+                return;
+            }
+            let orig: FnScroll = unsafe { std::mem::transmute(orig) };
+            unsafe { orig(chat, window, cx, extra) };
+            let bindings = *BINDINGS.lock();
+            if let Some(bindings) = bindings.filter(|_| SCROLLING_CHAT.get() == chat as usize) {
+                let takes_focus = (chat as usize + bindings.focus_off) as *mut u64;
+                if unsafe { *takes_focus } == 1 {
+                    unsafe { *takes_focus = 0 };
+                    SCROLLING_CHAT.set(0);
+                }
+            }
+        },
+        fallback => ()
+    )
 }
 
 unsafe fn move_reply_in_main_chat(

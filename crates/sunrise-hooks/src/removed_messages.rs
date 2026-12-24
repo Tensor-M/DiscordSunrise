@@ -39,15 +39,29 @@ unsafe extern "C" fn remove_message_detour(
     channel_id: u64,
     message_id: u64,
 ) -> usize {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let callback = ON_REMOVED_MESSAGE.read().clone();
-        if let Some(callback) = callback {
-            callback(channel_id, message_id);
+    sunrise_abi::ffi_guard!(
+        "remove_message_detour",
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let callback = ON_REMOVED_MESSAGE.read().clone();
+                if let Some(callback) = callback {
+                    callback(channel_id, message_id);
+                }
+            }));
+            let orig: FnRemoveMessage =
+                unsafe { std::mem::transmute(ORIG_REMOVE_MESSAGE.load(Ordering::Acquire)) };
+            unsafe { orig(client, channel_id, message_id) }
+        },
+        fallback => {
+            let orig_addr = ORIG_REMOVE_MESSAGE.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: FnRemoveMessage = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(client, channel_id, message_id) }
+            }
         }
-    }));
-    let orig: FnRemoveMessage =
-        unsafe { std::mem::transmute(ORIG_REMOVE_MESSAGE.load(Ordering::Acquire)) };
-    unsafe { orig(client, channel_id, message_id) }
+    )
 }
 
 pub(crate) fn solve_remove_message(pe: &PeImage) -> Option<u32> {

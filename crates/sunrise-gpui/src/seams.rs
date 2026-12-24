@@ -1,4 +1,5 @@
 use parking_lot::RwLock;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -1283,19 +1284,27 @@ pub fn latest_gpui_app_ptr() -> *mut c_void {
 }
 
 pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
-    if (cx as usize) >= 0x10000 {
-        LATEST_GPUI_APP_PTR.store(cx as *mut c_void, Ordering::Release);
-    }
-    let orig_raw = ORIG_MANA_CX_THEME.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let orig: FnManaCxTheme = unsafe { std::mem::transmute(orig_raw) };
-    let res = unsafe { orig(cx) };
-    if !res.is_null() {
-        unsafe { crate::native_settings::record_wrapped_cx_theme(res) };
-    }
-    res
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_mana_cx_theme_detour",
+        {
+        if (cx as usize) >= 0x10000 {
+            LATEST_GPUI_APP_PTR.store(cx as *mut c_void, Ordering::Release);
+        }
+        let orig_raw = ORIG_MANA_CX_THEME.load(Ordering::Acquire);
+        if orig_raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        let orig: FnManaCxTheme = unsafe { std::mem::transmute(orig_raw) };
+        let res = unsafe { orig(cx) };
+        done.set(Some(res));
+        if !res.is_null() {
+            unsafe { crate::native_settings::record_wrapped_cx_theme(res) };
+        }
+        res
+    },
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
+    )
 }
 
 pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
@@ -1303,24 +1312,30 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_80_detour(
     pool_ctx: *mut u8,
     key_ptr: *const u8,
 ) -> *mut u8 {
-    let orig_raw = ORIG_MANA_PALETTE_80.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return out_sret;
-    }
-    let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-    let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
-    if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-            if !res.is_null() && seams.has_palette_token_offsets() {
-                let arc_ptr = unsafe { *(res as *const *mut u8) };
-                let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
-            }
-            if let Some(mut pool) = seams.palette_pool_state.try_write() {
-                pool.patched_palettes += 1;
+    sunrise_abi::ffi_guard!(
+        "sunrise_mana_palette_pool_80_detour",
+        {
+        let orig_raw = ORIG_MANA_PALETTE_80.load(Ordering::Acquire);
+        if orig_raw.is_null() {
+            return out_sret;
+        }
+        let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
+        let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
+        if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
+                if !res.is_null() && seams.has_palette_token_offsets() {
+                    let arc_ptr = unsafe { *(res as *const *mut u8) };
+                    let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+                }
+                if let Some(mut pool) = seams.palette_pool_state.try_write() {
+                    pool.patched_palettes += 1;
+                }
             }
         }
-    }
-    res
+        res
+    },
+        fallback => out_sret,
+    )
 }
 
 pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
@@ -1328,22 +1343,28 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
     pool_ctx: *mut u8,
     key_ptr: *const u8,
 ) -> *mut u8 {
-    let orig_raw = ORIG_MANA_PALETTE_64.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return out_sret;
-    }
-    let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
-    let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
-    if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
-        if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
-            if !res.is_null() && seams.has_palette_token_offsets() {
-                let arc_ptr = unsafe { *(res as *const *mut u8) };
-                let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
-            }
-            if let Some(mut pool) = seams.palette_pool_state.try_write() {
-                pool.patched_palettes += 1;
+    sunrise_abi::ffi_guard!(
+        "sunrise_mana_palette_pool_64_detour",
+        {
+        let orig_raw = ORIG_MANA_PALETTE_64.load(Ordering::Acquire);
+        if orig_raw.is_null() {
+            return out_sret;
+        }
+        let orig: FnManaPalettePool = unsafe { std::mem::transmute(orig_raw) };
+        let res = unsafe { orig(out_sret, pool_ctx, key_ptr) };
+        if SEAM1_PATCH_ACTIVE.load(Ordering::Relaxed) {
+            if let Some(seams) = GLOBAL_SEAM_COORDINATOR.get() {
+                if !res.is_null() && seams.has_palette_token_offsets() {
+                    let arc_ptr = unsafe { *(res as *const *mut u8) };
+                    let _ = unsafe { seams.patch_live_arc_palette(arc_ptr) };
+                }
+                if let Some(mut pool) = seams.palette_pool_state.try_write() {
+                    pool.patched_palettes += 1;
+                }
             }
         }
-    }
-    res
+        res
+    },
+        fallback => out_sret,
+    )
 }

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -235,20 +236,28 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     tag: *mut c_void,
     badges: *mut c_void,
 ) -> *mut c_void {
-    let orig = ORIG_PROFILE_NAME[WHICH].load(Ordering::Acquire);
-    if orig.is_null() {
-        return std::ptr::null_mut();
-    }
-    let user = unsafe { user_of_profile(profile) };
-    let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
-    let node = unsafe { orig(profile, app, tag, badges) };
-    if user != 0 && !node.is_null() {
-        let mut known = PROFILE_NAMES.lock();
-        known.rotate_right(1);
-        known[0] = (node as usize + COUNTS_SIZE, user);
-        HAS_PROFILE_NAMES.store(true, Ordering::Relaxed);
-    }
-    node
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_profile_name_detour",
+        {
+        let orig = ORIG_PROFILE_NAME[WHICH].load(Ordering::Acquire);
+        if orig.is_null() {
+            return std::ptr::null_mut();
+        }
+        let user = unsafe { user_of_profile(profile) };
+        let orig: FnProfileName = unsafe { std::mem::transmute(orig) };
+        let node = unsafe { orig(profile, app, tag, badges) };
+        done.set(Some(node));
+        if user != 0 && !node.is_null() {
+            let mut known = PROFILE_NAMES.lock();
+            known.rotate_right(1);
+            known[0] = (node as usize + COUNTS_SIZE, user);
+            HAS_PROFILE_NAMES.store(true, Ordering::Relaxed);
+        }
+        node
+    },
+        fallback => done.get().unwrap_or(std::ptr::null_mut())
+    )
 }
 
 fn is_profile_name(node: usize) -> bool {
@@ -948,16 +957,33 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let orig = ORIG_RENDER.load(Ordering::Acquire);
-    if orig.is_null() {
-        return out;
-    }
-    unsafe {
-        let orig: FnNodeRender = std::mem::transmute(orig);
-        render_node(out, node, window, || {
-            orig(out, node, flag, limits, path, scope, window, app)
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_node_render_detour",
+        {
+            let orig = ORIG_RENDER.load(Ordering::Acquire);
+            if orig.is_null() {
+                return out;
+            }
+            unsafe {
+                let orig: FnNodeRender = std::mem::transmute(orig);
+                render_node(out, node, window, || {
+                    let result = orig(out, node, flag, limits, path, scope, window, app);
+                    done.set(Some(result));
+                    result
+                })
+            }
+        },
+        fallback => done.get().unwrap_or_else(|| {
+            let orig = ORIG_RENDER.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnNodeRender = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(out, node, flag, limits, path, scope, window, app) }
+            } else {
+                out
+            }
         })
-    }
+    )
 }
 
 pub unsafe extern "C" fn sunrise_node_render_plain_detour(
@@ -969,16 +995,33 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let orig = ORIG_RENDER_PLAIN.load(Ordering::Acquire);
-    if orig.is_null() {
-        return out;
-    }
-    unsafe {
-        let orig: FnNodeRenderPlain = std::mem::transmute(orig);
-        render_node(out, node, window, || {
-            orig(out, node, limits, path, scope, window, app)
+    let done = Cell::new(None);
+    sunrise_abi::ffi_guard!(
+        "sunrise_node_render_plain_detour",
+        {
+            let orig = ORIG_RENDER_PLAIN.load(Ordering::Acquire);
+            if orig.is_null() {
+                return out;
+            }
+            unsafe {
+                let orig: FnNodeRenderPlain = std::mem::transmute(orig);
+                render_node(out, node, window, || {
+                    let result = orig(out, node, limits, path, scope, window, app);
+                    done.set(Some(result));
+                    result
+                })
+            }
+        },
+        fallback => done.get().unwrap_or_else(|| {
+            let orig = ORIG_RENDER_PLAIN.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnNodeRenderPlain = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(out, node, limits, path, scope, window, app) }
+            } else {
+                out
+            }
         })
-    }
+    )
 }
 
 #[cfg(test)]

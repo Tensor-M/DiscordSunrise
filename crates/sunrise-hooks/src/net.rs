@@ -319,33 +319,48 @@ unsafe extern "system" fn hook_cert_verify_certificate_chain_policy(
     policy_para: *const CERT_CHAIN_POLICY_PARA,
     policy_status: *mut CERT_CHAIN_POLICY_STATUS,
 ) -> BOOL {
-    let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return FALSE;
-    }
-    let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
-    let ok = unsafe { orig(policy_oid, chain_context, policy_para, policy_status) };
-    if ok.as_bool() && !policy_status.is_null() {
-        let status = unsafe { &mut *policy_status };
-        let is_ssl_policy = (policy_oid.0 as usize) == CERT_CHAIN_POLICY_SSL_ID;
-        let is_pin_recoverable_error = matches!(
-            status.dwError,
-            CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING | TRUST_E_CERT_SIGNATURE
-        );
-        if is_ssl_policy && is_pin_recoverable_error {
-            if let Some(pinned) = *PINNED_CA_SHA256.read() {
-                let server_name = unsafe { extract_ssl_server_name(policy_para) };
-                let ders = unsafe { extract_chain_cert_ders(chain_context) };
-                if should_allow_pinned_loopback_cert(&ders, server_name.as_deref(), &pinned) {
-                    status.dwError = 0;
-                    status.lChainIndex = -1;
-                    status.lElementIndex = -1;
-                    return TRUE;
+    sunrise_abi::ffi_guard!(
+        "hook_cert_verify_certificate_chain_policy",
+        {
+            let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return FALSE;
+            }
+            let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
+            let ok = unsafe { orig(policy_oid, chain_context, policy_para, policy_status) };
+            if ok.as_bool() && !policy_status.is_null() {
+                let status = unsafe { &mut *policy_status };
+                let is_ssl_policy = (policy_oid.0 as usize) == CERT_CHAIN_POLICY_SSL_ID;
+                let is_pin_recoverable_error = matches!(
+                    status.dwError,
+                    CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING | TRUST_E_CERT_SIGNATURE
+                );
+                if is_ssl_policy && is_pin_recoverable_error {
+                    if let Some(pinned) = *PINNED_CA_SHA256.read() {
+                        let server_name = unsafe { extract_ssl_server_name(policy_para) };
+                        let ders = unsafe { extract_chain_cert_ders(chain_context) };
+                        if should_allow_pinned_loopback_cert(&ders, server_name.as_deref(), &pinned)
+                        {
+                            status.dwError = 0;
+                            status.lChainIndex = -1;
+                            status.lElementIndex = -1;
+                            return TRUE;
+                        }
+                    }
                 }
             }
+            ok
+        },
+        fallback => {
+            let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                FALSE
+            } else {
+                let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(policy_oid, chain_context, policy_para, policy_status) }
+            }
         }
-    }
-    ok
+    )
 }
 
 unsafe fn extract_ssl_server_name(policy_para: *const CERT_CHAIN_POLICY_PARA) -> Option<String> {
@@ -513,19 +528,33 @@ impl Drop for HttpPollHooks {
 }
 
 unsafe extern "C" fn http_client_poll_detour(future: *mut u8, cx: *mut u8) -> usize {
-    if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(obs) = HTTP_OBSERVER.read().clone() {
-                obs.on_client_poll(future as usize);
+    sunrise_abi::ffi_guard!(
+        "http_client_poll_detour",
+        {
+            if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(obs) = HTTP_OBSERVER.read().clone() {
+                        obs.on_client_poll(future as usize);
+                    }
+                }));
             }
-        }));
-    }
-    let orig_addr = ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return 0;
-    }
-    let orig: HttpClientPollFn = unsafe { std::mem::transmute(orig_addr) };
-    unsafe { orig(future, cx) }
+            let orig_addr = ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return 0;
+            }
+            let orig: HttpClientPollFn = unsafe { std::mem::transmute(orig_addr) };
+            unsafe { orig(future, cx) }
+        },
+        fallback => {
+            let orig_addr = ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                0
+            } else {
+                let orig: HttpClientPollFn = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(future, cx) }
+            }
+        }
+    )
 }
 
 unsafe extern "C" fn http_response_poll_detour(
@@ -533,19 +562,33 @@ unsafe extern "C" fn http_response_poll_detour(
     future: *mut u8,
     cx: *mut u8,
 ) -> *mut u8 {
-    if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(obs) = HTTP_OBSERVER.read().clone() {
-                obs.on_response_poll(future as usize);
+    sunrise_abi::ffi_guard!(
+        "http_response_poll_detour",
+        {
+            if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(obs) = HTTP_OBSERVER.read().clone() {
+                        obs.on_response_poll(future as usize);
+                    }
+                }));
             }
-        }));
-    }
-    let orig_addr = ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return out;
-    }
-    let orig: HttpResponsePollFn = unsafe { std::mem::transmute(orig_addr) };
-    unsafe { orig(out, future, cx) }
+            let orig_addr = ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return out;
+            }
+            let orig: HttpResponsePollFn = unsafe { std::mem::transmute(orig_addr) };
+            unsafe { orig(out, future, cx) }
+        },
+        fallback => {
+            let orig_addr = ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                out
+            } else {
+                let orig: HttpResponsePollFn = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(out, future, cx) }
+            }
+        }
+    )
 }
 
 struct StackPathBuf {
@@ -627,15 +670,29 @@ pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
 }
 
 unsafe extern "C" fn http_typing_poll_detour(fut_ptr: *mut u8, waker_ctx: *mut u8) -> u8 {
-    if unsafe { try_suppress_typing_future(fut_ptr) } {
-        return POLL_READY_U8;
-    }
-    let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return POLL_READY_U8;
-    }
-    let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
-    unsafe { orig(fut_ptr, waker_ctx) }
+    sunrise_abi::ffi_guard!(
+        "http_typing_poll_detour",
+        {
+            if unsafe { try_suppress_typing_future(fut_ptr) } {
+                return POLL_READY_U8;
+            }
+            let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return POLL_READY_U8;
+            }
+            let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
+            unsafe { orig(fut_ptr, waker_ctx) }
+        },
+        fallback => {
+            let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                POLL_READY_U8
+            } else {
+                let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
+                unsafe { orig(fut_ptr, waker_ctx) }
+            }
+        }
+    )
 }
 
 pub struct HttpTypingPollHook {

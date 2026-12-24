@@ -61,21 +61,27 @@ unsafe extern "C" fn message_from_json_detour(
     json: *const u8,
     len: usize,
 ) -> *mut u8 {
-    let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
-    let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
-    let answer = unsafe { orig(message, json, len) };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let is_message = unsafe { message.cast::<u32>().read_unaligned() } != NOT_A_MESSAGE;
-        if !is_message || json.is_null() || len > MAX_JSON_LEN {
-            return;
-        }
-        let json = unsafe { std::slice::from_raw_parts(json, len) };
-        let callback = ON_LOADED_MESSAGE.read().clone();
-        if let (Some(callback), Ok(json)) = (callback, std::str::from_utf8(json)) {
-            callback(json);
-        }
-    }));
-    answer
+    sunrise_abi::ffi_guard!(
+        "message_from_json_detour",
+        {
+            let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
+            let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
+            let answer = unsafe { orig(message, json, len) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let is_message = unsafe { message.cast::<u32>().read_unaligned() } != NOT_A_MESSAGE;
+                if !is_message || json.is_null() || len > MAX_JSON_LEN {
+                    return;
+                }
+                let json = unsafe { std::slice::from_raw_parts(json, len) };
+                let callback = ON_LOADED_MESSAGE.read().clone();
+                if let (Some(callback), Ok(json)) = (callback, std::str::from_utf8(json)) {
+                    callback(json);
+                }
+            }));
+            answer
+        },
+        fallback => message
+    )
 }
 
 pub(crate) fn insert_messages(

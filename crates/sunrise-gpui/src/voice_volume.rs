@@ -383,11 +383,25 @@ unsafe fn get_volume(
 }
 
 pub unsafe extern "C" fn sunrise_get_person_detour(client: *const usize, user_id: u64) -> f32 {
-    unsafe { get_volume(&ORIG_GET_PERSON, client, VoiceSource::Person(user_id)) }.unwrap_or(100.0)
+    sunrise_abi::ffi_guard!(
+        "sunrise_get_person_detour",
+        {
+        unsafe { get_volume(&ORIG_GET_PERSON, client, VoiceSource::Person(user_id)) }
+            .unwrap_or(100.0)
+    },
+        fallback => 100.0,
+    )
 }
 
 pub unsafe extern "C" fn sunrise_get_stream_detour(client: *const usize, user_id: u64) -> f32 {
-    unsafe { get_volume(&ORIG_GET_STREAM, client, VoiceSource::Stream(user_id)) }.unwrap_or(18.0)
+    sunrise_abi::ffi_guard!(
+        "sunrise_get_stream_detour",
+        {
+        unsafe { get_volume(&ORIG_GET_STREAM, client, VoiceSource::Stream(user_id)) }
+            .unwrap_or(18.0)
+    },
+        fallback => 18.0,
+    )
 }
 
 unsafe fn set_volume(
@@ -414,15 +428,21 @@ pub unsafe extern "C" fn sunrise_set_person_detour(
     user_id: u64,
     volume: f32,
 ) {
-    unsafe {
-        set_volume(
-            &ORIG_SET_PERSON,
-            client,
-            commit,
-            VoiceSource::Person(user_id),
-            volume,
-        );
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_set_person_detour",
+        {
+        unsafe {
+            set_volume(
+                &ORIG_SET_PERSON,
+                client,
+                commit,
+                VoiceSource::Person(user_id),
+                volume,
+            );
+        }
+    },
+        fallback => (),
+    )
 }
 
 pub unsafe extern "C" fn sunrise_set_stream_detour(
@@ -431,15 +451,21 @@ pub unsafe extern "C" fn sunrise_set_stream_detour(
     user_id: u64,
     volume: f32,
 ) {
-    unsafe {
-        set_volume(
-            &ORIG_SET_STREAM,
-            client,
-            commit,
-            VoiceSource::Stream(user_id),
-            volume,
-        );
-    }
+    sunrise_abi::ffi_guard!(
+        "sunrise_set_stream_detour",
+        {
+        unsafe {
+            set_volume(
+                &ORIG_SET_STREAM,
+                client,
+                commit,
+                VoiceSource::Stream(user_id),
+                volume,
+            );
+        }
+    },
+        fallback => (),
+    )
 }
 
 fn tell_plugin() {
@@ -486,19 +512,25 @@ pub unsafe extern "C" fn sunrise_send_volume_detour(
     len: usize,
     volume: f32,
 ) {
-    unsafe { send(&ORIG_SEND, call, user_id, len, volume) };
-    if !HAS_BOOSTED.load(Ordering::Acquire) {
-        return;
-    }
-    let Some(user) = (unsafe { user_id_from(user_id, len) }) else {
-        return;
-    };
-    let boost = STATE.read().gain(user, volume);
-    let gain = CALLS
-        .lock()
-        .update(call as usize, user, |gains| gains.boost = boost);
-    unsafe { send(&ORIG_SEND_GAIN, call, user_id, len, gain) };
-    tracing::debug!(volume, gain, "sent a volume");
+    sunrise_abi::ffi_guard!(
+        "sunrise_send_volume_detour",
+        {
+        unsafe { send(&ORIG_SEND, call, user_id, len, volume) };
+        if !HAS_BOOSTED.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(user) = (unsafe { user_id_from(user_id, len) }) else {
+            return;
+        };
+        let boost = STATE.read().gain(user, volume);
+        let gain = CALLS
+            .lock()
+            .update(call as usize, user, |gains| gains.boost = boost);
+        unsafe { send(&ORIG_SEND_GAIN, call, user_id, len, gain) };
+        tracing::debug!(volume, gain, "sent a volume");
+    },
+        fallback => (),
+    )
 }
 
 pub unsafe extern "C" fn sunrise_send_gain_detour(
@@ -507,23 +539,31 @@ pub unsafe extern "C" fn sunrise_send_gain_detour(
     len: usize,
     gain: f32,
 ) {
-    let gain = match unsafe { user_id_from(user_id, len) } {
-        Some(user) if gain.is_finite() => {
-            let is_boosted = {
-                let state = STATE.read();
-                state.boost(VoiceSource::Person(user)).is_some()
-                    || state.boost(VoiceSource::Stream(user)).is_some()
-            };
-            CALLS.lock().update(call as usize, user, |gains| {
-                gains.discord = gain;
-                if !is_boosted {
-                    gains.boost = 1.0;
+    sunrise_abi::ffi_guard!(
+        "sunrise_send_gain_detour",
+        {
+            let gain = match unsafe { user_id_from(user_id, len) } {
+                Some(user) if gain.is_finite() => {
+                    let is_boosted = {
+                        let state = STATE.read();
+                        state.boost(VoiceSource::Person(user)).is_some()
+                            || state.boost(VoiceSource::Stream(user)).is_some()
+                    };
+                    CALLS.lock().update(call as usize, user, |gains| {
+                        gains.discord = gain;
+                        if !is_boosted {
+                            gains.boost = 1.0;
+                        }
+                    })
                 }
-            })
-        }
-        _ => gain,
-    };
-    unsafe { send(&ORIG_SEND_GAIN, call, user_id, len, gain) };
+                _ => gain,
+            };
+            unsafe { send(&ORIG_SEND_GAIN, call, user_id, len, gain) };
+        },
+        fallback => {
+            unsafe { send(&ORIG_SEND_GAIN, call, user_id, len, gain) };
+        },
+    )
 }
 
 fn bindings_if_ready() -> Option<Bindings> {
