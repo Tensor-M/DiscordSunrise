@@ -130,7 +130,13 @@ impl RestAllowlist {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let lower = path_part.to_ascii_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") || lower.contains("%2f") {
+        if lower.contains("..")
+            || lower.contains("%2e%2e")
+            || lower.contains(".%2e")
+            || lower.contains("%2e.")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
         let api_version = Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex");
@@ -498,6 +504,9 @@ impl RestPipeline {
                 RestHookOutcome::Pass => {}
                 RestHookOutcome::MutateRequest(next) => {
                     current = scrub_request_for_plugin(&next);
+                    current
+                        .headers
+                        .retain(|name, _| !name.eq_ignore_ascii_case("host"));
                     mutated = true;
                 }
                 RestHookOutcome::Cancel(resp) => {
@@ -506,6 +515,14 @@ impl RestPipeline {
             }
         }
         if mutated {
+            if let Some(blocked_resp) = self.telemetry_blocker.check_request_full(
+                host,
+                Some(current.method),
+                &current.path,
+                &current.headers,
+            ) {
+                return RestHookOutcome::Cancel(blocked_resp);
+            }
             RestHookOutcome::MutateRequest(current)
         } else {
             RestHookOutcome::Pass
