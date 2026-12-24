@@ -1879,3 +1879,22 @@ fn secret_vault_enforces_key_length_value_cap_and_namespace_quotas() {
         Some("b".repeat(100).as_str())
     );
 }
+
+#[test]
+fn a_damaged_vault_index_does_not_stop_saving() {
+    let temp = TempDir::new().unwrap();
+    let vault = PlatformSecretVault::sandbox(temp.path()).unwrap();
+    vault.set("p", "k", "1").unwrap();
+    let index = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(".ns-"))
+        .unwrap();
+    for damaged in [&b""[..], &b"\0\0\0"[..], &b"\xff\xfe\x80"[..]] {
+        std::fs::write(&index, damaged).unwrap();
+        vault.set("p", "k", "2").unwrap();
+        std::fs::write(&index, damaged).unwrap();
+        vault.delete("p", "k").unwrap();
+        assert!(vault.get("p", "k").unwrap().is_none());
+    }
+}

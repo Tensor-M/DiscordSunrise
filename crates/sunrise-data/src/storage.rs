@@ -13,7 +13,7 @@ use crate::error::DataError;
 
 pub const DEFAULT_PLUGIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SEGMENT_BYTES: usize = 128;
-pub const DEFAULT_MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 
 const KV_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sunrise_kv");
 const NS_USAGE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("sunrise_ns_usage");

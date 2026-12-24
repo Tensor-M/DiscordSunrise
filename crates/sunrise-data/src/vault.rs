@@ -150,9 +150,8 @@ impl PlatformSecretVault {
         if !index_path.exists() {
             return Ok(NamespaceQuotaIndex::default());
         }
-        let raw = fs::read_to_string(&index_path)?;
-        let mut index: NamespaceQuotaIndex = serde_json::from_str(&raw)
-            .map_err(|err| DataError::Vault(format!("corrupt vault quota index: {err}")))?;
+        let raw = fs::read(&index_path)?;
+        let mut index: NamespaceQuotaIndex = serde_json::from_slice(&raw).unwrap_or_default();
         index
             .entries
             .retain(|file_name, _| self.root_dir.join(file_name).exists());
