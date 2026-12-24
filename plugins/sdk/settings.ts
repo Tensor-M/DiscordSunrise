@@ -55,7 +55,7 @@ export interface PluginSettings<Def extends SettingsDefMap> {
   store: { [K in keyof Def]: InferSettingValue<Def[K]> };
   plain: { [K in keyof Def]: InferSettingValue<Def[K]> };
   use: <K extends keyof Def>(keys?: K[]) => { [P in keyof Def]: InferSettingValue<Def[P]> };
-  load(values: Record<string, unknown>): void;
+  load(values: Record<string, unknown> | null | undefined): void;
   set(key: keyof Def & string, value: unknown): void;
   reset(): void;
   onChange(listener: (key: string, value: unknown) => void): () => void;
@@ -121,7 +121,8 @@ export function definePluginSettings<Def extends SettingsDefMap>(def: Def): Plug
     use() {
       return store;
     },
-    load(values: Record<string, unknown>) {
+    load(values: Record<string, unknown> | null | undefined) {
+      if (!values || typeof values !== "object" || Array.isArray(values)) return;
       for (const [key, value] of Object.entries(values)) {
         if (key in def) {
           backing[key] = value;

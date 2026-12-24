@@ -1,3 +1,4 @@
+import { parseJsonOrNull } from "../json.ts";
 import { allocateHandlerId } from "../ui.ts";
 
 export interface VoiceBoosts {
@@ -36,7 +37,8 @@ export function createVoice(raw: () => RawVoice): VoiceClient {
     setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
     raiseLimit({ max, saved, onChange }) {
       raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
-        onChange?.(JSON.parse(raw().boosts()) as VoiceBoosts);
+        const boosts = parseJsonOrNull<VoiceBoosts>(raw().boosts());
+        if (boosts) onChange?.(boosts);
       });
       const raise = ++raises;
       return () => {
