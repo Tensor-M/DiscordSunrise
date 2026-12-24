@@ -433,12 +433,12 @@ impl CertVerifyPinHook {
         }
         for slot in slots {
             let h = unsafe {
-                IatHook::install_slot(
+                IatHook::install_slot_with_publisher(
                     slot,
                     hook_cert_verify_certificate_chain_policy as *const c_void as usize,
+                    |orig| ORIG_CERT_VERIFY_POLICY.store(orig, Ordering::Release),
                 )?
             };
-            ORIG_CERT_VERIFY_POLICY.store(h.original(), Ordering::Release);
             unsafe { hooks.push_hook(h) };
         }
         Ok(Self { hooks })

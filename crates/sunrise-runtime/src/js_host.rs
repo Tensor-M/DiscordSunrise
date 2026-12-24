@@ -969,7 +969,30 @@ export const jsxDEV = jsx;
         }
     }
 
+    fn change_request(&self, plugin_id: &str, current: &mut RestRequest, next: RestRequest) -> bool {
+        if next.method != current.method || next.path != current.path {
+            let message = format!(
+                "permission violation: a plugin cannot turn {} {} into {} {}",
+                current.method.as_str(),
+                current.path,
+                next.method.as_str(),
+                next.path
+            );
+            self.bridge.log_plugin(plugin_id, "warn", &message);
+            return false;
+        }
+        let mut next = next.scrubbed();
+        next.headers.retain(|name, _| !name.eq_ignore_ascii_case("host"));
+        let host = current.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host"));
+        next.headers.extend(host.map(|(name, value)| (name.clone(), value.clone())));
+        *current = next;
+        true
+    }
+
     pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
+        if sunrise_abi::is_sensitive_rest_path(&req.path) {
+            return Ok(Some(req.clone()));
+        }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
             plugins
@@ -1015,8 +1038,9 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        current = next.scrubbed();
-                        cached_req_json = None;
+                        if self.change_request(&plugin_id, &mut current, next) {
+                            cached_req_json = None;
+                        }
                     }
                 }
             }
@@ -1042,8 +1066,9 @@ export const jsxDEV = jsx;
                         return Ok(None);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        current = next.scrubbed();
-                        cached_req_json = None;
+                        if self.change_request(&plugin_id, &mut current, next) {
+                            cached_req_json = None;
+                        }
                     }
                 }
             }
@@ -1056,6 +1081,9 @@ export const jsxDEV = jsx;
         req: &RestRequest,
         resp: &RestResponse,
     ) -> Result<RestResponse, RuntimeError> {
+        if sunrise_abi::is_sensitive_rest_path(&req.path) {
+            return Ok(resp.clone());
+        }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
             plugins
@@ -3797,7 +3825,7 @@ mod dispatch_tests {
                     return { MutateJson: JSON.stringify(p) };
                 },
                 onRestRequest(req) {
-                    return { ...req, path: req.path + "?a=1" };
+                    return { ...req, body: (req.body || "") + ":a" };
                 },
                 onRestResponse(_req, resp) {
                     return { ...resp, body: resp.body + ":a" };
@@ -3822,7 +3850,7 @@ mod dispatch_tests {
                     return { MutateJson: JSON.stringify(p) };
                 },
                 onRestRequest(req) {
-                    return { ...req, path: req.path + "&b=2" };
+                    return { ...req, body: (req.body || "") + ":b" };
                 },
                 onRestResponse(_req, resp) {
                     return { ...resp, body: resp.body + ":b" };
@@ -3850,14 +3878,14 @@ mod dispatch_tests {
         assert_eq!(dispatch_metrics::snapshot(), (2, 2, 1));
 
         let req = RestRequest {
-            method: HttpMethod::Get,
+            method: HttpMethod::Post,
             path: "/test".to_owned(),
             headers: BTreeMap::new(),
-            body: None,
+            body: Some("req".to_owned()),
         };
         dispatch_metrics::reset();
         let req_out = host.dispatch_rest_request(&req).expect("req").expect("some");
-        assert_eq!(req_out.path, "/test?a=1&b=2");
+        assert_eq!(req_out.body.as_deref(), Some("req:a:b"));
         assert_eq!(dispatch_metrics::snapshot(), (2, 2, 0));
 
         let resp = RestResponse {
