@@ -95,7 +95,7 @@
     {
       "id": "platform-indicators",
       "name": "PlatformIndicators",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -104,17 +104,17 @@
         }
       ],
       "description": "Shows whether people are on their computer, phone, browser, console or VR headset.",
-      "readme_markdown": "# PlatformIndicators\n\nShows which devices people are on: computer, browser, phone, console or VR headset.\n\n## Features\n- A small device takes the place of the status dot on avatars, in the color of the status.\n- In chat, where avatars have no dot, the devices are next to the name.\n- Purple while someone streams.\n- Point at a device to read it, like `Phone: Idle`. If someone uses several, the avatar shows the most active one and names all.\n- You can have the devices next to all names instead, or in both places.\n\n> People who are offline and bots keep the dot from Discord.\n\n```text\nmaya  [phone: red]  Do Not Disturb\n```",
+      "readme_markdown": "# PlatformIndicators\n\nShows which devices people are on: computer, browser, phone, console or VR headset.\n\n## Features\n- Small devices next to the name in the member list, direct messages, profiles and chat, in the color of the status.\n- Purple while someone streams.\n- Point at a device to read it, like `Phone: Idle`.\n- You can turn the devices in chat off.\n\n> The status dots on avatars stay as they are. People who are offline and bots show no device.\n\n```text\nmaya  [phone: red]  Do Not Disturb\n```",
       "category": "Appearance",
       "permissions": [
         "STORE_READ",
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "aa3702c33411d8bf382bd76d6d619084f45a7c058bcd9b84a301ec780422cff2",
+      "sha256": "0fdc4e40f2184f0626b44664f1570798a794fb2308205248010457c57e620683",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/aa3702c33411d8bf.js",
+      "bundle_path_or_url": "packages/platform-indicators/0fdc4e40f2184f06.js",
       "assets": [],
       "min_sunrise_version": "0.2.0"
     },
