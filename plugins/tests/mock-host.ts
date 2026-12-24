@@ -143,6 +143,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   slots: "UI_SLOTS",
   "slots.status": null,
   "slots.onEvent": null,
+  "slots.offEvent": null,
   gui: "UI_SLOTS",
   net: "REST_INTERCEPT",
   styles: "STYLESHEETS",
@@ -258,10 +259,16 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.restReqHandlers.push({ id, fn: handler });
         return id;
       },
+      offRequest(id) {
+        state.restReqHandlers = state.restReqHandlers.filter((h) => h.id !== id);
+      },
       onResponse(handler) {
         const id = nextSubId++;
         state.restRespHandlers.push({ id, fn: handler });
         return id;
+      },
+      offResponse(id) {
+        state.restRespHandlers = state.restRespHandlers.filter((h) => h.id !== id);
       },
       send(method, path, headersJson, body) {
         const req: RestRequest = {
@@ -417,6 +424,9 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
       onEvent(handlerId, handler) {
         state.uiHandlers.set(handlerId, handler);
+      },
+      offEvent(handlerId) {
+        state.uiHandlers.delete(handlerId);
       },
     },
     gui: {

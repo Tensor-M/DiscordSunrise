@@ -1,3 +1,4 @@
+import { createLifecycle } from "../lifecycle.ts";
 import type { HandlerId, PresenceRecord, Snowflake, UiEvent } from "../types.ts";
 import { allocateHandlerId } from "../ui.ts";
 
@@ -17,8 +18,8 @@ export interface RawPresences {
 
 interface PresencesHost {
   raw(): RawPresences;
-  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
-  after(ms: number, run: () => void): void;
+  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): (() => void) | void;
+  after(ms: number, run: () => void): () => void;
 }
 
 export function createPresences(host: PresencesHost): PresencesClient {
@@ -26,17 +27,33 @@ export function createPresences(host: PresencesHost): PresencesClient {
     listPresences: (userIds) => JSON.parse(host.raw().listPresences(userIds && JSON.stringify(userIds.map(String)))),
     onPresences(run) {
       const handlerId = allocateHandlerId();
-      let isWatching = true;
-      const take = () => {
-        const userIds = isWatching ? host.raw().takeChangedPresences(handlerId) : [];
-        if (userIds.length > 0) run(userIds);
-      };
-      host.onEvent(handlerId, () => host.after(COLLECT_MS, take));
-      host.raw().watchPresences(handlerId);
-      return () => {
-        isWatching = false;
+      let cancelTimer: (() => void) | null = null;
+      let offEvent: (() => void) | void;
+      const life = createLifecycle(() => {
+        cancelTimer?.();
+        cancelTimer = null;
+        offEvent?.();
         host.raw().unwatchPresences(handlerId);
-      };
+      });
+      const take = life.guard(() => {
+        cancelTimer = null;
+        const userIds = host.raw().takeChangedPresences(handlerId);
+        if (userIds.length > 0 && life.active) run(userIds);
+      });
+      offEvent = host.onEvent(
+        handlerId,
+        life.guard(() => {
+          if (cancelTimer !== null) return;
+          cancelTimer = host.after(COLLECT_MS, take);
+        }),
+      );
+      try {
+        host.raw().watchPresences(handlerId);
+      } catch (error) {
+        offEvent?.();
+        throw error;
+      }
+      return life.dispose;
     },
   };
 }

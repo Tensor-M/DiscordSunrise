@@ -10,6 +10,7 @@ export function createMockVoice() {
   const key = (userId: string, isStream: boolean) => `${isStream ? "stream" : "person"}:${userId}`;
   let limit: MockVolumeLimit | null = null;
   let onChange: (() => void) | null = null;
+  let restoreCount = 0;
   const raw: RawVoice = {
     getVolume: (userId, isStream) => volumes.get(key(userId, isStream)),
     setVolume(userId, isStream, percent) {
@@ -24,6 +25,7 @@ export function createMockVoice() {
       onChange = handler;
     },
     restoreLimit() {
+      restoreCount += 1;
       limit = null;
       onChange = null;
     },
@@ -34,6 +36,9 @@ export function createMockVoice() {
     isUnsupported: false,
     get limit() {
       return limit;
+    },
+    get restoreCount() {
+      return restoreCount;
     },
     changeBoosts(boosts: VoiceBoosts) {
       if (limit) limit.saved = boosts;

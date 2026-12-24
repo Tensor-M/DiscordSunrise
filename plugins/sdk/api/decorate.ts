@@ -1,3 +1,4 @@
+import { createLifecycle } from "../lifecycle.ts";
 import type { HandlerId, NodeId, Snowflake, StyleProps, UiEvent, UiNode } from "../types.ts";
 import { allocateHandlerId, normalizeStyle, type VNode, type VNodeStyle } from "../ui.ts";
 
@@ -35,8 +36,8 @@ export interface RawDecorate {
 
 interface DecorateHost {
   raw(): RawDecorate;
-  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
-  flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[] };
+  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): (() => void) | void;
+  flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[]; dispose?: () => void };
   logError(message: string): void;
 }
 
@@ -48,11 +49,25 @@ export function createDecorate(host: DecorateHost): DecorateClient {
     canReplaceStatusDots: () => host.raw().canReplaceStatusDots(),
     decorate(prefix, draw, options) {
       const handlerId = allocateHandlerId();
+      const drawnDisposers = new Map<Snowflake, () => void>();
+      let offEvent: (() => void) | void;
+      const life = createLifecycle(() => {
+        offEvent?.();
+        for (const dispose of drawnDisposers.values()) dispose();
+        drawnDisposers.clear();
+        host.raw().removeDecorator(handlerId);
+      });
       const drawOne = (id: Snowflake): DrawnDecoration => {
+        drawnDisposers.get(id)?.();
+        drawnDisposers.delete(id);
         try {
           const drawing = draw(id);
           const { tree = null, style = null } = drawing && "tag" in drawing ? { tree: drawing } : (drawing ?? {});
-          const { root, nodes } = host.flatten(tree);
+          const { root, nodes, dispose } = host.flatten(tree);
+          if (dispose) {
+            if (life.active) drawnDisposers.set(id, dispose);
+            else dispose();
+          }
           return {
             id,
             ...(root === null ? {} : { root, nodes }),
@@ -63,18 +78,29 @@ export function createDecorate(host: DecorateHost): DecorateClient {
           return { id };
         }
       };
-      host.onEvent(handlerId, (event) => {
-        if (typeof event !== "object" || !("Submit" in event)) return;
-        const ids: Snowflake[] = JSON.parse(event.Submit);
-        host.raw().setDecorations(handlerId, JSON.stringify(ids.map(drawOne)));
-      });
-      host.raw().addDecorator(prefix, handlerId, options?.beside);
+      offEvent = host.onEvent(
+        handlerId,
+        life.guard((event) => {
+          if (typeof event !== "object" || !("Submit" in event)) return;
+          const ids: Snowflake[] = JSON.parse(event.Submit);
+          const drawn = ids.map(drawOne);
+          if (!life.active) return;
+          host.raw().setDecorations(handlerId, JSON.stringify(drawn));
+        }),
+      );
+      try {
+        host.raw().addDecorator(prefix, handlerId, options?.beside);
+      } catch (error) {
+        offEvent?.();
+        throw error;
+      }
       return {
         refresh(id) {
+          if (!life.active) return;
           const ids = id === undefined ? undefined : JSON.stringify([id].flat().map(String));
           host.raw().refreshDecorations(handlerId, ids);
         },
-        stop: () => host.raw().removeDecorator(handlerId),
+        stop: life.dispose,
       };
     },
   };

@@ -1,3 +1,4 @@
+import { createLifecycle } from "../lifecycle.ts";
 import { allocateHandlerId } from "../ui.ts";
 
 export interface VoiceBoosts {
@@ -35,13 +36,20 @@ export function createVoice(raw: () => RawVoice): VoiceClient {
     getVolume: (userId, options) => raw().getVolume(userId, options?.stream ?? false) ?? null,
     setVolume: (userId, percent, options) => raw().setVolume(userId, options?.stream ?? false, percent),
     raiseLimit({ max, saved, onChange }) {
-      raw().raiseLimit(JSON.stringify({ max, saved: saved ?? {} }), allocateHandlerId(), () => {
-        onChange?.(JSON.parse(raw().boosts()) as VoiceBoosts);
-      });
-      const raise = ++raises;
-      return () => {
+      const raise = raises + 1;
+      const life = createLifecycle(() => {
         if (raise === raises) raw().restoreLimit();
-      };
+      });
+      raw().raiseLimit(
+        JSON.stringify({ max, saved: saved ?? {} }),
+        allocateHandlerId(),
+        life.guard(() => {
+          if (raise !== raises) return;
+          onChange?.(JSON.parse(raw().boosts()) as VoiceBoosts);
+        }),
+      );
+      raises = raise;
+      return life.dispose;
     },
   };
 }

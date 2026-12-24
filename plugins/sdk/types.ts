@@ -643,7 +643,9 @@ export interface RawSunriseHost {
   };
   rest: {
     onRequest(handler: (reqJson: string) => string | boolean | null | undefined): number;
+    offRequest?(id: number): void;
     onResponse(handler: (reqJson: string, respJson: string) => string | null | undefined): number;
+    offResponse?(id: number): void;
     send(method: string, path: string, headersJson?: string, body?: string | null): string;
   };
   fetch(url: string, optionsJson?: string): Promise<string>;
@@ -684,6 +686,7 @@ export interface RawSunriseHost {
     unmount(slotId: string, targetId?: string): void;
     status(slotId: string): SlotStatus;
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
+    offEvent?(handlerId: number): void;
   };
   gui?: RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;

@@ -117,6 +117,10 @@ export type * from "./api/timers.ts";
 export type * from "./api/title-bar.ts";
 export type * from "./api/voice.ts";
 export {
+  createLifecycle,
+  type SubscriptionLifecycle,
+} from "./lifecycle.ts";
+export {
   definePlugin,
   slugifyPluginId,
   type PluginDefinition,

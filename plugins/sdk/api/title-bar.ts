@@ -25,6 +25,7 @@ export interface RawTitleBar {
 interface TitleBarTools {
   pluginId(): string;
   bindClick(onClick?: TitleBarButtonOptions["onClick"]): HandlerId;
+  unbindClick?(handlerId: HandlerId | null | undefined): void;
   setIcon(icon: string | number | null | undefined, isActiveIcon: boolean, button: TitleBarButtonSpec): void;
 }
 
@@ -35,8 +36,12 @@ export function createTitleBar(raw: () => RawTitleBar | undefined, tools: TitleB
     if (opts.tooltip !== undefined) button.tooltip = opts.tooltip;
     if (opts.active !== undefined) button.active = opts.active;
     if (opts.danger !== undefined) button.danger = opts.danger;
-    if (opts.onClick !== undefined) button.handler_id = tools.bindClick(opts.onClick);
+    if (opts.onClick !== undefined) {
+      tools.unbindClick?.(button.handler_id);
+      button.handler_id = tools.bindClick(opts.onClick);
+    }
     if (opts.onClickOutside !== undefined) {
+      tools.unbindClick?.(button.outside_handler_id);
       button.outside_handler_id = opts.onClickOutside && tools.bindClick(opts.onClickOutside);
     }
     tools.setIcon(opts.icon, false, button);
@@ -46,12 +51,22 @@ export function createTitleBar(raw: () => RawTitleBar | undefined, tools: TitleB
   };
 
   const unmount = (buttonId: string) => {
+    const prev = mounted.get(buttonId);
     mounted.delete(buttonId);
+    if (prev) {
+      tools.unbindClick?.(prev.handler_id);
+      tools.unbindClick?.(prev.outside_handler_id);
+    }
     raw()?.removeTitleBarButton(buttonId);
   };
 
   return {
     mountTitleBarButton(opts) {
+      const prev = mounted.get(opts.id);
+      if (prev) {
+        tools.unbindClick?.(prev.handler_id);
+        tools.unbindClick?.(prev.outside_handler_id);
+      }
       const button: TitleBarButtonSpec = {
         button_id: opts.id,
         plugin_id: tools.pluginId(),

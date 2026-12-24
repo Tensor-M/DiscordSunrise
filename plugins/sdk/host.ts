@@ -7,6 +7,7 @@ import { createPresences, type PresencesClient } from "./api/presences.ts";
 import { createTimers, type TimersClient } from "./api/timers.ts";
 import { createTitleBar, type TitleBarClient } from "./api/title-bar.ts";
 import { createVoice, type VoiceClient } from "./api/voice.ts";
+import { createLifecycle } from "./lifecycle.ts";
 import type {
   ActivityRecord,
   ChannelRecord,
@@ -165,7 +166,7 @@ export interface SlotsClient {
   mountTemplate(slotId: SlotId, def: MountTemplateInput): () => void;
   unmount(slotId: SlotId, targetId?: Snowflake | number): void;
   status(slotId: SlotId): SlotStatus;
-  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
+  onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): () => void;
 }
 
 export interface StylesClient {
@@ -375,38 +376,100 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
   };
 
+  let fallbackReqHost: RawSunriseHost | null = null;
+  let nextFallbackReqId = 1;
+  const fallbackReqHandlers = new Map<number, (reqJson: string) => string | boolean | null | undefined>();
+
+  let fallbackRespHost: RawSunriseHost | null = null;
+  let nextFallbackRespId = 1;
+  const fallbackRespHandlers = new Map<
+    number,
+    (reqJson: string, respJson: string) => string | null | undefined
+  >();
+
   const rest: RestClient = {
     onRequest(handler) {
       const host = resolveHost();
-      let active = true;
-      host.rest.onRequest((reqJson) => {
-        if (!active) return null;
+      const invoke = (reqJson: string): string | boolean | null => {
         const req = parseJsonOrNull<RestRequest>(reqJson);
         if (!req) return null;
         const out = handler(req);
         if (out === false || out === "cancel") return false;
         if (!out) return null;
         return JSON.stringify(out);
-      });
-      return () => {
-        active = false;
       };
+      if (host.rest.offRequest) {
+        let id: number | null = null;
+        const life = createLifecycle(() => {
+          if (id !== null) host.rest.offRequest?.(id);
+        });
+        id = host.rest.onRequest(life.guard(invoke, null));
+        return life.dispose;
+      }
+      if (fallbackReqHost !== host) {
+        fallbackReqHandlers.clear();
+        host.rest.onRequest((reqJson) => {
+          let currentJson = reqJson;
+          let mutated = false;
+          for (const fn of [...fallbackReqHandlers.values()]) {
+            const res = fn(currentJson);
+            if (res === false) return false;
+            if (typeof res === "string") {
+              currentJson = res;
+              mutated = true;
+            }
+          }
+          return mutated ? currentJson : null;
+        });
+        fallbackReqHost = host;
+      }
+      const id = nextFallbackReqId++;
+      const life = createLifecycle(() => {
+        fallbackReqHandlers.delete(id);
+      });
+      fallbackReqHandlers.set(id, life.guard(invoke, null));
+      return life.dispose;
     },
     onResponse(handler) {
       const host = resolveHost();
-      let active = true;
-      host.rest.onResponse((reqJson, respJson) => {
-        if (!active) return null;
+      const invoke = (reqJson: string, respJson: string): string | null => {
         const req = parseJsonOrNull<RestRequest>(reqJson);
         const resp = parseJsonOrNull<RestResponse>(respJson);
         if (!req || !resp) return null;
         const out = handler(req, resp);
         if (!out) return null;
         return JSON.stringify(out);
-      });
-      return () => {
-        active = false;
       };
+      if (host.rest.offResponse) {
+        let id: number | null = null;
+        const life = createLifecycle(() => {
+          if (id !== null) host.rest.offResponse?.(id);
+        });
+        id = host.rest.onResponse(life.guard(invoke, null));
+        return life.dispose;
+      }
+      if (fallbackRespHost !== host) {
+        fallbackRespHandlers.clear();
+        host.rest.onResponse((reqJson, respJson) => {
+          let currentRespJson = respJson;
+          let mutated = false;
+          for (const fn of [...fallbackRespHandlers.values()]) {
+            const res = fn(reqJson, currentRespJson);
+            if (typeof res === "string") {
+              currentRespJson = res;
+              mutated = true;
+            }
+          }
+          return mutated ? currentRespJson : null;
+        });
+        fallbackRespHost = host;
+      }
+      const id = nextFallbackRespId++;
+      const life = createLifecycle(() => {
+        fallbackRespHandlers.delete(id);
+      });
+      fallbackRespHandlers.set(id, life.guard(invoke, null));
+      return life.dispose;
     },
     send(method, path, options) {
       const host = resolveHost();
@@ -441,7 +504,11 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     ...createPresences({
       raw: () => resolveHost().store,
       onEvent: (handlerId, handler) => slots.onEvent(handlerId, handler),
-      after: (ms, run) => void resolveHost().timers.after(ms, run),
+      after: (ms, run) => {
+        const host = resolveHost();
+        const id = host.timers.after(ms, run);
+        return () => host.timers.clear(id);
+      },
     }),
     currentUserId: () => resolveHost().store.currentUserId() ?? null,
     getUser: (id) => parseJsonOrNull<UserRecord>(resolveHost().store.getUser(toSnowflake(id))),
@@ -474,32 +541,76 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     clear: (scope) => resolveHost().meta.clear(scope ?? defaultMetaScope),
   };
 
+  const slotEventDisposers = new Map<HandlerId, () => void>();
+  const registerSlotEvent = (
+    host: RawSunriseHost,
+    handlerId: HandlerId,
+    handler: (event: UiEvent) => void,
+  ): (() => void) => {
+    slotEventDisposers.get(handlerId)?.();
+    const life = createLifecycle(() => {
+      if (slotEventDisposers.get(handlerId) === life.dispose) {
+        slotEventDisposers.delete(handlerId);
+      }
+      host.slots.offEvent?.(handlerId);
+    });
+    slotEventDisposers.set(handlerId, life.dispose);
+    host.slots.onEvent(
+      handlerId,
+      life.guard((eventJson) => {
+        handler(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
+      }),
+    );
+    return life.dispose;
+  };
+  const disposeSlotEvent = (handlerId: HandlerId | null | undefined) => {
+    if (handlerId === null || handlerId === undefined) return;
+    slotEventDisposers.get(handlerId)?.();
+  };
+
+  const mountedTargetDisposers = new Map<string, () => void>();
+  const mountedTemplateDisposers = new Map<SlotId, Set<() => void>>();
+
   const slots: SlotsClient = {
     mount(slotId, targetId, tree, opts) {
       const host = resolveHost();
-      const flat = flattenTree(tree);
-      for (const [handlerId, callback] of flat.handlers.entries()) {
-        host.slots.onEvent(handlerId, (eventJson) => {
-          const event = parseJsonOrNull<UiEvent>(eventJson) ?? "Click";
-          callback(event);
-        });
-      }
       const sf = toSnowflake(targetId);
+      const key = `${slotId}:${sf}`;
+      mountedTargetDisposers.get(key)?.();
+      const flat = flattenTree(tree);
+      const offHandlers: (() => void)[] = [];
+      for (const [handlerId, callback] of flat.handlers.entries()) {
+        offHandlers.push(registerSlotEvent(host, handlerId, callback));
+      }
+      const disposeHandlers = () => {
+        for (const off of offHandlers) off();
+      };
       const intrinsicJson = opts?.intrinsicSize ? JSON.stringify(opts.intrinsicSize) : undefined;
-      host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
-      return () => host.slots.unmount(slotId, sf);
+      try {
+        host.slots.mount(slotId, sf, JSON.stringify(flat.nodes), intrinsicJson, opts?.scrollPolicy ?? "Reserve");
+      } catch (error) {
+        disposeHandlers();
+        throw error;
+      }
+      const life = createLifecycle(() => {
+        if (mountedTargetDisposers.get(key) === disposeHandlers) {
+          mountedTargetDisposers.delete(key);
+        }
+        disposeHandlers();
+        host.slots.unmount(slotId, sf);
+      });
+      mountedTargetDisposers.set(key, disposeHandlers);
+      return life.dispose;
     },
     mountTemplate(slotId, def) {
       const host = resolveHost();
       let onClickId: HandlerId | null = null;
+      let offClick: (() => void) | null = null;
       if (typeof def.onClick === "number") {
         onClickId = def.onClick;
       } else if (typeof def.onClick === "function") {
         onClickId = allocateHandlerId();
-        const cb = def.onClick;
-        host.slots.onEvent(onClickId, (eventJson) => {
-          cb(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
-        });
+        offClick = registerSlotEvent(host, onClickId, def.onClick);
       }
       const template: TemplateDef = {
         plugin_id: pluginIdOf(),
@@ -514,16 +625,52 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         children: def.children ?? [],
         intrinsic_size: def.intrinsicSize ?? null,
       };
-      host.slots.mountTemplate(JSON.stringify(template));
-      return () => host.slots.unmount(slotId);
+      try {
+        host.slots.mountTemplate(JSON.stringify(template));
+      } catch (error) {
+        offClick?.();
+        throw error;
+      }
+      const disposeClick = () => offClick?.();
+      let slotSet = mountedTemplateDisposers.get(slotId);
+      if (!slotSet) {
+        slotSet = new Set();
+        mountedTemplateDisposers.set(slotId, slotSet);
+      }
+      slotSet.add(disposeClick);
+      const life = createLifecycle(() => {
+        disposeClick();
+        slotSet?.delete(disposeClick);
+        if (slotSet && slotSet.size === 0) mountedTemplateDisposers.delete(slotId);
+        host.slots.unmount(slotId);
+      });
+      return life.dispose;
     },
-    unmount: (slotId, targetId) =>
-      resolveHost().slots.unmount(slotId, targetId !== undefined ? toSnowflake(targetId) : undefined),
+    unmount(slotId, targetId) {
+      const sf = targetId !== undefined ? toSnowflake(targetId) : undefined;
+      if (sf !== undefined) {
+        const key = `${slotId}:${sf}`;
+        mountedTargetDisposers.get(key)?.();
+        mountedTargetDisposers.delete(key);
+      } else {
+        const prefix = `${slotId}:`;
+        for (const [key, dispose] of [...mountedTargetDisposers.entries()]) {
+          if (key.startsWith(prefix)) {
+            dispose();
+            mountedTargetDisposers.delete(key);
+          }
+        }
+        const templateSet = mountedTemplateDisposers.get(slotId);
+        if (templateSet) {
+          for (const dispose of [...templateSet]) dispose();
+          mountedTemplateDisposers.delete(slotId);
+        }
+      }
+      resolveHost().slots.unmount(slotId, sf);
+    },
     status: (slotId) => resolveHost().slots.status(slotId),
     onEvent(handlerId, handler) {
-      resolveHost().slots.onEvent(handlerId, (eventJson) => {
-        handler(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
-      });
+      return registerSlotEvent(resolveHost(), handlerId, handler);
     },
   };
 
@@ -531,23 +678,33 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   const makeRuleId = (prefix: string, provided?: string) => provided ?? `${pluginIdOf()}:${prefix}:${nextRuleSeq++}`;
   const bindTreeHandlers = (host: RawSunriseHost, tree: VNode | null, startId = 1) => {
     const flat = flattenTree(tree, startId);
+    const disposers: (() => void)[] = [];
     for (const [handlerId, callback] of flat.handlers.entries()) {
-      host.slots.onEvent(handlerId, (eventJson) => {
-        callback(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
-      });
+      disposers.push(registerSlotEvent(host, handlerId, callback));
     }
-    return flat;
+    const dispose = () => {
+      for (const off of disposers) off();
+    };
+    return { ...flat, dispose };
   };
-  const bindClick = (host: RawSunriseHost, onClick?: HandlerId | ((event: UiEvent) => void)): HandlerId => {
-    if (typeof onClick === "number") return onClick;
+  const bindClick = (
+    host: RawSunriseHost,
+    onClick?: HandlerId | ((event: UiEvent) => void),
+  ): { id: HandlerId; dispose: () => void } => {
+    if (typeof onClick === "number") return { id: onClick, dispose: () => {} };
     const id = allocateHandlerId();
     if (typeof onClick === "function") {
-      host.slots.onEvent(id, (eventJson) => {
-        onClick(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
-      });
+      const dispose = registerSlotEvent(host, id, onClick);
+      return { id, dispose };
     }
-    return id;
+    return { id, dispose: () => {} };
   };
+
+  const guiRuleDisposers = new Map<string, () => void>();
+  const chatbarButtonDisposers = new Map<string, () => void>();
+  const contextMenuDisposers = new Map<string, () => void>();
+  const settingsSectionDisposers = new Map<string, () => void>();
+  const modalDisposers = new Map<string, () => void>();
 
   const mountedButtons = new Map<string, ChatbarButtonSpec>();
   const normalizeIconPath = (name: string): string => {
@@ -621,7 +778,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   const gui: GuiClient = {
     ...createTitleBar(() => resolveHost().gui, {
       pluginId: pluginIdOf,
-      bindClick: (onClick) => bindClick(resolveHost(), onClick),
+      bindClick: (onClick) => bindClick(resolveHost(), onClick).id,
+      unbindClick: disposeSlotEvent,
       setIcon: applyIconRef,
     }),
     ...createDecorate({
@@ -633,43 +791,87 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     prepend(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("prepend", ruleId);
+      guiRuleDisposers.get(id)?.();
       const flat = bindTreeHandlers(host, tree);
-      host.gui?.prepend(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      try {
+        host.gui?.prepend(id, selector, JSON.stringify(flat.nodes));
+      } catch (error) {
+        flat.dispose();
+        throw error;
+      }
+      guiRuleDisposers.set(id, flat.dispose);
+      const life = createLifecycle(() => {
+        if (guiRuleDisposers.get(id) === flat.dispose) guiRuleDisposers.delete(id);
+        flat.dispose();
+        host.gui?.removeRule(id);
+      });
+      return life.dispose;
     },
     append(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("append", ruleId);
+      guiRuleDisposers.get(id)?.();
       const flat = bindTreeHandlers(host, tree);
-      host.gui?.append(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      try {
+        host.gui?.append(id, selector, JSON.stringify(flat.nodes));
+      } catch (error) {
+        flat.dispose();
+        throw error;
+      }
+      guiRuleDisposers.set(id, flat.dispose);
+      const life = createLifecycle(() => {
+        if (guiRuleDisposers.get(id) === flat.dispose) guiRuleDisposers.delete(id);
+        flat.dispose();
+        host.gui?.removeRule(id);
+      });
+      return life.dispose;
     },
     replaceChildren(selector, tree, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("replace", ruleId);
+      guiRuleDisposers.get(id)?.();
       const flat = bindTreeHandlers(host, tree);
-      host.gui?.replaceChildren(id, selector, JSON.stringify(flat.nodes));
-      return () => host.gui?.removeRule(id);
+      try {
+        host.gui?.replaceChildren(id, selector, JSON.stringify(flat.nodes));
+      } catch (error) {
+        flat.dispose();
+        throw error;
+      }
+      guiRuleDisposers.set(id, flat.dispose);
+      const life = createLifecycle(() => {
+        if (guiRuleDisposers.get(id) === flat.dispose) guiRuleDisposers.delete(id);
+        flat.dispose();
+        host.gui?.removeRule(id);
+      });
+      return life.dispose;
     },
     removeChildren(selector, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("clear", ruleId);
+      guiRuleDisposers.get(id)?.();
+      guiRuleDisposers.delete(id);
       host.gui?.removeChildren(id, selector);
       return () => host.gui?.removeRule(id);
     },
     hide(selector, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("hide", ruleId);
+      guiRuleDisposers.get(id)?.();
+      guiRuleDisposers.delete(id);
       host.gui?.hide(id, selector);
       return () => host.gui?.removeRule(id);
     },
     patchStyle(selector, style, ruleId) {
       const host = resolveHost();
       const id = makeRuleId("style", ruleId);
+      guiRuleDisposers.get(id)?.();
+      guiRuleDisposers.delete(id);
       host.gui?.patchStyle(id, selector, JSON.stringify(normalizeStyle(style)));
       return () => host.gui?.removeRule(id);
     },
     removeRule(ruleId) {
+      guiRuleDisposers.get(ruleId)?.();
+      guiRuleDisposers.delete(ruleId);
       resolveHost().gui?.removeRule(ruleId);
     },
     registerSvgAsset(assetPath, svgSource) {
@@ -682,7 +884,8 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     addChatbarButton(opts) {
       const host = resolveHost();
-      const handlerId = bindClick(host, opts.onClick);
+      chatbarButtonDisposers.get(opts.id)?.();
+      const click = bindClick(host, opts.onClick);
       const spec: ChatbarButtonSpec = {
         button_id: opts.id,
         plugin_id: pluginIdOf(),
@@ -693,22 +896,34 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         svg_asset_path: opts.svgAssetPath ?? null,
         active_svg_asset_path: opts.activeSvgAssetPath ?? null,
         active: Boolean(opts.active),
-        handler_id: handlerId,
+        handler_id: click.id,
       };
+      try {
+        host.gui?.addChatbarButton(JSON.stringify(spec));
+      } catch (error) {
+        click.dispose();
+        throw error;
+      }
       mountedButtons.set(opts.id, spec);
-      host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
+      chatbarButtonDisposers.set(opts.id, click.dispose);
+      const life = createLifecycle(() => {
+        if (chatbarButtonDisposers.get(opts.id) === click.dispose) chatbarButtonDisposers.delete(opts.id);
+        click.dispose();
         mountedButtons.delete(opts.id);
         host.gui?.removeChatbarButton(opts.id);
-      };
+      });
+      return life.dispose;
     },
     removeChatbarButton(buttonId) {
+      chatbarButtonDisposers.get(buttonId)?.();
+      chatbarButtonDisposers.delete(buttonId);
       mountedButtons.delete(buttonId);
       resolveHost().gui?.removeChatbarButton(buttonId);
     },
     mountChatbarButton(opts) {
       const host = resolveHost();
-      const handlerId = bindClick(host, opts.onClick);
+      chatbarButtonDisposers.get(opts.id)?.();
+      const click = bindClick(host, opts.onClick);
       const spec: ChatbarButtonSpec = {
         button_id: opts.id,
         plugin_id: pluginIdOf(),
@@ -719,63 +934,89 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         svg_asset_path: null,
         active_svg_asset_path: null,
         active: Boolean(opts.active),
-        handler_id: handlerId,
+        handler_id: click.id,
       };
       applyIconRef(opts.icon, false, spec);
       applyIconRef(opts.activeIcon, true, spec);
+      try {
+        host.gui?.addChatbarButton(JSON.stringify(spec));
+      } catch (error) {
+        click.dispose();
+        throw error;
+      }
       mountedButtons.set(opts.id, spec);
-      host.gui?.addChatbarButton(JSON.stringify(spec));
-      return () => {
+      chatbarButtonDisposers.set(opts.id, click.dispose);
+      const life = createLifecycle(() => {
+        if (chatbarButtonDisposers.get(opts.id) === click.dispose) chatbarButtonDisposers.delete(opts.id);
+        click.dispose();
         mountedButtons.delete(opts.id);
         host.gui?.removeChatbarButton(opts.id);
-      };
+      });
+      return life.dispose;
     },
     updateChatbarButton(opts) {
       const host = resolveHost();
       const prev = mountedButtons.get(opts.id);
+      let newClick: { id: HandlerId; dispose: () => void } | null = null;
       const spec: ChatbarButtonSpec = prev
         ? { ...prev }
-        : {
-            button_id: opts.id,
-            plugin_id: pluginIdOf(),
-            anchor: opts.anchor ?? "left-of-gift",
-            tooltip: opts.tooltip ?? "",
-            icon_id: 0,
-            active_icon_id: null,
-            svg_asset_path: null,
-            active_svg_asset_path: null,
-            active: Boolean(opts.active),
-            handler_id: bindClick(host, opts.onClick),
-          };
+        : (() => {
+            newClick = bindClick(host, opts.onClick);
+            return {
+              button_id: opts.id,
+              plugin_id: pluginIdOf(),
+              anchor: opts.anchor ?? "left-of-gift",
+              tooltip: opts.tooltip ?? "",
+              icon_id: 0,
+              active_icon_id: null,
+              svg_asset_path: null,
+              active_svg_asset_path: null,
+              active: Boolean(opts.active),
+              handler_id: newClick.id,
+            };
+          })();
       if (opts.anchor !== undefined) spec.anchor = opts.anchor;
       if (opts.tooltip !== undefined) spec.tooltip = opts.tooltip;
       if (opts.active !== undefined) spec.active = Boolean(opts.active);
       if (prev && opts.onClick !== undefined) {
-        spec.handler_id = bindClick(host, opts.onClick);
+        chatbarButtonDisposers.get(opts.id)?.();
+        newClick = bindClick(host, opts.onClick);
+        spec.handler_id = newClick.id;
       }
       applyIconRef(opts.icon, false, spec);
       applyIconRef(opts.activeIcon, true, spec);
       mountedButtons.set(opts.id, spec);
+      if (newClick) chatbarButtonDisposers.set(opts.id, newClick.dispose);
       host.gui?.addChatbarButton(JSON.stringify(spec));
     },
     unmountChatbarButton(buttonId) {
+      chatbarButtonDisposers.get(buttonId)?.();
+      chatbarButtonDisposers.delete(buttonId);
       mountedButtons.delete(buttonId);
       resolveHost().gui?.removeChatbarButton(buttonId);
     },
     addContextMenuItem(opts) {
       const host = resolveHost();
-      const handlerId = bindClick(host, opts.onClick);
+      contextMenuDisposers.get(opts.id)?.();
+      const click = bindClick(host, opts.onClick);
       const spec: ContextMenuItemSpec = {
         item_id: opts.id,
         plugin_id: pluginIdOf(),
         label: opts.label,
         danger: Boolean(opts.danger),
-        handler_id: handlerId,
+        handler_id: click.id,
       };
-      host.gui?.addContextMenuItem(JSON.stringify(spec));
+      try {
+        host.gui?.addContextMenuItem(JSON.stringify(spec));
+      } catch (error) {
+        click.dispose();
+        throw error;
+      }
+      contextMenuDisposers.set(opts.id, click.dispose);
     },
     registerSettingsSection(opts) {
       const host = resolveHost();
+      settingsSectionDisposers.get(opts.id)?.();
       const flat = bindTreeHandlers(host, opts.tree);
       const spec: PluginSettingsSectionSpec = {
         section_id: opts.id,
@@ -785,7 +1026,13 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         root: flat.root,
         nodes: flat.nodes,
       };
-      host.gui?.registerSettingsSection(JSON.stringify(spec));
+      try {
+        host.gui?.registerSettingsSection(JSON.stringify(spec));
+      } catch (error) {
+        flat.dispose();
+        throw error;
+      }
+      settingsSectionDisposers.set(opts.id, flat.dispose);
     },
     registerSettingsSchema(defs) {
       const host = resolveHost();
@@ -798,10 +1045,16 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     openModal(opts) {
       const host = resolveHost();
+      modalDisposers.get(opts.id)?.();
       const bodyFlat = bindTreeHandlers(host, opts.body, 1);
       const maxBodyId = bodyFlat.nodes.reduce((max, n) => (n.id > max ? n.id : max), 0);
       const footerFlat = opts.footer ? bindTreeHandlers(host, opts.footer, maxBodyId + 1) : null;
-      const onCloseId = opts.onClose !== undefined ? bindClick(host, opts.onClose) : null;
+      const onClose = opts.onClose !== undefined ? bindClick(host, opts.onClose) : null;
+      const disposeHandlers = () => {
+        bodyFlat.dispose();
+        footerFlat?.dispose();
+        onClose?.dispose();
+      };
       const spec: ModalSpec = {
         modal_id: opts.id,
         plugin_id: pluginIdOf(),
@@ -812,15 +1065,42 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         body_nodes: bodyFlat.nodes,
         footer_root: footerFlat ? footerFlat.root : null,
         footer_nodes: footerFlat ? footerFlat.nodes : [],
-        on_close: onCloseId,
+        on_close: onClose ? onClose.id : null,
       };
-      host.gui?.openModal?.(JSON.stringify(spec));
-      return () => host.gui?.closeModal?.(opts.id);
+      try {
+        host.gui?.openModal?.(JSON.stringify(spec));
+      } catch (error) {
+        disposeHandlers();
+        throw error;
+      }
+      modalDisposers.set(opts.id, disposeHandlers);
+      const life = createLifecycle(() => {
+        if (modalDisposers.get(opts.id) === disposeHandlers) modalDisposers.delete(opts.id);
+        disposeHandlers();
+        host.gui?.closeModal?.(opts.id);
+      });
+      return life.dispose;
     },
     closeModal(modalId) {
+      if (modalId) {
+        modalDisposers.get(modalId)?.();
+        modalDisposers.delete(modalId);
+      } else {
+        for (const dispose of modalDisposers.values()) dispose();
+        modalDisposers.clear();
+      }
       resolveHost().gui?.closeModal?.(modalId);
     },
     clearAll() {
+      for (const dispose of guiRuleDisposers.values()) dispose();
+      guiRuleDisposers.clear();
+      for (const dispose of chatbarButtonDisposers.values()) dispose();
+      chatbarButtonDisposers.clear();
+      for (const dispose of contextMenuDisposers.values()) dispose();
+      contextMenuDisposers.clear();
+      for (const dispose of settingsSectionDisposers.values()) dispose();
+      settingsSectionDisposers.clear();
+      mountedButtons.clear();
       resolveHost().gui?.clearAll();
     },
   };
@@ -878,27 +1158,38 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     unregisterAll: () => resolveHost().commands.unregisterAll(),
   };
 
-  const registeredKeybinds = new Map<string, KeybindDef>();
+  const registeredKeybinds = new Map<string, { def: KeybindDef; dispose: () => void }>();
   const keybinds: KeybindsClient = {
     register(def, onPress) {
       const host = resolveHost();
+      registeredKeybinds.get(def.action_id)?.dispose();
+      const click = bindClick(host, () => onPress());
       const full: KeybindDef = {
         action_id: def.action_id,
         plugin_id: pluginIdOf(),
         label: def.label,
         shortcut: def.shortcut,
-        handler_id: bindClick(host, () => onPress()),
+        handler_id: click.id,
       };
-      host.keybinds.register(JSON.stringify(full));
-      registeredKeybinds.set(full.action_id, full);
-      return () => {
-        if (registeredKeybinds.get(full.action_id) !== full) return;
+      try {
+        host.keybinds.register(JSON.stringify(full));
+      } catch (error) {
+        click.dispose();
+        throw error;
+      }
+      const entry = { def: full, dispose: click.dispose };
+      registeredKeybinds.set(full.action_id, entry);
+      const life = createLifecycle(() => {
+        click.dispose();
+        if (registeredKeybinds.get(full.action_id) !== entry) return;
         registeredKeybinds.delete(full.action_id);
         host.keybinds.unregisterAll();
-        for (const other of registeredKeybinds.values()) host.keybinds.register(JSON.stringify(other));
-      };
+        for (const other of registeredKeybinds.values()) host.keybinds.register(JSON.stringify(other.def));
+      });
+      return life.dispose;
     },
     unregisterAll() {
+      for (const entry of registeredKeybinds.values()) entry.dispose();
       registeredKeybinds.clear();
       resolveHost().keybinds.unregisterAll();
     },
@@ -945,7 +1236,16 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
-    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
+    account: createAccount(() => resolveHost().account, (run) => {
+      const host = resolveHost();
+      let dispose: (() => void) | null = null;
+      const click = bindClick(host, (event) => {
+        dispose?.();
+        run(event);
+      });
+      dispose = click.dispose;
+      return click.id;
+    }),
     media: createMedia(() => resolveHost().media),
     messages: {
       ...createOutgoing(() => resolveHost().messages),

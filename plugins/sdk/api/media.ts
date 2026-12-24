@@ -1,3 +1,5 @@
+import { createLifecycle } from "../lifecycle.ts";
+
 export type MediaApp = "spotify";
 export type RepeatMode = "off" | "one" | "all";
 
@@ -50,11 +52,21 @@ export function createMedia(raw: () => RawMedia): MediaClient {
   return {
     current,
     onChange(app, run) {
-      const id = raw().watch(app, () => {
-        run(current(app));
-        raw().heard(id);
+      let id: number | null = null;
+      const life = createLifecycle(() => {
+        if (id !== null) raw().unwatch(id);
       });
-      return () => raw().unwatch(id);
+      id = raw().watch(
+        app,
+        life.guard(() => {
+          try {
+            run(current(app));
+          } finally {
+            if (life.active && id !== null) raw().heard(id);
+          }
+        }),
+      );
+      return life.dispose;
     },
     play: control("play"),
     pause: control("pause"),
