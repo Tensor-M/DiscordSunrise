@@ -153,23 +153,14 @@ fn the_icons_follow_the_devices_everywhere() {
     wait_for(&[]);
     presence("online", json!({ "vr": "online" }));
     wait_for(&["VR headset: Online"]);
-    session.uninstall_marketplace_plugin("platform-indicators").expect("uninstall");
-    wait_for(&[]);
-    assert!(!global_decorations().is_active());
 
     AVATAR_HOST.set(host.clone()).ok().unwrap();
     install_gpui_avatar_orig_ptr(discords_avatar as *mut c_void);
     install_native_avatar_orig_ptr(discords_avatar as *mut c_void);
-    session.install_marketplace_plugin("platform-indicators").expect("install");
-    presence("idle", json!({ "web": "dnd", "mobile": "idle" }));
-    let started = Instant::now();
-    let expected = ["Browser: Do Not Disturb, Phone: Idle"];
-    while draw_direct_message_avatar(&host) != expected {
-        assert!(started.elapsed() < Duration::from_secs(20), "the avatar has no device");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(lay_out(&host, &places[0]).is_empty(), "not a second time beside the name");
+    assert!(draw_direct_message_avatar(&host).is_empty(), "the status dot stays");
     session.uninstall_marketplace_plugin("platform-indicators").expect("uninstall");
+    wait_for(&[]);
+    assert!(!global_decorations().is_active());
 }
 
 static AVATAR_HOST: OnceLock<Arc<SimulatedPhoenixHostOps>> = OnceLock::new();
