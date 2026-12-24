@@ -4,6 +4,7 @@ mod exact_json;
 mod fetch;
 mod loaded;
 mod media;
+mod memory;
 mod outgoing;
 mod presences;
 mod promises;
@@ -45,7 +46,8 @@ use crate::permissions::{
 use crate::slot_evaluator::SlotEvaluator;
 use crate::ts_strip::{is_typescript_filename, strip_typescript};
 use exact_json::to_exact_json;
-use watchdog::WatchdogState;
+use memory::PluginMemory;
+use watchdog::{Deadline, WatchdogState};
 
 pub const DEFAULT_THIRD_PARTY_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WATCHDOG_TIMEOUT_MS: u64 = 50;
@@ -465,6 +467,11 @@ struct JsPluginRef {
 }
 
 impl JsPluginRef {
+    fn start_call(&self, ctx: &Ctx<'_>) -> Result<Deadline<'_>, RuntimeError> {
+        self.watchdog.memory.make_room(ctx)?;
+        Ok(self.watchdog.arm(self.timeout_ms))
+    }
+
     fn call_command(&self, inv: &CommandInvocation) -> Result<CommandResult, RuntimeError> {
         // JavaScript would round the ids if they were numbers.
         let inv_json = serde_json::json!({
@@ -499,7 +506,7 @@ impl JsPluginRef {
             return Ok(None);
         };
         self.context.with(|ctx| {
-            let _deadline = self.watchdog.arm(self.timeout_ms);
+            let _deadline = self.start_call(&ctx)?;
             let result = self.dispatch_in(&ctx, event_tag, arg1, arg2);
             promises::run_jobs(&ctx, &self.watchdog);
             result
@@ -886,7 +893,7 @@ impl JsHost {
             return Err(RuntimeError::QuickJs(format!("{plugin_id} is already running")));
         };
         plugin.context.with(|ctx| {
-            let _deadline = plugin.watchdog.arm(plugin.timeout_ms);
+            let _deadline = plugin.start_call(&ctx)?;
             let val: Value = ctx
                 .eval(script)
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &plugin.watchdog, memory_limit, plugin.timeout_ms))?;
@@ -1317,18 +1324,17 @@ impl JsHost {
         };
 
         let (runtime_opt, context, watchdog, memory_limit) = {
-            let rt = Runtime::new().map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
             let mem_limit = if manifest.builtin {
                 0
             } else {
                 self.config.third_party_memory_limit_bytes
             };
-            if mem_limit > 0 {
-                rt.set_memory_limit(mem_limit);
-            }
+            let memory = PluginMemory::new(mem_limit);
+            let rt = Runtime::new_with_alloc(memory.allocator())
+                .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
             rt.set_max_stack_size(self.config.max_stack_size_bytes);
             rt.set_loader(self.virtual_modules.clone(), self.virtual_modules.clone());
-            let wd = WatchdogState::default();
+            let wd = WatchdogState::new(memory);
             let wd_clone = wd.clone();
             rt.set_interrupt_handler(Some(Box::new(move || wd_clone.should_interrupt())));
             rt.set_host_promise_rejection_tracker(Some(Box::new(promises::track_rejection)));
@@ -1486,8 +1492,8 @@ fn map_qjs_error<'js>(
     memory_limit: usize,
     timeout_ms: u64,
 ) -> RuntimeError {
-    if watchdog.is_tripped() {
-        return RuntimeError::Timeout { timeout_ms };
+    if let Some(problem) = watchdog.problem(timeout_ms) {
+        return problem;
     }
     let caught = CaughtError::from_error(&ctx, err);
     let msg = match caught {

@@ -1,3 +1,5 @@
+use super::memory::PluginMemory;
+use crate::error::RuntimeError;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,28 +25,32 @@ pub(super) struct WatchdogState {
     clocks: Clocks,
     limits: Arc<Mutex<Option<Limits>>>,
     tripped: Arc<AtomicBool>,
-}
-
-impl Default for WatchdogState {
-    fn default() -> Self {
-        Self::with_clocks(Clocks {
-            now: clock_time,
-            worked: thread_work_time,
-        })
-    }
+    pub(super) memory: PluginMemory,
+    ran_out: Arc<AtomicBool>,
 }
 
 impl WatchdogState {
-    fn with_clocks(clocks: Clocks) -> Self {
+    pub(super) fn new(memory: PluginMemory) -> Self {
+        let clocks = Clocks {
+            now: clock_time,
+            worked: thread_work_time,
+        };
+        Self::with_clocks(clocks, memory)
+    }
+
+    fn with_clocks(clocks: Clocks, memory: PluginMemory) -> Self {
         Self {
             clocks,
             limits: Arc::default(),
             tripped: Arc::default(),
+            memory,
+            ran_out: Arc::default(),
         }
     }
 
     pub(super) fn arm(&self, timeout_ms: u64) -> Deadline<'_> {
         self.tripped.store(false, Ordering::Release);
+        self.ran_out.store(false, Ordering::Release);
         let limit = Duration::from_millis(timeout_ms.max(1));
         let now = (self.clocks.now)();
         *self.limits.lock() = Some(Limits {
@@ -59,10 +65,22 @@ impl WatchdogState {
         self.tripped.load(Ordering::Acquire)
     }
 
+    pub(super) fn problem(&self, timeout_ms: u64) -> Option<RuntimeError> {
+        if self.ran_out.load(Ordering::Acquire) {
+            return Some(self.memory.limit_error());
+        }
+        self.is_tripped().then_some(RuntimeError::Timeout { timeout_ms })
+    }
+
     pub(super) fn should_interrupt(&self) -> bool {
         let Some(limits) = *self.limits.lock() else {
             return false;
         };
+        if self.memory.is_over_limit() {
+            self.ran_out.store(true, Ordering::Release);
+            self.tripped.store(true, Ordering::Release);
+            return true;
+        }
         let now = (self.clocks.now)();
         if now < limits.check_from {
             return false;
@@ -165,10 +183,11 @@ mod tests {
 
     fn watchdog() -> WatchdogState {
         at(1000, 300);
-        WatchdogState::with_clocks(Clocks {
+        let clocks = Clocks {
             now: || Duration::from_millis(NOW.get()),
             worked: || Duration::from_millis(WORKED.get()),
-        })
+        };
+        WatchdogState::with_clocks(clocks, PluginMemory::new(0))
     }
 
     #[test]
@@ -197,10 +216,11 @@ mod tests {
 
     #[test]
     fn only_the_clock_counts_if_windows_does_not_say_how_long_the_thread_worked() {
-        let watchdog = WatchdogState::with_clocks(Clocks {
+        let clocks = Clocks {
             worked: || Duration::MAX,
             ..watchdog().clocks
-        });
+        };
+        let watchdog = WatchdogState::with_clocks(clocks, PluginMemory::new(0));
         let _deadline = watchdog.arm(50);
         at(1049, 0);
         assert!(!watchdog.should_interrupt());
