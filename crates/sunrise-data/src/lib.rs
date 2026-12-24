@@ -2,6 +2,7 @@ pub mod ca;
 mod current_call;
 pub mod error;
 pub mod fetch;
+pub(crate) mod http_client;
 pub mod marketplace;
 pub mod proto;
 pub mod proxy;
