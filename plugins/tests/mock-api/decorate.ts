@@ -5,14 +5,16 @@ const KEPT_ROWS = 768;
 
 export function createMockDecorate(send: (handlerId: number, eventJson: string) => void) {
   type Rows = Map<string, DrawnDecoration | null>;
-  const decorators = new Map<number, { prefix: string; beside?: string; rows: Rows }>();
+  const decorators = new Map<number, { prefix: string; place: string; rows: Rows }>();
   const ask = (handlerId: number, ids: string[]) => {
     if (ids.length > 0) send(handlerId, JSON.stringify({ Submit: JSON.stringify(ids) }));
   };
-  const state = { canReplaceStatusDots: true };
+  const state = { canReplaceStatusDots: true, canShowMenuTranslate: true };
+  let menuTranslate: number | null = null;
   const raw: RawDecorate = {
     canReplaceStatusDots: () => state.canReplaceStatusDots,
-    addDecorator: (prefix, handlerId, beside) => void decorators.set(handlerId, { prefix, beside, rows: new Map() }),
+    addDecorator: (prefix, handlerId, beside, placeJson) =>
+      void decorators.set(handlerId, { prefix, place: placeJson ?? beside ?? "end", rows: new Map() }),
     setDecorations(handlerId, drawnJson) {
       for (const drawing of JSON.parse(drawnJson) as DrawnDecoration[]) {
         const rows = decorators.get(handlerId)?.rows;
@@ -25,6 +27,11 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
       ask(handlerId, ids.filter((id) => known.includes(id)));
     },
     removeDecorator: (handlerId) => void decorators.delete(handlerId),
+    canShowMenuTranslate: () => state.canShowMenuTranslate,
+    showMenuTranslate: (handlerId) => void (menuTranslate = handlerId),
+    hideMenuTranslate(handlerId) {
+      if (menuTranslate === handlerId) menuTranslate = null;
+    },
   };
   const see = (rows: Rows, id: string) => {
     const row = rows.get(id);
@@ -49,14 +56,23 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
       return [...decorators.values()].map(({ prefix }) => prefix);
     },
     placesOf(prefix: string) {
-      return [...decorators.values()].flatMap((it) => (it.prefix === prefix ? [it.beside ?? "end"] : []));
+      return [...decorators.values()].flatMap((it) => (it.prefix === prefix ? [it.place] : []));
     },
-    clear: () => decorators.clear(),
+    get isMenuTranslateShown() {
+      return menuTranslate !== null;
+    },
+    pressMenuTranslate(id: string, language: string | null = null) {
+      if (menuTranslate !== null) send(menuTranslate, JSON.stringify({ Submit: JSON.stringify({ id, language }) }));
+    },
+    clear() {
+      decorators.clear();
+      menuTranslate = null;
+    },
     get shownNodes(): UiNode[] {
       return [...decorators.values()].flatMap(({ rows }) => [...rows.values()].flatMap((row) => row?.nodes ?? []));
     },
     get listeners() {
-      return [...decorators.keys()];
+      return [...decorators.keys(), ...(menuTranslate === null ? [] : [menuTranslate])];
     },
     show(name: string): UiNode[][] {
       return drawings(name).flatMap(({ root, nodes }) => (root == null ? [] : [nodes ?? []]));

@@ -21,6 +21,7 @@ pub mod update;
 pub mod net;
 mod node_render;
 pub mod pe;
+mod menu_translate;
 mod read_all;
 mod removed_messages;
 pub mod sandbox_shield;

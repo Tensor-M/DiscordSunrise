@@ -2,6 +2,9 @@ use sunrise_abi::{
     BridgeError, Decoration, DecoratorSpec, HandlerId, RowDecorator, ShadowStoreReader, Snowflake,
 };
 use sunrise_gpui::decorate::global_decorations;
+use sunrise_gpui::menu_translate::{
+    hide_menu_translate, is_menu_translate_hook_installed, show_menu_translate,
+};
 
 use super::SunriseHostBridge;
 
@@ -47,6 +50,28 @@ impl RowDecorator for SunriseHostBridge {
 
     fn remove_decorator(&self, plugin_id: &str, handler_id: HandlerId) -> Result<(), BridgeError> {
         global_decorations().remove(plugin_id, handler_id);
+        Ok(())
+    }
+
+    fn can_show_menu_translate(&self) -> bool {
+        is_menu_translate_hook_installed()
+    }
+
+    fn show_menu_translate(
+        &self,
+        plugin_id: &str,
+        handler_id: HandlerId,
+    ) -> Result<(), BridgeError> {
+        show_menu_translate(plugin_id, handler_id);
+        Ok(())
+    }
+
+    fn hide_menu_translate(
+        &self,
+        plugin_id: &str,
+        handler_id: HandlerId,
+    ) -> Result<(), BridgeError> {
+        hide_menu_translate(plugin_id, Some(handler_id));
         Ok(())
     }
 }

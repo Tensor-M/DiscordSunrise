@@ -6,12 +6,22 @@ use sunrise_abi::{
 use super::*;
 
 #[derive(Default)]
-pub(super) struct Pending(Vec<DecoratorSpec>);
+pub(super) struct Pending {
+    decorators: Vec<DecoratorSpec>,
+    menu_translate: Option<HandlerId>,
+}
 
 impl Pending {
-    pub(super) fn commit(self, bridge: &dyn HostBridge) -> Result<(), RuntimeError> {
-        for decorator in self.0 {
+    pub(super) fn commit(
+        self,
+        bridge: &dyn HostBridge,
+        plugin_id: &str,
+    ) -> Result<(), RuntimeError> {
+        for decorator in self.decorators {
             bridge.add_decorator(decorator)?;
+        }
+        if let Some(handler_id) = self.menu_translate {
+            bridge.show_menu_translate(plugin_id, handler_id)?;
         }
         Ok(())
     }
@@ -55,7 +65,8 @@ pub(super) fn add_to<'js>(
             move |ctx: Ctx<'js>,
                   prefix: String,
                   handler_id: HandlerId,
-                  beside: rquickjs::function::Opt<Option<String>>|
+                  beside: rquickjs::function::Opt<Option<String>>,
+                  place: rquickjs::function::Opt<Option<String>>|
                   -> rquickjs::Result<()> {
                 st.broker
                     .require(PluginPermission::UI_SLOTS, "gui.decorate")
@@ -64,13 +75,16 @@ pub(super) fn add_to<'js>(
                     plugin_id: st.plugin_id.clone(),
                     handler_id,
                     prefix,
-                    place: match beside.0.flatten().as_deref() {
-                        Some("name") => DecorationPlace::Name,
+                    place: match (place.0.flatten(), beside.0.flatten().as_deref()) {
+                        (Some(place), _) => {
+                            serde_json::from_str(&place).map_err(|e| throw_js(&ctx, e.into()))?
+                        }
+                        (None, Some("name")) => DecorationPlace::Name,
                         _ => DecorationPlace::End,
                     },
                 };
                 if st.is_staging() {
-                    st.pending.lock().decorators.0.push(decorator);
+                    st.pending.lock().decorators.decorators.push(decorator);
                     return Ok(());
                 }
                 st.bridge
@@ -141,6 +155,58 @@ pub(super) fn add_to<'js>(
     )
     .map_err(make_err)?;
 
+    let st = state.clone();
+    gui.set(
+        "canShowMenuTranslate",
+        Function::new(ctx.clone(), move || st.bridge.can_show_menu_translate()).map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "showMenuTranslate",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, handler_id: HandlerId| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.showMenuTranslate")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    st.pending.lock().decorators.menu_translate = Some(handler_id);
+                    return Ok(());
+                }
+                st.bridge
+                    .show_menu_translate(&st.plugin_id, handler_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "hideMenuTranslate",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, handler_id: HandlerId| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.hideMenuTranslate")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    let shown = &mut st.pending.lock().decorators.menu_translate;
+                    shown.take_if(|shown| *shown == handler_id);
+                    return Ok(());
+                }
+                st.bridge
+                    .hide_menu_translate(&st.plugin_id, handler_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
     let st = state;
     gui.set(
         "removeDecorator",
@@ -152,7 +218,7 @@ pub(super) fn add_to<'js>(
                     .map_err(|e| throw_js(&ctx, e))?;
                 if st.is_staging() {
                     let mut pending = st.pending.lock();
-                    pending.decorators.0.retain(|added| added.handler_id != handler_id);
+                    pending.decorators.decorators.retain(|added| added.handler_id != handler_id);
                     return Ok(());
                 }
                 st.bridge

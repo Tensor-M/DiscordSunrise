@@ -31,6 +31,7 @@ export function assertPluginClean(host: MockHost): void {
   expect(host.state.keybinds.length).toBe(0);
   expect(host.state.gatewayHandlers.length).toBe(0);
   expect(host.decorate.prefixes.length).toBe(0);
+  expect(host.decorate.isMenuTranslateShown).toBe(false);
   expect(host.outgoing.listening).toBe(0);
   expect(host.loaded.listening).toBe(0);
 }

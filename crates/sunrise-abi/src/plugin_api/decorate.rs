@@ -4,12 +4,17 @@ use crate::bridge::BridgeError;
 use crate::store::Snowflake;
 use crate::ui::{HandlerId, NodeId, StyleProps, UiNode};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecorationPlace {
     #[default]
     End,
     Name,
+    Before {
+        names: Vec<String>,
+        #[serde(default)]
+        without: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +65,26 @@ pub trait RowDecorator: Send + Sync {
     }
 
     fn remove_decorator(
+        &self,
+        _plugin_id: &str,
+        _handler_id: HandlerId,
+    ) -> Result<(), BridgeError> {
+        Err(unavailable())
+    }
+
+    fn can_show_menu_translate(&self) -> bool {
+        false
+    }
+
+    fn show_menu_translate(
+        &self,
+        _plugin_id: &str,
+        _handler_id: HandlerId,
+    ) -> Result<(), BridgeError> {
+        Err(unavailable())
+    }
+
+    fn hide_menu_translate(
         &self,
         _plugin_id: &str,
         _handler_id: HandlerId,

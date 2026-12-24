@@ -15,8 +15,8 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::bridge::SunriseHostBridge;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const FIRST_CHECK: Duration = Duration::from_secs(15);
-const CHECK_EVERY: Duration = Duration::from_secs(3 * 60 * 60);
+const FIRST_CHECK: Duration = Duration::from_secs(5);
+const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 const INFO_TIMEOUT: Duration = Duration::from_secs(30);
 const APP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_INFO_BYTES: usize = 64 * 1024;
@@ -39,13 +39,15 @@ pub fn watch_for_updates(bridge: Arc<SunriseHostBridge>, data_dir: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("sunrise-updates".to_owned())
         .spawn(move || {
-            set_update_ready(saved_update(&data_dir, &source).is_some());
+            let mut ready = saved_update(&data_dir, &source);
+            set_update_ready(ready.is_some());
             std::thread::sleep(FIRST_CHECK);
             loop {
-                match download_update(&data_dir, &source) {
+                match download_update(&data_dir, &source, ready.as_ref()) {
                     Ok(Some(update)) => {
                         tracing::info!(version = %update.version, "a Sunrise update is ready");
                         set_update_ready(true);
+                        ready = Some(update);
                     }
                     Ok(None) => {}
                     Err(err) => tracing::warn!(error = %err, "could not check for updates"),
@@ -63,16 +65,15 @@ fn saved_update(data_dir: &Path, source: &UpdateSource) -> Option<Update> {
 fn download_update(
     data_dir: &Path,
     source: &UpdateSource,
+    ready: Option<&Update>,
 ) -> Result<Option<Update>, Box<dyn std::error::Error>> {
     let json = download(source.url, MAX_INFO_BYTES, INFO_TIMEOUT)?;
     let update = read_update(&json, &source.key)?;
-    if !is_newer(&update.version, VERSION) {
+    if !is_newer(&update.version, VERSION) || ready == Some(&update) {
         return Ok(None);
     }
-    if saved_update(data_dir, source).as_ref() != Some(&update) {
-        let app = download(&update.url, MAX_APP_BYTES, APP_TIMEOUT)?;
-        save_update(data_dir, &update, &app)?;
-    }
+    let app = download(&update.url, MAX_APP_BYTES, APP_TIMEOUT)?;
+    save_update(data_dir, &update, &app)?;
     Ok(Some(update))
 }
 
