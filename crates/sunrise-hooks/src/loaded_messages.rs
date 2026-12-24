@@ -61,6 +61,9 @@ unsafe extern "C" fn message_from_json_detour(
     len: usize,
 ) -> *mut u8 {
     let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
+    if orig == 0 {
+        return message;
+    }
     let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
     let answer = unsafe { orig(message, json, len) };
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -153,4 +156,20 @@ fn only_calls_one(pe: &PeImage, rva: u32) -> bool {
             && f.len() <= MAX_READER_LEN
             && decode(pe, f).iter().filter_map(call_target).count() == 1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_from_json_detour_returns_message_when_orig_is_uninitialized() {
+        install_message_from_json_orig(0);
+        let mut buf = [0u8; 8];
+        let ptr = buf.as_mut_ptr();
+        assert_eq!(
+            unsafe { message_from_json_detour(ptr, std::ptr::null(), 0) },
+            ptr
+        );
+    }
 }

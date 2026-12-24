@@ -159,7 +159,11 @@ pub unsafe extern "C" fn sunrise_cached_server_detour(
     json: *const u8,
     json_len: usize,
 ) -> *mut i64 {
-    let orig: FnServerRow = unsafe { std::mem::transmute(ORIG_SERVER.load(Ordering::Acquire)) };
+    let orig = ORIG_SERVER.load(Ordering::Acquire);
+    if orig.is_null() {
+        return out;
+    }
+    let orig: FnServerRow = unsafe { std::mem::transmute(orig) };
     let result = unsafe { orig(out, closure, id, id_len, json, json_len) };
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let is_ok = unsafe { out.read_unaligned() } == SERVER_OK;
@@ -176,8 +180,11 @@ pub unsafe extern "C" fn sunrise_cached_channel_detour(
     json: *const u8,
     json_len: usize,
 ) -> *mut i64 {
-    let orig: FnChannelFromJson =
-        unsafe { std::mem::transmute(ORIG_CHANNEL.load(Ordering::Acquire)) };
+    let orig = ORIG_CHANNEL.load(Ordering::Acquire);
+    if orig.is_null() {
+        return out;
+    }
+    let orig: FnChannelFromJson = unsafe { std::mem::transmute(orig) };
     let result = unsafe { orig(out, json, json_len) };
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let is_channel = unsafe { out.cast::<i32>().read_unaligned() } != NOT_A_CHANNEL as i32;
@@ -186,4 +193,35 @@ pub unsafe extern "C" fn sunrise_cached_channel_detour(
         }
     }));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detours_return_out_when_orig_is_null() {
+        install_cached_server_orig(0);
+        install_cached_channel_orig(0);
+
+        let mut out = 0i64;
+        let out_ptr: *mut i64 = &mut out;
+        assert_eq!(
+            unsafe {
+                sunrise_cached_server_detour(
+                    out_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            out_ptr
+        );
+        assert_eq!(
+            unsafe { sunrise_cached_channel_detour(out_ptr, std::ptr::null(), 0) },
+            out_ptr
+        );
+    }
 }

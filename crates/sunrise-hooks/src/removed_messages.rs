@@ -45,8 +45,11 @@ unsafe extern "C" fn remove_message_detour(
             callback(channel_id, message_id);
         }
     }));
-    let orig: FnRemoveMessage =
-        unsafe { std::mem::transmute(ORIG_REMOVE_MESSAGE.load(Ordering::Acquire)) };
+    let orig = ORIG_REMOVE_MESSAGE.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    let orig: FnRemoveMessage = unsafe { std::mem::transmute(orig) };
     unsafe { orig(client, channel_id, message_id) }
 }
 
@@ -101,6 +104,7 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static STEPS_TAKEN: Mutex<Vec<(&str, u64, u64)>> = Mutex::new(Vec::new());
 
     unsafe extern "C" fn test_remove(_client: *mut u8, channel_id: u64, message_id: u64) -> usize {
@@ -110,6 +114,8 @@ mod tests {
 
     #[test]
     fn sunrise_hears_of_a_message_before_it_is_gone() {
+        let _guard = TEST_LOCK.lock();
+        STEPS_TAKEN.lock().clear();
         install_remove_message_orig(test_remove as *const () as usize);
         set_removed_message_callback(|channel_id, message_id| {
             STEPS_TAKEN.lock().push(("told", channel_id, message_id));
@@ -123,5 +129,15 @@ mod tests {
         }
         let steps = [15, 16].map(|id| [("told", 400, id), ("removed", 400, id)]);
         assert_eq!(*STEPS_TAKEN.lock(), steps.concat());
+    }
+
+    #[test]
+    fn remove_message_detour_returns_zero_when_orig_is_uninitialized() {
+        let _guard = TEST_LOCK.lock();
+        install_remove_message_orig(0);
+        assert_eq!(
+            unsafe { remove_message_detour(std::ptr::null_mut(), 400, 99) },
+            0
+        );
     }
 }
