@@ -58,23 +58,77 @@ struct Target {
 impl Target {
     fn parse(url: &str) -> Result<Self, DataError> {
         let invalid = || DataError::InvalidArgument("this is not a web address".to_owned());
-        let uri: Uri = url.trim().parse().map_err(|_| invalid())?;
+        if url.chars().any(|c| c.is_ascii_control()) {
+            return Err(invalid());
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\\')
+        {
+            return Err(invalid());
+        }
+        let uri: Uri = trimmed.parse().map_err(|_| invalid())?;
         let is_https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
             _ => return Err(invalid()),
         };
-        let host = uri.host().filter(|host| !host.is_empty()).ok_or_else(invalid)?;
+        let authority = uri.authority().ok_or_else(invalid)?;
+        let authority_str = authority.as_str();
+        if authority_str.contains('@') {
+            return Err(invalid());
+        }
+        let raw_host = authority.host();
+        let rest = authority_str.strip_prefix(raw_host).ok_or_else(invalid)?;
+        let port = if rest.is_empty() {
+            if is_https { 443 } else { 80 }
+        } else {
+            let port_str = rest.strip_prefix(':').ok_or_else(invalid)?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let port: u16 = port_str.parse().map_err(|_| invalid())?;
+            if port == 0 {
+                return Err(invalid());
+            }
+            port
+        };
+        if raw_host.is_empty()
+            || raw_host.contains('*')
+            || raw_host.starts_with('.')
+            || raw_host.ends_with('.')
+            || raw_host.contains("..")
+        {
+            return Err(invalid());
+        }
+        let host = if raw_host.starts_with('[') || raw_host.ends_with(']') {
+            let inner = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(invalid)?;
+            let addr: Ipv6Addr = inner.parse().map_err(|_| invalid())?;
+            addr.to_string()
+        } else {
+            raw_host.to_ascii_lowercase()
+        };
         Ok(Self {
             is_https,
-            host: host.trim_matches(['[', ']']).to_ascii_lowercase(),
-            port: uri.port_u16().unwrap_or(if is_https { 443 } else { 80 }),
+            host,
+            port,
             path: uri.path_and_query().map_or("/", |path| path.as_str()).to_owned(),
         })
     }
 
-    fn follow(&self, location: &str) -> Option<Self> {
+    fn follow(&self, location: &str, allow_private_ips: bool) -> Option<Self> {
         if location.starts_with('/') && !location.starts_with("//") {
+            if location
+                .chars()
+                .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '\\')
+            {
+                return None;
+            }
             let path = location.split('#').next()?.to_owned();
             return Some(Self {
                 path,
@@ -85,7 +139,10 @@ impl Target {
         let is_same = |next: &Self| {
             (next.is_https, &next.host, next.port) == (self.is_https, &self.host, self.port)
         };
-        Self::parse(location).ok().filter(is_same)
+        Self::parse(location)
+            .ok()
+            .filter(|next| next.is_https || allow_private_ips)
+            .filter(is_same)
     }
 
     fn host_header(&self) -> String {
@@ -99,7 +156,13 @@ impl Target {
         }
     }
 
-    async fn addresses(&self) -> Result<Vec<SocketAddr>, DataError> {
+    async fn addresses(&self, allow_private_ips: bool) -> Result<Vec<SocketAddr>, DataError> {
+        if !allow_private_ips && !self.is_https {
+            return Err(DataError::DisallowedHost(format!(
+                "{} needs an address that starts with https://",
+                self.host
+            )));
+        }
         let found = tokio::net::lookup_host((self.host.as_str(), self.port))
             .await
             .map_err(|_| DataError::Proxy(format!("{} was not found", self.host)))?;
@@ -138,7 +201,12 @@ impl PluginHttp {
         })
     }
 
-    pub async fn send(&self, url: &str, options: &FetchOptions) -> Result<FetchReply, DataError> {
+    pub async fn send(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+        allow_private_ips: bool,
+    ) -> Result<FetchReply, DataError> {
         let mut target = Target::parse(url)?;
         let host = target.host.clone();
         let method = options.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
@@ -146,12 +214,12 @@ impl PluginHttp {
             .map_err(|_| DataError::InvalidArgument("unknown method".to_owned()))?;
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
-                let reply = self.send_once(&target, &method, options).await?;
+                let reply = self.send_once(&target, &method, options, allow_private_ips).await?;
                 let next = reply
                     .headers
                     .get("location")
                     .filter(|_| (300..400).contains(&reply.status) && method == Method::GET)
-                    .and_then(|location| target.follow(location));
+                    .and_then(|location| target.follow(location, allow_private_ips));
                 match next {
                     Some(next) => target = next,
                     None => return Ok(reply),
@@ -172,10 +240,14 @@ impl PluginHttp {
         target: &Target,
         method: &Method,
         options: &FetchOptions,
+        allow_private_ips: bool,
     ) -> Result<FetchReply, DataError> {
         let failed = |_| DataError::Proxy(format!("the connection to {} broke", target.host));
-        let (v4, v6): (Vec<_>, Vec<_>) =
-            target.addresses().await?.into_iter().partition(SocketAddr::is_ipv4);
+        let (v4, v6): (Vec<_>, Vec<_>) = target
+            .addresses(allow_private_ips)
+            .await?
+            .into_iter()
+            .partition(SocketAddr::is_ipv4);
         let attempts = [v4, v6].map(|addresses| {
             Box::pin(async move { TcpStream::connect(&addresses[..]).await })
         });
@@ -295,7 +367,7 @@ mod tests {
         }))
         .unwrap();
         let url = format!("http://localhost:{port}/translate?to=de");
-        let reply = http().send(&url, &options).await.unwrap();
+        let reply = http().send(&url, &options, true).await.unwrap();
         assert_eq!((reply.status, reply.body.as_str()), (200, "grüße"));
         assert_eq!(reply.headers["x-made-up"], "1");
 
@@ -313,13 +385,13 @@ mod tests {
         let (port, server) = serve(vec![moved("/b"), ok("b"), elsewhere, moved("/c")]).await;
         let url = format!("http://127.0.0.1:{port}/a");
         let get = FetchOptions::default();
-        assert_eq!(http().send(&url, &get).await.unwrap().body, "b");
-        assert_eq!(http().send(&url, &get).await.unwrap().status, 302);
+        assert_eq!(http().send(&url, &get, true).await.unwrap().body, "b");
+        assert_eq!(http().send(&url, &get, true).await.unwrap().status, 302);
         let post = FetchOptions {
             method: Some("POST".to_owned()),
             ..FetchOptions::default()
         };
-        assert_eq!(http().send(&url, &post).await.unwrap().status, 302);
+        assert_eq!(http().send(&url, &post, true).await.unwrap().status, 302);
         assert_eq!(server.await.unwrap().len(), 4);
         assert!(!other.is_finished(), "the other server was asked");
         other.abort();
@@ -330,7 +402,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let http = PluginHttp::new(Duration::from_millis(100)).unwrap();
-        let err = http.send(&url, &FetchOptions::default()).await.unwrap_err();
+        let err = http.send(&url, &FetchOptions::default(), true).await.unwrap_err();
         assert!(err.to_string().contains("did not answer"), "{err}");
     }
 
@@ -343,11 +415,31 @@ mod tests {
             assert!(!is_at_home(ip.parse().unwrap()), "{ip}");
         }
         let get = FetchOptions::default();
-        let err = http().send("http://8.8.8.8/", &get).await.unwrap_err();
+        let err = http().send("http://8.8.8.8/", &get, true).await.unwrap_err();
         assert!(matches!(err, DataError::DisallowedHost(_)), "{err}");
-        for url in ["ftp://localhost/", "localhost", "https://", ""] {
-            let err = http().send(url, &get).await.unwrap_err();
+        for url in [
+            "ftp://localhost/",
+            "localhost",
+            "https://",
+            "",
+            "https://user@example.com/",
+            "https://example.com\\evil.com/",
+            "https://example.com:notaport/",
+            "https://example.com:99999/",
+            "https://example.com./",
+        ] {
+            let err = http().send(url, &get, true).await.unwrap_err();
             assert!(matches!(err, DataError::InvalidArgument(_)), "{url}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_on_the_internet_does_not_lead_into_the_home_network() {
+        let (port, server) = serve(vec![ok("router")]).await;
+        let url = format!("http://localhost:{port}/");
+        let err = http().send(&url, &FetchOptions::default(), false).await.unwrap_err();
+        assert!(matches!(err, DataError::DisallowedHost(_)), "{err}");
+        assert!(!server.is_finished(), "the server was asked");
+        server.abort();
     }
 }
