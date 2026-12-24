@@ -89,6 +89,7 @@ fn clock_time() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> isize;
@@ -101,6 +102,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 fn thread_work_time() -> Duration {
     let [mut created, mut exited, mut kernel, mut user] = [0u64; 4];
     let is_known = unsafe {
@@ -111,6 +113,39 @@ fn thread_work_time() -> Duration {
     } else {
         Duration::MAX
     }
+}
+
+#[cfg(all(unix, not(windows)))]
+fn thread_work_time() -> Duration {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    #[cfg(target_os = "linux")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let ok = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) == 0 };
+    if ok && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    } else {
+        Duration::MAX
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn thread_work_time() -> Duration {
+    Duration::MAX
 }
 
 #[cfg(test)]

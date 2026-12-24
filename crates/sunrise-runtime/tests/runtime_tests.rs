@@ -24,8 +24,8 @@ use sunrise_abi::{
 use sunrise_runtime::{
     ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
     ExternalFetchHandler, FetchDone, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
-    PermissionBroker, PluginSettingSchema, RuntimeConfig, RuntimeError,
-    SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
+    MAX_CORE_PACKED_STRING_BYTES, PermissionBroker, PluginSettingSchema, RuntimeConfig,
+    RuntimeError, SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
     compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
     generate_settings_form_from_defs,
 };
@@ -36,11 +36,17 @@ struct CountingAlloc;
 
 thread_local! {
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_PEAK_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+        let _ = THREAD_PEAK_ALLOC_BYTES.try_with(|p| {
+            if layout.size() > p.get() {
+                p.set(layout.size());
+            }
+        });
         unsafe { System.alloc(layout) }
     }
 
@@ -718,7 +724,14 @@ struct StubFetcher;
 static HELD: Mutex<Vec<FetchDone>> = Mutex::new(Vec::new());
 
 impl ExternalFetchHandler for StubFetcher {
-    fn fetch(&self, _plugin_id: &str, url: &str, _options_json: Option<&str>, done: FetchDone) {
+    fn fetch(
+        &self,
+        _plugin_id: &str,
+        url: &str,
+        _options_json: Option<&str>,
+        _allow_private_ips: bool,
+        done: FetchDone,
+    ) {
         if url.contains("/held/") {
             HELD.lock().push(done);
             return;
@@ -2937,6 +2950,59 @@ fn a_typed_server_can_be_reached_until_it_changes() {
 }
 
 #[test]
+fn permission_broker_enforces_strict_uri_parsing_and_private_ip_policy() {
+    let broker =
+        PermissionBroker::from_scopes("probe-plugin", &["network:plugin-api.example"]).unwrap();
+    assert!(broker.check_network_url("http://plugin-api.example:18080/internal-probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:notaport/probe").is_err());
+    assert!(broker.check_network_url("https:// plugin-api.example/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:99999/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example:/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example./probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example\\evil.com/probe").is_err());
+    assert!(broker.check_network_url("https://plugin-api.example/probe\r\n").is_err());
+
+    let access = broker
+        .check_network_url_access("https://plugin-api.example/probe")
+        .expect("external https allowed");
+    assert_eq!(access.host, "plugin-api.example");
+    assert!(!access.allow_private_ips);
+
+    let typed = sunrise_runtime::TypedServer::default();
+    typed.set("https://user@example.com");
+    assert_eq!(typed.host(), None);
+    typed.set("https://example.com\\evil.com");
+    assert_eq!(typed.host(), None);
+    typed.set("http://[::1:5000/");
+    assert_eq!(typed.host(), None);
+    typed.set("http://[::1]:5000/");
+    assert_eq!(typed.host().as_deref(), Some("[::1]"));
+
+    let broker_with_typed = PermissionBroker::from_scopes("translate", &["network:example.com"])
+        .unwrap()
+        .with_typed_server(typed);
+    let local_access = broker_with_typed
+        .check_network_url_access("http://[::1]:5000/translate")
+        .expect("typed server ipv6 http allowed");
+    assert_eq!(local_access.host, "[::1]");
+    assert!(local_access.allow_private_ips);
+
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com\\evil.com"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:user@example.com"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com."]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:[::1"]).is_err());
+    assert!(PermissionBroker::from_scopes("p", &["network:example.com:notaport"]).is_err());
+
+    let p6 = PermissionBroker::from_scopes("p6", &["network:[::1]:8080"]).unwrap();
+    assert!(p6.check_scope("network:[::1]").is_ok());
+    assert!(p6.check_scope("network:[::1]:8080").is_ok());
+    let home = p6
+        .check_network_url_access("http://[::1]:8080/")
+        .expect("whoever allowed this saw that it is at home");
+    assert_eq!((home.host.as_str(), home.allow_private_ips), ("[::1]", true));
+}
+
+#[test]
 fn plugins_read_loaded_messages_and_hear_about_new_ones() {
     let (runtime, bridge, _) = make_runtime();
     let src = r#"({
@@ -3098,7 +3164,7 @@ fn compile_wat_component(wat_source: &str) -> Vec<u8> {
 }
 
 #[test]
-fn js_stylesheets_are_scoped_and_locked_to_plugin_layer() {
+fn js_stylesheets_belong_to_the_plugin_that_adds_them() {
     use sunrise_abi::{LayerOrder, StylesheetRegistry};
 
     let (runtime, bridge, _frames) = make_runtime();
@@ -3163,22 +3229,16 @@ globalThis.__sunrise_register({
             Some(false),
             "plugin can toggle its own scoped sheet"
         );
-        assert_eq!(scoped_user.layer_order, LayerOrder::Plugin);
-        assert!(
-            !scoped_user.rules.is_empty()
-                && scoped_user.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
-            "layer 2 must be clamped to LayerOrder::Plugin"
-        );
+        assert_eq!(scoped_user.layer_order, LayerOrder::User, "QuickCSS needs the user's layer");
+        assert!(!scoped_user.rules.is_empty());
+        assert!(scoped_user.rules.iter().all(|r| r.layer == LayerOrder::User));
 
         let scoped_theme = styles
             .get("plugin:attacker:theme-attempt")
             .expect("attacker theme-attempt stored under scoped id");
-        assert_eq!(scoped_theme.layer_order, LayerOrder::Plugin);
-        assert!(
-            !scoped_theme.rules.is_empty()
-                && scoped_theme.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
-            "layer 0 must be clamped to LayerOrder::Plugin"
-        );
+        assert_eq!(scoped_theme.layer_order, LayerOrder::Theme);
+        assert!(!scoped_theme.rules.is_empty());
+        assert!(scoped_theme.rules.iter().all(|r| r.layer == LayerOrder::Theme));
     }
 
     // Invalid / reserved style IDs must be rejected
@@ -3205,7 +3265,7 @@ globalThis.__sunrise_register({
 }
 
 #[test]
-fn wasm_stylesheets_are_scoped_and_locked_to_plugin_layer() {
+fn wasm_stylesheets_belong_to_the_plugin_that_adds_them() {
     use sunrise_abi::{LayerOrder, StylesheetRegistry};
 
     let wat = r#"
@@ -3311,11 +3371,8 @@ fn wasm_stylesheets_are_scoped_and_locked_to_plugin_layer() {
         let scoped = styles
             .get("plugin:wasm-style:user-theme")
             .expect("wasm sheet stored under scoped id");
-        assert_eq!(scoped.layer_order, LayerOrder::Plugin);
-        assert!(
-            !scoped.rules.is_empty() && scoped.rules.iter().all(|r| r.layer == LayerOrder::Plugin),
-            "wasm sheet layer must be locked to LayerOrder::Plugin"
-        );
+        assert_eq!(scoped.layer_order, LayerOrder::User);
+        assert!(!scoped.rules.is_empty() && scoped.rules.iter().all(|r| r.layer == LayerOrder::User));
     }
 
     runtime.unload_plugin("wasm-style").expect("unload wasm-style");
@@ -3646,6 +3703,171 @@ globalThis.__sunrise_register({
         Some("\"wasm-ok\""),
         "wasm plugin can write its own metadata scope"
     );
+}
+
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let host = runtime.wasm_host();
+
+    // Cases with a 1-page (64 KiB) Core Wasm module where sunrise_dealloc traps if invoked.
+    // Every malformed or out-of-bounds (ptr, len) must be rejected before host allocation or dealloc.
+    let malformed_cases: &[(&str, u64)] = &[
+        ("64 MiB length", 0x0000_0000_0400_0000),
+        ("4 GiB length", 0x0000_0000_ffff_ffff),
+        ("ptr + len overflow / u32::MAX", 0xffff_ffff_0000_0001),
+        ("len 0 with ptr past end", 0x0001_0001_0000_0000),
+        ("range crossing 64 KiB boundary", 0x0000_fff0_0000_0020),
+    ];
+
+    for &(label, packed) in malformed_cases {
+        let wat_src = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "sunrise_dealloc") (param i32 i32)
+                    unreachable
+                )
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {}
+                )
+            )"#,
+            packed as i64
+        );
+        let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
+
+        THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
+        let res = host.describe_wasm_plugin(&wasm_bytes);
+        let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
+
+        assert!(
+            matches!(&res, Err(RuntimeError::Wasm(msg)) if !msg.contains("unreachable")),
+            "case '{label}' expected bounds/cap RuntimeError::Wasm without calling dealloc, got: {res:?}"
+        );
+        assert!(
+            peak_alloc < 64 * 1024 * 1024,
+            "case '{label}' triggered unexpected large host allocation: {peak_alloc} bytes"
+        );
+    }
+
+    // Even when guest memory is large enough to hold > MAX_CORE_PACKED_STRING_BYTES,
+    // the host cap must still reject it before allocating or calling sunrise_dealloc.
+    let over_cap_len = (MAX_CORE_PACKED_STRING_BYTES + 1) as u64;
+    let pages = (MAX_CORE_PACKED_STRING_BYTES / (64 * 1024)) + 1;
+    let wat_over_cap = format!(
+        r#"(module
+            (memory (export "memory") {pages})
+            (func (export "sunrise_dealloc") (param i32 i32)
+                unreachable
+            )
+            (func (export "sunrise_describe") (result i64)
+                i64.const {}
+            )
+        )"#,
+        over_cap_len as i64
+    );
+    let wasm_over_cap = wat::parse_str(&wat_over_cap).expect("valid wat");
+
+    THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
+    let res = host.describe_wasm_plugin(&wasm_over_cap);
+    let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
+
+    assert!(
+        matches!(&res, Err(RuntimeError::Wasm(msg)) if !msg.contains("unreachable")),
+        "over-cap in-bounds string should fail before dealloc, got: {res:?}"
+    );
+    assert!(
+        peak_alloc < MAX_CORE_PACKED_STRING_BYTES,
+        "over-cap in-bounds string allocated {peak_alloc} bytes on host"
+    );
+}
+
+#[test]
+fn core_wasm_packed_string_handles_null_empty_and_utf8_edge_cases() {
+    let desc_json = r#"{"id":"packed-edge","name":"Packed Edge","version":"0.1.0","description":"test"}"#;
+    let desc_ptr: u64 = 1024;
+    let desc_packed = ((desc_ptr << 32) | (desc_json.len() as u64)) as i64;
+    let empty_packed = (2048u64 << 32) as i64;
+    let ok_packed = ((2048u64 << 32) | 2u64) as i64;
+    let bad_utf8_packed = ((2064u64 << 32) | 2u64) as i64;
+
+    let wat_src = format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (global $bump (mut i32) (i32.const 4096))
+            (data (i32.const 1024) "{desc_escaped}")
+            (data (i32.const 2048) "ok")
+            (data (i32.const 2064) "\ff\fe")
+            (func (export "sunrise_alloc") (param $n i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $bump))
+                (global.set $bump (i32.add (local.get $ptr) (local.get $n)))
+                (local.get $ptr)
+            )
+            (func (export "sunrise_dealloc") (param i32 i32))
+            (func (export "sunrise_describe") (result i64)
+                i64.const {desc_packed}
+            )
+            (func (export "sunrise_on_start") (result i32)
+                i32.const 0
+            )
+            (func (export "sunrise_transform_code_block") (param $lp i32) (param $ll i32) (param $cp i32) (param $cl i32) (result i64)
+                (local $first i32)
+                (local.set $first (i32.load8_u (local.get $lp)))
+                ;; 'n' -> packed == 0 (None)
+                (if (i32.eq (local.get $first) (i32.const 110))
+                    (then (return (i64.const 0)))
+                )
+                ;; 'e' -> non-zero in-bounds ptr with len == 0 (Some(""))
+                (if (i32.eq (local.get $first) (i32.const 101))
+                    (then (return (i64.const {empty_packed})))
+                )
+                ;; 'b' -> invalid UTF-8 in bounds (Err)
+                (if (i32.eq (local.get $first) (i32.const 98))
+                    (then (return (i64.const {bad_utf8_packed})))
+                )
+                ;; otherwise -> valid "ok"
+                i64.const {ok_packed}
+            )
+        )"#,
+        desc_escaped = desc_json.replace('"', "\\\""),
+    );
+    let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
+    let (runtime, _bridge, _frames) = make_runtime();
+    let broker = PermissionBroker::from_scopes("packed-edge", &[]).expect("broker");
+    let info = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(broker, &wasm_bytes)
+        .expect("load valid core plugin");
+    assert_eq!(info.id, "packed-edge");
+
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "null", "x")
+            .expect("null packed"),
+        None
+    );
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "empty", "x")
+            .expect("empty packed"),
+        Some(String::new())
+    );
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "valid", "x")
+            .expect("valid packed"),
+        Some("ok".to_owned())
+    );
+    assert!(matches!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "badutf8", "x"),
+        Err(RuntimeError::Wasm(_))
+    ));
 }
 
 #[test]
@@ -4041,4 +4263,529 @@ fn rest_intercept_plugins_never_receive_sensitive_auth_or_mfa_routes() {
     assert!(!all_logs.contains("DUMMY_MFA_TICKET_MARKER"));
     assert!(!all_logs.contains("DUMMY_COOKIE_MARKER"));
     assert!(!all_logs.contains("DUMMY_HEADER_SECRET"));
+}
+
+#[test]
+fn hot_reload_updates_gateway_and_rest_hook_presence() {
+    let (runtime, _bridge, _) = make_runtime();
+    let perms = PluginPermission::GATEWAY_LISTEN
+        | PluginPermission::GATEWAY_MUTATE
+        | PluginPermission::REST_INTERCEPT;
+
+    // Initial version defines no hooks and registers no listeners.
+    let v1 = r#"
+        export default {
+            start() {}
+        };
+    "#;
+    runtime
+        .load_js_plugin(manifest("reload-hooks", true, perms), v1, "index.js")
+        .expect("load v1");
+
+    let evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: r#"{"content":"orig"}"#.to_owned(),
+        seq: Some(1),
+        synthetic: false,
+    };
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/1/messages".to_owned(),
+        headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+        body: Some(r#"{"content":"orig"}"#.to_owned()),
+    };
+    let resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([("set-cookie".to_owned(), "sid=secret".to_owned())]),
+        body: "orig".to_owned(),
+    };
+
+    assert_eq!(runtime.dispatch_gateway_event(&evt).unwrap(), GatewayInterceptOutcome::Pass);
+    let r1 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r1.path, "/channels/1/messages");
+    assert!(!r1.headers.contains_key("authorization"));
+    let resp1 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp1.body, "orig");
+    assert!(!resp1.headers.contains_key("set-cookie"));
+
+    // Reload adding all three hooks: they must immediately take effect.
+    let v2 = r#"
+        export default {
+            onGatewayEvent(e) {
+                const p = JSON.parse(e.payload_json);
+                p.content = "mutated-v2";
+                return { MutateJson: JSON.stringify(p) };
+            },
+            onRestRequest(r) {
+                return { ...r, body: "v2" };
+            },
+            onRestResponse(_r, rp) {
+                return { ...rp, body: rp.body + "-v2" };
+            }
+        };
+    "#;
+    runtime
+        .reload_js_plugin("reload-hooks", v2, "index.js")
+        .expect("reload v2");
+
+    assert_eq!(
+        runtime.dispatch_gateway_event(&evt).unwrap(),
+        GatewayInterceptOutcome::MutateJson(r#"{"content":"mutated-v2"}"#.to_owned())
+    );
+    let r2 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r2.body.as_deref(), Some("v2"));
+    let resp2 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp2.body, "orig-v2");
+
+    // Reload removing all three hooks: dispatch must revert to pass-through immediately.
+    runtime
+        .reload_js_plugin("reload-hooks", v1, "index.js")
+        .expect("reload v3");
+
+    assert_eq!(runtime.dispatch_gateway_event(&evt).unwrap(), GatewayInterceptOutcome::Pass);
+    let r3 = runtime.dispatch_rest_request(&req).unwrap().unwrap();
+    assert_eq!(r3.path, "/channels/1/messages");
+    let resp3 = runtime.dispatch_rest_response(&req, &resp).unwrap();
+    assert_eq!(resp3.body, "orig");
+}
+
+#[test]
+fn dispatch_preserves_order_permissions_cancellation_and_error_recording() {
+    let (runtime, bridge, _) = make_runtime();
+
+    // Plugin 0: lacks GATEWAY_MUTATE, attempts to Drop and MutateJson — must be ignored.
+    let listen_only = PluginPermission::GATEWAY_LISTEN;
+    runtime
+        .load_js_plugin(
+            manifest("00-no-mutate", true, listen_only),
+            r#"
+            export default {
+                onGatewayEvent() {
+                    return { MutateJson: JSON.stringify({ content: "unauthorized" }) };
+                }
+            };
+            "#,
+            "00.js",
+        )
+        .expect("load 00");
+
+    // Plugin 01: throws in gateway hook — error must be logged & recorded, pipeline continues.
+    let gw_perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+    runtime
+        .load_js_plugin(
+            manifest("01-thrower", true, gw_perms),
+            r#"
+            export default {
+                onGatewayEvent() {
+                    throw new Error("boom-gw");
+                }
+            };
+            "#,
+            "01.js",
+        )
+        .expect("load 01");
+
+    // Plugin 02: has two listeners; first mutates, second observes mutated payload.
+    runtime
+        .load_js_plugin(
+            manifest("02-chain", true, gw_perms),
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.content = p.content + "+L1";
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                    ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.content = p.content + "+L2";
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                }
+            };
+            "#,
+            "02.js",
+        )
+        .expect("load 02");
+
+    let evt = GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: r#"{"content":"seed"}"#.to_owned(),
+        seq: Some(10),
+        synthetic: false,
+    };
+    let outcome = runtime.dispatch_gateway_event(&evt).expect("gw dispatch");
+    assert_eq!(
+        outcome,
+        GatewayInterceptOutcome::MutateJson(r#"{"content":"seed+L1+L2"}"#.to_owned())
+    );
+    assert!(
+        bridge
+            .logs
+            .lock()
+            .iter()
+            .any(|(id, level, msg)| id == "01-thrower" && level == "error" && msg.contains("boom-gw"))
+    );
+    let statuses = runtime.js_host().plugin_statuses();
+    let thrower_status = statuses.iter().find(|s| s.id == "01-thrower").unwrap();
+    assert!(
+        thrower_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("boom-gw"))
+    );
+
+    // REST request cancellation from hook vs listener.
+    runtime
+        .load_js_plugin(
+            manifest("03-rest-cancel", true, PluginPermission::REST_INTERCEPT),
+            r#"
+            export default {
+                onRestRequest(req) {
+                    if (req.path.includes("cancel-me")) return "cancel";
+                    return { ...req, body: "hooked" };
+                }
+            };
+            "#,
+            "03.js",
+        )
+        .expect("load 03");
+
+    let cancel_req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/channels/1/cancel-me".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    assert!(runtime.dispatch_rest_request(&cancel_req).unwrap().is_none());
+
+    let ok_req = RestRequest {
+        method: HttpMethod::Get,
+        path: "/channels/1/messages".to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let out = runtime.dispatch_rest_request(&ok_req).unwrap().unwrap();
+    assert_eq!(out.body.as_deref(), Some("hooked"));
+}
+
+#[test]
+fn js_meta_apis_enforce_caller_scope_and_isolate_plugins() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Seed victim plugin-b metadata in both HostBridge and FastMetaStore.
+    sunrise_abi::MetaStore::set_meta(bridge.as_ref(), "plugin-b", 12345, "canary_key", r#""victim-secret""#)
+        .expect("seed bridge meta");
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_json("plugin-b", 12345, "canary_key", r#""victim-secret""#);
+
+    let attacker_script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const tryOp = (label, fn) => {
+            try {
+                const res = fn();
+                ctx.log("info", label + ":ok:" + JSON.stringify(res));
+            } catch (e) {
+                ctx.log("info", label + ":err:" + String(e));
+            }
+        };
+        // Cross-plugin attempts must all be rejected.
+        tryOp("get_other", () => ctx.meta.get("plugin-b", "12345", "canary_key"));
+        tryOp("set_other", () => ctx.meta.set("plugin-b", "12345", "canary_key", "\"overwritten-by-plugin-a\""));
+        tryOp("remove_other", () => ctx.meta.remove("plugin-b", "12345", "canary_key"));
+        tryOp("snapshot_other", () => ctx.meta.snapshot("plugin-b", "12345"));
+        tryOp("clear_other", () => ctx.meta.clear("plugin-b"));
+
+        // Self-scoped and empty-scoped calls must still succeed.
+        ctx.meta.set("", "12345", "own_key", "\"self-val\"");
+        tryOp("get_self", () => ctx.meta.get("plugin-a-meta", "12345", "own_key"));
+        tryOp("snapshot_self", () => ctx.meta.snapshot("", "12345"));
+        ctx.meta.remove("plugin-a-meta", "12345", "own_key");
+        ctx.meta.clear();
+        ctx.meta.clear("");
+        ctx.meta.clear("plugin-a-meta");
+    }
+});
+"#;
+
+    // Zero-permission attacker plugin.
+    runtime
+        .load_js_plugin(
+            manifest("plugin-a-meta", false, PluginPermission::empty()),
+            attacker_script,
+            "attacker.js",
+        )
+        .expect("load attacker");
+
+    let logs: Vec<String> = bridge
+        .logs
+        .lock()
+        .iter()
+        .map(|(_, _, msg)| msg.clone())
+        .collect();
+    for op in ["get_other", "set_other", "remove_other", "snapshot_other", "clear_other"] {
+        assert!(
+            logs.iter().any(|m| m.starts_with(&format!("{op}:err:")) && m.contains("permission denied")),
+            "expected {op} to fail with permission denied, got logs: {logs:?}"
+        );
+    }
+    assert!(
+        logs.iter().any(|m| m == r#"get_self:ok:"\"self-val\"""#),
+        "expected self-scoped meta.get to succeed, got logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.starts_with("snapshot_self:ok:") && m.contains("own_key")),
+        "expected empty-scoped meta.snapshot to succeed, got logs: {logs:?}"
+    );
+
+    // Victim's HostBridge and FastMetaStore entries must remain completely intact.
+    assert_eq!(
+        sunrise_abi::MetaStore::get_meta(bridge.as_ref(), "plugin-b", 12345, "canary_key").as_deref(),
+        Some(r#""victim-secret""#)
+    );
+    let victim_tpl = TemplateDef {
+        plugin_id: "plugin-b".to_owned(),
+        slot_id: "message.header".to_owned(),
+        when_expr: Some(TemplateExpr::Meta("canary_key".to_owned())),
+        badge_text: Some(TemplateExpr::Meta("canary_key".to_owned())),
+        ..TemplateDef::default()
+    };
+    let compiled = runtime.slots().meta_store().compile_template(&victim_tpl);
+    let mut scratch = TemplateScratch::default();
+    assert!(
+        runtime
+            .slots()
+            .meta_store()
+            .eval_template_into_with_locks(&compiled, 12345, None, &mut scratch),
+        "victim FastMetaStore entry must survive attacker meta.clear('plugin-b')"
+    );
+    assert_eq!(scratch.text, "victim-secret");
+}
+
+#[test]
+fn js_registration_apis_overwrite_spoofed_plugin_id_and_cleanup_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    let script = r##"
+globalThis.__sunrise_register({
+    start(ctx) {
+        ctx.slots.mountTemplate(JSON.stringify({
+            plugin_id: "plugin-b",
+            slot_id: "message.header",
+            when_expr: null,
+            badge_text: null,
+            fg_expr: null,
+            bg_expr: null,
+            classes: [],
+            style: {},
+            on_click: null,
+            children: [],
+            intrinsic_size: null
+        }));
+        ctx.slots.commit(JSON.stringify({
+            plugin_id: "plugin-b",
+            slot_id: "message.header",
+            target_id: 777,
+            ops: [{
+                ReplaceTree: {
+                    root: 1,
+                    nodes: [{
+                        id: 1,
+                        widget_type: { Toggle: true },
+                        style: {},
+                        classes: [],
+                        on_click: null,
+                        on_change: null,
+                        children: [],
+                        bind: { Setting: { plugin_id: "plugin-b", key: "k_commit" } }
+                    }]
+                }
+            }],
+            intrinsic_size: { width: null, height: null, min_height: null },
+            scroll_policy: "Reserve"
+        }));
+        ctx.commands.register(JSON.stringify({
+            plugin_id: "plugin-b",
+            name: "spoofcmd",
+            description: "spoofed",
+            options: []
+        }), () => ({ ok: true }));
+        ctx.keybinds.register(JSON.stringify({
+            action_id: "spoof.kb",
+            plugin_id: "plugin-b",
+            label: "Spoof",
+            shortcut: "Ctrl+Shift+S",
+            handler_id: 1
+        }));
+        ctx.gui.addChatbarButton(JSON.stringify({
+            button_id: "spoof-btn",
+            plugin_id: "plugin-b",
+            anchor: "LeftOfGift",
+            tooltip: "Spoof",
+            icon_id: 1,
+            active_icon_id: null,
+            svg_asset_path: null,
+            active_svg_asset_path: null,
+            active: false,
+            handler_id: 2
+        }));
+        ctx.gui.addContextMenuItem(JSON.stringify({
+            item_id: "spoof-ctx",
+            plugin_id: "plugin-b",
+            label: "Spoof Item",
+            danger: false,
+            handler_id: 3
+        }));
+        ctx.gui.registerSettingsSection(JSON.stringify({
+            section_id: "spoof-sec",
+            plugin_id: "plugin-b",
+            title: "Spoof Sec",
+            description: "Desc",
+            root: 1,
+            nodes: [{
+                id: 1,
+                widget_type: { Toggle: false },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_sec" } }
+            }]
+        }));
+        ctx.gui.openModal(JSON.stringify({
+            modal_id: "spoof-modal",
+            plugin_id: "plugin-b",
+            title: "Spoof Modal",
+            body_root: 1,
+            body_nodes: [{
+                id: 1,
+                widget_type: { Toggle: true },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_body" } }
+            }],
+            footer_root: 2,
+            footer_nodes: [{
+                id: 2,
+                widget_type: { Toggle: false },
+                style: {},
+                classes: [],
+                on_click: null,
+                on_change: null,
+                children: [],
+                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_footer" } }
+            }]
+        }));
+        ctx.net.setEndpointRule(JSON.stringify({
+            rule_id: "spoof-rule",
+            plugin_id: "plugin-b",
+            method: "POST",
+            path_pattern: "/channels/*/typing",
+            action: "Drop"
+        }));
+        ctx.slots.mount("message.accessory", "888", JSON.stringify([{
+            id: 1,
+            widget_type: { Toggle: true },
+            style: {},
+            classes: [],
+            on_click: null,
+            on_change: null,
+            children: [],
+            bind: { Setting: { plugin_id: "plugin-b", key: "k_mount" } }
+        }]));
+        ctx.gui.append("spoof-gui-rule", "#chatbar", JSON.stringify([{
+            id: 1,
+            widget_type: { Toggle: true },
+            style: {},
+            classes: [],
+            on_click: null,
+            on_change: null,
+            children: [],
+            bind: { Setting: { plugin_id: "plugin-b", key: "k_append" } }
+        }]));
+    }
+});
+"##;
+
+    let perms = PluginPermission::UI_SLOTS
+        | PluginPermission::COMMANDS
+        | PluginPermission::KEYBINDS
+        | PluginPermission::REST_INTERCEPT;
+    runtime
+        .load_js_plugin(manifest("plugin-a-reg", false, perms), script, "spoof.js")
+        .expect("load plugin-a-reg");
+
+    // Every single registration must be owned by "plugin-a-reg", never "plugin-b".
+    assert_eq!(bridge.templates.lock().len(), 1);
+    assert_eq!(bridge.templates.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.batches.lock().len(), 2);
+    assert!(bridge.batches.lock().iter().all(|b| b.plugin_id == "plugin-a-reg"));
+    assert_eq!(bridge.commands.lock().len(), 1);
+    assert_eq!(bridge.commands.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.keybinds.lock().len(), 1);
+    assert_eq!(bridge.keybinds.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
+    assert_eq!(bridge.chatbar_buttons.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.context_menu_items.lock().len(), 1);
+    assert_eq!(bridge.context_menu_items.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.settings_sections.lock().len(), 1);
+    assert_eq!(bridge.settings_sections.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.opened_modals.lock().len(), 1);
+    assert_eq!(bridge.opened_modals.lock()[0].plugin_id, "plugin-a-reg");
+    assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert_eq!(bridge.endpoint_rules.lock()[0].plugin_id, "plugin-a-reg");
+
+    // Every BindTarget::Setting must have been sanitized to "plugin-a-reg".
+    let check_bind = |node: &UiNode, key: &str| {
+        assert_eq!(
+            node.bind,
+            Some(BindTarget::Setting {
+                plugin_id: "plugin-a-reg".to_owned(),
+                key: key.to_owned(),
+            })
+        );
+    };
+    {
+        let batches = bridge.batches.lock();
+        match &batches[0].ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => check_bind(&nodes[0], "k_commit"),
+            _ => panic!("expected ReplaceTree"),
+        }
+        match &batches[1].ops[0] {
+            UiOp::ReplaceTree { nodes, .. } => check_bind(&nodes[0], "k_mount"),
+            _ => panic!("expected ReplaceTree"),
+        }
+    }
+    check_bind(&bridge.settings_sections.lock()[0].nodes[0], "k_sec");
+    check_bind(&bridge.opened_modals.lock()[0].body_nodes[0], "k_modal_body");
+    check_bind(&bridge.opened_modals.lock()[0].footer_nodes[0], "k_modal_footer");
+    match &bridge.gui_rules.lock()[0].action {
+        sunrise_abi::ui::GuiMutationAction::Append { nodes, .. } => check_bind(&nodes[0], "k_append"),
+        _ => panic!("expected Append"),
+    }
+
+    // Unloading plugin-a-reg must remove ALL registrations, leaving zero entries behind.
+    runtime.unload_plugin("plugin-a-reg").expect("unload");
+    assert!(bridge.templates.lock().is_empty());
+    assert!(bridge.batches.lock().is_empty());
+    assert!(bridge.commands.lock().is_empty());
+    assert!(bridge.keybinds.lock().is_empty());
+    assert!(bridge.chatbar_buttons.lock().is_empty());
+    assert!(bridge.context_menu_items.lock().is_empty());
+    assert!(bridge.settings_sections.lock().is_empty());
+    assert!(bridge.opened_modals.lock().is_empty());
+    assert!(bridge.endpoint_rules.lock().is_empty());
+    assert!(bridge.gui_rules.lock().is_empty());
 }

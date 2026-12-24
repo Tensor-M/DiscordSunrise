@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use sunrise_abi::{BootStage, BootState};
@@ -278,4 +279,113 @@ fn launcher_args_become_discord_args() {
     assert_eq!((exe, args), (PathBuf::from(r"C:\a b\Discord.exe"), r#"--url -- "%1""#));
     let (exe, args) = split_command(r"C:\a\Discord.exe --x").unwrap();
     assert_eq!((exe, args), (PathBuf::from(r"C:\a\Discord.exe"), "--x"));
+}
+
+#[test]
+fn uninstall_keeps_uninstaller_when_core_is_locked() {
+    let pc = FakePc::new();
+    pc.install();
+    fs::write(pc.places.sunrise_dir.join("boot-state.mmap"), b"state").unwrap();
+    fs::create_dir_all(pc.places.sunrise_dir.join("logs")).unwrap();
+    fs::write(pc.places.sunrise_dir.join(r"logs\sunrise.log"), b"log").unwrap();
+
+    let core = pc.places.sunrise_dir.join("sunrise_core.dll");
+    fs::copy(sleeper(), &core).unwrap();
+    let mut running = Command::new(&core).args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
+
+    let err = uninstall(&pc.places, false);
+    assert!(err.is_err());
+    assert!(!pc.places.sunrise_dir.join("boot-state.mmap").exists());
+    assert!(!pc.places.sunrise_dir.join("logs").exists());
+    assert_eq!(pc.link("Start Menu/Discord.lnk").target, pc.places.discord_exe());
+    assert!(pc.places.app_exe().is_file());
+    assert!(pc.places.sunrise_dir.join("install.json").is_file());
+    assert!(pc.path("Start Menu/Discord Sunrise.lnk").is_file());
+    assert!(read_text(&pc.places.uninstall_key(), "DisplayName").is_some());
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+
+    uninstall(&pc.places, false).unwrap();
+    assert!(!core.exists());
+    assert!(!pc.places.app_exe().exists());
+    assert!(!pc.places.sunrise_dir.join("install.json").exists());
+    assert!(!pc.path("Start Menu/Discord Sunrise.lnk").exists());
+    assert!(read_text(&pc.places.uninstall_key(), "DisplayName").is_none());
+}
+
+#[test]
+fn read_shortcut_returns_empty_for_unset_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let empty_link = root.path().join("EmptyFields.lnk");
+    save_shortcut(
+        &empty_link,
+        &Shortcut {
+            target: sleeper(),
+            args: String::new(),
+            icon: String::new(),
+            icon_index: 0,
+        },
+    )
+    .unwrap();
+    let read = read_shortcut(&empty_link).unwrap();
+    assert_eq!(read.target, sleeper());
+    assert!(read.args.is_empty());
+    assert!(read.icon.is_empty());
+    assert_eq!(read.icon_index, 0);
+
+    let args_only_link = root.path().join("ArgsOnly.lnk");
+    save_shortcut(
+        &args_only_link,
+        &Shortcut {
+            target: sleeper(),
+            args: "--start-minimized".to_owned(),
+            icon: String::new(),
+            icon_index: 0,
+        },
+    )
+    .unwrap();
+    let read = read_shortcut(&args_only_link).unwrap();
+    assert_eq!(read.target, sleeper());
+    assert_eq!(read.args, "--start-minimized");
+    assert!(read.icon.is_empty());
+}
+
+fn lock(path: &Path) -> fs::File {
+    fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap()
+}
+
+#[test]
+fn uninstall_keeps_the_app_while_a_shortcut_still_opens_it() {
+    let pc = FakePc::new();
+    pc.install();
+    let locked = lock(&pc.path("Start Menu/Discord.lnk"));
+    assert!(uninstall(&pc.places, false).is_err());
+    drop(locked);
+    assert_eq!(pc.link("Start Menu/Discord.lnk").target, pc.places.app_exe());
+    assert!(pc.places.app_exe().is_file());
+    assert!(read_text(&pc.places.uninstall_key(), "DisplayName").is_some());
+
+    uninstall(&pc.places, false).unwrap();
+    assert_eq!(pc.link("Start Menu/Discord.lnk").target, pc.places.discord_exe());
+    assert!(!pc.places.app_exe().exists());
+}
+
+#[test]
+fn failed_install_is_undone_and_leaves_discord_open() {
+    let pc = FakePc::new();
+    let mut discord = Command::new(pc.places.discord_exe()).args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
+    let locked = lock(&pc.path("Start Menu/Discord.lnk"));
+    assert!(install(&pc.places, &pc.app, b"core", "0.1.0").is_err());
+    drop(locked);
+    assert!(discord.try_wait().unwrap().is_none());
+    discord.kill().unwrap();
+    discord.wait().unwrap();
+
+    assert!(!pc.places.sunrise_dir.exists());
+    assert!(!pc.path("Start Menu/Discord Sunrise.lnk").exists());
+    assert!(read_text(&pc.places.uninstall_key(), "DisplayName").is_none());
+    assert_eq!(pc.link("Start Menu/Discord Inc/Discord.lnk").target, pc.places.discord_exe());
+    assert_eq!(read_text(&pc.places.startup_key(), "Discord").unwrap(), pc.startup_command());
+    assert_eq!(read_text(&pc.places.url_key(), "").unwrap(), pc.url_command());
 }

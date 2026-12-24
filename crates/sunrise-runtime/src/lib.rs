@@ -22,7 +22,10 @@ pub use js_host::{
     ExternalFetchHandler, FetchDone, JsHost, JsHostConfig, MessageVerdict, OnVerdict,
     PluginRuntimeStatus,
 };
-pub use permissions::{PermissionBroker, TypedServer};
+pub use permissions::{
+    NetworkAccess, PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node,
+    sanitize_ui_nodes, sanitize_ui_ops,
+};
 pub use runtime::{RuntimeConfig, SunriseRuntime};
 pub use settings_ui::{
     ExtendedOptionType, GeneratedSettingsForm, PluginSettingSchema, SettingHandlerBinding,
@@ -42,8 +45,8 @@ pub use ts_strip::{is_ts_strip_enabled, is_typescript_filename, strip_typescript
 pub use wasm_host::{
     DEFAULT_EPOCH_DEADLINE_TICKS, DEFAULT_EPOCH_TICK_MS, DEFAULT_WASM_MEMORY_GUARD_SIZE,
     DEFAULT_WASM_MEMORY_RESERVATION, DEFAULT_WASM_STORE_MEMORY_LIMIT,
-    DEFAULT_WASM_TABLE_ELEMENT_LIMIT, WasmArtifactFormat, WasmHost, WasmHostConfig,
-    compute_aot_cache_key, detect_wasm_format,
+    DEFAULT_WASM_TABLE_ELEMENT_LIMIT, MAX_CORE_PACKED_STRING_BYTES, WasmArtifactFormat, WasmHost,
+    WasmHostConfig, compute_aot_cache_key, detect_wasm_format,
 };
 
 pub fn crate_name() -> &'static str {

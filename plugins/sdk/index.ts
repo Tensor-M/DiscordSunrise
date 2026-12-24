@@ -1,34 +1,47 @@
 export * from "./types.ts";
 export { expr, type ExprBuilder } from "./expr.ts";
 import { ui as uiCore } from "./ui.ts";
-import { createSunriseClient, type GuiClient } from "./host.ts";
+import { createSunriseClient, getRawHost, type GuiClient, type SunriseClient } from "./host.ts";
+import type { RawSunriseHost } from "./types.ts";
+
+let cachedHost: RawSunriseHost | null = null;
+let cachedClient: SunriseClient | null = null;
+
+function guiClient(): GuiClient {
+  const host = getRawHost();
+  if (host !== cachedHost || !cachedClient) {
+    cachedHost = host;
+    cachedClient = createSunriseClient();
+  }
+  return cachedClient.gui;
+}
 
 const guiFacade: GuiClient = {
-  decorate: (prefix, draw, options) => createSunriseClient().gui.decorate(prefix, draw, options),
-  replaceStatusDots: (draw) => createSunriseClient().gui.replaceStatusDots(draw),
-  canReplaceStatusDots: () => createSunriseClient().gui.canReplaceStatusDots(),
-  prepend: (selector, tree, ruleId) => createSunriseClient().gui.prepend(selector, tree, ruleId),
-  append: (selector, tree, ruleId) => createSunriseClient().gui.append(selector, tree, ruleId),
-  replaceChildren: (selector, tree, ruleId) => createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
-  removeChildren: (selector, ruleId) => createSunriseClient().gui.removeChildren(selector, ruleId),
-  hide: (selector, ruleId) => createSunriseClient().gui.hide(selector, ruleId),
-  patchStyle: (selector, style, ruleId) => createSunriseClient().gui.patchStyle(selector, style, ruleId),
-  removeRule: (ruleId) => createSunriseClient().gui.removeRule(ruleId),
-  registerSvgAsset: (assetPath, svgSource) => createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
-  registerSvgIcon: (name, svgXml) => createSunriseClient().gui.registerSvgIcon(name, svgXml),
-  addChatbarButton: (opts) => createSunriseClient().gui.addChatbarButton(opts),
-  removeChatbarButton: (buttonId) => createSunriseClient().gui.removeChatbarButton(buttonId),
-  mountChatbarButton: (opts) => createSunriseClient().gui.mountChatbarButton(opts),
-  updateChatbarButton: (opts) => createSunriseClient().gui.updateChatbarButton(opts),
-  unmountChatbarButton: (buttonId) => createSunriseClient().gui.unmountChatbarButton(buttonId),
-  mountTitleBarButton: (opts) => createSunriseClient().gui.mountTitleBarButton(opts),
-  updateTitleBarButton: (opts) => createSunriseClient().gui.updateTitleBarButton(opts),
-  unmountTitleBarButton: (buttonId) => createSunriseClient().gui.unmountTitleBarButton(buttonId),
-  addContextMenuItem: (opts) => createSunriseClient().gui.addContextMenuItem(opts),
-  registerSettingsSection: (opts) => createSunriseClient().gui.registerSettingsSection(opts),
-  openModal: (opts) => createSunriseClient().gui.openModal(opts),
-  closeModal: (modalId) => createSunriseClient().gui.closeModal(modalId),
-  clearAll: () => createSunriseClient().gui.clearAll(),
+  decorate: (prefix, draw, options) => guiClient().decorate(prefix, draw, options),
+  replaceStatusDots: (draw) => guiClient().replaceStatusDots(draw),
+  canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
+  prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
+  append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
+  replaceChildren: (selector, tree, ruleId) => guiClient().replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector, ruleId) => guiClient().removeChildren(selector, ruleId),
+  hide: (selector, ruleId) => guiClient().hide(selector, ruleId),
+  patchStyle: (selector, style, ruleId) => guiClient().patchStyle(selector, style, ruleId),
+  removeRule: (ruleId) => guiClient().removeRule(ruleId),
+  registerSvgAsset: (assetPath, svgSource) => guiClient().registerSvgAsset(assetPath, svgSource),
+  registerSvgIcon: (name, svgXml) => guiClient().registerSvgIcon(name, svgXml),
+  addChatbarButton: (opts) => guiClient().addChatbarButton(opts),
+  removeChatbarButton: (buttonId) => guiClient().removeChatbarButton(buttonId),
+  mountChatbarButton: (opts) => guiClient().mountChatbarButton(opts),
+  updateChatbarButton: (opts) => guiClient().updateChatbarButton(opts),
+  unmountChatbarButton: (buttonId) => guiClient().unmountChatbarButton(buttonId),
+  mountTitleBarButton: (opts) => guiClient().mountTitleBarButton(opts),
+  updateTitleBarButton: (opts) => guiClient().updateTitleBarButton(opts),
+  unmountTitleBarButton: (buttonId) => guiClient().unmountTitleBarButton(buttonId),
+  addContextMenuItem: (opts) => guiClient().addContextMenuItem(opts),
+  registerSettingsSection: (opts) => guiClient().registerSettingsSection(opts),
+  openModal: (opts) => guiClient().openModal(opts),
+  closeModal: (modalId) => guiClient().closeModal(modalId),
+  clearAll: () => guiClient().clearAll(),
 };
 
 export const ui = Object.assign({}, uiCore, { gui: guiFacade });
