@@ -2267,6 +2267,9 @@ impl SunriseCoreSession {
                 if !session.wait_for_ui_jobs(EXIT_FLUSH_TIMEOUT) {
                     tracing::warn!("Discord closed before every Sunrise change was saved");
                 }
+                crate::bootstrap::teardown_for_before_exit(Some(&session));
+            } else {
+                crate::bootstrap::teardown_for_before_exit(None);
             }
         });
         let weak = Arc::downgrade(self);

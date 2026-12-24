@@ -184,6 +184,25 @@ impl QaPipeServer {
         &self.pipe_name
     }
 
+    /// Signals the pipe loop to exit without performing blocking I/O or joining the thread.
+    /// Safe to invoke under the Windows loader lock (e.g. during `DLL_PROCESS_DETACH`).
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn is_stop_signaled(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_thread(pipe_name: String, thread: Option<JoinHandle<()>>) -> Self {
+        Self {
+            pipe_name,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread,
+        }
+    }
+
     pub fn stop(&mut self) {
         if self.stop.swap(true, Ordering::AcqRel) {
             return;

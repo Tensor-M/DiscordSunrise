@@ -31,6 +31,11 @@ use sunrise_hooks::{
 };
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualQuery,
+};
 
 use crate::hooks_bridge::{
     ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
@@ -66,9 +71,9 @@ pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
 pub unsafe extern "system" fn DllMain(
     hinst: HMODULE,
     reason: u32,
-    reserved: *mut c_void,
+    _reserved: *mut c_void,
 ) -> BOOL {
-    match reason {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match reason {
         DLL_PROCESS_ATTACH => {
             unsafe {
                 let _ = DisableThreadLibraryCalls(hinst);
@@ -96,34 +101,89 @@ pub unsafe extern "system" fn DllMain(
             TRUE
         }
         DLL_PROCESS_DETACH => {
-            if reserved.is_null() {
-                if let Some(cell) = ACTIVE_STATE.get() {
-                    if let Some(mut live) = cell.lock().take() {
-                        if let Some(mut pipe) = live.qa_pipe.take() {
-                            pipe.stop();
-                        }
-                        if let Some(ref session) = live.session {
-                            session.shutdown();
-                        }
-                        if let Some(ref bs) = live.boot_state {
-                            bs.set_phase(BootPhase::CleanExit);
-                        }
-                        live.session = None;
-                    }
-                }
-            } else if let Some(cell) = ACTIVE_STATE.get() {
-                if let Some(guard) = cell.try_lock() {
-                    if let Some(ref live) = *guard {
-                        if let Some(ref bs) = live.boot_state {
-                            bs.set_phase(BootPhase::CleanExit);
-                        }
-                    }
-                }
-            }
+            signal_detach_nonblocking();
             TRUE
         }
         _ => TRUE,
+    }))
+    .unwrap_or(TRUE)
+}
+
+fn signal_detach_nonblocking() {
+    if let Some(cell) = ACTIVE_STATE.get() {
+        signal_detach_for_cell(cell);
     }
+}
+
+/// Loader-lock-safe detach signaling: uses only `try_lock`, sets the atomic stop flag on
+/// `QaPipeServer`, and marks `BootPhase::CleanExit`. Intentionally does not call `CreateFileW`,
+/// join threads, run `tokio_rt.block_on`, or drop runtime handles/hooks under `LdrpLoaderLock`.
+fn signal_detach_for_cell(cell: &Mutex<Option<LiveCoreRuntime>>) {
+    if let Some(guard) = cell.try_lock() {
+        if let Some(ref live) = *guard {
+            if let Some(ref pipe) = live.qa_pipe {
+                pipe.signal_stop();
+            }
+            if let Some(ref bs) = live.boot_state {
+                bs.set_phase(BootPhase::CleanExit);
+            }
+        }
+    }
+}
+
+/// Runs synchronous runtime teardown outside the Windows loader lock during `WM_DESTROY` /
+/// `WM_ENDSESSION` (`before_exit`). Stops the QA pipe server and shuts down the active session
+/// while leaving hooks and boot state mapped until process exit.
+pub(crate) fn teardown_for_before_exit(session_fallback: Option<&SunriseCoreSession>) {
+    let (mut qa_pipe, session) = if let Some(cell) = ACTIVE_STATE.get() {
+        let mut guard = cell.lock();
+        if let Some(ref mut live) = *guard {
+            if let Some(ref bs) = live.boot_state {
+                bs.set_phase(BootPhase::CleanExit);
+            }
+            (live.qa_pipe.take(), live.session.take())
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    if let Some(ref mut pipe) = qa_pipe {
+        pipe.stop();
+    }
+    if let Some(ref sess) = session {
+        sess.shutdown();
+    } else if let Some(fallback) = session_fallback {
+        fallback.shutdown();
+    }
+}
+
+/// Performs full synchronous teardown of the live core runtime outside the Windows loader lock.
+/// Callers unloading `sunrise_core.dll` via `FreeLibrary` should invoke `sunrise_shutdown` first.
+pub fn shutdown_live_runtime() {
+    let live = ACTIVE_STATE.get().and_then(|cell| cell.lock().take());
+    if let Some(mut live) = live {
+        if let Some(mut pipe) = live.qa_pipe.take() {
+            pipe.stop();
+        }
+        if let Some(session) = live.session.take() {
+            let _ = session.wait_for_ui_jobs(Duration::from_millis(1500));
+            session.shutdown();
+        }
+        if let Some(ref bs) = live.boot_state {
+            bs.set_phase(BootPhase::CleanExit);
+        }
+        drop(live);
+    }
+    if let Some(cell) = ENTRY_DETOUR.get() {
+        let _ = cell.lock().take();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sunrise_shutdown() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(shutdown_live_runtime));
 }
 
 #[unsafe(no_mangle)]
@@ -835,18 +895,281 @@ fn resolve_tier_a_component_fns(
     }
 }
 
-unsafe fn read_pe_image_size(module_base: usize) -> usize {
-    if module_base == 0 {
-        return 0;
+const DOS_HEADER_LEN: usize = 0x40;
+const NT_HEADERS_READ_LEN: usize = 0x80;
+const MIN_OPTIONAL_HEADER_LEN_FOR_IMAGE_SIZE: usize = 60;
+
+fn is_readable_protect(protect: u32) -> bool {
+    if (protect & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0 {
+        return false;
     }
-    let dos = unsafe { std::slice::from_raw_parts(module_base as *const u8, 0x40) };
+    let base = protect & 0xFF;
+    base == PAGE_READONLY.0
+        || base == PAGE_READWRITE.0
+        || base == PAGE_WRITECOPY.0
+        || base == PAGE_EXECUTE_READ.0
+        || base == PAGE_EXECUTE_READWRITE.0
+        || base == PAGE_EXECUTE_WRITECOPY.0
+}
+
+fn is_readable_in_allocation(
+    addr: usize,
+    len: usize,
+    expected_alloc_base: Option<*mut c_void>,
+) -> Option<*mut c_void> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    let mut cur = addr;
+    let mut alloc_base = expected_alloc_base;
+
+    while cur < end {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let queried = unsafe {
+            VirtualQuery(
+                Some(cur as *const c_void),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+            return None;
+        }
+        if mbi.State != MEM_COMMIT || !is_readable_protect(mbi.Protect.0) {
+            return None;
+        }
+        if let Some(expected) = alloc_base {
+            if mbi.AllocationBase != expected {
+                return None;
+            }
+        } else {
+            alloc_base = Some(mbi.AllocationBase);
+        }
+        let region_start = mbi.BaseAddress as usize;
+        let region_end = region_start.checked_add(mbi.RegionSize)?;
+        if cur < region_start || region_end <= cur {
+            return None;
+        }
+        cur = region_end;
+    }
+
+    alloc_base
+}
+
+unsafe fn read_pe_image_size(module_base: usize) -> usize {
+    let Some(alloc_base) = is_readable_in_allocation(module_base, DOS_HEADER_LEN, None) else {
+        return 0;
+    };
+    let dos = unsafe { std::slice::from_raw_parts(module_base as *const u8, DOS_HEADER_LEN) };
     if u16::from_le_bytes([dos[0], dos[1]]) != 0x5A4D {
         return 0;
     }
-    let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
-    let nt = unsafe { std::slice::from_raw_parts((module_base + e_lfanew) as *const u8, 0x80) };
+    let e_lfanew_raw = i32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
+    if e_lfanew_raw < DOS_HEADER_LEN as i32 {
+        return 0;
+    }
+    let e_lfanew = e_lfanew_raw as usize;
+    let Some(nt_addr) = module_base.checked_add(e_lfanew) else {
+        return 0;
+    };
+    if nt_addr.checked_add(NT_HEADERS_READ_LEN).is_none() {
+        return 0;
+    }
+    if is_readable_in_allocation(nt_addr, NT_HEADERS_READ_LEN, Some(alloc_base)).is_none() {
+        return 0;
+    }
+    let nt = unsafe { std::slice::from_raw_parts(nt_addr as *const u8, NT_HEADERS_READ_LEN) };
     if u32::from_le_bytes([nt[0], nt[1], nt[2], nt[3]]) != 0x0000_4550 {
         return 0;
     }
+    let opt_header_size = u16::from_le_bytes([nt[20], nt[21]]) as usize;
+    if opt_header_size < MIN_OPTIONAL_HEADER_LEN_FOR_IMAGE_SIZE {
+        return 0;
+    }
+    let opt_magic = u16::from_le_bytes([nt[24], nt[25]]);
+    if opt_magic != 0x010B && opt_magic != 0x020B {
+        return 0;
+    }
     u32::from_le_bytes([nt[24 + 56], nt[24 + 57], nt[24 + 58], nt[24 + 59]]) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{
+        MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+
+    fn write_valid_pe_headers(buf: &mut [u8], e_lfanew: usize, size_of_image: u32) {
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+        buf[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&0x00F0u16.to_le_bytes());
+        buf[e_lfanew + 24..e_lfanew + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[e_lfanew + 24 + 56..e_lfanew + 24 + 60].copy_from_slice(&size_of_image.to_le_bytes());
+    }
+
+    #[test]
+    fn read_pe_image_size_rejects_null_and_invalid_headers() {
+        assert_eq!(unsafe { read_pe_image_size(0) }, 0);
+
+        let mut buf = vec![0u8; 0x200];
+        assert_eq!(unsafe { read_pe_image_size(buf.as_ptr() as usize) }, 0);
+
+        // Valid MZ, invalid NT signature
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(buf.as_ptr() as usize) }, 0);
+    }
+
+    #[test]
+    fn read_pe_image_size_rejects_under_minimum_and_negative_lfanew() {
+        let mut buf = vec![0u8; 0x200];
+        write_valid_pe_headers(&mut buf, 0x80, 0x1234_0000);
+        assert_eq!(
+            unsafe { read_pe_image_size(buf.as_ptr() as usize) },
+            0x1234_0000
+        );
+
+        // e_lfanew overlapping DOS header (< 0x40)
+        buf[0x3C..0x40].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(buf.as_ptr() as usize) }, 0);
+
+        // Negative / high-bit e_lfanew (0xFFFF_FFFF)
+        buf[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(buf.as_ptr() as usize) }, 0);
+
+        // Negative i32 minimum (0x8000_0000)
+        buf[0x3C..0x40].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(buf.as_ptr() as usize) }, 0);
+    }
+
+    #[test]
+    fn read_pe_image_size_rejects_lfanew_into_unreadable_page() {
+        const PAGE_SIZE: usize = 0x1000;
+        let base = unsafe {
+            VirtualAlloc(
+                None,
+                PAGE_SIZE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!base.is_null(), "VirtualAlloc failed");
+
+        let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+        let guard_page = unsafe { (base as *mut u8).add(PAGE_SIZE) };
+        let ok = unsafe {
+            VirtualProtect(
+                guard_page as *const c_void,
+                PAGE_SIZE,
+                PAGE_NOACCESS,
+                &mut old_protect,
+            )
+        };
+        assert!(ok.is_ok(), "VirtualProtect(PAGE_NOACCESS) failed");
+
+        let dos = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, PAGE_SIZE) };
+        dos[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        // Points directly into the PAGE_NOACCESS second page
+        dos[0x3C..0x40].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(base as usize) }, 0);
+
+        // Straddles the boundary between readable page 0 and PAGE_NOACCESS page 1
+        dos[0x3C..0x40].copy_from_slice(&((PAGE_SIZE - 0x20) as u32).to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(base as usize) }, 0);
+
+        // Huge offset beyond the allocation
+        dos[0x3C..0x40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        assert_eq!(unsafe { read_pe_image_size(base as usize) }, 0);
+
+        let _ = unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn read_pe_image_size_reads_current_module() {
+        let hmod = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let size = unsafe { read_pe_image_size(hmod.0 as usize) };
+        assert!(size >= 0x1000, "expected non-zero PE image size, got {size}");
+    }
+
+    #[test]
+    fn detach_signaling_sets_stop_flag_without_blocking() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let pipe = QaPipeServer::for_test_with_thread(
+            r"\\.\pipe\sunrise-test-detach".to_owned(),
+            Some(worker),
+        );
+        let cell = Mutex::new(Some(LiveCoreRuntime {
+            boot_state: None,
+            hooks: ActiveHooksBundle::default(),
+            session: None,
+            qa_pipe: Some(pipe),
+        }));
+
+        // Must set the atomic stop flag immediately without joining `worker` or dropping `LiveCoreRuntime`.
+        signal_detach_for_cell(&cell);
+        {
+            let guard = cell.lock();
+            let live = guard
+                .as_ref()
+                .expect("detach signaling must not take or drop LiveCoreRuntime");
+            let pipe = live
+                .qa_pipe
+                .as_ref()
+                .expect("detach signaling must not take QaPipeServer");
+            assert!(pipe.is_stop_signaled());
+        }
+
+        // Release the dummy worker so the test exits cleanly.
+        let _ = tx.send(());
+        drop(cell);
+    }
+
+    #[test]
+    fn detach_signaling_bails_out_when_state_locked() {
+        let pipe = QaPipeServer::for_test_with_thread(
+            r"\\.\pipe\sunrise-test-contended".to_owned(),
+            None,
+        );
+        let cell = Mutex::new(Some(LiveCoreRuntime {
+            boot_state: None,
+            hooks: ActiveHooksBundle::default(),
+            session: None,
+            qa_pipe: Some(pipe),
+        }));
+
+        // Hold the lock to simulate another thread owning ACTIVE_STATE during DLL_PROCESS_DETACH.
+        let guard = cell.lock();
+        signal_detach_for_cell(&cell);
+        assert!(
+            !guard
+                .as_ref()
+                .unwrap()
+                .qa_pipe
+                .as_ref()
+                .unwrap()
+                .is_stop_signaled(),
+            "try_lock must bail out immediately without blocking when state is locked"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn dll_main_detach_returns_true_without_blocking() {
+        let result = unsafe {
+            DllMain(
+                HMODULE(std::ptr::null_mut()),
+                DLL_PROCESS_DETACH,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, TRUE);
+    }
 }
