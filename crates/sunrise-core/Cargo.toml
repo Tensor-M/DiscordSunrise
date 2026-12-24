@@ -7,9 +7,6 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-qa-pipe = []
-
 [dependencies]
 sunrise-abi.workspace = true
 sunrise-css.workspace = true

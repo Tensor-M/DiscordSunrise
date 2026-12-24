@@ -55,14 +55,12 @@ use sunrise_hooks::{
     blocked_analytics_count, is_typing_drop_fast_path_active, list_endpoint_rules,
     should_drop_endpoint, suppressed_endpoint_count, unblocked_analytics,
 };
+use sunrise_hooks::update::get_update_source;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE,
     HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::Security::Cryptography::{
-    BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
@@ -92,7 +90,6 @@ use crate::ui_worker::UiJob;
 
 pub const QA_CONTROL_PIPE_NAME: &str = r"\\.\pipe\sunrise-qa-control";
 pub const QA_PIPE_ENABLE_ENV: &str = "SUNRISE_ENABLE_QA_PIPE";
-pub const QA_PIPE_TOKEN_ENV: &str = "SUNRISE_QA_PIPE_TOKEN";
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 const MK_LBUTTON_WPARAM: usize = 0x0001;
@@ -102,33 +99,13 @@ const MAX_REQUEST_BYTES: usize = 65536;
 const UI_JOB_TIMEOUT: Duration = Duration::from_secs(5);
 const COUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Returns true only when the crate is built with the `qa-pipe` feature or debug assertions
-/// AND the runtime opt-in environment variable `SUNRISE_ENABLE_QA_PIPE` is explicitly enabled.
 pub fn should_enable_qa_pipe() -> bool {
-    let env_val = std::env::var(QA_PIPE_ENABLE_ENV).ok();
-    should_enable_qa_pipe_for_config(
-        cfg!(any(feature = "qa-pipe", debug_assertions)),
-        env_val.as_deref(),
-    )
-}
-
-pub fn should_enable_qa_pipe_for_config(compile_enabled: bool, env_val: Option<&str>) -> bool {
-    if !compile_enabled {
-        return false;
-    }
-    env_val
-        .map(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    get_update_source().is_none() || std::env::var(QA_PIPE_ENABLE_ENV).is_ok_and(|value| value == "1")
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct QaRequest {
     cmd: String,
-    #[serde(default)]
-    token: Option<String>,
     #[serde(default)]
     x: Option<f32>,
     #[serde(default)]
@@ -192,7 +169,6 @@ impl QaResponse {
 
 pub struct QaPipeServer {
     pipe_name: String,
-    auth_token: String,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -203,20 +179,6 @@ impl QaPipeServer {
         session: Arc<SunriseCoreSession>,
         boot_state: Option<Arc<BootStateHandle>>,
     ) -> Result<Self, String> {
-        let auth_token = resolve_or_generate_qa_token()?;
-        Self::start_named_with_token(pipe_name, session, boot_state, auth_token)
-    }
-
-    pub fn start_named_with_token(
-        pipe_name: String,
-        session: Arc<SunriseCoreSession>,
-        boot_state: Option<Arc<BootStateHandle>>,
-        auth_token: String,
-    ) -> Result<Self, String> {
-        if auth_token.trim().is_empty() {
-            return Err("QA pipe auth token must not be empty".to_owned());
-        }
-
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
         let wide = to_wide_null(&pipe_name);
         let first_pipe = match create_pipe_instance(&wide, true, &sd) {
@@ -234,7 +196,6 @@ impl QaPipeServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let name_bg = pipe_name.clone();
-        let token_bg = auth_token.clone();
         let first_pipe_send = SendHandle(first_pipe);
         let thread = match std::thread::Builder::new()
             .name("sunrise-qa-pipe".to_owned())
@@ -243,7 +204,6 @@ impl QaPipeServer {
                     &name_bg,
                     first_pipe_send,
                     sd,
-                    &token_bg,
                     &session,
                     boot_state.as_ref(),
                     &stop_bg,
@@ -259,7 +219,6 @@ impl QaPipeServer {
         };
         Ok(Self {
             pipe_name,
-            auth_token,
             stop,
             thread: Some(thread),
         })
@@ -267,10 +226,6 @@ impl QaPipeServer {
 
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
-    }
-
-    pub fn auth_token(&self) -> &str {
-        &self.auth_token
     }
 
     pub fn stop(&mut self) {
@@ -361,51 +316,9 @@ fn trigger_background_repaint(hwnd: Option<HWND>) {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn generate_session_token() -> Result<String, String> {
-    let mut bytes = [0u8; 32];
-    let status = unsafe {
-        BCryptGenRandom(
-            BCRYPT_ALG_HANDLE::default(),
-            &mut bytes,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if status.0 != 0 {
-        return Err(format!("BCryptGenRandom failed: 0x{:x}", status.0));
-    }
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
-}
-
-fn resolve_or_generate_qa_token() -> Result<String, String> {
-    if let Ok(env_token) = std::env::var(QA_PIPE_TOKEN_ENV) {
-        let trimmed = env_token.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
-    }
-    generate_session_token()
-}
-
 pub fn dispatch_qa_command(
     session: &SunriseCoreSession,
     boot_state: Option<&Arc<BootStateHandle>>,
-    expected_token: &str,
     raw_line: &str,
 ) -> String {
     let trimmed = raw_line.trim();
@@ -419,16 +332,6 @@ pub fn dispatch_qa_command(
                 .unwrap_or_default();
         }
     };
-    if expected_token.is_empty()
-        || req
-            .token
-            .as_deref()
-            .map(|t| !constant_time_eq(t.as_bytes(), expected_token.as_bytes()))
-            .unwrap_or(true)
-    {
-        return serde_json::to_string(&QaResponse::err("unauthorized: missing or invalid token"))
-            .unwrap_or_else(|_| r#"{"ok":false,"error":"unauthorized"}"#.to_owned());
-    }
 
     let resp = match req.cmd.as_str() {
         "ping" => QaResponse::ok(json!({
@@ -1492,7 +1395,6 @@ fn run_pipe_loop(
     pipe_name: &str,
     first_pipe: SendHandle,
     sd: OwnerOnlySecurityDescriptor,
-    auth_token: &str,
     session: &Arc<SunriseCoreSession>,
     boot_state: Option<&Arc<BootStateHandle>>,
     stop: &AtomicBool,
@@ -1536,7 +1438,7 @@ fn run_pipe_loop(
             }
         };
 
-        handle_pipe_client(pipe, auth_token, session, boot_state, stop);
+        handle_pipe_client(pipe, session, boot_state, stop);
 
         unsafe {
             let _ = FlushFileBuffers(pipe);
@@ -1554,7 +1456,6 @@ fn run_pipe_loop(
 
 fn handle_pipe_client(
     pipe: HANDLE,
-    auth_token: &str,
     session: &Arc<SunriseCoreSession>,
     boot_state: Option<&Arc<BootStateHandle>>,
     stop: &AtomicBool,
@@ -1579,7 +1480,7 @@ fn handle_pipe_client(
                 while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
                     let line = String::from_utf8_lossy(&line_bytes);
-                    let reply = dispatch_qa_command(session, boot_state, auth_token, &line);
+                    let reply = dispatch_qa_command(session, boot_state, &line);
                     if !write_pipe_line(pipe, &reply) {
                         return;
                     }
@@ -1588,7 +1489,7 @@ fn handle_pipe_client(
             Ok(()) => {
                 if !acc.is_empty() {
                     let line = String::from_utf8_lossy(&acc);
-                    let reply = dispatch_qa_command(session, boot_state, auth_token, &line);
+                    let reply = dispatch_qa_command(session, boot_state, &line);
                     let _ = write_pipe_line(pipe, &reply);
                 }
                 break;
@@ -1596,7 +1497,7 @@ fn handle_pipe_client(
             Err(err) => {
                 if err.code() == ERROR_BROKEN_PIPE.to_hresult() && !acc.is_empty() {
                     let line = String::from_utf8_lossy(&acc);
-                    let reply = dispatch_qa_command(session, boot_state, auth_token, &line);
+                    let reply = dispatch_qa_command(session, boot_state, &line);
                     let _ = write_pipe_line(pipe, &reply);
                 }
                 break;

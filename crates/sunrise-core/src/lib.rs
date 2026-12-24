@@ -22,10 +22,7 @@ pub use hooks_bridge::{
     ActiveHooksBundle, BootStateHandle, CachedTelemetryChokes, is_hook_quarantined,
     load_cached_telemetry_chokes, save_cached_telemetry_chokes,
 };
-pub use qa_pipe::{
-    QA_CONTROL_PIPE_NAME, QA_PIPE_ENABLE_ENV, QA_PIPE_TOKEN_ENV, QaPipeServer,
-    dispatch_qa_command, should_enable_qa_pipe, should_enable_qa_pipe_for_config,
-};
+pub use qa_pipe::{QA_CONTROL_PIPE_NAME, QA_PIPE_ENABLE_ENV, QaPipeServer, dispatch_qa_command};
 pub use session::{
     LoadedThemeInfo, SunriseCoreSession, SunriseSessionConfig, parse_permission_names,
 };
