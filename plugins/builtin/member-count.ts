@@ -220,6 +220,14 @@ export default definePlugin({
       offPresence();
       offVoice();
       offCmd();
+      for (const guildId of guildCounts.keys()) {
+        ctx.meta.remove(guildId, "memberCount");
+        ctx.meta.remove(guildId, "onlineCount");
+      }
+      ctx.meta.clear();
+      guildCounts.clear();
+      onlineUsers.clear();
+      voiceUsers.clear();
       ctx.slots.unmount("headerbar.action");
     };
   },

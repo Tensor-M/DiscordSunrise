@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{find_direct_callers_batch, lea_sites};
+use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const EDIT_LAST: &str = "chat::EditLastMessage";
 const ESCAPE_CHANNELS: &str = "chat::EscapeChannels";
@@ -61,31 +61,36 @@ pub(crate) struct ChatItems {
     pub message_off: usize,
 }
 
-pub(crate) fn solve_chat_reply(pe: &PeImage, entity: u32) -> Option<ChatReply> {
+pub(crate) fn solve_chat_reply(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    entity: u32,
+) -> Option<ChatReply> {
     let names: Vec<&str> = [EDIT_LAST, ESCAPE_CHANNELS]
         .into_iter()
         .chain(DISPATCHED)
         .collect();
-    let actions = find_actions(pe, &names);
+    let actions = find_actions(pe, xref_index, &names);
     let action = |name: &str| actions.get(name)?.iter().min().copied();
     let edit_last_action = action(EDIT_LAST)?;
     let escape_action = action(ESCAPE_CHANNELS)?;
     let [message_actions, reply_bar, workspace_chats, chat_in_slot] = functions_with_texts(
         pe,
+        xref_index,
         [MESSAGE_ACTIONS, REPLY_BAR, WORKSPACE_CHATS, CHAT_IN_SLOT],
     );
     let workspace_chats = workspace_chats.into_iter().min()?;
     let chat_in_slot = single(chat_in_slot.into_iter())?;
-    let handler = solve_workspace_handler(pe, escape_action)?;
+    let handler = solve_workspace_handler(pe, xref_index, escape_action)?;
     let (jump, cancel) = solve_reply_bar(pe, single(reply_bar.into_iter())?)?;
     let (message_action, lookup) = solve_message_action(pe, message_actions)?;
-    let (state_off, reply_off) = solve_reply_state(pe, lookup)?;
+    let (state_off, reply_off) = solve_reply_state(pe, xref_index, lookup)?;
     let (type_off, flags_off) = solve_message_fields(pe)?;
     let chat_functions = functions_with_offset(pe, state_off)?;
     let (scroll, focus_off) = solve_scroll(pe, &chat_functions)?;
     let layer_open = solve_layer_open(pe, &chat_functions, focus_off)?;
     Some(ChatReply {
-        dispatch_action: solve_dispatch(pe, &actions)?,
+        dispatch_action: solve_dispatch(pe, xref_index, &actions)?,
         edit_last_action,
         edit_last: solve_listener(pe, edit_last_action)?,
         message_action,
@@ -111,7 +116,11 @@ fn is_action(pe: &PeImage, action: u32) -> bool {
     (word(0), word(1), word(2)) == (Some(0), Some(0), Some(1))
 }
 
-fn find_actions<'a>(pe: &PeImage, names: &[&'a str]) -> FxHashMap<&'a str, Vec<u32>> {
+fn find_actions<'a>(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    names: &[&'a str],
+) -> FxHashMap<&'a str, Vec<u32>> {
     let rdata = pe.rdata_bytes();
     let rdata_rva = pe.rdata.virtual_address;
     let texts: FxHashMap<u32, &'a str> = names
@@ -120,7 +129,7 @@ fn find_actions<'a>(pe: &PeImage, names: &[&'a str]) -> FxHashMap<&'a str, Vec<u
             memmem::find_iter(rdata, name.as_bytes()).map(move |at| (rdata_rva + at as u32, name))
         })
         .collect();
-    let getters: FxHashMap<u64, &'a str> = lea_sites(pe, |target| texts.contains_key(&target))
+    let getters: FxHashMap<u64, &'a str> = lea_sites(xref_index, texts.keys().copied())
         .into_iter()
         .filter_map(|(site, target)| {
             let name = texts[&target];
@@ -148,14 +157,18 @@ fn find_actions<'a>(pe: &PeImage, names: &[&'a str]) -> FxHashMap<&'a str, Vec<u
     actions
 }
 
-fn solve_dispatch(pe: &PeImage, actions: &FxHashMap<&str, Vec<u32>>) -> Option<u32> {
+fn solve_dispatch(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    actions: &FxHashMap<&str, Vec<u32>>,
+) -> Option<u32> {
     let dispatched: FxHashSet<u32> = DISPATCHED
         .iter()
         .filter_map(|name| actions.get(name))
         .flatten()
         .copied()
         .collect();
-    let calls: Vec<u32> = lea_sites(pe, |target| dispatched.contains(&target))
+    let calls: Vec<u32> = lea_sites(xref_index, dispatched.iter().copied())
         .into_iter()
         .filter_map(|(site, _)| {
             let code = pe.slice_rva(site, 32)?;
@@ -220,18 +233,21 @@ pub(crate) fn type_sites(pe: &PeImage, load: &[u8], wanted: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn solve_workspace_handler(pe: &PeImage, action: u32) -> Option<u32> {
+fn solve_workspace_handler(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    action: u32,
+) -> Option<u32> {
     let installers: FxHashSet<u32> = type_sites(pe, &MOVUPS, action_type(pe, action)?)
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     let text_rva = pe.text.virtual_address;
-    let is_installer = |target: u32| installers.contains(&target);
-    let adders: Vec<u32> = text_lea_sites(pe, is_installer)
+    let adders: Vec<u32> = text_lea_sites(xref_index, installers.iter().copied())
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
-    let registers: FxHashSet<u32> = find_direct_callers_batch(pe, &adders)
+    let registers: FxHashSet<u32> = find_direct_callers_batch(pe, xref_index, &adders)
         .into_values()
         .flatten()
         .collect();
@@ -313,8 +329,11 @@ fn tail_jump(instr: &Instruction) -> Option<u32> {
         .then(|| instr.near_branch64() as u32)
 }
 
-fn text_lea_sites(pe: &PeImage, is_wanted: impl Fn(u32) -> bool + Sync) -> Vec<u32> {
-    lea_sites(pe, is_wanted)
+fn text_lea_sites(
+    xref_index: &TextXrefIndex,
+    targets: impl IntoIterator<Item = u32>,
+) -> Vec<u32> {
+    lea_sites(xref_index, targets)
         .into_iter()
         .map(|(site, _)| site)
         .collect()
@@ -328,7 +347,11 @@ fn closure_call(pe: &PeImage, closure: u32) -> Option<u32> {
     (is_closure && pe.text.contains_rva(call)).then_some(call)
 }
 
-pub(crate) fn functions_with_texts<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet<u32>; N] {
+pub(crate) fn functions_with_texts<const N: usize>(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: [&[u8]; N],
+) -> [FxHashSet<u32>; N] {
     let rdata_rva = pe.rdata.virtual_address;
     let places: FxHashMap<u32, usize> = texts
         .par_iter()
@@ -338,7 +361,7 @@ pub(crate) fn functions_with_texts<const N: usize>(pe: &PeImage, texts: [&[u8]; 
         })
         .collect();
     let mut functions = [(); N].map(|_| FxHashSet::default());
-    for (site, target) in lea_sites(pe, |target| places.contains_key(&target)) {
+    for (site, target) in lea_sites(xref_index, places.keys().copied()) {
         if let Some(f) = pe.find_function(site) {
             functions[places[&target]].insert(f.begin_rva);
         }
@@ -453,8 +476,12 @@ fn solve_items(pe: &PeImage, lookup: u32, entity: u32) -> Option<ChatItems> {
     })
 }
 
-fn solve_reply_state(pe: &PeImage, lookup: u32) -> Option<(usize, usize)> {
-    let callers: FxHashSet<u32> = find_direct_callers_batch(pe, &[lookup])
+fn solve_reply_state(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    lookup: u32,
+) -> Option<(usize, usize)> {
+    let callers: FxHashSet<u32> = find_direct_callers_batch(pe, xref_index, &[lookup])
         .into_values()
         .flatten()
         .collect();
