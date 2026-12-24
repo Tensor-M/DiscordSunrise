@@ -11,7 +11,7 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
 use crate::share_activity;
-use crate::solver::rdata_lea_sites;
+use crate::solver::{TextXrefIndex, rdata_lea_sites};
 
 const NO_WINDOW_WARNING: &[u8] = b"call isn't bound to an account window; using the first account";
 const CHUNK: usize = 4 * 1024 * 1024;
@@ -26,8 +26,12 @@ struct Accounts {
     id_off: usize,
 }
 
-pub(crate) fn add_account_locators(pe: &PeImage, table: &mut LocatorTable) {
-    if let Some(accounts) = solve_accounts(pe) {
+pub(crate) fn add_account_locators(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
+    if let Some(accounts) = solve_accounts(pe, xref_index) {
         for (key, rva) in [
             (RVA_ACCOUNTS, accounts.list),
             (RVA_FIRST_ACCOUNT, accounts.first),
@@ -43,7 +47,7 @@ pub(crate) fn add_account_locators(pe: &PeImage, table: &mut LocatorTable) {
             table.struct_offsets.insert(key.to_owned(), off);
         }
     }
-    share_activity::add_locators(pe, table);
+    share_activity::add_locators(pe, xref_index, table);
 }
 
 pub(crate) fn has_account(table: &LocatorTable, caps: SunriseCaps) -> bool {
@@ -75,10 +79,14 @@ pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseC
     }
 }
 
-pub(crate) fn functions_with(pe: &PeImage, text: &[u8]) -> FxHashSet<u32> {
+pub(crate) fn functions_with(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    text: &[u8],
+) -> FxHashSet<u32> {
     let rdata_rva = pe.rdata.virtual_address;
     memmem::find_iter(pe.rdata_bytes(), text)
-        .flat_map(|at| rdata_lea_sites(pe, rdata_rva + at as u32))
+        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect()
 }
@@ -103,8 +111,8 @@ fn zero_check(instr: &Instruction) -> Option<(Register, u64)> {
         .then(|| (instr.memory_base(), instr.memory_displacement64()))
 }
 
-fn solve_accounts(pe: &PeImage) -> Option<Accounts> {
-    let fallback = single(functions_with(pe, NO_WINDOW_WARNING).into_iter())?;
+fn solve_accounts(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<Accounts> {
+    let fallback = single(functions_with(pe, xref_index, NO_WINDOW_WARNING).into_iter())?;
     let code = code_at(pe, fallback);
     let start = code.iter().position(|instr| call_target(instr).is_some())?;
     let list = call_target(&code[start])?;

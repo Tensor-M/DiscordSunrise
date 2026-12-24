@@ -14,7 +14,7 @@ use sunrise_abi::{
 use crate::avatars::{PICTURE_TABLE, picture_tables};
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{find_direct_callers_batch, lea_sites};
+use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const RENDER_TEXTS: [&[u8]; 2] = [b"{}/list-nav-watch", b"{}/clamp-next-line"];
 const PLAIN_TEXT: &[u8] = b"mana-heading-named-by-text";
@@ -47,8 +47,12 @@ struct NodeRender {
     id_off: usize,
 }
 
-pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
-    let texts = TextUsers::find(pe);
+pub(crate) fn insert_node_render(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
+    let texts = TextUsers::find(pe, xref_index);
     if let Some((own_style, style_off)) = solve_node_style(pe, &texts) {
         table.rvas.insert(RVA_NODE_OWN_STYLE.to_owned(), own_style.into());
         table.struct_offsets.insert(OFF_NODE_STYLE.to_owned(), style_off);
@@ -64,12 +68,12 @@ pub(crate) fn insert_node_render(pe: &PeImage, table: &mut LocatorTable) {
         table.rvas.insert(RVA_PROFILE_NAME_OTHER.to_owned(), other.into());
         table.struct_offsets.insert(OFF_PROFILE_USER.to_owned(), user_off);
     }
-    if let Some(([one, other], layout_off)) = solve_name_lines(pe, &texts) {
+    if let Some(([one, other], layout_off)) = solve_name_lines(pe, xref_index, &texts) {
         table.globals.insert(GLOBAL_NAME_LINE.to_owned(), one.into());
         table.globals.insert(GLOBAL_NAME_LINE_OTHER.to_owned(), other.into());
         table.struct_offsets.insert(OFF_NODE_RARE_LAYOUT.to_owned(), layout_off + RC_HEADER);
     }
-    crate::avatars::insert_avatars(pe, &texts, table);
+    crate::avatars::insert_avatars(pe, xref_index, &texts, table);
     let append = table.rva(RVA_SETTINGS_SECTION_APPEND).map(|rva| rva as u32);
     let Some(found) = append.and_then(|append| solve_node_render(pe, &texts, append)) else {
         return;
@@ -208,9 +212,13 @@ fn solve_profile_names(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usi
     Some((functions, user_off))
 }
 
-fn solve_name_lines(pe: &PeImage, texts: &TextUsers) -> Option<([u32; 2], usize)> {
+fn solve_name_lines(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: &TextUsers,
+) -> Option<([u32; 2], usize)> {
     let marks_name = single(texts.functions(INLINE_NAME_TEXT).into_iter())?;
-    let sites = find_direct_callers_batch(pe, &[marks_name]).remove(&marks_name)?;
+    let sites = find_direct_callers_batch(pe, xref_index, &[marks_name]).remove(&marks_name)?;
     let lines: BTreeSet<u32> =
         sites.iter().filter_map(|&site| Some(pe.find_function(site)?.begin_rva)).collect();
     let layouts: Vec<(u32, usize)> = lines
@@ -304,7 +312,7 @@ pub(crate) struct TextUsers {
 }
 
 impl TextUsers {
-    fn find(pe: &PeImage) -> Self {
+    fn find(pe: &PeImage, xref_index: &TextXrefIndex) -> Self {
         let wanted: Vec<&'static [u8]> = RENDER_TEXTS
             .into_iter()
             .chain([PLAIN_TEXT, NAMED_TEXT, STYLE_TEXT, STYLED_NAME_TEXT, PROFILE_NAME_TEXT])
@@ -323,7 +331,7 @@ impl TextUsers {
             .chain(picture_tables(pe).into_iter().map(|table| (table, PICTURE_TABLE)))
             .collect();
         let mut sites: FxHashMap<&'static [u8], Vec<(u32, RuntimeFunction)>> = FxHashMap::default();
-        for (site, target) in lea_sites(pe, |target| texts.contains_key(&target)) {
+        for (site, target) in lea_sites(xref_index, texts.keys().copied()) {
             if let Some(f) = pe.find_function(site) {
                 sites.entry(texts[&target]).or_default().push((site, f));
             }
