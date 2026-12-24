@@ -1696,6 +1696,7 @@ var blockedCount = 0;
 var keyboardIconPath = "";
 var keyboardSlashIconPath = "";
 var buttonMounted = false;
+var isRunning = false;
 function tooltipFor(enabled) {
   return enabled ? "SilentTyping: ON (typing hidden)" : "SilentTyping: OFF (typing visible)";
 }
@@ -1758,6 +1759,7 @@ var silent_typing_default = definePlugin({
   permissions: ["REST_INTERCEPT", "COMMANDS", "UI_SLOTS"],
   settings,
   start(ctx) {
+    isRunning = true;
     blockedCount = 0;
     buttonMounted = false;
     keyboardIconPath = ctx.gui.registerSvgIcon("keyboard", KEYBOARD_SVG);
@@ -1810,6 +1812,7 @@ var silent_typing_default = definePlugin({
       };
     });
     return () => {
+      isRunning = false;
       offRest();
       offCmd();
       ctx.gui.unmountChatbarButton(CHATBAR_BTN_ID);
@@ -1820,14 +1823,16 @@ var silent_typing_default = definePlugin({
   onSettingChange(key, value, ctx) {
     if (key === "enabled") {
       settings.set("enabled", Boolean(value));
-      syncEndpointAndButton(ctx);
     } else if (key === "showChatbarButton") {
       settings.set("showChatbarButton", Boolean(value));
-      syncEndpointAndButton(ctx);
     } else if (key === "buttonAnchor") {
       settings.set("buttonAnchor", anchorFor(value));
-      syncEndpointAndButton(ctx);
+    } else {
+      return;
     }
+    if (!isRunning)
+      return;
+    syncEndpointAndButton(ctx);
   }
 });
 export {

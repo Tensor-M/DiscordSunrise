@@ -20,6 +20,8 @@ const SOURCE_KEY = "quickcss:source";
 const ENABLED_KEY = "quickcss:enabled";
 const STUDIO_ID = "quick-css-studio";
 
+let isRunning = false;
+
 export default definePlugin({
   id: "quick-css",
   name: "QuickCSS",
@@ -30,6 +32,7 @@ export default definePlugin({
   settings,
 
   start(ctx) {
+    isRunning = true;
     const savedCss = ctx.storage.get<string>(SOURCE_KEY);
     const savedEnabled = ctx.storage.get<boolean>(ENABLED_KEY);
     const activeCss = savedCss ?? settings.store.css;
@@ -124,6 +127,7 @@ export default definePlugin({
     );
 
     return () => {
+      isRunning = false;
       offKeybind();
       offCmd();
       ctx.styles.remove(QUICK_CSS_ID);
@@ -134,10 +138,12 @@ export default definePlugin({
   onSettingChange(key, value, ctx) {
     if (key === "css" && typeof value === "string") {
       ctx.storage.set(SOURCE_KEY, value);
+      if (!isRunning) return;
       ctx.styles.add(QUICK_CSS_ID, value, 2);
       ctx.styles.setEnabled(QUICK_CSS_ID, settings.store.enabled);
     } else if (key === "enabled" && typeof value === "boolean") {
       ctx.storage.set(ENABLED_KEY, value);
+      if (!isRunning) return;
       ctx.styles.setEnabled(QUICK_CSS_ID, value);
     }
   },
