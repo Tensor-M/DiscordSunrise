@@ -14,7 +14,7 @@ use sunrise_abi::{
 use crate::account_actions::{calls, code_at, has_account};
 use crate::chat_commands::{call_target, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::{find_direct_callers_batch, lea_sites};
+use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const PERSON_ITEM: &[u8] = b"user-volume";
 const STREAM_ITEM: &[u8] = b"stream-volume";
@@ -53,8 +53,12 @@ const RVA_KEYS: [&str; 18] = [
     RVA_VOLUME_MAX_FILL,
 ];
 
-pub(crate) fn add_volume_locators(pe: &PeImage, table: &mut LocatorTable) {
-    let Some((sliders, rvas)) = solve(pe, table) else {
+pub(crate) fn add_volume_locators(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &mut LocatorTable,
+) {
+    let Some((sliders, rvas)) = solve(pe, xref_index, table) else {
         return;
     };
     table
@@ -76,10 +80,14 @@ pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseC
     }
 }
 
-fn solve(pe: &PeImage, table: &LocatorTable) -> Option<(u32, [u32; RVA_KEYS.len()])> {
+fn solve(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    table: &LocatorTable,
+) -> Option<(u32, [u32; RVA_KEYS.len()])> {
     let accounts = table.rva(RVA_ACCOUNTS)? as u32;
     let generation = table.rva(RVA_ACCOUNT_GENERATION)? as u32;
-    let texts = functions_with(pe, [PERSON_ITEM, STREAM_ITEM, HOVER_SLIDER]);
+    let texts = functions_with(pe, xref_index, [PERSON_ITEM, STREAM_ITEM, HOVER_SLIDER]);
     let menu = solve_menu(pe, &texts)?;
     let account_by_id = single(menu.calls.iter().filter_map(|&call| {
         let signed_in = calls(&code_at(pe, call)).next()?;
@@ -89,7 +97,7 @@ fn solve(pe: &PeImage, table: &LocatorTable) -> Option<(u32, [u32; RVA_KEYS.len(
         }
     }))?;
     let [person, stream] = solve_setters(pe)?;
-    let hover = solve_hover(pe, &texts[2], &menu)?;
+    let hover = solve_hover(pe, xref_index, &texts[2], &menu)?;
     let (send, send_gain) = solve_requests(pe)?;
     let rvas = [
         account_by_id,
@@ -118,14 +126,18 @@ fn next_call(code: &[Instruction]) -> Option<u32> {
     calls(code).next()
 }
 
-fn functions_with<const N: usize>(pe: &PeImage, texts: [&[u8]; N]) -> [FxHashSet<u32>; N] {
+fn functions_with<const N: usize>(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    texts: [&[u8]; N],
+) -> [FxHashSet<u32>; N] {
     let rdata_rva = pe.rdata.virtual_address;
     let places = texts.map(|text| {
         memmem::find_iter(pe.rdata_bytes(), text)
             .map(|at| rdata_rva + at as u32)
             .collect::<FxHashSet<u32>>()
     });
-    let sites = lea_sites(pe, |target| places.iter().any(|places| places.contains(&target)));
+    let sites = lea_sites(xref_index, places.iter().flatten().copied());
     places.map(|places| {
         sites
             .iter()
@@ -300,7 +312,12 @@ struct Hover {
     fill_max: u32,
 }
 
-fn solve_hover(pe: &PeImage, renders: &FxHashSet<u32>, menu: &Menu) -> Option<Hover> {
+fn solve_hover(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    renders: &FxHashSet<u32>,
+    menu: &Menu,
+) -> Option<Hover> {
     let max = DISCORD_MAX.to_le_bytes();
     let fill_max = single(renders.iter().filter_map(|&rva| {
         let code = code_at(pe, rva);
@@ -310,7 +327,7 @@ fn solve_hover(pe: &PeImage, renders: &FxHashSet<u32>, menu: &Menu) -> Option<Ho
         only_read(pe, &code, Mnemonic::Divss, &max).filter(|_| shows_volume)
     }))?;
     let curves: Vec<u32> = functions_reading(pe, CURVE).into_iter().collect();
-    let callers = find_direct_callers_batch(pe, &curves);
+    let callers = find_direct_callers_batch(pe, xref_index, &curves);
     single(callers.into_iter().filter_map(|(curve, callers)| {
         let ends_at_max = |mnemonic| {
             single(callers.iter().filter_map(|&rva| {

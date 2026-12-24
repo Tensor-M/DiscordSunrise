@@ -5,7 +5,7 @@ use rustc_hash::FxHashSet;
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::find_direct_callers_batch;
+use crate::solver::{TextXrefIndex, find_direct_callers_batch};
 
 const HIDDEN_TYPE: u8 = 66;
 const ARC_HEADER: usize = 0x10;
@@ -126,10 +126,11 @@ fn splits_ring_buffer(pe: &PeImage, rva: u32) -> bool {
 
 pub(crate) fn solve_message_size(
     pe: &PeImage,
+    xref_index: &TextXrefIndex,
     message_from_json: u32,
     id_off: usize,
 ) -> Option<usize> {
-    let callers: FxHashSet<u32> = find_callers(pe, &[message_from_json]);
+    let callers: FxHashSet<u32> = find_callers(pe, xref_index, &[message_from_json]);
     single(callers.into_iter().filter_map(|rva| {
         let code = decode(pe, pe.find_function(rva)?);
         let copied = |size: u64| {
@@ -183,11 +184,15 @@ pub(crate) fn solve_timeline_clock(pe: &PeImage, update: u32) -> Option<Timeline
     Some(TimelineClock { now, due_off })
 }
 
-pub(crate) fn solve_timeline_update(pe: &PeImage, rows: u32) -> Option<u32> {
-    let rebuild = single(find_callers(pe, &[rows]).into_iter())?;
-    let refresh: Vec<u32> = find_callers(pe, &[rebuild]).into_iter().collect();
+pub(crate) fn solve_timeline_update(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    rows: u32,
+) -> Option<u32> {
+    let rebuild = single(find_callers(pe, xref_index, &[rows]).into_iter())?;
+    let refresh: Vec<u32> = find_callers(pe, xref_index, &[rebuild]).into_iter().collect();
     single(
-        find_callers(pe, &refresh)
+        find_callers(pe, xref_index, &refresh)
             .into_iter()
             .filter(|&rva| takes_flag(pe, rva) && is_method(pe, rva)),
     )
@@ -221,8 +226,8 @@ fn is_method(pe: &PeImage, rva: u32) -> bool {
         .any(|word| word == method)
 }
 
-fn find_callers(pe: &PeImage, targets: &[u32]) -> FxHashSet<u32> {
-    find_direct_callers_batch(pe, targets)
+fn find_callers(pe: &PeImage, xref_index: &TextXrefIndex, targets: &[u32]) -> FxHashSet<u32> {
+    find_direct_callers_batch(pe, xref_index, targets)
         .into_values()
         .flatten()
         .collect()

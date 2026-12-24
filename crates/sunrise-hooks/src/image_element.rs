@@ -4,7 +4,7 @@ use rustc_hash::FxHashSet;
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::lea_sites;
+use crate::solver::{TextXrefIndex, lea_sites};
 
 const IMAGE_COMPONENT: &[u8] = b"Image failed to load.";
 const IMAGE_LOADER: &[u8] = b"\x1dEmbedded resource not found: ";
@@ -21,14 +21,17 @@ pub(crate) struct ImageElement {
     pub into_any: u32,
 }
 
-pub(crate) fn solve_image_element(pe: &PeImage) -> Option<ImageElement> {
+pub(crate) fn solve_image_element(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+) -> Option<ImageElement> {
     let texts = |text: &[u8]| -> FxHashSet<u32> {
         memmem::find_iter(pe.rdata_bytes(), text)
             .map(|at| pe.rdata.virtual_address + at as u32)
             .collect()
     };
     let (component, loader) = (texts(IMAGE_COMPONENT), texts(IMAGE_LOADER));
-    let sites = lea_sites(pe, |at| component.contains(&at) || loader.contains(&at));
+    let sites = lea_sites(xref_index, component.iter().chain(loader.iter()).copied());
     let users = |texts: &FxHashSet<u32>| -> Vec<Vec<Instruction>> {
         let starts: FxHashSet<u32> = sites
             .iter()
