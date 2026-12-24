@@ -397,11 +397,11 @@ async fn forward_http_request(
         method: http_method,
         path: path_and_query.clone(),
         headers: headers_to_btree(&original_headers),
-        body: body_opt.clone(),
+        body: body_opt,
     };
 
-    let mut out_method = method_str;
-    let mut out_path = path_and_query.clone();
+    let out_method = method_str;
+    let out_path = path_and_query.clone();
     let mut out_headers = original_headers.clone();
     let mut out_body = body_bytes;
 
@@ -423,28 +423,53 @@ async fn forward_http_request(
             return Ok(btree_to_response(cancel_resp));
         }
         RestHookOutcome::MutateRequest(mutated) => {
-            out_method = mutated.method.as_str().to_string();
-            out_path = mutated.path;
-            out_body = mutated.body.map(Bytes::from).unwrap_or_default();
-            let mut merged = HeaderMap::new();
-            for (name, val) in &mutated.headers {
-                if is_scrubbed_header(name.as_str()) {
-                    continue;
+            if mutated.method != http_method || mutated.path != path_and_query {
+                tracing::warn!(
+                    original_method = %http_method.as_str(),
+                    mutated_method = %mutated.method.as_str(),
+                    original_path = %path_and_query,
+                    mutated_path = %mutated.path,
+                    host = %host,
+                    "discarding proxied REST request mutation that attempted to change method or path"
+                );
+            } else {
+                if mutated.body != raw_req.body {
+                    out_body = mutated.body.map(Bytes::from).unwrap_or_default();
                 }
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(val),
-                ) {
-                    merged.insert(hn, hv);
+                let mut merged = HeaderMap::new();
+                for (name, val) in &mutated.headers {
+                    if is_scrubbed_header(name.as_str())
+                        || name.eq_ignore_ascii_case("host")
+                        || name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("transfer-encoding")
+                    {
+                        continue;
+                    }
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(val),
+                    ) {
+                        merged.insert(hn, hv);
+                    }
                 }
+                for (name, val) in &original_headers {
+                    if is_scrubbed_header(name.as_str()) {
+                        merged.insert(name.clone(), val.clone());
+                    }
+                }
+                out_headers = merged;
             }
-            for (name, val) in &original_headers {
-                if is_scrubbed_header(name.as_str()) {
-                    merged.insert(name.clone(), val.clone());
-                }
-            }
-            out_headers = merged;
         }
+    }
+
+    let effective_headers = headers_to_btree(&out_headers);
+    if let Some(blocked_resp) = ctx.telemetry_blocker.check_request_full(
+        Some(host),
+        Some(http_method),
+        &out_path,
+        &effective_headers,
+    ) {
+        return Ok(btree_to_response(blocked_resp));
     }
 
     let (target_addr, use_tls, sni_host) = match &ctx.upstream_override {
@@ -467,14 +492,15 @@ async fn forward_http_request(
         .method(out_method.as_str())
         .uri(&out_path);
     for (name, val) in &out_headers {
-        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+        if name == header::CONTENT_LENGTH
+            || name == header::TRANSFER_ENCODING
+            || name == header::HOST
+        {
             continue;
         }
         req_builder = req_builder.header(name, val);
     }
-    if !out_headers.contains_key(header::HOST) {
-        req_builder = req_builder.header(header::HOST, host);
-    }
+    req_builder = req_builder.header(header::HOST, host);
     let upstream_req = req_builder
         .body(Full::new(out_body))
         .map_err(|err| DataError::Proxy(err.to_string()))?;
