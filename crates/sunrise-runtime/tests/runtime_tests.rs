@@ -24,8 +24,8 @@ use sunrise_abi::{
 use sunrise_runtime::{
     ActivityAssets, ActivityPayload, ActivityTimestamps, CommandRegistry, ExtendedOptionType,
     ExternalFetchHandler, FetchDone, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
-    PermissionBroker, PluginSettingSchema, RuntimeConfig, RuntimeError,
-    SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
+    MAX_CORE_PACKED_STRING_BYTES, PermissionBroker, PluginSettingSchema, RuntimeConfig,
+    RuntimeError, SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
     compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
     generate_settings_form_from_defs,
 };
@@ -36,11 +36,17 @@ struct CountingAlloc;
 
 thread_local! {
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_PEAK_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+        let _ = THREAD_PEAK_ALLOC_BYTES.try_with(|p| {
+            if layout.size() > p.get() {
+                p.set(layout.size());
+            }
+        });
         unsafe { System.alloc(layout) }
     }
 
@@ -3091,6 +3097,170 @@ fn plugins_keep_deleted_messages_until_they_stop() {
         ("forget", "None"),
     ];
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
+}
+
+#[test]
+fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let host = runtime.wasm_host();
+
+    // Cases with a 1-page (64 KiB) Core Wasm module where sunrise_dealloc traps if invoked.
+    // Every malformed or out-of-bounds (ptr, len) must be rejected before host allocation or dealloc.
+    let malformed_cases: &[(&str, u64)] = &[
+        ("64 MiB length", 0x0000_0000_0400_0000),
+        ("4 GiB length", 0x0000_0000_ffff_ffff),
+        ("ptr + len overflow / u32::MAX", 0xffff_ffff_0000_0001),
+        ("len 0 with ptr past end", 0x0001_0001_0000_0000),
+        ("range crossing 64 KiB boundary", 0x0000_fff0_0000_0020),
+    ];
+
+    for &(label, packed) in malformed_cases {
+        let wat_src = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "sunrise_dealloc") (param i32 i32)
+                    unreachable
+                )
+                (func (export "sunrise_describe") (result i64)
+                    i64.const {}
+                )
+            )"#,
+            packed as i64
+        );
+        let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
+
+        THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
+        let res = host.describe_wasm_plugin(&wasm_bytes);
+        let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
+
+        assert!(
+            matches!(&res, Err(RuntimeError::Wasm(msg)) if !msg.contains("unreachable")),
+            "case '{label}' expected bounds/cap RuntimeError::Wasm without calling dealloc, got: {res:?}"
+        );
+        assert!(
+            peak_alloc < 64 * 1024 * 1024,
+            "case '{label}' triggered unexpected large host allocation: {peak_alloc} bytes"
+        );
+    }
+
+    // Even when guest memory is large enough to hold > MAX_CORE_PACKED_STRING_BYTES,
+    // the host cap must still reject it before allocating or calling sunrise_dealloc.
+    let over_cap_len = (MAX_CORE_PACKED_STRING_BYTES + 1) as u64;
+    let pages = (MAX_CORE_PACKED_STRING_BYTES / (64 * 1024)) + 1;
+    let wat_over_cap = format!(
+        r#"(module
+            (memory (export "memory") {pages})
+            (func (export "sunrise_dealloc") (param i32 i32)
+                unreachable
+            )
+            (func (export "sunrise_describe") (result i64)
+                i64.const {}
+            )
+        )"#,
+        over_cap_len as i64
+    );
+    let wasm_over_cap = wat::parse_str(&wat_over_cap).expect("valid wat");
+
+    THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
+    let res = host.describe_wasm_plugin(&wasm_over_cap);
+    let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
+
+    assert!(
+        matches!(&res, Err(RuntimeError::Wasm(msg)) if !msg.contains("unreachable")),
+        "over-cap in-bounds string should fail before dealloc, got: {res:?}"
+    );
+    assert!(
+        peak_alloc < MAX_CORE_PACKED_STRING_BYTES,
+        "over-cap in-bounds string allocated {peak_alloc} bytes on host"
+    );
+}
+
+#[test]
+fn core_wasm_packed_string_handles_null_empty_and_utf8_edge_cases() {
+    let desc_json = r#"{"id":"packed-edge","name":"Packed Edge","version":"0.1.0","description":"test"}"#;
+    let desc_ptr: u64 = 1024;
+    let desc_packed = ((desc_ptr << 32) | (desc_json.len() as u64)) as i64;
+    let empty_packed = (2048u64 << 32) as i64;
+    let ok_packed = ((2048u64 << 32) | 2u64) as i64;
+    let bad_utf8_packed = ((2064u64 << 32) | 2u64) as i64;
+
+    let wat_src = format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (global $bump (mut i32) (i32.const 4096))
+            (data (i32.const 1024) "{desc_escaped}")
+            (data (i32.const 2048) "ok")
+            (data (i32.const 2064) "\ff\fe")
+            (func (export "sunrise_alloc") (param $n i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $bump))
+                (global.set $bump (i32.add (local.get $ptr) (local.get $n)))
+                (local.get $ptr)
+            )
+            (func (export "sunrise_dealloc") (param i32 i32))
+            (func (export "sunrise_describe") (result i64)
+                i64.const {desc_packed}
+            )
+            (func (export "sunrise_on_start") (result i32)
+                i32.const 0
+            )
+            (func (export "sunrise_transform_code_block") (param $lp i32) (param $ll i32) (param $cp i32) (param $cl i32) (result i64)
+                (local $first i32)
+                (local.set $first (i32.load8_u (local.get $lp)))
+                ;; 'n' -> packed == 0 (None)
+                (if (i32.eq (local.get $first) (i32.const 110))
+                    (then (return (i64.const 0)))
+                )
+                ;; 'e' -> non-zero in-bounds ptr with len == 0 (Some(""))
+                (if (i32.eq (local.get $first) (i32.const 101))
+                    (then (return (i64.const {empty_packed})))
+                )
+                ;; 'b' -> invalid UTF-8 in bounds (Err)
+                (if (i32.eq (local.get $first) (i32.const 98))
+                    (then (return (i64.const {bad_utf8_packed})))
+                )
+                ;; otherwise -> valid "ok"
+                i64.const {ok_packed}
+            )
+        )"#,
+        desc_escaped = desc_json.replace('"', "\\\""),
+    );
+    let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
+    let (runtime, _bridge, _frames) = make_runtime();
+    let broker = PermissionBroker::from_scopes("packed-edge", &[]).expect("broker");
+    let info = runtime
+        .wasm_host()
+        .load_wasm_plugin_bytes(broker, &wasm_bytes)
+        .expect("load valid core plugin");
+    assert_eq!(info.id, "packed-edge");
+
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "null", "x")
+            .expect("null packed"),
+        None
+    );
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "empty", "x")
+            .expect("empty packed"),
+        Some(String::new())
+    );
+    assert_eq!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "valid", "x")
+            .expect("valid packed"),
+        Some("ok".to_owned())
+    );
+    assert!(matches!(
+        runtime
+            .wasm_host()
+            .transform_code_block("packed-edge", "badutf8", "x"),
+        Err(RuntimeError::Wasm(_))
+    ));
 }
 
 #[test]

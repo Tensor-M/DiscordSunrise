@@ -38,6 +38,7 @@ wasmtime::component::bindgen!({
 pub const DEFAULT_WASM_MEMORY_RESERVATION: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_WASM_MEMORY_GUARD_SIZE: u64 = 64 * 1024;
 pub const DEFAULT_WASM_STORE_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+pub const MAX_CORE_PACKED_STRING_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_WASM_TABLE_ELEMENT_LIMIT: usize = 10_000;
 pub const DEFAULT_EPOCH_TICK_MS: u64 = 10;
 pub const DEFAULT_EPOCH_DEADLINE_TICKS: u64 = 5;
@@ -1751,16 +1752,33 @@ fn read_and_free_packed_string(
     }
     let ptr = (packed >> 32) as usize;
     let len = (packed & 0xffff_ffff) as usize;
+    if len > MAX_CORE_PACKED_STRING_BYTES {
+        return Err(RuntimeError::Wasm(format!(
+            "packed string length {len} exceeds maximum allowed size of {MAX_CORE_PACKED_STRING_BYTES} bytes"
+        )));
+    }
+    let end = ptr.checked_add(len).ok_or_else(|| {
+        RuntimeError::Wasm("packed string pointer and length overflowed".to_owned())
+    })?;
     let memory = instance
         .get_memory(&mut *store, "memory")
         .ok_or_else(|| RuntimeError::Wasm("core wasm missing memory export".to_owned()))?;
-    let mut buf = vec![0u8; len];
-    memory
-        .read(&mut *store, ptr, &mut buf)
-        .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-    free_guest_bytes(store, instance, ptr as i32, len as i32);
-    let text = String::from_utf8(buf).map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-    Ok(Some(text))
+    let text_result = {
+        let data = memory.data(&*store);
+        let slice = data.get(ptr..end).ok_or_else(|| {
+            RuntimeError::Wasm(format!(
+                "packed string range {ptr}..{end} is out of bounds for guest memory size {}",
+                data.len()
+            ))
+        })?;
+        std::str::from_utf8(slice)
+            .map(str::to_owned)
+            .map_err(|e| RuntimeError::Wasm(e.to_string()))
+    };
+    if let (Ok(ptr_i32), Ok(len_i32)) = (i32::try_from(ptr), i32::try_from(len)) {
+        free_guest_bytes(store, instance, ptr_i32, len_i32);
+    }
+    Ok(Some(text_result?))
 }
 
 fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<(), RuntimeError> {
