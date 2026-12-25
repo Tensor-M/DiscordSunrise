@@ -624,6 +624,16 @@ pub fn is_on_ui_thread() -> bool {
     ui_tid != 0 && unsafe { GetCurrentThreadId() } == ui_tid
 }
 
+#[cfg(test)]
+pub(crate) fn set_ui_thread_for_tests(on_current_thread: bool) {
+    let tid = if on_current_thread {
+        unsafe { GetCurrentThreadId() }
+    } else {
+        0
+    };
+    SUBCLASSED_UI_TID.store(tid, Ordering::Release);
+}
+
 pub fn is_chatbar_anim_timer_running() -> bool {
     CHATBAR_ANIM_TIMER_RUNNING.load(Ordering::Acquire)
 }

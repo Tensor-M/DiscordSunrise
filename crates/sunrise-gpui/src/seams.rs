@@ -1276,6 +1276,11 @@ pub fn latest_gpui_app_ptr() -> *mut c_void {
     LATEST_GPUI_APP_PTR.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+pub(crate) fn set_latest_gpui_app_ptr_for_tests(ptr: *mut c_void) {
+    LATEST_GPUI_APP_PTR.store(ptr, Ordering::Release);
+}
+
 pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
     let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
