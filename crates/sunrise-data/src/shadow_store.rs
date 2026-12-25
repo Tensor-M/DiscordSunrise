@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +40,7 @@ struct LruNode {
 
 struct MessageLru {
     map: HashMap<Snowflake, LruNode>,
+    live_by_channel: HashMap<Snowflake, BTreeSet<Snowflake>>,
     head: Option<Snowflake>,
     tail: Option<Snowflake>,
     capacity: usize,
@@ -49,6 +51,7 @@ impl MessageLru {
     fn new(capacity: usize) -> Self {
         Self {
             map: HashMap::new(),
+            live_by_channel: HashMap::new(),
             head: None,
             tail: None,
             capacity: capacity.max(1),
@@ -68,9 +71,27 @@ impl MessageLru {
         self.map.len()
     }
 
+    fn remove_live(&mut self, channel_id: Snowflake, id: Snowflake) {
+        if let Some(ids) = self.live_by_channel.get_mut(&channel_id) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.live_by_channel.remove(&channel_id);
+            }
+        }
+    }
+
+    fn mark_deleted(&mut self, id: Snowflake) {
+        if let Some(node) = self.map.get_mut(&id) {
+            node.record.deleted = true;
+            let channel_id = node.record.channel_id;
+            self.remove_live(channel_id, id);
+        }
+    }
+
     fn unlink(&mut self, id: Snowflake) -> Option<LruNode> {
         let node = self.map.remove(&id)?;
         self.json_bytes -= node.json.len();
+        self.remove_live(node.record.channel_id, id);
         match node.prev {
             Some(prev_id) => {
                 if let Some(prev) = self.map.get_mut(&prev_id) {
@@ -93,6 +114,12 @@ impl MessageLru {
     fn push_head(&mut self, id: Snowflake, record: MessageRecord, json: Arc<str>) {
         let old_head = self.head;
         self.json_bytes += json.len();
+        if !record.deleted {
+            self.live_by_channel
+                .entry(record.channel_id)
+                .or_default()
+                .insert(id);
+        }
         let node = LruNode {
             record,
             json,
@@ -369,13 +396,27 @@ impl ShadowStore {
     }
 
     pub fn loaded_messages(&self, channel_id: Option<Snowflake>, limit: usize) -> Vec<Arc<str>> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let messages = self.messages.read();
+        if let Some(channel_id) = channel_id {
+            let Some(ids) = messages.live_by_channel.get(&channel_id) else {
+                return Vec::new();
+            };
+            let mut out: Vec<Arc<str>> = ids
+                .iter()
+                .rev()
+                .take(limit)
+                .filter_map(|id| messages.map.get(id).map(|node| node.json.clone()))
+                .collect();
+            out.reverse();
+            return out;
+        }
         let mut found: Vec<&LruNode> = messages
             .map
             .values()
-            .filter(|node| {
-                !node.record.deleted && channel_id.is_none_or(|id| id == node.record.channel_id)
-            })
+            .filter(|node| !node.record.deleted)
             .collect();
         found.sort_unstable_by_key(|node| node.record.id);
         found[found.len().saturating_sub(limit)..]
@@ -385,13 +426,18 @@ impl ShadowStore {
     }
 
     pub fn has_message_between(&self, channel_id: Snowflake, older: Snowflake, newer: Snowflake) -> bool {
-        self.messages.read().map.values().any(|node| {
-            let message = &node.record;
-            message.channel_id == channel_id
-                && !message.deleted
-                && message.id > older
-                && message.id < newer
-        })
+        if older >= newer {
+            return false;
+        }
+        self.messages
+            .read()
+            .live_by_channel
+            .get(&channel_id)
+            .is_some_and(|set| {
+                set.range((Bound::Excluded(older), Bound::Excluded(newer)))
+                    .next()
+                    .is_some()
+            })
     }
 
     pub fn forget_message(&self, message_id: Snowflake) {
@@ -754,9 +800,7 @@ impl ShadowStore {
                 order.push_back(msg_id);
             }
         }
-        if let Some(existing) = self.messages.write().get_mut(msg_id) {
-            existing.deleted = true;
-        }
+        self.messages.write().mark_deleted(msg_id);
     }
 
     fn handle_message_delete(&self, data: &Value) {
@@ -1315,4 +1359,75 @@ fn parse_read_state(val: &Value) -> Option<ReadStateRecord> {
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_message(channel_id: Snowflake, id: Snowflake, deleted: bool) -> MessageRecord {
+        MessageRecord {
+            id,
+            channel_id,
+            guild_id: None,
+            author_id: 1,
+            content: String::new(),
+            timestamp: String::new(),
+            edited_timestamp: None,
+            message_type: 0,
+            referenced_message_id: None,
+            attachments_json: "[]".to_string(),
+            embeds_json: "[]".to_string(),
+            deleted,
+            received_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn live_by_channel_tracks_inserts_deletes_unlinks_and_evictions() {
+        let mut lru = MessageLru::new(3);
+        lru.upsert(test_message(10, 100, false), Arc::from("{}"));
+        lru.upsert(test_message(10, 200, false), Arc::from("{}"));
+        lru.upsert(test_message(20, 300, true), Arc::from("{}"));
+        assert_eq!(lru.live_by_channel.len(), 1);
+        assert_eq!(
+            lru.live_by_channel[&10].iter().copied().collect::<Vec<_>>(),
+            vec![100, 200]
+        );
+        assert!(!lru.live_by_channel.contains_key(&20));
+
+        // Capacity eviction removes tail (100) from live_by_channel.
+        lru.upsert(test_message(30, 400, false), Arc::from("{}"));
+        assert_eq!(
+            lru.live_by_channel[&10].iter().copied().collect::<Vec<_>>(),
+            vec![200]
+        );
+        assert_eq!(
+            lru.live_by_channel[&30].iter().copied().collect::<Vec<_>>(),
+            vec![400]
+        );
+
+        // mark_deleted removes entry and cleans up empty channel key.
+        lru.mark_deleted(200);
+        assert!(!lru.live_by_channel.contains_key(&10));
+        assert!(lru.get(200).unwrap().deleted);
+
+        // unlink (forget_message path) removes entry and cleans up empty channel key.
+        lru.unlink(400);
+        assert!(lru.live_by_channel.is_empty());
+
+        // Byte-budget eviction removes older entries and cleans up empty channel keys.
+        let mut budgeted = MessageLru::new(10);
+        let big: Arc<str> = "x".repeat(MAX_MESSAGE_JSON_BYTES / 2 + 1).into();
+        budgeted.upsert(test_message(1, 10, false), big.clone());
+        budgeted.upsert(test_message(2, 20, false), big);
+        assert!(!budgeted.live_by_channel.contains_key(&1));
+        assert_eq!(
+            budgeted.live_by_channel[&2]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![20]
+        );
+    }
 }
