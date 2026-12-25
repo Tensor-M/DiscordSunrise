@@ -445,12 +445,27 @@ fn parses_and_compiles_full_sunrisess_features() {
         }
     "#;
 
-    let sheet = compile_stylesheet(css);
+    let dir = TempDir::new().expect("temp dir");
+    let wp_dir = dir.path().join("wallpapers");
+    fs::create_dir_all(&wp_dir).expect("create wallpapers dir");
+    let wp_file = wp_dir.join("nebula.gif");
+    fs::write(&wp_file, b"GIF89a").expect("write wallpaper fixture");
+
+    let sheet = compile_stylesheet_with_options(
+        css,
+        &CompileOptions {
+            base_dir: Some(dir.path()),
+            ..CompileOptions::default()
+        },
+    );
     assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
     assert_eq!(sheet.rules.len(), 9);
 
     let wp = sheet.wallpaper.as_ref().expect("wallpaper parsed");
-    assert_eq!(wp.url_or_path, "wallpapers/nebula.gif");
+    assert_eq!(
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
+        fs::canonicalize(&wp_file).expect("canonical wallpaper")
+    );
     assert!((wp.opacity - 0.45).abs() < 1e-4);
     assert!((wp.blur_px - 14.0).abs() < 1e-4);
     assert!(wp.animated);
@@ -772,7 +787,13 @@ fn legacy_theme_import_and_alias_map() {
     assert_eq!(meta.author.as_deref(), Some("SunriseThemes"));
     assert_eq!(meta.version.as_deref(), Some("1.2.0"));
 
-    let imported = import_legacy_theme(legacy_css, "frosted-dusk", None, None);
+    let dir = TempDir::new().expect("temp dir");
+    let assets_dir = dir.path().join("assets");
+    fs::create_dir_all(&assets_dir).expect("create assets dir");
+    let dusk_file = assets_dir.join("dusk.png");
+    fs::write(&dusk_file, b"\x89PNG").expect("write dusk fixture");
+
+    let imported = import_legacy_theme(legacy_css, "frosted-dusk", None, Some(dir.path()));
     assert_eq!(imported.metadata.name.as_deref(), Some("Frosted Dusk"));
     assert_eq!(imported.tokens.get("bg.primary").map(String::as_str), Some("#1a1b26"));
     assert_eq!(imported.tokens.get("bg.secondary").map(String::as_str), Some("#16161e"));
@@ -783,7 +804,10 @@ fn legacy_theme_import_and_alias_map() {
     assert_eq!(imported.tokens.get("font.primary").map(String::as_str), Some("\"Inter\""));
 
     let wp = imported.wallpaper.as_ref().expect("wallpaper imported");
-    assert_eq!(wp.url_or_path, "assets/dusk.png");
+    assert_eq!(
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
+        fs::canonicalize(&dusk_file).expect("canonical dusk")
+    );
     assert!((wp.blur_px - 16.0).abs() < 1e-4);
     assert!((wp.opacity - 0.6).abs() < 1e-4);
 
@@ -1175,12 +1199,29 @@ fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
         }
     "#;
 
-    let sheet = compile_stylesheet(css);
+    let dir = TempDir::new().expect("temp dir");
+    let wp_dir = dir.path().join("wallpapers");
+    fs::create_dir_all(&wp_dir).expect("create wallpapers dir");
+    let root_bg_file = wp_dir.join("root-bg.png");
+    let second_gif_file = wp_dir.join("second.gif");
+    fs::write(&root_bg_file, b"\x89PNG").expect("write root-bg fixture");
+    fs::write(&second_gif_file, b"GIF89a").expect("write second.gif fixture");
+
+    let sheet = compile_stylesheet_with_options(
+        css,
+        &CompileOptions {
+            base_dir: Some(dir.path()),
+            ..CompileOptions::default()
+        },
+    );
     assert!(sheet.diagnostics.is_empty(), "unexpected diagnostics: {:?}", sheet.diagnostics);
 
     // :root background-image: url(var(--bg-file)) must resolve and update sheet.wallpaper
     let wp = sheet.wallpaper.as_ref().expect("root wallpaper extracted");
-    assert_eq!(wp.url_or_path, "wallpapers/root-bg.png");
+    assert_eq!(
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
+        fs::canonicalize(&root_bg_file).expect("canonical root-bg")
+    );
 
     // 3 non-root rules + 1 :root rule (which has background-image non-var decl)
     // Find rules by expected values in declaration order:
@@ -1218,7 +1259,7 @@ fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
     );
 
     // 4. :root with local override before background-image: url(...)
-    let root_override_bg = compile_stylesheet(
+    let root_override_bg = compile_stylesheet_with_options(
         r#"
         :root {
             --img: "wallpapers/first.png";
@@ -1226,9 +1267,16 @@ fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
             background-image: url(var(--img));
         }
         "#,
+        &CompileOptions {
+            base_dir: Some(dir.path()),
+            ..CompileOptions::default()
+        },
     );
     let wp2 = root_override_bg.wallpaper.as_ref().expect("root wallpaper extracted");
-    assert_eq!(wp2.url_or_path, "wallpapers/second.gif");
+    assert_eq!(
+        fs::canonicalize(&wp2.url_or_path).expect("wallpaper file"),
+        fs::canonicalize(&second_gif_file).expect("canonical second.gif")
+    );
     assert!(wp2.animated);
 }
 
@@ -1278,5 +1326,215 @@ fn compile_ast_1000_rules_300_root_vars_benchmark() {
     eprintln!(
         "compile_ast_1000_rules_300_vars: {iterations} runs in {elapsed:?} => {ms_per_compile:.3} ms/compile"
     );
+}
+
+#[test]
+fn wallpaper_paths_confined_to_base_dir_and_block_unc() {
+    let root = TempDir::new().expect("temp root");
+    let themes_dir = root.path().join("themes");
+    let assets_dir = themes_dir.join("assets");
+    let outside_dir = root.path().join("outside");
+    fs::create_dir_all(&assets_dir).expect("create themes/assets");
+    fs::create_dir_all(&outside_dir).expect("create outside");
+
+    let valid_bg = assets_dir.join("valid.png");
+    fs::write(&valid_bg, b"\x89PNG\r\n\x1a\n").expect("write valid wallpaper");
+    let outside_bg = outside_dir.join("secret.png");
+    fs::write(&outside_bg, b"\x89PNG\r\n\x1a\n").expect("write outside wallpaper");
+
+    // 1. Plugin stylesheets (base_dir: None) reject UNC and local filesystem wallpaper paths
+    let plugin_unc_css =
+        r#":root { background-image: url("\\192.0.2.1\share\sunrise-wallpaper-marker.png"); }"#;
+    let sheet = compile_stylesheet_with_options(
+        plugin_unc_css,
+        &CompileOptions {
+            id: "plugin:untrusted:unc",
+            default_layer: LayerOrder::Plugin,
+            base_dir: None,
+            load_fonts: false,
+            ..CompileOptions::default()
+        },
+    );
+    assert!(sheet.wallpaper.is_none());
+    assert!(
+        sheet.diagnostics.iter().any(|d| d.severity == "warning"),
+        "expected warning diagnostic for rejected plugin UNC wallpaper: {:?}",
+        sheet.diagnostics
+    );
+
+    for (label, css) in [
+        ("plugin @wallpaper local", r#"@wallpaper { url: "assets/valid.png"; }"#),
+        ("plugin --app-bg local", r#":root { --app-bg: url("assets/valid.png"); }"#),
+        ("plugin :root bg local", r#":root { background-image: url("assets/valid.png"); }"#),
+    ] {
+        let plugin_sheet = compile_stylesheet_with_options(
+            css,
+            &CompileOptions {
+                id: "plugin:untrusted:local",
+                default_layer: LayerOrder::Plugin,
+                base_dir: None,
+                load_fonts: false,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            plugin_sheet.wallpaper.is_none(),
+            "{label}: plugin stylesheet must not allow local wallpaper paths"
+        );
+        assert!(
+            plugin_sheet.diagnostics.iter().any(|d| d.severity == "warning"),
+            "{label}: expected warning diagnostic"
+        );
+    }
+
+    // 2. Theme stylesheets (base_dir: Some) reject UNC, device, drive-relative, rooted, traversal,
+    //    mixed-slash, NUL, URI-scheme, and directory paths across all 3 CSS entry points
+    let bad_paths = [
+        r"\\192.0.2.1\share\sunrise-wallpaper-marker.png",
+        "//192.0.2.1/share/sunrise-wallpaper-marker.png",
+        r"\\?\C:\Windows\bg.png",
+        r"\\.\pipe\sunrise",
+        r"\??\C:\Windows\bg.png",
+        r"C:\Windows\..\bg.png",
+        r"C:\Windows\bg.png:stream",
+        "C:bg.png",
+        "/etc/passwd",
+        "../outside/secret.png",
+        "assets/../../outside/secret.png",
+        r"..\outside\secret.png",
+        r"assets\sub/valid.png",
+        "assets/valid.png\0.jpg",
+        "file:///etc/passwd",
+        "https://example.invalid/wallpaper.png",
+        "assets",
+    ];
+
+    for bad in bad_paths {
+        let block_css = format!("@wallpaper {{ url: \"{bad}\"; opacity: 0.5; }}");
+        let var_css = format!(":root {{ --app-bg: url(\"{bad}\"); }}");
+        let root_css = format!(":root {{ background-image: url(\"{bad}\"); }}");
+
+        for (kind, css) in [
+            ("@wallpaper", &block_css),
+            ("--app-bg", &var_css),
+            (":root background-image", &root_css),
+        ] {
+            let compiled = compile_stylesheet_with_options(
+                css,
+                &CompileOptions {
+                    id: "theme:untrusted",
+                    default_layer: LayerOrder::Theme,
+                    base_dir: Some(&themes_dir),
+                    load_fonts: false,
+                    ..CompileOptions::default()
+                },
+            );
+            assert!(
+                compiled.wallpaper.is_none(),
+                "compile_stylesheet_with_options ({kind}) must reject '{bad}', got {:?}",
+                compiled.wallpaper
+            );
+            assert!(
+                compiled.diagnostics.iter().any(|d| d.severity == "warning"),
+                "compile_stylesheet_with_options ({kind}) must warn on '{bad}'"
+            );
+
+            let legacy = import_legacy_theme(css, "legacy:untrusted", None, Some(&themes_dir));
+            assert!(
+                legacy.wallpaper.is_none(),
+                "import_legacy_theme ({kind}) must reject '{bad}', got {:?}",
+                legacy.wallpaper
+            );
+        }
+    }
+
+    // 3. Symlinks escaping base_dir (both file and intermediate directory) are rejected
+    #[cfg(unix)]
+    {
+        let escape_file_link = themes_dir.join("escape.png");
+        std::os::unix::fs::symlink(&outside_bg, &escape_file_link)
+            .expect("create escaping file symlink");
+        let escape_dir_link = themes_dir.join("escape_dir");
+        std::os::unix::fs::symlink(&outside_dir, &escape_dir_link)
+            .expect("create escaping dir symlink");
+
+        for sym_rel in ["escape.png", "escape_dir/secret.png", "escape_dir/nonexistent.png"] {
+            let css = format!("@wallpaper {{ url: \"{sym_rel}\"; }}");
+            let compiled = compile_stylesheet_with_options(
+                &css,
+                &CompileOptions {
+                    id: "theme:symlink",
+                    default_layer: LayerOrder::Theme,
+                    base_dir: Some(&themes_dir),
+                    load_fonts: false,
+                    ..CompileOptions::default()
+                },
+            );
+            assert!(
+                compiled.wallpaper.is_none(),
+                "escaping symlink '{sym_rel}' must be rejected, got {:?}",
+                compiled.wallpaper
+            );
+        }
+    }
+
+    // 4. Valid relative wallpapers inside base_dir succeed and resolve inside canonical base_dir
+    let canonical_base = fs::canonicalize(&themes_dir).expect("canonical themes_dir");
+    let canonical_valid = fs::canonicalize(&valid_bg).expect("canonical valid.png");
+
+    for (kind, css) in [
+        ("@wallpaper", r#"@wallpaper { url: "assets/valid.png"; opacity: 0.7; blur: 8px; }"#),
+        ("--app-bg", r#":root { --app-bg: url("assets/valid.png"); --wallpaper-opacity: 0.7; }"#),
+        (":root background-image", r#":root { background-image: url("assets/valid.png"); }"#),
+    ] {
+        let compiled = compile_stylesheet_with_options(
+            css,
+            &CompileOptions {
+                id: "theme:valid",
+                default_layer: LayerOrder::Theme,
+                base_dir: Some(&themes_dir),
+                load_fonts: false,
+                ..CompileOptions::default()
+            },
+        );
+        let wp = compiled
+            .wallpaper
+            .as_ref()
+            .unwrap_or_else(|| panic!("{kind}: expected valid wallpaper, diagnostics={:?}", compiled.diagnostics));
+        assert_eq!(fs::canonicalize(&wp.url_or_path).expect("wallpaper file"), canonical_valid);
+        assert!(fs::canonicalize(&wp.url_or_path).expect("wallpaper file").starts_with(&canonical_base));
+    }
+
+    let legacy_valid = import_legacy_theme(
+        r#":root { --app-bg: url("assets/valid.png"); }"#,
+        "legacy:valid",
+        None,
+        Some(&themes_dir),
+    );
+    let legacy_wp = legacy_valid
+        .wallpaper
+        .as_ref()
+        .expect("legacy valid wallpaper");
+    assert_eq!(fs::canonicalize(&legacy_wp.url_or_path).expect("wallpaper file"), canonical_valid);
+}
+
+#[test]
+fn themes_can_use_a_wallpaper_from_a_local_drive() {
+    let dir = TempDir::new().expect("temp dir");
+    for path in [r"C:\Users\me\Pictures\bg.gif", "C:/Users/me/Pictures/bg.gif", r"C:\Users\me/Pictures/bg.gif"] {
+        for css in [
+            format!("@wallpaper {{ url: \"{path}\"; }}"),
+            format!(":root {{ --app-bg: url(\"{path}\"); }}"),
+            format!(":root {{ background-image: url(\"{path}\"); }}"),
+        ] {
+            let compile = |base_dir| {
+                compile_stylesheet_with_options(&css, &CompileOptions { base_dir, ..CompileOptions::default() })
+            };
+            let wp = compile(Some(dir.path())).wallpaper.expect("absolute wallpaper kept");
+            assert_eq!(wp.url_or_path, r"C:\Users\me\Pictures\bg.gif");
+            assert!(wp.animated);
+            assert!(compile(None).wallpaper.is_none(), "plugins must not read local files");
+        }
+    }
 }
 
