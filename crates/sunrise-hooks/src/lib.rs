@@ -43,7 +43,7 @@ pub use actions::{
 };
 pub use allocator::{
     TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,
-    global_allocator, register_global_allocator,
+    clear_global_allocator, global_allocator, register_global_allocator,
 };
 pub use analytics::{AnalyticsBlock, AnalyticsSend, unblocked_analytics};
 pub use detour::{
@@ -55,11 +55,12 @@ pub use detour::{
 pub use error::HooksError;
 pub use gateway::{
     GW_THUNK_CAPACITY, GW_THUNKS, GatewayFallbackRegistryHook, GatewayInterceptor,
-    GatewaySingleHook, GwDispatchSingleFn, GwHandler, GwLookup, GwLookupFn, GwPayloadEnvelope,
-    GwRegistryBuilderFn, HashbrownRawTable40, SKIPPED_DISPATCH_SRET, SyntheticReplayQueue,
-    dispatch_single_with_fns, dispatch_thunk_slot, patch_gateway_hashbrown_table,
-    register_gw_thunk_slot, reset_gw_thunk_slots, set_gateway_interceptor,
-    validate_hashbrown_header,
+    GatewaySingleHook, GwDispatchSingleFn, GwDispatchSretDropFn, GwHandler, GwLookup, GwLookupFn,
+    GwPayloadEnvelope, GwRegistryBuilderFn, HashbrownRawTable40, SKIPPED_DISPATCH_SRET,
+    SyntheticReplayQueue, active_gw_thunk_slots, dispatch_single_with_fns, dispatch_thunk_slot,
+    drain_synthetic_replays_with_fns, patch_gateway_hashbrown_table, register_gw_thunk_slot,
+    registry_builder_with_fn, reset_gw_thunk_slots, set_gateway_interceptor,
+    set_gateway_sret_drop_fn, sret_needs_drop, validate_hashbrown_header,
 };
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
