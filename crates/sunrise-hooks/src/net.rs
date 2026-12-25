@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use sunrise_abi::{
-    EndpointRuleAction, EndpointRuleSpec, HttpMethod, RestRequest, RestResponse,
+    DispatchPhase, EndpointRuleAction, EndpointRuleSpec, HttpMethod, RestRequest, RestResponse,
     normalize_endpoint_path,
 };
 use windows::Win32::Foundation::{BOOL, FALSE, TRUE};
@@ -313,54 +313,105 @@ pub fn should_allow_pinned_loopback_cert(
     false
 }
 
+#[inline(never)]
+fn set_phase(phase: &mut DispatchPhase, next: DispatchPhase) {
+    unsafe {
+        std::ptr::write_volatile(phase as *mut DispatchPhase, next);
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn read_phase(phase: &DispatchPhase) -> DispatchPhase {
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    unsafe { std::ptr::read_volatile(phase as *const DispatchPhase) }
+}
+
+#[cfg(test)]
+static FORCE_CERT_VERIFY_POST_PANIC: AtomicBool = AtomicBool::new(false);
+
+unsafe fn post_cert_verify_policy_check(
+    policy_oid: PCSTR,
+    chain_context: *const CERT_CHAIN_CONTEXT,
+    policy_para: *const CERT_CHAIN_POLICY_PARA,
+    policy_status: *mut CERT_CHAIN_POLICY_STATUS,
+    ok: BOOL,
+) -> BOOL {
+    if ok.as_bool() && !policy_status.is_null() {
+        let status = unsafe { &mut *policy_status };
+        let is_ssl_policy = (policy_oid.0 as usize) == CERT_CHAIN_POLICY_SSL_ID;
+        let is_pin_recoverable_error = matches!(
+            status.dwError,
+            CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING | TRUST_E_CERT_SIGNATURE
+        );
+        if is_ssl_policy && is_pin_recoverable_error {
+            #[cfg(test)]
+            if FORCE_CERT_VERIFY_POST_PANIC.load(Ordering::Acquire) {
+                panic!("simulated post-call TLS pin verification panic");
+            }
+            if let Some(pinned) = *PINNED_CA_SHA256.read() {
+                let server_name = unsafe { extract_ssl_server_name(policy_para) };
+                let ders = unsafe { extract_chain_cert_ders(chain_context) };
+                if should_allow_pinned_loopback_cert(&ders, server_name.as_deref(), &pinned) {
+                    status.dwError = 0;
+                    status.lChainIndex = -1;
+                    status.lElementIndex = -1;
+                    return TRUE;
+                }
+            }
+        }
+    }
+    ok
+}
+
 unsafe extern "system" fn hook_cert_verify_certificate_chain_policy(
     policy_oid: PCSTR,
     chain_context: *const CERT_CHAIN_CONTEXT,
     policy_para: *const CERT_CHAIN_POLICY_PARA,
     policy_status: *mut CERT_CHAIN_POLICY_STATUS,
 ) -> BOOL {
-    sunrise_abi::ffi_guard!(
+    let mut phase = DispatchPhase::BeforeOrig;
+    let mut orig_ok = FALSE;
+    let result = sunrise_abi::ffi_guard!(
         "hook_cert_verify_certificate_chain_policy",
         {
             let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
             if orig_addr == 0 {
-                return FALSE;
+                return Some(FALSE);
             }
             let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
+            set_phase(&mut phase, DispatchPhase::InOrig);
             let ok = unsafe { orig(policy_oid, chain_context, policy_para, policy_status) };
-            if ok.as_bool() && !policy_status.is_null() {
-                let status = unsafe { &mut *policy_status };
-                let is_ssl_policy = (policy_oid.0 as usize) == CERT_CHAIN_POLICY_SSL_ID;
-                let is_pin_recoverable_error = matches!(
-                    status.dwError,
-                    CERT_E_UNTRUSTEDROOT | CERT_E_CHAINING | TRUST_E_CERT_SIGNATURE
-                );
-                if is_ssl_policy && is_pin_recoverable_error {
-                    if let Some(pinned) = *PINNED_CA_SHA256.read() {
-                        let server_name = unsafe { extract_ssl_server_name(policy_para) };
-                        let ders = unsafe { extract_chain_cert_ders(chain_context) };
-                        if should_allow_pinned_loopback_cert(&ders, server_name.as_deref(), &pinned)
-                        {
-                            status.dwError = 0;
-                            status.lChainIndex = -1;
-                            status.lElementIndex = -1;
-                            return TRUE;
-                        }
-                    }
-                }
+            unsafe {
+                std::ptr::write_volatile(&mut orig_ok as *mut BOOL, ok);
             }
-            ok
+            set_phase(&mut phase, DispatchPhase::AfterOrig);
+            Some(unsafe {
+                post_cert_verify_policy_check(
+                    policy_oid,
+                    chain_context,
+                    policy_para,
+                    policy_status,
+                    ok,
+                )
+            })
         },
-        fallback => {
-            let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                FALSE
-            } else {
-                let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(policy_oid, chain_context, policy_para, policy_status) }
-            }
+        fallback => None
+    );
+
+    if let Some(ok) = result {
+        return ok;
+    }
+
+    if read_phase(&phase) == DispatchPhase::BeforeOrig {
+        let orig_addr = ORIG_CERT_VERIFY_POLICY.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let orig: CertVerifyPolicyFn = unsafe { std::mem::transmute(orig_addr) };
+            return unsafe { orig(policy_oid, chain_context, policy_para, policy_status) };
         }
-    )
+    }
+
+    unsafe { std::ptr::read_volatile(&orig_ok as *const BOOL) }
 }
 
 unsafe fn extract_ssl_server_name(policy_para: *const CERT_CHAIN_POLICY_PARA) -> Option<String> {
@@ -621,6 +672,14 @@ impl std::fmt::Write for StackPathBuf {
 }
 
 pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
+    let mut phase = DispatchPhase::BeforeOrig;
+    unsafe { try_suppress_typing_future_with_phase(fut_ptr, &mut phase) }
+}
+
+unsafe fn try_suppress_typing_future_with_phase(
+    fut_ptr: *mut u8,
+    phase: &mut DispatchPhase,
+) -> bool {
     if fut_ptr.is_null() || !TYPING_DROP_RULE_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
@@ -644,7 +703,8 @@ pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
     let drop_fn_addr = unsafe { *inner_vtbl };
     let alloc_size = unsafe { *inner_vtbl.add(1) };
     let alloc_align = unsafe { *inner_vtbl.add(2) };
-    if drop_fn_addr != 0 {
+    set_phase(phase, DispatchPhase::InOrig);
+    if drop_fn_addr != 0 && !inner_ptr.is_null() {
         let drop_fn: unsafe extern "C" fn(*mut u8) = unsafe { std::mem::transmute(drop_fn_addr) };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             drop_fn(inner_ptr);
@@ -653,46 +713,65 @@ pub unsafe fn try_suppress_typing_future(fut_ptr: *mut u8) -> bool {
     if alloc_size != 0 && !inner_ptr.is_null() {
         let explicit_dealloc = TYPING_DEALLOC_FN.load(Ordering::Acquire);
         if explicit_dealloc != 0 {
-            let dealloc: TrackingDeallocFn = unsafe { std::mem::transmute(explicit_dealloc) };
-            unsafe { dealloc(inner_ptr, alloc_size, alloc_align) };
+            if alloc_align.is_power_of_two() {
+                let dealloc: TrackingDeallocFn = unsafe { std::mem::transmute(explicit_dealloc) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    dealloc(inner_ptr, alloc_size, alloc_align);
+                }));
+            }
         } else if let Some(alloc) = global_allocator() {
             if let Some(nn) = std::ptr::NonNull::new(inner_ptr) {
-                unsafe { alloc.dealloc(nn, alloc_size, alloc_align) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    alloc.dealloc(nn, alloc_size, alloc_align);
+                }));
             }
         }
     }
     unsafe {
         *state_ptr = TYPING_FUTURE_STATE_COMPLETED;
     }
+    set_phase(phase, DispatchPhase::AfterOrig);
     SUPPRESSED_ENDPOINT_COUNT.fetch_add(1, Ordering::AcqRel);
-    report_dropped_request(HttpMethod::Post, path_buf.as_str());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        report_dropped_request(HttpMethod::Post, path_buf.as_str());
+    }));
     true
 }
 
 unsafe extern "C" fn http_typing_poll_detour(fut_ptr: *mut u8, waker_ctx: *mut u8) -> u8 {
-    sunrise_abi::ffi_guard!(
+    let mut phase = DispatchPhase::BeforeOrig;
+    let result = sunrise_abi::ffi_guard!(
         "http_typing_poll_detour",
         {
-            if unsafe { try_suppress_typing_future(fut_ptr) } {
-                return POLL_READY_U8;
+            if unsafe { try_suppress_typing_future_with_phase(fut_ptr, &mut phase) } {
+                return Some(POLL_READY_U8);
             }
             let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
             if orig_addr == 0 {
-                return POLL_READY_U8;
+                return Some(POLL_READY_U8);
             }
             let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
-            unsafe { orig(fut_ptr, waker_ctx) }
+            set_phase(&mut phase, DispatchPhase::InOrig);
+            let ret = unsafe { orig(fut_ptr, waker_ctx) };
+            set_phase(&mut phase, DispatchPhase::AfterOrig);
+            Some(ret)
         },
-        fallback => {
-            let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                POLL_READY_U8
-            } else {
-                let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(fut_ptr, waker_ctx) }
-            }
+        fallback => None
+    );
+
+    if let Some(ret) = result {
+        return ret;
+    }
+
+    if read_phase(&phase) == DispatchPhase::BeforeOrig {
+        let orig_addr = ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let orig: HttpTypingPollFn = unsafe { std::mem::transmute(orig_addr) };
+            return unsafe { orig(fut_ptr, waker_ctx) };
         }
-    )
+    }
+
+    POLL_READY_U8
 }
 
 pub struct HttpTypingPollHook {
@@ -739,5 +818,317 @@ impl Drop for HttpTypingPollHook {
         }
         ORIG_HTTP_TYPING_POLL.store(0, Ordering::Release);
         TYPING_DEALLOC_FN.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    static NET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct NetTestResetGuard;
+
+    impl Drop for NetTestResetGuard {
+        fn drop(&mut self) {
+            ORIG_HTTP_TYPING_POLL.store(0, Ordering::Release);
+            TYPING_DEALLOC_FN.store(0, Ordering::Release);
+            ORIG_CERT_VERIFY_POLICY.store(0, Ordering::Release);
+            FORCE_CERT_VERIFY_POST_PANIC.store(false, Ordering::Release);
+            set_pinned_loopback_ca_thumbprint(None);
+            *ON_DROPPED_REQUEST.write() = None;
+            clear_all_endpoint_rules();
+            reset_suppressed_endpoint_count();
+        }
+    }
+
+    fn install_typing_drop_rule() {
+        clear_all_endpoint_rules();
+        reset_suppressed_endpoint_count();
+        upsert_endpoint_rule(EndpointRuleSpec {
+            rule_id: "suppress-typing".to_owned(),
+            plugin_id: "net-unit-test".to_owned(),
+            method: "POST".to_owned(),
+            path_pattern: "/channels/*/typing".to_owned(),
+            action: EndpointRuleAction::Drop,
+        });
+    }
+
+    #[test]
+    fn typing_detour_does_not_call_orig_when_dropped_request_callback_panics() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_orig(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        unsafe extern "C" fn mock_drop(_ptr: *mut u8) {
+            DROP_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        unsafe extern "C" fn mock_dealloc(ptr: *mut u8, size: usize, align: usize) {
+            DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+
+        ORIG_CALLS.store(0, Ordering::Release);
+        DROP_CALLS.store(0, Ordering::Release);
+        DEALLOC_CALLS.store(0, Ordering::Release);
+        ORIG_HTTP_TYPING_POLL.store(mock_orig as *const () as usize, Ordering::Release);
+        TYPING_DEALLOC_FN.store(mock_dealloc as *const () as usize, Ordering::Release);
+        install_typing_drop_rule();
+        set_dropped_request_callback(|_, _| {
+            panic!("simulated UI callback panic");
+        });
+
+        let vtable: [usize; 3] = [mock_drop as *const () as usize, 64, 8];
+        let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+        let inner = unsafe { std::alloc::alloc_zeroed(layout) };
+        let mut fut = [0u64; 8];
+        fut[0] = inner as u64;
+        fut[1] = vtable.as_ptr() as u64;
+        fut[2] = 12345;
+        fut[4] = TYPING_FUTURE_STATE_UNPOLLED as u64;
+
+        let poll_res =
+            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+
+        assert_eq!(poll_res, POLL_READY_U8);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(DROP_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(fut[4] as u8, TYPING_FUTURE_STATE_COMPLETED);
+        assert_eq!(suppressed_endpoint_count(), 1);
+    }
+
+    #[test]
+    fn typing_detour_does_not_call_orig_when_dealloc_panics() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_orig(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        unsafe extern "C" fn mock_drop(_ptr: *mut u8) {
+            DROP_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        unsafe extern "C-unwind" fn panicking_dealloc(ptr: *mut u8, size: usize, align: usize) {
+            DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+            panic!("simulated dealloc panic");
+        }
+
+        ORIG_CALLS.store(0, Ordering::Release);
+        DROP_CALLS.store(0, Ordering::Release);
+        DEALLOC_CALLS.store(0, Ordering::Release);
+        ORIG_HTTP_TYPING_POLL.store(mock_orig as *const () as usize, Ordering::Release);
+        TYPING_DEALLOC_FN.store(panicking_dealloc as *const () as usize, Ordering::Release);
+        install_typing_drop_rule();
+
+        let vtable: [usize; 3] = [mock_drop as *const () as usize, 64, 8];
+        let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+        let inner = unsafe { std::alloc::alloc_zeroed(layout) };
+        let mut fut = [0u64; 8];
+        fut[0] = inner as u64;
+        fut[1] = vtable.as_ptr() as u64;
+        fut[2] = 67890;
+        fut[4] = TYPING_FUTURE_STATE_UNPOLLED as u64;
+
+        let poll_res =
+            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+
+        assert_eq!(poll_res, POLL_READY_U8);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(DROP_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(fut[4] as u8, TYPING_FUTURE_STATE_COMPLETED);
+        assert_eq!(suppressed_endpoint_count(), 1);
+    }
+
+    #[test]
+    fn try_suppress_typing_future_guards_null_inner_ptr_and_invalid_align() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_drop(_ptr: *mut u8) {
+            DROP_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        unsafe extern "C" fn mock_dealloc(_ptr: *mut u8, _size: usize, _align: usize) {
+            DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        DROP_CALLS.store(0, Ordering::Release);
+        DEALLOC_CALLS.store(0, Ordering::Release);
+        TYPING_DEALLOC_FN.store(mock_dealloc as *const () as usize, Ordering::Release);
+        install_typing_drop_rule();
+
+        // Case 1: null inner_ptr must skip both drop_fn and explicit_dealloc.
+        let valid_vtable: [usize; 3] = [mock_drop as *const () as usize, 64, 8];
+        let mut fut_null = [0u64; 8];
+        fut_null[0] = 0;
+        fut_null[1] = valid_vtable.as_ptr() as u64;
+        fut_null[2] = 101;
+        fut_null[4] = TYPING_FUTURE_STATE_UNPOLLED as u64;
+
+        assert!(unsafe { try_suppress_typing_future(fut_null.as_mut_ptr() as *mut u8) });
+        assert_eq!(DROP_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(fut_null[4] as u8, TYPING_FUTURE_STATE_COMPLETED);
+
+        // Case 2: non-power-of-two alignments (0 and 3) must skip explicit_dealloc.
+        for bad_align in [0usize, 3usize] {
+            let bad_vtable: [usize; 3] = [mock_drop as *const () as usize, 64, bad_align];
+            let mut dummy_inner = [0u8; 64];
+            let mut fut_bad_align = [0u64; 8];
+            fut_bad_align[0] = dummy_inner.as_mut_ptr() as u64;
+            fut_bad_align[1] = bad_vtable.as_ptr() as u64;
+            fut_bad_align[2] = 202;
+            fut_bad_align[4] = TYPING_FUTURE_STATE_UNPOLLED as u64;
+
+            assert!(unsafe { try_suppress_typing_future(fut_bad_align.as_mut_ptr() as *mut u8) });
+            assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
+            assert_eq!(fut_bad_align[4] as u8, TYPING_FUTURE_STATE_COMPLETED);
+        }
+        assert_eq!(DROP_CALLS.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn cert_verify_hook_calls_orig_once_when_post_call_pin_check_panics() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_orig(
+            _policy_oid: PCSTR,
+            _chain_context: *const CERT_CHAIN_CONTEXT,
+            _policy_para: *const CERT_CHAIN_POLICY_PARA,
+            policy_status: *mut CERT_CHAIN_POLICY_STATUS,
+        ) -> BOOL {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            if !policy_status.is_null() {
+                unsafe {
+                    (*policy_status).dwError = CERT_E_UNTRUSTEDROOT;
+                }
+            }
+            TRUE
+        }
+
+        ORIG_CALLS.store(0, Ordering::Release);
+        ORIG_CERT_VERIFY_POLICY.store(mock_orig as *const () as usize, Ordering::Release);
+        set_pinned_loopback_ca_thumbprint(Some([0xAB; 32]));
+        FORCE_CERT_VERIFY_POST_PANIC.store(true, Ordering::Release);
+
+        let mut status = CERT_CHAIN_POLICY_STATUS::default();
+        let ret = unsafe {
+            hook_cert_verify_certificate_chain_policy(
+                PCSTR(CERT_CHAIN_POLICY_SSL_ID as *const u8),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status,
+            )
+        };
+
+        assert_eq!(ret, TRUE);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(status.dwError, CERT_E_UNTRUSTEDROOT);
+    }
+
+    #[test]
+    fn typing_detour_tracks_phase_for_orig_panic_and_normal_passthrough() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_orig_passthrough(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        unsafe extern "C-unwind" fn panicking_orig(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            panic!("simulated orig poll panic");
+        }
+
+        // Normal passthrough when no drop rule is active.
+        clear_all_endpoint_rules();
+        ORIG_CALLS.store(0, Ordering::Release);
+        ORIG_HTTP_TYPING_POLL.store(mock_orig_passthrough as *const () as usize, Ordering::Release);
+        let mut fut = [0u64; 8];
+        let res =
+            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+        assert_eq!(res, 1);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+
+        // If orig itself unwinds, DispatchPhase::InOrig prevents calling orig a second time.
+        ORIG_CALLS.store(0, Ordering::Release);
+        ORIG_HTTP_TYPING_POLL.store(panicking_orig as *const () as usize, Ordering::Release);
+        let res =
+            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+        assert_eq!(res, POLL_READY_U8);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cert_verify_hook_preserves_normal_passthrough_and_pinned_loopback_override() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_orig_untrusted(
+            _policy_oid: PCSTR,
+            _chain_context: *const CERT_CHAIN_CONTEXT,
+            _policy_para: *const CERT_CHAIN_POLICY_PARA,
+            policy_status: *mut CERT_CHAIN_POLICY_STATUS,
+        ) -> BOOL {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            if !policy_status.is_null() {
+                unsafe {
+                    (*policy_status).dwError = CERT_E_UNTRUSTEDROOT;
+                    (*policy_status).lChainIndex = 0;
+                    (*policy_status).lElementIndex = 0;
+                }
+            }
+            TRUE
+        }
+
+        // Without matching pin/chain, returns orig's status unchanged.
+        ORIG_CALLS.store(0, Ordering::Release);
+        ORIG_CERT_VERIFY_POLICY.store(mock_orig_untrusted as *const () as usize, Ordering::Release);
+        set_pinned_loopback_ca_thumbprint(None);
+        let mut status = CERT_CHAIN_POLICY_STATUS::default();
+        let ret = unsafe {
+            hook_cert_verify_certificate_chain_policy(
+                PCSTR(CERT_CHAIN_POLICY_SSL_ID as *const u8),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status,
+            )
+        };
+        assert_eq!(ret, TRUE);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(status.dwError, CERT_E_UNTRUSTEDROOT);
     }
 }
