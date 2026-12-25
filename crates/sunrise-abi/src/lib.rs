@@ -15,7 +15,7 @@ pub mod watchdog;
 pub use avatar::*;
 pub use bridge::{
     ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
-    PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher,
+    PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestDispatcher, RestDone,
     SettingOptionType, SettingSelectChoice, SlotCommitSink, StorageProvider, StylesheetRegistry,
     SyntheticGatewayInjector,
 };

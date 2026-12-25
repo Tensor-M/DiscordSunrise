@@ -8,8 +8,11 @@
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+const WASM_WORKER_THREADS: usize = 4;
 use sunrise_abi::{HandlerId, OwnedUiEvent, RestRequest, Snowflake, UiEvent};
 use sunrise_data::MarketplacePackage;
 use sunrise_gpui::drawer::DrawerCommand;
@@ -121,6 +124,8 @@ struct Queue {
     jobs: VecDeque<UiJob>,
     /// Plugins that are being fetched. A job follows for each.
     fetches: usize,
+    /// WASM UI jobs currently running on the bounded WASM worker pool.
+    wasm_in_flight: usize,
     is_busy: bool,
     is_closed: bool,
     timers_due: Option<Instant>,
@@ -128,7 +133,7 @@ struct Queue {
 
 impl Queue {
     fn has_work(&self) -> bool {
-        self.is_busy || self.fetches > 0 || !self.jobs.is_empty()
+        self.is_busy || self.fetches > 0 || self.wasm_in_flight > 0 || !self.jobs.is_empty()
     }
 }
 
@@ -198,7 +203,74 @@ impl Drop for UiWorker {
     }
 }
 
+struct WasmJob {
+    session: Arc<SunriseCoreSession>,
+    job: UiJob,
+    started: Instant,
+}
+
+struct WasmJobPool {
+    tx: mpsc::Sender<WasmJob>,
+}
+
+impl WasmJobPool {
+    fn start(shared: Arc<Shared>) -> Self {
+        let (tx, rx) = mpsc::channel::<WasmJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for index in 0..WASM_WORKER_THREADS {
+            let rx = Arc::clone(&rx);
+            let shared = shared.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("sunrise-wasm-ui-{index}"))
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let guard = rx.lock();
+                            guard.recv()
+                        };
+                        let Ok(task) = task else {
+                            break;
+                        };
+                        let outcome = catch_unwind(AssertUnwindSafe(|| {
+                            task.session.run_ui_job(&task.job)
+                        }));
+                        if outcome.is_err() {
+                            tracing::error!(job = task.job.name(), "a Sunrise WASM UI job panicked");
+                        }
+                        drop(task.session);
+                        let should_settle = {
+                            let mut queue = shared.queue.lock();
+                            queue.wasm_in_flight = queue.wasm_in_flight.saturating_sub(1);
+                            queue.jobs.is_empty() && queue.wasm_in_flight == 0 && !queue.is_busy
+                        };
+                        if should_settle && settle_pending_values(task.started) {
+                            invalidate_phoenix_window();
+                        }
+                        shared.changed.notify_all();
+                    }
+                });
+        }
+        Self { tx }
+    }
+
+    fn dispatch(&self, shared: &Shared, session: Arc<SunriseCoreSession>, job: UiJob, started: Instant) {
+        shared.queue.lock().wasm_in_flight += 1;
+        if let Err(err) = self.tx.send(WasmJob {
+            session,
+            job,
+            started,
+        }) {
+            shared.queue.lock().wasm_in_flight =
+                shared.queue.lock().wasm_in_flight.saturating_sub(1);
+            let task = err.0;
+            let _ = catch_unwind(AssertUnwindSafe(|| task.session.run_ui_job(&task.job)));
+            shared.changed.notify_all();
+        }
+    }
+}
+
 fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
+    let mut wasm_pool: Option<WasmJobPool> = None;
     while let Some(job) = next_job(shared) {
         let started = Instant::now();
         let Some(session) = session.upgrade() else {
@@ -219,6 +291,12 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
                 continue;
             }
             _ => {}
+        }
+        if session.is_wasm_ui_job(&job) {
+            let pool = wasm_pool.get_or_insert_with(|| WasmJobPool::start(shared.clone()));
+            pool.dispatch(shared, session, job, started);
+            finish_job(shared, started);
+            continue;
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| session.run_ui_job(&job)));
         if outcome.is_err() {
@@ -272,7 +350,10 @@ fn next_job(shared: &Shared) -> Option<UiJob> {
 }
 
 fn finish_job(shared: &Shared, started: Instant) {
-    let is_last = shared.queue.lock().jobs.is_empty();
+    let is_last = {
+        let queue = shared.queue.lock();
+        queue.jobs.is_empty() && queue.wasm_in_flight == 0
+    };
     // Controls show what was asked for until everything is done, then what came of it.
     if is_last && settle_pending_values(started) {
         invalidate_phoenix_window();

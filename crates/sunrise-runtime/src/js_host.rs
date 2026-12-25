@@ -1892,7 +1892,9 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
     {
+        const MAX_REST_REQUESTS: usize = 8;
         let st = state.clone();
+        let running = Arc::new(());
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>,
@@ -1900,34 +1902,59 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
                   path: String,
                   headers_json: rquickjs::function::Opt<Value<'js>>,
                   body: rquickjs::function::Opt<Value<'js>>|
-                  -> rquickjs::Result<String> {
-                let method = HttpMethod::parse(&method_str).ok_or_else(|| {
-                    throw_js(
-                        &ctx,
-                        RuntimeError::InvalidArgument(format!("invalid http method: {method_str}")),
-                    )
-                })?;
-                let headers: BTreeMap<String, String> = match opt_null_string(headers_json)? {
-                    Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
-                        .map_err(|e| throw_js(&ctx, e.into()))?,
-                    _ => BTreeMap::new(),
-                };
-                let req = RestRequest {
-                    method,
-                    path,
-                    headers,
-                    body: opt_null_string(body)?,
-                };
-                let checked = st
-                    .broker
-                    .check_rest_request(&req)
-                    .map_err(|e| throw_js(&ctx, e))?;
-                let resp = st
-                    .bridge
-                    .dispatch_rest(&st.plugin_id, checked)
-                    .map_err(|e| throw_js(&ctx, e.into()))?
-                    .scrubbed();
-                serde_json::to_string(&resp).map_err(|e| throw_js(&ctx, e.into()))
+                  -> rquickjs::Result<rquickjs::Promise<'js>> {
+                let headers_raw = opt_null_string(headers_json)?;
+                let body = opt_null_string(body)?;
+                let id = st.alloc_listener_id();
+                let promise = promises::PluginPromises::start(&ctx, id)?;
+                let checked = (|| -> Result<RestRequest, String> {
+                    let method = HttpMethod::parse(&method_str)
+                        .ok_or_else(|| format!("invalid http method: {method_str}"))?;
+                    let headers: BTreeMap<String, String> = match headers_raw {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            serde_json::from_str(&raw).map_err(|e| e.to_string())?
+                        }
+                        _ => BTreeMap::new(),
+                    };
+                    let req = RestRequest {
+                        method,
+                        path,
+                        headers,
+                        body,
+                    };
+                    let checked = st
+                        .broker
+                        .check_rest_request(&req)
+                        .map_err(|e| e.to_string())?;
+                    if Arc::strong_count(&running) > MAX_REST_REQUESTS {
+                        return Err(format!(
+                            "a plugin can have {MAX_REST_REQUESTS} rest requests at a time"
+                        ));
+                    }
+                    Ok(checked)
+                })();
+                match checked {
+                    Ok(checked) => {
+                        let (promises, running) = (st.promises.clone(), running.clone());
+                        st.bridge.dispatch_rest_async(
+                            &st.plugin_id,
+                            checked,
+                            Box::new(move |outcome| {
+                                drop(running);
+                                let answer = match outcome {
+                                    Ok(resp) => serde_json::to_string(&resp.scrubbed())
+                                        .map_err(|e| e.to_string()),
+                                    Err(err) => Err(err.to_string()),
+                                };
+                                promises.answer(id, answer);
+                            }),
+                        );
+                    }
+                    Err(why) => {
+                        st.promises.answer(id, Err(why));
+                    }
+                }
+                Ok(promise)
             },
         )
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;

@@ -258,8 +258,14 @@ pub trait StorageProvider: Send + Sync {
     fn secret_delete(&self, namespace: &str, key: &str) -> Result<(), BridgeError>;
 }
 
+pub type RestDone = Box<dyn FnOnce(Result<RestResponse, BridgeError>) + Send>;
+
 pub trait RestDispatcher: Send + Sync {
     fn dispatch_rest(&self, plugin_id: &str, request: RestRequest) -> Result<RestResponse, BridgeError>;
+
+    fn dispatch_rest_async(&self, plugin_id: &str, request: RestRequest, done: RestDone) {
+        done(self.dispatch_rest(plugin_id, request));
+    }
 }
 
 pub trait ActionKeybindRegistry: Send + Sync {

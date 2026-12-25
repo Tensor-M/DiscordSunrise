@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use regex::Regex;
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, HttpMethod, RestDispatcher, RestRequest, RestResponse,
+    BridgeError, HttpMethod, RestDispatcher, RestDone, RestRequest, RestResponse,
     is_forbidden_plugin_header, is_sensitive_header, is_sensitive_rest_path,
 };
 
@@ -561,12 +561,35 @@ impl RestPipeline {
     }
 }
 
-pub trait RestTransport: Send + Sync {
+pub type TransportDone = Box<dyn FnOnce(Result<RestResponse, DataError>) + Send>;
+
+pub trait RestTransport: Send + Sync + 'static {
     fn send(
         &self,
         request: &RestRequest,
         host_headers: &BTreeMap<String, String>,
     ) -> Result<RestResponse, DataError>;
+
+    fn send_async(
+        self: Arc<Self>,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+        done: TransportDone,
+    ) {
+        std::thread::spawn(move || {
+            let outcome = self.send(&request, &host_headers);
+            done(outcome);
+        });
+    }
+}
+
+enum PreparedRest {
+    ShortCircuit(RestResponse),
+    Send {
+        route_key: String,
+        effective_req: RestRequest,
+        secrets: BTreeMap<String, String>,
+    },
 }
 
 pub struct TokenBlindRestClient {
@@ -610,14 +633,18 @@ impl TokenBlindRestClient {
         &self.allowlist
     }
 
-    pub fn execute(&self, plugin_id: &str, request: RestRequest) -> Result<RestResponse, DataError> {
+    fn prepare_request(
+        &self,
+        plugin_id: &str,
+        request: RestRequest,
+    ) -> Result<PreparedRest, DataError> {
         if let Some(blocked_resp) = self.pipeline.telemetry_blocker().check_request_full(
             Some("discord.com"),
             Some(request.method),
             &request.path,
             &request.headers,
         ) {
-            return Ok(blocked_resp);
+            return Ok(PreparedRest::ShortCircuit(blocked_resp));
         }
         self.allowlist.check(request.method, &request.path)?;
         let route_key = route_bucket_key(request.method, &request.path);
@@ -638,22 +665,100 @@ impl TokenBlindRestClient {
                 self.allowlist.check(mutated.method, &mutated.path)?;
                 scrub_request_for_plugin(&mutated)
             }
-            RestHookOutcome::Cancel(resp) => return Ok(scrub_response_for_plugin(&resp)),
+            RestHookOutcome::Cancel(resp) => {
+                return Ok(PreparedRest::ShortCircuit(scrub_response_for_plugin(&resp)));
+            }
         };
 
         let secrets = self.host_credentials.read().clone();
-        let raw_response = self.transport.send(&effective_req, &secrets)?;
-        self.rate_limits.update_from_response(
-            &route_key,
+        Ok(PreparedRest::Send {
+            route_key,
+            effective_req,
+            secrets,
+        })
+    }
+
+    fn finish_response(
+        rate_limits: &RateLimitTracker,
+        pipeline: &RestPipeline,
+        plugin_id: &str,
+        route_key: &str,
+        effective_req: &RestRequest,
+        raw_response: RestResponse,
+    ) -> RestResponse {
+        rate_limits.update_from_response(
+            route_key,
             raw_response.status,
             &raw_response.headers,
             &raw_response.body,
             Instant::now(),
         );
-        let response = self
-            .pipeline
-            .run_response_hooks(plugin_id, &effective_req, &raw_response);
-        Ok(scrub_response_for_plugin(&response))
+        let response = pipeline.run_response_hooks(plugin_id, effective_req, &raw_response);
+        scrub_response_for_plugin(&response)
+    }
+
+    pub fn execute(&self, plugin_id: &str, request: RestRequest) -> Result<RestResponse, DataError> {
+        let (route_key, effective_req, secrets) = match self.prepare_request(plugin_id, request)? {
+            PreparedRest::ShortCircuit(resp) => return Ok(resp),
+            PreparedRest::Send {
+                route_key,
+                effective_req,
+                secrets,
+            } => (route_key, effective_req, secrets),
+        };
+        let raw_response = self.transport.send(&effective_req, &secrets)?;
+        Ok(Self::finish_response(
+            &self.rate_limits,
+            &self.pipeline,
+            plugin_id,
+            &route_key,
+            &effective_req,
+            raw_response,
+        ))
+    }
+
+    pub fn dispatch_rest_async(&self, plugin_id: &str, request: RestRequest, done: RestDone) {
+        let prepared = match self.prepare_request(plugin_id, request) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                done(Err(err.into()));
+                return;
+            }
+        };
+        let (route_key, effective_req, secrets) = match prepared {
+            PreparedRest::ShortCircuit(resp) => {
+                done(Ok(resp));
+                return;
+            }
+            PreparedRest::Send {
+                route_key,
+                effective_req,
+                secrets,
+            } => (route_key, effective_req, secrets),
+        };
+        let rate_limits = Arc::clone(&self.rate_limits);
+        let pipeline = Arc::clone(&self.pipeline);
+        let plugin_id = plugin_id.to_owned();
+        let req_for_hooks = effective_req.clone();
+        Arc::clone(&self.transport).send_async(
+            effective_req,
+            secrets,
+            Box::new(move |outcome| {
+                let result = outcome
+                    .map(|raw| {
+                        Self::finish_response(
+                            &rate_limits,
+                            &pipeline,
+                            &plugin_id,
+                            &route_key,
+                            &req_for_hooks,
+                            raw,
+                        )
+                    })
+                    .map_err(Into::into);
+                done(result);
+            }),
+        );
     }
 }
 
@@ -664,6 +769,10 @@ impl RestDispatcher for TokenBlindRestClient {
         request: RestRequest,
     ) -> Result<RestResponse, BridgeError> {
         self.execute(plugin_id, request).map_err(Into::into)
+    }
+
+    fn dispatch_rest_async(&self, plugin_id: &str, request: RestRequest, done: RestDone) {
+        TokenBlindRestClient::dispatch_rest_async(self, plugin_id, request, done);
     }
 }
 
@@ -776,7 +885,32 @@ impl RestTransport for HttpRestTransport {
             request.clone(),
             host_headers.clone(),
         );
-        self.runtime.block_on(fut)
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.recv()
+            .map_err(|_| DataError::Proxy("HTTP runtime shut down before response".to_owned()))?
+    }
+
+    fn send_async(
+        self: Arc<Self>,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+        done: TransportDone,
+    ) {
+        let fut = Self::send_async(
+            self.host.clone(),
+            self.port,
+            self.api_prefix.clone(),
+            self.client.clone(),
+            request,
+            host_headers,
+        );
+        self.runtime.spawn(async move {
+            let outcome = fut.await;
+            done(outcome);
+        });
     }
 }
 
@@ -1052,5 +1186,173 @@ mod tests {
             built.headers().get("x-audit-log-reason").and_then(|v| v.to_str().ok()),
             Some("clean")
         );
+    }
+
+    #[test]
+    fn token_blind_rest_client_dispatch_rest_async_runs_hooks_rate_limits_and_scrubbing() {
+        struct RecordingTransport {
+            seen_auth: parking_lot::Mutex<Option<String>>,
+        }
+
+        impl RestTransport for RecordingTransport {
+            fn send(
+                &self,
+                request: &RestRequest,
+                host_headers: &BTreeMap<String, String>,
+            ) -> Result<RestResponse, DataError> {
+                *self.seen_auth.lock() = host_headers.get("Authorization").cloned();
+                Ok(RestResponse {
+                    status: 200,
+                    headers: BTreeMap::from([
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("set-cookie".to_owned(), "sid=secret".to_owned()),
+                        ("x-ratelimit-remaining".to_owned(), "0".to_owned()),
+                        ("x-ratelimit-reset-after".to_owned(), "0.2".to_owned()),
+                    ]),
+                    body: format!(r#"{{"path":"{}"}}"#, request.path),
+                })
+            }
+        }
+
+        let transport = Arc::new(RecordingTransport {
+            seen_auth: parking_lot::Mutex::new(None),
+        });
+        let pipeline = Arc::new(RestPipeline::new());
+        let rate_limits = Arc::new(RateLimitTracker::new());
+        let resp_hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resp_hook_flag = Arc::clone(&resp_hook_ran);
+        pipeline.register_response_hook("test-hook", move |_caller, _req, resp| {
+            resp_hook_flag.store(true, Ordering::SeqCst);
+            let mut next = resp.clone();
+            next.headers
+                .insert("x-hook-touched".to_owned(), "yes".to_owned());
+            RestResponseHookOutcome::MutateResponse(next)
+        });
+
+        let client = TokenBlindRestClient::new(transport.clone(), pipeline, rate_limits);
+        client.set_host_secret_header("Authorization", "HostSecretToken");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.dispatch_rest_async(
+            "demo-plugin",
+            RestRequest {
+                method: HttpMethod::Get,
+                path: "/channels/123/messages".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+
+        let resp = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("async response")
+            .expect("ok response");
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            transport.seen_auth.lock().as_deref(),
+            Some("HostSecretToken")
+        );
+        assert!(resp_hook_ran.load(Ordering::SeqCst));
+        assert_eq!(
+            resp.headers.get("x-hook-touched").map(String::as_str),
+            Some("yes")
+        );
+        assert!(
+            !resp.headers.contains_key("set-cookie"),
+            "sensitive response headers must be scrubbed"
+        );
+
+        // Second request to the same bucket should immediately hit the updated rate limit.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        client.dispatch_rest_async(
+            "demo-plugin",
+            RestRequest {
+                method: HttpMethod::Get,
+                path: "/channels/123/messages".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            Box::new(move |outcome| {
+                let _ = tx2.send(outcome);
+            }),
+        );
+        let err = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rate limit result")
+            .expect_err("expected rate limited");
+        assert!(err.to_string().to_lowercase().contains("rate"), "{err}");
+    }
+
+    #[test]
+    fn http_rest_transport_send_and_send_async_from_other_tokio_runtime_never_panic() {
+        let http_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-http")
+            .enable_all()
+            .build()
+            .unwrap();
+        let proxy_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-proxy")
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (port, client_tls, _tcp, _tls, server) =
+            http_rt.block_on(spawn_localhost_tls_server());
+
+        let transport = Arc::new(HttpRestTransport::with_endpoint(
+            "127.0.0.1".to_string(),
+            port,
+            "/api/v10".to_string(),
+            client_tls,
+            http_rt.handle().clone(),
+            DEFAULT_POOL_MAX_IDLE_PER_HOST,
+        ));
+
+        // Simulate a LoopbackProxy Tokio worker thread invoking both send() and send_async().
+        let t_sync = Arc::clone(&transport);
+        let sync_resp = proxy_rt
+            .block_on(proxy_rt.spawn(async move {
+                t_sync.send(
+                    &RestRequest {
+                        method: HttpMethod::Get,
+                        path: "/users/@me".to_owned(),
+                        headers: BTreeMap::new(),
+                        body: None,
+                    },
+                    &BTreeMap::new(),
+                )
+            }))
+            .expect("sync send inside proxy tokio thread must not panic")
+            .expect("sync send ok");
+        assert_eq!(sync_resp.status, 200);
+
+        let t_async = Arc::clone(&transport);
+        let async_resp = proxy_rt
+            .block_on(proxy_rt.spawn(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                t_async.send_async(
+                    RestRequest {
+                        method: HttpMethod::Get,
+                        path: "/users/@me".to_owned(),
+                        headers: BTreeMap::new(),
+                        body: None,
+                    },
+                    BTreeMap::new(),
+                    Box::new(move |outcome| {
+                        let _ = tx.send(outcome);
+                    }),
+                );
+                rx.await.expect("oneshot")
+            }))
+            .expect("async send inside proxy tokio thread must not panic")
+            .expect("async send ok");
+        assert_eq!(async_resp.status, 200);
+
+        server.abort();
     }
 }

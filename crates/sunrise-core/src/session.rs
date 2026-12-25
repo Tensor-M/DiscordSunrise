@@ -224,6 +224,7 @@ pub struct SunriseCoreSession {
     wanted_installs: Mutex<BTreeMap<String, u64>>,
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
+    http_rt: Arc<tokio::runtime::Runtime>,
     proxy: Mutex<Option<LoopbackProxy>>,
     ephemeral_ca: Option<Arc<EphemeralCa>>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
@@ -249,10 +250,17 @@ impl SunriseCoreSession {
                 .enable_all()
                 .build()?,
         );
+        let http_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("sunrise-http")
+                .enable_all()
+                .build()?,
+        );
 
         let rest_transport = match config.rest_transport {
             Some(t) => Some(t),
-            None if !config.sandbox_mode => HttpRestTransport::discord_https(tokio_rt.handle().clone())
+            None if !config.sandbox_mode => HttpRestTransport::discord_https(http_rt.handle().clone())
                 .ok()
                 .map(|t| Arc::new(t) as Arc<dyn RestTransport>),
             None => None,
@@ -289,7 +297,7 @@ impl SunriseCoreSession {
             Some(config.external_fetch.unwrap_or_else(|| {
                 Arc::new(WebRequests::new(
                     config.web_requests,
-                    tokio_rt.handle().clone(),
+                    http_rt.handle().clone(),
                     bridge.telemetry_blocker().clone(),
                 ))
             }));
@@ -414,6 +422,7 @@ impl SunriseCoreSession {
             wanted_installs: Mutex::new(BTreeMap::new()),
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
+            http_rt,
             proxy: Mutex::new(proxy),
             ephemeral_ca,
             stylesheet_watcher: Mutex::new(None),
@@ -799,6 +808,10 @@ impl SunriseCoreSession {
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
         self.tokio_rt.handle().clone()
+    }
+
+    pub fn http_tokio_handle(&self) -> tokio::runtime::Handle {
+        self.http_rt.handle().clone()
     }
 
     pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {
@@ -2012,6 +2025,51 @@ impl SunriseCoreSession {
 
     pub(crate) fn build_version(&self) -> &str {
         &self.build_version
+    }
+
+    pub(crate) fn is_wasm_ui_job(&self, job: &UiJob) -> bool {
+        let wasm = self.runtime.wasm_host();
+        if !wasm.has_any_plugin() {
+            return false;
+        }
+        match job {
+            UiJob::PluginClick(handler_id) => self
+                .resolve_handler_owner(*handler_id)
+                .is_some_and(|owner| wasm.has_plugin(&owner)),
+            UiJob::ChatbarClick {
+                button_id,
+                handler_id,
+            } => {
+                if handler_id.is_none() {
+                    return false;
+                }
+                self.bridge
+                    .gpui()
+                    .chatbar
+                    .list_buttons()
+                    .into_iter()
+                    .find(|b| b.id == *button_id)
+                    .is_some_and(|b| wasm.has_plugin(&b.plugin_id))
+            }
+            UiJob::PluginEvent(event) => {
+                let owner = if event.plugin_id.is_empty() {
+                    self.resolve_handler_owner(event.handler_id)
+                } else {
+                    Some(event.plugin_id.clone())
+                };
+                owner.is_some_and(|owner| wasm.has_plugin(&owner))
+            }
+            UiJob::RunCommand(typed) => self
+                .runtime
+                .find_command(&typed.text)
+                .is_some_and(|cmd| wasm.has_plugin(&cmd.plugin_id)),
+            UiJob::SettingsAction(
+                NativeSettingsAction::UpdatePluginSetting { plugin_id, .. }
+                | NativeSettingsAction::RunPluginAction { plugin_id, .. },
+            ) => wasm.has_plugin(plugin_id),
+            UiJob::OverlayEvents => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn run_ui_job(&self, job: &UiJob) {
