@@ -691,6 +691,9 @@ describe("@sunrise/vencord-compat stores", () => {
         }),
       ).not.toThrow();
 
+      expect(host.state.logs).toEqual([
+        { level: "error", message: "a store listener failed: Error: broken message listener" },
+      ]);
       expect(secondMessageListenerCalls).toBe(1);
       expect(sawGuildInMessageListener).toBe(true);
       expect(sawUserInMessageListener).toBe(true);

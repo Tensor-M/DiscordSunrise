@@ -55,8 +55,8 @@ function registerStoreListeners(): StoreListenerRegistry {
       for (const listener of [...listeners]) {
         try {
           listener();
-        } catch {
-          // Isolate throwing listeners so remaining listeners still run.
+        } catch (error) {
+          safeClient()?.log("error", `a store listener failed: ${error}`);
         }
       }
     },
