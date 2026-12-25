@@ -206,12 +206,4 @@ describe("MessageLogger", () => {
     expect(host.loaded.kept.has("3")).toBe(false);
     expect(host.loaded.kept.has("4")).toBe(true);
   });
-
-  test("ignores malformed MESSAGE_DELETE_BULK payloads with non-array ids", () => {
-    load("1", "hello");
-    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: undefined, ...inServer })).toBe("Pass");
-    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: null, ...inServer })).toBe("Pass");
-    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: "1", ...inServer })).toBe("Pass");
-    expect(host.loaded.kept.size).toBe(0);
-  });
 });

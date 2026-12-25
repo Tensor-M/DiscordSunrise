@@ -75,18 +75,16 @@ function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: strin
       .map((person) => String(person.user_id)),
   );
   const { ignoreSelf, ignoreBots } = settings.store;
-  const ignored = new Set(idsIn(settings.store.ignored));
+  const ignored = idsIn(settings.store.ignored);
   return (message, guildId = message.guild_id) => {
     const { author } = message;
     if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
-    if ((ignoreSelf && String(author.id) === String(me)) || (ignoreBots && author.bot) || blocked.has(String(author.id))) {
-      return true;
-    }
-    if (ignored.size === 0) return false;
-    if (ignored.has(String(message.channel_id)) || (guildId !== undefined && ignored.has(String(guildId)))) return true;
+    if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(author.id)) return true;
+    if (ignored.length === 0) return false;
+    if (ignored.includes(message.channel_id) || (guildId !== undefined && ignored.includes(guildId))) return true;
     const channel = ctx.store.getChannel(message.channel_id);
     if (!channel) return guildId === undefined;
-    return channel.parent_id !== null && channel.parent_id !== undefined && ignored.has(String(channel.parent_id));
+    return channel.parent_id !== null && ignored.includes(String(channel.parent_id));
   };
 }
 
@@ -125,7 +123,7 @@ function removeSavedMessages(ctx: SunriseClient): () => void {
 export default definePlugin({
   id: "message-logger",
   name: "MessageLogger",
-  version: "1.1.0",
+  version: "1.1.1",
   description: "Keeps deleted messages in the chat and shows what edited ones said before.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "GATEWAY_MUTATE", "STORE_READ", "UI_SLOTS", "STORAGE_KV", "COMMANDS"],
@@ -196,10 +194,7 @@ export default definePlugin({
       removeSavedMessages(ctx),
 
       ctx.gateway.on("MESSAGE_DELETE", (event) => keep([String(event.id)], event.guild_id)),
-      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => {
-        if (!Array.isArray(event?.ids)) return;
-        keep(event.ids.map(String), event.guild_id);
-      }),
+      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => keep(event.ids.map(String), event.guild_id)),
 
       ctx.gateway.on("MESSAGE_UPDATE", (event) => {
         if (!settings.store.logEdits || typeof event.content !== "string") return;

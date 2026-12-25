@@ -7,35 +7,26 @@ import {
 } from "@sunrise/sdk";
 
 const BOOSTS_KEY = "boosts";
-const DEFAULT_VOLUME = 300;
-const MIN_VOLUME = 250;
-const MAX_VOLUME = 400;
 
 export const settings = definePluginSettings({
   max: {
     type: OptionType.SLIDER,
     title: "Highest volume (%)",
     description: "How far the volume sliders of people and streams go. Discord stops at 200.",
-    default: DEFAULT_VOLUME,
-    min: MIN_VOLUME,
-    max: MAX_VOLUME,
+    default: 300,
+    min: 250,
+    max: 400,
     step: 50,
   },
 });
 
 let restoreLimit: (() => void) | null = null;
 let isRunning = false;
-let currentMax = DEFAULT_VOLUME;
-
-function validMax(value: unknown): number | null {
-  const max = Number(value);
-  return Number.isFinite(max) && max >= MIN_VOLUME && max <= MAX_VOLUME ? max : null;
-}
 
 function raiseLimit(ctx: SunriseClient): void {
   try {
     restoreLimit = ctx.voice.raiseLimit({
-      max: currentMax,
+      max: settings.store.max,
       saved: ctx.storage.get<VoiceBoosts>(BOOSTS_KEY),
       onChange: (boosts) => ctx.storage.set(BOOSTS_KEY, boosts),
     });
@@ -56,8 +47,6 @@ export default definePlugin({
 
   start(ctx) {
     isRunning = true;
-    currentMax = validMax(settings.store.max) ?? DEFAULT_VOLUME;
-    if (settings.store.max !== currentMax) settings.set("max", currentMax);
     raiseLimit(ctx);
     return () => {
       isRunning = false;
@@ -66,15 +55,8 @@ export default definePlugin({
     };
   },
 
-  onSettingChange(key, value, ctx) {
-    if (key !== "max") return;
-    const max = validMax(value);
-    if (max === null) {
-      settings.set("max", currentMax);
-      return;
-    }
-    currentMax = max;
-    settings.set("max", max);
+  onSettingChange(_key, value, ctx) {
+    settings.set("max", Number(value));
     if (!isRunning) return;
     raiseLimit(ctx);
   },
