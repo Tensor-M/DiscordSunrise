@@ -97,6 +97,7 @@ describe("@sunrise/sdk", () => {
 
   test("handles exceptions thrown in start() and stop() cleanup callbacks", () => {
     const host = createMockHost("throw-plugin");
+    let shouldThrowStart = true;
     let stopHookCalls = 0;
     const throwingStart = definePlugin({
       id: "throw-start",
@@ -104,13 +105,20 @@ describe("@sunrise/sdk", () => {
       description: "Throws inside start()",
       managedStyle: ".throw-start { display: block; }",
       start() {
-        throw new Error("boom in start");
+        if (shouldThrowStart) {
+          throw new Error("boom in start");
+        }
       },
       stop() {
         stopHookCalls += 1;
       },
     });
     expect(() => throwingStart.start()).toThrow("boom in start");
+    expect(host.state.styles.has("throw-start.managed")).toBe(false);
+
+    // Retry succeeds cleanly and mounts managedStyle without leaked state.
+    shouldThrowStart = false;
+    expect(() => throwingStart.start()).not.toThrow();
     expect(host.state.styles.has("throw-start.managed")).toBe(true);
     throwingStart.stop();
     expect(host.state.styles.has("throw-start.managed")).toBe(false);

@@ -357,7 +357,7 @@ describe("@sunrise/vencord-compat stores", () => {
         id: "dm-ch",
         guild_id: null,
         channel_type: 1,
-        name: "u-friend",
+        name: null,
         topic: null,
         position: null,
         parent_id: null,
@@ -554,5 +554,178 @@ describe("@sunrise/vencord-compat stores", () => {
     expect(selectedChannelCalls).toBe(2);
     expect(guildCalls).toBe(1);
     expect(userCalls).toBe(1);
+  });
+
+  test("resolves 1:1 DM channels by channel_type and recipient_ids while ignoring guild channels and group DMs", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-compat-dm-lookup");
+    try {
+      host.state.channels.set("guild-ch", {
+        id: "guild-ch",
+        guild_id: "g1",
+        channel_type: 0,
+        name: "u-friend",
+        topic: null,
+        position: 0,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-friend"],
+      });
+      host.state.channels.set("group-dm", {
+        id: "group-dm",
+        guild_id: null,
+        channel_type: 3,
+        name: "Squad",
+        topic: null,
+        position: null,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-friend", "u-other"],
+      });
+      host.state.channels.set("dm-1to1", {
+        id: "dm-1to1",
+        guild_id: null,
+        channel_type: 1,
+        name: null,
+        topic: null,
+        position: null,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-friend"],
+      });
+
+      const makeMsg = (id: string, channel_id: string, guild_id: string | null): MessageRecord => ({
+        id,
+        channel_id,
+        guild_id,
+        author_id: "u-friend",
+        content: "hi",
+        timestamp: "2026-12-20T00:00:00Z",
+        edited_timestamp: null,
+        message_type: 0,
+        referenced_message_id: null,
+        attachments_json: "[]",
+        embeds_json: "[]",
+        deleted: false,
+        received_at_ms: 1,
+      });
+
+      // Only guild and group DM channels indexed so far -> must return null.
+      indexMessage(makeMsg("m-g", "guild-ch", "g1"));
+      indexMessage(makeMsg("m-grp", "group-dm", null));
+      expect(ChannelStore.getDMFromUserId("u-friend")).toBeNull();
+      expect(ChannelStore.getDMFromUserId("u-other")).toBeNull();
+
+      // Once the 1:1 DM is indexed, lookup resolves it even with name: null.
+      indexMessage(makeMsg("m-dm", "dm-1to1", null));
+      expect(ChannelStore.getDMFromUserId("u-friend")?.id).toBe("dm-1to1");
+      expect(ChannelStore.getDMFromUserId("u-other")).toBeNull();
+    } finally {
+      host.cleanup();
+    }
+  });
+
+  test("isolates throwing store listeners and populates GuildStore and UserStore before emitting", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-compat-listener-isolation");
+    try {
+      host.state.guilds.set("g-iso", {
+        id: "g-iso",
+        name: "Iso Guild",
+        icon: null,
+        owner_id: "u-iso",
+        member_count: 1,
+        features: [],
+        roles: {},
+        hydration: "Full",
+      });
+      host.state.users.set("u-iso", {
+        id: "u-iso",
+        username: "iso",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+
+      let secondMessageListenerCalls = 0;
+      let sawGuildInMessageListener = false;
+      let sawUserInMessageListener = false;
+      let guildListenerCalls = 0;
+      let userListenerCalls = 0;
+
+      MessageStore.addChangeListener(() => {
+        throw new Error("broken message listener");
+      });
+      MessageStore.addChangeListener(() => {
+        secondMessageListenerCalls += 1;
+        sawGuildInMessageListener = Boolean(GuildStore.getGuilds()["g-iso"]);
+        sawUserInMessageListener = Boolean(UserStore.getUsers()["u-iso"]);
+      });
+      GuildStore.addChangeListener(() => {
+        guildListenerCalls += 1;
+      });
+      UserStore.addChangeListener(() => {
+        userListenerCalls += 1;
+      });
+
+      expect(() =>
+        indexMessage({
+          id: "m-iso",
+          channel_id: "c-iso",
+          guild_id: "g-iso",
+          author_id: "u-iso",
+          content: "hello",
+          timestamp: "2026-12-20T00:00:00Z",
+          edited_timestamp: null,
+          message_type: 0,
+          referenced_message_id: null,
+          attachments_json: "[]",
+          embeds_json: "[]",
+          deleted: false,
+          received_at_ms: 1,
+        }),
+      ).not.toThrow();
+
+      expect(secondMessageListenerCalls).toBe(1);
+      expect(sawGuildInMessageListener).toBe(true);
+      expect(sawUserInMessageListener).toBe(true);
+      expect(guildListenerCalls).toBe(1);
+      expect(userListenerCalls).toBe(1);
+      expect(GuildStore.getGuilds()["g-iso"]?.name).toBe("Iso Guild");
+      expect(UserStore.getUsers()["u-iso"]?.username).toBe("iso");
+    } finally {
+      host.cleanup();
+    }
+  });
+
+  test("filters VoiceStateStore.getVoiceState by guildId when provided", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-compat-voice-guild");
+    try {
+      host.state.voiceStates.set("u-carol", {
+        guild_id: "g-alpha",
+        channel_id: "vc-alpha",
+        user_id: "u-carol",
+        session_id: "sess-1",
+        deaf: false,
+        mute: false,
+        self_deaf: false,
+        self_mute: false,
+        self_stream: false,
+        self_video: false,
+      });
+
+      expect(VoiceStateStore.getVoiceState("g-beta", "u-carol")).toBeNull();
+      expect(VoiceStateStore.getVoiceState("g-alpha", "u-carol")?.channel_id).toBe("vc-alpha");
+      expect(VoiceStateStore.getVoiceState(null, "u-carol")?.channel_id).toBe("vc-alpha");
+      expect(VoiceStateStore.getVoiceStateForUser("u-carol")?.channel_id).toBe("vc-alpha");
+    } finally {
+      host.cleanup();
+    }
   });
 });

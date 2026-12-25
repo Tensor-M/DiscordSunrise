@@ -53,7 +53,11 @@ function registerStoreListeners(): StoreListenerRegistry {
     },
     emitChange(): void {
       for (const listener of [...listeners]) {
-        listener();
+        try {
+          listener();
+        } catch {
+          // Isolate throwing listeners so remaining listeners still run.
+        }
       }
     },
     clear(): void {
@@ -134,17 +138,17 @@ export function indexMessage(message: MessageRecord): void {
     if (oldestChannel === undefined) break;
     channelMessageCache.delete(oldestChannel);
   }
-  messageStoreListeners.emitChange();
-
-  if (message.guild_id != null) {
-    const gId = normalizeId(message.guild_id);
-    if (gId && addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS)) {
-      guildStoreListeners.emitChange();
-    }
-  }
+  const gId = message.guild_id != null ? normalizeId(message.guild_id) : null;
+  const guildAdded = gId !== null && addBoundedSet(knownGuildIds, gId, MAX_KNOWN_GUILDS);
 
   const authorId = normalizeId(message.author_id);
-  if (authorId && addBoundedSet(knownUserIds, authorId, MAX_KNOWN_USERS)) {
+  const userAdded = authorId !== null && addBoundedSet(knownUserIds, authorId, MAX_KNOWN_USERS);
+
+  messageStoreListeners.emitChange();
+  if (guildAdded) {
+    guildStoreListeners.emitChange();
+  }
+  if (userAdded) {
     userStoreListeners.emitChange();
   }
 }
@@ -260,7 +264,15 @@ export const ChannelStore = {
     if (!c) return null;
     for (const id of channelMessageCache.keys()) {
       const ch = c.store.getChannel(id);
-      if (ch && ch.guild_id === null && ch.name === target) return ch;
+      if (
+        ch &&
+        ch.channel_type === 1 &&
+        ch.guild_id === null &&
+        Array.isArray(ch.recipient_ids) &&
+        ch.recipient_ids.some((recipientId) => normalizeId(recipientId) === target)
+      ) {
+        return ch;
+      }
     }
     return null;
   },
@@ -349,11 +361,16 @@ export const VoiceStateStore = {
     const c = safeClient();
     return c ? c.store.getVoiceState(uId) : null;
   },
-  getVoiceState(_guildId: MaybeId, userId: MaybeId): VoiceStateRecord | null {
+  getVoiceState(guildId: MaybeId, userId: MaybeId): VoiceStateRecord | null {
     const uId = normalizeId(userId);
     if (!uId) return null;
     const c = safeClient();
-    return c ? c.store.getVoiceState(uId) : null;
+    if (!c) return null;
+    const vs = c.store.getVoiceState(uId);
+    if (!vs) return null;
+    const gId = normalizeId(guildId);
+    if (gId !== null && normalizeId(vs.guild_id) !== gId) return null;
+    return vs;
   },
   isInChannel(userId: MaybeId, channelId: MaybeId): boolean {
     const uId = normalizeId(userId);
