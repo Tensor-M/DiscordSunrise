@@ -964,7 +964,9 @@ pub unsafe extern "C" fn sunrise_command_list_detour(
             }
             let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
             unsafe {
-                if let Some(longer) = with_plugin_commands(*rows) {
+                if !rows.is_null()
+                    && let Some(longer) = with_plugin_commands(*rows)
+                {
                     *rows = longer;
                 }
                 orig(list, rows)
@@ -1164,7 +1166,7 @@ pub unsafe extern "C" fn sunrise_typed_command_detour(
                 language,
                 language_vtable,
             );
-            if (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
+            if found.is_null() || (*found).command[0] != NO_COMMAND || IS_PLANNING.get() {
                 return found;
             }
             let typed = StaticStr {
@@ -1210,7 +1212,7 @@ pub unsafe extern "C" fn sunrise_command_by_id_detour(
         let orig: FnCommandById = unsafe { std::mem::transmute(orig) };
         unsafe {
             orig(command, state, channel_id, id, id_len, language, language_vtable);
-            if (*command)[0] != NO_COMMAND {
+            if command.is_null() || (*command)[0] != NO_COMMAND {
                 return command;
             }
             let id = StaticStr {
@@ -1243,6 +1245,10 @@ pub unsafe extern "C" fn sunrise_command_selected_detour(
                 return;
             }
             let orig: FnCommandSelected = unsafe { std::mem::transmute(orig) };
+            if command.is_null() {
+                unsafe { orig(state, command, source, source_len, section, list_len, query_len) };
+                return;
+            }
             let [_, id, id_len, ..] = unsafe { *command };
             let id = StaticStr {
                 ptr: id as *const u8,
@@ -1305,6 +1311,9 @@ unsafe fn make_command(
     language: *mut c_void,
     language_vtable: *const c_void,
 ) -> bool {
+    if command.is_null() {
+        return false;
+    }
     let (Some(plugin), Some(command_from_row)) = (row, command_from_row()) else {
         return false;
     };
@@ -1313,15 +1322,39 @@ unsafe fn make_command(
     };
     from_row(plugin.row, command);
     let has_choices = plugin.choices.iter().any(|choices| !choices.is_empty());
-    if has_choices && *KNOWS_CHOICES.lock().get_or_insert_with(|| knows_choices(plugin.discords, from_row)) {
+    let can_set_choices = if has_choices {
+        let cached = *KNOWS_CHOICES.lock();
+        match cached {
+            Some(known) => known,
+            None => {
+                let known = knows_choices(plugin.discords, from_row);
+                *KNOWS_CHOICES.lock() = Some(known);
+                known
+            }
+        }
+    } else {
+        false
+    };
+    if can_set_choices {
         unsafe {
             let options = (*command)[COMMAND_OPTIONS] as *const CommandOptions;
-            for (at, choices) in plugin.choices.iter().enumerate() {
-                (*(*options).first.add(at)).choices = Choices {
-                    capacity: 0,
-                    first: choices.as_ptr(),
-                    len: choices.len(),
-                };
+            if options.is_null() {
+                tracing::warn!("command options pointer is null, skipping plugin choices");
+            } else if (*options).first.is_null() || (*options).len < plugin.choices.len() {
+                tracing::warn!(
+                    options_len = (*options).len,
+                    choices_len = plugin.choices.len(),
+                    first_is_null = (*options).first.is_null(),
+                    "command options buffer is null or shorter than plugin choices, skipping choices"
+                );
+            } else {
+                for (at, choices) in plugin.choices.iter().enumerate() {
+                    (*(*options).first.add(at)).choices = Choices {
+                        capacity: 0,
+                        first: choices.as_ptr(),
+                        len: choices.len(),
+                    };
+                }
             }
         }
     }
@@ -2671,5 +2704,346 @@ pub(crate) mod tests {
     fn commands_are_sent_as_text_if_something_was_not_found() {
         let locators = LocatorTable::default();
         assert!(!install_slash_commands_from_locators(0x1_4000_0000, &locators, |va| va));
+    }
+
+    #[test]
+    fn null_host_pointers_in_command_detours_are_ignored() {
+        use std::sync::atomic::AtomicUsize;
+
+        static LIST_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TYPED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static BY_ID_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SELECTED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn orig_list(
+            list: *mut c_void,
+            rows: *mut CommandRows,
+        ) -> *mut c_void {
+            assert!(rows.is_null());
+            LIST_CALLS.fetch_add(1, Ordering::AcqRel);
+            list
+        }
+
+        unsafe extern "C" fn orig_typed(
+            found: *mut FoundCommand,
+            _state: *mut c_void,
+            _channel_id: u64,
+            _text: *const u8,
+            _text_len: usize,
+            _now: u64,
+            _is_fixed_time: u8,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut FoundCommand {
+            assert!(found.is_null());
+            TYPED_CALLS.fetch_add(1, Ordering::AcqRel);
+            found
+        }
+
+        unsafe extern "C" fn orig_by_id(
+            command: *mut Command,
+            _state: *mut c_void,
+            _channel_id: u64,
+            _id: *const u8,
+            _id_len: usize,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut Command {
+            assert!(command.is_null());
+            BY_ID_CALLS.fetch_add(1, Ordering::AcqRel);
+            command
+        }
+
+        unsafe extern "C" fn orig_selected(
+            _state: *mut c_void,
+            command: *const Command,
+            _source: *const u8,
+            _source_len: usize,
+            _section: u8,
+            _list_len: u64,
+            _query_len: u64,
+        ) {
+            assert!(command.is_null());
+            SELECTED_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        LIST_CALLS.store(0, Ordering::Release);
+        TYPED_CALLS.store(0, Ordering::Release);
+        BY_ID_CALLS.store(0, Ordering::Release);
+        SELECTED_CALLS.store(0, Ordering::Release);
+
+        install_command_list_orig_ptr(orig_list as *mut c_void);
+        install_typed_command_orig_ptr(orig_typed as *mut c_void);
+        install_command_by_id_orig_ptr(orig_by_id as *mut c_void);
+        install_command_selected_orig_ptr(orig_selected as *mut c_void);
+
+        let sentinel = 0x1234 as *mut c_void;
+        let nobody = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                sunrise_command_list_detour(sentinel, std::ptr::null_mut()),
+                sentinel
+            );
+            assert!(
+                sunrise_typed_command_detour(
+                    std::ptr::null_mut(),
+                    nobody,
+                    200,
+                    b"timestamp".as_ptr(),
+                    9,
+                    0,
+                    0,
+                    nobody,
+                    nobody,
+                )
+                .is_null()
+            );
+            assert!(
+                sunrise_command_by_id_detour(
+                    std::ptr::null_mut(),
+                    nobody,
+                    200,
+                    b"-255".as_ptr(),
+                    4,
+                    nobody,
+                    nobody,
+                )
+                .is_null()
+            );
+            sunrise_command_selected_detour(
+                nobody,
+                std::ptr::null(),
+                b"-255".as_ptr(),
+                4,
+                255,
+                0,
+                3,
+            );
+        }
+
+        assert_eq!(LIST_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(TYPED_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(BY_ID_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(SELECTED_CALLS.load(Ordering::Acquire), 1);
+
+        ORIG_TYPED_COMMAND.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_COMMAND_BY_ID.store(std::ptr::null_mut(), Ordering::Release);
+        ORIG_COMMAND_SELECTED.store(std::ptr::null_mut(), Ordering::Release);
+        install_command_list_orig_ptr(discord_list as *mut c_void);
+    }
+
+    #[test]
+    fn make_command_skips_choices_on_null_or_short_options() {
+        unsafe extern "C" fn builds_null_options(
+            command: *mut Command,
+            _state: *mut c_void,
+            _row: *const CommandRow,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut c_void {
+            unsafe {
+                (*command)[0] = 1;
+                (*command)[COMMAND_OPTIONS] = 0;
+            }
+            command as *mut c_void
+        }
+
+        unsafe extern "C" fn builds_null_first_options(
+            command: *mut Command,
+            _state: *mut c_void,
+            _row: *const CommandRow,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut c_void {
+            let options = Box::leak(Box::new(CommandOptions {
+                counts: [1, 1],
+                capacity: 2,
+                first: std::ptr::null_mut(),
+                len: 2,
+            }));
+            unsafe {
+                (*command)[0] = 1;
+                (*command)[COMMAND_OPTIONS] = options as *mut CommandOptions as u64;
+            }
+            command as *mut c_void
+        }
+
+        unsafe extern "C" fn builds_short_options(
+            command: *mut Command,
+            _state: *mut c_void,
+            row: *const CommandRow,
+            _language: *mut c_void,
+            _language_vtable: *const c_void,
+        ) -> *mut c_void {
+            let row = unsafe { &*row };
+            let first_opt = unsafe { &*row.options };
+            let built = Box::leak(Box::new([BuiltOption {
+                limits: first_opt.limits,
+                name: DiscordsString {
+                    capacity: 0,
+                    text: first_opt.name,
+                },
+                description: "".into(),
+                choices: Choices {
+                    capacity: 0,
+                    first: std::ptr::dangling(),
+                    len: 0,
+                },
+                others: [0; 0xBA],
+                kind: first_opt.kind as u8,
+                more: [0; 5],
+            }]));
+            let options = Box::leak(Box::new(CommandOptions {
+                counts: [1, 1],
+                capacity: 1,
+                first: built.as_mut_ptr(),
+                len: 1,
+            }));
+            unsafe {
+                (*command)[0] = 1;
+                (*command)[COMMAND_OPTIONS] = options as *mut CommandOptions as u64;
+            }
+            command as *mut c_void
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&[]);
+        let mut rules = command("rules", "Has choices");
+        rules.options.push(CommandOption {
+            name: "what".to_owned(),
+            option_type: CommandOptionType::String,
+            choices: vec![CommandChoice {
+                name: "Add".to_owned(),
+                value: CommandChoiceValue::String("add".to_owned()),
+            }],
+            ..rules.options[0].clone()
+        });
+        plugins.commands.lock().push(rules);
+
+        let plain = command_row(&command("me", "Discord's"), 1);
+        TABLES.lock().clear();
+        list(&[plain]);
+
+        let nobody = std::ptr::null_mut();
+
+        // Null command pointer returns false.
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(builds_null_options),
+            ..bindings()
+        });
+        *KNOWS_CHOICES.lock() = Some(true);
+        let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+        assert!(row.is_some());
+        assert!(unsafe { !make_command(std::ptr::null_mut(), nobody, row, nobody, nobody) });
+
+        // Null options pointer skips choice writes without crashing.
+        let mut cmd = [0; 20];
+        let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+        assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+        assert_eq!(cmd[COMMAND_OPTIONS], 0);
+
+        // Null options.first skips choice writes without crashing.
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(builds_null_first_options),
+            ..bindings()
+        });
+        let mut cmd = [0; 20];
+        let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+        assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+
+        // options.len < plugin.choices.len() skips choice writes without OOB access.
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(builds_short_options),
+            ..bindings()
+        });
+        let mut cmd = [0; 20];
+        let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+        assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+        unsafe {
+            let options = &*(cmd[COMMAND_OPTIONS] as *const CommandOptions);
+            assert_eq!(options.len, 1);
+            assert_eq!((*options.first).choices.len, 0);
+        }
+
+        *KNOWS_CHOICES.lock() = None;
+        TABLES.lock().clear();
+    }
+
+    #[test]
+    fn make_command_drops_knows_choices_lock_before_ffi() {
+        static REENTERED: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn reentrant_from_row(
+            command: *mut Command,
+            state: *mut c_void,
+            row: *const CommandRow,
+            language: *mut c_void,
+            language_vtable: *const c_void,
+        ) -> *mut c_void {
+            let is_discord_probe =
+                unsafe { (*row).name.as_str() } == Some("dice");
+            if is_discord_probe && !REENTERED.swap(true, Ordering::AcqRel) {
+                // KNOWS_CHOICES must not be held across command_from_row FFI.
+                assert!(
+                    KNOWS_CHOICES.try_lock().is_some(),
+                    "KNOWS_CHOICES mutex was held across command_from_row FFI"
+                );
+                let nested_row =
+                    find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+                let mut nested_cmd = [0; 20];
+                assert!(unsafe {
+                    make_command(&mut nested_cmd, state, nested_row, language, language_vtable)
+                });
+            }
+            unsafe { discord_builds_options(command, state, row, language, language_vtable) }
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord(&[]);
+        let mut rules = command("rules", "Has choices");
+        rules.options.push(CommandOption {
+            name: "what".to_owned(),
+            option_type: CommandOptionType::String,
+            choices: vec![CommandChoice {
+                name: "Add".to_owned(),
+                value: CommandChoiceValue::String("add".to_owned()),
+            }],
+            ..rules.options[0].clone()
+        });
+        plugins.commands.lock().push(rules);
+        *BINDINGS.lock() = Some(Bindings {
+            command_from_row: Some(reentrant_from_row),
+            ..bindings()
+        });
+
+        let mut dice = command_row(&command("dice", "Discord's"), 1);
+        let options = unsafe { std::slice::from_raw_parts(dice.options, 1) };
+        let mut has_choices = options[0];
+        has_choices.flags[2] = 3;
+        let options = Box::leak(Box::new([options[0], has_choices]));
+        (dice.options, dice.options_len) = (options.as_ptr(), 2);
+
+        TABLES.lock().clear();
+        *KNOWS_CHOICES.lock() = None;
+        REENTERED.store(false, Ordering::Release);
+        list(&[dice]);
+
+        let row = find_plugin_row(|row| unsafe { row.name.as_str() } == Some("rules"));
+        assert!(row.is_some());
+        let mut cmd = [0; 20];
+        let nobody = std::ptr::null_mut();
+        assert!(unsafe { make_command(&mut cmd, nobody, row, nobody, nobody) });
+        assert!(REENTERED.load(Ordering::Acquire));
+        assert_eq!(*KNOWS_CHOICES.lock(), Some(true));
+        unsafe {
+            let options = &*(cmd[COMMAND_OPTIONS] as *const CommandOptions);
+            let built = std::slice::from_raw_parts(options.first, options.len);
+            assert_eq!(built[1].choices.len, 1);
+        }
+
+        *KNOWS_CHOICES.lock() = None;
+        TABLES.lock().clear();
     }
 }
