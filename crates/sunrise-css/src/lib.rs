@@ -9,9 +9,10 @@ pub mod watcher;
 
 pub use compiler::{
     CompileOptions, ID_CONTAINS_ATTR_KEY, INFINITE_ITERATIONS, compile_ast, compile_declarations,
-    compile_stylesheet, compile_stylesheet_with_options, eval_calc, eval_color_mix, extract_url_arg,
-    merge_effect_patch, merge_stylesheets, merge_taffy_patch, merge_visual_patch, parse_color_value,
-    parse_length, parse_px, parse_rgba, resolve_vars, resolve_wallpaper_path,
+    compile_stylesheet, compile_stylesheet_call_count, compile_stylesheet_with_options, eval_calc,
+    eval_color_mix, extract_url_arg, merge_effect_patch, merge_stylesheets, merge_taffy_patch,
+    merge_visual_patch, parse_color_value, parse_length, parse_px, parse_rgba, resolve_vars,
+    resolve_wallpaper_path,
 };
 pub use error::CssError;
 pub use fonts::{

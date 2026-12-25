@@ -7363,3 +7363,98 @@ fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
         .expect("underlay render pass with empty wallpaper");
     assert!(!wallpaper.dirty);
 }
+
+#[test]
+fn batch_upsert_stylesheets_rebuilds_index_and_side_effects_once_preserving_cascade() {
+    use sunrise_abi::LayerOrder;
+    use sunrise_css::{CompileOptions, compile_stylesheet_with_options};
+
+    // 1. ScopeTree::upsert_stylesheets: empty batch is a no-op; N-sheet batch rebuilds once.
+    let mut tree = ScopeTree::new();
+    let before_empty = tree.selector_index_rebuild_count();
+    tree.upsert_stylesheets(Vec::new());
+    assert_eq!(tree.selector_index_rebuild_count(), before_empty);
+
+    let theme_sheet = compile_stylesheet_with_options(
+        "@layer theme { :root { --bg-primary: #112233; } #card { padding: 4px; } }",
+        &CompileOptions {
+            id: "01-theme",
+            default_layer: LayerOrder::Theme,
+            ..CompileOptions::default()
+        },
+    );
+    let user_sheet = compile_stylesheet_with_options(
+        "@layer user { :root { --bg-primary: #445566; } #card { padding: 12px; } }",
+        &CompileOptions {
+            id: "02-user",
+            default_layer: LayerOrder::User,
+            ..CompileOptions::default()
+        },
+    );
+    let extra_sheet = compile_stylesheet_with_options(
+        "@layer plugin { #badge { padding: 2px; } }",
+        &CompileOptions {
+            id: "03-plugin",
+            default_layer: LayerOrder::Plugin,
+            ..CompileOptions::default()
+        },
+    );
+
+    let before_batch = tree.selector_index_rebuild_count();
+    tree.upsert_stylesheets(vec![theme_sheet.clone(), user_sheet.clone(), extra_sheet.clone()]);
+    assert_eq!(
+        tree.selector_index_rebuild_count() - before_batch,
+        1,
+        "ScopeTree::upsert_stylesheets must rebuild SelectorIndex exactly once"
+    );
+    assert_eq!(
+        tree.list_stylesheet_ids(),
+        vec![
+            "01-theme".to_owned(),
+            "02-user".to_owned(),
+            "03-plugin".to_owned()
+        ]
+    );
+    assert_eq!(tree.merged_stylesheet().rules.len(), 3);
+    assert_eq!(
+        tree.merged_stylesheet().tokens.get("--bg-primary").map(String::as_str),
+        Some("#445566"),
+        "User layer must override Theme layer in merged stylesheet"
+    );
+
+    // 2. GpuiSubsystem::upsert_stylesheets: empty batch is a no-op; N-sheet batch runs rebuild & side effects once.
+    let sub = GpuiSubsystem::new(LocatorTable::default(), None);
+    let sub_rebuilds_empty = sub.scope_tree.read().selector_index_rebuild_count();
+    let sub_effects_empty = sub.stylesheet_side_effects_count();
+    sub.upsert_stylesheets(Vec::new()).expect("empty batch upsert");
+    assert_eq!(sub.scope_tree.read().selector_index_rebuild_count(), sub_rebuilds_empty);
+    assert_eq!(sub.stylesheet_side_effects_count(), sub_effects_empty);
+
+    let sub_rebuilds_before = sub.scope_tree.read().selector_index_rebuild_count();
+    let sub_effects_before = sub.stylesheet_side_effects_count();
+    sub.upsert_stylesheets(vec![theme_sheet, user_sheet, extra_sheet])
+        .expect("batch upsert");
+    assert_eq!(
+        sub.scope_tree.read().selector_index_rebuild_count() - sub_rebuilds_before,
+        1,
+        "GpuiSubsystem::upsert_stylesheets must rebuild SelectorIndex once"
+    );
+    assert_eq!(
+        sub.stylesheet_side_effects_count() - sub_effects_before,
+        1,
+        "GpuiSubsystem::upsert_stylesheets must apply merged side effects once"
+    );
+    assert_eq!(
+        sub.seams.theme_tokens.read().background_primary,
+        [0x44, 0x55, 0x66, 255]
+    );
+    assert_eq!(
+        sub.list_stylesheet_ids(),
+        vec![
+            "01-theme".to_owned(),
+            "02-user".to_owned(),
+            "03-plugin".to_owned()
+        ]
+    );
+}
+
