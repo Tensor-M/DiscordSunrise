@@ -225,7 +225,7 @@ pub(crate) struct AppRefMut {
 
 /// Runs `update` with Discord's main window and its App the way GPUI does it: the App is
 /// borrowed, and what the update caused is handled once it is over. False while Discord is busy
-/// with an update of its own, or if `update` panics.
+/// with an update of its own. True even if `update` panics, so that nobody runs it again.
 pub(crate) fn with_app_update(
     bindings: AppUpdateBindings,
     update: impl FnOnce(*mut c_void, *mut c_void),
@@ -256,7 +256,7 @@ pub(crate) fn with_app_update(
 
 /// Like `with_app_update`, but for one window. It is out of the App's list for as long as the
 /// update takes, which is how GPUI keeps an update from starting another one for the same window.
-/// False while Discord is busy, if the window is gone, or if `update` panics.
+/// False while Discord is busy, and if the window is gone.
 pub(crate) fn with_window_update(
     bindings: AppUpdateBindings,
     window: usize,
@@ -377,7 +377,7 @@ unsafe fn run_caught_app_update(
         Ok(ran) => ran,
         Err(payload) => {
             log_caught_update_panic(boundary, payload);
-            false
+            true
         }
     }
 }
@@ -1026,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn with_app_update_catches_panic_and_returns_false() {
+    fn with_app_update_catches_panic_and_is_not_run_again() {
         let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
         let fake_window: usize = 0x30000;
         let mut slots = Box::new([FakeWindowSlotEntry {
@@ -1057,19 +1057,19 @@ mod tests {
         assert_eq!(cell.borrow, 0);
         assert_eq!(cell.app.pending_updates, 4);
 
-        // Panicking path is caught, restores borrow + pending_updates, skips finish_update, and returns false.
+        // Panicking path is caught, restores borrow + pending_updates, skips finish_update, and returns true.
         reset_mock_recorder(std::ptr::null());
         let ok = with_app_update(mock_bindings(), |_window, _app| {
             panic!("simulated panic inside with_app_update");
         });
-        assert!(!ok);
+        assert!(ok);
         assert_eq!(mock_events(), vec!["drop_borrow"]);
         assert_eq!(cell.borrow, 0);
         assert_eq!(cell.app.pending_updates, 4);
     }
 
     #[test]
-    fn with_window_update_catches_panic_restores_window_slot_and_returns_false() {
+    fn with_window_update_catches_panic_restores_window_slot_and_is_not_run_again() {
         let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
         let fake_window: usize = 0x40000;
         let mut slots = Box::new([FakeWindowSlotEntry {
@@ -1103,13 +1103,13 @@ mod tests {
         assert_eq!(cell.borrow, 0);
         assert_eq!(cell.app.pending_updates, 7);
 
-        // Panicking path is caught, restores slot before releasing borrow, skips finish_update, and returns false.
+        // Panicking path is caught, restores slot before releasing borrow, skips finish_update, and returns true.
         reset_mock_recorder(slot_window_ptr);
         let ok = with_window_update(mock_bindings(), fake_window, |_window, _app| {
             assert_eq!(unsafe { *slot_window_ptr }, 0);
             panic!("simulated panic inside with_window_update");
         });
-        assert!(!ok);
+        assert!(ok);
         assert_eq!(mock_events(), vec!["drop_borrow"]);
         assert_eq!(
             mock_window_ptr_at_drop_borrow(),
