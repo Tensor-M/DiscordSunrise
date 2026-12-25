@@ -19,6 +19,7 @@ use crate::prepaint::{
 #[cfg(test)]
 use crate::redraw::{AppRefMut, AppUpdateBindings};
 use crate::scope_tree::{PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG};
+use crate::settings_shell::{PhoenixSharedString24, make_counted_shared_string_24};
 use crate::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps};
 
 /// Tag for Phoenix `ElementId::NamedInteger(SharedString, u64)` / numbered element IDs.
@@ -45,17 +46,12 @@ pub enum PhoenixElementId<'a> {
     Numbered(&'a str, u64),
 }
 
-/// Writes a static `SharedString` (`[tag=24, ptr, len]`) at `at`.
+/// Writes a `SharedString` at `at` like Discord does: short text inline, longer text counted.
 ///
 /// # Safety
-/// `at` must point to at least 24 writable bytes, and `text` must remain live
-/// for as long as any detour reads the encoded `SharedString`.
-unsafe fn write_static_shared_string(at: *mut u8, text: &str) {
-    unsafe {
-        at.write(PHOENIX_SHARED_STRING_STATIC_FLAG);
-        (at.add(8) as *mut *const u8).write(text.as_ptr());
-        (at.add(16) as *mut usize).write(text.len());
-    }
+/// `at` must point to at least 24 writable bytes aligned to 8.
+unsafe fn write_shared_string(at: *mut u8, text: &str) {
+    unsafe { at.cast::<PhoenixSharedString24>().write(make_counted_shared_string_24(text)) };
 }
 
 /// Writes a `PhoenixElementId` into a raw `Interactivity` pointer at
@@ -63,20 +59,19 @@ unsafe fn write_static_shared_string(at: *mut u8, text: &str) {
 ///
 /// # Safety
 /// `interactivity` must point to a valid, writable `Interactivity` buffer of at
-/// least `INTERACTIVITY_ELEMENT_ID_OFFSET + 40` bytes, and any string slice in
-/// `element_id` must outlive reads of the buffer.
+/// least `INTERACTIVITY_ELEMENT_ID_OFFSET + 40` bytes.
 pub unsafe fn write_phoenix_element_id(interactivity: *mut u8, element_id: PhoenixElementId<'_>) {
     unsafe {
         let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
         match element_id {
             PhoenixElementId::Named(name) => {
                 id.write(PHOENIX_ELEMENT_ID_TAG_NAME);
-                write_static_shared_string(id.add(8), name);
+                write_shared_string(id.add(8), name);
             }
             PhoenixElementId::Numbered(name, number) => {
                 id.write(PHOENIX_ELEMENT_ID_TAG_NUMBERED);
                 (id.add(8) as *mut u64).write(number);
-                write_static_shared_string(id.add(16), name);
+                write_shared_string(id.add(16), name);
             }
         }
     }
