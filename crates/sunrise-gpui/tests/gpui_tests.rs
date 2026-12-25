@@ -7353,3 +7353,366 @@ fn underlay_render_borrows_animated_frame_without_buffer_reallocation() {
         .expect("underlay render pass with empty wallpaper");
     assert!(!wallpaper.dirty);
 }
+
+#[test]
+fn scope_tree_skips_unchanged_frames_and_invalidates_on_mutations() {
+    use sunrise_css::state_flags;
+
+    let mut tree = ScopeTree::new();
+    let css = r#"
+        #list > *:nth-child(2) { height: 42px; }
+        .item-a { width: 100px; }
+        .item-b { width: 200px; }
+        .item-a:hover { padding-left: 12px; }
+        [data-mode="compact"] { margin-top: 8px; }
+        view(member-list) { display: none; }
+        [role="button"][label="Send"] { padding-right: 16px; }
+        [role="button"][label="Edit"] { padding-right: 24px; }
+    "#;
+    let mut sheet = compile_stylesheet(css);
+    sheet.id = "fp-test".to_owned();
+    sheet.layer_order = LayerOrder::User;
+    tree.upsert_stylesheet(sheet);
+
+    tree.cache_a11y_meta(
+        "root/btn",
+        A11yMeta {
+            role: Some("button".to_owned()),
+            label: Some("Send".to_owned()),
+            checked: None,
+            disabled: None,
+        },
+    );
+
+    let sync_frame = |tree: &mut ScopeTree,
+                      swap_siblings: bool,
+                      item_class: &str,
+                      data_mode: &str,
+                      view_tag: Option<&str>,
+                      leyline_tag: Option<&str>,
+                      state_mask: u8,
+                      owner_id: &str| {
+        tree.begin_frame();
+        tree.on_scope_push("root");
+
+        tree.on_scope_push("list");
+        tree.on_scope_push(owner_id);
+        tree.on_taffy_node_sync(10, &[], TaffyGeometrySnapshot::with_bounds(0.0, 0.0, 100.0, 30.0));
+        tree.on_scope_drop();
+        tree.set_node_metadata(
+            10,
+            None,
+            leyline_tag.map(str::to_owned),
+            vec![item_class.to_owned()],
+            vec![("mode".to_owned(), data_mode.to_owned())],
+            state_mask,
+        );
+
+        tree.on_scope_push("second");
+        tree.on_taffy_node_sync(11, &[], TaffyGeometrySnapshot::with_bounds(0.0, 30.0, 100.0, 30.0));
+        tree.on_scope_drop();
+
+        let children = if swap_siblings { [11, 10] } else { [10, 11] };
+        tree.on_taffy_node_sync(2, &children, TaffyGeometrySnapshot::with_bounds(0.0, 0.0, 200.0, 60.0));
+        tree.on_scope_drop();
+
+        tree.on_scope_push("btn");
+        tree.on_taffy_node_sync(20, &[], TaffyGeometrySnapshot::with_bounds(0.0, 60.0, 40.0, 40.0));
+        tree.on_scope_drop();
+
+        tree.on_taffy_node_sync(30, &[], TaffyGeometrySnapshot::with_bounds(200.0, 0.0, 240.0, 600.0));
+        tree.set_node_metadata(
+            30,
+            view_tag.map(str::to_owned),
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+
+        tree.on_taffy_node_sync(1, &[2, 20, 30], TaffyGeometrySnapshot::with_bounds(0.0, 0.0, 1280.0, 720.0));
+        tree.on_scope_drop();
+    };
+
+    // Frame 1: initial full evaluation
+    sync_frame(
+        &mut tree,
+        false,
+        "item-a",
+        "compact",
+        Some("member-list"),
+        None,
+        state_flags::NONE,
+        "first",
+    );
+    let r1 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 1);
+    assert_eq!(r1.evaluated_nodes, 6);
+    assert_eq!(r1.resolved.get(&10).unwrap().taffy.width, Some(LengthValue::Px(100.0)));
+    assert_eq!(r1.resolved.get(&11).unwrap().taffy.height, Some(LengthValue::Px(42.0)));
+    assert_eq!(
+        r1.resolved.get(&20).unwrap().taffy.padding,
+        Some([None, Some(LengthValue::Px(16.0)), None, None])
+    );
+    assert!(tree.node(30).unwrap().hitbox_suppressed);
+    assert_eq!(
+        tree.node(30).unwrap().geometry.display_byte,
+        PHOENIX_TAFFY_DISPLAY_NONE_BYTE
+    );
+
+    // Frame 2: identical tree -> must skip walk_eval_subtree while reapplying display:none
+    sync_frame(
+        &mut tree,
+        false,
+        "item-a",
+        "compact",
+        Some("member-list"),
+        None,
+        state_flags::NONE,
+        "first",
+    );
+    let r2 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 1, "unchanged frame must not increment eval_count");
+    assert_eq!(r2.evaluated_nodes, 0, "unchanged frame must skip walk_eval_subtree");
+    assert_eq!(r2.resolved, r1.resolved, "cached resolved patches must match bit-for-bit");
+    assert!(tree.node(30).unwrap().hitbox_suppressed);
+    assert_eq!(
+        tree.node(30).unwrap().geometry.display_byte,
+        PHOENIX_TAFFY_DISPLAY_NONE_BYTE
+    );
+
+    // Frame 3: class change invalidates fingerprint
+    sync_frame(
+        &mut tree,
+        false,
+        "item-b",
+        "compact",
+        Some("member-list"),
+        None,
+        state_flags::NONE,
+        "first",
+    );
+    let r3 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 2);
+    assert_eq!(r3.resolved.get(&10).unwrap().taffy.width, Some(LengthValue::Px(200.0)));
+
+    // Frame 4: data attribute change invalidates fingerprint
+    sync_frame(
+        &mut tree,
+        false,
+        "item-a",
+        "cozy",
+        Some("member-list"),
+        None,
+        state_flags::NONE,
+        "first",
+    );
+    let r4 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 3);
+    assert_eq!(r4.resolved.get(&10).unwrap().taffy.margin, None);
+
+    // Frame 5: state_mask change (:hover) invalidates fingerprint
+    sync_frame(
+        &mut tree,
+        false,
+        "item-a",
+        "cozy",
+        Some("member-list"),
+        None,
+        state_flags::HOVER,
+        "first",
+    );
+    let r5 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 4);
+    assert_eq!(
+        r5.resolved.get(&10).unwrap().taffy.padding,
+        Some([None, None, None, Some(LengthValue::Px(12.0))])
+    );
+
+    // Frame 6: sibling order swap invalidates fingerprint (:nth-child(2) moves from 11 to 10)
+    sync_frame(
+        &mut tree,
+        true,
+        "item-a",
+        "cozy",
+        Some("member-list"),
+        None,
+        state_flags::HOVER,
+        "first",
+    );
+    let r6 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 5);
+    assert_eq!(r6.resolved.get(&10).unwrap().taffy.height, Some(LengthValue::Px(42.0)));
+    assert!(r6.resolved.get(&11).is_none());
+
+    // Frame 7: view_tag removal invalidates fingerprint and clears display:none suppression
+    sync_frame(
+        &mut tree,
+        true,
+        "item-a",
+        "cozy",
+        None,
+        None,
+        state_flags::HOVER,
+        "first",
+    );
+    let _r7 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 6);
+    assert!(!tree.node(30).unwrap().hitbox_suppressed);
+
+    // Frame 8: leyline_tag change invalidates fingerprint
+    sync_frame(
+        &mut tree,
+        true,
+        "item-a",
+        "cozy",
+        None,
+        Some("ley-1"),
+        state_flags::HOVER,
+        "first",
+    );
+    let _r8 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 7);
+
+    // Frame 9: owner_element_id change invalidates fingerprint
+    sync_frame(
+        &mut tree,
+        true,
+        "item-a",
+        "cozy",
+        None,
+        Some("ley-1"),
+        state_flags::HOVER,
+        "first-renamed",
+    );
+    let _r9 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 8);
+
+    // Mid-frame a11y mutation invalidates fingerprint without begin_frame()
+    tree.cache_a11y_meta(
+        "root/btn",
+        A11yMeta {
+            role: Some("button".to_owned()),
+            label: Some("Edit".to_owned()),
+            checked: None,
+            disabled: None,
+        },
+    );
+    let r10 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 9);
+    assert_eq!(
+        r10.resolved.get(&20).unwrap().taffy.padding,
+        Some([None, Some(LengthValue::Px(24.0)), None, None])
+    );
+
+    // Gutter reservation invalidates fingerprint
+    tree.reserve_overlay_gutter(
+        "btn",
+        0,
+        Edges {
+            top: 0.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 0.0,
+        },
+    );
+    let r11 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 10);
+    assert_eq!(r11.resolved.get(&20).unwrap().gutter_reserve.right, 14.0);
+
+    // Clearing gutters invalidates fingerprint
+    tree.clear_overlay_gutters();
+    let r12 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 11);
+    assert_eq!(r12.resolved.get(&20).unwrap().gutter_reserve.right, 0.0);
+
+    // Stylesheet disable / re-enable invalidates fingerprint
+    tree.set_stylesheet_enabled("fp-test", false);
+    let r13 = tree.evaluate_top_down_before_compute();
+    assert_eq!(r13.evaluated_nodes, 0);
+    tree.set_stylesheet_enabled("fp-test", true);
+    let r14 = tree.evaluate_top_down_before_compute();
+    assert_eq!(tree.eval_count(), 12);
+    assert_eq!(r14.evaluated_nodes, 6);
+}
+
+#[test]
+fn scope_tree_evaluate_in_place_matches_report_bit_for_bit_across_frames() {
+    use sunrise_css::state_flags;
+
+    let css = r#"
+        #shell > .card { margin: 4px; }
+        .card.active:hover { padding: 6px; }
+        view(hidden-panel) { display: none; }
+        [data-kind="badge"] { width: 32px; }
+    "#;
+    let mut sheet = compile_stylesheet(css);
+    sheet.id = "parity".to_owned();
+    sheet.layer_order = LayerOrder::User;
+
+    let mut report_tree = ScopeTree::new();
+    let mut in_place_tree = ScopeTree::new();
+    report_tree.upsert_stylesheet(sheet.clone());
+    in_place_tree.upsert_stylesheet(sheet);
+
+    let sync = |tree: &mut ScopeTree, hovered: bool, hide_panel: bool| {
+        tree.begin_frame();
+        tree.on_scope_push("shell");
+
+        tree.on_taffy_node_sync(10, &[], TaffyGeometrySnapshot::with_bounds(0.0, 0.0, 100.0, 40.0));
+        tree.set_node_metadata(
+            10,
+            None,
+            None,
+            vec!["card".to_owned(), "active".to_owned()],
+            vec![("kind".to_owned(), "badge".to_owned())],
+            if hovered { state_flags::HOVER } else { state_flags::NONE },
+        );
+
+        tree.on_taffy_node_sync(20, &[], TaffyGeometrySnapshot::with_bounds(100.0, 0.0, 200.0, 400.0));
+        tree.set_node_metadata(
+            20,
+            if hide_panel { Some("hidden-panel".to_owned()) } else { None },
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+
+        tree.on_taffy_node_sync(1, &[10, 20], TaffyGeometrySnapshot::with_bounds(0.0, 0.0, 800.0, 600.0));
+        tree.on_scope_drop();
+    };
+
+    let frames = [
+        (false, true),
+        (false, true), // unchanged
+        (true, true),  // hovered
+        (true, true),  // unchanged
+        (true, false), // panel unhidden
+        (true, false), // unchanged
+    ];
+
+    for (hovered, hide_panel) in frames {
+        sync(&mut report_tree, hovered, hide_panel);
+        sync(&mut in_place_tree, hovered, hide_panel);
+
+        let _ = report_tree.evaluate_top_down_before_compute();
+        in_place_tree.evaluate_top_down_in_place();
+
+        assert_eq!(report_tree.eval_count(), in_place_tree.eval_count());
+        for node_id in [1u64, 10, 20] {
+            assert_eq!(
+                report_tree.last_resolved_patch(node_id),
+                in_place_tree.last_resolved_patch(node_id),
+                "patch mismatch for node {node_id}"
+            );
+            let n_rep = report_tree.node(node_id).unwrap();
+            let n_inp = in_place_tree.node(node_id).unwrap();
+            assert_eq!(n_rep.hitbox_suppressed, n_inp.hitbox_suppressed);
+            assert_eq!(n_rep.geometry.display_byte, n_inp.geometry.display_byte);
+            assert_eq!(n_rep.geometry.bounds, n_inp.geometry.bounds);
+        }
+    }
+    assert_eq!(in_place_tree.eval_count(), 3);
+}
+

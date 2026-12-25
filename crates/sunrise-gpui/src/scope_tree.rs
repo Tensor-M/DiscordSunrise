@@ -240,6 +240,221 @@ pub unsafe fn read_window_element_id_stack(
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct NodeScalarSyms {
+    id_sym: Option<SymbolId>,
+    role: Option<SymbolId>,
+    label: Option<SymbolId>,
+    view_tag: Option<SymbolId>,
+    leyline_tag: Option<SymbolId>,
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    roots: Vec<u64>,
+    flat_order: Vec<u64>,
+    id_to_flat: FxHashMap<u64, u32>,
+    children_flat: Vec<u32>,
+    children_ranges: Vec<(usize, usize)>,
+    class_syms: Vec<SymbolId>,
+    class_ranges: Vec<(usize, usize)>,
+    data_syms: Vec<(SymbolId, SymbolId)>,
+    data_ranges: Vec<(usize, usize)>,
+    node_syms: Vec<NodeScalarSyms>,
+    sibling_pos: Vec<(u32, u32)>,
+    prev_siblings: Vec<Option<u32>>,
+    ancestors: SmallVec<[u32; 32]>,
+    matched_indices: SmallVec<[u32; 16]>,
+    visited: Vec<bool>,
+}
+
+impl EvalScratch {
+    fn clear(&mut self) {
+        self.roots.clear();
+        self.flat_order.clear();
+        self.id_to_flat.clear();
+        self.children_flat.clear();
+        self.children_ranges.clear();
+        self.class_syms.clear();
+        self.class_ranges.clear();
+        self.data_syms.clear();
+        self.data_ranges.clear();
+        self.node_syms.clear();
+        self.sibling_pos.clear();
+        self.prev_siblings.clear();
+        self.ancestors.clear();
+        self.matched_indices.clear();
+        self.visited.clear();
+    }
+}
+
+#[derive(Default)]
+struct SymbolCache {
+    generation: u64,
+    entries: FxHashMap<String, Option<SymbolId>>,
+}
+
+impl SymbolCache {
+    fn reset(&mut self, generation: u64) {
+        self.generation = generation;
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn lookup(&mut self, s: &str, selector_index: &SelectorIndex) -> Option<SymbolId> {
+        if let Some(&cached) = self.entries.get(s) {
+            return cached;
+        }
+        let resolved = selector_index.lookup_symbol(s);
+        if self.entries.len() < SEAM3_MAX_FRAME_NODES {
+            self.entries.insert(s.to_owned(), resolved);
+        }
+        resolved
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameFingerprint {
+    node_count: usize,
+    stylesheet_generation: u64,
+    gutter_generation: u64,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameFingerprintBuilder {
+    hash_a: u64,
+    hash_b: u64,
+}
+
+impl Default for FrameFingerprintBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameFingerprintBuilder {
+    const SEED_A: u64 = 0x243f_6a88_85a3_08d3;
+    const SEED_B: u64 = 0xcbf2_9ce4_8422_2325;
+    const MUL_A: u64 = 0x517c_c1b7_2722_0a95;
+    const MUL_B: u64 = 0x0000_0100_0000_01b3;
+
+    const TAG_SYNC: u64 = 1;
+    const TAG_SCOPE_DROP: u64 = 2;
+    const TAG_METADATA: u64 = 3;
+    const TAG_A11Y: u64 = 4;
+
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            hash_a: Self::SEED_A,
+            hash_b: Self::SEED_B,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.hash_a = Self::SEED_A;
+        self.hash_b = Self::SEED_B;
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        self.hash_a = (self.hash_a.rotate_left(5) ^ v).wrapping_mul(Self::MUL_A);
+        self.hash_b = (self.hash_b ^ v).wrapping_mul(Self::MUL_B);
+        self.hash_b ^= self.hash_b >> 29;
+    }
+
+    #[inline]
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn mix_str(&mut self, s: &str) {
+        self.mix_bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn mix_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.mix_u64(1);
+                self.mix_str(v);
+            }
+            None => self.mix_u64(0),
+        }
+    }
+
+    #[inline]
+    fn mix_opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(x) => {
+                self.mix_u64(1);
+                self.mix_u64(x);
+            }
+            None => self.mix_u64(0),
+        }
+    }
+
+    #[inline]
+    fn mix_opt_bool(&mut self, v: Option<bool>) {
+        match v {
+            None => self.mix_u64(0),
+            Some(false) => self.mix_u64(1),
+            Some(true) => self.mix_u64(2),
+        }
+    }
+
+    #[inline]
+    fn mix_a11y(&mut self, a11y: Option<&A11yMeta>) {
+        match a11y {
+            Some(meta) => {
+                self.mix_u64(1);
+                self.mix_opt_str(meta.role.as_deref());
+                self.mix_opt_str(meta.label.as_deref());
+                self.mix_opt_bool(meta.checked);
+                self.mix_opt_bool(meta.disabled);
+            }
+            None => self.mix_u64(0),
+        }
+    }
+
+    #[inline]
+    fn finish(
+        &self,
+        node_count: usize,
+        stylesheet_generation: u64,
+        gutter_generation: u64,
+    ) -> FrameFingerprint {
+        FrameFingerprint {
+            node_count,
+            stylesheet_generation,
+            gutter_generation,
+            hash_a: self.hash_a,
+            hash_b: self.hash_b,
+        }
+    }
+}
+
+enum EvalSink<'a> {
+    InPlace(&'a mut FxHashMap<u64, ResolvedNodePatch>),
+    Report {
+        prev_resolved: &'a FxHashMap<u64, ResolvedNodePatch>,
+        report: &'a mut TopDownEvalReport,
+    },
+}
+
 pub struct ScopeTree {
     scope_stack: SmallVec<[ElementScopeFrame; 32]>,
     nodes: FxHashMap<u64, ShadowLayoutNode>,
@@ -251,8 +466,15 @@ pub struct ScopeTree {
     merged_sheet: CompiledStylesheet,
     selector_index: SelectorIndex,
     last_resolved: FxHashMap<u64, ResolvedNodePatch>,
+    last_suppressed_nodes: Vec<(u64, bool, Option<u8>)>,
     frame_index: u64,
     eval_count: u64,
+    stylesheet_generation: u64,
+    gutter_generation: u64,
+    frame_fp: FrameFingerprintBuilder,
+    last_eval_fingerprint: Option<FrameFingerprint>,
+    symbol_cache: SymbolCache,
+    scratch: EvalScratch,
 }
 
 impl Default for ScopeTree {
@@ -276,8 +498,15 @@ impl ScopeTree {
             merged_sheet: empty,
             selector_index,
             last_resolved: FxHashMap::default(),
+            last_suppressed_nodes: Vec::new(),
             frame_index: 0,
             eval_count: 0,
+            stylesheet_generation: 0,
+            gutter_generation: 0,
+            frame_fp: FrameFingerprintBuilder::new(),
+            last_eval_fingerprint: None,
+            symbol_cache: SymbolCache::default(),
+            scratch: EvalScratch::default(),
         }
     }
 
@@ -286,6 +515,7 @@ impl ScopeTree {
         self.scope_stack.clear();
         self.nodes.clear();
         self.insertion_order.clear();
+        self.frame_fp.reset();
     }
 
     pub fn frame_index(&self) -> u64 {
@@ -334,6 +564,9 @@ impl ScopeTree {
             merge_stylesheets(&active, "sunrise-merged")
         };
         self.selector_index = SelectorIndex::build(&self.merged_sheet);
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
+        self.symbol_cache.reset(self.stylesheet_generation);
+        self.last_eval_fingerprint = None;
     }
 
     pub fn has_active_gutters(&self) -> bool {
@@ -400,6 +633,12 @@ impl ScopeTree {
         if let Some(top) = self.scope_stack.last_mut() {
             top.last_node = Some(node_id);
         }
+        self.frame_fp.mix_u64(FrameFingerprintBuilder::TAG_SYNC);
+        self.frame_fp.mix_u64(node_id);
+        self.frame_fp.mix_u64(children.len() as u64);
+        for &child_id in children {
+            self.frame_fp.mix_u64(child_id);
+        }
     }
 
     pub fn on_scope_drop(&mut self) -> Option<u64> {
@@ -430,6 +669,14 @@ impl ScopeTree {
                         node.state_mask |= state_flags::DISABLED;
                     }
                 }
+                self.frame_fp
+                    .mix_u64(FrameFingerprintBuilder::TAG_SCOPE_DROP);
+                self.frame_fp.mix_u64(owner_node_id);
+                self.frame_fp.mix_opt_str(node.owner_element_id.as_deref());
+                self.frame_fp.mix_opt_str(node.slot_id);
+                self.frame_fp.mix_opt_u64(node.snowflake);
+                self.frame_fp.mix_a11y(node.a11y.as_ref());
+                self.frame_fp.mix_u64(node.state_mask as u64);
             }
         }
         Some(owner_node_id)
@@ -444,6 +691,9 @@ impl ScopeTree {
     pub fn cache_a11y_meta(&mut self, global_element_id: impl Into<String>, meta: A11yMeta) {
         let key = global_element_id.into();
         self.a11y_cache.insert(key.clone(), meta.clone());
+        let mut matched_count = 0u64;
+        let mut matched_xor_ids = 0u64;
+        let mut matched_xor_masks = 0u64;
         for node in self.nodes.values_mut() {
             let matches = node.global_element_path.as_deref() == Some(key.as_str())
                 || node.owner_element_id.as_deref() == Some(key.as_str());
@@ -455,7 +705,19 @@ impl ScopeTree {
                 if meta.disabled == Some(true) {
                     node.state_mask |= state_flags::DISABLED;
                 }
+                matched_count += 1;
+                matched_xor_ids ^= node.node_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                matched_xor_masks ^=
+                    (node.node_id ^ (node.state_mask as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
             }
+        }
+        if matched_count > 0 {
+            self.frame_fp.mix_u64(FrameFingerprintBuilder::TAG_A11Y);
+            self.frame_fp.mix_str(&key);
+            self.frame_fp.mix_a11y(Some(&meta));
+            self.frame_fp.mix_u64(matched_count);
+            self.frame_fp.mix_u64(matched_xor_ids);
+            self.frame_fp.mix_u64(matched_xor_masks);
         }
     }
 
@@ -478,6 +740,21 @@ impl ScopeTree {
             node.classes = classes;
             node.data_attrs = data_attrs;
             node.state_mask |= state_mask;
+
+            self.frame_fp.mix_u64(FrameFingerprintBuilder::TAG_METADATA);
+            self.frame_fp.mix_u64(node_id);
+            self.frame_fp.mix_opt_str(node.view_tag.as_deref());
+            self.frame_fp.mix_opt_str(node.leyline_tag.as_deref());
+            self.frame_fp.mix_u64(node.classes.len() as u64);
+            for c in &node.classes {
+                self.frame_fp.mix_str(c);
+            }
+            self.frame_fp.mix_u64(node.data_attrs.len() as u64);
+            for (k, v) in &node.data_attrs {
+                self.frame_fp.mix_str(k);
+                self.frame_fp.mix_str(v);
+            }
+            self.frame_fp.mix_u64(node.state_mask as u64);
         }
     }
 
@@ -501,11 +778,15 @@ impl ScopeTree {
             self.gutter_reservations
                 .insert((slot_id.to_owned(), snowflake), edges);
         }
+        self.gutter_generation = self.gutter_generation.wrapping_add(1);
+        self.last_eval_fingerprint = None;
     }
 
     pub fn clear_overlay_gutters(&mut self) {
         self.gutter_reservations.clear();
         self.static_gutter_reservations.clear();
+        self.gutter_generation = self.gutter_generation.wrapping_add(1);
+        self.last_eval_fingerprint = None;
     }
 
     pub fn node(&self, node_id: u64) -> Option<&ShadowLayoutNode> {
@@ -528,186 +809,428 @@ impl ScopeTree {
             .collect()
     }
 
-    pub fn evaluate_top_down_before_compute(&mut self) -> TopDownEvalReport {
-        if self.nodes.is_empty() || !self.has_active_rules_or_gutters() {
-            return TopDownEvalReport::default();
-        }
-        self.eval_count = self.eval_count.saturating_add(1);
-        let roots = self.roots();
-        let mut flat_order: Vec<u64> = Vec::with_capacity(self.nodes.len());
-        let mut id_to_flat: FxHashMap<u64, u32> =
-            FxHashMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
+    #[inline]
+    fn current_frame_fingerprint(&self) -> FrameFingerprint {
+        self.frame_fp.finish(
+            self.nodes.len(),
+            self.stylesheet_generation,
+            self.gutter_generation,
+        )
+    }
 
-        fn collect_preorder(
-            node_id: u64,
-            nodes: &FxHashMap<u64, ShadowLayoutNode>,
-            flat_order: &mut Vec<u64>,
-            id_to_flat: &mut FxHashMap<u64, u32>,
-        ) {
-            if id_to_flat.contains_key(&node_id) {
-                return;
-            }
-            let idx = flat_order.len() as u32;
-            id_to_flat.insert(node_id, idx);
-            flat_order.push(node_id);
-            if let Some(node) = nodes.get(&node_id) {
-                for &child in &node.children {
-                    collect_preorder(child, nodes, flat_order, id_to_flat);
-                }
-            }
-        }
-
-        for root in &roots {
-            collect_preorder(*root, &self.nodes, &mut flat_order, &mut id_to_flat);
-        }
-        for &node_id in &self.insertion_order {
-            collect_preorder(node_id, &self.nodes, &mut flat_order, &mut id_to_flat);
-        }
-
-        let mut children_flat: Vec<Vec<u32>> = Vec::with_capacity(flat_order.len());
-        let mut class_syms: Vec<Vec<SymbolId>> = Vec::with_capacity(flat_order.len());
-        let mut data_syms: Vec<Vec<(SymbolId, SymbolId)>> = Vec::with_capacity(flat_order.len());
-        let mut sibling_pos: Vec<(u32, u32)> = vec![(1, 1); flat_order.len()];
-        let mut prev_siblings: Vec<Option<u32>> = vec![None; flat_order.len()];
-
-        for (flat_idx, &node_id) in flat_order.iter().enumerate() {
-            let node = &self.nodes[&node_id];
-            let mapped_children: Vec<u32> = node
-                .children
-                .iter()
-                .filter_map(|c| id_to_flat.get(c).copied())
-                .collect();
-            let count = mapped_children.len() as u32;
-            for (pos, &child_flat) in mapped_children.iter().enumerate() {
-                sibling_pos[child_flat as usize] = ((pos as u32) + 1, count);
-                if pos > 0 {
-                    prev_siblings[child_flat as usize] = Some(mapped_children[pos - 1]);
-                }
-            }
-            children_flat.push(mapped_children);
-
-            let c_syms: Vec<SymbolId> = node
-                .classes
-                .iter()
-                .filter_map(|c| self.selector_index.lookup_symbol(c))
-                .collect();
-            class_syms.push(c_syms);
-
-            let d_syms: Vec<(SymbolId, SymbolId)> = node
-                .data_attrs
-                .iter()
-                .filter_map(|(k, v)| {
-                    Some((
-                        self.selector_index.lookup_symbol(k)?,
-                        self.selector_index.lookup_symbol(v)?,
-                    ))
-                })
-                .collect();
-            data_syms.push(d_syms);
-
-            if node.parent.is_none() {
-                sibling_pos[flat_idx] = (1, 1);
-            }
-        }
-
-        let match_nodes: Vec<MatchNode<'_>> = flat_order
-            .iter()
-            .enumerate()
-            .map(|(flat_idx, &node_id)| {
-                let node = &self.nodes[&node_id];
-                let id_str = node.owner_element_id.as_deref().unwrap_or("");
-                let id_sym = if id_str.is_empty() {
-                    None
-                } else {
-                    self.selector_index.lookup_symbol(id_str)
-                };
-                let role = node
-                    .a11y
-                    .as_ref()
-                    .and_then(|a| a.role.as_deref())
-                    .and_then(|r| self.selector_index.lookup_symbol(r));
-                let label = node
-                    .a11y
-                    .as_ref()
-                    .and_then(|a| a.label.as_deref())
-                    .and_then(|l| self.selector_index.lookup_symbol(l));
-                let view_tag = node
-                    .view_tag
-                    .as_deref()
-                    .and_then(|v| self.selector_index.lookup_symbol(v));
-                let leyline_tag = node
-                    .leyline_tag
-                    .as_deref()
-                    .and_then(|l| self.selector_index.lookup_symbol(l));
-
-                MatchNode {
-                    id_sym,
-                    id_str,
-                    classes: &class_syms[flat_idx],
-                    role,
-                    label,
-                    view_tag,
-                    leyline_tag,
-                    data_attrs: &data_syms[flat_idx],
-                    state_flags: node.state_mask,
-                    sibling_index: sibling_pos[flat_idx].0,
-                    sibling_count: sibling_pos[flat_idx].1,
-                    children: &children_flat[flat_idx],
-                }
-            })
-            .collect();
-
-        let mut report = TopDownEvalReport::default();
-        let mut ancestors: SmallVec<[u32; 32]> = SmallVec::new();
-        let mut matched_indices: SmallVec<[u32; 16]> = SmallVec::new();
-        let mut visited = vec![false; flat_order.len()];
-
-        for root_node_id in &roots {
-            if let Some(&root_flat) = id_to_flat.get(root_node_id) {
-                self.walk_eval_subtree(
-                    root_flat,
-                    &flat_order,
-                    &match_nodes,
-                    &prev_siblings,
-                    &mut ancestors,
-                    &mut matched_indices,
-                    &mut visited,
-                    &mut report,
-                );
-            }
-        }
-        for flat_idx in 0..flat_order.len() {
-            if !visited[flat_idx] {
-                self.walk_eval_subtree(
-                    flat_idx as u32,
-                    &flat_order,
-                    &match_nodes,
-                    &prev_siblings,
-                    &mut ancestors,
-                    &mut matched_indices,
-                    &mut visited,
-                    &mut report,
-                );
-            }
-        }
-
-        for (&node_id, resolved) in &report.resolved {
+    fn clear_previous_suppressed_on_nodes(&mut self) {
+        for &(node_id, _, _) in &self.last_suppressed_nodes {
             if let Some(node) = self.nodes.get_mut(&node_id) {
-                node.hitbox_suppressed = resolved.suppress_hitbox;
-                if let Some(disp) = resolved.display_none_byte {
+                node.hitbox_suppressed = false;
+            }
+        }
+        self.last_suppressed_nodes.clear();
+    }
+
+    fn rebuild_and_apply_suppressed_to_nodes(&mut self) {
+        self.clear_previous_suppressed_on_nodes();
+        for (&node_id, resolved) in &self.last_resolved {
+            if resolved.suppress_hitbox || resolved.display_none_byte.is_some() {
+                self.last_suppressed_nodes.push((
+                    node_id,
+                    resolved.suppress_hitbox,
+                    resolved.display_none_byte,
+                ));
+                if let Some(node) = self.nodes.get_mut(&node_id) {
+                    node.hitbox_suppressed = resolved.suppress_hitbox;
+                    if let Some(disp) = resolved.display_none_byte {
+                        node.geometry.display_byte = disp;
+                        node.geometry.bounds = ClipRectF::new(0.0, 0.0, 0.0, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reapply_last_resolved_to_nodes(&mut self) {
+        for &(node_id, suppress_hitbox, display_none_byte) in &self.last_suppressed_nodes {
+            if let Some(node) = self.nodes.get_mut(&node_id) {
+                node.hitbox_suppressed = suppress_hitbox;
+                if let Some(disp) = display_none_byte {
                     node.geometry.display_byte = disp;
                     node.geometry.bounds = ClipRectF::new(0.0, 0.0, 0.0, 0.0);
                 }
             }
         }
+    }
+
+    fn collect_preorder(
+        node_id: u64,
+        nodes: &FxHashMap<u64, ShadowLayoutNode>,
+        flat_order: &mut Vec<u64>,
+        id_to_flat: &mut FxHashMap<u64, u32>,
+    ) {
+        if id_to_flat.contains_key(&node_id) {
+            return;
+        }
+        let idx = flat_order.len() as u32;
+        id_to_flat.insert(node_id, idx);
+        flat_order.push(node_id);
+        if let Some(node) = nodes.get(&node_id) {
+            for &child in &node.children {
+                Self::collect_preorder(child, nodes, flat_order, id_to_flat);
+            }
+        }
+    }
+
+    fn prepare_eval_scratch(&mut self) {
+        let Self {
+            nodes,
+            insertion_order,
+            selector_index,
+            symbol_cache,
+            scratch,
+            ..
+        } = self;
+
+        scratch.clear();
+        for &id in insertion_order.iter() {
+            if nodes.get(&id).map(|n| n.parent.is_none()).unwrap_or(false) {
+                scratch.roots.push(id);
+            }
+        }
+
+        let node_count = nodes.len();
+        if scratch.flat_order.capacity() < node_count {
+            scratch
+                .flat_order
+                .reserve(node_count - scratch.flat_order.len());
+        }
+        if scratch.id_to_flat.capacity() < node_count {
+            scratch
+                .id_to_flat
+                .reserve(node_count - scratch.id_to_flat.len());
+        }
+
+        for &root in &scratch.roots {
+            Self::collect_preorder(root, nodes, &mut scratch.flat_order, &mut scratch.id_to_flat);
+        }
+        for &node_id in insertion_order.iter() {
+            Self::collect_preorder(
+                node_id,
+                nodes,
+                &mut scratch.flat_order,
+                &mut scratch.id_to_flat,
+            );
+        }
+
+        let flat_len = scratch.flat_order.len();
+        scratch.sibling_pos.resize(flat_len, (1, 1));
+        scratch.prev_siblings.resize(flat_len, None);
+        scratch.visited.resize(flat_len, false);
+
+        let has_rules = selector_index.rule_count() > 0;
+
+        for (flat_idx, &node_id) in scratch.flat_order.iter().enumerate() {
+            let node = &nodes[&node_id];
+
+            let child_start = scratch.children_flat.len();
+            for c in &node.children {
+                if let Some(&child_flat) = scratch.id_to_flat.get(c) {
+                    scratch.children_flat.push(child_flat);
+                }
+            }
+            let child_end = scratch.children_flat.len();
+            let count = (child_end - child_start) as u32;
+            for pos in 0..(child_end - child_start) {
+                let child_flat = scratch.children_flat[child_start + pos];
+                scratch.sibling_pos[child_flat as usize] = ((pos as u32) + 1, count);
+                if pos > 0 {
+                    scratch.prev_siblings[child_flat as usize] =
+                        Some(scratch.children_flat[child_start + pos - 1]);
+                }
+            }
+            scratch.children_ranges.push((child_start, child_end));
+
+            let class_start = scratch.class_syms.len();
+            if has_rules {
+                for c in &node.classes {
+                    if let Some(sym) = symbol_cache.lookup(c, selector_index) {
+                        scratch.class_syms.push(sym);
+                    }
+                }
+            }
+            let class_end = scratch.class_syms.len();
+            scratch.class_ranges.push((class_start, class_end));
+
+            let data_start = scratch.data_syms.len();
+            if has_rules {
+                for (k, v) in &node.data_attrs {
+                    if let (Some(ks), Some(vs)) = (
+                        symbol_cache.lookup(k, selector_index),
+                        symbol_cache.lookup(v, selector_index),
+                    ) {
+                        scratch.data_syms.push((ks, vs));
+                    }
+                }
+            }
+            let data_end = scratch.data_syms.len();
+            scratch.data_ranges.push((data_start, data_end));
+
+            let scalar_syms = if has_rules {
+                let id_str = node.owner_element_id.as_deref().unwrap_or("");
+                let id_sym = if id_str.is_empty() {
+                    None
+                } else {
+                    symbol_cache.lookup(id_str, selector_index)
+                };
+                let role = node
+                    .a11y
+                    .as_ref()
+                    .and_then(|a| a.role.as_deref())
+                    .and_then(|r| symbol_cache.lookup(r, selector_index));
+                let label = node
+                    .a11y
+                    .as_ref()
+                    .and_then(|a| a.label.as_deref())
+                    .and_then(|l| symbol_cache.lookup(l, selector_index));
+                let view_tag = node
+                    .view_tag
+                    .as_deref()
+                    .and_then(|v| symbol_cache.lookup(v, selector_index));
+                let leyline_tag = node
+                    .leyline_tag
+                    .as_deref()
+                    .and_then(|l| symbol_cache.lookup(l, selector_index));
+                NodeScalarSyms {
+                    id_sym,
+                    role,
+                    label,
+                    view_tag,
+                    leyline_tag,
+                }
+            } else {
+                NodeScalarSyms::default()
+            };
+            scratch.node_syms.push(scalar_syms);
+
+            if node.parent.is_none() {
+                scratch.sibling_pos[flat_idx] = (1, 1);
+            }
+        }
+    }
+
+    pub fn evaluate_top_down_in_place(&mut self) {
+        if self.nodes.is_empty() || !self.has_active_rules_or_gutters() {
+            return;
+        }
+        let fp = self.current_frame_fingerprint();
+        if self.last_eval_fingerprint == Some(fp) {
+            self.reapply_last_resolved_to_nodes();
+            return;
+        }
+
+        self.eval_count = self.eval_count.saturating_add(1);
+        self.prepare_eval_scratch();
+        self.last_resolved.clear();
+
+        let Self {
+            nodes,
+            gutter_reservations,
+            static_gutter_reservations,
+            selector_index,
+            last_resolved,
+            scratch,
+            ..
+        } = self;
+
+        let match_nodes: Vec<MatchNode<'_>> = scratch
+            .flat_order
+            .iter()
+            .enumerate()
+            .map(|(flat_idx, &node_id)| {
+                let node = &nodes[&node_id];
+                let syms = scratch.node_syms[flat_idx];
+                let (c_start, c_end) = scratch.class_ranges[flat_idx];
+                let (d_start, d_end) = scratch.data_ranges[flat_idx];
+                let (ch_start, ch_end) = scratch.children_ranges[flat_idx];
+                MatchNode {
+                    id_sym: syms.id_sym,
+                    id_str: node.owner_element_id.as_deref().unwrap_or(""),
+                    classes: &scratch.class_syms[c_start..c_end],
+                    role: syms.role,
+                    label: syms.label,
+                    view_tag: syms.view_tag,
+                    leyline_tag: syms.leyline_tag,
+                    data_attrs: &scratch.data_syms[d_start..d_end],
+                    state_flags: node.state_mask,
+                    sibling_index: scratch.sibling_pos[flat_idx].0,
+                    sibling_count: scratch.sibling_pos[flat_idx].1,
+                    children: &scratch.children_flat[ch_start..ch_end],
+                }
+            })
+            .collect();
+
+        let mut sink = EvalSink::InPlace(last_resolved);
+        for &root_node_id in &scratch.roots {
+            if let Some(&root_flat) = scratch.id_to_flat.get(&root_node_id) {
+                Self::walk_eval_subtree(
+                    nodes,
+                    selector_index,
+                    gutter_reservations,
+                    static_gutter_reservations,
+                    root_flat,
+                    &scratch.flat_order,
+                    &match_nodes,
+                    &scratch.prev_siblings,
+                    &mut scratch.ancestors,
+                    &mut scratch.matched_indices,
+                    &mut scratch.visited,
+                    &mut sink,
+                );
+            }
+        }
+        for flat_idx in 0..scratch.flat_order.len() {
+            if !scratch.visited[flat_idx] {
+                Self::walk_eval_subtree(
+                    nodes,
+                    selector_index,
+                    gutter_reservations,
+                    static_gutter_reservations,
+                    flat_idx as u32,
+                    &scratch.flat_order,
+                    &match_nodes,
+                    &scratch.prev_siblings,
+                    &mut scratch.ancestors,
+                    &mut scratch.matched_indices,
+                    &mut scratch.visited,
+                    &mut sink,
+                );
+            }
+        }
+
+        self.rebuild_and_apply_suppressed_to_nodes();
+        self.last_eval_fingerprint = Some(fp);
+    }
+
+    pub fn evaluate_top_down_before_compute(&mut self) -> TopDownEvalReport {
+        if self.nodes.is_empty() || !self.has_active_rules_or_gutters() {
+            return TopDownEvalReport::default();
+        }
+        let fp = self.current_frame_fingerprint();
+        if self.last_eval_fingerprint == Some(fp) {
+            self.reapply_last_resolved_to_nodes();
+            let suppressed_hitboxes = self
+                .last_suppressed_nodes
+                .iter()
+                .filter_map(|&(id, suppress, _)| suppress.then_some(id))
+                .collect();
+            return TopDownEvalReport {
+                evaluated_nodes: 0,
+                matched_nodes: self.last_resolved.len(),
+                suppressed_hitboxes,
+                dirty_nodes: Vec::new(),
+                resolved: self.last_resolved.clone(),
+            };
+        }
+
+        self.eval_count = self.eval_count.saturating_add(1);
+        self.prepare_eval_scratch();
+
+        let mut report = TopDownEvalReport {
+            resolved: FxHashMap::with_capacity_and_hasher(
+                self.last_resolved.len(),
+                Default::default(),
+            ),
+            ..TopDownEvalReport::default()
+        };
+        {
+            let Self {
+                nodes,
+                gutter_reservations,
+                static_gutter_reservations,
+                selector_index,
+                last_resolved,
+                scratch,
+                ..
+            } = self;
+
+            let match_nodes: Vec<MatchNode<'_>> = scratch
+                .flat_order
+                .iter()
+                .enumerate()
+                .map(|(flat_idx, &node_id)| {
+                    let node = &nodes[&node_id];
+                    let syms = scratch.node_syms[flat_idx];
+                    let (c_start, c_end) = scratch.class_ranges[flat_idx];
+                    let (d_start, d_end) = scratch.data_ranges[flat_idx];
+                    let (ch_start, ch_end) = scratch.children_ranges[flat_idx];
+                    MatchNode {
+                        id_sym: syms.id_sym,
+                        id_str: node.owner_element_id.as_deref().unwrap_or(""),
+                        classes: &scratch.class_syms[c_start..c_end],
+                        role: syms.role,
+                        label: syms.label,
+                        view_tag: syms.view_tag,
+                        leyline_tag: syms.leyline_tag,
+                        data_attrs: &scratch.data_syms[d_start..d_end],
+                        state_flags: node.state_mask,
+                        sibling_index: scratch.sibling_pos[flat_idx].0,
+                        sibling_count: scratch.sibling_pos[flat_idx].1,
+                        children: &scratch.children_flat[ch_start..ch_end],
+                    }
+                })
+                .collect();
+
+            let mut sink = EvalSink::Report {
+                prev_resolved: last_resolved,
+                report: &mut report,
+            };
+            for &root_node_id in &scratch.roots {
+                if let Some(&root_flat) = scratch.id_to_flat.get(&root_node_id) {
+                    Self::walk_eval_subtree(
+                        nodes,
+                        selector_index,
+                        gutter_reservations,
+                        static_gutter_reservations,
+                        root_flat,
+                        &scratch.flat_order,
+                        &match_nodes,
+                        &scratch.prev_siblings,
+                        &mut scratch.ancestors,
+                        &mut scratch.matched_indices,
+                        &mut scratch.visited,
+                        &mut sink,
+                    );
+                }
+            }
+            for flat_idx in 0..scratch.flat_order.len() {
+                if !scratch.visited[flat_idx] {
+                    Self::walk_eval_subtree(
+                        nodes,
+                        selector_index,
+                        gutter_reservations,
+                        static_gutter_reservations,
+                        flat_idx as u32,
+                        &scratch.flat_order,
+                        &match_nodes,
+                        &scratch.prev_siblings,
+                        &mut scratch.ancestors,
+                        &mut scratch.matched_indices,
+                        &mut scratch.visited,
+                        &mut sink,
+                    );
+                }
+            }
+        }
 
         self.last_resolved = report.resolved.clone();
+        self.rebuild_and_apply_suppressed_to_nodes();
+        self.last_eval_fingerprint = Some(fp);
         report
     }
 
     #[allow(clippy::too_many_arguments)]
     fn walk_eval_subtree(
-        &self,
+        nodes: &FxHashMap<u64, ShadowLayoutNode>,
+        selector_index: &SelectorIndex,
+        gutter_reservations: &FxHashMap<(String, u64), Edges>,
+        static_gutter_reservations: &FxHashMap<String, Edges>,
         flat_idx: u32,
         flat_order: &[u64],
         match_nodes: &[MatchNode<'_>],
@@ -715,18 +1238,20 @@ impl ScopeTree {
         ancestors: &mut SmallVec<[u32; 32]>,
         matched_indices: &mut SmallVec<[u32; 16]>,
         visited: &mut [bool],
-        report: &mut TopDownEvalReport,
+        sink: &mut EvalSink<'_>,
     ) {
         if visited[flat_idx as usize] {
             return;
         }
         visited[flat_idx as usize] = true;
-        report.evaluated_nodes += 1;
+        if let EvalSink::Report { report, .. } = sink {
+            report.evaluated_nodes += 1;
+        }
 
         let node_id = flat_order[flat_idx as usize];
-        let node = &self.nodes[&node_id];
+        let node = &nodes[&node_id];
 
-        self.selector_index.match_node_in_tree(
+        selector_index.match_node_in_tree(
             match_nodes,
             ancestors,
             prev_siblings[flat_idx as usize],
@@ -734,8 +1259,9 @@ impl ScopeTree {
             matched_indices,
         );
 
-        let (mut taffy, visual, effect) = self.selector_index.resolve_cascade(matched_indices);
-        let gutter = self.lookup_gutter_for_node(node);
+        let (mut taffy, visual, effect) = selector_index.resolve_cascade(matched_indices);
+        let gutter =
+            Self::lookup_gutter_for_node_maps(gutter_reservations, static_gutter_reservations, node);
         apply_gutter_to_taffy(&mut taffy, gutter);
 
         let suppress_hitbox = taffy.display == Some(DisplayValue::None);
@@ -751,7 +1277,6 @@ impl ScopeTree {
             || !effect.is_empty();
 
         if has_any {
-            report.matched_nodes += 1;
             let patch = ResolvedNodePatch {
                 node_id,
                 matched_rule_count: matched_indices.len(),
@@ -762,30 +1287,49 @@ impl ScopeTree {
                 suppress_hitbox,
                 display_none_byte,
             };
-            if suppress_hitbox {
-                report.suppressed_hitboxes.push(node_id);
+            match sink {
+                EvalSink::InPlace(target) => {
+                    target.insert(node_id, patch);
+                }
+                EvalSink::Report {
+                    prev_resolved,
+                    report,
+                } => {
+                    report.matched_nodes += 1;
+                    if suppress_hitbox {
+                        report.suppressed_hitboxes.push(node_id);
+                    }
+                    let changed = prev_resolved
+                        .get(&node_id)
+                        .map(|prev| prev.taffy != patch.taffy)
+                        .unwrap_or(!patch.taffy.is_empty());
+                    if changed {
+                        report.dirty_nodes.push(node_id);
+                    }
+                    report.resolved.insert(node_id, patch);
+                }
             }
-            let changed = self
-                .last_resolved
+        } else if let EvalSink::Report {
+            prev_resolved,
+            report,
+        } = sink
+        {
+            if prev_resolved
                 .get(&node_id)
-                .map(|prev| prev.taffy != patch.taffy)
-                .unwrap_or(!patch.taffy.is_empty());
-            if changed {
+                .map(|prev| !prev.taffy.is_empty())
+                .unwrap_or(false)
+            {
                 report.dirty_nodes.push(node_id);
             }
-            report.resolved.insert(node_id, patch);
-        } else if self
-            .last_resolved
-            .get(&node_id)
-            .map(|prev| !prev.taffy.is_empty())
-            .unwrap_or(false)
-        {
-            report.dirty_nodes.push(node_id);
         }
 
         ancestors.push(flat_idx);
         for &child_flat in match_nodes[flat_idx as usize].children {
-            self.walk_eval_subtree(
+            Self::walk_eval_subtree(
+                nodes,
+                selector_index,
+                gutter_reservations,
+                static_gutter_reservations,
                 child_flat,
                 flat_order,
                 match_nodes,
@@ -793,25 +1337,29 @@ impl ScopeTree {
                 ancestors,
                 matched_indices,
                 visited,
-                report,
+                sink,
             );
         }
         ancestors.pop();
     }
 
-    fn lookup_gutter_for_node(&self, node: &ShadowLayoutNode) -> Edges {
+    fn lookup_gutter_for_node_maps(
+        gutter_reservations: &FxHashMap<(String, u64), Edges>,
+        static_gutter_reservations: &FxHashMap<String, Edges>,
+        node: &ShadowLayoutNode,
+    ) -> Edges {
         if let (Some(slot), Some(sf)) = (node.slot_id, node.snowflake) {
-            if let Some(&edges) = self.gutter_reservations.get(&(slot.to_owned(), sf)) {
+            if let Some(&edges) = gutter_reservations.get(&(slot.to_owned(), sf)) {
                 return edges;
             }
         }
         if let Some(slot) = node.slot_id {
-            if let Some(&edges) = self.static_gutter_reservations.get(slot) {
+            if let Some(&edges) = static_gutter_reservations.get(slot) {
                 return edges;
             }
         }
         if let Some(id) = node.owner_element_id.as_deref() {
-            if let Some(&edges) = self.static_gutter_reservations.get(id) {
+            if let Some(&edges) = static_gutter_reservations.get(id) {
                 return edges;
             }
         }
@@ -1076,7 +1624,7 @@ pub unsafe extern "C" fn sunrise_taffy_compute_child_layout_detour(
                     if let Some(mut guard) = tree.try_write() {
                         if !guard.nodes().is_empty() && guard.has_active_rules_or_gutters() {
                             SEAM3_EVAL_COUNT.fetch_add(1, Ordering::Relaxed);
-                            let _ = guard.evaluate_top_down_before_compute();
+                            guard.evaluate_top_down_in_place();
                         }
                     }
                 }
