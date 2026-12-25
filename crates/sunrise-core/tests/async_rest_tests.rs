@@ -7,8 +7,6 @@ use sunrise_abi::{
 use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_data::{DataError, RestTransport};
-use sunrise_gpui::slash_commands::TypedCommand;
-use sunrise_runtime::PermissionBroker;
 
 struct SlowMockTransport {
     delay: Duration,
@@ -45,51 +43,6 @@ fn manifest(id: &str, permissions: PluginPermission) -> PluginManifest {
         permissions,
         subscribed_events: Vec::new(),
     }
-}
-
-fn build_wasm_rest_component() -> Vec<u8> {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let wat_path = manifest_dir.join("../sunrise-runtime/tests/command_plugin.wat");
-    let wit_path = manifest_dir.join("../../wit/sunrise-plugin.wit");
-    let mut core = wat::parse_file(&wat_path).expect("parse command_plugin.wat");
-    let mut resolve = wit_parser::Resolve::default();
-    let package = resolve.push_file(&wit_path).expect("parse wit");
-    let world = resolve
-        .select_world(&[package], Some("sunrise-plugin"))
-        .expect("select world");
-    let encoded = wit_component::metadata::encode(
-        &resolve,
-        world,
-        wit_component::StringEncoding::UTF8,
-        None,
-    )
-    .expect("encode metadata");
-    fn push_leb128(out: &mut Vec<u8>, mut value: usize) {
-        loop {
-            let mut byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if value == 0 {
-                break;
-            }
-        }
-    }
-    let name = b"component-type";
-    let mut section_body = Vec::new();
-    push_leb128(&mut section_body, name.len());
-    section_body.extend_from_slice(name);
-    section_body.extend_from_slice(&encoded);
-    core.push(0x00); // custom section id
-    push_leb128(&mut core, section_body.len());
-    core.extend_from_slice(&section_body);
-    wit_component::ComponentEncoder::default()
-        .module(&core)
-        .expect("module")
-        .encode()
-        .expect("encode component")
 }
 
 #[test]
@@ -347,76 +300,4 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
         assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for promises");
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-#[test]
-fn wasm_ui_job_with_slow_rest_does_not_stall_unrelated_click() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = SunriseSessionConfig::headless(dir.path());
-    cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(500),
-    }));
-    let session = SunriseCoreSession::new(cfg).unwrap();
-    session.install_global_ui_callbacks();
-
-    let wasm_bytes = build_wasm_rest_component();
-    let broker = PermissionBroker::from_scopes("echo", &["commands", "rest:send"]).unwrap();
-    session
-        .runtime()
-        .wasm_host()
-        .load_wasm_plugin_bytes(broker, &wasm_bytes)
-        .unwrap();
-
-    let fast_src = r#"
-        globalThis.__sunrise_register({
-            start(ctx) {
-                ctx.slots.onEvent(303, () => {
-                    ctx.storage.set("clicked", "yes");
-                });
-            }
-        });
-    "#;
-    session
-        .runtime()
-        .load_js_plugin(
-            manifest(
-                "fast-js",
-                PluginPermission::UI_SLOTS | PluginPermission::STORAGE_KV,
-            ),
-            fast_src,
-            "fast.js",
-        )
-        .unwrap();
-    sunrise_gpui::interaction::register_handler_owner(303, "fast-js");
-
-    // Channel 15 in command_plugin.wat triggers a synchronous WASM send_rest call.
-    session.queue_ui_job(UiJob::RunCommand(TypedCommand::new(
-        "/echo times:Twice".to_owned(),
-        15,
-    )));
-    std::thread::sleep(Duration::from_millis(20));
-
-    let click_queued_at = Instant::now();
-    session.queue_ui_job(UiJob::PluginClick(303));
-    loop {
-        if session
-            .bridge()
-            .kv_get("fast-js", "clicked")
-            .unwrap()
-            .as_deref()
-            == Some("yes")
-        {
-            break;
-        }
-        assert!(click_queued_at.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let click_latency = click_queued_at.elapsed();
-    eprintln!("WASM_CONCURRENT_CLICK_LATENCY_MS={}", click_latency.as_millis());
-    assert!(
-        click_latency < Duration::from_millis(50),
-        "unrelated JS click stalled behind slow WASM command: {:?}",
-        click_latency
-    );
-    assert!(session.wait_for_ui_jobs(Duration::from_secs(5)));
 }

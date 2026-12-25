@@ -2027,51 +2027,6 @@ impl SunriseCoreSession {
         &self.build_version
     }
 
-    pub(crate) fn is_wasm_ui_job(&self, job: &UiJob) -> bool {
-        let wasm = self.runtime.wasm_host();
-        if !wasm.has_any_plugin() {
-            return false;
-        }
-        match job {
-            UiJob::PluginClick(handler_id) => self
-                .resolve_handler_owner(*handler_id)
-                .is_some_and(|owner| wasm.has_plugin(&owner)),
-            UiJob::ChatbarClick {
-                button_id,
-                handler_id,
-            } => {
-                if handler_id.is_none() {
-                    return false;
-                }
-                self.bridge
-                    .gpui()
-                    .chatbar
-                    .list_buttons()
-                    .into_iter()
-                    .find(|b| b.id == *button_id)
-                    .is_some_and(|b| wasm.has_plugin(&b.plugin_id))
-            }
-            UiJob::PluginEvent(event) => {
-                let owner = if event.plugin_id.is_empty() {
-                    self.resolve_handler_owner(event.handler_id)
-                } else {
-                    Some(event.plugin_id.clone())
-                };
-                owner.is_some_and(|owner| wasm.has_plugin(&owner))
-            }
-            UiJob::RunCommand(typed) => self
-                .runtime
-                .find_command(&typed.text)
-                .is_some_and(|cmd| wasm.has_plugin(&cmd.plugin_id)),
-            UiJob::SettingsAction(
-                NativeSettingsAction::UpdatePluginSetting { plugin_id, .. }
-                | NativeSettingsAction::RunPluginAction { plugin_id, .. },
-            ) => wasm.has_plugin(plugin_id),
-            UiJob::OverlayEvents => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn run_ui_job(&self, job: &UiJob) {
         match job {
             UiJob::SettingsAction(action) => self.handle_native_settings_action(action),

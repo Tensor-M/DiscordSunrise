@@ -1218,14 +1218,6 @@ impl WasmHost {
         self.plugins.lock().keys().cloned().collect()
     }
 
-    pub fn has_plugin(&self, plugin_id: &str) -> bool {
-        self.plugins.lock().contains_key(plugin_id)
-    }
-
-    pub fn has_any_plugin(&self) -> bool {
-        !self.plugins.lock().is_empty()
-    }
-
     fn ensure_engine(&self) -> Result<&EngineBundle, RuntimeError> {
         if let Some(bundle) = self.engine.get() {
             return Ok(bundle);
