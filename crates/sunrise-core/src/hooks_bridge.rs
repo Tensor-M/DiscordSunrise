@@ -759,7 +759,9 @@ impl ActiveHooksBundle {
             let res = gpui.render_live_overlay_on_ui_thread(
                 hwnd,
                 &bounds,
-                &move |slot_id, sf| tpl_bridge.build_template_context(slot_id, sf),
+                &move |plugin_id, slot_id, sf, eval| {
+                    tpl_bridge.with_template_context(plugin_id, slot_id, sf, eval);
+                },
                 &mut |cmd| {
                     session_for_overlay.queue_drawer_command(cmd);
                 },

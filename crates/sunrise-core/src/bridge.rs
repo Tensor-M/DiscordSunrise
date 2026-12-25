@@ -43,7 +43,7 @@ use sunrise_gpui::menu_translate::hide_menu_translate;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::redraw::redraw_with_new_sizes;
-use sunrise_gpui::slots::MapTemplateContext;
+use sunrise_gpui::slots::{MapTemplateContext, TemplateEvalContext};
 use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
 use sunrise_gpui::title_bar_buttons;
 use sunrise_hooks::cached_servers::CachedRow;
@@ -51,7 +51,7 @@ use sunrise_hooks::{
     ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
 };
-use sunrise_runtime::{FastMetaStore, IpcRpcClient, parse_expr_value_json};
+use sunrise_runtime::{FastMetaLookup, FastMetaStore, IpcRpcClient, parse_expr_value_json};
 
 use crate::diagnostics::in_one_line;
 use crate::error::CoreError;
@@ -292,6 +292,32 @@ impl SunriseHostBridge {
             .unwrap_or_default()
     }
 
+    /// Evaluates `f` with a lazy, stack-allocated [`TemplateEvalContext`] backed directly by
+    /// `self.fast_meta` and `self.shadow_store`.
+    ///
+    /// Metadata and settings lookups are strictly plugin-scoped to `plugin_id` (matching
+    /// [`FastMetaStore::with_eval_env`]), holding `FastMetaStore` read locks only for the
+    /// duration of `f` with zero context map heap allocations. `ShadowStore` fields are resolved
+    /// lazily only when requested by a template expression.
+    pub fn with_template_context<R>(
+        &self,
+        plugin_id: &str,
+        slot_id: &str,
+        target_id: Snowflake,
+        f: impl FnOnce(&dyn TemplateEvalContext) -> R,
+    ) -> R {
+        self.fast_meta
+            .with_scoped_lookup(plugin_id, target_id, |lookup| {
+                let ctx = FastMetaTemplateContext {
+                    lookup,
+                    shadow_store: &self.shadow_store,
+                    slot_id,
+                    target_id,
+                };
+                f(&ctx)
+            })
+    }
+
     pub fn build_template_context(&self, slot_id: &str, target_id: Snowflake) -> MapTemplateContext {
         let mut ctx = MapTemplateContext::default();
         for entry in self.meta_json.iter() {
@@ -451,6 +477,67 @@ impl SunriseHostBridge {
 
     pub fn plugin_svg_assets(&self) -> BTreeMap<String, Vec<String>> {
         self.plugin_svg_assets.read().clone()
+    }
+}
+
+struct FastMetaTemplateContext<'a> {
+    lookup: &'a FastMetaLookup<'a>,
+    shadow_store: &'a ShadowStore,
+    slot_id: &'a str,
+    target_id: Snowflake,
+}
+
+impl TemplateEvalContext for FastMetaTemplateContext<'_> {
+    fn get_meta(&self, key: &str) -> Option<ExprValue> {
+        self.lookup.get_meta(key).cloned()
+    }
+
+    fn get_setting(&self, key: &str) -> Option<ExprValue> {
+        self.lookup.get_setting(key).cloned()
+    }
+
+    fn get_store_field(&self, key: &str) -> Option<ExprValue> {
+        match key {
+            "slot.id" => Some(ExprValue::Str(self.slot_id.to_owned())),
+            "message.deleted" => Some(ExprValue::Bool(
+                self.shadow_store.is_message_deleted(self.target_id),
+            )),
+            "message.author_id" => self
+                .shadow_store
+                .get_message(self.target_id)
+                .map(|msg| ExprValue::Int(msg.author_id as i64)),
+            "message.channel_id" => self
+                .shadow_store
+                .get_message(self.target_id)
+                .map(|msg| ExprValue::Int(msg.channel_id as i64)),
+            "message.edited" => self
+                .shadow_store
+                .get_message(self.target_id)
+                .map(|msg| ExprValue::Bool(msg.edited_timestamp.is_some())),
+            "author.bot" => {
+                let msg = self.shadow_store.get_message(self.target_id)?;
+                let author = self.shadow_store.get_user(msg.author_id)?;
+                Some(ExprValue::Bool(author.bot))
+            }
+            "author.username" => {
+                let msg = self.shadow_store.get_message(self.target_id)?;
+                let author = self.shadow_store.get_user(msg.author_id)?;
+                Some(ExprValue::Str(author.username))
+            }
+            "user.bot" => self
+                .shadow_store
+                .get_user(self.target_id)
+                .map(|user| ExprValue::Bool(user.bot)),
+            "user.username" => self
+                .shadow_store
+                .get_user(self.target_id)
+                .map(|user| ExprValue::Str(user.username)),
+            "presence.status" => self
+                .shadow_store
+                .get_presence(self.target_id)
+                .map(|presence| ExprValue::Str(presence.status)),
+            _ => None,
+        }
     }
 }
 
@@ -865,7 +952,15 @@ impl SlotCommitSink for SunriseHostBridge {
         }
         let mut entry = self.plugin_settings.entry(plugin_id.to_owned()).or_default();
         for (k, v) in defaults {
-            entry.entry(k).or_insert(v);
+            if !entry.contains_key(&k) {
+                let expr_val = json_to_expr_value(&v);
+                self.fast_meta
+                    .set_setting_value(plugin_id, &k, expr_val.clone());
+                if let Some(rt_meta) = self.runtime_meta.read().as_ref() {
+                    rt_meta.set_setting_value(plugin_id, &k, expr_val);
+                }
+                entry.insert(k, v);
+            }
         }
         drop(entry);
         self.plugin_settings_schemas.insert(plugin_id.to_owned(), defs);
@@ -1127,3 +1222,458 @@ impl PluginNotifier for SunriseHostBridge {
         guard.push(notice);
     }
 }
+
+#[cfg(test)]
+mod template_context_tests {
+    use super::*;
+    use std::time::Instant;
+    use sunrise_abi::{SLOT_MESSAGE_TIME, StyleProps, SunriseCaps, TemplateExpr};
+    use sunrise_gpui::dcomp::ClipRectF;
+    use sunrise_gpui::scope_tree::{ScopeTree, TaffyGeometrySnapshot};
+    use sunrise_gpui::slots::{BoundsTreeSnapshot, evaluate_template_expr};
+
+    fn test_bridge(name: &str) -> SunriseHostBridge {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-bridge-tpl-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        SunriseHostBridge::new(SunriseBridgeConfig::headless(dir)).expect("bridge init")
+    }
+
+    fn seed_shadow_store_entities(bridge: &SunriseHostBridge) {
+        let msg_payload = serde_json::json!({
+            "id": "1001",
+            "channel_id": "2002",
+            "author": {
+                "id": "3003",
+                "username": "alice",
+                "bot": true
+            },
+            "content": "hello",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "edited_timestamp": "2026-01-01T00:01:00Z"
+        });
+        bridge.dispatch_inbound_gateway(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: msg_payload.to_string(),
+            seq: None,
+            synthetic: false,
+        });
+
+        let deleted_msg = serde_json::json!({
+            "id": "1002",
+            "channel_id": "2002",
+            "author": {
+                "id": "3003",
+                "username": "alice",
+                "bot": true
+            },
+            "content": "bye",
+            "timestamp": "2026-01-01T00:00:00Z"
+        });
+        bridge.dispatch_inbound_gateway(&GatewayEvent {
+            name: "MESSAGE_CREATE".to_owned(),
+            domain_id: 0,
+            payload_json: deleted_msg.to_string(),
+            seq: None,
+            synthetic: false,
+        });
+        bridge.dispatch_inbound_gateway(&GatewayEvent {
+            name: "MESSAGE_DELETE".to_owned(),
+            domain_id: 0,
+            payload_json: serde_json::json!({
+                "id": "1002",
+                "channel_id": "2002"
+            })
+            .to_string(),
+            seq: None,
+            synthetic: false,
+        });
+
+        bridge.dispatch_inbound_gateway(&GatewayEvent {
+            name: "PRESENCE_UPDATE".to_owned(),
+            domain_id: 0,
+            payload_json: serde_json::json!({
+                "user": { "id": "3003" },
+                "status": "dnd",
+                "client_status": { "desktop": "dnd" }
+            })
+            .to_string(),
+            seq: None,
+            synthetic: false,
+        });
+    }
+
+    #[test]
+    fn fast_meta_template_context_matches_build_template_context_for_all_fields() {
+        let bridge = test_bridge("parity");
+        seed_shadow_store_entities(&bridge);
+
+        bridge
+            .set_meta("plugin-a", 1001, "latency_ms", "1234")
+            .expect("set_meta");
+        bridge
+            .set_meta("plugin-a", 1001, "label", r#""fast""#)
+            .expect("set_meta");
+        bridge.sync_plugin_setting("plugin-a", "show_badge", serde_json::json!(true));
+        bridge
+            .register_settings_schema(
+                "plugin-a",
+                vec![PluginSettingDef {
+                    key: "threshold".to_owned(),
+                    label: "Threshold".to_owned(),
+                    description: String::new(),
+                    option_type: SettingOptionType::Number,
+                    default_json: "500".to_owned(),
+                    choices: Vec::new(),
+                    min: None,
+                    max: None,
+                    step: None,
+                    restart_needed: false,
+                }],
+            )
+            .expect("register_settings_schema");
+
+        let exprs = vec![
+            TemplateExpr::Meta("latency_ms".to_owned()),
+            TemplateExpr::Meta("label".to_owned()),
+            TemplateExpr::Meta("missing_meta".to_owned()),
+            TemplateExpr::Setting("show_badge".to_owned()),
+            TemplateExpr::Setting("threshold".to_owned()),
+            TemplateExpr::Setting("missing_setting".to_owned()),
+            TemplateExpr::StoreField("slot.id".to_owned()),
+            TemplateExpr::StoreField("message.deleted".to_owned()),
+            TemplateExpr::StoreField("message.author_id".to_owned()),
+            TemplateExpr::StoreField("message.channel_id".to_owned()),
+            TemplateExpr::StoreField("message.edited".to_owned()),
+            TemplateExpr::StoreField("author.bot".to_owned()),
+            TemplateExpr::StoreField("author.username".to_owned()),
+            TemplateExpr::StoreField("user.bot".to_owned()),
+            TemplateExpr::StoreField("user.username".to_owned()),
+            TemplateExpr::StoreField("presence.status".to_owned()),
+            TemplateExpr::StoreField("unknown.field".to_owned()),
+        ];
+
+        for target_id in [1001u64, 1002u64, 3003u64, 9999u64] {
+            let eager = bridge.build_template_context(SLOT_MESSAGE_TIME, target_id);
+            bridge.with_template_context("plugin-a", SLOT_MESSAGE_TIME, target_id, |lazy| {
+                for expr in &exprs {
+                    assert_eq!(
+                        evaluate_template_expr(expr, lazy),
+                        evaluate_template_expr(expr, &eager),
+                        "mismatch for target {target_id}, expr {expr:?}"
+                    );
+                }
+            });
+        }
+
+        // Verify plugin-scoped isolation parity with FastMetaStore::with_eval_env.
+        bridge
+            .set_meta("plugin-b", 1001, "other_secret", r#""isolated""#)
+            .expect("set_meta plugin-b");
+        bridge.sync_plugin_setting("plugin-b", "other_setting", serde_json::json!(42));
+        bridge.with_template_context("plugin-a", SLOT_MESSAGE_TIME, 1001, |lazy| {
+            assert_eq!(lazy.get_meta("other_secret"), None);
+            assert_eq!(lazy.get_setting("other_setting"), None);
+        });
+        bridge.with_template_context("plugin-b", SLOT_MESSAGE_TIME, 1001, |lazy| {
+            assert_eq!(
+                lazy.get_meta("other_secret"),
+                Some(ExprValue::Str("isolated".to_owned()))
+            );
+            assert_eq!(lazy.get_setting("other_setting"), Some(ExprValue::Int(42)));
+        });
+    }
+
+    fn build_test_scope_tree(anchor_count: usize, base_sf: u64) -> ScopeTree {
+        let mut scope_tree = ScopeTree::new();
+        scope_tree.begin_frame();
+        for i in 0..anchor_count {
+            let sf = base_sf + i as u64;
+            let node_id = (i + 1) as u64;
+            let y = 60.0 + (i as f32) * 24.0;
+            scope_tree.on_scope_push(&format!("message-time-{sf}"));
+            scope_tree.on_taffy_node_sync(
+                node_id,
+                &[],
+                TaffyGeometrySnapshot::with_bounds(120.0, y, 50.0, 18.0),
+            );
+            scope_tree.on_scope_drop();
+            scope_tree.set_node_bounds_and_mask(
+                node_id,
+                ClipRectF::new(120.0, y, 170.0, y + 18.0),
+                ClipRectF::new(0.0, 48.0, 1280.0, 900.0),
+            );
+        }
+        scope_tree
+    }
+
+    fn latency_template(plugin_id: &str, suffix: &str) -> TemplateDef {
+        TemplateDef {
+            plugin_id: plugin_id.to_owned(),
+            slot_id: SLOT_MESSAGE_TIME.to_owned(),
+            when_expr: Some(TemplateExpr::And(
+                Box::new(TemplateExpr::Setting("enabled".to_owned())),
+                Box::new(TemplateExpr::Gt(
+                    Box::new(TemplateExpr::Meta("latency_ms".to_owned())),
+                    Box::new(TemplateExpr::Const(ExprValue::Int(0))),
+                )),
+            )),
+            badge_text: Some(TemplateExpr::Concat(vec![
+                TemplateExpr::Const(ExprValue::Str("+".to_owned())),
+                TemplateExpr::FormatDecimal {
+                    value: Box::new(TemplateExpr::Div(
+                        Box::new(TemplateExpr::Meta("latency_ms".to_owned())),
+                        Box::new(TemplateExpr::Const(ExprValue::Float(1000.0))),
+                    )),
+                    precision: 2,
+                    suffix: suffix.to_owned(),
+                },
+            ])),
+            fg_expr: Some(TemplateExpr::Const(ExprValue::Str("#23a55a".to_owned()))),
+            bg_expr: None,
+            classes: vec!["latency-pill".to_owned()],
+            style: StyleProps {
+                font_size: Some(11.0),
+                ..Default::default()
+            },
+            on_click: Some(7),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overlay_evaluation_reads_fast_meta_with_unrelated_snowflakes_and_matches_rendered_output() {
+        let bridge = test_bridge("regression");
+        bridge.gpui().slots.set_caps(SunriseCaps::OVERLAY_DCOMP);
+        bridge
+            .mount_template(latency_template("latency-plugin", "s"))
+            .expect("mount_template");
+
+        // Populate target snowflake and 500 unrelated snowflakes in meta_json + fast_meta.
+        bridge.sync_plugin_setting("latency-plugin", "enabled", serde_json::json!(true));
+        bridge
+            .set_meta("latency-plugin", 10_000, "latency_ms", "2450")
+            .expect("set target meta");
+        for sf in 50_000..50_500u64 {
+            bridge
+                .set_meta("unrelated-plugin", sf, "noise", "9999")
+                .expect("set unrelated meta");
+        }
+
+        let bounds = BoundsTreeSnapshot::new();
+        let mut scope_eager = build_test_scope_tree(1, 10_000);
+        let mut scope_lazy = build_test_scope_tree(1, 10_000);
+
+        let (eager_batches, eager_hits) = bridge.gpui().slots.build_overlay_fallback_batches(
+            &mut scope_eager,
+            &bounds,
+            &|_plugin_id, slot_id, sf, eval| {
+                let ctx = bridge.build_template_context(slot_id, sf);
+                eval(&ctx);
+            },
+        );
+        let (lazy_batches, lazy_hits) = bridge.gpui().slots.build_overlay_fallback_batches(
+            &mut scope_lazy,
+            &bounds,
+            &|plugin_id, slot_id, sf, eval| {
+                bridge.with_template_context(plugin_id, slot_id, sf, eval);
+            },
+        );
+
+        assert_eq!(lazy_batches.len(), 1);
+        assert_eq!(lazy_batches.len(), eager_batches.len());
+        for (lazy, eager) in lazy_batches.iter().zip(eager_batches.iter()) {
+            assert_eq!(lazy.slot_id, eager.slot_id);
+            assert_eq!(lazy.target_id, eager.target_id);
+            assert_eq!(lazy.anchor_bounds, eager.anchor_bounds);
+            assert_eq!(lazy.content_mask, eager.content_mask);
+            assert_eq!(lazy.root, eager.root);
+            assert_eq!(lazy.nodes, eager.nodes);
+        }
+        assert_eq!(lazy_hits.len(), eager_hits.len());
+
+        // Mutate fast_meta directly (without touching meta_json) to prove overlay evaluation
+        // reads from fast_meta and not from meta_json.
+        bridge
+            .fast_meta()
+            .set_meta_value("latency-plugin", 10_000, "latency_ms", ExprValue::Int(3750));
+        let mut scope_updated = build_test_scope_tree(1, 10_000);
+        let (updated_batches, _) = bridge.gpui().slots.build_overlay_fallback_batches(
+            &mut scope_updated,
+            &bounds,
+            &|plugin_id, slot_id, sf, eval| {
+                bridge.with_template_context(plugin_id, slot_id, sf, eval);
+            },
+        );
+        assert_eq!(updated_batches.len(), 1);
+        assert_eq!(
+            updated_batches[0].nodes[0].widget_type,
+            sunrise_abi::WidgetType::Badge("+3.75s".to_owned())
+        );
+
+        // Live setting toggle to false must hide the badge immediately on next tick.
+        bridge.sync_plugin_setting("latency-plugin", "enabled", serde_json::json!(false));
+        let mut scope_hidden = build_test_scope_tree(1, 10_000);
+        let (hidden_batches, _) = bridge.gpui().slots.build_overlay_fallback_batches(
+            &mut scope_hidden,
+            &bounds,
+            &|plugin_id, slot_id, sf, eval| {
+                bridge.with_template_context(plugin_id, slot_id, sf, eval);
+            },
+        );
+        assert!(hidden_batches.is_empty());
+    }
+
+    fn median_us(samples: &mut [u128]) -> u128 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn populate_benchmark_bridge(
+        name: &str,
+        snowflake_count: usize,
+        plugin_count: usize,
+        settings_per_plugin: usize,
+    ) -> SunriseHostBridge {
+        let bridge = test_bridge(name);
+        bridge.gpui().slots.set_caps(SunriseCaps::OVERLAY_DCOMP);
+
+        // 4 templates per slot (all bound to SLOT_MESSAGE_TIME).
+        for t in 0..4 {
+            let plugin_id = format!("plugin-{t}");
+            bridge
+                .mount_template(latency_template(&plugin_id, "s"))
+                .expect("mount_template");
+        }
+
+        // 200 plugin settings across 20 plugins.
+        for p in 0..plugin_count {
+            let plugin_id = format!("plugin-{p}");
+            bridge.sync_plugin_setting(&plugin_id, "enabled", serde_json::json!(true));
+            for s in 1..settings_per_plugin {
+                bridge.sync_plugin_setting(&plugin_id, &format!("setting_{s}"), serde_json::json!(s));
+            }
+        }
+
+        // Populate metadata entries across snowflakes (first 25 match visible anchors).
+        for i in 0..snowflake_count {
+            let sf = 100_000 + i as u64;
+            let plugin_id = format!("plugin-{}", i % plugin_count);
+            bridge
+                .set_meta(&plugin_id, sf, "latency_ms", &((i % 5000) + 100).to_string())
+                .expect("set_meta");
+        }
+        // Ensure visible anchors 100_000..100_025 have metadata for all 4 active template plugins.
+        for i in 0..25u64 {
+            let sf = 100_000 + i;
+            for t in 0..4 {
+                bridge
+                    .set_meta(&format!("plugin-{t}"), sf, "latency_ms", &((i + 1) * 100).to_string())
+                    .expect("set visible meta");
+            }
+        }
+
+        bridge
+    }
+
+    #[test]
+    fn benchmark_overlay_template_evaluation_before_vs_after_and_scaling() {
+        let bounds = BoundsTreeSnapshot::new();
+
+        // 1) Before-vs-after benchmark: 2,000 snowflakes, 200 settings (20 plugins x 10),
+        //    25 visible DegradedOverlay anchors, 4 templates per slot.
+        let bridge_2k = populate_benchmark_bridge("bench-2k", 2_000, 20, 10);
+        let mut before_samples = Vec::with_capacity(9);
+        let mut after_samples = Vec::with_capacity(9);
+
+        for _ in 0..9 {
+            let mut scope = build_test_scope_tree(25, 100_000);
+            let t0 = Instant::now();
+            let (batches, _) = bridge_2k.gpui().slots.build_overlay_fallback_batches(
+                &mut scope,
+                &bounds,
+                &|_plugin_id, slot_id, sf, eval| {
+                    let ctx = bridge_2k.build_template_context(slot_id, sf);
+                    eval(&ctx);
+                },
+            );
+            before_samples.push(t0.elapsed().as_micros());
+            assert_eq!(batches.len(), 100);
+        }
+
+        for _ in 0..9 {
+            let mut scope = build_test_scope_tree(25, 100_000);
+            let t0 = Instant::now();
+            let (batches, _) = bridge_2k.gpui().slots.build_overlay_fallback_batches(
+                &mut scope,
+                &bounds,
+                &|plugin_id, slot_id, sf, eval| {
+                    bridge_2k.with_template_context(plugin_id, slot_id, sf, eval);
+                },
+            );
+            after_samples.push(t0.elapsed().as_micros());
+            assert_eq!(batches.len(), 100);
+        }
+
+        let before_median = median_us(&mut before_samples);
+        let after_2k_median = median_us(&mut after_samples);
+
+        // 2) Scaling benchmark: M = 200 vs M = 20,000 metadata entries.
+        let bridge_200 = populate_benchmark_bridge("bench-200", 200, 20, 10);
+        let mut samples_200 = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let mut scope = build_test_scope_tree(25, 100_000);
+            let t0 = Instant::now();
+            let (batches, _) = bridge_200.gpui().slots.build_overlay_fallback_batches(
+                &mut scope,
+                &bounds,
+                &|plugin_id, slot_id, sf, eval| {
+                    bridge_200.with_template_context(plugin_id, slot_id, sf, eval);
+                },
+            );
+            samples_200.push(t0.elapsed().as_micros());
+            assert_eq!(batches.len(), 100);
+        }
+        let after_200_median = median_us(&mut samples_200);
+
+        let bridge_20k = populate_benchmark_bridge("bench-20k", 20_000, 20, 10);
+        let mut samples_20k = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let mut scope = build_test_scope_tree(25, 100_000);
+            let t0 = Instant::now();
+            let (batches, _) = bridge_20k.gpui().slots.build_overlay_fallback_batches(
+                &mut scope,
+                &bounds,
+                &|plugin_id, slot_id, sf, eval| {
+                    bridge_20k.with_template_context(plugin_id, slot_id, sf, eval);
+                },
+            );
+            samples_20k.push(t0.elapsed().as_micros());
+            assert_eq!(batches.len(), 100);
+        }
+        let after_20k_median = median_us(&mut samples_20k);
+
+        eprintln!(
+            "BENCH overlay template eval (25 anchors x 4 templates): before(2k)={before_median}us, after(200)={after_200_median}us, after(2k)={after_2k_median}us, after(20k)={after_20k_median}us"
+        );
+
+        assert!(
+            after_2k_median < before_median,
+            "expected FastMetaStore path ({after_2k_median}us) to be faster than eager scan ({before_median}us)"
+        );
+        // Constant-time scaling check: 100x more metadata (200 -> 20,000) must stay well below 10x time.
+        let scaling_ceiling = (after_200_median.max(200)) * 10;
+        assert!(
+            after_20k_median <= scaling_ceiling,
+            "expected O(1) scaling from 200 ({after_200_median}us) to 20,000 ({after_20k_median}us), ceiling {scaling_ceiling}us"
+        );
+    }
+}
+

@@ -35,7 +35,8 @@ use sunrise_gpui::seams::{
     patch_taffy_slot_node,
 };
 use sunrise_gpui::slots::{
-    BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, evaluate_template_to_node,
+    BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, TemplateEvalContext,
+    evaluate_template_to_node,
 };
 use sunrise_gpui::splicer::{
     DeferredDrawGuard, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PhoenixHostOps,
@@ -537,8 +538,9 @@ fn egui_safe_mode_drawer_renders_all_tabs_and_plugin_settings_form() {
         DrawerTab::Diagnostics,
     ] {
         sub.drawer.lock().active_tab = tab;
-        let out = sub.tick_frame(1280.0, 720.0, 1.0, 1000, 16, &bounds, &|_, _| {
-            MapTemplateContext::default()
+        let empty_ctx = MapTemplateContext::default();
+        let out = sub.tick_frame(1280.0, 720.0, 1.0, 1000, 16, &bounds, &|_, _, _, eval| {
+            eval(&empty_ctx)
         });
         assert!(out.overlay_active);
         assert!(sub.drawer.lock().open);
@@ -646,11 +648,13 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
     );
 
     let mut bounds_tree = BoundsTreeSnapshot::new();
-    let provider = |_slot: &str, _sf: u64| {
-        let mut ctx = MapTemplateContext::default();
-        ctx.meta.insert("latency_ms".to_owned(), ExprValue::Int(2450));
-        ctx
-    };
+    let mut ctx = MapTemplateContext::default();
+    ctx.meta
+        .insert("latency_ms".to_owned(), ExprValue::Int(2450));
+    let provider =
+        |_plugin: &str, _slot: &str, _sf: u64, eval: &mut dyn FnMut(&dyn TemplateEvalContext)| {
+            eval(&ctx);
+        };
 
     let (batches, hit_rects) =
         registry.build_overlay_fallback_batches(&mut scope_tree, &bounds_tree, &provider);

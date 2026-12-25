@@ -112,6 +112,10 @@ pub trait TemplateEvalContext {
     fn get_store_field(&self, key: &str) -> Option<ExprValue>;
 }
 
+/// Scoped callback that supplies a borrowed [`TemplateEvalContext`] for `(plugin_id, slot_id, target_id)`.
+pub type TemplateContextProvider<'a> =
+    dyn Fn(&str, &str, u64, &mut dyn FnMut(&dyn TemplateEvalContext)) + 'a;
+
 #[derive(Debug, Default)]
 pub struct MapTemplateContext {
     pub meta: BTreeMap<String, ExprValue>,
@@ -509,7 +513,7 @@ impl SlotRegistry {
         &self,
         scope_tree: &mut ScopeTree,
         bounds_tree: &BoundsTreeSnapshot,
-        template_ctx_provider: &dyn Fn(&str, u64) -> MapTemplateContext,
+        template_ctx_provider: &TemplateContextProvider<'_>,
     ) -> (Vec<ScissorUiBatch>, Vec<OverlayHitRect>) {
         let mut batches = Vec::new();
         let mut hit_rects = Vec::new();
@@ -580,8 +584,11 @@ impl SlotRegistry {
                 continue;
             }
             for tpl in templates.iter().filter(|t| t.slot_id == slot_id) {
-                let ctx = template_ctx_provider(&slot_id, sf);
-                if let Some(nodes) = evaluate_template_tree(tpl, &ctx, 1) {
+                let mut evaluated = None;
+                template_ctx_provider(&tpl.plugin_id, &slot_id, sf, &mut |ctx| {
+                    evaluated = evaluate_template_tree(tpl, ctx, 1);
+                });
+                if let Some(nodes) = evaluated {
                     let root_node = &nodes[0];
                     let width = tpl
                         .intrinsic_size

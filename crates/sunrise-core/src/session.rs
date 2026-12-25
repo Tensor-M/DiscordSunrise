@@ -2413,7 +2413,9 @@ impl SunriseCoreSession {
             now_ms,
             delta_ms,
             bounds_tree,
-            &move |slot_id, sf| bridge.build_template_context(slot_id, sf),
+            &move |plugin_id, slot_id, sf, eval| {
+                bridge.with_template_context(plugin_id, slot_id, sf, eval);
+            },
         );
 
         for cmd in &output.drawer_commands {
