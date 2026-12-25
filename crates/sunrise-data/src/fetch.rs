@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -204,7 +204,6 @@ fn is_public_ip(ip: IpAddr) -> bool {
             let is_unspecified_net = a == 0;
             let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
             let is_ietf_protocol = a == 192 && b == 0 && c == 0;
-            let is_benchmarking = a == 198 && (b & 0b1111_1110) == 18;
             let is_reserved_or_broadcast = a >= 240;
             !(is_unspecified_net
                 || v4.is_private()
@@ -213,22 +212,23 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || is_ietf_protocol
                 || v4.is_documentation()
-                || is_benchmarking
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || is_reserved_or_broadcast)
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
+            if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let v4 = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+                return is_public_ip(IpAddr::V4(v4));
+            }
             let is_ipv4_compatible = s[0..6] == [0, 0, 0, 0, 0, 0];
             let is_ipv4_translated = s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0;
             let is_site_local = (s[0] & 0xffc0) == 0xfec0;
             let is_discard_only = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
             let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
             let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
-            let is_nat64 = s[0] == 0x0064
-                && s[1] == 0xff9b
-                && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1);
+            let is_local_nat64 = s[..3] == [0x0064, 0xff9b, 1];
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
@@ -240,7 +240,7 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || is_discard_only
                 || is_documentation
                 || is_benchmarking
-                || is_nat64)
+                || is_local_nat64)
         }
     }
 }
@@ -618,7 +618,6 @@ mod tests {
             "224.0.0.1",
             "240.0.0.1",
             "192.0.2.1",
-            "198.18.0.1",
             "::",
             "::1",
             "fc00::1",
@@ -630,6 +629,9 @@ mod tests {
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:100.64.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::c0a8:101",
+            "64:ff9b:1::808:808",
         ] {
             assert!(!is_public_ip(ip.parse().unwrap()), "expected non-public: {ip}");
         }
@@ -640,6 +642,9 @@ mod tests {
             "100.128.0.1",
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "198.18.0.1",
+            "198.19.255.255",
         ] {
             assert!(is_public_ip(ip.parse().unwrap()), "expected public: {ip}");
         }
