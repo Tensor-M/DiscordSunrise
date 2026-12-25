@@ -2598,6 +2598,7 @@ impl SunriseCoreSession {
                     &CompileOptions {
                         id: "quick-css.user",
                         default_layer: LayerOrder::User,
+                        base_dir: Some(self.data_dir()),
                         load_fonts: false,
                         ..CompileOptions::default()
                     },

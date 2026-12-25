@@ -1387,19 +1387,18 @@ fn wallpaper_paths_confined_to_base_dir_and_block_unc() {
         );
     }
 
-    // 2. Theme stylesheets (base_dir: Some) reject UNC, device, drive, absolute, traversal,
+    // 2. Theme stylesheets (base_dir: Some) reject UNC, device, drive-relative, rooted, traversal,
     //    mixed-slash, NUL, URI-scheme, and directory paths across all 3 CSS entry points
-    let outside_abs = outside_bg.display().to_string();
     let bad_paths = [
         r"\\192.0.2.1\share\sunrise-wallpaper-marker.png",
         "//192.0.2.1/share/sunrise-wallpaper-marker.png",
         r"\\?\C:\Windows\bg.png",
         r"\\.\pipe\sunrise",
         r"\??\C:\Windows\bg.png",
-        r"C:\Windows\Web\Wallpaper\bg.png",
+        r"C:\Windows\..\bg.png",
+        r"C:\Windows\bg.png:stream",
         "C:bg.png",
         "/etc/passwd",
-        &outside_abs,
         "../outside/secret.png",
         "assets/../../outside/secret.png",
         r"..\outside\secret.png",
@@ -1519,4 +1518,23 @@ fn wallpaper_paths_confined_to_base_dir_and_block_unc() {
     assert_eq!(std::path::Path::new(&legacy_wp.url_or_path), canonical_valid);
 }
 
+#[test]
+fn themes_can_use_a_wallpaper_from_a_local_drive() {
+    let dir = TempDir::new().expect("temp dir");
+    for path in [r"C:\Users\me\Pictures\bg.gif", "C:/Users/me/Pictures/bg.gif", r"C:\Users\me/Pictures/bg.gif"] {
+        for css in [
+            format!("@wallpaper {{ url: \"{path}\"; }}"),
+            format!(":root {{ --app-bg: url(\"{path}\"); }}"),
+            format!(":root {{ background-image: url(\"{path}\"); }}"),
+        ] {
+            let compile = |base_dir| {
+                compile_stylesheet_with_options(&css, &CompileOptions { base_dir, ..CompileOptions::default() })
+            };
+            let wp = compile(Some(dir.path())).wallpaper.expect("absolute wallpaper kept");
+            assert_eq!(wp.url_or_path, r"C:\Users\me\Pictures\bg.gif");
+            assert!(wp.animated);
+            assert!(compile(None).wallpaper.is_none(), "plugins must not read local files");
+        }
+    }
+}
 

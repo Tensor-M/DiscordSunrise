@@ -670,13 +670,26 @@ fn normalize_local_wallpaper_path(path: &Path) -> Result<String, CssError> {
     Ok(raw.to_owned())
 }
 
-pub fn resolve_wallpaper_path(raw: &str, base_dir: Option<&Path>) -> Result<String, CssError> {
-    let trimmed = raw.trim();
-    let rel_path = validate_relative_wallpaper_path(trimmed)?;
+fn local_drive_path(trimmed: &str) -> Option<String> {
+    let bytes = trimmed.as_bytes();
+    (bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !trimmed[2..].contains([':', '\0'])
+        && !trimmed.split(['/', '\\']).any(|seg| seg == ".."))
+    .then(|| trimmed.replace('/', "\\"))
+}
 
+pub fn resolve_wallpaper_path(raw: &str, base_dir: Option<&Path>) -> Result<String, CssError> {
     let dir = base_dir.ok_or_else(|| {
         CssError::Io("local wallpaper path requires a theme base directory".to_owned())
     })?;
+    let trimmed = raw.trim();
+    if let Some(path) = local_drive_path(trimmed) {
+        return Ok(path);
+    }
+    let rel_path = validate_relative_wallpaper_path(trimmed)?;
 
     let canonical_base = fs::canonicalize(dir)
         .map_err(|_| CssError::Io("failed to resolve wallpaper base directory".to_owned()))?;
