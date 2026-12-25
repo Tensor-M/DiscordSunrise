@@ -61,7 +61,7 @@
     {
       "id": "message-logger",
       "name": "MessageLogger",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -85,10 +85,10 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "93437da4cae47ceb37e6dd27cff7307b5f21dbdb3b872434901ee00bda93f1f3",
+      "sha256": "42fe81290539b3fa53cfb4380af755e3543b2ec4a0876bbe2a7e9132e25d4287",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/93437da4cae47ceb.js",
+      "bundle_path_or_url": "packages/message-logger/42fe81290539b3fa.js",
       "assets": [],
       "min_sunrise_version": "0.3.0"
     },
