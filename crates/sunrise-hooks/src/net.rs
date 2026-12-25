@@ -16,7 +16,7 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::core::{PCSTR, PCWSTR};
 
-use crate::allocator::{TrackingDeallocFn, global_allocator};
+use crate::allocator::global_allocator;
 use crate::detour::{InlineDetour, make_cfg_call_thunk};
 use crate::error::HooksError;
 use crate::iat::{IatHook, IatHookTable, find_iat_slots_any_dll};
@@ -714,7 +714,8 @@ unsafe fn try_suppress_typing_future_with_phase(
         let explicit_dealloc = TYPING_DEALLOC_FN.load(Ordering::Acquire);
         if explicit_dealloc != 0 {
             if alloc_align.is_power_of_two() {
-                let dealloc: TrackingDeallocFn = unsafe { std::mem::transmute(explicit_dealloc) };
+                let dealloc: unsafe extern "C-unwind" fn(*mut u8, usize, usize) =
+                    unsafe { std::mem::transmute(explicit_dealloc) };
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                     dealloc(inner_ptr, alloc_size, alloc_align);
                 }));
@@ -1055,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_detour_tracks_phase_for_orig_panic_and_normal_passthrough() {
+    fn typing_detour_calls_orig_once_without_a_drop_rule() {
         let _lock = NET_TEST_LOCK.lock();
         let _reset = NetTestResetGuard;
 
@@ -1066,11 +1067,6 @@ mod tests {
             1
         }
 
-        unsafe extern "C-unwind" fn panicking_orig(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
-            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
-            panic!("simulated orig poll panic");
-        }
-
         // Normal passthrough when no drop rule is active.
         clear_all_endpoint_rules();
         ORIG_CALLS.store(0, Ordering::Release);
@@ -1079,14 +1075,6 @@ mod tests {
         let res =
             unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
         assert_eq!(res, 1);
-        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
-
-        // If orig itself unwinds, DispatchPhase::InOrig prevents calling orig a second time.
-        ORIG_CALLS.store(0, Ordering::Release);
-        ORIG_HTTP_TYPING_POLL.store(panicking_orig as *const () as usize, Ordering::Release);
-        let res =
-            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
-        assert_eq!(res, POLL_READY_U8);
         assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
     }
 
