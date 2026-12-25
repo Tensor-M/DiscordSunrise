@@ -28,8 +28,8 @@ use crate::animations::{
 };
 use crate::dcomp::ClipRectF;
 use crate::interaction::{
-    ControlValue, PaintLayer, control_state_version, get_measured_anchor, set_pending_value,
-    shown_bool, shown_number, shown_text,
+    ControlValue, PaintLayer, control_state_version, get_measured_anchor,
+    has_pending_values, hovered_element_id, set_pending_value, shown_bool, shown_number, shown_text,
 };
 use crate::markdown::build_markdown_nodes;
 use crate::redraw::{RedrawSurface, record_surface_view};
@@ -158,7 +158,7 @@ impl From<ModalStage> for ModalStageKey {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PageCacheKey {
     snapshot_version: u64,
     ui_state_version: u64,
@@ -166,6 +166,7 @@ struct PageCacheKey {
     grid_columns: usize,
     control_state_version: u64,
     selects_version: u64,
+    hovered_tab: Option<String>,
 }
 
 struct CachedSettingsPage {
@@ -228,6 +229,7 @@ pub fn build_settings_page_shared() -> Arc<RetainedNode> {
         grid_columns,
         control_state_version: control_ver,
         selects_version: select_ver,
+        hovered_tab: hovered_element_id().filter(|id| id.starts_with("sunrise-tab-")),
     };
 
     if !has_active_installs {
@@ -347,7 +349,9 @@ pub fn build_settings_page_shared() -> Arc<RetainedNode> {
         && !list_animating
         && !menu_animating
         && !has_open_popover
-        && !chevron_animating;
+        && !chevron_animating
+        && state.active_custom_modal.is_none()
+        && !has_pending_values();
 
     if cacheable {
         *PAGE_TREE_CACHE.lock() = Some(CachedSettingsPage {

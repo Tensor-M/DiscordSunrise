@@ -898,6 +898,10 @@ pub fn settle_pending_values(started: Instant) -> bool {
     settled
 }
 
+pub(crate) fn has_pending_values() -> bool {
+    !store().read().pending_values.is_empty()
+}
+
 pub fn forget_pending_values() {
     store().write().pending_values.clear();
     bump_control_state_version();

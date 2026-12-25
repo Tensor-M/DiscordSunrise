@@ -5,7 +5,6 @@
 //! animations and breaks switches, sliders and other controls down into plain boxes. The second
 //! step hands those boxes to Phoenix.
 
-use parking_lot::MutexGuard;
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -19,8 +18,8 @@ use super::{
     UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
-    FOCUS_TIMING, HOVER_TIMING, MotionCurve, MotionTrackEngine, PhoenixTimingSpec, SWING_TIMING,
-    SWITCH_TIMING, global_motion_engine, preset_timing, swing_angle_deg,
+    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWING_TIMING, SWITCH_TIMING,
+    global_motion_engine, preset_timing, swing_angle_deg,
 };
 use crate::assets::{quantize_svg_angle_deg, resolve_rotated_svg_asset};
 use crate::error::GpuiError;
@@ -129,7 +128,6 @@ pub fn materialize_retained_node(
         0,
         &mut borrowed_regs,
     );
-    drop(resolver.motion.take());
     flush_borrowed_interaction_batch(&borrowed_regs);
     resolver.finish();
     result
@@ -181,7 +179,6 @@ struct Resolver<'a> {
     pressed: Option<String>,
     /// The pressed one has been let go of and only still looks pressed.
     is_press_over: bool,
-    motion: Option<MutexGuard<'static, MotionTrackEngine>>,
     key_buf: String,
     registrations: Vec<NodeRegistration>,
 }
@@ -197,7 +194,6 @@ impl<'a> Resolver<'a> {
             dragged: snap.dragged,
             pressed: snap.pressed,
             is_press_over: snap.is_press_over,
-            motion: None,
             key_buf: String::new(),
             registrations: Vec::new(),
         }
@@ -213,14 +209,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn finish(mut self) {
-        drop(self.motion.take());
         flush_interaction_batch(std::mem::take(&mut self.registrations));
-    }
-
-    #[inline]
-    fn motion(&mut self) -> &mut MotionTrackEngine {
-        self.motion
-            .get_or_insert_with(|| global_motion_engine().lock())
     }
 
     #[inline]
@@ -237,10 +226,7 @@ impl<'a> Resolver<'a> {
         self.key_buf.push_str(kind);
         self.key_buf.push(':');
         self.key_buf.push_str(id);
-        let engine = self
-            .motion
-            .get_or_insert_with(|| global_motion_engine().lock());
-        engine.drive(&self.key_buf, target, timing)
+        global_motion_engine().lock().drive(&self.key_buf, target, timing)
     }
 
     #[inline]
@@ -641,13 +627,13 @@ impl<'a> Resolver<'a> {
                     } else {
                         (Cow::Borrowed(path.as_str()), None)
                     };
-                let rgba = color
-                    .as_ref()
-                    .and_then(|c| emitter.tokens.resolve_color(c))
-                    .or(override_rgba)
-                    .or(scope.text_color)
-                    .or_else(|| emitter.tokens.resolve_token("icon_default"))
-                    .unwrap_or(emitter.tokens.interactive_hover);
+                let rgba = match color {
+                    Some(color) => emitter.tokens.resolve_color(color),
+                    None => override_rgba
+                        .or(scope.text_color)
+                        .or_else(|| emitter.tokens.resolve_token("icon_default")),
+                }
+                .unwrap_or(emitter.tokens.interactive_hover);
                 if let Some(svg) = emitter.host.gpui_svg_into_any(
                     &resolved_path,
                     LengthValue::Px(*size),
@@ -946,10 +932,7 @@ impl<'a> Resolver<'a> {
         self.key_buf.clear();
         self.key_buf.push_str("swing:");
         self.key_buf.push_str(id);
-        let progress = self
-            .motion
-            .get_or_insert_with(|| global_motion_engine().lock())
-            .enter(&self.key_buf, SWING_TIMING);
+        let progress = global_motion_engine().lock().enter(&self.key_buf, SWING_TIMING);
         quantize_svg_angle_deg(swing_angle_deg(progress))
     }
 
@@ -1025,7 +1008,7 @@ impl<'a> Resolver<'a> {
         let is_over = node.hovered || meta.has_hovered;
         let is_down = !node.id.is_empty() && self.pressed.as_deref() == Some(node.id.as_str());
         if is_down && self.is_press_over {
-            self.motion().keep_rendering();
+            global_motion_engine().lock().keep_rendering();
         }
         let timing = node.style.motion.as_ref().map_or(HOVER_TIMING, preset_timing);
         Pointer {
@@ -1475,7 +1458,7 @@ impl<'a> Resolver<'a> {
             let phase = if self.reduced_motion {
                 0.5
             } else {
-                self.motion().loop_phase(1400.0)
+                global_motion_engine().lock().loop_phase(1400.0)
             };
             // Runs in from the left and out on the right.
             (phase * 1.4 - 0.4, 0.4)
@@ -1520,7 +1503,7 @@ impl<'a> Resolver<'a> {
         let phase = if self.reduced_motion {
             0.5
         } else {
-            self.motion().loop_phase(1400.0)
+            global_motion_engine().lock().loop_phase(1400.0)
         };
         let dot = (size * 0.3).max(4.0);
         let color = color.unwrap_or_else(|| mana("icon_subtle"));

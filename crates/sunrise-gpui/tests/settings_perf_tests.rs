@@ -2,20 +2,24 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
-use sunrise_abi::{ColorValue, SunriseCaps};
+use sunrise_abi::{
+    BindTarget, ClockSpec, ColorValue, ModalSpec, SunriseCaps, UiNode, WidgetType,
+};
 use sunrise_gpui::animations::global_motion_engine;
 use sunrise_gpui::dcomp::ClipRectF;
 use sunrise_gpui::interaction::{
-    ControlValue, PaintLayer, forget_pending_values, is_disabled, is_inert, layer_for_element,
-    record_measured_anchor, set_hovered_element, set_pending_value,
+    ControlValue, PaintLayer, forget_pending_values, get_local_bind_bool, is_disabled, is_inert,
+    layer_for_element, record_measured_anchor, set_hovered_element, set_pending_value,
 };
 use sunrise_gpui::native_settings::{
     NativeAuthorBadge, NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
     NativeSettingsPageSnapshot, NativeThemeRow, SunriseSettingsTab, build_settings_page,
-    build_settings_page_shared, open_marketplace_detail, open_plugin_settings_modal,
+    build_settings_page_shared, open_custom_modal, open_marketplace_detail,
+    open_plugin_settings_modal,
     record_live_settings_pane_width, reset_settings_ui_state_for_tests, set_active_settings_tab,
     set_settings_search_query, update_native_settings_snapshot,
 };
+use sunrise_gpui::prepaint::dispatch_native_hitbox_by_id;
 use sunrise_gpui::seams::{STYLE_REFINEMENT_SIZE, StyleRefinementPatcher};
 use sunrise_gpui::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, SimulatedPhoenixHostOps,
@@ -669,4 +673,174 @@ fn search_matching_case_insensitive_ascii_and_unicode() {
     let page = build_settings_page_shared();
     assert!(page.contains_id("sunrise-theme-theme-00"));
     assert!(!page.contains_id("sunrise-theme-theme-01"));
+}
+
+fn describe(node: &RetainedNode) -> String {
+    let children: Vec<String> = node.children.iter().map(describe).collect();
+    format!("{} {:?} {:?} {children:?}", node.id, node.style, node.content)
+}
+
+fn draw_settled_page() -> Vec<String> {
+    let host = SimulatedPhoenixHostOps::default();
+    let tokens = current_live_tokens();
+    let patcher = StyleRefinementPatcher::canonical();
+    let mut texts = Vec::new();
+    for _ in 0..10 {
+        host.clear_recorded_texts();
+        let page = build_settings_page_shared();
+        let (window, app) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let elem = materialize_retained_node(&host, &patcher, &tokens, &page, window, app)
+            .expect("draw the page");
+        host.release_any_element(elem);
+        global_motion_engine().lock().step_dt(0.05);
+        texts = host.recorded_texts();
+    }
+    texts
+}
+
+fn open_dialog_with(widgets: Vec<WidgetType>, bind: Option<BindTarget>) {
+    let mut body_nodes = vec![UiNode {
+        id: 1,
+        widget_type: WidgetType::Column,
+        children: (2..2 + widgets.len() as u32).collect(),
+        ..Default::default()
+    }];
+    body_nodes.extend(widgets.into_iter().zip(2..).map(|(widget_type, id)| UiNode {
+        id,
+        key: Some(format!("part-{id}")),
+        widget_type,
+        bind: bind.clone(),
+        ..Default::default()
+    }));
+    let inside = UiNode {
+        id: 50,
+        widget_type: WidgetType::Text("Inside the card".to_owned()),
+        ..Default::default()
+    };
+    if let WidgetType::Card { .. } = body_nodes[1].widget_type {
+        body_nodes[1].children.push(inside.id);
+        body_nodes.push(inside);
+    }
+    open_custom_modal(ModalSpec {
+        modal_id: "cache-dialog".to_owned(),
+        plugin_id: "cache-plugin".to_owned(),
+        title: "Dialog".to_owned(),
+        body_root: Some(1),
+        body_nodes,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn the_tab_under_the_pointer_is_underlined() {
+    let _guard = TEST_LOCK.lock();
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(make_large_snapshot());
+    set_active_settings_tab(SunriseSettingsTab::Plugins);
+    fn find<'a>(node: &'a RetainedNode, id: &str) -> Option<&'a RetainedNode> {
+        if node.id == id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let tab = |hovered: Option<&str>| {
+        set_hovered_element(hovered);
+        let page = build_settings_page_shared();
+        describe(find(&page, "sunrise-tab-themes").expect("tab"))
+    };
+    set_hovered_element(None);
+    draw_settled_page();
+    let plain = tab(None);
+    let hovered = tab(Some("sunrise-tab-themes"));
+    assert_ne!(plain, hovered, "the hovered tab gets a line");
+    assert_eq!(tab(Some("sunrise-tab-plugins")), plain, "the line goes with the pointer");
+    assert_eq!(tab(Some("sunrise-tab-themes")), hovered);
+    set_hovered_element(None);
+}
+
+#[test]
+fn controls_in_a_plugins_dialog_react() {
+    let _guard = TEST_LOCK.lock();
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot::default());
+
+    open_dialog_with(
+        vec![WidgetType::Card {
+            title: Some("More".to_owned()),
+            subtitle: None,
+            collapsible: true,
+            open: false,
+        }],
+        None,
+    );
+    let inside = |texts: &[String]| texts.iter().any(|t| t == "Inside the card");
+    assert!(!inside(&draw_settled_page()));
+    assert!(dispatch_native_hitbox_by_id("sunrise-sdk-modal-cache-dialog-part-2-header"));
+    assert!(inside(&draw_settled_page()), "a click opens the card");
+
+    let options = vec![
+        ("a".to_owned(), "First".to_owned()),
+        ("b".to_owned(), "Second".to_owned()),
+    ];
+    let selected = "a".to_owned();
+    open_dialog_with(vec![WidgetType::Select { selected, options }], None);
+    let has_list = |texts: &[String]| texts.iter().any(|t| t == "Second");
+    assert!(!has_list(&draw_settled_page()));
+    assert!(dispatch_native_hitbox_by_id("sunrise-sdk-modal-cache-dialog-part-2"));
+    assert!(has_list(&draw_settled_page()), "a click opens the list");
+
+    let bind = BindTarget::Local {
+        surface_id: "cache-dialog".to_owned(),
+        key: "on".to_owned(),
+    };
+    open_dialog_with(vec![WidgetType::Toggle(false)], Some(bind));
+    let toggle = "sunrise-sdk-modal-cache-dialog-part-2";
+    draw_settled_page();
+    for wanted in [true, false, true] {
+        assert!(dispatch_native_hitbox_by_id(toggle));
+        assert_eq!(get_local_bind_bool("cache-dialog", "on"), Some(wanted));
+        let page = describe(&build_settings_page_shared());
+        assert!(page.contains(&format!("ManaSwitch {{ checked: {wanted}")), "shows {wanted}");
+        draw_settled_page();
+    }
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn a_clock_in_a_plugins_dialog_runs() {
+    let _guard = TEST_LOCK.lock();
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot::default());
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64()
+        * 1000.0;
+    let clock = ClockSpec {
+        from_ms: 0.0,
+        to_ms: None,
+        at_ms,
+        rate: 100.0,
+        running: true,
+    };
+    open_dialog_with(vec![WidgetType::Clock(clock)], None);
+    let first = draw_settled_page();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_ne!(first, draw_settled_page());
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn a_page_with_a_value_that_waits_is_not_kept() {
+    let _guard = TEST_LOCK.lock();
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(make_large_snapshot());
+    set_active_settings_tab(SunriseSettingsTab::Plugins);
+    draw_settled_page();
+    set_pending_value("sunrise-plugin-toggle-plugin-001", ControlValue::Bool(true));
+    let first = build_settings_page_shared();
+    assert!(!Arc::ptr_eq(&first, &build_settings_page_shared()), "it can run out at any time");
+    forget_pending_values();
+    let settled = build_settings_page_shared();
+    assert!(Arc::ptr_eq(&settled, &build_settings_page_shared()));
 }
