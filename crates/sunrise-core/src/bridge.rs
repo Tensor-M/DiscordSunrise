@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sunrise_abi::{
     ActionKeybindRegistry, BridgeError, ChannelRecord, ChatbarButtonSpec, CommandDef,
     CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
-    GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector, GuildRecord,
+    GatewayEventRef, GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector,
+    GuildRecord,
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
     ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
@@ -380,10 +381,10 @@ impl SunriseHostBridge {
             tracing::warn!(error = %err, event = name, "the store cannot read what Discord got at login");
         }
         self.tell_changed_presences();
-        self.gateway_pipeline.process_inbound(&GatewayEvent {
-            name: name.to_owned(),
+        self.gateway_pipeline.process_inbound_ref(GatewayEventRef {
+            name,
             domain_id: 0,
-            payload_json: "{}".to_owned(),
+            payload_json: "{}",
             seq: None,
             synthetic: false,
         });
@@ -399,47 +400,68 @@ impl SunriseHostBridge {
         }
     }
 
-    pub fn dispatch_inbound_gateway(
+    pub fn dispatch_inbound_gateway_ref(
         &self,
-        event: &GatewayEvent,
-    ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
-        if sunrise_abi::is_login_event(&event.name) {
-            self.read_login_event(&event.name, &event.payload_json);
-            return (GatewayInterceptOutcome::Pass, Some(event.clone()));
+        event: GatewayEventRef<'_>,
+    ) -> GatewayInterceptOutcome {
+        if sunrise_abi::is_login_event(event.name) {
+            self.read_login_event(event.name, event.payload_json);
+            return GatewayInterceptOutcome::Pass;
         }
         if event.name.starts_with("MESSAGE_") {
             self.store_loaded_messages();
         }
         if event.name == "MESSAGE_DELETE" {
-            let deleted = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
+            let deleted = serde_json::from_str::<serde_json::Value>(event.payload_json).ok();
             let id = deleted.and_then(|deleted| deleted["id"].as_str()?.parse().ok());
             if let Some(id) = id {
-                let answer = self.told_deletes.once(id, || self.tell_plugins(event));
-                return answer.unwrap_or_else(|| (GatewayInterceptOutcome::Pass, Some(event.clone())));
+                let answer = self.told_deletes.once(id, || self.tell_plugins_ref(event));
+                return answer.unwrap_or(GatewayInterceptOutcome::Pass);
             }
         }
-        self.tell_plugins(event)
+        self.tell_plugins_ref(event)
     }
 
-    fn tell_plugins(
+    pub fn dispatch_inbound_gateway(
         &self,
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
-        let (outcome, effective) = self.gateway_pipeline.process_inbound(event);
-        match &effective {
-            Some(ev) => {
-                let _ = self.shadow_store.ingest_gateway_event(ev);
+        let outcome = self.dispatch_inbound_gateway_ref(event.as_ref());
+        match outcome {
+            GatewayInterceptOutcome::Pass => (GatewayInterceptOutcome::Pass, Some(event.clone())),
+            GatewayInterceptOutcome::MutateJson(ref mutated) => {
+                let updated = GatewayEvent {
+                    name: event.name.clone(),
+                    domain_id: event.domain_id,
+                    payload_json: mutated.clone(),
+                    seq: event.seq,
+                    synthetic: event.synthetic,
+                };
+                (outcome, Some(updated))
             }
-            None => {
+            GatewayInterceptOutcome::Drop => (GatewayInterceptOutcome::Drop, None),
+        }
+    }
+
+    fn tell_plugins_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        let outcome = self.gateway_pipeline.process_inbound_ref(event);
+        match &outcome {
+            GatewayInterceptOutcome::Pass => {
+                let _ = self.shadow_store.ingest_event(event.name, event.payload_json);
+            }
+            GatewayInterceptOutcome::MutateJson(mutated) => {
+                let _ = self.shadow_store.ingest_event(event.name, mutated);
+            }
+            GatewayInterceptOutcome::Drop => {
                 if event.name.eq_ignore_ascii_case("MESSAGE_DELETE")
                     || event.name.eq_ignore_ascii_case("MESSAGE_DELETE_BULK")
                 {
-                    let _ = self.shadow_store.ingest_gateway_event(event);
+                    let _ = self.shadow_store.ingest_event(event.name, event.payload_json);
                 }
             }
         }
         self.tell_changed_presences();
-        (outcome, effective)
+        outcome
     }
 
     pub fn notices(&self) -> Vec<NoticeRequest> {

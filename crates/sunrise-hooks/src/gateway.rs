@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::RwLock;
 use sunrise_abi::{
-    BridgeError, DispatchPhase, GatewayEvent, GatewayInterceptOutcome, SyntheticGatewayInjector,
-    SyntheticReplayRequest,
+    BridgeError, DispatchPhase, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome,
+    SyntheticGatewayInjector, SyntheticReplayRequest,
 };
 
 use crate::allocator::global_allocator;
@@ -81,6 +81,10 @@ pub type GwRegistryBuilderFn = unsafe extern "C" fn(slot_ptr_ptr: *mut *mut *mut
 
 pub trait GatewayInterceptor: Send + Sync {
     fn intercept(&self, event: &GatewayEvent) -> GatewayInterceptOutcome;
+
+    fn intercept_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        self.intercept(&event.to_owned())
+    }
 
     fn read_login(&self, _name: &str, _json: &str) {}
 }
@@ -256,14 +260,14 @@ pub unsafe fn dispatch_single_with_fns(
                 if is_login_event(name) {
                     read_login_event(name, json);
                 } else if let Some(cb) = interceptor {
-                    let event = GatewayEvent {
-                        name: name.to_owned(),
+                    let event = GatewayEventRef {
+                        name,
                         domain_id: lk.domain_id,
-                        payload_json: json.to_owned(),
+                        payload_json: json,
                         seq: None,
                         synthetic: false,
                     };
-                    match cb.intercept(&event) {
+                    match cb.intercept_ref(event) {
                         GatewayInterceptOutcome::Pass => {}
                         GatewayInterceptOutcome::Drop => {
                             set_phase(phase, DispatchPhase::InOrig);
@@ -576,14 +580,14 @@ pub unsafe fn dispatch_thunk_slot(
                         set_phase(phase, DispatchPhase::AfterOrig);
                         return;
                     }
-                    let event = GatewayEvent {
-                        name: event_name,
+                    let event = GatewayEventRef {
+                        name: &event_name,
                         domain_id: GW_DOMAIN_IDS[slot].load(Ordering::Acquire),
-                        payload_json: json.to_owned(),
+                        payload_json: json,
                         seq: None,
                         synthetic: false,
                     };
-                    match cb.intercept(&event) {
+                    match cb.intercept_ref(event) {
                         GatewayInterceptOutcome::Pass => {}
                         GatewayInterceptOutcome::Drop => {
                             set_phase(phase, DispatchPhase::InOrig);

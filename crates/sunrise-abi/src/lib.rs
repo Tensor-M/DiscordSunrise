@@ -123,7 +123,8 @@ pub use locators::{
 pub use proto::{
     CommandChoice, CommandChoiceValue, CommandDef, CommandInvocation, CommandOption,
     CommandOptionType, CommandResult, DispatchPhase,
-    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod, is_login_event,
+    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome,
+    HttpMethod, is_login_event,
     is_sensitive_rest_path,
     KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_forbidden_plugin_header, is_sensitive_header,

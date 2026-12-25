@@ -27,6 +27,39 @@ pub struct GatewayEvent {
     pub synthetic: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GatewayEventRef<'a> {
+    pub name: &'a str,
+    pub domain_id: u8,
+    pub payload_json: &'a str,
+    pub seq: Option<u64>,
+    pub synthetic: bool,
+}
+
+impl GatewayEvent {
+    pub fn as_ref(&self) -> GatewayEventRef<'_> {
+        GatewayEventRef {
+            name: &self.name,
+            domain_id: self.domain_id,
+            payload_json: &self.payload_json,
+            seq: self.seq,
+            synthetic: self.synthetic,
+        }
+    }
+}
+
+impl<'a> GatewayEventRef<'a> {
+    pub fn to_owned(&self) -> GatewayEvent {
+        GatewayEvent {
+            name: self.name.to_owned(),
+            domain_id: self.domain_id,
+            payload_json: self.payload_json.to_owned(),
+            seq: self.seq,
+            synthetic: self.synthetic,
+        }
+    }
+}
+
 pub fn is_login_event(name: &str) -> bool {
     name.eq_ignore_ascii_case("READY") || name.eq_ignore_ascii_case("READY_SUPPLEMENTAL")
 }
