@@ -117,6 +117,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
     const plugin = definePlugin({
       name: "RollbackOnStart",
       description: "Verifies transactional rollback when def.start throws",
+      managedStyle: ".rb-style { color: red; }",
       commands: [
         {
           name: "rb-cmd",
@@ -152,6 +153,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       expect(startAttempts).toBe(1);
 
       // Zero leaked registrations after failed start.
+      expect(host.state.styles.has(`${plugin.id}.managed`)).toBe(false);
       expect(host.state.commands.size).toBe(0);
       expect(ContextMenu.build("rb-menu").length).toBe(0);
       expect(MessageAccessories.list().length).toBe(0);
@@ -170,6 +172,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       shouldFail = false;
       plugin.start();
       expect(startAttempts).toBe(2);
+      expect(host.state.styles.has(`${plugin.id}.managed`)).toBe(true);
       expect(host.state.commands.size).toBe(1);
       expect(ContextMenu.build("rb-menu").length).toBe(1);
       expect(MessageAccessories.list().length).toBe(1);
@@ -180,6 +183,7 @@ describe("@sunrise/vencord-compat start, stop and events", () => {
       expect(seen).toEqual([{ id: "delivered" }]);
 
       plugin.stop();
+      expect(host.state.styles.has(`${plugin.id}.managed`)).toBe(false);
     } finally {
       host.cleanup();
     }

@@ -72,20 +72,19 @@ function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: strin
     ctx.store
       .getRelationships()
       .filter((person) => person.relationship_type === BLOCKED)
-      .map((person) => Number(person.user_id)),
+      .map((person) => String(person.user_id)),
   );
   const { ignoreSelf, ignoreBots } = settings.store;
   const ignored = idsIn(settings.store.ignored);
-  const ignoredNumbers = ignored.map(Number);
   return (message, guildId = message.guild_id) => {
     const { author } = message;
     if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
-    if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(Number(author.id))) return true;
+    if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(author.id)) return true;
     if (ignored.length === 0) return false;
     if (ignored.includes(message.channel_id) || (guildId !== undefined && ignored.includes(guildId))) return true;
     const channel = ctx.store.getChannel(message.channel_id);
     if (!channel) return guildId === undefined;
-    return channel.parent_id !== null && ignoredNumbers.includes(Number(channel.parent_id));
+    return channel.parent_id !== null && ignored.includes(String(channel.parent_id));
   };
 }
 
@@ -124,7 +123,7 @@ function removeSavedMessages(ctx: SunriseClient): () => void {
 export default definePlugin({
   id: "message-logger",
   name: "MessageLogger",
-  version: "1.1.0",
+  version: "1.1.1",
   description: "Keeps deleted messages in the chat and shows what edited ones said before.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "GATEWAY_MUTATE", "STORE_READ", "UI_SLOTS", "STORAGE_KV", "COMMANDS"],

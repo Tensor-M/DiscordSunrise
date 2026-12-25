@@ -445,7 +445,14 @@ struct SessionGatewayInterceptor {
 
 impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
-        self.session.process_gateway_event(event).0
+        self.session.process_gateway_event_ref(event.as_ref())
+    }
+
+    fn intercept_ref(
+        &self,
+        event: sunrise_abi::GatewayEventRef<'_>,
+    ) -> sunrise_abi::GatewayInterceptOutcome {
+        self.session.process_gateway_event_ref(event)
     }
 
     fn read_login(&self, name: &str, json: &str) {
@@ -759,7 +766,9 @@ impl ActiveHooksBundle {
             let res = gpui.render_live_overlay_on_ui_thread(
                 hwnd,
                 &bounds,
-                &move |slot_id, sf| tpl_bridge.build_template_context(slot_id, sf),
+                &move |plugin_id, slot_id, sf, eval| {
+                    tpl_bridge.with_template_context(plugin_id, slot_id, sf, eval);
+                },
                 &mut |cmd| {
                     session_for_overlay.queue_drawer_command(cmd);
                 },

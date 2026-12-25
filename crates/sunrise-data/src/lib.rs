@@ -43,9 +43,9 @@ pub use proto::{
 pub use proxy::{LoopbackProxy, LoopbackProxyConfig, UpstreamOverride};
 pub use rest::{
     BucketState, HttpRestTransport, RateLimitTracker, RestAllowlist, RestHookId, RestHookOutcome,
-    RestPipeline, RestResponseHookOutcome, RestTransport, TokenBlindRestClient, is_scrubbed_header,
-    route_bucket_key, scrub_btree_headers, scrub_header_map, scrub_request_for_plugin,
-    scrub_response_for_plugin,
+    RestPipeline, RestResponseHookOutcome, RestTransport, TokenBlindRestClient, TransportDone,
+    is_scrubbed_header, route_bucket_key, scrub_btree_headers, scrub_header_map,
+    scrub_request_for_plugin, scrub_response_for_plugin,
 };
 pub use shadow_store::{
     DEFAULT_DELETED_TOMBSTONE_CAP, DEFAULT_EDIT_HISTORY_CAP, DEFAULT_MESSAGE_LRU_CAPACITY,

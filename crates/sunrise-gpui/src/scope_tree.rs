@@ -303,8 +303,23 @@ impl ScopeTree {
     }
 
     pub fn upsert_stylesheet(&mut self, sheet: CompiledStylesheet) {
-        self.stylesheets.insert(sheet.id.clone(), (true, sheet));
-        self.rebuild_selector_index();
+        self.upsert_stylesheet_with_enabled(sheet, true);
+    }
+
+    pub fn upsert_stylesheet_with_enabled(
+        &mut self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> bool {
+        let prev_enabled = self
+            .stylesheets
+            .insert(sheet.id.clone(), (enabled, sheet))
+            .map(|(was_enabled, _)| was_enabled)
+            .unwrap_or(false);
+        if enabled || prev_enabled {
+            self.rebuild_selector_index();
+        }
+        prev_enabled
     }
 
     pub fn upsert_stylesheets(&mut self, sheets: Vec<CompiledStylesheet>) {

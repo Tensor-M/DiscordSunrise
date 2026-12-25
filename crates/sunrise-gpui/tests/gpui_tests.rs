@@ -35,7 +35,8 @@ use sunrise_gpui::seams::{
     patch_taffy_slot_node,
 };
 use sunrise_gpui::slots::{
-    BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, evaluate_template_to_node,
+    BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, TemplateEvalContext,
+    evaluate_template_to_node,
 };
 use sunrise_gpui::splicer::{
     DeferredDrawGuard, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PhoenixHostOps,
@@ -537,8 +538,9 @@ fn egui_safe_mode_drawer_renders_all_tabs_and_plugin_settings_form() {
         DrawerTab::Diagnostics,
     ] {
         sub.drawer.lock().active_tab = tab;
-        let out = sub.tick_frame(1280.0, 720.0, 1.0, 1000, 16, &bounds, &|_, _| {
-            MapTemplateContext::default()
+        let empty_ctx = MapTemplateContext::default();
+        let out = sub.tick_frame(1280.0, 720.0, 1.0, 1000, 16, &bounds, &|_, _, _, eval| {
+            eval(&empty_ctx)
         });
         assert!(out.overlay_active);
         assert!(sub.drawer.lock().open);
@@ -646,11 +648,13 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
     );
 
     let mut bounds_tree = BoundsTreeSnapshot::new();
-    let provider = |_slot: &str, _sf: u64| {
-        let mut ctx = MapTemplateContext::default();
-        ctx.meta.insert("latency_ms".to_owned(), ExprValue::Int(2450));
-        ctx
-    };
+    let mut ctx = MapTemplateContext::default();
+    ctx.meta
+        .insert("latency_ms".to_owned(), ExprValue::Int(2450));
+    let provider =
+        |_plugin: &str, _slot: &str, _sf: u64, eval: &mut dyn FnMut(&dyn TemplateEvalContext)| {
+            eval(&ctx);
+        };
 
     let (batches, hit_rects) =
         registry.build_overlay_fallback_batches(&mut scope_tree, &bounds_tree, &provider);
@@ -1954,10 +1958,11 @@ fn composite_asset_source_serves_sunrise_plugin_and_rotated_svgs() {
     set_sunrise_icon_alias_path(None);
 
     let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
-    let (plugin_path, _) = register_plugin_svg_asset("asset-test-plugin", "glyph.svg", svg_src.to_vec());
+    let (plugin_path, _) = register_plugin_svg_asset("asset-test-plugin", "glyph.svg", svg_src.to_vec())
+        .expect("register plugin svg");
     assert_eq!(
         plugin_path,
-        normalize_plugin_svg_asset_path("asset-test-plugin", "glyph.svg")
+        normalize_plugin_svg_asset_path("asset-test-plugin", "glyph.svg").expect("normalize svg path")
     );
     assert_eq!(plugin_path, "sunrise/icons/asset-test-plugin/glyph.svg");
 
@@ -2928,11 +2933,14 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     let active_svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 4L20 20\" stroke=\"currentColor\" stroke-width=\"2\"/></svg>";
     let right_svg = b"<svg viewBox=\"0 0 24 24\"><rect width=\"20\" height=\"20\"/></svg>";
     let (idle_path, _) =
-        register_plugin_svg_asset("sample-chat-plugin", "idle.svg", idle_svg.to_vec());
+        register_plugin_svg_asset("sample-chat-plugin", "idle.svg", idle_svg.to_vec())
+            .expect("idle svg");
     let (active_path, _) =
-        register_plugin_svg_asset("sample-chat-plugin", "active.svg", active_svg.to_vec());
+        register_plugin_svg_asset("sample-chat-plugin", "active.svg", active_svg.to_vec())
+            .expect("active svg");
     let (right_path, _) =
-        register_plugin_svg_asset("sample-chat-plugin", "right.svg", right_svg.to_vec());
+        register_plugin_svg_asset("sample-chat-plugin", "right.svg", right_svg.to_vec())
+            .expect("right svg");
 
     let host = Arc::new(SimulatedPhoenixHostOps::new(
         PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET,
@@ -3683,7 +3691,8 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         r
     });
     let svg_src = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16H4z\"/></svg>";
-    let (base_path, _) = register_plugin_svg_asset("hover-plugin", "icon.svg", svg_src.to_vec());
+    let (base_path, _) =
+        register_plugin_svg_asset("hover-plugin", "icon.svg", svg_src.to_vec()).expect("hover svg");
     let spec = ChatbarButtonSpec::custom_svg(
         "hover-chat-toggle",
         "hover-plugin",
@@ -5680,7 +5689,8 @@ fn assets_rotated_svg_cache_is_bounded() {
     };
 
     let svg = b"<svg viewBox=\"0 0 24 24\"><path d=\"M4 12h16\"/></svg>".to_vec();
-    let (base_path, _) = register_plugin_svg_asset("rot-plug", "rot-arrow.svg", svg);
+    let (base_path, _) =
+        register_plugin_svg_asset("rot-plug", "rot-arrow.svg", svg).expect("rot svg");
     let mut seen = BTreeSet::new();
     for angle in -30..=30 {
         let p = resolve_rotated_svg_asset(&base_path, angle);

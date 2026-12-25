@@ -91,12 +91,25 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
       if (def.managedStyle) {
         managedStyleOff = client.styles.add(`${id}.managed`, def.managedStyle, 1);
       }
-      if (def.settings) {
-        client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
-      }
-      const res = def.start?.(client);
-      if (typeof res === "function") {
-        cleanup = res;
+      try {
+        if (def.settings) {
+          client.registerSettingsSchema?.(toPluginSettingDefs(def.settings.def));
+        }
+        const res = def.start?.(client);
+        if (typeof res === "function") {
+          cleanup = res;
+        }
+      } catch (err) {
+        if (managedStyleOff) {
+          try {
+            managedStyleOff();
+          } catch {
+            // Preserve the original startup error during rollback.
+          } finally {
+            managedStyleOff = null;
+          }
+        }
+        throw err;
       }
     },
     stop() {

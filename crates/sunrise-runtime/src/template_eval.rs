@@ -735,6 +735,38 @@ impl FastMetaStore {
         }
     }
 
+    /// Provides a read-only, plugin-scoped lookup view for `(plugin_id, target_id)`.
+    ///
+    /// Acquires only read locks for the duration of `f` (never write locks), matching the
+    /// plugin-scoped lookup semantics of [`Self::with_eval_env`].
+    pub fn with_scoped_lookup<R>(
+        &self,
+        plugin_id: &str,
+        target_id: Snowflake,
+        f: impl FnOnce(&FastMetaLookup<'_>) -> R,
+    ) -> R {
+        let plugin_id_num = self.plugin_ids.read().lookup(plugin_id);
+        let interner = self.interner.read();
+        let entries = self.entries.read();
+        let settings = self.settings.read();
+
+        let meta = plugin_id_num
+            .and_then(|pid| entries.get(&(pid, target_id)))
+            .map(|e| e.values.as_slice())
+            .unwrap_or(&[]);
+        let settings_slice = plugin_id_num
+            .and_then(|pid| settings.get(&pid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let lookup = FastMetaLookup {
+            interner: &interner,
+            meta,
+            settings: settings_slice,
+        };
+        f(&lookup)
+    }
+
     pub fn with_eval_env<R>(
         &self,
         plugin_id_num: u32,
@@ -815,6 +847,39 @@ impl FastMetaStore {
             target_id,
         };
         template.eval_into(&env, scratch)
+    }
+}
+
+/// Read-only, plugin-scoped view into pre-parsed `FastMetaStore` entries and settings.
+///
+/// Created on the stack by [`FastMetaStore::with_scoped_lookup`] with zero heap allocations.
+pub struct FastMetaLookup<'a> {
+    interner: &'a KeyInterner,
+    meta: &'a [(u32, ExprValue)],
+    settings: &'a [(u32, ExprValue)],
+}
+
+impl<'a> FastMetaLookup<'a> {
+    #[inline]
+    pub fn get_meta(&self, key: &str) -> Option<&'a ExprValue> {
+        let key_id = self.interner.lookup(key)?;
+        for (k, v) in self.meta {
+            if *k == key_id {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_setting(&self, key: &str) -> Option<&'a ExprValue> {
+        let key_id = self.interner.lookup(key)?;
+        for (k, v) in self.settings {
+            if *k == key_id {
+                return Some(v);
+            }
+        }
+        None
     }
 }
 
@@ -966,3 +1031,70 @@ fn format_i64(value: i64, buf: &mut [u8; 24]) -> &str {
     }
     std::str::from_utf8(&buf[idx..]).unwrap_or("0")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_scoped_lookup_matches_with_eval_env_and_handles_updates_and_removals() {
+        let store = FastMetaStore::new();
+        // Read-only lookup on unknown plugin/key must return None without mutating interners.
+        store.with_scoped_lookup("unknown-plugin", 42, |lookup| {
+            assert_eq!(lookup.get_meta("latency_ms"), None);
+            assert_eq!(lookup.get_setting("enabled"), None);
+        });
+
+        store.set_meta_json("plugin-a", 100, "latency_ms", "250");
+        store.set_meta_json("plugin-b", 100, "latency_ms", "999");
+        store.set_setting_value("plugin-a", "enabled", ExprValue::Bool(true));
+        store.set_setting_value("plugin-b", "enabled", ExprValue::Bool(false));
+
+        let pid_a = store.intern_plugin("plugin-a");
+        let k_latency = store.intern_key("latency_ms");
+        let k_enabled = store.intern_key("enabled");
+
+        let (env_meta, env_setting) = store.with_eval_env(pid_a, 100, None, |env| {
+            (
+                env.meta_by_id(k_latency).map(|v| format!("{v:?}")),
+                env.setting_by_id(k_enabled).map(|v| format!("{v:?}")),
+            )
+        });
+        store.with_scoped_lookup("plugin-a", 100, |lookup| {
+            assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(250)));
+            assert_eq!(lookup.get_setting("enabled"), Some(&ExprValue::Bool(true)));
+            assert_eq!(lookup.get_meta("missing"), None);
+            assert_eq!(
+                lookup
+                    .get_meta("latency_ms")
+                    .map(|v| format!("{:?}", EvalRef::from_expr_value(v))),
+                env_meta
+            );
+            assert_eq!(
+                lookup
+                    .get_setting("enabled")
+                    .map(|v| format!("{:?}", EvalRef::from_expr_value(v))),
+                env_setting
+            );
+        });
+
+        // Update and remove are immediately visible on the next read.
+        store.set_meta_json("plugin-a", 100, "latency_ms", "500");
+        store.set_setting_value("plugin-a", "enabled", ExprValue::Bool(false));
+        store.with_scoped_lookup("plugin-a", 100, |lookup| {
+            assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(500)));
+            assert_eq!(lookup.get_setting("enabled"), Some(&ExprValue::Bool(false)));
+        });
+
+        store.remove_meta("plugin-a", 100, "latency_ms");
+        store.with_scoped_lookup("plugin-a", 100, |lookup| {
+            assert_eq!(lookup.get_meta("latency_ms"), None);
+        });
+        // Plugin B's metadata must remain isolated and intact.
+        store.with_scoped_lookup("plugin-b", 100, |lookup| {
+            assert_eq!(lookup.get_meta("latency_ms"), Some(&ExprValue::Int(999)));
+            assert_eq!(lookup.get_setting("enabled"), Some(&ExprValue::Bool(false)));
+        });
+    }
+}
+

@@ -1725,6 +1725,223 @@ fn the_store_lets_go_of_the_oldest_messages_when_they_get_too_many_or_too_big() 
     assert!(store.message_json(3).is_some());
 }
 
+fn loaded_message_in(channel_id: u64, id: u64, content: &str) -> String {
+    json!({
+        "id": id.to_string(),
+        "channel_id": channel_id.to_string(),
+        "author": { "id": "500", "username": "bob" },
+        "content": content,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": 0
+    })
+    .to_string()
+}
+
+fn message_ids(messages: &[Arc<str>]) -> Vec<u64> {
+    messages
+        .iter()
+        .map(|json| {
+            let value: Value = serde_json::from_str(json).unwrap();
+            value["id"].as_str().unwrap().parse::<u64>().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn has_message_between_and_loaded_messages_handle_edges_deletes_and_evictions() {
+    let store = ShadowStore::new();
+    for (ch, id) in [
+        (400, 30),
+        (400, 10),
+        (400, 20),
+        (400, 40),
+        (401, 15),
+        (401, 25),
+    ] {
+        store
+            .ingest_loaded_message(&loaded_message_in(ch, id, &format!("m-{ch}-{id}")))
+            .unwrap();
+    }
+
+    // Strict inequality and boundary-equal IDs.
+    assert!(store.has_message_between(400, 10, 30));
+    assert!(!store.has_message_between(400, 10, 20));
+    assert!(!store.has_message_between(400, 19, 20));
+    assert!(store.has_message_between(400, 19, 21));
+    assert!(store.has_message_between(400, 0, u64::MAX));
+    // Empty and inverted ranges (older >= newer) must return false without panicking.
+    assert!(!store.has_message_between(400, 20, 20));
+    assert!(!store.has_message_between(400, 30, 10));
+    assert!(!store.has_message_between(400, u64::MAX, u64::MAX));
+    assert!(!store.has_message_between(400, 20, 21));
+    // Multi-channel isolation.
+    assert!(!store.has_message_between(400, 10, 20));
+    assert!(store.has_message_between(401, 10, 20));
+    assert!(!store.has_message_between(402, 0, u64::MAX));
+
+    // loaded_messages ordering and limit truncation (including limit == 0).
+    assert!(store.loaded_messages(Some(400), 0).is_empty());
+    assert!(store.loaded_messages(None, 0).is_empty());
+    assert_eq!(message_ids(&store.loaded_messages(Some(400), 2)), [30, 40]);
+    assert_eq!(
+        message_ids(&store.loaded_messages(Some(400), 10)),
+        [10, 20, 30, 40]
+    );
+    assert_eq!(
+        message_ids(&store.loaded_messages(None, 4)),
+        [20, 25, 30, 40]
+    );
+
+    // Pre-deleted message arriving via MESSAGE_CREATE must stay out of live queries.
+    store
+        .ingest_event("MESSAGE_DELETE", r#"{"id":"15","channel_id":"400"}"#)
+        .unwrap();
+    // Use a fresh ID (12) that is deleted before arriving.
+    store
+        .ingest_event("MESSAGE_DELETE", r#"{"id":"12","channel_id":"400"}"#)
+        .unwrap();
+    store
+        .ingest_event("MESSAGE_CREATE", &loaded_message_in(400, 12, "pre-deleted"))
+        .unwrap();
+    assert!(store.get_message(12).unwrap().deleted);
+    assert!(!store.has_message_between(400, 10, 20));
+    assert_eq!(
+        message_ids(&store.loaded_messages(Some(400), 10)),
+        [10, 20, 30, 40]
+    );
+
+    // MESSAGE_DELETE and MESSAGE_DELETE_BULK remove live entries.
+    store
+        .ingest_event(
+            "MESSAGE_DELETE_BULK",
+            r#"{"ids":["20","30"],"channel_id":"400"}"#,
+        )
+        .unwrap();
+    assert!(!store.has_message_between(400, 10, 40));
+    assert_eq!(message_ids(&store.loaded_messages(Some(400), 10)), [10, 40]);
+
+    // forget_message removes live entries; draining a channel leaves it empty.
+    store.forget_message(10);
+    store.forget_message(40);
+    assert!(!store.has_message_between(400, 0, u64::MAX));
+    assert!(store.loaded_messages(Some(400), 10).is_empty());
+    assert_eq!(message_ids(&store.loaded_messages(Some(401), 10)), [25]);
+
+    // Capacity eviction removes evicted messages from both range and history queries.
+    let small = ShadowStore::with_message_capacity(3);
+    for (ch, id) in [(1, 100), (1, 200), (2, 300), (2, 400)] {
+        small
+            .ingest_loaded_message(&loaded_message_in(ch, id, "cap"))
+            .unwrap();
+    }
+    assert!(!small.has_message_between(1, 0, 150));
+    assert!(small.has_message_between(1, 150, 250));
+    assert_eq!(message_ids(&small.loaded_messages(Some(1), 10)), [200]);
+    assert_eq!(message_ids(&small.loaded_messages(Some(2), 10)), [300, 400]);
+
+    // Byte-budget eviction removes evicted messages from live queries.
+    let budgeted = ShadowStore::new();
+    let big = "x".repeat(sunrise_data::shadow_store::MAX_MESSAGE_JSON_BYTES / 2);
+    budgeted
+        .ingest_loaded_message(&loaded_message_in(10, 1, &big))
+        .unwrap();
+    budgeted
+        .ingest_loaded_message(&loaded_message_in(10, 2, &big))
+        .unwrap();
+    budgeted
+        .ingest_loaded_message(&loaded_message_in(20, 3, &big))
+        .unwrap();
+    assert!(!budgeted.has_message_between(10, 0, u64::MAX));
+    assert!(budgeted.loaded_messages(Some(10), 10).is_empty());
+    assert!(budgeted.has_message_between(20, 0, u64::MAX));
+    assert_eq!(message_ids(&budgeted.loaded_messages(Some(20), 10)), [3]);
+}
+
+#[test]
+fn shadow_store_channel_index_benchmark_4000_messages_40_channels() {
+    let store = ShadowStore::new();
+    for ch in 1..=40u64 {
+        for seq in 1..=100u64 {
+            let id = ch * 1_000 + seq * 10;
+            store
+                .ingest_loaded_message(&loaded_message_in(ch, id, "bench"))
+                .unwrap();
+        }
+    }
+    assert_eq!(store.stats().messages, 4_000);
+
+    let target_ch = 20u64;
+    let older = target_ch * 1_000 + 500;
+    let newer = target_ch * 1_000 + 510;
+    assert!(!store.has_message_between(target_ch, older, newer));
+    assert!(store.has_message_between(target_ch, older, newer + 10));
+
+    let loaded = store.loaded_messages(Some(target_ch), 200);
+    assert_eq!(loaded.len(), 100);
+    let ids = message_ids(&loaded);
+    assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(ids[0], target_ch * 1_000 + 10);
+    assert_eq!(ids[99], target_ch * 1_000 + 1_000);
+
+    let trials = 9usize;
+    let mut between_times = Vec::with_capacity(trials);
+    let mut loaded_times = Vec::with_capacity(trials);
+
+    for _ in 0..trials {
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            let found = store.has_message_between(
+                std::hint::black_box(target_ch),
+                std::hint::black_box(older),
+                std::hint::black_box(newer),
+            );
+            assert!(!std::hint::black_box(found));
+        }
+        between_times.push(start.elapsed());
+
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            let msgs = store.loaded_messages(
+                std::hint::black_box(Some(target_ch)),
+                std::hint::black_box(200),
+            );
+            assert_eq!(std::hint::black_box(msgs.len()), 100);
+        }
+        loaded_times.push(start.elapsed());
+    }
+
+    between_times.sort();
+    loaded_times.sort();
+    let median_between = between_times[trials / 2];
+    let median_loaded = loaded_times[trials / 2];
+    eprintln!(
+        "BENCHMARK (4000 msgs / 40 channels, 1000 calls): has_message_between median={:?}, loaded_messages median={:?}",
+        median_between, median_loaded
+    );
+
+    // Consistency across delete and LRU eviction.
+    store
+        .ingest_event(
+            "MESSAGE_DELETE",
+            &json!({ "id": newer.to_string(), "channel_id": target_ch.to_string() }).to_string(),
+        )
+        .unwrap();
+    assert!(!store.has_message_between(target_ch, older, newer + 10));
+    assert_eq!(store.loaded_messages(Some(target_ch), 200).len(), 99);
+
+    // Insert 100 messages into channel 41 to evict all 100 oldest messages (channel 1).
+    for seq in 1..=100u64 {
+        let id = 41_000 + seq * 10;
+        store
+            .ingest_loaded_message(&loaded_message_in(41, id, "evict"))
+            .unwrap();
+    }
+    assert_eq!(store.stats().messages, 4_000);
+    assert!(!store.has_message_between(1, 0, u64::MAX));
+    assert!(store.loaded_messages(Some(1), 200).is_empty());
+    assert_eq!(store.loaded_messages(Some(41), 200).len(), 100);
+}
+
 #[test]
 fn the_store_knows_which_servers_and_dms_could_be_unread() {
     let store = ShadowStore::new();

@@ -28,7 +28,7 @@ export interface RawAccount {
 
 export function createAccount(
   raw: () => RawAccount,
-  listen: (run: (event: UiEvent) => void) => HandlerId,
+  listenOnce: (run: (event: UiEvent, stop: () => void) => void) => { id: HandlerId; cancel: () => void },
 ): AccountClient {
   return {
     getShowActivity: () => raw().getShowActivity() ?? null,
@@ -38,10 +38,18 @@ export function createAccount(
       return () => raw().offShowActivityChange(id);
     },
     markAllRead({ dms = true, mutedServers = true }, done) {
-      const handlerId = listen((event) => {
-        if (typeof event === "object" && "Input" in event) done?.(parseJsonOrNull<MarkedRead>(event.Input));
+      const { id, cancel } = listenOnce((event, stop) => {
+        if (typeof event === "object" && "Input" in event) {
+          stop();
+          done?.(parseJsonOrNull<MarkedRead>(event.Input));
+        }
       });
-      raw().markAllRead(dms, mutedServers, handlerId);
+      try {
+        raw().markAllRead(dms, mutedServers, id);
+      } catch (error) {
+        cancel();
+        throw error;
+      }
     },
   };
 }

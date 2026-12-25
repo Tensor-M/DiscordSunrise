@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { definePlugin } from "@sunrise/sdk";
 import { builtinPlugins } from "../builtin/index.ts";
 import { createMockHost } from "./mock-host.ts";
 
@@ -22,6 +23,11 @@ function snapshotResources(host: ReturnType<typeof createMockHost>) {
     outgoingListeners: host.outgoing.listening,
     mediaWatchers: host.media.watching,
     voiceLimit: host.voice.limit === null ? 0 : 1,
+    restRespHandlers: host.state.restRespHandlers.length,
+    accountListeners: host.account.listeners.size,
+    contextMenuItems: host.state.contextMenuItems.length,
+    templates: host.state.templates.length,
+    keptMessages: host.loaded.kept.size,
   };
 }
 
@@ -45,6 +51,11 @@ function assertCleanTeardown(host: ReturnType<typeof createMockHost>) {
     outgoingListeners: 0,
     mediaWatchers: 0,
     voiceLimit: 0,
+    restRespHandlers: 0,
+    accountListeners: 0,
+    contextMenuItems: 0,
+    templates: 0,
+    keptMessages: 0,
   });
 }
 
@@ -53,10 +64,29 @@ describe("Built-in plugin conformance", () => {
     expect(new Set(builtinPlugins.map(({ id }) => id)).size).toBe(builtinPlugins.length);
   });
 
+  test("rejects a plugin that calls a host API missing from its declared permissions", () => {
+    const plugin = definePlugin({
+      id: "undeclared-perm-test",
+      name: "UndeclaredPermTest",
+      description: "Attempts to use storage without STORAGE_KV permission",
+      permissions: ["UI_SLOTS"],
+      start(ctx) {
+        ctx.storage.set("forbidden", true);
+      },
+    });
+    const host = createMockHost(plugin.id, plugin.permissions);
+    try {
+      expect(() => plugin.start()).toThrow("storage.set needs STORAGE_KV in permissions");
+    } finally {
+      plugin.stop();
+      host.cleanup();
+    }
+  });
+
   for (const plugin of builtinPlugins) {
     describe(`plugin:${plugin.id}`, () => {
       test("starts cleanly, tears down all host resources on stop(), and remounts cleanly", () => {
-        const host = createMockHost(plugin.id);
+        const host = createMockHost(plugin.id, plugin.permissions);
         plugin.settings?.reset();
         try {
           plugin.start();
