@@ -1081,6 +1081,59 @@ fn volumes_need_the_permission() {
 }
 
 #[test]
+fn voice_boosts_needs_the_permission() {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("zero-perm-plugin", &[]).expect("broker");
+    assert!(broker.permissions().is_empty());
+    let manifest = manifest("zero-perm-plugin", true, broker.permissions());
+    let src = r#"
+export default {
+    id: "zero-perm-plugin",
+    name: "ZeroPerm",
+    start(ctx) {
+        const raw = ctx.host.voice.boosts();
+        ctx.log("info", "BOOSTS_OK=" + raw);
+    }
+};
+"#;
+    let err = runtime
+        .load_js_plugin_with_broker(manifest, broker, src, "zero-perm.js")
+        .expect_err("voice.boosts must require VOICE_VOLUME");
+    let msg = err.to_string();
+    assert!(msg.contains("permission denied"), "unexpected error: {msg}");
+    assert!(msg.contains("VOICE_VOLUME"), "unexpected error: {msg}");
+    assert!(msg.contains("voice.boosts"), "unexpected error: {msg}");
+    assert!(bridge.logs.lock().is_empty());
+}
+
+#[test]
+fn voice_boosts_succeeds_with_permission() {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("boosts-reader", &["voice:volume"]).expect("broker");
+    let manifest = manifest("boosts-reader", true, broker.permissions());
+    let src = r#"
+export default {
+    id: "boosts-reader",
+    name: "BoostsReader",
+    start(ctx) {
+        ctx.log("info", ctx.host.voice.boosts());
+    }
+};
+"#;
+    runtime
+        .load_js_plugin_with_broker(manifest, broker, src, "boosts-reader.js")
+        .expect("voice.boosts should succeed with VOICE_VOLUME");
+    assert_eq!(
+        *bridge.logs.lock(),
+        [(
+            "boosts-reader".to_owned(),
+            "info".to_owned(),
+            r#"{"people":{"42":250.0},"streams":{}}"#.to_owned(),
+        )]
+    );
+}
+
+#[test]
 fn quickjs_full_host_surface_and_esm_virtual_module() {
     let (runtime, bridge, frames) = make_runtime();
     assert!(!runtime.wasm_host().is_initialized());
