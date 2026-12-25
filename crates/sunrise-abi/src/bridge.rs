@@ -238,6 +238,18 @@ pub trait SlotCommitSink: Send + Sync {
 
 pub trait StylesheetRegistry: Send + Sync {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError>;
+    fn upsert_stylesheet_with_enabled(
+        &self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let id = sheet.id.clone();
+        self.upsert_stylesheet(sheet)?;
+        if !enabled {
+            self.set_stylesheet_enabled(&id, false)?;
+        }
+        Ok(())
+    }
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError>;
     fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError>;
     fn list_stylesheet_ids(&self) -> Vec<String>;

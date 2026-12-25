@@ -457,12 +457,13 @@ describe("@sunrise/vencord-compat", () => {
       id: "dm1",
       guild_id: null,
       channel_type: 1,
-      name: "200",
+      name: null,
       topic: null,
       position: 0,
       parent_id: null,
       nsfw: false,
       last_message_id: null,
+      recipient_ids: ["200"],
     });
     const dmMsg = {
       id: "m1",

@@ -1,7 +1,8 @@
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat};
-use std::io::Cursor;
-use std::path::Path;
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, Prefix};
 use sunrise_abi::WallpaperSpec;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -20,6 +21,56 @@ use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain1, IDXGIFactory
 use crate::d3d11_renderer::{UNDERLAY_PS_HLSL, UNDERLAY_VS_HLSL, compile_hlsl};
 use crate::dcomp::create_premultiplied_swapchain_desc;
 use crate::error::GpuiError;
+
+pub const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn is_safe_local_wallpaper_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/??/")
+        || (trimmed.contains('/') && trimmed.contains('\\'))
+        || trimmed.contains("://")
+        || trimmed
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return false;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive_prefix {
+        if bytes.len() < 3 || (bytes[2] != b'\\' && bytes[2] != b'/') {
+            return false;
+        }
+        if trimmed[2..].contains(':') {
+            return false;
+        }
+    } else if trimmed.contains(':') {
+        return false;
+    }
+
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::ParentDir => return false,
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) => {}
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_)
+                | Prefix::VerbatimDisk(_) => return false,
+            },
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WallpaperFitMode {
@@ -82,8 +133,57 @@ impl UnderlayWallpaper {
     }
 
     pub fn load_from_path(path: &Path, spec: &WallpaperSpec) -> Result<Self, GpuiError> {
-        let bytes = std::fs::read(path)
+        let Some(path_str) = path.to_str() else {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper path is not valid UTF-8".to_owned(),
+            ));
+        };
+        if !is_safe_local_wallpaper_path(path_str) {
+            return Err(GpuiError::WallpaperDecode(
+                "unsafe wallpaper path rejected".to_owned(),
+            ));
+        }
+
+        let max_bytes = MAX_WALLPAPER_BYTES as u64;
+        let pre_meta = std::fs::metadata(path)
             .map_err(|e| GpuiError::WallpaperDecode(format!("{}: {e}", path.display())))?;
+        if !pre_meta.is_file() {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper path is not a regular file".to_owned(),
+            ));
+        }
+        if pre_meta.len() > max_bytes {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper file exceeds maximum size".to_owned(),
+            ));
+        }
+
+        let file = File::open(path)
+            .map_err(|e| GpuiError::WallpaperDecode(format!("{}: {e}", path.display())))?;
+        let open_meta = file
+            .metadata()
+            .map_err(|e| GpuiError::WallpaperDecode(format!("{}: {e}", path.display())))?;
+        if !open_meta.is_file() {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper path is not a regular file".to_owned(),
+            ));
+        }
+        if open_meta.len() > max_bytes {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper file exceeds maximum size".to_owned(),
+            ));
+        }
+
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| GpuiError::WallpaperDecode(format!("{}: {e}", path.display())))?;
+        if bytes.len() > MAX_WALLPAPER_BYTES {
+            return Err(GpuiError::WallpaperDecode(
+                "wallpaper file exceeds maximum size".to_owned(),
+            ));
+        }
+
         Self::load_from_bytes(&bytes, spec)
     }
 

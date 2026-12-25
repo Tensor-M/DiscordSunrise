@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayInterceptOutcome,
+    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayEventRef,
+    GatewayInterceptOutcome,
     HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
     ShadowStoreReader, StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
@@ -310,7 +311,7 @@ impl SunriseCoreSession {
         bridge.attach_runtime_meta(runtime.meta().clone());
 
         let rt_for_gw: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
-        bridge.gateway_pipeline().register_inbound_fn(
+        bridge.gateway_pipeline().register_inbound_ref_fn(
             "sunrise-runtime",
             0,
             EventPredicate::allow_all_including_high_frequency(),
@@ -318,7 +319,7 @@ impl SunriseCoreSession {
                 let Some(rt) = rt_for_gw.upgrade() else {
                     return GatewayInterceptOutcome::Pass;
                 };
-                match rt.dispatch_gateway_event(event) {
+                match rt.dispatch_gateway_event_ref(event) {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         tracing::warn!(error = %err, event = %event.name, "gateway plugin dispatch failed");
@@ -1409,10 +1410,7 @@ impl SunriseCoreSession {
             diagnostics: sheet.diagnostics.clone(),
         };
 
-        self.bridge.upsert_stylesheet(sheet)?;
-        if !enabled {
-            self.bridge.set_stylesheet_enabled(&id, false)?;
-        }
+        self.bridge.upsert_stylesheet_with_enabled(sheet, enabled)?;
         {
             let mut drawer = self.bridge.gpui().drawer.lock();
             drawer.themes.retain(|t| t.id != id);
@@ -1527,6 +1525,13 @@ impl SunriseCoreSession {
         let snap = (*watcher.snapshot()).clone();
         self.bridge.gpui().upsert_stylesheet(snap)?;
         Ok(Some(evt.compile_us))
+    }
+
+    pub fn process_gateway_event_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+    ) -> GatewayInterceptOutcome {
+        self.bridge.dispatch_inbound_gateway_ref(event)
     }
 
     pub fn process_gateway_event(
@@ -2426,7 +2431,9 @@ impl SunriseCoreSession {
             now_ms,
             delta_ms,
             bounds_tree,
-            &move |slot_id, sf| bridge.build_template_context(slot_id, sf),
+            &move |plugin_id, slot_id, sf, eval| {
+                bridge.with_template_context(plugin_id, slot_id, sf, eval);
+            },
         );
 
         for cmd in &output.drawer_commands {
@@ -2614,6 +2621,7 @@ impl SunriseCoreSession {
                     &CompileOptions {
                         id: "quick-css.user",
                         default_layer: LayerOrder::User,
+                        base_dir: Some(self.data_dir()),
                         load_fonts: false,
                         ..CompileOptions::default()
                     },

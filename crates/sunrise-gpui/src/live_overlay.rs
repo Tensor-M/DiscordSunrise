@@ -18,7 +18,7 @@ use crate::d3d11_renderer::D3D11OverlayRenderer;
 use crate::dcomp::{commit_devices_without_callback, set_global_overlay_visible};
 use crate::drawer::DrawerCommand;
 use crate::error::GpuiError;
-use crate::slots::{BoundsTreeSnapshot, MapTemplateContext};
+use crate::slots::{BoundsTreeSnapshot, MapTemplateContext, TemplateContextProvider};
 use crate::underlay::D3D11UnderlayRenderer;
 use crate::GpuiSubsystem;
 
@@ -163,7 +163,7 @@ impl LiveOverlayHost {
         gpui: &GpuiSubsystem,
         hwnd: HWND,
         bounds_tree: &BoundsTreeSnapshot,
-        template_ctx_provider: &dyn Fn(&str, u64) -> MapTemplateContext,
+        template_ctx_provider: &TemplateContextProvider<'_>,
         on_drawer_cmd: &mut dyn FnMut(DrawerCommand),
     ) -> Result<bool, GpuiError> {
         let now = Instant::now();
@@ -317,6 +317,7 @@ impl LiveOverlayHost {
             self.test_create_headless_renderer(width, height)?;
         }
         let bounds = BoundsTreeSnapshot::new();
+        let empty_ctx = MapTemplateContext::default();
         let step = gpui.tick_frame(
             width as f32,
             height as f32,
@@ -324,7 +325,7 @@ impl LiveOverlayHost {
             1000,
             16,
             &bounds,
-            &|_, _| MapTemplateContext::default(),
+            &|_, _, _, eval| eval(&empty_ctx),
         );
         let prims = gpui.egui_ctx.lock().tessellate(step.egui_output.shapes, 1.0);
         let gpu = self.gpu.as_mut().expect("gpu initialized");

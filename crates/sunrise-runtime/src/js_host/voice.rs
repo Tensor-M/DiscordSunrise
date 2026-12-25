@@ -67,8 +67,13 @@ fn build_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> rquickjs::R
     voice.set("setVolume", set)?;
 
     let st = state.clone();
+    let boosts = move || -> Result<String, RuntimeError> {
+        st.broker
+            .require(PluginPermission::VOICE_VOLUME, "voice.boosts")?;
+        Ok(serde_json::to_string(&st.bridge.volume_boosts())?)
+    };
     let boosts = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-        serde_json::to_string(&st.bridge.volume_boosts()).map_err(|e| throw_js(&ctx, e.into()))
+        boosts().map_err(|e| throw_js(&ctx, e))
     })?;
     voice.set("boosts", boosts)?;
 

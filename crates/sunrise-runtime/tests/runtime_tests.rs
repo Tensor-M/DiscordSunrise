@@ -1081,6 +1081,59 @@ fn volumes_need_the_permission() {
 }
 
 #[test]
+fn voice_boosts_needs_the_permission() {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("zero-perm-plugin", &[]).expect("broker");
+    assert!(broker.permissions().is_empty());
+    let manifest = manifest("zero-perm-plugin", true, broker.permissions());
+    let src = r#"
+export default {
+    id: "zero-perm-plugin",
+    name: "ZeroPerm",
+    start(ctx) {
+        const raw = ctx.host.voice.boosts();
+        ctx.log("info", "BOOSTS_OK=" + raw);
+    }
+};
+"#;
+    let err = runtime
+        .load_js_plugin_with_broker(manifest, broker, src, "zero-perm.js")
+        .expect_err("voice.boosts must require VOICE_VOLUME");
+    let msg = err.to_string();
+    assert!(msg.contains("permission denied"), "unexpected error: {msg}");
+    assert!(msg.contains("VOICE_VOLUME"), "unexpected error: {msg}");
+    assert!(msg.contains("voice.boosts"), "unexpected error: {msg}");
+    assert!(bridge.logs.lock().is_empty());
+}
+
+#[test]
+fn voice_boosts_succeeds_with_permission() {
+    let (runtime, bridge, _) = make_runtime();
+    let broker = PermissionBroker::from_scopes("boosts-reader", &["voice:volume"]).expect("broker");
+    let manifest = manifest("boosts-reader", true, broker.permissions());
+    let src = r#"
+export default {
+    id: "boosts-reader",
+    name: "BoostsReader",
+    start(ctx) {
+        ctx.log("info", ctx.host.voice.boosts());
+    }
+};
+"#;
+    runtime
+        .load_js_plugin_with_broker(manifest, broker, src, "boosts-reader.js")
+        .expect("voice.boosts should succeed with VOICE_VOLUME");
+    assert_eq!(
+        *bridge.logs.lock(),
+        [(
+            "boosts-reader".to_owned(),
+            "info".to_owned(),
+            r#"{"people":{"42":250.0},"streams":{}}"#.to_owned(),
+        )]
+    );
+}
+
+#[test]
 fn quickjs_full_host_surface_and_esm_virtual_module() {
     let (runtime, bridge, frames) = make_runtime();
     assert!(!runtime.wasm_host().is_initialized());
@@ -2496,15 +2549,15 @@ globalThis.__sunrise_register({
             ctx.gui.insertBefore("r-nameless", "#account-row", " ", "[]");
         } catch {}
         ctx.gui.hide("r-hide", "[id^=\"upsell-\"]");
-        ctx.gui.registerSvgAsset("icons/my-plug.svg", "<svg viewBox=\"0 0 24 24\"></svg>");
+        ctx.gui.registerSvgAsset("sunrise/icons/gui-plug/my-plug.svg", "<svg viewBox=\"0 0 24 24\"></svg>");
         ctx.gui.addChatbarButton(JSON.stringify({
             button_id: "st-btn",
             plugin_id: "",
             anchor: "left-of-gift",
             tooltip: "Toggle",
             icon_id: 0,
-            svg_asset_path: "icons/my-plug.svg",
-            active_svg_asset_path: "icons/my-plug.svg",
+            svg_asset_path: "sunrise/icons/gui-plug/my-plug.svg",
+            active_svg_asset_path: "sunrise/icons/gui-plug/my-plug.svg",
             active: true,
             handler_id: 77
         }));
@@ -5571,4 +5624,133 @@ fn undoing_a_command_leaves_the_others() {
     assert_eq!(command_names(&runtime), ["three"]);
     assert_eq!(reply(&runtime, "/three").as_deref(), Some("three"));
     assert_eq!(bridge.commands.lock().len(), 1);
+}
+
+#[test]
+fn plugin_svg_scoping_and_quotas_block_hijacking_and_host_memory_exhaustion() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::UI_SLOTS;
+
+    // 1. Compliant victim plugin registers its own icon.
+    let victim_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const p = ctx.gui.registerSvgIcon("badge", '<svg id="victim-badge"/>');
+                if (p !== "sunrise/icons/victim/badge.svg") {
+                    throw new Error("unexpected normalized path: " + p);
+                }
+            }
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("victim", false, perms), victim_script, "victim.js")
+        .expect("load victim plugin");
+    assert_eq!(
+        bridge
+            .svg_assets
+            .lock()
+            .get(&("victim".to_owned(), "sunrise/icons/victim/badge.svg".to_owned()))
+            .map(Vec::as_slice),
+        Some(b"<svg id=\"victim-badge\"/>".as_slice())
+    );
+
+    // 2. Malicious plugin attempts cross-plugin overwrite, built-in icon hijack,
+    //    traversal, 1 MiB loop exhaustion, and 32 KiB overwrite loop exceeding 512 KiB.
+    let evil_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const mustFail = (label, fn) => {
+                    try {
+                        fn();
+                    } catch (e) {
+                        return String(e);
+                    }
+                    throw new Error("expected failure for: " + label);
+                };
+
+                const e1 = mustFail("cross-plugin overwrite", () => {
+                    ctx.gui.registerSvgAsset("sunrise/icons/victim/badge.svg", '<svg id="hijacked-victim"/>');
+                });
+                if (!e1.includes("invalid argument")) throw new Error("unexpected e1: " + e1);
+
+                const e2 = mustFail("builtin icon hijack", () => {
+                    ctx.gui.registerSvgIcon("icons/Download.svg", '<svg id="hijacked-builtin"/>');
+                });
+                if (!e2.includes("invalid argument")) throw new Error("unexpected e2: " + e2);
+
+                const e3 = mustFail("traversal", () => {
+                    ctx.gui.registerSvgAsset("sunrise/icons/evil/../victim/badge.svg", '<svg/>');
+                });
+                if (!e3.includes("invalid argument")) throw new Error("unexpected e3: " + e3);
+
+                const chunk = "<svg>" + " ".repeat(1024 * 1024) + "</svg>";
+                for (let i = 0; i < 24; i++) {
+                    const err = mustFail("1 MiB loop " + i, () => {
+                        ctx.gui.registerSvgAsset("sunrise/icons/evil/leak.svg", chunk);
+                    });
+                    if (!err.includes("quota exceeded")) throw new Error("unexpected 1MiB err: " + err);
+                }
+
+                // Compliant self-scoped registration still works.
+                const okPath = ctx.gui.registerSvgIcon("ok-icon", '<svg id="evil-ok"/>');
+                if (okPath !== "sunrise/icons/evil/ok-icon.svg") {
+                    throw new Error("unexpected okPath: " + okPath);
+                }
+
+                // Trigger live post-load overwrite quota exhaustion on click.
+                ctx.slots.onEvent(1, () => {
+                    let hitQuota = false;
+                    for (let i = 0; i < 20; i++) {
+                        const pad = "a".repeat(48 * 1024);
+                        try {
+                            ctx.gui.registerSvgAsset("sunrise/icons/evil/leak.svg", `<svg id="${i}">${pad}</svg>`);
+                        } catch (e) {
+                            if (String(e).includes("quota exceeded")) {
+                                hitQuota = true;
+                                break;
+                            }
+                            throw e;
+                        }
+                    }
+                    if (!hitQuota) {
+                        throw new Error("expected lifetime quota exceeded");
+                    }
+                });
+            }
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("evil", false, perms), evil_script, "evil.js")
+        .expect("load evil plugin");
+    runtime
+        .dispatch_ui_event("evil", 1, UiEvent::Click)
+        .expect("quota test click");
+
+    // Verify zero foreign paths reached HostBridge::register_svg_asset and victim is intact.
+    {
+        let assets = bridge.svg_assets.lock();
+        for (pid, path) in assets.keys() {
+            assert!(
+                path.starts_with(&format!("sunrise/icons/{pid}/")),
+                "foreign path reached bridge: plugin={pid} path={path}"
+            );
+        }
+        assert_eq!(
+            assets
+                .get(&("victim".to_owned(), "sunrise/icons/victim/badge.svg".to_owned()))
+                .map(Vec::as_slice),
+            Some(b"<svg id=\"victim-badge\"/>".as_slice())
+        );
+    }
+
+    // Unloading evil does not remove victim's asset.
+    runtime.unload_plugin("evil").expect("unload evil");
+    assert_eq!(
+        bridge
+            .svg_assets
+            .lock()
+            .get(&("victim".to_owned(), "sunrise/icons/victim/badge.svg".to_owned()))
+            .map(Vec::as_slice),
+        Some(b"<svg id=\"victim-badge\"/>".as_slice())
+    );
 }

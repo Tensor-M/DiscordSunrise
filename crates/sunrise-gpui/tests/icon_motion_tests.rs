@@ -54,7 +54,8 @@ fn drawn(tree: &RetainedNode, surface: &str) -> (i16, ColorValue) {
 #[test]
 fn an_icon_swings_once_when_the_pointer_gets_on_its_button() {
     sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
-    register_plugin_svg_asset("motion-test", "pad", SVG.as_bytes().to_vec());
+    register_plugin_svg_asset("motion-test", "pad", SVG.as_bytes().to_vec())
+        .expect("register motion svg");
     let moving = button("sunrise/icons/motion-test/pad.svg", Some(HoverMotion::Swing));
     let still = button("sunrise/icons/motion-test/pad.svg", None);
     let frame = || {

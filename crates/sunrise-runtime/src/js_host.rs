@@ -30,11 +30,12 @@ use sunrise_abi::ui::{
     ModalSpec, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
+    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, ReplyMove,
-    RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
-    UiNode, UiOp,
+    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
+    PluginSvgQuotaTracker, ReplyMove, RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch,
+    Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
+    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
 
 use crate::commands::CommandRegistry;
@@ -213,6 +214,7 @@ struct PluginHostState {
     promises: Arc<promises::PluginPromises>,
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
+    svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
 }
 
 impl PluginHostState {
@@ -229,6 +231,7 @@ impl PluginHostState {
         promises: Arc<promises::PluginPromises>,
         outgoing: outgoing::MessageListeners,
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
+        svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -249,7 +252,49 @@ impl PluginHostState {
             promises,
             outgoing,
             plugin_ref_slot,
+            svg_quotas,
         }
+    }
+
+    fn stage_or_register_svg_asset(
+        &self,
+        raw_path: &str,
+        svg_source: String,
+    ) -> Result<String, RuntimeError> {
+        let asset_path = normalize_and_validate_plugin_svg_path(&self.plugin_id, raw_path)?;
+        let bytes = svg_source.into_bytes();
+        validate_plugin_svg_bytes(&bytes)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            self.svg_quotas.lock().check_staged(
+                &self.plugin_id,
+                &pending.svg_assets,
+                &asset_path,
+                &bytes,
+            )?;
+            if !pending
+                .svg_assets
+                .iter()
+                .any(|(p, b)| p == &asset_path && b == &bytes)
+            {
+                pending.svg_assets.push((asset_path.clone(), bytes));
+            }
+        } else {
+            self.svg_quotas.lock().check_can_register(
+                &self.plugin_id,
+                &asset_path,
+                &bytes,
+            )?;
+            let bytes_for_quota = bytes.clone();
+            self.bridge
+                .register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
+            self.svg_quotas.lock().record_registered(
+                &self.plugin_id,
+                asset_path.clone(),
+                &bytes_for_quota,
+            );
+        }
+        Ok(asset_path)
     }
 
     fn is_staging(&self) -> bool {
@@ -371,7 +416,18 @@ impl PluginHostState {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
         }
         for (asset_path, bytes) in mutations.svg_assets {
-            self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
+            let normalized = normalize_and_validate_plugin_svg_path(&self.plugin_id, &asset_path)?;
+            self.svg_quotas
+                .lock()
+                .check_can_register(&self.plugin_id, &normalized, &bytes)?;
+            let bytes_for_quota = bytes.clone();
+            self.bridge
+                .register_svg_asset(&self.plugin_id, &normalized, bytes)?;
+            self.svg_quotas.lock().record_registered(
+                &self.plugin_id,
+                normalized,
+                &bytes_for_quota,
+            );
         }
         for button_id in mutations.removed_chatbar_buttons {
             let _ = self.bridge.remove_chatbar_button(&self.plugin_id, &button_id);
@@ -413,6 +469,7 @@ impl PluginHostState {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
+        self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
@@ -631,6 +688,7 @@ pub struct JsHost {
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
     timer_alarm: Arc<timers::TimerAlarm>,
     messages_out_of_reach: Arc<AtomicBool>,
+    svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -793,6 +851,7 @@ impl JsHost {
             plugins: Mutex::new(FxHashMap::default()),
             timer_alarm: Arc::default(),
             messages_out_of_reach: Arc::default(),
+            svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
         })
     }
 
@@ -925,19 +984,26 @@ impl JsHost {
         &self,
         event: &GatewayEvent,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
+        self.dispatch_gateway_event_ref(event.as_ref())
+    }
+
+    pub fn dispatch_gateway_event_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>, PermissionBroker)> = {
             let plugins = self.plugins.lock();
             plugins
                 .iter()
                 .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
                 .filter_map(|(id, p)| {
-                    let listeners = p.host_state.list_gateway_listeners(&event.name);
+                    let listeners = p.host_state.list_gateway_listeners(event.name);
                     let has_matching_hook = p.has_gateway_hook
                         && (p.manifest.subscribed_events.is_empty()
                             || p.manifest
                                 .subscribed_events
                                 .iter()
-                                .any(|e| e == "*" || e.eq_ignore_ascii_case(&event.name)));
+                                .any(|e| e == "*" || e.eq_ignore_ascii_case(event.name)));
                     if listeners.is_empty() && !has_matching_hook {
                         return None;
                     }
@@ -950,7 +1016,7 @@ impl JsHost {
         }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut mutated_event: Option<GatewayEvent> = None;
+        let mut mutated_payload: Option<String> = None;
         let mut cached_event_json: Option<String> = None;
         for (plugin_id, handle, listeners, broker) in targets {
             if !listeners.is_empty() {
@@ -959,21 +1025,28 @@ impl JsHost {
                     let event_json = match cached_event_json.as_deref() {
                         Some(json) => json,
                         None => {
-                            let current = mutated_event.as_ref().unwrap_or(event);
-                            cached_event_json.insert(serialize_dispatch_payload(current)?)
+                            let current = GatewayEventRef {
+                                payload_json: mutated_payload
+                                    .as_deref()
+                                    .unwrap_or(event.payload_json),
+                                ..event
+                            };
+                            cached_event_json.insert(serialize_dispatch_payload(&current)?)
                         }
                     };
-                    let outcome_opt = match handle.call_dispatcher("gateway_listener", &id_str, Some(event_json)) {
-                        Ok(opt) => opt,
-                        Err(err) => {
-                            let msg = err.to_string();
-                            self.bridge.log_plugin(&plugin_id, "error", &msg);
-                            if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
-                                p.last_error = Some(msg);
+                    let outcome_opt =
+                        match handle.call_dispatcher("gateway_listener", &id_str, Some(event_json))
+                        {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.bridge.log_plugin(&plugin_id, "error", &msg);
+                                if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                                    p.last_error = Some(msg);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                    };
+                        };
                     if let Some(raw) = outcome_opt {
                         match parse_gateway_outcome(&raw) {
                             GatewayInterceptOutcome::Pass => {}
@@ -984,12 +1057,7 @@ impl JsHost {
                             }
                             GatewayInterceptOutcome::MutateJson(next_json) => {
                                 if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                    let current = mutated_event.get_or_insert_with(|| {
-                                        #[cfg(test)]
-                                        dispatch_metrics::record_gateway_clone();
-                                        event.clone()
-                                    });
-                                    current.payload_json = next_json;
+                                    mutated_payload = Some(next_json);
                                     cached_event_json = None;
                                 }
                             }
@@ -1000,8 +1068,13 @@ impl JsHost {
                 let event_json = match cached_event_json.as_deref() {
                     Some(json) => json,
                     None => {
-                        let current = mutated_event.as_ref().unwrap_or(event);
-                        cached_event_json.insert(serialize_dispatch_payload(current)?)
+                        let current = GatewayEventRef {
+                            payload_json: mutated_payload
+                                .as_deref()
+                                .unwrap_or(event.payload_json),
+                            ..event
+                        };
+                        cached_event_json.insert(serialize_dispatch_payload(&current)?)
                     }
                 };
                 let outcome_opt = match handle.call_dispatcher("gateway_hook", event_json, None) {
@@ -1025,12 +1098,7 @@ impl JsHost {
                         }
                         GatewayInterceptOutcome::MutateJson(next_json) => {
                             if broker.has(PluginPermission::GATEWAY_MUTATE) {
-                                let current = mutated_event.get_or_insert_with(|| {
-                                    #[cfg(test)]
-                                    dispatch_metrics::record_gateway_clone();
-                                    event.clone()
-                                });
-                                current.payload_json = next_json;
+                                mutated_payload = Some(next_json);
                                 cached_event_json = None;
                             }
                         }
@@ -1038,8 +1106,8 @@ impl JsHost {
                 }
             }
         }
-        if let Some(current) = mutated_event {
-            Ok(GatewayInterceptOutcome::MutateJson(current.payload_json))
+        if let Some(payload_json) = mutated_payload {
+            Ok(GatewayInterceptOutcome::MutateJson(payload_json))
         } else {
             Ok(GatewayInterceptOutcome::Pass)
         }
@@ -1365,6 +1433,7 @@ impl JsHost {
             promises::PluginPromises::new(self.timer_alarm.clone()),
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
             Arc::downgrade(&plugin_ref_slot),
+            self.svg_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -3328,15 +3397,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgAsset")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let bytes = svg_source.into_bytes();
-            if st.is_staging() {
-                st.pending.lock().svg_assets.push((asset_path, bytes));
-                Ok(())
-            } else {
-                st.bridge
-                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_register_svg_asset(&asset_path, svg_source)
+                .map(|_| ())
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3461,22 +3524,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgIcon")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let clean = name.trim().trim_start_matches('/');
-            let asset_path = if clean.contains('/') && clean.ends_with(".svg") {
-                clean.to_owned()
-            } else {
-                let stem = clean.strip_suffix(".svg").unwrap_or(clean);
-                format!("sunrise/icons/{}/{stem}.svg", st.plugin_id)
-            };
-            let bytes = svg_source.into_bytes();
-            if st.is_staging() {
-                st.pending.lock().svg_assets.push((asset_path.clone(), bytes));
-            } else {
-                st.bridge
-                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
-                    .map_err(|e| throw_js(&ctx, e.into()))?;
-            }
-            Ok(asset_path)
+            st.stage_or_register_svg_asset(&name, svg_source)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3635,13 +3684,11 @@ mod dispatch_metrics {
     thread_local! {
         static CALL_DISPATCHER_COUNT: Cell<usize> = const { Cell::new(0) };
         static SERIALIZE_COUNT: Cell<usize> = const { Cell::new(0) };
-        static GATEWAY_CLONE_COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn reset() {
         CALL_DISPATCHER_COUNT.set(0);
         SERIALIZE_COUNT.set(0);
-        GATEWAY_CLONE_COUNT.set(0);
     }
 
     pub(super) fn record_call_dispatcher() {
@@ -3652,15 +3699,10 @@ mod dispatch_metrics {
         SERIALIZE_COUNT.set(SERIALIZE_COUNT.get() + 1);
     }
 
-    pub(super) fn record_gateway_clone() {
-        GATEWAY_CLONE_COUNT.set(GATEWAY_CLONE_COUNT.get() + 1);
-    }
-
-    pub(super) fn snapshot() -> (usize, usize, usize) {
+    pub(super) fn snapshot() -> (usize, usize) {
         (
             CALL_DISPATCHER_COUNT.get(),
             SERIALIZE_COUNT.get(),
-            GATEWAY_CLONE_COUNT.get(),
         )
     }
 }
@@ -3920,7 +3962,7 @@ mod dispatch_tests {
             host.load_plugin(m, broker, src, "index.js").expect("load");
         }
 
-        // 1. Unmatched gateway event: 0 QuickJS calls, 0 serializations, 0 clones.
+        // 1. Unmatched gateway event: 0 QuickJS calls, 0 serializations.
         let unmatched = GatewayEvent {
             name: "TYPING_START".to_owned(),
             domain_id: 0,
@@ -3931,9 +3973,9 @@ mod dispatch_tests {
         dispatch_metrics::reset();
         let outcome = host.dispatch_gateway_event(&unmatched).expect("unmatched");
         assert_eq!(outcome, GatewayInterceptOutcome::Pass);
-        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
 
-        // 2. Matched gateway event across 3 non-mutating plugins: 3 JS calls, 1 serialization, 0 clones.
+        // 2. Matched gateway event across 3 non-mutating plugins: 3 JS calls, 1 serialization.
         let matched = GatewayEvent {
             name: "MESSAGE_CREATE".to_owned(),
             domain_id: 0,
@@ -3944,7 +3986,7 @@ mod dispatch_tests {
         dispatch_metrics::reset();
         let outcome = host.dispatch_gateway_event(&matched).expect("matched");
         assert_eq!(outcome, GatewayInterceptOutcome::Pass);
-        assert_eq!(dispatch_metrics::snapshot(), (3, 1, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (3, 1));
 
         // 3. REST request across 3 listener-only plugins (no onRestRequest hook):
         //    3 JS calls (no hook calls!), 1 serialization (not 6!).
@@ -3957,7 +3999,7 @@ mod dispatch_tests {
         dispatch_metrics::reset();
         let out_req = host.dispatch_rest_request(&req).expect("rest req").expect("not cancelled");
         assert!(!out_req.headers.contains_key("authorization"));
-        assert_eq!(dispatch_metrics::snapshot(), (3, 1, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (3, 1));
 
         // 4. REST response when no plugin has response listeners or onRestResponse:
         //    0 JS calls, 0 serializations, still scrubs response headers!
@@ -3972,7 +4014,7 @@ mod dispatch_tests {
         dispatch_metrics::reset();
         let out_resp = host.dispatch_rest_response(&req, &resp).expect("rest resp");
         assert!(!out_resp.headers.contains_key("set-cookie"));
-        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
     }
 
     #[test]
@@ -4045,8 +4087,8 @@ mod dispatch_tests {
             gw_out,
             GatewayInterceptOutcome::MutateJson(r#"{"content":"start:a:b"}"#.to_owned())
         );
-        // 2 JS calls, 2 serializations (initial + after A mutated), 1 clone (on first mutation).
-        assert_eq!(dispatch_metrics::snapshot(), (2, 2, 1));
+        // 2 JS calls, 2 serializations (initial + after A mutated).
+        assert_eq!(dispatch_metrics::snapshot(), (2, 2));
 
         let req = RestRequest {
             method: HttpMethod::Get,
@@ -4057,7 +4099,7 @@ mod dispatch_tests {
         dispatch_metrics::reset();
         let req_out = host.dispatch_rest_request(&req).expect("req").expect("some");
         assert_eq!(req_out.body.as_deref(), Some("/test?a=1&b=2"));
-        assert_eq!(dispatch_metrics::snapshot(), (2, 2, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (2, 2));
 
         let resp = RestResponse {
             status: 200,
@@ -4068,7 +4110,7 @@ mod dispatch_tests {
         let resp_out = host.dispatch_rest_response(&req, &resp).expect("resp");
         assert_eq!(resp_out.body, "body:a:b");
         // 2 JS calls, 3 serializations (1 for req_json + 1 for initial resp + 1 after A mutated resp).
-        assert_eq!(dispatch_metrics::snapshot(), (2, 3, 0));
+        assert_eq!(dispatch_metrics::snapshot(), (2, 3));
     }
 
     #[test]

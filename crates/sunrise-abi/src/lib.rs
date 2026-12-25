@@ -1,3 +1,4 @@
+pub mod assets;
 mod avatar;
 pub mod bridge;
 pub mod caps;
@@ -12,6 +13,12 @@ pub mod store;
 pub mod ui;
 pub mod watchdog;
 
+pub use assets::{
+    MAX_PLUGIN_SVG_ASSET_BYTES, MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN, MAX_PLUGIN_SVG_LIFETIME_BYTES,
+    MAX_PLUGIN_SVG_PATH_LEN, PLUGIN_SVG_NAMESPACE_PREFIX, PluginSvgQuotaTracker,
+    SvgPayloadFingerprint, normalize_and_validate_plugin_svg_path, plugin_svg_namespace_prefix,
+    svg_payload_fingerprint, validate_plugin_svg_bytes,
+};
 pub use avatar::*;
 pub use bridge::{
     ActionKeybindRegistry, BridgeError, HostBridge, MessageBox, MetaStore, NoticeLevel, NoticeRequest,
@@ -116,7 +123,8 @@ pub use locators::{
 pub use proto::{
     CommandChoice, CommandChoiceValue, CommandDef, CommandInvocation, CommandOption,
     CommandOptionType, CommandResult, DispatchPhase,
-    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayInterceptOutcome, HttpMethod, is_login_event,
+    EndpointRuleAction, EndpointRuleSpec, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome,
+    HttpMethod, is_login_event,
     is_sensitive_rest_path,
     KeybindDef, ReplyMove, ReplyTo, RestRequest, RestResponse, SyntheticReplayRequest,
     is_forbidden_plugin_header, is_sensitive_header,
