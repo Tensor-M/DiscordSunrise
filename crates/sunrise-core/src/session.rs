@@ -1470,37 +1470,18 @@ impl SunriseCoreSession {
             return Ok(());
         }
         let gpui = self.bridge.gpui().clone();
-        let sources_for_cb = sources.clone();
         let watcher = StylesheetWatcher::start(
             sources,
             debounce,
             Some(Arc::new(move |evt| {
-                if evt.error.is_some() {
+                if evt.error.is_some() || evt.stylesheets.is_empty() {
                     return;
                 }
-                for src in &sources_for_cb {
-                    if let Ok(raw) = std::fs::read_to_string(&src.path) {
-                        let sheet = if src.is_legacy_theme {
-                            import_legacy_theme(&raw, &src.id, src.alias_map.as_ref(), src.path.parent())
-                        } else {
-                            compile_stylesheet_with_options(
-                                &raw,
-                                &CompileOptions {
-                                    id: &src.id,
-                                    default_layer: src.layer,
-                                    base_dir: src.path.parent(),
-                                    load_fonts: false,
-                                    ..CompileOptions::default()
-                                },
-                            )
-                        };
-                        let _ = gpui.upsert_stylesheet(sheet);
-                    }
-                }
+                let _ = gpui.upsert_stylesheets(evt.stylesheets);
             })),
         )?;
-        let initial = (*watcher.snapshot()).clone();
-        let _ = self.bridge.gpui().upsert_stylesheet(initial);
+        let initial = (*watcher.stylesheets_snapshot()).clone();
+        self.bridge.gpui().upsert_stylesheets(initial)?;
         *self.stylesheet_watcher.lock() = Some(watcher);
         Ok(())
     }
@@ -1511,8 +1492,6 @@ impl SunriseCoreSession {
             return Ok(None);
         };
         let evt = watcher.reload_now()?;
-        let snap = (*watcher.snapshot()).clone();
-        self.bridge.gpui().upsert_stylesheet(snap)?;
         Ok(Some(evt.compile_us))
     }
 

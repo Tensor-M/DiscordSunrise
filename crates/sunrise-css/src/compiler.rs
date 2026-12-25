@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sunrise_abi::css::{
     AlignValue, CompiledRule, CompiledSelector, CompiledStylesheet, DisplayValue, EffectPatch,
@@ -59,10 +60,17 @@ pub fn compile_stylesheet(input: &str) -> CompiledStylesheet {
     )
 }
 
+static COMPILE_STYLESHEET_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn compile_stylesheet_call_count() -> u64 {
+    COMPILE_STYLESHEET_CALL_COUNT.load(Ordering::Relaxed)
+}
+
 pub fn compile_stylesheet_with_options(
     input: &str,
     options: &CompileOptions<'_>,
 ) -> CompiledStylesheet {
+    COMPILE_STYLESHEET_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
     let ast = parse_stylesheet_with_options(input, options.parse_options);
     compile_ast(&ast, options)
 }

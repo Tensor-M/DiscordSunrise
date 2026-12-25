@@ -49,6 +49,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Context, FullOutput, RawInput, Rect, Vec2};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_abi::{
     BridgeError, CompiledStylesheet, HandlerId, LocatorTable, ModalSpec,
     SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake, StylesheetRegistry,
@@ -116,6 +117,7 @@ pub struct GpuiSubsystem {
     pub egui_ctx: Mutex<Context>,
     ui_event_tx: Sender<(HandlerId, UiEvent)>,
     ui_event_rx: Receiver<(HandlerId, UiEvent)>,
+    stylesheet_side_effects_count: AtomicU64,
 }
 
 impl GpuiSubsystem {
@@ -154,6 +156,7 @@ impl GpuiSubsystem {
             egui_ctx: Mutex::new(Context::default()),
             ui_event_tx,
             ui_event_rx,
+            stylesheet_side_effects_count: AtomicU64::new(0),
         }
     }
 
@@ -528,7 +531,13 @@ impl GpuiSubsystem {
         }
     }
 
+    pub fn stylesheet_side_effects_count(&self) -> u64 {
+        self.stylesheet_side_effects_count.load(Ordering::Relaxed)
+    }
+
     pub fn apply_merged_stylesheet_side_effects(&self, hwnd: Option<HWND>) {
+        self.stylesheet_side_effects_count
+            .fetch_add(1, Ordering::Relaxed);
         let merged = self.scope_tree.read().merged_stylesheet().clone();
         let translucent = merged
             .wallpaper
@@ -551,6 +560,16 @@ impl GpuiSubsystem {
             }
         }
         self.sync_fast_path_flags();
+    }
+
+    pub fn upsert_stylesheets(&self, sheets: Vec<CompiledStylesheet>) -> Result<(), BridgeError> {
+        if sheets.is_empty() {
+            return Ok(());
+        }
+        self.scope_tree.write().upsert_stylesheets(sheets);
+        let hwnd = self.dcomp.lock().hwnd();
+        self.apply_merged_stylesheet_side_effects(hwnd);
+        Ok(())
     }
 }
 

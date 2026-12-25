@@ -2787,3 +2787,118 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
         "batch_boot_and_clicks metrics: wasm_dir(3)={wasm_elapsed:?}, themes_dir(4)={themes_elapsed:?}, 50_noop_clicks={noop_clicks_elapsed:?}"
     );
 }
+
+#[test]
+fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Instant;
+    use sunrise_css::compile_stylesheet_call_count;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let css_dir = tmp.path().join("watched_themes");
+    std::fs::create_dir_all(&css_dir).expect("create watched_themes");
+
+    let build_css = |file_idx: usize, color: &str| {
+        let mut out = format!("@layer user {{ :root {{ --bg-primary: {color}; }}\n");
+        for rule_idx in 0..200 {
+            out.push_str(&format!(
+                "#node-{file_idx}-{rule_idx} {{ padding: {}px; }}\n",
+                (rule_idx % 16) + 1
+            ));
+        }
+        out.push_str("}\n");
+        out
+    };
+
+    let mut sources = Vec::with_capacity(10);
+    for i in 0..10 {
+        let path = css_dir.join(format!("sheet-{i:02}.sunrise.css"));
+        std::fs::write(&path, build_css(i, &format!("#1010{:02x}", i + 1))).expect("write css");
+        sources.push(WatchSource {
+            id: format!("watched-{i:02}"),
+            path,
+            layer: LayerOrder::User,
+            is_legacy_theme: false,
+            alias_map: None,
+        });
+    }
+
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let gpui = session.bridge().gpui().clone();
+
+    // 1. Initial start_stylesheet_watcher: 10 compilations, 1 rebuild_selector_index, 1 side-effects pass.
+    let compiles_before_start = compile_stylesheet_call_count();
+    let rebuilds_before_start = gpui.scope_tree.read().selector_index_rebuild_count();
+    let effects_before_start = gpui.stylesheet_side_effects_count();
+    let t_start = Instant::now();
+    session
+        .start_stylesheet_watcher(sources.clone(), Duration::from_secs(60))
+        .expect("start_stylesheet_watcher");
+    let start_elapsed = t_start.elapsed();
+    let start_compiles = compile_stylesheet_call_count() - compiles_before_start;
+    let start_rebuilds = gpui.scope_tree.read().selector_index_rebuild_count() - rebuilds_before_start;
+    let start_effects = gpui.stylesheet_side_effects_count() - effects_before_start;
+
+    // 2. Manual reload_watched_stylesheets_now after editing the last watched file.
+    std::fs::write(&sources[9].path, build_css(9, "#334455")).expect("update sheet-09");
+    let compiles_before_reload = compile_stylesheet_call_count();
+    let rebuilds_before_reload = gpui.scope_tree.read().selector_index_rebuild_count();
+    let effects_before_reload = gpui.stylesheet_side_effects_count();
+    let t_reload = Instant::now();
+    let compile_us = session
+        .reload_watched_stylesheets_now()
+        .expect("reload_watched_stylesheets_now")
+        .expect("compile_us");
+    let reload_elapsed = t_reload.elapsed();
+    let reload_compiles = compile_stylesheet_call_count() - compiles_before_reload;
+    let reload_rebuilds =
+        gpui.scope_tree.read().selector_index_rebuild_count() - rebuilds_before_reload;
+    let reload_effects = gpui.stylesheet_side_effects_count() - effects_before_reload;
+
+    eprintln!(
+        "watcher_10x200 metrics: start_elapsed={start_elapsed:?} (compiles={start_compiles}, rebuilds={start_rebuilds}, side_effects={start_effects}); reload_elapsed={reload_elapsed:?} (compile_us={compile_us}, compiles={reload_compiles}, rebuilds={reload_rebuilds}, side_effects={reload_effects})"
+    );
+
+    assert_eq!(start_compiles, 10, "initial start should compile each watched file once");
+    assert_eq!(start_rebuilds, 1, "initial start should rebuild SelectorIndex once");
+    assert_eq!(start_effects, 1, "initial start should apply side effects once");
+
+    assert_eq!(reload_compiles, 10, "reload should compile each watched file once (not 2N)");
+    assert_eq!(reload_rebuilds, 1, "reload should rebuild SelectorIndex once in GPUI");
+    assert_eq!(reload_effects, 1, "reload should apply side effects once in GPUI");
+
+    // Verify all 10 individual stylesheet IDs are preserved (no stale watched-bundle entry).
+    let ids = gpui.list_stylesheet_ids();
+    assert_eq!(ids.len(), 10, "expected 10 individual stylesheet IDs, got {ids:?}");
+    for i in 0..10 {
+        assert!(ids.contains(&format!("watched-{i:02}")), "missing watched-{i:02}");
+    }
+    assert_eq!(
+        gpui.seams.theme_tokens.read().background_primary,
+        [0x33, 0x44, 0x55, 255]
+    );
+    assert_eq!(gpui.scope_tree.read().merged_stylesheet().rules.len(), 2000);
+
+    // 3. Transient error (missing file) retains previous GPUI state and skips GPUI upsert.
+    std::fs::remove_file(&sources[9].path).expect("remove sheet-09");
+    let rebuilds_before_err = gpui.scope_tree.read().selector_index_rebuild_count();
+    let effects_before_err = gpui.stylesheet_side_effects_count();
+    assert!(session.reload_watched_stylesheets_now().is_err());
+    assert_eq!(
+        gpui.scope_tree.read().selector_index_rebuild_count() - rebuilds_before_err,
+        0,
+        "failed reload must not rebuild SelectorIndex"
+    );
+    assert_eq!(
+        gpui.stylesheet_side_effects_count() - effects_before_err,
+        0,
+        "failed reload must not apply side effects"
+    );
+    assert_eq!(
+        gpui.seams.theme_tokens.read().background_primary,
+        [0x33, 0x44, 0x55, 255],
+        "failed reload must retain previous active GPUI tokens"
+    );
+}
+
