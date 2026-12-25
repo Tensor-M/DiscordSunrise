@@ -72,20 +72,21 @@ function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: strin
     ctx.store
       .getRelationships()
       .filter((person) => person.relationship_type === BLOCKED)
-      .map((person) => Number(person.user_id)),
+      .map((person) => String(person.user_id)),
   );
   const { ignoreSelf, ignoreBots } = settings.store;
-  const ignored = idsIn(settings.store.ignored);
-  const ignoredNumbers = ignored.map(Number);
+  const ignored = new Set(idsIn(settings.store.ignored));
   return (message, guildId = message.guild_id) => {
     const { author } = message;
     if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
-    if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(Number(author.id))) return true;
-    if (ignored.length === 0) return false;
-    if (ignored.includes(message.channel_id) || (guildId !== undefined && ignored.includes(guildId))) return true;
+    if ((ignoreSelf && String(author.id) === String(me)) || (ignoreBots && author.bot) || blocked.has(String(author.id))) {
+      return true;
+    }
+    if (ignored.size === 0) return false;
+    if (ignored.has(String(message.channel_id)) || (guildId !== undefined && ignored.has(String(guildId)))) return true;
     const channel = ctx.store.getChannel(message.channel_id);
     if (!channel) return guildId === undefined;
-    return channel.parent_id !== null && ignoredNumbers.includes(Number(channel.parent_id));
+    return channel.parent_id !== null && channel.parent_id !== undefined && ignored.has(String(channel.parent_id));
   };
 }
 
@@ -195,7 +196,10 @@ export default definePlugin({
       removeSavedMessages(ctx),
 
       ctx.gateway.on("MESSAGE_DELETE", (event) => keep([String(event.id)], event.guild_id)),
-      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => keep(event.ids.map(String), event.guild_id)),
+      ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => {
+        if (!Array.isArray(event?.ids)) return;
+        keep(event.ids.map(String), event.guild_id);
+      }),
 
       ctx.gateway.on("MESSAGE_UPDATE", (event) => {
         if (!settings.store.logEdits || typeof event.content !== "string") return;

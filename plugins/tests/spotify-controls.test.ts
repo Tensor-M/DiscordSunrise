@@ -123,4 +123,20 @@ describe("SpotifyControls", () => {
     host.media.report(SONG);
     expect(texts()).toContain("Test Song");
   });
+
+  test("falls back safely on unknown repeat modes and prototype keys", () => {
+    for (const repeat of ["unknown", "toString"] as unknown as MediaState["repeat"][]) {
+      host.media.report({ ...SONG, repeat });
+      expect(node("repeat").tooltip).toBe("Repeat");
+      expect(use("repeat")).toEqual({ app: "spotify", command: "repeat", value: 2 });
+    }
+  });
+
+  test("disables playback and seek controls when song.can is missing", () => {
+    host.media.report({ ...SONG, can: undefined as unknown as MediaState["can"] });
+    expect(node("previous")).toMatchObject({ on_click: null, disabled: true });
+    expect(node("play")).toMatchObject({ on_click: null, disabled: true });
+    expect(node("next")).toMatchObject({ on_click: null, disabled: true });
+    expect(node("time").on_change).toBeNull();
+  });
 });

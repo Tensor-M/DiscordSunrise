@@ -48,6 +48,33 @@ describe("VolumeBooster", () => {
     volumeBooster.stop();
     host.cleanup();
   });
+
+  test("ignores unknown keys, non-finite values, and out-of-range limits", () => {
+    const host = createHost();
+    volumeBooster.start();
+    expect(host.voice.limit?.max).toBe(300);
+
+    volumeBooster.onSettingChange?.("other", 350);
+    volumeBooster.onSettingChange?.("max", "not-a-number");
+    volumeBooster.onSettingChange?.("max", Number.NaN);
+    volumeBooster.onSettingChange?.("max", Number.POSITIVE_INFINITY);
+    volumeBooster.onSettingChange?.("max", undefined);
+    volumeBooster.onSettingChange?.("max", 200);
+    volumeBooster.onSettingChange?.("max", 249);
+    volumeBooster.onSettingChange?.("max", 401);
+    volumeBooster.onSettingChange?.("max", null);
+    volumeBooster.onSettingChange?.("max", "");
+
+    expect(settings.store.max).toBe(300);
+    expect(host.voice.limit?.max).toBe(300);
+
+    volumeBooster.onSettingChange?.("max", 250);
+    expect(settings.store.max).toBe(250);
+    expect(host.voice.limit?.max).toBe(250);
+
+    volumeBooster.stop();
+    host.cleanup();
+  });
 });
 
 describe("ctx.voice", () => {

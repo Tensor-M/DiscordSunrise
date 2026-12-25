@@ -128,7 +128,7 @@ describe("MessageLogger", () => {
   test("/ml-ignore ignores a channel with its threads, or a server, and stops again", () => {
     const thread = "400000000000000002";
     host.state.channels.set(CHANNEL, { id: CHANNEL, name: "general", parent_id: null } as any);
-    host.state.channels.set(thread, { id: thread, name: "thread", parent_id: Number(CHANNEL) } as any);
+    host.state.channels.set(thread, { id: thread, name: "thread", parent_id: CHANNEL } as any);
     host.state.guilds.set(SERVER, { id: SERVER, name: "Cats, dogs" } as any);
     const ignore = (what?: string) => host.runCommand("ml-ignore", what ? { what } : {}, CHANNEL, SERVER);
     const isKept = (id: string, channel_id: string) => {
@@ -178,5 +178,40 @@ describe("MessageLogger", () => {
     host.timers.advance(1000);
     expect([...host.state.storage.keys()]).toEqual(["other"]);
     expect(host.timers.running).toBe(0);
+  });
+
+  test("does not collide 64-bit snowflakes for blocked users or ignored parent channels", () => {
+    const blockedId = "1234567890123456768";
+    const distinctId = "1234567890123456769";
+    host.state.relationships.push({ id: blockedId, user_id: blockedId, relationship_type: 2, nickname: null });
+
+    load("1", "from blocked", { author: { id: blockedId, username: "blocked" } });
+    load("2", "from distinct", { author: { id: distinctId, username: "distinct" } });
+    remove("1");
+    remove("2");
+    expect([...host.loaded.kept]).toEqual(["2"]);
+
+    const ignoredParent = "1234567890123456768";
+    const distinctParent = "1234567890123456769";
+    const ignoredThread = "500000000000000001";
+    const distinctThread = "500000000000000002";
+    host.state.channels.set(ignoredThread, { id: ignoredThread, name: "ignored-thread", parent_id: ignoredParent } as any);
+    host.state.channels.set(distinctThread, { id: distinctThread, name: "distinct-thread", parent_id: distinctParent } as any);
+    messageLogger.settings!.set("ignored", ignoredParent);
+
+    load("3", "in ignored parent", { channel_id: ignoredThread });
+    load("4", "in distinct parent", { channel_id: distinctThread });
+    host.emitGateway("MESSAGE_DELETE", { id: "3", channel_id: ignoredThread, guild_id: SERVER });
+    host.emitGateway("MESSAGE_DELETE", { id: "4", channel_id: distinctThread, guild_id: SERVER });
+    expect(host.loaded.kept.has("3")).toBe(false);
+    expect(host.loaded.kept.has("4")).toBe(true);
+  });
+
+  test("ignores malformed MESSAGE_DELETE_BULK payloads with non-array ids", () => {
+    load("1", "hello");
+    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: undefined, ...inServer })).toBe("Pass");
+    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: null, ...inServer })).toBe("Pass");
+    expect(host.emitGateway("MESSAGE_DELETE_BULK", { ids: "1", ...inServer })).toBe("Pass");
+    expect(host.loaded.kept.size).toBe(0);
   });
 });

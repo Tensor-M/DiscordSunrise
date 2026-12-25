@@ -56,6 +56,15 @@ const NEXT_REPEAT: Record<RepeatMode, { mode: RepeatMode; tooltip: string }> = {
   one: { mode: "off", tooltip: "Turn Off Repeat" },
 };
 
+const NO_CAPABILITIES = { play: false, next: false, previous: false, seek: false };
+
+function nextRepeat(repeat: RepeatMode | string | null | undefined): { mode: RepeatMode; tooltip: string } {
+  if (typeof repeat === "string" && Object.hasOwn(NEXT_REPEAT, repeat)) {
+    return NEXT_REPEAT[repeat as RepeatMode];
+  }
+  return NEXT_REPEAT.off;
+}
+
 interface Player {
   update(): void;
   stop(): void;
@@ -88,7 +97,7 @@ function startPlayer(ctx: SunriseClient): Player {
     next: handle(() => media.next("spotify")),
     seek: withNumber((ms) => media.seek("spotify", ms)),
     shuffle: handle(() => media.setShuffle("spotify", !song?.shuffle)),
-    repeat: handle(() => media.setRepeat("spotify", NEXT_REPEAT[song?.repeat ?? "off"].mode)),
+    repeat: handle(() => media.setRepeat("spotify", nextRepeat(song?.repeat).mode)),
     volume: withNumber((percent) => media.setVolume("spotify", percent / 100)),
     mute: handle(() => {
       const volume = song?.volume ?? 0;
@@ -160,7 +169,8 @@ function drawPlayer(
   on: Record<string, HandlerId>,
   icons: Record<OwnIcon, string>,
 ): VNode {
-  const { can, volume } = song;
+  const can = song.can ?? NO_CAPABILITIES;
+  const { volume } = song;
   const fill = { flexGrow: 1, flexShrink: 1, minWidth: 0 };
 
   const cover = ui.row(
@@ -213,7 +223,7 @@ function drawPlayer(
       iconButton(14, 16, {
         name: "repeat",
         icon: song.repeat === "one" ? icons["repeat-one"] : icons.repeat,
-        tooltip: NEXT_REPEAT[song.repeat].tooltip,
+        tooltip: nextRepeat(song.repeat).tooltip,
         onClick: on.repeat,
         isOn: song.repeat !== "off",
       }),

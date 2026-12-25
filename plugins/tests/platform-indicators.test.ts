@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { ChannelRecord, LoadedMessage, MessageRecord, UiNode } from "@sunrise/sdk";
-import platformIndicators, { DEVICES, settings } from "../builtin/platform-indicators.ts";
+import type { ChannelRecord, LoadedMessage, MessageRecord, PresenceRecord, UiNode } from "@sunrise/sdk";
+import platformIndicators, { DEVICES, devicesOf, settings } from "../builtin/platform-indicators.ts";
 import { createMockHost } from "./mock-host.ts";
 
 const MAYA = "200000000000000055";
@@ -145,5 +145,24 @@ describe("PlatformIndicators", () => {
     expect(shown()).toEqual(lists);
     settings.store.showInChat = true;
     expect(shown()).toContain("message-header-");
+  });
+
+  test("handles partial channel and presence records with nullish arrays", () => {
+    host.state.channels.set(CHANNEL, { id: CHANNEL, channel_type: 1, recipient_ids: null } as unknown as ChannelRecord);
+    host.state.presences.set(MAYA, {
+      user_id: MAYA,
+      desktop_status: "online",
+      activities: undefined,
+    } as unknown as PresenceRecord);
+    platformIndicators.start();
+
+    expect(icons(`dm-name-box-${CHANNEL}`).shown).toEqual([]);
+    expect(icons(`member-row-${MAYA}`)).toEqual({
+      shown: ["desktop icon-status-online"],
+      tooltips: ["Desktop: Online"],
+    });
+    expect(
+      devicesOf({ user_id: MAYA, desktop_status: "idle", activities: null } as unknown as PresenceRecord),
+    ).toEqual([{ icon: "device-desktop", tooltip: "Desktop: Idle", color: "icon-status-idle" }]);
   });
 });
