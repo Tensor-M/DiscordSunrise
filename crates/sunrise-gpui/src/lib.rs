@@ -542,11 +542,14 @@ impl GpuiSubsystem {
             .set_keyframes(merged.keyframes.clone());
 
         if let Some(wp_spec) = &merged.wallpaper {
-            let path = std::path::Path::new(&wp_spec.url_or_path);
-            if path.exists() {
-                if let Ok(loaded) = UnderlayWallpaper::load_from_path(path, wp_spec) {
-                    *self.underlay.write() = loaded;
-                    self.dcomp.lock().set_underlay_active(true);
+            let raw = wp_spec.url_or_path.trim();
+            if crate::underlay::is_safe_local_wallpaper_path(raw) {
+                let path = std::path::Path::new(raw);
+                if std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+                    if let Ok(loaded) = UnderlayWallpaper::load_from_path(path, wp_spec) {
+                        *self.underlay.write() = loaded;
+                        self.dcomp.lock().set_underlay_active(true);
+                    }
                 }
             }
         }
@@ -556,9 +559,22 @@ impl GpuiSubsystem {
 
 impl StylesheetRegistry for GpuiSubsystem {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError> {
-        self.scope_tree.write().upsert_stylesheet(sheet);
-        let hwnd = self.dcomp.lock().hwnd();
-        self.apply_merged_stylesheet_side_effects(hwnd);
+        self.upsert_stylesheet_with_enabled(sheet, true)
+    }
+
+    fn upsert_stylesheet_with_enabled(
+        &self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let prev_enabled = self
+            .scope_tree
+            .write()
+            .upsert_stylesheet_with_enabled(sheet, enabled);
+        if enabled || prev_enabled {
+            let hwnd = self.dcomp.lock().hwnd();
+            self.apply_merged_stylesheet_side_effects(hwnd);
+        }
         Ok(())
     }
 

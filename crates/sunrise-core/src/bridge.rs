@@ -915,6 +915,14 @@ impl StylesheetRegistry for SunriseHostBridge {
         self.gpui.upsert_stylesheet(sheet)
     }
 
+    fn upsert_stylesheet_with_enabled(
+        &self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        self.gpui.upsert_stylesheet_with_enabled(sheet, enabled)
+    }
+
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
         self.gpui.remove_stylesheet(stylesheet_id)
     }

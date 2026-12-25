@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path};
 
 use sunrise_abi::css::{
     AlignValue, CompiledRule, CompiledSelector, CompiledStylesheet, DisplayValue, EffectPatch,
@@ -130,12 +131,14 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
         }
     }
 
-    apply_wallpaper_from_vars(&vars, &mut sheet.wallpaper, &mut sheet.diagnostics);
+    apply_wallpaper_from_vars(&vars, options.base_dir, &mut sheet.wallpaper, &mut sheet.diagnostics);
 
     for item in &ast.items {
         match item {
             AstItem::Wallpaper(wp) => {
-                if let Some(spec) = compile_wallpaper_block(wp, &vars, &mut sheet.diagnostics) {
+                if let Some(spec) =
+                    compile_wallpaper_block(wp, &vars, options.base_dir, &mut sheet.diagnostics)
+                {
                     sheet.wallpaper = Some(spec);
                 }
             }
@@ -198,19 +201,30 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
                     let resolved =
                         resolve_vars_in_scope(&decl.value, &scope, &mut sheet.diagnostics, decl.line);
                     if let Some(url) = extract_url_arg(&resolved) {
-                        let animated = is_animated_url(&url);
-                        let existing = sheet.wallpaper.take().unwrap_or(WallpaperSpec {
-                            url_or_path: String::new(),
-                            opacity: 1.0,
-                            blur_px: 0.0,
-                            animated: false,
-                        });
-                        sheet.wallpaper = Some(WallpaperSpec {
-                            url_or_path: url,
-                            opacity: existing.opacity,
-                            blur_px: existing.blur_px,
-                            animated: existing.animated || animated,
-                        });
+                        match resolve_wallpaper_path(&url, options.base_dir) {
+                            Ok(validated_path) => {
+                                let animated = is_animated_url(&validated_path);
+                                let existing = sheet.wallpaper.take().unwrap_or(WallpaperSpec {
+                                    url_or_path: String::new(),
+                                    opacity: 1.0,
+                                    blur_px: 0.0,
+                                    animated: false,
+                                });
+                                sheet.wallpaper = Some(WallpaperSpec {
+                                    url_or_path: validated_path,
+                                    opacity: existing.opacity,
+                                    blur_px: existing.blur_px,
+                                    animated: existing.animated || animated,
+                                });
+                            }
+                            Err(err) => {
+                                sheet.diagnostics.push(ThemeImportDiagnostic {
+                                    line: decl.line,
+                                    severity: "warning".to_owned(),
+                                    message: format!("wallpaper path rejected: {err}"),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -588,9 +602,155 @@ fn compile_predicate(
     })
 }
 
+fn validate_relative_wallpaper_path(trimmed: &str) -> Result<&Path, CssError> {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.contains('/') && trimmed.contains('\\'))
+        || trimmed.contains(':')
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(CssError::Io("invalid wallpaper path".to_owned()));
+    }
+
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(CssError::Io("invalid wallpaper path".to_owned()));
+    }
+
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CssError::Io("invalid wallpaper path".to_owned()));
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(CssError::Io("invalid wallpaper path".to_owned()));
+    }
+
+    Ok(rel)
+}
+
+fn normalize_local_wallpaper_path(path: &Path) -> Result<String, CssError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| CssError::Io("wallpaper path is not valid UTF-8".to_owned()))?;
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return Err(CssError::Io(
+            "UNC wallpaper paths are not allowed".to_owned(),
+        ));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return Ok(stripped.to_owned());
+        }
+        return Err(CssError::Io(
+            "device wallpaper paths are not allowed".to_owned(),
+        ));
+    }
+    if raw.starts_with(r"\\") || raw.starts_with(r"\??\") || raw.starts_with("//") {
+        return Err(CssError::Io(
+            "UNC or device wallpaper paths are not allowed".to_owned(),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+pub fn resolve_wallpaper_path(raw: &str, base_dir: Option<&Path>) -> Result<String, CssError> {
+    let trimmed = raw.trim();
+    let rel_path = validate_relative_wallpaper_path(trimmed)?;
+
+    let dir = base_dir.ok_or_else(|| {
+        CssError::Io("local wallpaper path requires a theme base directory".to_owned())
+    })?;
+
+    let canonical_base = fs::canonicalize(dir)
+        .map_err(|_| CssError::Io("failed to resolve wallpaper base directory".to_owned()))?;
+    // Reject UNC/device base directories as well.
+    let _ = normalize_local_wallpaper_path(&canonical_base)?;
+
+    let candidate = canonical_base.join(rel_path);
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => {
+            let canonical_candidate = fs::canonicalize(&candidate)
+                .map_err(|_| CssError::Io("failed to resolve wallpaper path".to_owned()))?;
+            if !canonical_candidate.starts_with(&canonical_base)
+                || canonical_candidate == canonical_base
+            {
+                return Err(CssError::Io(
+                    "wallpaper path escapes base directory".to_owned(),
+                ));
+            }
+            let meta = fs::metadata(&canonical_candidate)
+                .map_err(|_| CssError::Io("failed to read wallpaper metadata".to_owned()))?;
+            if !meta.is_file() {
+                return Err(CssError::Io(
+                    "wallpaper path is not a regular file".to_owned(),
+                ));
+            }
+            normalize_local_wallpaper_path(&canonical_candidate)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut existing = candidate.as_path();
+            while let Some(parent) = existing.parent() {
+                match fs::symlink_metadata(parent) {
+                    Ok(_) => {
+                        let canonical_ancestor = fs::canonicalize(parent).map_err(|_| {
+                            CssError::Io("failed to resolve wallpaper ancestor directory".to_owned())
+                        })?;
+                        if !canonical_ancestor.starts_with(&canonical_base) {
+                            return Err(CssError::Io(
+                                "wallpaper path escapes base directory".to_owned(),
+                            ));
+                        }
+                        let ancestor_meta = fs::metadata(&canonical_ancestor).map_err(|_| {
+                            CssError::Io("failed to read wallpaper ancestor metadata".to_owned())
+                        })?;
+                        if !ancestor_meta.is_dir() {
+                            return Err(CssError::Io(
+                                "wallpaper ancestor is not a directory".to_owned(),
+                            ));
+                        }
+                        let tail = candidate
+                            .strip_prefix(parent)
+                            .map_err(|_| CssError::Io("invalid wallpaper path".to_owned()))?;
+                        let confined = canonical_ancestor.join(tail);
+                        return normalize_local_wallpaper_path(&confined);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        existing = parent;
+                    }
+                    Err(_) => {
+                        return Err(CssError::Io("failed to inspect wallpaper path".to_owned()));
+                    }
+                }
+            }
+            Err(CssError::Io(
+                "wallpaper path escapes base directory".to_owned(),
+            ))
+        }
+        Err(_) => Err(CssError::Io("failed to inspect wallpaper path".to_owned())),
+    }
+}
+
 fn compile_wallpaper_block(
     wp: &WallpaperAst,
     vars: &BTreeMap<String, String>,
+    base_dir: Option<&Path>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) -> Option<WallpaperSpec> {
     let mut url_or_path = String::new();
@@ -632,9 +792,20 @@ fn compile_wallpaper_block(
     if url_or_path.is_empty() {
         return None;
     }
-    let is_animated = animated.unwrap_or_else(|| is_animated_url(&url_or_path));
+    let validated_path = match resolve_wallpaper_path(&url_or_path, base_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            diagnostics.push(ThemeImportDiagnostic {
+                line: wp.line,
+                severity: "warning".to_owned(),
+                message: format!("@wallpaper rejected: {err}"),
+            });
+            return None;
+        }
+    };
+    let is_animated = animated.unwrap_or_else(|| is_animated_url(&validated_path));
     Some(WallpaperSpec {
-        url_or_path,
+        url_or_path: validated_path,
         opacity,
         blur_px,
         animated: is_animated,
@@ -643,6 +814,7 @@ fn compile_wallpaper_block(
 
 fn apply_wallpaper_from_vars(
     vars: &BTreeMap<String, String>,
+    base_dir: Option<&Path>,
     wallpaper: &mut Option<WallpaperSpec>,
     diagnostics: &mut Vec<ThemeImportDiagnostic>,
 ) {
@@ -661,8 +833,19 @@ fn apply_wallpaper_from_vars(
             }
         }
     }
-    let Some(url_or_path) = url else {
+    let Some(raw_url_or_path) = url else {
         return;
+    };
+    let url_or_path = match resolve_wallpaper_path(&raw_url_or_path, base_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            diagnostics.push(ThemeImportDiagnostic {
+                line: 0,
+                severity: "warning".to_owned(),
+                message: format!("wallpaper path rejected: {err}"),
+            });
+            return;
+        }
     };
     let opacity = vars
         .get("--wallpaper-opacity")

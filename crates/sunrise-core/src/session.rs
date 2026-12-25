@@ -1396,10 +1396,7 @@ impl SunriseCoreSession {
             diagnostics: sheet.diagnostics.clone(),
         };
 
-        self.bridge.upsert_stylesheet(sheet)?;
-        if !enabled {
-            self.bridge.set_stylesheet_enabled(&id, false)?;
-        }
+        self.bridge.upsert_stylesheet_with_enabled(sheet, enabled)?;
         {
             let mut drawer = self.bridge.gpui().drawer.lock();
             drawer.themes.retain(|t| t.id != id);
