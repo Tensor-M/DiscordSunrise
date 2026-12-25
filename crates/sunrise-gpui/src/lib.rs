@@ -11,6 +11,7 @@ pub mod decorate;
 pub mod dom_mutations;
 pub mod drawer;
 pub mod error;
+pub(crate) mod ffi_guard;
 pub mod fonts;
 pub mod interaction;
 pub mod keybinds;

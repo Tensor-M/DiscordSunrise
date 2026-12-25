@@ -7,8 +7,8 @@ use sunrise_abi::{
     HandlerId, LocatorTable, OFF_MENU_TRANSLATE_MESSAGE, OFF_MESSAGE_TEXT_LEN, UiEvent,
 };
 
+use crate::ffi_guard::{bounded_raw_slice, checked_read_at, is_valid_user_ptr};
 use crate::interaction::emit_owned_ui_event;
-use crate::redraw::read_at;
 
 pub type FnCanTranslate =
     unsafe extern "C" fn(translations: *mut c_void, message: *const c_void) -> u8;
@@ -79,11 +79,12 @@ pub fn hide_menu_translate(plugin_id: &str, handler_id: Option<HandlerId>) {
 }
 
 unsafe fn language_code<'a>(to: *const Language) -> Option<&'a str> {
-    let to = unsafe { to.as_ref() }?;
-    if to.code.is_null() || to.code_len > MAX_CODE_LEN {
+    if !is_valid_user_ptr(to) {
         return None;
     }
-    std::str::from_utf8(unsafe { std::slice::from_raw_parts(to.code, to.code_len) }).ok()
+    let to = unsafe { to.as_ref() }?;
+    let bytes = unsafe { bounded_raw_slice(to.code, to.code_len, MAX_CODE_LEN) }?;
+    std::str::from_utf8(bytes).ok()
 }
 
 pub unsafe extern "C" fn sunrise_can_translate_detour(
@@ -103,8 +104,10 @@ pub unsafe extern "C" fn sunrise_can_translate_detour(
         {
             match OFFSETS.get().filter(|_| OWNER.lock().is_some()) {
                 Some(offsets) => {
-                    let len: usize = unsafe { read_at(message as usize, offsets.text_len) };
-                    u8::from(len > 0)
+                    match unsafe { checked_read_at::<usize>(message as usize, offsets.text_len) } {
+                        Some(len) => u8::from(len > 0),
+                        None => 0,
+                    }
                 }
                 None => ask_discord(),
             }
@@ -124,7 +127,11 @@ pub unsafe extern "C" fn sunrise_menu_translate_click_detour(
         {
             let owner = OWNER.lock().clone();
             if let (Some((plugin_id, handler_id)), Some(offsets)) = (owner, OFFSETS.get()) {
-                let message: u64 = unsafe { read_at(click as usize, offsets.clicked_message) };
+                let Some(message) =
+                    (unsafe { checked_read_at::<u64>(click as usize, offsets.clicked_message) })
+                else {
+                    return 0;
+                };
                 let to = unsafe { language_code(to) };
                 let clicked = json!({ "id": message.to_string(), "language": to });
                 let event = UiEvent::Submit(clicked.to_string());
@@ -212,6 +219,28 @@ mod tests {
         show_menu_translate(PLUGIN, 3);
         assert!(is_in_menu(5));
         assert!(!is_in_menu(0));
+
+        // Null and below-minimum pointers must be rejected safely without reading memory.
+        assert_eq!(
+            unsafe { sunrise_can_translate_detour(std::ptr::null_mut(), std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { sunrise_can_translate_detour(std::ptr::null_mut(), 0x100 as *const c_void) },
+            0
+        );
+        assert_eq!(
+            unsafe { sunrise_menu_translate_click_detour(std::ptr::null(), &spanish, 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                sunrise_menu_translate_click_detour(0x100 as *const c_void, &spanish, 0, 0)
+            },
+            0
+        );
+        assert!(SENT.lock().is_empty());
+
         press(&no_language);
         press(&spanish);
         let sent = [
