@@ -2902,3 +2902,56 @@ fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
     );
 }
 
+#[test]
+fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut head = vec![0u8; 54];
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    let tables = [(b"head", head), (b"hhea", vec![0; 36]), (b"maxp", vec![0, 0, 0x50, 0, 0, 1])];
+    let mut font = vec![0u8, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0];
+    let mut offset = 12 + 16 * tables.len() as u32;
+    for (tag, bytes) in &tables {
+        font.extend_from_slice(*tag);
+        font.extend_from_slice(&[0; 4]);
+        font.extend_from_slice(&offset.to_be_bytes());
+        font.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        offset += bytes.len() as u32;
+    }
+    tables.iter().for_each(|(_, bytes)| font.extend_from_slice(bytes));
+    std::fs::write(tmp.path().join("own.ttf"), font).expect("write font");
+    let path = tmp.path().join("quick.sunrise.css");
+    let css = |px: u32| {
+        format!("@font-face {{ font-family: \"Own\"; src: url(\"own.ttf\"); }}\n#a {{ padding: {px}px; }}")
+    };
+    std::fs::write(&path, css(4)).expect("write css");
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let source = WatchSource {
+        id: "quick-css.file".to_owned(),
+        path: path.clone(),
+        layer: LayerOrder::User,
+        is_legacy_theme: false,
+        alias_map: None,
+    };
+    session
+        .start_stylesheet_watcher(vec![source], Duration::from_millis(15))
+        .expect("start_stylesheet_watcher");
+    let gpui = session.bridge().gpui().clone();
+    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+
+    std::fs::write(&path, css(9)).expect("save css");
+    let is_new = || {
+        gpui.scope_tree.read().merged_stylesheet().rules[0].taffy.padding
+            == Some([Some(sunrise_abi::LengthValue::Px(9.0)); 4])
+    };
+    for _ in 0..200 {
+        if is_new() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(is_new(), "the watcher saw the change");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+}
