@@ -13,11 +13,12 @@ use sunrise_abi::ui::{
     TabItemSpec, TemplateChildSpec,
 };
 use sunrise_abi::{
-    ColorValue, CommandDef, CommandInvocation, CommandResult, Edges, EndpointRuleAction,
-    EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef, RestRequest, ScrollPolicy,
-    SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps, TemplateDef, UiEvent,
-    UiNode, UiOp, WidgetType,
+    BridgeError, ColorValue, CommandDef, CommandInvocation, CommandResult, Edges,
+    EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize,
+    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef,
+    PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
+    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
+    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -80,6 +81,7 @@ pub struct WasmPluginState {
     pub rpc: Arc<IpcRpcClient>,
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub registered_styles: Arc<Mutex<Vec<String>>>,
+    pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     pub limits: StoreLimits,
     describe_only: bool,
     plugins: Weak<LoadedPlugins>,
@@ -451,9 +453,23 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::UI_SLOTS, "register-svg-asset")
             .map_err(|e| e.to_string())?;
+        let normalized = normalize_and_validate_plugin_svg_path(&self.plugin_id, &asset_path)
+            .map_err(|e| e.to_string())?;
+        validate_plugin_svg_bytes(&svg_bytes).map_err(|e| e.to_string())?;
+        self.svg_quotas
+            .lock()
+            .check_can_register(&self.plugin_id, &normalized, &svg_bytes)
+            .map_err(|e| e.to_string())?;
+        let bytes_for_quota = svg_bytes.clone();
         self.bridge
-            .register_svg_asset(&self.plugin_id, &asset_path, svg_bytes)
-            .map_err(|e| e.to_string())
+            .register_svg_asset(&self.plugin_id, &normalized, svg_bytes)
+            .map_err(|e| e.to_string())?;
+        self.svg_quotas.lock().record_registered(
+            &self.plugin_id,
+            normalized,
+            &bytes_for_quota,
+        );
+        Ok(())
     }
 
     fn upsert_chatbar_button(
@@ -821,7 +837,19 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .check_rest_request(&abi_req)
             .map_err(|e| e.to_string())?;
         let resp = self
-            .wait_for(|state| state.bridge.dispatch_rest(&state.plugin_id, checked))
+            .wait_for(|state| {
+                let (done, answer) = std::sync::mpsc::channel();
+                state.bridge.dispatch_rest_async(
+                    &state.plugin_id,
+                    checked,
+                    Box::new(move |reply| drop(done.send(reply))),
+                );
+                answer.recv_timeout(state.wait_left).unwrap_or_else(|_| {
+                    Err(BridgeError::Internal(
+                        "there was no answer in time".to_owned(),
+                    ))
+                })
+            })
             .map_err(|e| e.to_string())?
             .scrubbed();
         Ok(sunrise::plugin::types::RestResponse {
@@ -1162,6 +1190,7 @@ pub struct WasmHost {
     engine: OnceLock<EngineBundle>,
     init_lock: Mutex<()>,
     plugins: Arc<LoadedPlugins>,
+    svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     cache_hits: std::sync::atomic::AtomicU64,
     cache_misses: std::sync::atomic::AtomicU64,
 }
@@ -1185,6 +1214,7 @@ impl WasmHost {
             engine: OnceLock::new(),
             init_lock: Mutex::new(()),
             plugins: Arc::new(Mutex::new(FxHashMap::default())),
+            svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             cache_misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1445,6 +1475,7 @@ impl WasmHost {
             rpc: self.rpc.clone(),
             external_fetch: self.external_fetch.clone(),
             registered_styles: Arc::new(Mutex::new(Vec::new())),
+            svg_quotas: self.svg_quotas.clone(),
             limits,
             describe_only: true,
             plugins: Arc::downgrade(&self.plugins),
@@ -1562,6 +1593,7 @@ impl WasmHost {
         self.slots.unmount_plugin(plugin_id);
         let _ = self.bridge.unmount_plugin_slots(plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(plugin_id);
+        self.svg_quotas.lock().clear_active_paths(plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(plugin_id);
@@ -2351,6 +2383,7 @@ mod tests {
             limits: StoreLimitsBuilder::new().build(),
             describe_only: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
+            svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
         }
     }
 
@@ -2585,5 +2618,55 @@ mod tests {
             GuiMutationAction::Append { nodes, .. } => assert_setting_owner(&nodes[0], "k6"),
             _ => panic!("expected Append"),
         }
+    }
+
+    #[test]
+    fn wasm_register_svg_asset_enforces_scoping_and_quotas() {
+        use sunrise::plugin::host::Host as _;
+
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(crate::FastMetaStore::new())));
+        let mut state = make_wasm_state("evil-wasm", &["ui:slots"], bridge.clone(), slots);
+
+        for bad in [
+            "sunrise/icons/victim/badge.svg",
+            "icons/Download.svg",
+            "../victim/badge.svg",
+            "badge.png",
+            "badge.svg#rot=3",
+        ] {
+            let err = state
+                .register_svg_asset(bad.to_owned(), b"<svg/>".to_vec())
+                .unwrap_err();
+            assert!(err.contains("invalid argument"), "unexpected error for {bad}: {err}");
+        }
+
+        let big = vec![b'x'; sunrise_abi::MAX_PLUGIN_SVG_ASSET_BYTES + 1];
+        let err = state
+            .register_svg_asset("badge.svg".to_owned(), big)
+            .unwrap_err();
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+
+        state
+            .register_svg_asset("badge".to_owned(), b"<svg id=\"ok\"/>".to_vec())
+            .expect("compliant wasm svg");
+        state
+            .register_svg_asset(
+                "sunrise/icons/evil-wasm/second.svg".to_owned(),
+                b"<svg id=\"ok2\"/>".to_vec(),
+            )
+            .expect("compliant scoped wasm svg");
+
+        let mut quota_hit = false;
+        for i in 0..10u8 {
+            let mut buf = vec![b'a'; 64 * 1024];
+            buf[0] = i;
+            if let Err(err) = state.register_svg_asset("leak.svg".to_owned(), buf) {
+                assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+                quota_hit = true;
+                break;
+            }
+        }
+        assert!(quota_hit, "expected lifetime svg byte quota error");
     }
 }

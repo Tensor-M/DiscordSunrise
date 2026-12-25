@@ -644,7 +644,7 @@ export interface RawSunriseHost {
   rest: {
     onRequest(handler: (reqJson: string) => string | boolean | null | undefined): number;
     onResponse(handler: (reqJson: string, respJson: string) => string | null | undefined): number;
-    send(method: string, path: string, headersJson?: string, body?: string | null): string;
+    send(method: string, path: string, headersJson?: string, body?: string | null): Promise<string>;
   };
   fetch(url: string, optionsJson?: string): Promise<string>;
   store: RawPresences & {

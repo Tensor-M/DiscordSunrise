@@ -238,6 +238,18 @@ pub trait SlotCommitSink: Send + Sync {
 
 pub trait StylesheetRegistry: Send + Sync {
     fn upsert_stylesheet(&self, sheet: CompiledStylesheet) -> Result<(), BridgeError>;
+    fn upsert_stylesheet_with_enabled(
+        &self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let id = sheet.id.clone();
+        self.upsert_stylesheet(sheet)?;
+        if !enabled {
+            self.set_stylesheet_enabled(&id, false)?;
+        }
+        Ok(())
+    }
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError>;
     fn set_stylesheet_enabled(&self, stylesheet_id: &str, enabled: bool) -> Result<(), BridgeError>;
     fn list_stylesheet_ids(&self) -> Vec<String>;
@@ -258,8 +270,14 @@ pub trait StorageProvider: Send + Sync {
     fn secret_delete(&self, namespace: &str, key: &str) -> Result<(), BridgeError>;
 }
 
+pub type RestDone = Box<dyn FnOnce(Result<RestResponse, BridgeError>) + Send>;
+
 pub trait RestDispatcher: Send + Sync {
     fn dispatch_rest(&self, plugin_id: &str, request: RestRequest) -> Result<RestResponse, BridgeError>;
+
+    fn dispatch_rest_async(&self, plugin_id: &str, request: RestRequest, done: RestDone) {
+        done(self.dispatch_rest(plugin_id, request));
+    }
 }
 
 pub trait ActionKeybindRegistry: Send + Sync {

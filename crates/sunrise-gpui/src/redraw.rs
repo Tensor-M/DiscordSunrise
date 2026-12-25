@@ -225,7 +225,7 @@ pub(crate) struct AppRefMut {
 
 /// Runs `update` with Discord's main window and its App the way GPUI does it: the App is
 /// borrowed, and what the update caused is handled once it is over. False while Discord is busy
-/// with an update of its own.
+/// with an update of its own. True even if `update` panics, so that nobody runs it again.
 pub(crate) fn with_app_update(
     bindings: AppUpdateBindings,
     update: impl FnOnce(*mut c_void, *mut c_void),
@@ -247,8 +247,11 @@ pub(crate) fn with_app_update(
     };
     let app = crate::seams::latest_gpui_app_ptr();
     // This may close the window.
-    unsafe { update_app(bindings, app, || update(window as *mut c_void, app)) };
-    true
+    unsafe {
+        run_caught_app_update("with_app_update", bindings, app, || {
+            update(window as *mut c_void, app);
+        })
+    }
 }
 
 /// Like `with_app_update`, but for one window. It is out of the App's list for as long as the
@@ -268,13 +271,31 @@ pub(crate) fn with_window_update(
     };
     let app = crate::seams::latest_gpui_app_ptr();
     unsafe {
-        update_app(bindings, app, || {
-            replace_window(app, slot, slot.window, 0);
+        run_caught_app_update("with_window_update", bindings, app, || {
+            let _window_guard = WindowSlotGuard::evict(app, slot);
             update(window as *mut c_void, app);
-            replace_window(app, slot, 0, slot.window);
-        });
+        })
     }
-    true
+}
+
+/// RAII guard that evicts a window from the App's window list and restores it on drop,
+/// including during panic unwinding, while the outer `AppBorrowGuard` still holds the borrow.
+struct WindowSlotGuard {
+    app: *mut c_void,
+    slot: WindowSlot,
+}
+
+impl WindowSlotGuard {
+    unsafe fn evict(app: *mut c_void, slot: WindowSlot) -> Self {
+        unsafe { replace_window(app, slot, slot.window, 0) };
+        Self { app, slot }
+    }
+}
+
+impl Drop for WindowSlotGuard {
+    fn drop(&mut self) {
+        unsafe { replace_window(self.app, self.slot, 0, self.slot.window) };
+    }
 }
 
 /// The list may have moved since `slot` was read.
@@ -290,17 +311,110 @@ unsafe fn replace_window(app: *mut c_void, slot: WindowSlot, from: usize, to: us
     }
 }
 
-/// `app` must not be borrowed.
-unsafe fn update_app(bindings: AppUpdateBindings, app: *mut c_void, update: impl FnOnce()) {
-    let borrow = (app as usize - APP_CELL_BORROW_BACK_OFFSET) as *mut isize;
-    let pending_updates = (app as usize + bindings.pending_updates_off) as *mut usize;
-    unsafe {
-        *borrow = -1;
-        *pending_updates += 1;
-        update();
-        (bindings.finish_update)(app);
-        (bindings.drop_borrow)(&AppRefMut { app, borrow });
+/// RAII guard that owns the exclusive `RefCell<App>` borrow acquired by `update_app`.
+///
+/// On normal completion (`completed == true`), runs `finish_update` then `drop_borrow`.
+/// On panic unwind (`completed == false`), skips `finish_update` so host state is not processed
+/// half-mutated, restores `*pending_updates`, and releases the borrow via `drop_borrow`.
+struct AppBorrowGuard {
+    bindings: AppUpdateBindings,
+    app: *mut c_void,
+    borrow: *mut isize,
+    pending_updates: *mut usize,
+    prev_pending_updates: usize,
+    completed: bool,
+}
+
+impl Drop for AppBorrowGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.completed {
+                (self.bindings.finish_update)(self.app);
+            } else {
+                *self.pending_updates = self.prev_pending_updates;
+            }
+            (self.bindings.drop_borrow)(&AppRefMut {
+                app: self.app,
+                borrow: self.borrow,
+            });
+        }
     }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_caught_update_panic(boundary: &'static str, payload: Box<dyn std::any::Any + Send>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let message = panic_payload_message(payload.as_ref());
+        tracing::error!(
+            boundary,
+            panic = message,
+            "GPUI redraw update callback panicked; restored host borrow state"
+        );
+        drop(payload);
+    }));
+}
+
+unsafe fn run_caught_app_update(
+    boundary: &'static str,
+    bindings: AppUpdateBindings,
+    app: *mut c_void,
+    update: impl FnOnce(),
+) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        update_app(bindings, app, update)
+    })) {
+        Ok(ran) => ran,
+        Err(payload) => {
+            log_caught_update_panic(boundary, payload);
+            true
+        }
+    }
+}
+
+/// Borrows `app` exclusively for the duration of `update`.
+/// Returns `false` without invoking `update` if `app` is invalid or already borrowed.
+unsafe fn update_app(
+    bindings: AppUpdateBindings,
+    app: *mut c_void,
+    update: impl FnOnce(),
+) -> bool {
+    if !is_plausible_ptr(app as usize) {
+        return false;
+    }
+    let borrow = (app as usize - APP_CELL_BORROW_BACK_OFFSET) as *mut isize;
+    if unsafe { *borrow } != 0 {
+        return false;
+    }
+    let pending_updates = (app as usize + bindings.pending_updates_off) as *mut usize;
+    let prev_pending_updates = unsafe {
+        *borrow = -1;
+        let prev = *pending_updates;
+        *pending_updates = prev.saturating_add(1);
+        prev
+    };
+    let mut guard = AppBorrowGuard {
+        bindings,
+        app,
+        borrow,
+        pending_updates,
+        prev_pending_updates,
+        completed: false,
+    };
+    update();
+    guard.completed = true;
+    drop(guard);
+    true
 }
 
 /// `Window::refresh` ignores the call while the window is laying out or painting, and panics if
@@ -577,9 +691,145 @@ pub fn redraw_sunrise_views() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    static GLOBAL_REDRAW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[repr(C)]
+    struct FakeWindowSlotEntry {
+        window: usize,
+        version: u32,
+        _pad: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<FakeWindowSlotEntry>() == WINDOW_LIST_STRIDE);
+
+    #[repr(C)]
+    struct FakeAppPayload {
+        pending_updates: usize,
+        windows_ptr: usize,
+        windows_len: usize,
+    }
+
+    #[repr(C)]
+    struct FakeAppCell {
+        borrow: isize,
+        app: FakeAppPayload,
+    }
+
+    const FAKE_PENDING_UPDATES_OFF: usize = std::mem::offset_of!(FakeAppPayload, pending_updates);
+    const FAKE_APP_WINDOWS_OFF: usize = std::mem::offset_of!(FakeAppPayload, windows_ptr);
+
+    struct MockRecorder {
+        events: Vec<&'static str>,
+        window_ptr_at_drop_borrow: Option<usize>,
+        watched_slot_ptr: *const usize,
+    }
+
+    impl MockRecorder {
+        const fn new() -> Self {
+            Self {
+                events: Vec::new(),
+                window_ptr_at_drop_borrow: None,
+                watched_slot_ptr: std::ptr::null(),
+            }
+        }
+    }
+
+    thread_local! {
+        static MOCK_RECORDER: RefCell<MockRecorder> = const { RefCell::new(MockRecorder::new()) };
+    }
+
+    fn reset_mock_recorder(watched_slot_ptr: *const usize) {
+        MOCK_RECORDER.with(|rec| {
+            let mut rec = rec.borrow_mut();
+            rec.events.clear();
+            rec.window_ptr_at_drop_borrow = None;
+            rec.watched_slot_ptr = watched_slot_ptr;
+        });
+    }
+
+    fn mock_events() -> Vec<&'static str> {
+        MOCK_RECORDER.with(|rec| rec.borrow().events.clone())
+    }
+
+    fn mock_window_ptr_at_drop_borrow() -> Option<usize> {
+        MOCK_RECORDER.with(|rec| rec.borrow().window_ptr_at_drop_borrow)
+    }
+
+    unsafe extern "C" fn mock_finish_update(app: *mut c_void) {
+        MOCK_RECORDER.with(|rec| rec.borrow_mut().events.push("finish_update"));
+        let pending = (app as usize + FAKE_PENDING_UPDATES_OFF) as *mut usize;
+        unsafe {
+            *pending = (*pending).saturating_sub(1);
+        }
+    }
+
+    unsafe extern "C" fn mock_drop_borrow(guard: *const AppRefMut) {
+        let guard = unsafe { &*guard };
+        MOCK_RECORDER.with(|rec| {
+            let mut rec = rec.borrow_mut();
+            rec.events.push("drop_borrow");
+            if !rec.watched_slot_ptr.is_null() {
+                rec.window_ptr_at_drop_borrow = Some(unsafe { *rec.watched_slot_ptr });
+            }
+        });
+        unsafe {
+            *guard.borrow = 0;
+        }
+    }
+
+    fn mock_bindings() -> AppUpdateBindings {
+        AppUpdateBindings {
+            pending_updates_off: FAKE_PENDING_UPDATES_OFF,
+            finish_update: mock_finish_update,
+            drop_borrow: mock_drop_borrow,
+        }
+    }
+
+    struct GlobalRedrawTestGuard;
+
+    impl GlobalRedrawTestGuard {
+        fn install(app_ptr: *mut c_void) -> Self {
+            clear_window_redraw_for_tests();
+            let mut table = LocatorTable::default();
+            table
+                .rvas
+                .insert(RVA_WINDOW_REFRESH.to_owned(), 0x1000);
+            table
+                .rvas
+                .insert(RVA_WINDOW_NOTIFY_NEXT_FRAME.to_owned(), 0x2000);
+            table
+                .struct_offsets
+                .insert(OFF_WINDOW_INVALIDATOR.to_owned(), 0x10);
+            table
+                .struct_offsets
+                .insert(OFF_INVALIDATOR_DIRTY.to_owned(), 0x10);
+            table
+                .struct_offsets
+                .insert(OFF_WINDOW_VIEW_STACK_LEN.to_owned(), 0x10);
+            table
+                .struct_offsets
+                .insert(OFF_APP_WINDOWS.to_owned(), FAKE_APP_WINDOWS_OFF);
+            install_window_redraw_from_locators(0x1_4000_0000, &table, |va| va);
+            crate::seams::set_latest_gpui_app_ptr_for_tests(app_ptr);
+            crate::wndproc::set_ui_thread_for_tests(true);
+            Self
+        }
+    }
+
+    impl Drop for GlobalRedrawTestGuard {
+        fn drop(&mut self) {
+            crate::wndproc::set_ui_thread_for_tests(false);
+            crate::seams::set_latest_gpui_app_ptr_for_tests(std::ptr::null_mut());
+            APP_WINDOWS_OFFSET.store(0, Ordering::Release);
+            clear_window_redraw_for_tests();
+        }
+    }
 
     #[test]
     fn nothing_is_requested_without_the_phoenix_functions() {
+        let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
         clear_window_redraw_for_tests();
         let mut fake_window = [0u64; 4];
         assert!(!is_window_redraw_installed());
@@ -630,6 +880,7 @@ mod tests {
 
     #[test]
     fn a_partial_locator_table_installs_nothing() {
+        let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
         clear_window_redraw_for_tests();
         let mut table = LocatorTable::default();
         table
@@ -637,5 +888,236 @@ mod tests {
             .insert(RVA_WINDOW_REFRESH.to_owned(), 0x1000);
         install_window_redraw_from_locators(0x1_4000_0000, &table, |va| va);
         assert!(!is_window_redraw_installed());
+    }
+
+    #[test]
+    fn update_app_normal_path_calls_finish_update_then_drop_borrow_and_releases_borrow() {
+        let mut cell = Box::new(FakeAppCell {
+            borrow: 0,
+            app: FakeAppPayload {
+                pending_updates: 3,
+                windows_ptr: 0,
+                windows_len: 0,
+            },
+        });
+        let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+        let borrow_ptr = &cell.borrow as *const isize;
+        let pending_ptr = &cell.app.pending_updates as *const usize;
+        reset_mock_recorder(std::ptr::null());
+
+        let ran = unsafe {
+            update_app(mock_bindings(), app_ptr, || {
+                MOCK_RECORDER.with(|rec| rec.borrow_mut().events.push("update"));
+                assert_eq!(*borrow_ptr, -1);
+                assert_eq!(*pending_ptr, 4);
+            })
+        };
+
+        assert!(ran);
+        assert_eq!(mock_events(), vec!["update", "finish_update", "drop_borrow"]);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 3);
+    }
+
+    #[test]
+    fn update_app_skips_callback_when_already_borrowed() {
+        for initial_borrow in [-1isize, 1isize] {
+            let mut cell = Box::new(FakeAppCell {
+                borrow: initial_borrow,
+                app: FakeAppPayload {
+                    pending_updates: 2,
+                    windows_ptr: 0,
+                    windows_len: 0,
+                },
+            });
+            let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+            reset_mock_recorder(std::ptr::null());
+
+            let mut called = false;
+            let ran = unsafe {
+                update_app(mock_bindings(), app_ptr, || {
+                    called = true;
+                })
+            };
+
+            assert!(!ran);
+            assert!(!called);
+            assert!(mock_events().is_empty());
+            assert_eq!(cell.borrow, initial_borrow);
+            assert_eq!(cell.app.pending_updates, 2);
+        }
+    }
+
+    #[test]
+    fn update_app_panic_skips_finish_update_restores_pending_updates_and_releases_borrow() {
+        let mut cell = Box::new(FakeAppCell {
+            borrow: 0,
+            app: FakeAppPayload {
+                pending_updates: 5,
+                windows_ptr: 0,
+                windows_len: 0,
+            },
+        });
+        let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+        let borrow_ptr = &cell.borrow as *const isize;
+        let pending_ptr = &cell.app.pending_updates as *const usize;
+        reset_mock_recorder(std::ptr::null());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            update_app(mock_bindings(), app_ptr, || {
+                assert_eq!(*borrow_ptr, -1);
+                assert_eq!(*pending_ptr, 6);
+                panic!("simulated app update panic");
+            });
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(mock_events(), vec!["drop_borrow"]);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 5);
+    }
+
+    #[test]
+    fn window_slot_guard_restores_slot_before_releasing_app_borrow_on_panic() {
+        let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
+        let fake_window: usize = 0x20000;
+        let mut slots = Box::new([FakeWindowSlotEntry {
+            window: fake_window,
+            version: 1,
+            _pad: 0,
+        }]);
+        let mut cell = Box::new(FakeAppCell {
+            borrow: 0,
+            app: FakeAppPayload {
+                pending_updates: 1,
+                windows_ptr: slots.as_mut_ptr() as usize,
+                windows_len: 1,
+            },
+        });
+        let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+        let _env = GlobalRedrawTestGuard::install(app_ptr);
+        let slot_window_ptr = &slots[0].window as *const usize;
+        reset_mock_recorder(slot_window_ptr);
+
+        let slot = WindowSlot {
+            index: 0,
+            version: 1,
+            window: fake_window,
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            update_app(mock_bindings(), app_ptr, || {
+                let _window_guard = WindowSlotGuard::evict(app_ptr, slot);
+                assert_eq!(*slot_window_ptr, 0, "window slot should be evicted during update");
+                panic!("simulated window update panic");
+            });
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(mock_events(), vec!["drop_borrow"]);
+        assert_eq!(
+            mock_window_ptr_at_drop_borrow(),
+            Some(fake_window),
+            "window slot must be restored before AppBorrowGuard drops"
+        );
+        assert_eq!(slots[0].window, fake_window);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 1);
+    }
+
+    #[test]
+    fn with_app_update_catches_panic_and_is_not_run_again() {
+        let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
+        let fake_window: usize = 0x30000;
+        let mut slots = Box::new([FakeWindowSlotEntry {
+            window: fake_window,
+            version: 1,
+            _pad: 0,
+        }]);
+        let mut cell = Box::new(FakeAppCell {
+            borrow: 0,
+            app: FakeAppPayload {
+                pending_updates: 4,
+                windows_ptr: slots.as_mut_ptr() as usize,
+                windows_len: 1,
+            },
+        });
+        let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+        let _env = GlobalRedrawTestGuard::install(app_ptr);
+
+        // Normal path returns true and runs finish_update then drop_borrow.
+        reset_mock_recorder(std::ptr::null());
+        let mut observed = None;
+        let ok = with_app_update(mock_bindings(), |window, app| {
+            observed = Some((window as usize, app));
+        });
+        assert!(ok);
+        assert_eq!(observed, Some((fake_window, app_ptr)));
+        assert_eq!(mock_events(), vec!["finish_update", "drop_borrow"]);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 4);
+
+        // Panicking path is caught, restores borrow + pending_updates, skips finish_update, and returns true.
+        reset_mock_recorder(std::ptr::null());
+        let ok = with_app_update(mock_bindings(), |_window, _app| {
+            panic!("simulated panic inside with_app_update");
+        });
+        assert!(ok);
+        assert_eq!(mock_events(), vec!["drop_borrow"]);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 4);
+    }
+
+    #[test]
+    fn with_window_update_catches_panic_restores_window_slot_and_is_not_run_again() {
+        let _lock = GLOBAL_REDRAW_TEST_LOCK.lock();
+        let fake_window: usize = 0x40000;
+        let mut slots = Box::new([FakeWindowSlotEntry {
+            window: fake_window,
+            version: 3,
+            _pad: 0,
+        }]);
+        let mut cell = Box::new(FakeAppCell {
+            borrow: 0,
+            app: FakeAppPayload {
+                pending_updates: 7,
+                windows_ptr: slots.as_mut_ptr() as usize,
+                windows_len: 1,
+            },
+        });
+        let app_ptr = (&mut cell.app as *mut FakeAppPayload) as *mut c_void;
+        let _env = GlobalRedrawTestGuard::install(app_ptr);
+        let slot_window_ptr = &slots[0].window as *const usize;
+
+        // Normal path evicts window during callback, then restores slot, calls finish_update and drop_borrow.
+        reset_mock_recorder(slot_window_ptr);
+        let ok = with_window_update(mock_bindings(), fake_window, |window, app| {
+            assert_eq!(window as usize, fake_window);
+            assert_eq!(app, app_ptr);
+            assert_eq!(unsafe { *slot_window_ptr }, 0);
+        });
+        assert!(ok);
+        assert_eq!(mock_events(), vec!["finish_update", "drop_borrow"]);
+        assert_eq!(mock_window_ptr_at_drop_borrow(), Some(fake_window));
+        assert_eq!(slots[0].window, fake_window);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 7);
+
+        // Panicking path is caught, restores slot before releasing borrow, skips finish_update, and returns true.
+        reset_mock_recorder(slot_window_ptr);
+        let ok = with_window_update(mock_bindings(), fake_window, |_window, _app| {
+            assert_eq!(unsafe { *slot_window_ptr }, 0);
+            panic!("simulated panic inside with_window_update");
+        });
+        assert!(ok);
+        assert_eq!(mock_events(), vec!["drop_borrow"]);
+        assert_eq!(
+            mock_window_ptr_at_drop_borrow(),
+            Some(fake_window),
+            "window slot must be restored before AppBorrowGuard releases the borrow"
+        );
+        assert_eq!(slots[0].window, fake_window);
+        assert_eq!(cell.borrow, 0);
+        assert_eq!(cell.app.pending_updates, 7);
     }
 }

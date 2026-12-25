@@ -150,16 +150,18 @@ unsafe fn run(
     }
     Marked {
         servers: servers.len(),
-        dms: unsafe { mark_channels(bindings, client, &targets.dms) },
+        dms: unsafe { mark_channels(bindings, account.client, &targets.dms) },
     }
 }
 
-unsafe fn mark_channels(bindings: Bindings, client: *const usize, channels: &[u64]) -> usize {
+unsafe fn mark_channels(bindings: Bindings, client: usize, channels: &[u64]) -> usize {
     if channels.is_empty() {
         return 0;
     }
+    let client = Box::new(client);
+    let channels = channels.to_vec().into_boxed_slice();
     let mut task = Box::new([0u64; TASK_WORDS]);
-    task[0] = client as u64;
+    task[0] = std::ptr::from_ref(client.as_ref()) as u64;
     task[1] = channels.as_ptr() as u64;
     task[2] = channels.len() as u64;
     let mut result = [0u64; RESULT_WORDS];
@@ -168,6 +170,8 @@ unsafe fn mark_channels(bindings: Bindings, client: *const usize, channels: &[u6
     if state != TASK_DONE || result[0] as u32 != RESULT_OK {
         tracing::warn!(state, "Discord did not finish marking the DMs as read");
         std::mem::forget(task);
+        std::mem::forget(client);
+        std::mem::forget(channels);
         return 0;
     }
     result[1] as usize
@@ -176,7 +180,7 @@ unsafe fn mark_channels(bindings: Bindings, client: *const usize, channels: &[u6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     const STATE_OFF: usize = 0x1C0;
     const CLIENT: usize = 0x5000;
@@ -189,6 +193,7 @@ mod tests {
 
     thread_local! {
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+        static PENDING_TASK: Cell<*mut u64> = const { Cell::new(std::ptr::null_mut()) };
     }
 
     unsafe extern "C" fn odd_is_unread(_client: *const usize, servers: *const u64, len: usize) -> u8 {
@@ -223,7 +228,8 @@ mod tests {
         result
     }
 
-    unsafe extern "C" fn never_done(result: *mut u64, _task: *mut u64) -> *mut u64 {
+    unsafe extern "C" fn never_done(result: *mut u64, task: *mut u64) -> *mut u64 {
+        PENDING_TASK.set(task);
         result
     }
 
@@ -294,6 +300,38 @@ mod tests {
         };
         let (marked, _) = run_with(bindings, targets, ReadMode::Mark);
         assert_eq!(marked, Marked::default());
+    }
+
+    #[test]
+    fn pending_task_keeps_client_and_channels_alive_after_run_returns() {
+        PENDING_TASK.set(std::ptr::null_mut());
+        let expected_dms = vec![10, 11, 12];
+        let marked = {
+            let targets = ReadTargets {
+                servers: Vec::new(),
+                dms: expected_dms.clone(),
+            };
+            let bindings = Bindings {
+                mark_channels: never_done,
+                ..bindings()
+            };
+            let (marked, _) = run_with(bindings, targets, ReadMode::Mark);
+            marked
+        };
+        assert_eq!(marked, Marked::default());
+
+        // Churn stack and heap allocations after `run` returned and `ReadTargets` dropped.
+        let _stack_churn = [0xAAusize; 64];
+        let _heap_churn: Vec<Vec<u64>> = (0..16).map(|_| vec![0xDEAD_BEEF; 3]).collect();
+
+        let task = PENDING_TASK.get();
+        assert!(!task.is_null());
+        unsafe {
+            let [client_ptr, channels_ptr, len] = *task.cast::<[usize; 3]>();
+            assert_eq!(*(client_ptr as *const usize), CLIENT);
+            let channels = std::slice::from_raw_parts(channels_ptr as *const u64, len);
+            assert_eq!(channels, expected_dms.as_slice());
+        }
     }
 
     #[test]

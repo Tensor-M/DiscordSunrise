@@ -7,9 +7,14 @@ const GROUP: u8 = 3;
 #[derive(Default)]
 pub(super) struct CachedRows {
     servers: DashMap<Snowflake, GuildRecord>,
-    channels: DashMap<Snowflake, ChannelRecord>,
+    guild_channels: DashMap<Snowflake, HashMap<Snowflake, ChannelRecord>>,
+    private_channels: DashMap<Snowflake, ChannelRecord>,
     whole: DashSet<Snowflake>,
     deleted: DashSet<Snowflake>,
+    #[cfg(test)]
+    guild_channel_inspections: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    private_channel_inspections: std::sync::atomic::AtomicUsize,
 }
 
 impl CachedRows {
@@ -27,8 +32,9 @@ impl CachedRows {
 
     pub(super) fn login_is_over(&self, come_later: &DashSet<Snowflake>) {
         self.servers.retain(|id, _| come_later.contains(id));
-        self.channels
-            .retain(|_, channel| channel.guild_id.is_some_and(|id| come_later.contains(&id)));
+        self.guild_channels
+            .retain(|guild_id, _| come_later.contains(guild_id));
+        self.private_channels.clear();
     }
 }
 
@@ -55,18 +61,41 @@ impl ShadowStore {
         let Some(channel) = parse_channel(&row, None) else {
             return Ok(());
         };
-        self.cached.channels.insert(channel.id, channel.clone());
         match channel.guild_id {
-            Some(server) => self.fill_channel(server, channel),
-            None => self.fill_private_channel(channel),
+            Some(server) => {
+                self.cached
+                    .guild_channels
+                    .entry(server)
+                    .or_default()
+                    .insert(channel.id, channel.clone());
+                self.fill_channel(server, channel);
+            }
+            None => {
+                self.cached
+                    .private_channels
+                    .insert(channel.id, channel.clone());
+                self.fill_private_channel(channel);
+            }
         }
         Ok(())
     }
 
     /// Discord does not send the ones at login that it already has in its cache.
     pub(super) fn fill_private_channels(&self) {
-        for channel in self.cached.channels.iter().filter(|row| row.guild_id.is_none()) {
-            self.fill_private_channel(channel.clone());
+        let channels: Vec<ChannelRecord> = self
+            .cached
+            .private_channels
+            .iter()
+            .map(|channel| {
+                #[cfg(test)]
+                self.cached
+                    .private_channel_inspections
+                    .fetch_add(1, Ordering::Relaxed);
+                channel.value().clone()
+            })
+            .collect();
+        for channel in channels {
+            self.fill_private_channel(channel);
         }
     }
 
@@ -82,8 +111,20 @@ impl ShadowStore {
         if let Some(record) = record {
             self.fill_server(server, record);
         }
-        for channel in self.cached.channels.iter().filter(|row| row.guild_id == Some(server)) {
-            self.fill_channel(server, channel.clone());
+        let channels: Vec<ChannelRecord> = self
+            .cached
+            .guild_channels
+            .get(&server)
+            .map(|bucket| {
+                #[cfg(test)]
+                self.cached
+                    .guild_channel_inspections
+                    .fetch_add(bucket.len(), Ordering::Relaxed);
+                bucket.values().cloned().collect()
+            })
+            .unwrap_or_default();
+        for channel in channels {
+            self.fill_channel(server, channel);
         }
     }
 
@@ -120,5 +161,215 @@ impl ShadowStore {
         if is_wanted {
             self.channels.entry(channel.id).or_insert(channel);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ready_channel_hydration_scales_linearly_with_partitioned_cache() {
+        const GUILD_COUNT: u64 = 200;
+        const CHANNELS_PER_GUILD: u64 = 50;
+        const DM_COUNT: u64 = 200;
+
+        let store = ShadowStore::new();
+        let mut ready_guilds = Vec::with_capacity(GUILD_COUNT as usize);
+
+        for g in 0..GUILD_COUNT {
+            let guild_id = 1_000_000 + g;
+            let server_row = json!({
+                "member_count": 10,
+                "properties": {
+                    "name": format!("Guild {g}"),
+                    "icon": null,
+                    "owner_id": "100",
+                    "features": []
+                },
+                "roles": []
+            });
+            store
+                .ingest_cached_server(&guild_id.to_string(), &server_row.to_string())
+                .unwrap();
+
+            for c in 0..CHANNELS_PER_GUILD {
+                let channel_id = 10_000_000 + g * CHANNELS_PER_GUILD + c;
+                let channel_row = json!({
+                    "id": channel_id.to_string(),
+                    "guild_id": guild_id.to_string(),
+                    "type": 0,
+                    "name": format!("ch-{g}-{c}")
+                });
+                store
+                    .ingest_cached_channel(&channel_row.to_string())
+                    .unwrap();
+            }
+
+            ready_guilds.push(json!({
+                "id": guild_id.to_string(),
+                "data_mode": "partial",
+                "member_count": 10,
+                "partial_updates": {}
+            }));
+        }
+
+        for d in 0..DM_COUNT {
+            let dm_id = 20_000_000 + d;
+            let recipient_id = 30_000_000 + d;
+            let dm_row = json!({
+                "id": dm_id.to_string(),
+                "type": 1,
+                "recipient_ids": [recipient_id.to_string()]
+            });
+            store.ingest_cached_channel(&dm_row.to_string()).unwrap();
+        }
+
+        assert_eq!(store.cached.guild_channels.len(), GUILD_COUNT as usize);
+        assert_eq!(store.cached.private_channels.len(), DM_COUNT as usize);
+
+        let ready_payload = json!({
+            "v": 9,
+            "session_id": "unit-bench",
+            "user": { "id": "100", "username": "me", "discriminator": "0" },
+            "guilds": ready_guilds,
+            "merged_members": [],
+            "relationships": []
+        })
+        .to_string();
+
+        store.ingest_event("READY", &ready_payload).unwrap();
+
+        let guild_inspections = store
+            .cached
+            .guild_channel_inspections
+            .load(Ordering::Relaxed);
+        let private_inspections = store
+            .cached
+            .private_channel_inspections
+            .load(Ordering::Relaxed);
+
+        // Linear O(C): each guild channel is inspected exactly once (10,000 total),
+        // rather than O(G * C) = 200 * 10,200 = 2,040,000.
+        assert_eq!(guild_inspections, (GUILD_COUNT * CHANNELS_PER_GUILD) as usize);
+        // Only private channels are inspected (200 total), skipping all guild channels.
+        assert_eq!(private_inspections, DM_COUNT as usize);
+        assert_eq!(
+            store.stats().channels as u64,
+            GUILD_COUNT * CHANNELS_PER_GUILD + DM_COUNT
+        );
+        // login_is_over clears private channels and all non-unavailable guild buckets.
+        assert!(store.cached.private_channels.is_empty());
+        assert!(store.cached.guild_channels.is_empty());
+    }
+
+    #[test]
+    fn login_is_over_retains_only_unavailable_guild_buckets_and_clears_private_channels() {
+        let store = ShadowStore::new();
+        for g in 0..5u64 {
+            let guild_id = 2_000_000 + g;
+            let server_row = json!({
+                "member_count": 3,
+                "properties": {
+                    "name": format!("Server {g}"),
+                    "icon": null,
+                    "owner_id": "100",
+                    "features": []
+                },
+                "roles": []
+            });
+            store
+                .ingest_cached_server(&guild_id.to_string(), &server_row.to_string())
+                .unwrap();
+            for c in 0..10u64 {
+                let channel_id = 20_000_000 + g * 10 + c;
+                let channel_row = json!({
+                    "id": channel_id.to_string(),
+                    "guild_id": guild_id.to_string(),
+                    "type": 0,
+                    "name": format!("s-{g}-c-{c}")
+                });
+                store
+                    .ingest_cached_channel(&channel_row.to_string())
+                    .unwrap();
+            }
+        }
+        for d in 0..3u64 {
+            let dm_row = json!({
+                "id": (30_000_000 + d).to_string(),
+                "type": 1,
+                "recipient_ids": [(40_000_000 + d).to_string()]
+            });
+            store.ingest_cached_channel(&dm_row.to_string()).unwrap();
+        }
+
+        let unavailable_guild = 2_000_002u64;
+        let ready_guilds: Vec<Value> = (0..5u64)
+            .map(|g| {
+                let guild_id = 2_000_000 + g;
+                if guild_id == unavailable_guild {
+                    json!({ "id": guild_id.to_string(), "unavailable": true })
+                } else {
+                    json!({
+                        "id": guild_id.to_string(),
+                        "data_mode": "partial",
+                        "member_count": 3,
+                        "partial_updates": {}
+                    })
+                }
+            })
+            .collect();
+
+        let ready_payload = json!({
+            "v": 9,
+            "session_id": "unavailable-test",
+            "user": { "id": "100", "username": "me", "discriminator": "0" },
+            "guilds": ready_guilds,
+            "merged_members": [],
+            "relationships": []
+        })
+        .to_string();
+
+        store.ingest_event("READY", &ready_payload).unwrap();
+
+        assert_eq!(
+            store
+                .cached
+                .guild_channel_inspections
+                .load(Ordering::Relaxed),
+            40
+        );
+        assert_eq!(
+            store
+                .cached
+                .private_channel_inspections
+                .load(Ordering::Relaxed),
+            3
+        );
+        assert!(store.cached.private_channels.is_empty());
+        assert_eq!(store.cached.guild_channels.len(), 1);
+        assert!(store.cached.guild_channels.contains_key(&unavailable_guild));
+
+        let delayed_guild_create = json!({
+            "id": unavailable_guild.to_string(),
+            "data_mode": "partial",
+            "member_count": 3,
+            "partial_updates": {}
+        })
+        .to_string();
+        store
+            .ingest_event("GUILD_CREATE", &delayed_guild_create)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .cached
+                .guild_channel_inspections
+                .load(Ordering::Relaxed),
+            50
+        );
+        assert_eq!(store.get_guild(unavailable_guild).unwrap().name, "Server 2");
+        assert_eq!(store.get_guild_channels(unavailable_guild).len(), 10);
     }
 }

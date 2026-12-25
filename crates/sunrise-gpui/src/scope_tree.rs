@@ -253,6 +253,7 @@ pub struct ScopeTree {
     last_resolved: FxHashMap<u64, ResolvedNodePatch>,
     frame_index: u64,
     eval_count: u64,
+    selector_index_rebuild_count: u64,
 }
 
 impl Default for ScopeTree {
@@ -278,6 +279,7 @@ impl ScopeTree {
             last_resolved: FxHashMap::default(),
             frame_index: 0,
             eval_count: 0,
+            selector_index_rebuild_count: 0,
         }
     }
 
@@ -296,8 +298,37 @@ impl ScopeTree {
         self.eval_count
     }
 
+    pub fn selector_index_rebuild_count(&self) -> u64 {
+        self.selector_index_rebuild_count
+    }
+
     pub fn upsert_stylesheet(&mut self, sheet: CompiledStylesheet) {
-        self.stylesheets.insert(sheet.id.clone(), (true, sheet));
+        self.upsert_stylesheet_with_enabled(sheet, true);
+    }
+
+    pub fn upsert_stylesheet_with_enabled(
+        &mut self,
+        sheet: CompiledStylesheet,
+        enabled: bool,
+    ) -> bool {
+        let prev_enabled = self
+            .stylesheets
+            .insert(sheet.id.clone(), (enabled, sheet))
+            .map(|(was_enabled, _)| was_enabled)
+            .unwrap_or(false);
+        if enabled || prev_enabled {
+            self.rebuild_selector_index();
+        }
+        prev_enabled
+    }
+
+    pub fn upsert_stylesheets(&mut self, sheets: Vec<CompiledStylesheet>) {
+        if sheets.is_empty() {
+            return;
+        }
+        for sheet in sheets {
+            self.stylesheets.insert(sheet.id.clone(), (true, sheet));
+        }
         self.rebuild_selector_index();
     }
 
@@ -322,6 +353,7 @@ impl ScopeTree {
     }
 
     fn rebuild_selector_index(&mut self) {
+        self.selector_index_rebuild_count = self.selector_index_rebuild_count.saturating_add(1);
         let active: Vec<CompiledStylesheet> = self
             .stylesheets
             .values()

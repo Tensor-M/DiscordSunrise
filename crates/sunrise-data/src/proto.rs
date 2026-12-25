@@ -7,8 +7,8 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, GatewayEvent, GatewayInterceptOutcome, Snowflake, SyntheticGatewayInjector,
-    SyntheticReplayRequest, is_login_event,
+    BridgeError, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, Snowflake,
+    SyntheticGatewayInjector, SyntheticReplayRequest, is_login_event,
 };
 
 use crate::error::DataError;
@@ -184,6 +184,18 @@ pub trait GatewayHook: Send + Sync {
     fn plugin_id(&self) -> &str;
     fn predicate(&self) -> &EventPredicate;
     fn on_event(&self, direction: GatewayDirection, event: &GatewayEvent) -> GatewayInterceptOutcome;
+
+    fn on_event_ref(
+        &self,
+        direction: GatewayDirection,
+        event: GatewayEventRef<'_>,
+    ) -> GatewayInterceptOutcome {
+        self.on_event(direction, &event.to_owned())
+    }
+
+    fn prefers_ref(&self) -> bool {
+        false
+    }
 }
 
 struct ClosureGatewayHook<F> {
@@ -210,6 +222,45 @@ where
         event: &GatewayEvent,
     ) -> GatewayInterceptOutcome {
         (self.handler)(direction, event)
+    }
+}
+
+struct ClosureGatewayRefHook<F> {
+    plugin_id: String,
+    predicate: EventPredicate,
+    handler: F,
+}
+
+impl<F> GatewayHook for ClosureGatewayRefHook<F>
+where
+    F: Fn(GatewayDirection, GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
+{
+    fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn predicate(&self) -> &EventPredicate {
+        &self.predicate
+    }
+
+    fn on_event(
+        &self,
+        direction: GatewayDirection,
+        event: &GatewayEvent,
+    ) -> GatewayInterceptOutcome {
+        (self.handler)(direction, event.as_ref())
+    }
+
+    fn on_event_ref(
+        &self,
+        direction: GatewayDirection,
+        event: GatewayEventRef<'_>,
+    ) -> GatewayInterceptOutcome {
+        (self.handler)(direction, event)
+    }
+
+    fn prefers_ref(&self) -> bool {
+        true
     }
 }
 
@@ -360,6 +411,24 @@ impl GatewayPipeline {
         self.register_hook(GatewayDirection::Inbound, priority, hook)
     }
 
+    pub fn register_inbound_ref_fn<F>(
+        &self,
+        plugin_id: impl Into<String>,
+        priority: i32,
+        predicate: EventPredicate,
+        handler: F,
+    ) -> HookRegistrationId
+    where
+        F: Fn(GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
+    {
+        let hook = Arc::new(ClosureGatewayRefHook {
+            plugin_id: plugin_id.into(),
+            predicate,
+            handler: move |_dir: GatewayDirection, ev: GatewayEventRef<'_>| handler(ev),
+        });
+        self.register_hook(GatewayDirection::Inbound, priority, hook)
+    }
+
     pub fn register_outbound_fn<F>(
         &self,
         plugin_id: impl Into<String>,
@@ -374,6 +443,24 @@ impl GatewayPipeline {
             plugin_id: plugin_id.into(),
             predicate,
             handler: move |_dir: GatewayDirection, ev: &GatewayEvent| handler(ev),
+        });
+        self.register_hook(GatewayDirection::Outbound, priority, hook)
+    }
+
+    pub fn register_outbound_ref_fn<F>(
+        &self,
+        plugin_id: impl Into<String>,
+        priority: i32,
+        predicate: EventPredicate,
+        handler: F,
+    ) -> HookRegistrationId
+    where
+        F: Fn(GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
+    {
+        let hook = Arc::new(ClosureGatewayRefHook {
+            plugin_id: plugin_id.into(),
+            predicate,
+            handler: move |_dir: GatewayDirection, ev: GatewayEventRef<'_>| handler(ev),
         });
         self.register_hook(GatewayDirection::Outbound, priority, hook)
     }
@@ -396,45 +483,65 @@ impl GatewayPipeline {
         self.hooks.read().len()
     }
 
+    pub fn process_inbound_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        self.process_inbound_inner(event, None)
+    }
+
     pub fn process_inbound(
         &self,
         event: &GatewayEvent,
     ) -> (GatewayInterceptOutcome, Option<GatewayEvent>) {
-        self.counters.inbound_seen.fetch_add(1, Ordering::Relaxed);
-        if is_login_event(&event.name) {
-            let told = GatewayEvent {
-                name: event.name.clone(),
-                domain_id: event.domain_id,
-                payload_json: "{}".to_owned(),
-                seq: event.seq,
-                synthetic: event.synthetic,
-            };
-            self.run_chain(GatewayDirection::Inbound, &told);
-            return (GatewayInterceptOutcome::Pass, Some(event.clone()));
-        }
-        let outcome = self.run_chain(GatewayDirection::Inbound, event);
+        let outcome = self.process_inbound_inner(event.as_ref(), Some(event));
         match outcome {
             GatewayInterceptOutcome::Pass => (GatewayInterceptOutcome::Pass, Some(event.clone())),
             GatewayInterceptOutcome::MutateJson(ref mutated) => {
+                let updated = GatewayEvent {
+                    name: event.name.clone(),
+                    domain_id: event.domain_id,
+                    payload_json: mutated.clone(),
+                    seq: event.seq,
+                    synthetic: event.synthetic,
+                };
+                (outcome, Some(updated))
+            }
+            GatewayInterceptOutcome::Drop => (GatewayInterceptOutcome::Drop, None),
+        }
+    }
+
+    fn process_inbound_inner(
+        &self,
+        event: GatewayEventRef<'_>,
+        owned_initial: Option<&GatewayEvent>,
+    ) -> GatewayInterceptOutcome {
+        self.counters.inbound_seen.fetch_add(1, Ordering::Relaxed);
+        if is_login_event(event.name) {
+            let told = GatewayEventRef {
+                payload_json: "{}",
+                ..event
+            };
+            self.run_chain_ref(GatewayDirection::Inbound, told, None);
+            return GatewayInterceptOutcome::Pass;
+        }
+        let outcome = self.run_chain_ref(GatewayDirection::Inbound, event, owned_initial);
+        match &outcome {
+            GatewayInterceptOutcome::Pass => {}
+            GatewayInterceptOutcome::MutateJson(_) => {
                 self.counters
                     .inbound_mutated
                     .fetch_add(1, Ordering::Relaxed);
-                let mut updated = event.clone();
-                updated.payload_json = mutated.clone();
-                (outcome, Some(updated))
             }
             GatewayInterceptOutcome::Drop => {
                 self.counters
                     .inbound_dropped
                     .fetch_add(1, Ordering::Relaxed);
-                (GatewayInterceptOutcome::Drop, None)
             }
         }
+        outcome
     }
 
     pub fn process_outbound(&self, event: &GatewayEvent) -> GatewayInterceptOutcome {
         self.counters.outbound_seen.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.run_chain(GatewayDirection::Outbound, event);
+        let outcome = self.run_chain_ref(GatewayDirection::Outbound, event.as_ref(), Some(event));
         match &outcome {
             GatewayInterceptOutcome::Pass => {}
             GatewayInterceptOutcome::MutateJson(_) => {
@@ -451,10 +558,11 @@ impl GatewayPipeline {
         outcome
     }
 
-    fn run_chain(
+    fn run_chain_ref(
         &self,
         direction: GatewayDirection,
-        initial_event: &GatewayEvent,
+        initial_event: GatewayEventRef<'_>,
+        owned_initial: Option<&GatewayEvent>,
     ) -> GatewayInterceptOutcome {
         let snapshot: Vec<Arc<dyn GatewayHook>> = {
             let guard = self.hooks.read();
@@ -463,7 +571,7 @@ impl GatewayPipeline {
                 if entry.direction != direction {
                     continue;
                 }
-                if entry.hook.predicate().matches_event_name(&initial_event.name) {
+                if entry.hook.predicate().matches_event_name(initial_event.name) {
                     matched.push(Arc::clone(&entry.hook));
                 } else {
                     self.counters
@@ -478,14 +586,17 @@ impl GatewayPipeline {
             return GatewayInterceptOutcome::Pass;
         }
 
-        let mut current = initial_event.clone();
-        let mut mutated = false;
+        let mut mutated_json: Option<String> = None;
         let mut cached_meta: Option<GatewayMeta> = None;
+        let mut owned_cache: Option<GatewayEvent> = None;
 
         for hook in snapshot {
             let pred = hook.predicate();
+            let current_payload = mutated_json
+                .as_deref()
+                .unwrap_or(initial_event.payload_json);
             if pred.needs_meta() {
-                let meta = cached_meta.get_or_insert_with(|| extract_gateway_meta(&current.payload_json));
+                let meta = cached_meta.get_or_insert_with(|| extract_gateway_meta(current_payload));
                 if !pred.matches_meta(meta) {
                     self.counters
                         .filtered_skipped
@@ -494,19 +605,43 @@ impl GatewayPipeline {
                 }
             }
             self.counters.hooks_invoked.fetch_add(1, Ordering::Relaxed);
-            match hook.on_event(direction, &current) {
+            let outcome = if hook.prefers_ref() {
+                let current_ref = GatewayEventRef {
+                    payload_json: current_payload,
+                    ..initial_event
+                };
+                hook.on_event_ref(direction, current_ref)
+            } else if mutated_json.is_none() {
+                if let Some(owned) = owned_initial {
+                    hook.on_event(direction, owned)
+                } else {
+                    let owned = owned_cache.get_or_insert_with(|| initial_event.to_owned());
+                    hook.on_event(direction, owned)
+                }
+            } else {
+                let owned = owned_cache.get_or_insert_with(|| GatewayEvent {
+                    name: initial_event.name.to_owned(),
+                    domain_id: initial_event.domain_id,
+                    payload_json: current_payload.to_owned(),
+                    seq: initial_event.seq,
+                    synthetic: initial_event.synthetic,
+                });
+                hook.on_event(direction, owned)
+            };
+
+            match outcome {
                 GatewayInterceptOutcome::Pass => {}
                 GatewayInterceptOutcome::MutateJson(next_json) => {
-                    current.payload_json = next_json;
+                    mutated_json = Some(next_json);
                     cached_meta = None;
-                    mutated = true;
+                    owned_cache = None;
                 }
                 GatewayInterceptOutcome::Drop => return GatewayInterceptOutcome::Drop,
             }
         }
 
-        if mutated {
-            GatewayInterceptOutcome::MutateJson(current.payload_json)
+        if let Some(next_json) = mutated_json {
+            GatewayInterceptOutcome::MutateJson(next_json)
         } else {
             GatewayInterceptOutcome::Pass
         }

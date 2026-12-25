@@ -95,6 +95,7 @@ function nothingDrawn(host: RawSunriseHost) {
     menuItems: handlers.drawings(),
     sections: handlers.drawings(),
     modals: handlers.drawings(),
+    keybinds: handlers.drawings(),
     chatbarButtons: new Map<string, ChatbarButtonSpec>(),
     titleBarButtons: new Map<string, TitleBarButtonSpec>(),
     decorators: new Set<Decorator>(),
@@ -115,6 +116,14 @@ function commandsOn(host: RawSunriseHost) {
   let commands = commandsByHost.get(host);
   if (!commands) commandsByHost.set(host, (commands = new Map()));
   return commands;
+}
+
+const keybindsByHost = new WeakMap<RawSunriseHost, Map<string, KeybindDef>>();
+
+function keybindsOn(host: RawSunriseHost) {
+  let keybinds = keybindsByHost.get(host);
+  if (!keybinds) keybindsByHost.set(host, (keybinds = new Map()));
+  return keybinds;
 }
 
 type EventCallback = (event: UiEvent) => void;
@@ -146,12 +155,12 @@ export interface RestClient {
     method: string,
     path: string,
     options?: { headers?: Record<string, string>; body?: unknown },
-  ): RestResponse;
-  get(path: string, headers?: Record<string, string>): RestResponse;
-  post(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  put(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  patch(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  delete(path: string, headers?: Record<string, string>): RestResponse;
+  ): Promise<RestResponse>;
+  get(path: string, headers?: Record<string, string>): Promise<RestResponse>;
+  post(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  put(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  patch(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  delete(path: string, headers?: Record<string, string>): Promise<RestResponse>;
 }
 
 export interface StoreClient extends PresencesClient {
@@ -447,7 +456,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         active = false;
       };
     },
-    send(method, path, options) {
+    async send(method, path, options) {
       const host = resolveHost();
       const headersJson = options?.headers ? JSON.stringify(options.headers) : undefined;
       const bodyStr =
@@ -456,7 +465,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
           : typeof options.body === "string"
             ? options.body
             : JSON.stringify(options.body);
-      const raw = host.rest.send(method, path, headersJson, bodyStr);
+      const raw = await host.rest.send(method, path, headersJson, bodyStr);
       return parseJsonOrNull<RestResponse>(raw) ?? { status: 0, headers: {}, body: "" };
     },
     get(path, headers) {
@@ -590,6 +599,26 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     const id = allocateHandlerId();
     if (typeof onClick === "function") bindHandler(host, id, onClick);
     return id;
+  };
+  const bindOnce = (
+    host: RawSunriseHost,
+    callback: (event: UiEvent, stop: () => void) => void,
+  ): { id: HandlerId; cancel: () => void } => {
+    const id = allocateHandlerId();
+    let done = false;
+    const cancel = () => {
+      if (done) return;
+      done = true;
+      host.slots.offEvent?.(id);
+    };
+    host.slots.onEvent(
+      id,
+      runWith((event) => {
+        if (done) return;
+        callback(event, cancel);
+      }),
+    );
+    return { id, cancel };
   };
 
   const removeButton = (host: RawSunriseHost, buttonId: string) => {
@@ -788,24 +817,12 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     updateChatbarButton(opts) {
       const host = resolveHost();
       const prev = drawnOn(host).chatbarButtons.get(opts.id);
-      const spec: ChatbarButtonSpec = prev
-        ? { ...prev }
-        : {
-            button_id: opts.id,
-            plugin_id: pluginIdOf(),
-            anchor: opts.anchor ?? "left-of-gift",
-            tooltip: opts.tooltip ?? "",
-            icon_id: 0,
-            active_icon_id: null,
-            svg_asset_path: null,
-            active_svg_asset_path: null,
-            active: Boolean(opts.active),
-            handler_id: bindClick(host, opts.onClick),
-          };
+      if (!prev) return;
+      const spec: ChatbarButtonSpec = { ...prev };
       if (opts.anchor !== undefined) spec.anchor = opts.anchor;
       if (opts.tooltip !== undefined) spec.tooltip = opts.tooltip;
       if (opts.active !== undefined) spec.active = Boolean(opts.active);
-      if (prev && opts.onClick !== undefined) {
+      if (opts.onClick !== undefined) {
         spec.handler_id = bindClick(host, opts.onClick);
       }
       applyIconRef(opts.icon, false, spec);
@@ -880,10 +897,13 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     closeModal: (modalId) => closeModal(resolveHost(), modalId),
     clearAll() {
       const host = resolveHost();
-      const { decorators, rules, menuItems, sections, modals } = drawnOn(host);
+      const { decorators, rules, chatbar, titleBar, menuItems, sections, modals, chatbarButtons, titleBarButtons } =
+        drawnOn(host);
       for (const decorator of [...decorators]) decorator.stop();
       host.gui?.clearAll();
-      for (const drawn of [rules, menuItems, sections, modals]) drawn.dropAll();
+      chatbarButtons.clear();
+      titleBarButtons.clear();
+      for (const drawn of [rules, chatbar, titleBar, menuItems, sections, modals]) drawn.dropAll();
     },
   };
 
@@ -954,29 +974,34 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
   };
 
-  const registeredKeybinds = new Map<string, KeybindDef>();
   const keybinds: KeybindsClient = {
     register(def, onPress) {
       const host = resolveHost();
+      const handlerId = bindClick(host, () => onPress());
       const full: KeybindDef = {
         action_id: def.action_id,
         plugin_id: pluginIdOf(),
         label: def.label,
         shortcut: def.shortcut,
-        handler_id: bindClick(host, () => onPress()),
+        handler_id: handlerId,
       };
       host.keybinds.register(JSON.stringify(full));
-      registeredKeybinds.set(full.action_id, full);
+      const registered = keybindsOn(host);
+      registered.set(full.action_id, full);
+      drawnOn(host).keybinds.set(full.action_id, [handlerId]);
       return () => {
-        if (registeredKeybinds.get(full.action_id) !== full) return;
-        registeredKeybinds.delete(full.action_id);
+        if (registered.get(full.action_id) !== full) return;
+        registered.delete(full.action_id);
         host.keybinds.unregisterAll();
-        for (const other of registeredKeybinds.values()) host.keybinds.register(JSON.stringify(other));
+        for (const other of registered.values()) host.keybinds.register(JSON.stringify(other));
+        drawnOn(host).keybinds.drop(full.action_id);
       };
     },
     unregisterAll() {
-      registeredKeybinds.clear();
-      resolveHost().keybinds.unregisterAll();
+      const host = resolveHost();
+      keybindsOn(host).clear();
+      host.keybinds.unregisterAll();
+      drawnOn(host).keybinds.dropAll();
     },
   };
 
@@ -1023,7 +1048,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     commands,
     keybinds,
     chat,
-    account: createAccount(() => resolveHost().account, (run) => bindClick(resolveHost(), run)),
+    account: createAccount(() => resolveHost().account, (run) => bindOnce(resolveHost(), run)),
     media: createMedia(() => resolveHost().media),
     messages: {
       ...createOutgoing(() => resolveHost().messages),
