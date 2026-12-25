@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -78,7 +79,78 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     path.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('\\'))
 }
 
-pub fn find_running(discord_dir: &Path) -> Vec<RunningDiscord> {
+#[derive(Debug, Default)]
+pub struct ProcessModuleCache {
+    entries: HashMap<u32, (u64, bool)>,
+    module_scans: u64,
+}
+
+impl ProcessModuleCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn invalidate_negative(&mut self) {
+        self.entries.retain(|_, (_, has_sunrise)| *has_sunrise);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn module_scans(&self) -> u64 {
+        self.module_scans
+    }
+
+    pub fn inspect_with<F>(
+        &mut self,
+        processes: &[(u32, u64)],
+        mut probe: F,
+    ) -> Vec<RunningDiscord>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut alive = HashSet::with_capacity(processes.len());
+        let mut found = Vec::with_capacity(processes.len());
+
+        for &(pid, started_ms) in processes {
+            alive.insert(pid);
+            let has_sunrise = if started_ms != 0
+                && let Some(&(cached_started_ms, cached_has_sunrise)) = self.entries.get(&pid)
+                && cached_started_ms == started_ms
+            {
+                cached_has_sunrise
+            } else {
+                self.module_scans += 1;
+                let detected = probe(pid);
+                if started_ms != 0 {
+                    self.entries.insert(pid, (started_ms, detected));
+                } else {
+                    self.entries.remove(&pid);
+                }
+                detected
+            };
+            found.push(RunningDiscord {
+                pid,
+                has_sunrise,
+                started_ms,
+            });
+        }
+
+        self.entries.retain(|pid, _| alive.contains(pid));
+        found
+    }
+}
+
+fn snapshot_discord_processes(discord_dir: &Path) -> Vec<(u32, u64)> {
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
     };
@@ -97,16 +169,32 @@ pub fn find_running(discord_dir: &Path) -> Vec<RunningDiscord> {
             if let Ok(process) = process
                 && exe_path(process.raw()).is_some_and(|path| is_inside(&path, discord_dir))
             {
-                found.push(RunningDiscord {
-                    pid,
-                    has_sunrise: has_sunrise(pid),
-                    started_ms: started_ms(process.raw()),
-                });
+                found.push((pid, started_ms(process.raw())));
             }
         }
         more = unsafe { Process32NextW(snapshot.raw(), &mut entry) }.is_ok();
     }
     found
+}
+
+pub fn find_running_cached(
+    discord_dir: &Path,
+    cache: &mut ProcessModuleCache,
+) -> Vec<RunningDiscord> {
+    let processes = snapshot_discord_processes(discord_dir);
+    cache.inspect_with(&processes, has_sunrise)
+}
+
+pub fn find_running(discord_dir: &Path) -> Vec<RunningDiscord> {
+    let processes = snapshot_discord_processes(discord_dir);
+    processes
+        .into_iter()
+        .map(|(pid, started_ms)| RunningDiscord {
+            pid,
+            has_sunrise: has_sunrise(pid),
+            started_ms,
+        })
+        .collect()
 }
 
 pub fn close_discord(discord_dir: &Path) -> Result<(), LauncherError> {

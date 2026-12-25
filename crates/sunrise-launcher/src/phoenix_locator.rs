@@ -50,33 +50,24 @@ fn parse_version_key(version: &str) -> Option<VersionKey> {
     Some(VersionKey(major, minor, patch, build))
 }
 
-pub fn resolve_phoenix_in_dir(base_dir: &Path) -> Result<PhoenixInstall, LauncherError> {
-    let settings_path = base_dir.join("launcher_settings.toml");
-    let mut distribution = None;
-    if settings_path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(&settings_path) {
-            distribution = parse_launcher_distribution(&content).ok().flatten();
-        }
-    }
-
-    let state_path = base_dir.join("install-state").join("phoenix.toml");
-    if state_path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(&state_path) {
-            if let Ok(Some(version)) = parse_phoenix_state_version(&content) {
-                let candidate = base_dir.join(format!("phoenix-{version}")).join("Discord.exe");
-                if candidate.is_file() {
-                    let source = match distribution.as_deref() {
-                        Some("phoenix") => "launcher_settings+install-state".to_owned(),
-                        _ => "install-state".to_owned(),
-                    };
-                    return Ok(PhoenixInstall {
-                        base_dir: base_dir.to_path_buf(),
-                        version,
-                        exe_path: candidate,
-                        source,
-                    });
-                }
-            }
+pub fn resolve_phoenix_with_state(
+    base_dir: &Path,
+    distribution: Option<&str>,
+    state_version: Option<&str>,
+) -> Result<PhoenixInstall, LauncherError> {
+    if let Some(version) = state_version {
+        let candidate = base_dir.join(format!("phoenix-{version}")).join("Discord.exe");
+        if candidate.is_file() {
+            let source = match distribution {
+                Some("phoenix") => "launcher_settings+install-state".to_owned(),
+                _ => "install-state".to_owned(),
+            };
+            return Ok(PhoenixInstall {
+                base_dir: base_dir.to_path_buf(),
+                version: version.to_owned(),
+                exe_path: candidate,
+                source,
+            });
         }
     }
 
@@ -115,6 +106,26 @@ pub fn resolve_phoenix_in_dir(base_dir: &Path) -> Result<PhoenixInstall, Launche
     Err(LauncherError::PhoenixNotFound(
         base_dir.to_string_lossy().into_owned(),
     ))
+}
+
+pub fn resolve_phoenix_in_dir(base_dir: &Path) -> Result<PhoenixInstall, LauncherError> {
+    let settings_path = base_dir.join("launcher_settings.toml");
+    let mut distribution = None;
+    if settings_path.is_file()
+        && let Ok(content) = std::fs::read_to_string(&settings_path)
+    {
+        distribution = parse_launcher_distribution(&content).ok().flatten();
+    }
+
+    let state_path = base_dir.join("install-state").join("phoenix.toml");
+    let mut state_version = None;
+    if state_path.is_file()
+        && let Ok(content) = std::fs::read_to_string(&state_path)
+    {
+        state_version = parse_phoenix_state_version(&content).ok().flatten();
+    }
+
+    resolve_phoenix_with_state(base_dir, distribution.as_deref(), state_version.as_deref())
 }
 
 pub fn default_discord_base_dir() -> Option<PathBuf> {

@@ -1,12 +1,13 @@
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, Div, FocusHandle, FontWeight, KeyBinding, Role,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, ease_in_out,
-    img, prelude::*, px, size,
+    SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    WindowVisibility, actions, div, ease_in_out, img, prelude::*, px, size,
 };
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sunrise_launcher::error::LauncherError;
 use sunrise_launcher::links::{Places, point_to_sunrise};
-use sunrise_launcher::setup::{Status, count_missing_features, get_status, is_installed};
+use sunrise_launcher::setup::{Status, StatusMonitor, count_missing_features, is_installed};
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
@@ -20,13 +21,23 @@ use crate::payload::core_hash;
 use crate::summary::{APP_VERSION, Action, Dot, Summary, new_version, summarize};
 use crate::theme;
 
-const REFRESH_EVERY: Duration = Duration::from_secs(2);
+const ACTIVE_REFRESH_EVERY: Duration = Duration::from_secs(5);
+const INACTIVE_REFRESH_EVERY: Duration = Duration::from_secs(30);
 const DOWNLOAD_PAGE: &str = "https://discord.com/download";
+
+pub(crate) fn poll_interval(active: bool, visible: bool) -> Duration {
+    if active && visible {
+        ACTIVE_REFRESH_EVERY
+    } else {
+        INACTIVE_REFRESH_EVERY
+    }
+}
 
 actions!(sunrise, [Tab, TabBack, Dismiss]);
 
 pub struct SunriseWindow {
     places: Places,
+    monitor: Arc<Mutex<StatusMonitor>>,
     core_hash: Option<String>,
     status: Option<Status>,
     missing_features: Option<usize>,
@@ -34,6 +45,12 @@ pub struct SunriseWindow {
     error: Option<SharedString>,
     asks_uninstall: bool,
     delete_user_files: bool,
+    window_active: bool,
+    window_visible: bool,
+    refresh_in_flight: bool,
+    refresh_queued: bool,
+    poll_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
     focus: FocusHandle,
 }
 
@@ -90,9 +107,20 @@ impl SunriseWindow {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let places = Places::find();
+        let monitor = Arc::new(Mutex::new(StatusMonitor::new()));
+        let window_active = window.is_window_active();
+        let subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.on_window_activation(window.is_window_active(), cx);
+            }),
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                this.on_window_visibility(visibility, window.is_window_active(), cx);
+            }),
+        ];
         Self::keep_status_fresh(places.clone(), cx);
         Self {
             places,
+            monitor,
             core_hash: None,
             status: None,
             missing_features: None,
@@ -100,6 +128,12 @@ impl SunriseWindow {
             error: None,
             asks_uninstall,
             delete_user_files: false,
+            window_active,
+            window_visible: true,
+            refresh_in_flight: false,
+            refresh_queued: false,
+            poll_task: None,
+            _subscriptions: subscriptions,
             focus,
         }
     }
@@ -115,24 +149,86 @@ impl SunriseWindow {
                     core_hash()
                 })
                 .await;
-            if this.update(cx, |this, _| this.core_hash = hash).is_err() {
-                return;
-            }
-            loop {
-                let places = places.clone();
-                let status = cx
-                    .background_spawn(async move { get_status(&places) })
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.set_status(status, cx))
-                    .is_err()
-                {
-                    return;
-                }
-                cx.background_executor().timer(REFRESH_EVERY).await;
-            }
+            let _ = this.update(cx, |this, cx| {
+                this.core_hash = hash;
+                this.refresh_status_now(cx);
+            });
         })
         .detach();
+    }
+
+    fn schedule_next_poll(&mut self, cx: &mut Context<Self>) {
+        let delay = poll_interval(self.window_active, self.window_visible);
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| this.refresh_status_now(cx));
+        }));
+    }
+
+    fn refresh_status_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_task = None;
+        if self.refresh_in_flight {
+            self.refresh_queued = true;
+            return;
+        }
+        self.refresh_in_flight = true;
+        let places = self.places.clone();
+        let monitor = self.monitor.clone();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_spawn(async move {
+                    monitor
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .poll(&places)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_in_flight = false;
+                this.set_status(status, cx);
+                if std::mem::take(&mut this.refresh_queued) {
+                    this.refresh_status_now(cx);
+                } else {
+                    this.schedule_next_poll(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_window_activation(&mut self, active: bool, cx: &mut Context<Self>) {
+        let became_active = active && !self.window_active;
+        self.window_active = active;
+        if became_active {
+            self.monitor
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .invalidate_negative_processes();
+            self.refresh_status_now(cx);
+        } else if !self.refresh_in_flight {
+            self.schedule_next_poll(cx);
+        }
+    }
+
+    fn on_window_visibility(
+        &mut self,
+        visibility: WindowVisibility,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = matches!(visibility, WindowVisibility::Visible);
+        let became_visible = visible && !self.window_visible;
+        self.window_visible = visible;
+        self.window_active = active;
+        if became_visible && active {
+            self.monitor
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .invalidate_negative_processes();
+            self.refresh_status_now(cx);
+        } else if !self.refresh_in_flight {
+            self.schedule_next_poll(cx);
+        }
     }
 
     fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -176,12 +272,16 @@ impl SunriseWindow {
         cx.notify();
 
         let places = self.places.clone();
+        let monitor = self.monitor.clone();
         let delete_user_files = self.delete_user_files;
         cx.spawn(async move |this, cx| {
             let (result, status) = cx
                 .background_spawn(async move {
                     let result = do_action(action, &places, delete_user_files);
-                    (result, get_status(&places))
+                    let mut monitor = monitor.lock().unwrap_or_else(|err| err.into_inner());
+                    monitor.invalidate_processes();
+                    let status = monitor.poll(&places);
+                    (result, status)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -195,6 +295,9 @@ impl SunriseWindow {
                     format!("{} failed: {reason}", action.label()).into()
                 });
                 this.set_status(status, cx);
+                if !this.refresh_in_flight {
+                    this.schedule_next_poll(cx);
+                }
                 cx.notify();
             });
         })
@@ -438,5 +541,26 @@ impl Render for SunriseWindow {
             .child(page)
             .children(dialog)
             .child(title_bar())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_interval_adapts_to_window_focus_and_visibility() {
+        assert_eq!(poll_interval(true, true), ACTIVE_REFRESH_EVERY);
+        assert_eq!(poll_interval(false, true), INACTIVE_REFRESH_EVERY);
+        assert_eq!(poll_interval(true, false), INACTIVE_REFRESH_EVERY);
+        assert_eq!(poll_interval(false, false), INACTIVE_REFRESH_EVERY);
+
+        let window_secs = 60;
+        let baseline_wakeups = window_secs / 2;
+        let unfocused_wakeups = window_secs / poll_interval(false, true).as_secs();
+        assert!(
+            unfocused_wakeups * 5 <= baseline_wakeups,
+            "unfocused wakeups ({unfocused_wakeups}) must be at least 80% lower than baseline ({baseline_wakeups})"
+        );
     }
 }

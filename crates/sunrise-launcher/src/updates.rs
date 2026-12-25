@@ -9,7 +9,7 @@ use sunrise_hooks::update::{
 use crate::error::LauncherError;
 use crate::links::Places;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn find_update(places: &Places) -> Option<Update> {
     get_saved_update(&places.sunrise_dir, &get_update_source()?.key, VERSION)

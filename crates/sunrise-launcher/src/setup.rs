@@ -3,19 +3,21 @@ use std::io::ErrorKind;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use sunrise_abi::{BootStage, SunriseCaps};
+use sunrise_hooks::update::{Update, get_update_source, is_newer, read_update};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::discord::{RunningDiscord, find_running, uses_phoenix};
+use crate::discord::{ProcessModuleCache, RunningDiscord, find_running, find_running_cached};
 use crate::error::LauncherError;
 use crate::links::{Places, point_to_discord, point_to_sunrise};
 use crate::phoenix_locator::{
-    PhoenixInstall, locator_cache_path, quarantine_store_path, resolve_phoenix_in_dir,
+    PhoenixInstall, locator_cache_path, parse_launcher_distribution, parse_phoenix_state_version,
+    quarantine_store_path, resolve_phoenix_with_state,
 };
 use crate::registry;
 use crate::shortcut::{Shortcut, save_shortcut};
-use crate::updates::find_update;
+use crate::updates::{VERSION as APP_UPDATE_VERSION, find_update};
 use crate::watchdog::{QuarantineStore, build_key, changed_ms, now_unix_ms};
 
 const APP_NAME: &str = "Discord Sunrise";
@@ -70,11 +72,298 @@ pub fn is_installed(places: &Places) -> bool {
     read_record(places).is_some() && places.app_exe().is_file()
 }
 
+fn read_launcher_distribution(discord_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(discord_dir.join("launcher_settings.toml")).ok()?;
+    parse_launcher_distribution(&text).ok().flatten()
+}
+
+fn read_phoenix_state_version(discord_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(
+        discord_dir.join("install-state").join("phoenix.toml"),
+    )
+    .ok()?;
+    parse_phoenix_state_version(&text).ok().flatten()
+}
+
 fn find_phoenix(places: &Places) -> Option<PhoenixInstall> {
-    if !places.discord_exe().is_file() || !uses_phoenix(&places.discord_dir, &[]) {
+    if !places.discord_exe().is_file() {
         return None;
     }
-    resolve_phoenix_in_dir(&places.discord_dir).ok()
+    let distribution = read_launcher_distribution(&places.discord_dir);
+    if !distribution.as_deref().is_none_or(|picked| picked == "phoenix") {
+        return None;
+    }
+    let state_version = read_phoenix_state_version(&places.discord_dir);
+    resolve_phoenix_with_state(
+        &places.discord_dir,
+        distribution.as_deref(),
+        state_version.as_deref(),
+    )
+    .ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+enum StampLookup {
+    Hit(FileStamp),
+    Absent,
+    MetadataError,
+}
+
+fn lookup_stamp(path: &Path) -> StampLookup {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => match meta.modified() {
+            Ok(modified) => StampLookup::Hit(FileStamp {
+                modified,
+                len: meta.len(),
+            }),
+            Err(_) => StampLookup::MetadataError,
+        },
+        Ok(_) => StampLookup::Absent,
+        Err(err) if err.kind() == ErrorKind::NotFound => StampLookup::Absent,
+        Err(_) => StampLookup::MetadataError,
+    }
+}
+
+#[derive(Debug)]
+struct CachedFile<T> {
+    entry: Option<(PathBuf, FileStamp, T)>,
+}
+
+impl<T> Default for CachedFile<T> {
+    fn default() -> Self {
+        Self { entry: None }
+    }
+}
+
+impl<T: Clone> CachedFile<T> {
+    fn get_or_load<F>(&mut self, path: &Path, absent: T, load: F) -> T
+    where
+        F: FnOnce(&Path) -> T,
+    {
+        match lookup_stamp(path) {
+            StampLookup::Hit(stamp) => {
+                if let Some((cached_path, cached_stamp, cached_value)) = &self.entry
+                    && cached_path == path
+                    && *cached_stamp == stamp
+                {
+                    return cached_value.clone();
+                }
+                let value = load(path);
+                self.entry = Some((path.to_path_buf(), stamp, value.clone()));
+                value
+            }
+            StampLookup::Absent => {
+                self.entry = None;
+                absent
+            }
+            StampLookup::MetadataError => {
+                self.entry = None;
+                load(path)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorStats {
+    pub polls: u64,
+    pub launcher_settings_parses: u64,
+    pub phoenix_state_parses: u64,
+    pub install_record_parses: u64,
+    pub quarantine_parses: u64,
+    pub update_verifications: u64,
+    pub module_snapshots: u64,
+}
+
+#[derive(Debug)]
+pub struct StatusMonitor {
+    launcher_settings: CachedFile<Option<String>>,
+    phoenix_state: CachedFile<Option<String>>,
+    install_record: CachedFile<Option<InstallRecord>>,
+    quarantine: CachedFile<QuarantineStore>,
+    update_manifest: CachedFile<Option<Update>>,
+    process_cache: ProcessModuleCache,
+    update_key: Option<[u8; 32]>,
+    last_core_changed_ms: Option<u64>,
+    stats: MonitorStats,
+}
+
+impl Default for StatusMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatusMonitor {
+    pub fn new() -> Self {
+        Self::with_update_key(get_update_source().map(|source| source.key))
+    }
+
+    pub fn with_update_key(update_key: Option<[u8; 32]>) -> Self {
+        Self {
+            launcher_settings: CachedFile::default(),
+            phoenix_state: CachedFile::default(),
+            install_record: CachedFile::default(),
+            quarantine: CachedFile::default(),
+            update_manifest: CachedFile::default(),
+            process_cache: ProcessModuleCache::new(),
+            update_key,
+            last_core_changed_ms: None,
+            stats: MonitorStats::default(),
+        }
+    }
+
+    pub fn invalidate_processes(&mut self) {
+        self.process_cache.invalidate();
+    }
+
+    pub fn invalidate_negative_processes(&mut self) {
+        self.process_cache.invalidate_negative();
+    }
+
+    pub fn stats(&self) -> MonitorStats {
+        MonitorStats {
+            module_snapshots: self.process_cache.module_scans(),
+            ..self.stats
+        }
+    }
+
+    pub fn poll(&mut self, places: &Places) -> Status {
+        self.poll_inner(places, |cache| {
+            find_running_cached(&places.discord_dir, cache)
+        })
+    }
+
+    pub fn poll_with_processes<F>(
+        &mut self,
+        places: &Places,
+        processes: &[(u32, u64)],
+        probe: F,
+    ) -> Status
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.poll_inner(places, |cache| cache.inspect_with(processes, probe))
+    }
+
+    fn poll_inner<F>(&mut self, places: &Places, scan_running: F) -> Status
+    where
+        F: FnOnce(&mut ProcessModuleCache) -> Vec<RunningDiscord>,
+    {
+        self.stats.polls += 1;
+
+        let discord_exists = places.discord_exe().is_file();
+        let phoenix = if discord_exists {
+            let settings_path = places.discord_dir.join("launcher_settings.toml");
+            let distribution = self.launcher_settings.get_or_load(&settings_path, None, |path| {
+                self.stats.launcher_settings_parses += 1;
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| parse_launcher_distribution(&text).ok().flatten())
+            });
+            if distribution.as_deref().is_none_or(|picked| picked == "phoenix") {
+                let state_path = places.discord_dir.join("install-state").join("phoenix.toml");
+                let state_version = self.phoenix_state.get_or_load(&state_path, None, |path| {
+                    self.stats.phoenix_state_parses += 1;
+                    std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|text| parse_phoenix_state_version(&text).ok().flatten())
+                });
+                resolve_phoenix_with_state(
+                    &places.discord_dir,
+                    distribution.as_deref(),
+                    state_version.as_deref(),
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let record_path = places.sunrise_dir.join(RECORD_FILE);
+        let installed = self.install_record.get_or_load(&record_path, None, |path| {
+            self.stats.install_record_parses += 1;
+            let text = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str(&text).ok()
+        });
+
+        let core = places.sunrise_dir.join(CORE_DLL);
+        let core_changed = changed_ms(&core);
+        if let Some(prev) = self.last_core_changed_ms
+            && prev != core_changed
+        {
+            self.process_cache.invalidate_negative();
+        }
+        self.last_core_changed_ms = Some(core_changed);
+
+        let state = if !discord_exists {
+            State::NoDiscord
+        } else if let Some(phoenix) = &phoenix {
+            if installed.is_none() {
+                State::NotInstalled
+            } else if !core.is_file() || !places.app_exe().is_file() {
+                State::FilesMissing
+            } else {
+                let q_path = quarantine_store_path(&places.sunrise_dir);
+                let crashes = self.quarantine.get_or_load(
+                    &q_path,
+                    QuarantineStore::default(),
+                    |path| {
+                        self.stats.quarantine_parses += 1;
+                        QuarantineStore::load(path)
+                    },
+                );
+                let same_build = crashes.made_for == build_key(&phoenix.exe_path, Some(&core));
+                if same_build && crashes.last_stage == BootStage::VanillaFallback {
+                    State::Paused
+                } else {
+                    State::Installed
+                }
+            }
+        } else {
+            State::OldDiscord
+        };
+
+        let running = scan_running(&mut self.process_cache);
+
+        let new_version = installed
+            .as_ref()
+            .and_then(|_| self.cached_update(places))
+            .map(|update| update.version);
+
+        Status {
+            state,
+            discord_version: phoenix.map(|phoenix| phoenix.version),
+            new_version,
+            installed,
+            needs_restart: !running.is_empty()
+                && !running
+                    .iter()
+                    .any(|discord| discord.has_sunrise && discord.started_ms >= core_changed),
+            running,
+        }
+    }
+
+    fn cached_update(&mut self, places: &Places) -> Option<Update> {
+        let key = self.update_key?;
+        let update_dir = places.sunrise_dir.join("update");
+        let manifest_path = update_dir.join("update.json");
+        let verified = self.update_manifest.get_or_load(&manifest_path, None, |path| {
+            self.stats.update_verifications += 1;
+            let json = std::fs::read(path).ok()?;
+            read_update(&json, &key).ok()
+        })?;
+        let is_ready =
+            is_newer(&verified.version, APP_UPDATE_VERSION) && update_dir.join("sunrise.exe").is_file();
+        is_ready.then_some(verified)
+    }
 }
 
 pub fn get_status(places: &Places) -> Status {
