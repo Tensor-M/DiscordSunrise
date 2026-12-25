@@ -296,6 +296,8 @@ fn put_everything(
             backup,
         });
     }
+    cleanup_backups(backups);
+    backups.clear();
     QuarantineStore::default().save_atomic(&quarantine_store_path(&places.sunrise_dir))?;
     std::fs::create_dir_all(&places.start_menu)?;
     save_shortcut(
@@ -320,7 +322,7 @@ pub fn install(
             places.discord_dir.to_string_lossy().into_owned(),
         ));
     }
-    let was_installed = is_installed(places);
+    let was_installed = places.sunrise_dir.join(RECORD_FILE).exists();
     let mut backups = Vec::new();
     let result = put_everything(places, app, core, version, &mut backups);
     if result.is_err() {
@@ -329,8 +331,6 @@ pub fn install(
         } else {
             let _ = uninstall(places, false);
         }
-    } else {
-        cleanup_backups(&backups);
     }
     result
 }
@@ -433,6 +433,7 @@ pub fn clear_crashes(places: &Places) -> Result<(), LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     fn make_installed_layout(root: &Path) -> Places {
         let places = Places::inside(root);
@@ -575,15 +576,17 @@ mod tests {
     fn upgrade_rollback_restores_all_replaced_files_in_reverse_order() {
         let root = tempfile::tempdir().unwrap();
         let places = make_installed_layout(root.path());
-        // Create a file at start_menu so create_dir_all(&places.start_menu) fails
-        // after sunrise_core.dll, sunrise.exe, and install.json have all been replaced.
-        std::fs::write(&places.start_menu, b"not a directory").unwrap();
+        let record = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(places.sunrise_dir.join(RECORD_FILE))
+            .unwrap();
         let new_app = root.path().join("new-sunrise.exe");
         std::fs::write(&new_app, b"new app").unwrap();
 
-        assert_eq!(get_status(&places).state, State::Installed);
         let err = install(&places, &new_app, b"new core", "0.2.0");
         assert!(err.is_err());
+        drop(record);
 
         let status = get_status(&places);
         assert_eq!(status.state, State::Installed);
@@ -593,6 +596,24 @@ mod tests {
             b"old core"
         );
         assert_eq!(std::fs::read(places.app_exe()).unwrap(), b"old app");
+    }
+
+    #[test]
+    fn upgrade_keeps_the_new_files_when_only_a_shortcut_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let places = make_installed_layout(root.path());
+        std::fs::write(&places.start_menu, b"not a directory").unwrap();
+        let new_app = root.path().join("new-sunrise.exe");
+        std::fs::write(&new_app, b"new app").unwrap();
+
+        assert!(install(&places, &new_app, b"new core", "0.2.0").is_err());
+
+        assert_eq!(get_status(&places).installed.unwrap().version, "0.2.0");
+        assert_eq!(
+            std::fs::read(places.sunrise_dir.join(CORE_DLL)).unwrap(),
+            b"new core"
+        );
+        assert_eq!(std::fs::read(places.app_exe()).unwrap(), b"new app");
     }
 
     #[test]
