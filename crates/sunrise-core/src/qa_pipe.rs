@@ -57,26 +57,31 @@ use sunrise_hooks::{
 };
 use sunrise_hooks::update::get_update_source;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+    ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
-    InitializeAcl, InitializeSecurityDescriptor, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    InitializeAcl, InitializeSecurityDescriptor, IsValidSid, MakeSelfRelativeSD,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BOTTOM, IsIconic, PostMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, SetWindowPos, ShowWindow, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
@@ -170,6 +175,7 @@ impl QaResponse {
 pub struct QaPipeServer {
     pipe_name: String,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -180,9 +186,13 @@ impl QaPipeServer {
         boot_state: Option<Arc<BootStateHandle>>,
     ) -> Result<Self, String> {
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
+        let stop_event = Arc::new(
+            create_manual_reset_event()
+                .map_err(|err| format!("failed to create QA pipe stop event: {err}"))?,
+        );
         let wide = to_wide_null(&pipe_name);
         let first_pipe = match create_pipe_instance(&wide, true, &sd) {
-            Ok(h) => h,
+            Ok(h) => OwnedHandle(h),
             Err(err) => {
                 tracing::error!(
                     pipe = %pipe_name,
@@ -195,31 +205,30 @@ impl QaPipeServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let stop_event_bg = stop_event.clone();
         let name_bg = pipe_name.clone();
-        let first_pipe_send = SendHandle(first_pipe);
         let thread = match std::thread::Builder::new()
             .name("sunrise-qa-pipe".to_owned())
             .spawn(move || {
                 run_pipe_loop(
                     &name_bg,
-                    first_pipe_send,
+                    first_pipe,
                     sd,
                     &session,
                     boot_state.as_ref(),
                     &stop_bg,
+                    stop_event_bg.0,
                 );
             }) {
             Ok(handle) => handle,
             Err(err) => {
-                unsafe {
-                    let _ = CloseHandle(first_pipe);
-                }
                 return Err(format!("failed to spawn QA pipe thread: {err}"));
             }
         };
         Ok(Self {
             pipe_name,
             stop,
+            stop_event,
             thread: Some(thread),
         })
     }
@@ -229,23 +238,9 @@ impl QaPipeServer {
     }
 
     pub fn stop(&mut self) {
-        if self.stop.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let wide = to_wide_null(&self.pipe_name);
-        unsafe {
-            if let Ok(h) = CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            ) {
-                if !h.is_invalid() {
-                    let _ = CloseHandle(h);
-                }
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = SetEvent(self.stop_event.0);
             }
         }
         if let Some(handle) = self.thread.take() {
@@ -1240,13 +1235,12 @@ fn handle_open_plugin_modal(session: &SunriseCoreSession, req: &QaRequest) -> Qa
     }))
 }
 
-struct SendHandle(HANDLE);
-
-// SAFETY: Win32 named pipe HANDLEs are process-wide kernel handles and can be transferred
-// safely to the dedicated QA pipe worker thread.
-unsafe impl Send for SendHandle {}
-
 struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 kernel handles (events, named pipes, tokens) are process-wide OS objects
+// that can be safely moved across threads and waited on or signaled concurrently.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -1258,20 +1252,21 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Heap-backed Windows `SECURITY_DESCRIPTOR` with a protected, owner-only DACL.
+fn create_manual_reset_event() -> Result<OwnedHandle, windows::core::Error> {
+    let handle = unsafe { CreateEventW(None, true, false, None) }?;
+    Ok(OwnedHandle(handle))
+}
+
+/// Self-relative, heap-backed Windows `SECURITY_DESCRIPTOR` with a protected, owner-only DACL.
 ///
 /// Grants `GENERIC_READ | GENERIC_WRITE` exclusively to the current user's SID and omits
 /// all other principals, implicitly denying `FILE_CREATE_PIPE_INSTANCE` and all other pipe
-/// access to other users.
+/// access to other users. Because the descriptor is converted to self-relative form via
+/// `MakeSelfRelativeSD`, all internal references are byte offsets within `buf` rather than
+/// raw pointers into separate allocations.
 struct OwnerOnlySecurityDescriptor {
-    _token_buf: Vec<usize>,
-    _dacl_buf: Vec<u32>,
-    sd: Box<SECURITY_DESCRIPTOR>,
+    buf: Box<[u64]>,
 }
-
-// SAFETY: `OwnerOnlySecurityDescriptor` exclusively owns its backing heap allocations
-// (`_token_buf`, `_dacl_buf`, `sd`) and is moved into the single QA pipe worker thread.
-unsafe impl Send for OwnerOnlySecurityDescriptor {}
 
 impl OwnerOnlySecurityDescriptor {
     fn for_current_user() -> Result<Self, String> {
@@ -1333,30 +1328,56 @@ impl OwnerOnlySecurityDescriptor {
             .map_err(|err| format!("AddAccessAllowedAce failed: {err}"))?;
         }
 
-        let mut sd = Box::new(SECURITY_DESCRIPTOR::default());
-        let psd = PSECURITY_DESCRIPTOR((&mut *sd as *mut SECURITY_DESCRIPTOR).cast());
+        let mut abs_sd = SECURITY_DESCRIPTOR::default();
+        let abs_psd = PSECURITY_DESCRIPTOR((&mut abs_sd as *mut SECURITY_DESCRIPTOR).cast());
         unsafe {
-            InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION)
+            InitializeSecurityDescriptor(abs_psd, SECURITY_DESCRIPTOR_REVISION)
                 .map_err(|err| format!("InitializeSecurityDescriptor failed: {err}"))?;
-            SetSecurityDescriptorOwner(psd, user_sid, false)
+            SetSecurityDescriptorOwner(abs_psd, user_sid, false)
                 .map_err(|err| format!("SetSecurityDescriptorOwner failed: {err}"))?;
-            SetSecurityDescriptorDacl(psd, true, Some(dacl_ptr as *const ACL), false)
+            SetSecurityDescriptorDacl(abs_psd, true, Some(dacl_ptr as *const ACL), false)
                 .map_err(|err| format!("SetSecurityDescriptorDacl failed: {err}"))?;
-            SetSecurityDescriptorControl(psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+            SetSecurityDescriptorControl(abs_psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
                 .map_err(|err| format!("SetSecurityDescriptorControl failed: {err}"))?;
         }
 
-        Ok(Self {
-            _token_buf: token_buf,
-            _dacl_buf: dacl_buf,
-            sd,
-        })
+        let mut self_rel_len = 0u32;
+        if let Err(err) = unsafe {
+            MakeSelfRelativeSD(
+                abs_psd,
+                PSECURITY_DESCRIPTOR(std::ptr::null_mut()),
+                &mut self_rel_len,
+            )
+        } && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            return Err(format!("MakeSelfRelativeSD size query failed: {err}"));
+        }
+        if self_rel_len == 0 {
+            return Err("MakeSelfRelativeSD returned 0 length".to_owned());
+        }
+
+        let words = (self_rel_len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words].into_boxed_slice();
+        let mut out_len = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        unsafe {
+            MakeSelfRelativeSD(
+                abs_psd,
+                PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast()),
+                &mut out_len,
+            )
+        }
+        .map_err(|err| format!("MakeSelfRelativeSD failed: {err}"))?;
+
+        drop(dacl_buf);
+        drop(token_buf);
+
+        Ok(Self { buf })
     }
 
     fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: (&*self.sd as *const SECURITY_DESCRIPTOR) as *mut c_void,
+            lpSecurityDescriptor: self.buf.as_ptr() as *mut c_void,
             bInheritHandle: FALSE,
         }
     }
@@ -1367,7 +1388,7 @@ fn create_pipe_instance(
     first_instance: bool,
     sd: &OwnerOnlySecurityDescriptor,
 ) -> Result<HANDLE, String> {
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -1391,67 +1412,155 @@ fn create_pipe_instance(
     Ok(handle)
 }
 
+enum OverlappedWait {
+    Completed(u32),
+    Cancelled,
+    Err(windows::core::Error),
+}
+
+/// Waits for a pending overlapped pipe I/O operation or a stop signal.
+///
+/// On stop (or unexpected wait failure), cancels the pending operation with `CancelIoEx` and
+/// unconditionally waits for `GetOverlappedResult(..., true)` so the kernel finishes accessing
+/// `overlapped` and any associated I/O buffer before they are dropped.
+fn wait_overlapped(
+    pipe: HANDLE,
+    overlapped: &mut OVERLAPPED,
+    io_event: HANDLE,
+    stop_event: HANDLE,
+) -> OverlappedWait {
+    let handles = [stop_event, io_event];
+    let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    let mut transferred = 0u32;
+    if wait_res == WAIT_OBJECT_0 {
+        unsafe {
+            let _ = CancelIoEx(pipe, Some(overlapped as *const OVERLAPPED));
+            let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
+        }
+        OverlappedWait::Cancelled
+    } else if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+        match unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, true) } {
+            Ok(()) => OverlappedWait::Completed(transferred),
+            Err(err) => OverlappedWait::Err(err),
+        }
+    } else {
+        let err = windows::core::Error::from_win32();
+        unsafe {
+            let _ = CancelIoEx(pipe, Some(overlapped as *const OVERLAPPED));
+            let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
+        }
+        OverlappedWait::Err(err)
+    }
+}
+
+fn connect_pipe_overlapped(pipe: HANDLE, io_event: HANDLE, stop_event: HANDLE) -> bool {
+    let _ = unsafe { ResetEvent(io_event) };
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
+        Ok(()) => true,
+        Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            matches!(
+                wait_overlapped(pipe, &mut overlapped, io_event, stop_event),
+                OverlappedWait::Completed(_)
+            )
+        }
+        Err(_) => false,
+    }
+}
+
+fn read_pipe_overlapped(
+    pipe: HANDLE,
+    buf: &mut [u8],
+    io_event: HANDLE,
+    stop_event: HANDLE,
+) -> OverlappedWait {
+    let _ = unsafe { ResetEvent(io_event) };
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    match unsafe { ReadFile(pipe, Some(buf), None, Some(&mut overlapped)) } {
+        Ok(()) => {
+            let mut transferred = 0u32;
+            match unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, true) } {
+                Ok(()) => OverlappedWait::Completed(transferred),
+                Err(err) => OverlappedWait::Err(err),
+            }
+        }
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            wait_overlapped(pipe, &mut overlapped, io_event, stop_event)
+        }
+        Err(err) => OverlappedWait::Err(err),
+    }
+}
+
 fn run_pipe_loop(
     pipe_name: &str,
-    first_pipe: SendHandle,
+    first_pipe: OwnedHandle,
     sd: OwnerOnlySecurityDescriptor,
     session: &Arc<SunriseCoreSession>,
     boot_state: Option<&Arc<BootStateHandle>>,
     stop: &AtomicBool,
+    stop_event: HANDLE,
 ) {
+    let io_event = match create_manual_reset_event() {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::error!(pipe = %pipe_name, error = %err, "failed to create QA pipe I/O event");
+            return;
+        }
+    };
     let wide = to_wide_null(pipe_name);
-    let mut next_pipe = first_pipe.0;
+    let mut next_pipe = Some(first_pipe);
 
     while !stop.load(Ordering::Acquire) {
-        let pipe = if next_pipe != INVALID_HANDLE_VALUE {
-            let h = next_pipe;
-            next_pipe = INVALID_HANDLE_VALUE;
-            h
-        } else {
-            match create_pipe_instance(&wide, false, &sd) {
-                Ok(h) => h,
+        let pipe = match next_pipe.take() {
+            Some(h) => h,
+            None => match create_pipe_instance(&wide, false, &sd) {
+                Ok(h) => OwnedHandle(h),
                 Err(err) => {
                     tracing::warn!(pipe = %pipe_name, error = %err, "failed to create subsequent QA pipe instance");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if unsafe { WaitForSingleObject(stop_event, 100) } == WAIT_OBJECT_0 {
+                        break;
+                    }
                     continue;
                 }
-            }
+            },
         };
 
-        let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
-            Ok(()) => true,
-            Err(err) => err.code() == ERROR_PIPE_CONNECTED.to_hresult(),
-        };
+        let connected = connect_pipe_overlapped(pipe.0, io_event.0, stop_event);
         if !connected || stop.load(Ordering::Acquire) {
             unsafe {
-                let _ = DisconnectNamedPipe(pipe);
-                let _ = CloseHandle(pipe);
+                let _ = DisconnectNamedPipe(pipe.0);
             }
+            drop(pipe);
             continue;
         }
 
         next_pipe = match create_pipe_instance(&wide, false, &sd) {
-            Ok(h) => h,
+            Ok(h) => Some(OwnedHandle(h)),
             Err(err) => {
                 tracing::warn!(pipe = %pipe_name, error = %err, "failed to pre-create next QA pipe instance");
-                INVALID_HANDLE_VALUE
+                None
             }
         };
 
-        handle_pipe_client(pipe, session, boot_state, stop);
+        handle_pipe_client(pipe.0, session, boot_state, stop, io_event.0, stop_event);
 
         unsafe {
-            let _ = FlushFileBuffers(pipe);
-            let _ = DisconnectNamedPipe(pipe);
-            let _ = CloseHandle(pipe);
+            if !stop.load(Ordering::Acquire) {
+                let _ = FlushFileBuffers(pipe.0);
+            }
+            let _ = DisconnectNamedPipe(pipe.0);
         }
+        drop(pipe);
     }
 
-    if next_pipe != INVALID_HANDLE_VALUE {
-        unsafe {
-            let _ = CloseHandle(next_pipe);
-        }
-    }
+    drop(next_pipe);
 }
 
 fn handle_pipe_client(
@@ -1459,20 +1568,23 @@ fn handle_pipe_client(
     session: &Arc<SunriseCoreSession>,
     boot_state: Option<&Arc<BootStateHandle>>,
     stop: &AtomicBool,
+    io_event: HANDLE,
+    stop_event: HANDLE,
 ) {
     let mut acc = Vec::<u8>::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     while !stop.load(Ordering::Acquire) {
-        let mut bytes_read = 0u32;
-        let read_res = unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut bytes_read), None) };
-        match read_res {
-            Ok(()) if bytes_read > 0 => {
+        match read_pipe_overlapped(pipe, &mut chunk, io_event, stop_event) {
+            OverlappedWait::Completed(bytes_read) if bytes_read > 0 => {
                 let slice = &chunk[..bytes_read as usize];
                 if acc.len() + slice.len() > MAX_REQUEST_BYTES {
                     acc.clear();
                     let _ = write_pipe_line(
                         pipe,
                         r#"{"ok":false,"error":"request exceeded 64 KiB limit"}"#,
+                        stop,
+                        io_event,
+                        stop_event,
                     );
                     continue;
                 }
@@ -1481,24 +1593,27 @@ fn handle_pipe_client(
                     let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
                     let line = String::from_utf8_lossy(&line_bytes);
                     let reply = dispatch_qa_command(session, boot_state, &line);
-                    if !write_pipe_line(pipe, &reply) {
+                    if !write_pipe_line(pipe, &reply, stop, io_event, stop_event) {
                         return;
                     }
                 }
             }
-            Ok(()) => {
+            OverlappedWait::Completed(_) => {
                 if !acc.is_empty() {
                     let line = String::from_utf8_lossy(&acc);
                     let reply = dispatch_qa_command(session, boot_state, &line);
-                    let _ = write_pipe_line(pipe, &reply);
+                    let _ = write_pipe_line(pipe, &reply, stop, io_event, stop_event);
                 }
                 break;
             }
-            Err(err) => {
+            OverlappedWait::Cancelled => {
+                break;
+            }
+            OverlappedWait::Err(err) => {
                 if err.code() == ERROR_BROKEN_PIPE.to_hresult() && !acc.is_empty() {
                     let line = String::from_utf8_lossy(&acc);
                     let reply = dispatch_qa_command(session, boot_state, &line);
-                    let _ = write_pipe_line(pipe, &reply);
+                    let _ = write_pipe_line(pipe, &reply, stop, io_event, stop_event);
                 }
                 break;
             }
@@ -1506,18 +1621,160 @@ fn handle_pipe_client(
     }
 }
 
-fn write_pipe_line(pipe: HANDLE, line: &str) -> bool {
+fn write_pipe_line(
+    pipe: HANDLE,
+    line: &str,
+    stop: &AtomicBool,
+    io_event: HANDLE,
+    stop_event: HANDLE,
+) -> bool {
     let mut payload = Vec::with_capacity(line.len() + 1);
     payload.extend_from_slice(line.as_bytes());
     payload.push(b'\n');
     let mut written_total = 0usize;
     while written_total < payload.len() {
-        let mut written = 0u32;
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
         let rem = &payload[written_total..];
-        if unsafe { WriteFile(pipe, Some(rem), Some(&mut written), None) }.is_err() || written == 0 {
+        let _ = unsafe { ResetEvent(io_event) };
+        let mut overlapped = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let written = match unsafe { WriteFile(pipe, Some(rem), None, Some(&mut overlapped)) } {
+            Ok(()) => {
+                let mut transferred = 0u32;
+                match unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, true) } {
+                    Ok(()) => transferred,
+                    Err(_) => return false,
+                }
+            }
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                match wait_overlapped(pipe, &mut overlapped, io_event, stop_event) {
+                    OverlappedWait::Completed(transferred) => transferred,
+                    OverlappedWait::Cancelled | OverlappedWait::Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        if written == 0 {
             return false;
         }
         written_total += written as usize;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SunriseSessionConfig;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use windows::Win32::Security::{
+        GetSecurityDescriptorControl, IsValidSecurityDescriptor, SE_SELF_RELATIVE,
+    };
+
+    #[test]
+    fn owner_only_security_descriptor_is_self_relative_and_movable() {
+        let sd = OwnerOnlySecurityDescriptor::for_current_user()
+            .expect("build owner-only self-relative security descriptor");
+
+        let assert_valid = |desc: &OwnerOnlySecurityDescriptor| {
+            let sa = desc.security_attributes();
+            let psd = PSECURITY_DESCRIPTOR(sa.lpSecurityDescriptor);
+            assert!(
+                unsafe { IsValidSecurityDescriptor(psd) }.as_bool(),
+                "security descriptor must be valid"
+            );
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            unsafe { GetSecurityDescriptorControl(psd, &mut control, &mut revision) }
+                .expect("GetSecurityDescriptorControl");
+            assert!(
+                (control & SE_SELF_RELATIVE.0) != 0,
+                "security descriptor must be self-relative"
+            );
+            assert!(
+                (control & SE_DACL_PROTECTED.0) != 0,
+                "security descriptor must have protected DACL"
+            );
+        };
+
+        assert_valid(&sd);
+
+        // Move across a thread boundary, validate again, and drop on the worker thread.
+        let handle = std::thread::spawn(move || {
+            assert_valid(&sd);
+            drop(sd);
+        });
+        handle.join().expect("security descriptor thread join");
+    }
+
+    #[test]
+    fn qa_pipe_server_stop_returns_promptly_with_idle_connected_client() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+            .expect("headless session");
+        let pipe_name = format!(r"\\.\pipe\sunrise-qa-stop-test-{}", std::process::id());
+        let mut server = QaPipeServer::start_named(pipe_name.clone(), session, None)
+            .expect("start QA pipe server");
+
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+            .expect("connect client to QA pipe");
+        writeln!(client, r#"{{"cmd":"ping"}}"#).expect("write ping");
+        client.flush().expect("flush ping");
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read ping reply");
+        let reply: Value = serde_json::from_str(&line).expect("parse ping reply");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["data"]["pong"], true);
+
+        // Keep `reader` (holding the connected client pipe handle) open and idle while stopping.
+        let (done_tx, done_rx) = mpsc::channel();
+        let stop_thread = std::thread::spawn(move || {
+            server.stop();
+            let _ = done_tx.send(());
+        });
+
+        let stop_result = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(reader);
+        stop_thread.join().expect("stop thread join");
+        assert!(
+            stop_result.is_ok(),
+            "QaPipeServer::stop must return promptly even while a client handle stays connected and idle"
+        );
+    }
+
+    #[test]
+    fn qa_pipe_server_stop_returns_promptly_while_waiting_for_connection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+            .expect("headless session");
+        let pipe_name = format!(r"\\.\pipe\sunrise-qa-idle-stop-test-{}", std::process::id());
+        let mut server = QaPipeServer::start_named(pipe_name, session, None)
+            .expect("start QA pipe server");
+
+        // Give the worker thread a moment to enter overlapped ConnectNamedPipe.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let stop_thread = std::thread::spawn(move || {
+            server.stop();
+            let _ = done_tx.send(());
+        });
+
+        let stop_result = done_rx.recv_timeout(Duration::from_secs(2));
+        stop_thread.join().expect("stop thread join");
+        assert!(
+            stop_result.is_ok(),
+            "QaPipeServer::stop must return promptly while waiting for ConnectNamedPipe"
+        );
+    }
 }
