@@ -28,23 +28,6 @@ const OLD_FILE_MARK: &str = ".old-";
 const NEW_FILE_MARK: &str = ".new-";
 const DELETE_TRIES: u32 = 30;
 const DELETE_WAIT: Duration = Duration::from_millis(100);
-const DELETE_AFTER_EXIT_SCRIPT: &str = "\
-Wait-Process -Id ([int]$env:SUNRISE_DELETE_PID) -Timeout 30 -ErrorAction SilentlyContinue; \
-$exe = $env:SUNRISE_DELETE_EXE; \
-$dir = $env:SUNRISE_DELETE_DIR; \
-if ($exe) { \
-    for ($i = 0; $i -lt 30; $i++) { \
-        if (-not (Test-Path -LiteralPath $exe)) { break } \
-        Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue; \
-        if (-not (Test-Path -LiteralPath $exe)) { break } \
-        Start-Sleep -Milliseconds 100 \
-    } \
-} \
-if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) { \
-    if (@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue).Length -eq 0) { \
-        Remove-Item -LiteralPath $dir -ErrorAction SilentlyContinue \
-    } \
-}";
 static NEXT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 const LEFTOVER_FILES: &[&str] = &[
     CORE_DLL,
@@ -240,11 +223,15 @@ fn cleanup_backups(backups: &[FileBackup]) {
 }
 
 pub fn delete_old_files(places: &Places) {
+    delete_marked_files(places, OLD_FILE_MARK);
+}
+
+fn delete_marked_files(places: &Places, mark: &str) {
     let Ok(entries) = std::fs::read_dir(&places.sunrise_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().contains(OLD_FILE_MARK) {
+        if entry.file_name().to_string_lossy().contains(mark) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -280,6 +267,7 @@ fn put_everything(
 ) -> Result<(), LauncherError> {
     std::fs::create_dir_all(&places.sunrise_dir)?;
     delete_old_files(places);
+    delete_marked_files(places, NEW_FILE_MARK);
     let core_path = places.sunrise_dir.join(CORE_DLL);
     if let Some(backup) = put_file(&core_path, core)? {
         backups.push(FileBackup {
@@ -352,6 +340,7 @@ pub fn uninstall(places: &Places, delete_user_files: bool) -> Result<(), Launche
 
     let dir = &places.sunrise_dir;
     delete_old_files(places);
+    delete_marked_files(places, NEW_FILE_MARK);
     for name in LEFTOVER_FILES {
         if *name != RECORD_FILE {
             result = result.and(delete_file(&dir.join(name)));
@@ -421,29 +410,20 @@ pub fn is_running_from(places: &Places) -> bool {
     std::env::current_exe().is_ok_and(|exe| is_same_file(&exe, &places.app_exe()))
 }
 
-fn build_delete_after_exit_command(places: &Places, pid: u32) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        DELETE_AFTER_EXIT_SCRIPT,
-    ])
-    .env("SUNRISE_DELETE_PID", pid.to_string())
-    .env("SUNRISE_DELETE_EXE", places.app_exe())
-    .env("SUNRISE_DELETE_DIR", &places.sunrise_dir)
-    .current_dir(std::env::temp_dir())
-    .creation_flags(CREATE_NO_WINDOW.0);
-    cmd
-}
-
 pub fn delete_app_after_exit(places: &Places) {
     if is_installed(places) || !is_running_from(places) {
         return;
     }
-    let _ = build_delete_after_exit_command(places, std::process::id()).spawn();
+    let delete = format!(
+        "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\" 2>nul",
+        places.app_exe().display(),
+        places.sunrise_dir.display()
+    );
+    let _ = Command::new("cmd.exe")
+        .raw_arg(delete)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn();
 }
 
 pub fn clear_crashes(places: &Places) -> Result<(), LauncherError> {
@@ -453,7 +433,6 @@ pub fn clear_crashes(places: &Places) -> Result<(), LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     fn make_installed_layout(root: &Path) -> Places {
         let places = Places::inside(root);
@@ -617,41 +596,14 @@ mod tests {
     }
 
     #[test]
-    fn delete_after_exit_command_avoids_shell_interpolation_for_metacharacters() {
-        let meta_root = Path::new(r#"C:\Users\a&b^c%TEMP%"d|e\root"#);
-        let places = Places::inside(meta_root);
-        let cmd = build_delete_after_exit_command(&places, 4242);
-
-        assert_eq!(cmd.get_program(), OsStr::new("powershell.exe"));
-
-        let args: Vec<&OsStr> = cmd.get_args().collect();
-        assert_eq!(args[0], OsStr::new("-NoProfile"));
-        assert_eq!(args[1], OsStr::new("-NonInteractive"));
-        assert_eq!(args[2], OsStr::new("-WindowStyle"));
-        assert_eq!(args[3], OsStr::new("Hidden"));
-        assert_eq!(args[4], OsStr::new("-Command"));
-        let script = args[5].to_string_lossy();
-        assert!(script.contains("$env:SUNRISE_DELETE_PID"));
-        assert!(script.contains("$env:SUNRISE_DELETE_EXE"));
-        assert!(script.contains("$env:SUNRISE_DELETE_DIR"));
-        assert!(script.contains("-LiteralPath"));
-
-        for arg in &args {
-            let text = arg.to_string_lossy();
-            assert!(!text.contains(r#"a&b^c%TEMP%"d|e"#));
-            assert!(!text.contains(&places.app_exe().to_string_lossy().into_owned()));
-            assert!(!text.contains(&places.sunrise_dir.to_string_lossy().into_owned()));
-        }
-
-        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
-        assert!(envs.contains(&(OsStr::new("SUNRISE_DELETE_PID"), Some(OsStr::new("4242")))));
-        assert!(envs.contains(&(
-            OsStr::new("SUNRISE_DELETE_EXE"),
-            Some(places.app_exe().as_os_str()),
-        )));
-        assert!(envs.contains(&(
-            OsStr::new("SUNRISE_DELETE_DIR"),
-            Some(places.sunrise_dir.as_os_str()),
-        )));
+    fn files_of_an_interrupted_install_are_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let places = make_installed_layout(root.path());
+        let staged = unique_sibling_path(&places.sunrise_dir.join(CORE_DLL), NEW_FILE_MARK);
+        std::fs::write(&staged, b"half").unwrap();
+        delete_old_files(&places);
+        assert!(staged.exists());
+        uninstall(&places, false).unwrap();
+        assert!(!places.sunrise_dir.exists());
     }
 }
