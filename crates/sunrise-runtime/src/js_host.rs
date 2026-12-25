@@ -32,9 +32,10 @@ use sunrise_abi::ui::{
 use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, ReplyMove,
-    RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
-    UiNode, UiOp,
+    NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
+    PluginSvgQuotaTracker, ReplyMove, RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch,
+    Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
+    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
 
 use crate::commands::CommandRegistry;
@@ -213,6 +214,7 @@ struct PluginHostState {
     promises: Arc<promises::PluginPromises>,
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
+    svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
 }
 
 impl PluginHostState {
@@ -229,6 +231,7 @@ impl PluginHostState {
         promises: Arc<promises::PluginPromises>,
         outgoing: outgoing::MessageListeners,
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
+        svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -249,7 +252,49 @@ impl PluginHostState {
             promises,
             outgoing,
             plugin_ref_slot,
+            svg_quotas,
         }
+    }
+
+    fn stage_or_register_svg_asset(
+        &self,
+        raw_path: &str,
+        svg_source: String,
+    ) -> Result<String, RuntimeError> {
+        let asset_path = normalize_and_validate_plugin_svg_path(&self.plugin_id, raw_path)?;
+        let bytes = svg_source.into_bytes();
+        validate_plugin_svg_bytes(&bytes)?;
+        if self.is_staging() {
+            let mut pending = self.pending.lock();
+            self.svg_quotas.lock().check_staged(
+                &self.plugin_id,
+                &pending.svg_assets,
+                &asset_path,
+                &bytes,
+            )?;
+            if !pending
+                .svg_assets
+                .iter()
+                .any(|(p, b)| p == &asset_path && b == &bytes)
+            {
+                pending.svg_assets.push((asset_path.clone(), bytes));
+            }
+        } else {
+            self.svg_quotas.lock().check_can_register(
+                &self.plugin_id,
+                &asset_path,
+                &bytes,
+            )?;
+            let bytes_for_quota = bytes.clone();
+            self.bridge
+                .register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
+            self.svg_quotas.lock().record_registered(
+                &self.plugin_id,
+                asset_path.clone(),
+                &bytes_for_quota,
+            );
+        }
+        Ok(asset_path)
     }
 
     fn is_staging(&self) -> bool {
@@ -371,7 +416,18 @@ impl PluginHostState {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
         }
         for (asset_path, bytes) in mutations.svg_assets {
-            self.bridge.register_svg_asset(&self.plugin_id, &asset_path, bytes)?;
+            let normalized = normalize_and_validate_plugin_svg_path(&self.plugin_id, &asset_path)?;
+            self.svg_quotas
+                .lock()
+                .check_can_register(&self.plugin_id, &normalized, &bytes)?;
+            let bytes_for_quota = bytes.clone();
+            self.bridge
+                .register_svg_asset(&self.plugin_id, &normalized, bytes)?;
+            self.svg_quotas.lock().record_registered(
+                &self.plugin_id,
+                normalized,
+                &bytes_for_quota,
+            );
         }
         for button_id in mutations.removed_chatbar_buttons {
             let _ = self.bridge.remove_chatbar_button(&self.plugin_id, &button_id);
@@ -413,6 +469,7 @@ impl PluginHostState {
         self.slots.unmount_plugin(&self.plugin_id);
         let _ = self.bridge.unmount_plugin_slots(&self.plugin_id);
         let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
+        self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
@@ -631,6 +688,7 @@ pub struct JsHost {
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
     timer_alarm: Arc<timers::TimerAlarm>,
     messages_out_of_reach: Arc<AtomicBool>,
+    svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -793,6 +851,7 @@ impl JsHost {
             plugins: Mutex::new(FxHashMap::default()),
             timer_alarm: Arc::default(),
             messages_out_of_reach: Arc::default(),
+            svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
         })
     }
 
@@ -1356,6 +1415,7 @@ impl JsHost {
             promises::PluginPromises::new(self.timer_alarm.clone()),
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
             Arc::downgrade(&plugin_ref_slot),
+            self.svg_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -3292,15 +3352,9 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgAsset")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let bytes = svg_source.into_bytes();
-            if st.is_staging() {
-                st.pending.lock().svg_assets.push((asset_path, bytes));
-                Ok(())
-            } else {
-                st.bridge
-                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
-                    .map_err(|e| throw_js(&ctx, e.into()))
-            }
+            st.stage_or_register_svg_asset(&asset_path, svg_source)
+                .map(|_| ())
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )
@@ -3425,22 +3479,8 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             st.broker
                 .require(PluginPermission::UI_SLOTS, "gui.registerSvgIcon")
                 .map_err(|e| throw_js(&ctx, e))?;
-            let clean = name.trim().trim_start_matches('/');
-            let asset_path = if clean.contains('/') && clean.ends_with(".svg") {
-                clean.to_owned()
-            } else {
-                let stem = clean.strip_suffix(".svg").unwrap_or(clean);
-                format!("sunrise/icons/{}/{stem}.svg", st.plugin_id)
-            };
-            let bytes = svg_source.into_bytes();
-            if st.is_staging() {
-                st.pending.lock().svg_assets.push((asset_path.clone(), bytes));
-            } else {
-                st.bridge
-                    .register_svg_asset(&st.plugin_id, &asset_path, bytes)
-                    .map_err(|e| throw_js(&ctx, e.into()))?;
-            }
-            Ok(asset_path)
+            st.stage_or_register_svg_asset(&name, svg_source)
+                .map_err(|e| throw_js(&ctx, e))
         })
         .map_err(make_err)?,
     )

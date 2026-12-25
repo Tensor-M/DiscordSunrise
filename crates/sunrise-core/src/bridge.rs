@@ -23,7 +23,7 @@ use sunrise_abi::{
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
-    VoiceStateRecord,
+    VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -814,12 +814,9 @@ impl SlotCommitSink for SunriseHostBridge {
         asset_path: &str,
         svg_bytes: Vec<u8>,
     ) -> Result<(), BridgeError> {
-        if asset_path.trim().is_empty() || svg_bytes.is_empty() {
-            return Err(BridgeError::InvalidArgument(
-                "svg asset path and bytes must not be empty".to_owned(),
-            ));
-        }
-        let (normalized, _) = register_plugin_svg_asset(plugin_id, asset_path, svg_bytes);
+        let normalized = normalize_and_validate_plugin_svg_path(plugin_id, asset_path)?;
+        validate_plugin_svg_bytes(&svg_bytes)?;
+        let (normalized, _) = register_plugin_svg_asset(plugin_id, &normalized, svg_bytes)?;
         let mut assets = self.plugin_svg_assets.write();
         let entry = assets.entry(plugin_id.to_owned()).or_default();
         if !entry.iter().any(|p| p == &normalized) {

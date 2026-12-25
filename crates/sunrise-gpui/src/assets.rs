@@ -1,8 +1,12 @@
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use sunrise_abi::{
+    BridgeError, MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN, MAX_PLUGIN_SVG_LIFETIME_BYTES,
+    normalize_and_validate_plugin_svg_path, plugin_svg_namespace_prefix, validate_plugin_svg_bytes,
+};
 
 use crate::pictures::picture;
 use crate::splicer::global_materializer;
@@ -36,7 +40,10 @@ struct PinnedAssetRegistry {
     by_path: FxHashMap<String, &'static [u8]>,
     rotated_bases: Vec<String>,
     plugin_paths: FxHashMap<String, Vec<String>>,
+    plugin_lifetime_bytes: FxHashMap<String, usize>,
     icon_alias_path: Option<String>,
+    // Declared before `arena` so references are dropped before their backing allocations.
+    arena_dedup: FxHashSet<&'static [u8]>,
     arena: Vec<Box<[u8]>>,
 }
 
@@ -52,7 +59,9 @@ impl PinnedAssetRegistry {
             by_path,
             rotated_bases: Vec::new(),
             plugin_paths: FxHashMap::default(),
+            plugin_lifetime_bytes: FxHashMap::default(),
             icon_alias_path: Some(SUNRISE_ICON_ALIAS_DEFAULT_PATH.to_owned()),
+            arena_dedup: FxHashSet::default(),
             arena: Vec::new(),
         }
     }
@@ -83,11 +92,21 @@ impl PinnedAssetRegistry {
         }
     }
 
-    fn insert_owned(&mut self, plugin_id: Option<&str>, path: String, bytes: Vec<u8>) -> &'static [u8] {
+    fn pin_or_dedup_bytes(&mut self, bytes: Vec<u8>) -> (&'static [u8], usize) {
+        if let Some(existing) = self.arena_dedup.get(bytes.as_slice()).copied() {
+            return (existing, 0);
+        }
         let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let allocated = boxed.len();
         let slice_ref: &'static [u8] =
             unsafe { std::slice::from_raw_parts(boxed.as_ptr(), boxed.len()) };
         self.arena.push(boxed);
+        self.arena_dedup.insert(slice_ref);
+        (slice_ref, allocated)
+    }
+
+    fn insert_owned(&mut self, plugin_id: Option<&str>, path: String, bytes: Vec<u8>) -> &'static [u8] {
+        let (slice_ref, _) = self.pin_or_dedup_bytes(bytes);
         self.by_path.insert(path.clone(), slice_ref);
         let owner = plugin_id
             .map(str::to_owned)
@@ -101,17 +120,82 @@ impl PinnedAssetRegistry {
         slice_ref
     }
 
+    fn insert_plugin_svg(
+        &mut self,
+        plugin_id: &str,
+        name_or_path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(String, &'static [u8]), BridgeError> {
+        let normalized = normalize_and_validate_plugin_svg_path(plugin_id, name_or_path)?;
+        validate_plugin_svg_bytes(&bytes)?;
+        if normalized == SUNRISE_ICON_ASSET_PATH
+            || self.icon_alias_path.as_deref() == Some(normalized.as_str())
+        {
+            return Err(BridgeError::InvalidArgument(format!(
+                "svg asset path is reserved for host use: {normalized}"
+            )));
+        }
+
+        let already_registered = self
+            .plugin_paths
+            .get(plugin_id)
+            .is_some_and(|paths| paths.iter().any(|existing| existing == &normalized));
+        if !already_registered {
+            let distinct_count = self.plugin_paths.get(plugin_id).map_or(0, |paths| {
+                paths.iter().filter(|p| !p.contains('#')).count()
+            });
+            if distinct_count >= MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN {
+                return Err(BridgeError::QuotaExceeded(format!(
+                    "plugin {plugin_id} exceeded max svg asset count of {MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN}"
+                )));
+            }
+        }
+
+        let slice_ref = if let Some(existing) = self.arena_dedup.get(bytes.as_slice()).copied() {
+            existing
+        } else {
+            let used = self
+                .plugin_lifetime_bytes
+                .get(plugin_id)
+                .copied()
+                .unwrap_or(0);
+            let next_total = used.saturating_add(bytes.len());
+            if next_total > MAX_PLUGIN_SVG_LIFETIME_BYTES {
+                return Err(BridgeError::QuotaExceeded(format!(
+                    "plugin {plugin_id} exceeded lifetime svg byte quota of {MAX_PLUGIN_SVG_LIFETIME_BYTES} bytes"
+                )));
+            }
+            let (slice_ref, allocated) = self.pin_or_dedup_bytes(bytes);
+            if allocated > 0 {
+                self.plugin_lifetime_bytes
+                    .insert(plugin_id.to_owned(), used.saturating_add(allocated));
+            }
+            slice_ref
+        };
+
+        self.by_path.insert(normalized.clone(), slice_ref);
+        let entry = self.plugin_paths.entry(plugin_id.to_owned()).or_default();
+        if !entry.iter().any(|existing| existing == &normalized) {
+            entry.push(normalized.clone());
+        }
+        Ok((normalized, slice_ref))
+    }
+
     fn insert_static(&mut self, path: String, bytes: &'static [u8]) {
         self.by_path.insert(path, bytes);
     }
 
     fn remove_plugin(&mut self, plugin_id: &str) -> usize {
+        let Ok(expected_prefix) = plugin_svg_namespace_prefix(plugin_id) else {
+            return 0;
+        };
         let Some(paths) = self.plugin_paths.remove(plugin_id) else {
             return 0;
         };
         let mut removed = 0usize;
         for path in paths {
-            if path != SUNRISE_ICON_ASSET_PATH
+            if path.starts_with(&expected_prefix)
+                && path != SUNRISE_ICON_ASSET_PATH
                 && self.icon_alias_path.as_deref() != Some(path.as_str())
                 && self.by_path.remove(&path).is_some()
             {
@@ -150,13 +234,8 @@ fn infer_plugin_id_from_asset_path(path: &str) -> Option<String> {
     }
 }
 
-pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> String {
-    let trimmed = name.trim();
-    if trimmed.starts_with("sunrise/") || trimmed.starts_with("icons/") {
-        return trimmed.to_owned();
-    }
-    let clean = trimmed.trim_start_matches('/').trim_end_matches(".svg");
-    format!("sunrise/icons/{plugin_id}/{clean}.svg")
+pub fn normalize_plugin_svg_asset_path(plugin_id: &str, name: &str) -> Result<String, BridgeError> {
+    normalize_and_validate_plugin_svg_path(plugin_id, name)
 }
 
 static ASSET_REGISTRY: OnceLock<RwLock<PinnedAssetRegistry>> = OnceLock::new();
@@ -203,12 +282,10 @@ pub fn register_plugin_svg_asset(
     plugin_id: &str,
     name_or_path: &str,
     bytes: Vec<u8>,
-) -> (String, &'static [u8]) {
-    let normalized = normalize_plugin_svg_asset_path(plugin_id, name_or_path);
-    let pinned = registry()
+) -> Result<(String, &'static [u8]), BridgeError> {
+    registry()
         .write()
-        .insert_owned(Some(plugin_id), normalized.clone(), bytes);
-    (normalized, pinned)
+        .insert_plugin_svg(plugin_id, name_or_path, bytes)
 }
 
 pub fn unregister_plugin_assets(plugin_id: &str) -> usize {
@@ -559,5 +636,95 @@ mod tests {
         assert!(cut(IconHalf::Left).contains(r#"<rect x="0.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Right).contains(r#"<rect x="12.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Left).ends_with("</g></svg>"));
+    }
+
+    #[test]
+    fn plugin_svg_scoping_dedup_quotas_and_unload_isolation() {
+        let mut reg = PinnedAssetRegistry::new();
+
+        // Victim registers its own icon.
+        let victim_svg = b"<svg id=\"victim\"/>".to_vec();
+        let (victim_path, victim_slice) = reg
+            .insert_plugin_svg("victim", "badge.svg", victim_svg.clone())
+            .expect("victim icon");
+        assert_eq!(victim_path, "sunrise/icons/victim/badge.svg");
+
+        // Evil plugin cannot target victim namespace, built-in icons, or traversal paths.
+        for bad in [
+            "sunrise/icons/victim/badge.svg",
+            "icons/Download.svg",
+            "icons/sunrise.svg",
+            "../victim/badge.svg",
+            "sunrise/icons/evil/../victim/badge.svg",
+            "badge.png",
+            "badge.svg#rot=4",
+        ] {
+            let err = reg
+                .insert_plugin_svg("evil", bad, b"<svg id=\"hijack\"/>".to_vec())
+                .unwrap_err();
+            assert!(
+                matches!(err, BridgeError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad:?}, got {err:?}"
+            );
+        }
+        assert_eq!(reg.lookup(&victim_path), Some(victim_slice));
+        assert_eq!(reg.lookup(SUNRISE_ICON_ASSET_PATH), Some(SUNRISE_ICON_SVG_BYTES));
+
+        // Identical SVG bytes are deduplicated in arena and do not consume extra lifetime quota.
+        let dup_bytes = vec![b's'; 32 * 1024];
+        let arena_before = reg.arena.len();
+        let (_, first_ptr) = reg
+            .insert_plugin_svg("dedup", "a.svg", dup_bytes.clone())
+            .expect("first dedup");
+        let (_, second_ptr) = reg
+            .insert_plugin_svg("dedup", "b.svg", dup_bytes.clone())
+            .expect("second dedup");
+        assert_eq!(first_ptr.as_ptr(), second_ptr.as_ptr());
+        assert_eq!(reg.arena.len(), arena_before + 1);
+        assert_eq!(reg.plugin_lifetime_bytes.get("dedup").copied(), Some(32 * 1024));
+
+        // Oversized single SVG (> 64 KiB) is rejected.
+        let oversized = vec![b'x'; sunrise_abi::MAX_PLUGIN_SVG_ASSET_BYTES + 1];
+        assert!(matches!(
+            reg.insert_plugin_svg("evil", "big.svg", oversized),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Distinct path count quota (32) is enforced.
+        for i in 0..MAX_PLUGIN_SVG_ASSETS_PER_PLUGIN {
+            reg.insert_plugin_svg(
+                "many",
+                &format!("icon-{i}.svg"),
+                format!("<svg id=\"{i}\"/>").into_bytes(),
+            )
+            .expect("within count quota");
+        }
+        assert!(matches!(
+            reg.insert_plugin_svg("many", "icon-32.svg", b"<svg id=\"32\"/>".to_vec()),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Lifetime byte quota (512 KiB) persists across overwrites and hot reloads.
+        for i in 0..8u8 {
+            let mut payload = vec![b'z'; 64 * 1024];
+            payload[0] = i;
+            reg.insert_plugin_svg("leaker", "leak.svg", payload)
+                .expect("within 512 KiB");
+        }
+        assert_eq!(reg.remove_plugin("leaker"), 1);
+        let mut ninth = vec![b'z'; 64 * 1024];
+        ninth[0] = 99;
+        assert!(matches!(
+            reg.insert_plugin_svg("leaker", "leak.svg", ninth),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Even if a foreign path were somehow present in plugin_paths, remove_plugin refuses to delete it.
+        reg.plugin_paths
+            .entry("evil".to_owned())
+            .or_default()
+            .push(victim_path.clone());
+        assert_eq!(reg.remove_plugin("evil"), 0);
+        assert_eq!(reg.lookup(&victim_path), Some(victim_slice));
     }
 }
