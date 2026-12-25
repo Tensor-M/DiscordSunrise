@@ -95,16 +95,6 @@ impl<const N: usize> AlignedStackCopy<N> {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr()
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.0
     }
@@ -255,7 +245,7 @@ mod tests {
         let copy = unsafe { AlignedStackCopy::<0x68>::copy_from_ptr(unaligned_src) }
             .expect("valid user pointer should copy");
         assert_eq!(copy.as_ptr() as usize % 8, 0);
-        assert_eq!(copy.as_slice(), &backing[1..]);
+        assert_eq!(copy.0, backing[1..]);
 
         assert!(unsafe { AlignedStackCopy::<0x68>::copy_from_ptr(std::ptr::null()) }.is_none());
         assert!(unsafe { AlignedStackCopy::<0x68>::copy_from_ptr(0x100 as *const u8) }.is_none());
