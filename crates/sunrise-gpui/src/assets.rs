@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::ffi_guard::{alloc_non_empty_copy, bounded_raw_slice};
 use crate::pictures::picture;
 use crate::splicer::global_materializer;
 
@@ -21,8 +22,9 @@ pub const SUNRISE_ICON_ALIAS_DEFAULT_PATH: &str = "icons/PaymentTypeEpsUberweisu
 pub const SUNRISE_ICON_ALIAS_SECONDARY_PATH: &str = "icons/PaymentTypeGiropay.svg";
 pub static SUNRISE_ICON_SVG_BYTES: &[u8] = include_bytes!("../../../assets/sunrise-icon.svg");
 
-const MIN_VALID_USER_PTR: usize = 0x10000;
+const MIN_VALID_USER_PTR: usize = crate::ffi_guard::MIN_VALID_USER_PTR;
 const MAX_ASSET_PATH_LEN: usize = 512;
+const MAX_EDITABLE_ICON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ROTATED_SVG_BASES: usize = 64;
 
 pub type FnCompositeAssetLoad = unsafe extern "C" fn(
@@ -428,7 +430,17 @@ unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
     if tag == COW_OPTION_NONE_TAG {
         return;
     }
-    let original = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let Ok(ptr_addr) = usize::try_from(ptr) else {
+        return;
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return;
+    };
+    let Some(original) =
+        (unsafe { bounded_raw_slice(ptr_addr as *const u8, len, MAX_EDITABLE_ICON_BYTES) })
+    else {
+        return;
+    };
     if let Some(bytes) = edit_icon(original, edit) {
         let bytes: &'static [u8] = bytes.leak();
         EDITED_ICONS.lock().push((path.to_owned(), bytes));
@@ -437,13 +449,15 @@ unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
 }
 
 fn owned_cow(bytes: &[u8]) -> Option<[u64; 3]> {
-    let copy = global_materializer()?.host().tracking_alloc(bytes.len(), 1);
-    if copy.is_null() {
-        return None;
-    }
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len()) };
-    let len = bytes.len() as u64;
-    Some([len, copy as u64, len])
+    alloc_non_empty_copy(bytes, |size| {
+        global_materializer()
+            .map(|m| m.host().tracking_alloc(size, 1))
+            .unwrap_or(std::ptr::null_mut())
+    })
+    .map(|(copy, len)| {
+        let len = len as u64;
+        [len, copy as u64, len]
+    })
 }
 
 fn borrowed_cow(bytes: &'static [u8]) -> [u64; 3] {
@@ -559,5 +573,36 @@ mod tests {
         assert!(cut(IconHalf::Left).contains(r#"<rect x="0.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Right).contains(r#"<rect x="12.00" width="12.00" height="24.00"/>"#));
         assert!(cut(IconHalf::Left).ends_with("</g></svg>"));
+    }
+
+    #[test]
+    fn edit_loaded_icon_ignores_invalid_pointers_and_oversized_lengths() {
+        let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+
+        let mut null_ptr = [COW_OPTION_BORROWED_TAG, 0, icon.len() as u64];
+        unsafe { edit_loaded_icon(&mut null_ptr, "icons/null.svg#half=left", IconEdit::Half(IconHalf::Left)) };
+        assert_eq!(null_ptr, [COW_OPTION_BORROWED_TAG, 0, icon.len() as u64]);
+
+        let mut low_ptr = [COW_OPTION_BORROWED_TAG, 0x100, icon.len() as u64];
+        unsafe { edit_loaded_icon(&mut low_ptr, "icons/low.svg#half=left", IconEdit::Half(IconHalf::Left)) };
+        assert_eq!(low_ptr, [COW_OPTION_BORROWED_TAG, 0x100, icon.len() as u64]);
+
+        let mut zero_len = [COW_OPTION_BORROWED_TAG, icon.as_ptr() as u64, 0];
+        unsafe { edit_loaded_icon(&mut zero_len, "icons/zero.svg#half=left", IconEdit::Half(IconHalf::Left)) };
+        assert_eq!(zero_len, [COW_OPTION_BORROWED_TAG, icon.as_ptr() as u64, 0]);
+
+        let mut oversized = [
+            COW_OPTION_BORROWED_TAG,
+            icon.as_ptr() as u64,
+            (MAX_EDITABLE_ICON_BYTES + 1) as u64,
+        ];
+        let expected = oversized;
+        unsafe { edit_loaded_icon(&mut oversized, "icons/big.svg#half=left", IconEdit::Half(IconHalf::Left)) };
+        assert_eq!(oversized, expected);
+    }
+
+    #[test]
+    fn owned_cow_rejects_empty_slice_without_allocating() {
+        assert_eq!(owned_cow(&[]), None);
     }
 }

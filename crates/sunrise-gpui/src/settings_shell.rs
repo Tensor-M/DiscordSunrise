@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEMOVE};
 
 use crate::dcomp::global_sandwich;
+use crate::ffi_guard::{AlignedStackCopy, is_valid_user_ptr};
 use crate::seams::{ManaThemeTokens, StyleExtraPatch, StyleRefinementPatcher, global_seam_coordinator};
 use crate::settings_nav::{
     SHARED_STRING_ARC_TAG, SHARED_STRING_STATIC_TAG, SUNRISE_SETTINGS_ENTRY_ID,
@@ -74,7 +75,7 @@ pub const WRAP_CTX_SELECTED_ID_OFFSET: usize = 0x10;
 pub const WRAP_CTX_THEME_OFFSET: usize = 0x20;
 pub const NAV_SECTION_ID_CUSTOM_TAG: u8 = 2;
 
-const MIN_VALID_USER_PTR: usize = 0x10000;
+const MIN_VALID_USER_PTR: usize = crate::ffi_guard::MIN_VALID_USER_PTR;
 const MAX_PINNED_ACTION_SLOTS: usize = 128;
 const PINNED_REFCOUNT_SENTINEL: usize = 0x4000_0000;
 const MAX_INTERNED_STRINGS: usize = 16_384;
@@ -1056,6 +1057,10 @@ pub unsafe extern "C" fn sunrise_us_item_click_detour(
     )
 }
 
+const _: () = assert!(
+    std::mem::align_of::<AlignedStackCopy<US_CONTENT_HDR_COPY_SIZE>>() == 8
+);
+
 pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
     hdr_ptr: *const u8,
     a2: *mut c_void,
@@ -1070,22 +1075,17 @@ pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
                 return std::ptr::null_mut();
             }
             let orig: FnUsContentHdr = unsafe { std::mem::transmute(orig_raw) };
-            if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed)
-                && (hdr_ptr as usize) >= MIN_VALID_USER_PTR
-            {
-                let mut copy = [0u8; US_CONTENT_HDR_COPY_SIZE];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        hdr_ptr,
-                        copy.as_mut_ptr(),
-                        US_CONTENT_HDR_COPY_SIZE,
-                    );
+            if SUNRISE_PAGE_ACTIVE.load(Ordering::Relaxed) && is_valid_user_ptr(hdr_ptr) {
+                if let Some(mut copy) =
+                    unsafe { AlignedStackCopy::<US_CONTENT_HDR_COPY_SIZE>::copy_from_ptr(hdr_ptr) }
+                {
+                    let title_ss = make_phoenix_shared_string_24("Sunrise");
+                    copy.as_mut_slice()
+                        [US_CONTENT_HDR_TITLE_OFFSET..US_CONTENT_HDR_TITLE_OFFSET + 24]
+                        .copy_from_slice(&title_ss.0);
+                    copy.as_mut_slice()[US_CONTENT_HDR_CRUMBS_OFFSET] = US_CONTENT_HDR_CRUMBS_NONE;
+                    return unsafe { orig(copy.as_ptr(), a2, a3, a4) };
                 }
-                let title_ss = make_phoenix_shared_string_24("Sunrise");
-                copy[US_CONTENT_HDR_TITLE_OFFSET..US_CONTENT_HDR_TITLE_OFFSET + 24]
-                    .copy_from_slice(&title_ss.0);
-                copy[US_CONTENT_HDR_CRUMBS_OFFSET] = US_CONTENT_HDR_CRUMBS_NONE;
-                return unsafe { orig(copy.as_ptr(), a2, a3, a4) };
             }
             unsafe { orig(hdr_ptr, a2, a3, a4) }
         },
@@ -1099,4 +1099,78 @@ pub unsafe extern "C" fn sunrise_us_content_hdr_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static LAST_HDR_PTR_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static LAST_CRUMBS_BYTE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn capture_content_hdr(
+        hdr_ptr: *const u8,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) -> *mut c_void {
+        LAST_HDR_PTR_ADDR.store(hdr_ptr as usize, Ordering::Release);
+        if is_valid_user_ptr(hdr_ptr) {
+            let crumbs = unsafe { *hdr_ptr.add(US_CONTENT_HDR_CRUMBS_OFFSET) };
+            LAST_CRUMBS_BYTE.store(usize::from(crumbs), Ordering::Release);
+        }
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn content_hdr_detour_passes_8_byte_aligned_copy_and_falls_back_on_invalid_ptr() {
+        let prev_orig = ORIG_US_CONTENT_HDR.swap(capture_content_hdr as *mut c_void, Ordering::AcqRel);
+        let prev_active = SUNRISE_PAGE_ACTIVE.swap(true, Ordering::AcqRel);
+
+        // Intentionally misaligned input buffer (offset by 1 byte).
+        let mut backing = [0xAAu8; US_CONTENT_HDR_COPY_SIZE + 1];
+        backing[1 + US_CONTENT_HDR_CRUMBS_OFFSET] = 0x11;
+        let unaligned_in = unsafe { backing.as_ptr().add(1) };
+
+        unsafe {
+            sunrise_us_content_hdr_detour(
+                unaligned_in,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+
+        let passed_addr = LAST_HDR_PTR_ADDR.load(Ordering::Acquire);
+        assert_ne!(passed_addr, 0);
+        assert_eq!(passed_addr % 8, 0, "forwarded header pointer must be 8-byte aligned");
+        assert_eq!(
+            LAST_CRUMBS_BYTE.load(Ordering::Acquire),
+            usize::from(US_CONTENT_HDR_CRUMBS_NONE)
+        );
+
+        // Null and below-minimum pointers must fall back without copying memory.
+        unsafe {
+            sunrise_us_content_hdr_detour(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(LAST_HDR_PTR_ADDR.load(Ordering::Acquire), 0);
+
+        unsafe {
+            sunrise_us_content_hdr_detour(
+                0x100 as *const u8,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(LAST_HDR_PTR_ADDR.load(Ordering::Acquire), 0x100);
+
+        SUNRISE_PAGE_ACTIVE.store(prev_active, Ordering::Release);
+        ORIG_US_CONTENT_HDR.store(prev_orig, Ordering::Release);
+    }
 }

@@ -1,10 +1,13 @@
 use egui::{Color32, Context, Pos2, Rect, RichText, Stroke};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
+use crate::ffi_guard::{MAX_CLIPBOARD_UTF16_UNITS, decode_bounded_utf16_lossy};
 use crate::scope_tree::{ScopeTree, ShadowLayoutNode};
 
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -409,19 +412,49 @@ pub fn read_text_from_windows_clipboard() -> Option<String> {
             return None;
         }
         let hglobal = HGLOBAL(handle.0);
+        let byte_size = GlobalSize(hglobal);
+        if byte_size == 0 {
+            let _ = CloseClipboard();
+            return None;
+        }
         let locked = GlobalLock(hglobal) as *const u16;
         if locked.is_null() {
             let _ = CloseClipboard();
             return None;
         }
-        let mut len = 0usize;
-        while len < 1_048_576 && *locked.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(locked, len);
-        let text = String::from_utf16_lossy(slice);
+        let text = decode_bounded_utf16_lossy(locked, byte_size, MAX_CLIPBOARD_UTF16_UNITS);
         let _ = GlobalUnlock(hglobal);
         let _ = CloseClipboard();
-        Some(text)
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_utf16_decode_stops_at_global_size_without_nul() {
+        let buf: [u16; 6] = [
+            b'a' as u16,
+            b'b' as u16,
+            b'c' as u16,
+            b'd' as u16,
+            b'e' as u16,
+            b'f' as u16,
+        ];
+        // GlobalSize = 6 bytes => stops after 3 UTF-16 units even with no NUL terminator.
+        let decoded =
+            unsafe { decode_bounded_utf16_lossy(buf.as_ptr(), 6, MAX_CLIPBOARD_UTF16_UNITS) };
+        assert_eq!(decoded.as_deref(), Some("abc"));
+
+        // GlobalSize = 7 bytes (odd) => floors to 3 UTF-16 units.
+        let decoded_odd =
+            unsafe { decode_bounded_utf16_lossy(buf.as_ptr(), 7, MAX_CLIPBOARD_UTF16_UNITS) };
+        assert_eq!(decoded_odd.as_deref(), Some("abc"));
+
+        // Stops at MAX_CLIPBOARD_UTF16_UNITS cap when smaller than GlobalSize / 2.
+        let decoded_capped = unsafe { decode_bounded_utf16_lossy(buf.as_ptr(), 12, 2) };
+        assert_eq!(decoded_capped.as_deref(), Some("ab"));
     }
 }
