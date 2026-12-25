@@ -674,6 +674,7 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
 
 #[test]
 fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     let host = Arc::new(SimulatedPhoenixHostOps::new(
         PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET,
     ));
@@ -2012,6 +2013,7 @@ fn composite_asset_source_serves_sunrise_plugin_and_rotated_svgs() {
 
 #[test]
 fn universal_gui_mutation_engine_prepend_append_insert_replace_hide_and_patch_style() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::dom_mutations::{
         ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
         are_dom_mutations_active, clear_children_of_phoenix_div, read_div_children,
@@ -4358,6 +4360,7 @@ fn discord_invite_url_validator_accepts_canonical_invites_and_rejects_untrusted_
 
 #[test]
 fn markdown_parser_and_card_renderer_strip_link_urls() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::markdown::{
         InlineSpan, MarkdownBlock, parse_inline_spans, parse_markdown_blocks, render_markdown_card,
     };
@@ -4783,11 +4786,13 @@ fn settings_responsive_grid_columns_and_panel_width_neutralization() {
 #[test]
 fn settings_hitbox_z_order_prioritizes_dropdown_over_modal_and_cards() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::deactivate_sunrise_settings_page;
     use sunrise_gpui::prepaint::{
         clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
         record_native_hitbox_for_frame,
     };
 
+    open_settings_page_for_tests();
     clear_committed_hitboxes();
     record_native_hitbox_for_frame(
         "sunrise-market-open-card",
@@ -4814,6 +4819,7 @@ fn settings_hitbox_z_order_prioritizes_dropdown_over_modal_and_cards() {
         hit_test_native_clickable(250.0, 200.0).as_deref(),
         Some("sunrise-dropdown-item-enabled")
     );
+    deactivate_sunrise_settings_page();
     clear_committed_hitboxes();
 }
 

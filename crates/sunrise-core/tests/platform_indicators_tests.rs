@@ -10,7 +10,9 @@ use sunrise_gpui::avatar_dots::{
 };
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::install_div_request_layout_orig_ptr;
-use sunrise_gpui::splicer::{PhoenixAnyElement, SimulatedPhoenixHostOps};
+use sunrise_gpui::splicer::{
+    PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, SimulatedPhoenixHostOps,
+};
 use sunrise_gpui::test_support::{
     DrawableDivLayoutBuilder, PhoenixElementId, mock_div_request_layout_noop,
 };
