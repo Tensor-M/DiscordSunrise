@@ -57,6 +57,19 @@ pub const DEFAULT_MAX_STACK_SIZE: usize = 1024 * 1024;
 pub use fetch::{ExternalFetchHandler, FetchDone};
 pub use outgoing::{MessageVerdict, OnVerdict};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestRequestDispatchOutcome {
+    Pass,
+    Mutate(RestRequest),
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestResponseDispatchOutcome {
+    Pass,
+    Mutate(RestResponse),
+}
+
 #[derive(Debug, Clone)]
 pub struct JsHostConfig {
     pub third_party_memory_limit_bytes: usize,
@@ -500,6 +513,26 @@ impl JsPluginRef {
         arg1: &str,
         arg2: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
+        self.call_dispatcher_args(event_tag, arg1, arg2, None)
+    }
+
+    fn call_dispatcher3(
+        &self,
+        event_tag: &str,
+        arg1: &str,
+        arg2: &str,
+        arg3: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        self.call_dispatcher_args(event_tag, arg1, Some(arg2), Some(arg3))
+    }
+
+    fn call_dispatcher_args(
+        &self,
+        event_tag: &str,
+        arg1: &str,
+        arg2: Option<&str>,
+        arg3: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
         #[cfg(test)]
         dispatch_metrics::record_call_dispatcher();
         let Some(_running) = RunningContext::enter(&self.context) else {
@@ -507,7 +540,7 @@ impl JsPluginRef {
         };
         self.context.with(|ctx| {
             let _deadline = self.start_call(&ctx)?;
-            let result = self.dispatch_in(&ctx, event_tag, arg1, arg2);
+            let result = self.dispatch_in(&ctx, event_tag, arg1, arg2, arg3);
             promises::run_jobs(&ctx, &self.watchdog);
             result
         })
@@ -519,16 +552,20 @@ impl JsPluginRef {
         event_tag: &str,
         arg1: &str,
         arg2: Option<&str>,
+        arg3: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
         let globals = ctx.globals();
         let dispatch: Function = globals
             .get("__sunrise_dispatch")
             .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?;
-        let val: Value = match arg2 {
-            Some(a2) => dispatch
+        let val: Value = match (arg2, arg3) {
+            (Some(a2), Some(a3)) => dispatch
+                .call((event_tag, arg1, a2, a3))
+                .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
+            (Some(a2), None) => dispatch
                 .call((event_tag, arg1, a2))
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
-            None => dispatch
+            _ => dispatch
                 .call((event_tag, arg1))
                 .map_err(|e| map_qjs_error(ctx.clone(), e, &self.watchdog, 0, self.timeout_ms))?,
         };
@@ -1045,7 +1082,12 @@ impl JsHost {
         }
     }
 
-    fn change_request(&self, plugin_id: &str, current: &mut RestRequest, next: RestRequest) {
+    fn apply_request_change(
+        &self,
+        plugin_id: &str,
+        current: &RestRequest,
+        next: RestRequest,
+    ) -> Option<RestRequest> {
         if next.method != current.method || next.path != current.path {
             let message = format!(
                 "permission violation: a plugin cannot turn {} {} into {} {}",
@@ -1054,18 +1096,25 @@ impl JsHost {
                 next.method.as_str(),
                 next.path
             );
-            return self.bridge.log_plugin(plugin_id, "warn", &message);
+            self.bridge.log_plugin(plugin_id, "warn", &message);
+            return None;
         }
         let mut next = next.scrubbed();
         next.headers.retain(|name, _| !name.eq_ignore_ascii_case("host"));
         let host = current.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host"));
         next.headers.extend(host.map(|(name, value)| (name.clone(), value.clone())));
-        *current = next;
+        if rest_request_eq_scrubbed(&next, current) {
+            return None;
+        }
+        Some(next)
     }
 
-    pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
+    pub fn dispatch_rest_request_outcome(
+        &self,
+        req: &RestRequest,
+    ) -> Result<RestRequestDispatchOutcome, RuntimeError> {
         if sunrise_abi::is_sensitive_rest_path(&req.path) {
-            return Ok(Some(req.clone()));
+            return Ok(RestRequestDispatchOutcome::Pass);
         }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
@@ -1082,18 +1131,23 @@ impl JsHost {
                 .collect()
         };
         if targets.is_empty() {
-            return Ok(Some(req.clone().scrubbed()));
+            return Ok(RestRequestDispatchOutcome::Pass);
         }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut current = req.clone().scrubbed();
+        let mut mutated_req: Option<RestRequest> = None;
+        let mut mutated = false;
         let mut cached_req_json: Option<String> = None;
         for (plugin_id, handle, listeners, has_hook) in targets {
             for id in listeners {
                 let id_str = id.to_string();
                 let req_json = match cached_req_json.as_deref() {
                     Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
+                    None => {
+                        let current = mutated_req.as_ref().unwrap_or(req);
+                        cached_req_json
+                            .insert(serialize_dispatch_payload(&ScrubbedRestRequestRef::from(current))?)
+                    }
                 };
                 let res = match handle.call_dispatcher("rest_request", &id_str, Some(req_json)) {
                     Ok(opt) => opt,
@@ -1109,18 +1163,26 @@ impl JsHost {
                 if let Some(raw) = res {
                     let trimmed = raw.trim();
                     if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
-                        return Ok(None);
+                        return Ok(RestRequestDispatchOutcome::Cancel);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        self.change_request(&plugin_id, &mut current, next);
-                        cached_req_json = None;
+                        let current = mutated_req.as_ref().unwrap_or(req);
+                        if let Some(changed) = self.apply_request_change(&plugin_id, current, next) {
+                            mutated_req = Some(changed);
+                            mutated = true;
+                            cached_req_json = None;
+                        }
                     }
                 }
             }
             if has_hook {
                 let req_json = match cached_req_json.as_deref() {
                     Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&current)?),
+                    None => {
+                        let current = mutated_req.as_ref().unwrap_or(req);
+                        cached_req_json
+                            .insert(serialize_dispatch_payload(&ScrubbedRestRequestRef::from(current))?)
+                    }
                 };
                 let hook_res = match handle.call_dispatcher("rest_request_hook", req_json, None) {
                     Ok(opt) => opt,
@@ -1136,25 +1198,48 @@ impl JsHost {
                 if let Some(raw) = hook_res {
                     let trimmed = raw.trim();
                     if trimmed == "false" || trimmed == "\"cancel\"" || trimmed == "cancel" {
-                        return Ok(None);
+                        return Ok(RestRequestDispatchOutcome::Cancel);
                     }
                     if let Ok(next) = serde_json::from_str::<RestRequest>(trimmed) {
-                        self.change_request(&plugin_id, &mut current, next);
-                        cached_req_json = None;
+                        let current = mutated_req.as_ref().unwrap_or(req);
+                        if let Some(changed) = self.apply_request_change(&plugin_id, current, next) {
+                            mutated_req = Some(changed);
+                            mutated = true;
+                            cached_req_json = None;
+                        }
                     }
                 }
             }
         }
-        Ok(Some(current))
+        if mutated {
+            if let Some(next) = mutated_req {
+                return Ok(RestRequestDispatchOutcome::Mutate(next));
+            }
+        }
+        Ok(RestRequestDispatchOutcome::Pass)
     }
 
-    pub fn dispatch_rest_response(
+    pub fn dispatch_rest_request(&self, req: &RestRequest) -> Result<Option<RestRequest>, RuntimeError> {
+        match self.dispatch_rest_request_outcome(req)? {
+            RestRequestDispatchOutcome::Pass => {
+                if sunrise_abi::is_sensitive_rest_path(&req.path) {
+                    Ok(Some(req.clone()))
+                } else {
+                    Ok(Some(req.clone().scrubbed()))
+                }
+            }
+            RestRequestDispatchOutcome::Mutate(next) => Ok(Some(next)),
+            RestRequestDispatchOutcome::Cancel => Ok(None),
+        }
+    }
+
+    pub fn dispatch_rest_response_outcome(
         &self,
         req: &RestRequest,
         resp: &RestResponse,
-    ) -> Result<RestResponse, RuntimeError> {
+    ) -> Result<RestResponseDispatchOutcome, RuntimeError> {
         if sunrise_abi::is_sensitive_rest_path(&req.path) {
-            return Ok(resp.clone());
+            return Ok(RestResponseDispatchOutcome::Pass);
         }
         let mut targets: Vec<(String, JsPluginRef, Vec<u32>, bool)> = {
             let plugins = self.plugins.lock();
@@ -1171,30 +1256,31 @@ impl JsHost {
                 .collect()
         };
         if targets.is_empty() {
-            return Ok(resp.clone().scrubbed());
+            return Ok(RestResponseDispatchOutcome::Pass);
         }
         targets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut current = resp.clone().scrubbed();
+        let mut mutated_resp: Option<RestResponse> = None;
+        let mut mutated = false;
         let mut cached_req_json: Option<String> = None;
         let mut cached_resp_json: Option<String> = None;
         for (plugin_id, handle, listeners, has_hook) in targets {
             for id in listeners {
+                let id_str = id.to_string();
                 let req_json = match cached_req_json.as_deref() {
                     Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
+                    None => cached_req_json
+                        .insert(serialize_dispatch_payload(&ScrubbedRestRequestRef::from(req))?),
                 };
                 let resp_json = match cached_resp_json.as_deref() {
                     Some(json) => json,
-                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
+                    None => {
+                        let current = mutated_resp.as_ref().unwrap_or(resp);
+                        cached_resp_json
+                            .insert(serialize_dispatch_payload(&ScrubbedRestResponseRef::from(current))?)
+                    }
                 };
-                let payload = serde_json::json!({
-                    "id": id,
-                    "req": req_json,
-                    "resp": resp_json,
-                })
-                .to_string();
-                let res = match handle.call_dispatcher("rest_response", &payload, None) {
+                let res = match handle.call_dispatcher3("rest_response", &id_str, req_json, resp_json) {
                     Ok(opt) => opt,
                     Err(err) => {
                         let msg = err.to_string();
@@ -1207,19 +1293,29 @@ impl JsHost {
                 };
                 if let Some(raw) = res {
                     if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
-                        current = next.scrubbed();
-                        cached_resp_json = None;
+                        let next = next.scrubbed();
+                        let current = mutated_resp.as_ref().unwrap_or(resp);
+                        if !rest_response_eq_scrubbed(&next, current) {
+                            mutated_resp = Some(next);
+                            mutated = true;
+                            cached_resp_json = None;
+                        }
                     }
                 }
             }
             if has_hook {
                 let req_json = match cached_req_json.as_deref() {
                     Some(json) => json,
-                    None => cached_req_json.insert(serialize_dispatch_payload(&req.clone().scrubbed())?),
+                    None => cached_req_json
+                        .insert(serialize_dispatch_payload(&ScrubbedRestRequestRef::from(req))?),
                 };
                 let resp_json = match cached_resp_json.as_deref() {
                     Some(json) => json,
-                    None => cached_resp_json.insert(serialize_dispatch_payload(&current)?),
+                    None => {
+                        let current = mutated_resp.as_ref().unwrap_or(resp);
+                        cached_resp_json
+                            .insert(serialize_dispatch_payload(&ScrubbedRestResponseRef::from(current))?)
+                    }
                 };
                 let hook_res = match handle.call_dispatcher("rest_response_hook", req_json, Some(resp_json)) {
                     Ok(opt) => opt,
@@ -1234,13 +1330,40 @@ impl JsHost {
                 };
                 if let Some(raw) = hook_res {
                     if let Ok(next) = serde_json::from_str::<RestResponse>(raw.trim()) {
-                        current = next.scrubbed();
-                        cached_resp_json = None;
+                        let next = next.scrubbed();
+                        let current = mutated_resp.as_ref().unwrap_or(resp);
+                        if !rest_response_eq_scrubbed(&next, current) {
+                            mutated_resp = Some(next);
+                            mutated = true;
+                            cached_resp_json = None;
+                        }
                     }
                 }
             }
         }
-        Ok(current)
+        if mutated {
+            if let Some(next) = mutated_resp {
+                return Ok(RestResponseDispatchOutcome::Mutate(next));
+            }
+        }
+        Ok(RestResponseDispatchOutcome::Pass)
+    }
+
+    pub fn dispatch_rest_response(
+        &self,
+        req: &RestRequest,
+        resp: &RestResponse,
+    ) -> Result<RestResponse, RuntimeError> {
+        match self.dispatch_rest_response_outcome(req, resp)? {
+            RestResponseDispatchOutcome::Pass => {
+                if sunrise_abi::is_sensitive_rest_path(&req.path) {
+                    Ok(resp.clone())
+                } else {
+                    Ok(resp.clone().scrubbed())
+                }
+            }
+            RestResponseDispatchOutcome::Mutate(next) => Ok(next),
+        }
     }
 
     pub fn dispatch_ui_event(
@@ -1451,6 +1574,88 @@ impl JsHost {
             reload_count: 0,
         })
     }
+}
+
+struct ScrubbedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl serde::Serialize for ScrubbedHeaders<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in self.0 {
+            if !sunrise_abi::is_sensitive_header(k) {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ScrubbedRestRequestRef<'a> {
+    method: sunrise_abi::HttpMethod,
+    path: &'a str,
+    headers: ScrubbedHeaders<'a>,
+    body: Option<&'a str>,
+}
+
+impl<'a> From<&'a RestRequest> for ScrubbedRestRequestRef<'a> {
+    fn from(req: &'a RestRequest) -> Self {
+        Self {
+            method: req.method,
+            path: &req.path,
+            headers: ScrubbedHeaders(&req.headers),
+            body: req.body.as_deref(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ScrubbedRestResponseRef<'a> {
+    status: u16,
+    headers: ScrubbedHeaders<'a>,
+    body: &'a str,
+}
+
+impl<'a> From<&'a RestResponse> for ScrubbedRestResponseRef<'a> {
+    fn from(resp: &'a RestResponse) -> Self {
+        Self {
+            status: resp.status,
+            headers: ScrubbedHeaders(&resp.headers),
+            body: &resp.body,
+        }
+    }
+}
+
+fn rest_request_eq_scrubbed(scrubbed_next: &RestRequest, current: &RestRequest) -> bool {
+    scrubbed_next.method == current.method
+        && scrubbed_next.path == current.path
+        && scrubbed_next.body == current.body
+        && scrubbed_next.headers.len()
+            == current
+                .headers
+                .keys()
+                .filter(|k| !sunrise_abi::is_sensitive_header(k))
+                .count()
+        && scrubbed_next
+            .headers
+            .iter()
+            .all(|(k, v)| current.headers.get(k) == Some(v))
+}
+
+fn rest_response_eq_scrubbed(scrubbed_next: &RestResponse, current: &RestResponse) -> bool {
+    scrubbed_next.status == current.status
+        && scrubbed_next.body == current.body
+        && scrubbed_next.headers.len()
+            == current
+                .headers
+                .keys()
+                .filter(|k| !sunrise_abi::is_sensitive_header(k))
+                .count()
+        && scrubbed_next
+            .headers
+            .iter()
+            .all(|(k, v)| current.headers.get(k) == Some(v))
 }
 
 fn serialize_dispatch_payload<T: serde::Serialize>(val: &T) -> Result<String, RuntimeError> {
@@ -1686,7 +1891,7 @@ globalThis.__sunrise_stop_plugin = function() {
     }
 };
 
-globalThis.__sunrise_dispatch = function(tag, a, b) {
+globalThis.__sunrise_dispatch = function(tag, a, b, c) {
     if (tag === "gateway_listener") {
         var fn = globalThis.__sunrise_gw_listeners[a];
         if (!fn) return null;
@@ -1714,10 +1919,9 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         return ro2 === undefined ? null : (typeof ro2 === "string" ? ro2 : JSON.stringify(ro2));
     }
     if (tag === "rest_response") {
-        var env = JSON.parse(a);
-        var fnp = globalThis.__sunrise_rest_resp_listeners[String(env.id)];
+        var fnp = globalThis.__sunrise_rest_resp_listeners[a];
         if (!fnp) return null;
-        var rp = fnp(env.req, env.resp);
+        var rp = fnp(b, c);
         return rp === undefined ? null : (typeof rp === "string" ? rp : JSON.stringify(rp));
     }
     if (tag === "rest_response_hook") {
@@ -4072,5 +4276,56 @@ mod dispatch_tests {
         drop(old_state);
         assert!(context.upgrade().is_none(), "the context is still there");
         assert!(state.upgrade().is_none(), "the state is still there");
+    }
+
+    #[test]
+    fn rest_response_outcome_shares_serialization_across_listeners_and_returns_pass() {
+        let host = make_host();
+        let perms = PluginPermission::REST_INTERCEPT;
+        for i in 0..3 {
+            let m = make_manifest(&format!("resp-reader-{i}"), perms);
+            let broker = PermissionBroker::from_manifest(&m);
+            let src = r#"
+                export default {
+                    start(ctx) {
+                        ctx.rest.onResponse((_req, _resp) => null);
+                    }
+                };
+            "#;
+            host.load_plugin(m, broker, src, "index.js").expect("load");
+        }
+
+        let req = RestRequest {
+            method: HttpMethod::Get,
+            path: "/api/v9/channels/1/messages".to_owned(),
+            headers: BTreeMap::from([("authorization".to_owned(), "secret".to_owned())]),
+            body: None,
+        };
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::from([("set-cookie".to_owned(), "sid=secret".to_owned())]),
+            body: r#"{"ok":true}"#.to_owned(),
+        };
+
+        // 3 listeners: 3 JS calls, 2 serializations (1 req + 1 resp), 0 clones, outcome = Pass.
+        dispatch_metrics::reset();
+        let outcome = host
+            .dispatch_rest_response_outcome(&req, &resp)
+            .expect("outcome");
+        assert_eq!(outcome, RestResponseDispatchOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (3, 2, 0));
+
+        // Sensitive path: 0 JS calls, 0 serializations, outcome = Pass.
+        let sensitive = RestRequest {
+            path: "/api/v9/auth/login".to_owned(),
+            ..req
+        };
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_rest_response_outcome(&sensitive, &resp)
+                .expect("sensitive"),
+            RestResponseDispatchOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
     }
 }

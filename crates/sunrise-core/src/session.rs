@@ -51,8 +51,9 @@ use sunrise_hooks::telemetry_guard::{
 };
 use sunrise_hooks::unblocked_analytics;
 use sunrise_runtime::{
-    ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
-    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
+    ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker,
+    RestRequestDispatchOutcome, RestResponseDispatchOutcome, RuntimeConfig, RuntimeError,
+    SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
 
 mod outgoing;
@@ -338,17 +339,21 @@ impl SunriseCoreSession {
                 let Some(rt) = rt_for_rest_req.upgrade() else {
                     return RestHookOutcome::Pass;
                 };
-                match rt.dispatch_rest_request(req) {
-                    Ok(None) => RestHookOutcome::Cancel(RestResponse {
-                        status: 204,
-                        headers: BTreeMap::from([(
-                            "x-sunrise-cancelled".to_owned(),
-                            "plugin".to_owned(),
-                        )]),
-                        body: String::new(),
-                    }),
-                    Ok(Some(next)) if next != *req => RestHookOutcome::MutateRequest(next),
-                    Ok(Some(_)) => RestHookOutcome::Pass,
+                match rt.dispatch_rest_request_outcome(req) {
+                    Ok(RestRequestDispatchOutcome::Cancel) => {
+                        RestHookOutcome::Cancel(RestResponse {
+                            status: 204,
+                            headers: BTreeMap::from([(
+                                "x-sunrise-cancelled".to_owned(),
+                                "plugin".to_owned(),
+                            )]),
+                            body: String::new(),
+                        })
+                    }
+                    Ok(RestRequestDispatchOutcome::Mutate(next)) => {
+                        RestHookOutcome::MutateRequest(next)
+                    }
+                    Ok(RestRequestDispatchOutcome::Pass) => RestHookOutcome::Pass,
                     Err(err) => {
                         tracing::warn!(error = %err, path = %req.path, "rest request hook failed");
                         RestHookOutcome::Pass
@@ -363,9 +368,11 @@ impl SunriseCoreSession {
                 let Some(rt) = rt_for_rest_resp.upgrade() else {
                     return RestResponseHookOutcome::Pass;
                 };
-                match rt.dispatch_rest_response(req, resp) {
-                    Ok(next) if next != *resp => RestResponseHookOutcome::MutateResponse(next),
-                    Ok(_) => RestResponseHookOutcome::Pass,
+                match rt.dispatch_rest_response_outcome(req, resp) {
+                    Ok(RestResponseDispatchOutcome::Mutate(next)) => {
+                        RestResponseHookOutcome::MutateResponse(next)
+                    }
+                    Ok(RestResponseDispatchOutcome::Pass) => RestResponseHookOutcome::Pass,
                     Err(err) => {
                         tracing::warn!(error = %err, path = %req.path, "rest response hook failed");
                         RestResponseHookOutcome::Pass
@@ -2033,7 +2040,7 @@ impl SunriseCoreSession {
             UiJob::OverlayEvents => self.drain_and_dispatch_ui_events(),
             UiJob::DroppedRequest(request) => {
                 // It is gone already, whatever the plugins answer.
-                if let Err(err) = self.runtime.dispatch_rest_request(request) {
+                if let Err(err) = self.runtime.dispatch_rest_request_outcome(request) {
                     tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
                 }
             }

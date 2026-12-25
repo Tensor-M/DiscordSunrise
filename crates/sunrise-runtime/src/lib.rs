@@ -20,7 +20,7 @@ pub use ipc_rpc::{
 pub use js_host::{
     DEFAULT_MAX_STACK_SIZE, DEFAULT_THIRD_PARTY_MEMORY_LIMIT, DEFAULT_WATCHDOG_TIMEOUT_MS,
     ExternalFetchHandler, FetchDone, JsHost, JsHostConfig, MessageVerdict, OnVerdict,
-    PluginRuntimeStatus,
+    PluginRuntimeStatus, RestRequestDispatchOutcome, RestResponseDispatchOutcome,
 };
 pub use permissions::{
     NetworkAccess, PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node,

@@ -8,7 +8,10 @@ use sunrise_abi::{
 use crate::commands::CommandRegistry;
 use crate::error::RuntimeError;
 use crate::ipc_rpc::IpcRpcClient;
-use crate::js_host::{ExternalFetchHandler, JsHost, JsHostConfig, PluginRuntimeStatus};
+use crate::js_host::{
+    ExternalFetchHandler, JsHost, JsHostConfig, PluginRuntimeStatus, RestRequestDispatchOutcome,
+    RestResponseDispatchOutcome,
+};
 use crate::permissions::PermissionBroker;
 use crate::slot_evaluator::SlotEvaluator;
 use crate::template_eval::FastMetaStore;
@@ -138,11 +141,26 @@ impl SunriseRuntime {
         self.js_host.dispatch_gateway_event(event)
     }
 
+    pub fn dispatch_rest_request_outcome(
+        &self,
+        req: &RestRequest,
+    ) -> Result<RestRequestDispatchOutcome, RuntimeError> {
+        self.js_host.dispatch_rest_request_outcome(req)
+    }
+
     pub fn dispatch_rest_request(
         &self,
         req: &RestRequest,
     ) -> Result<Option<RestRequest>, RuntimeError> {
         self.js_host.dispatch_rest_request(req)
+    }
+
+    pub fn dispatch_rest_response_outcome(
+        &self,
+        req: &RestRequest,
+        resp: &RestResponse,
+    ) -> Result<RestResponseDispatchOutcome, RuntimeError> {
+        self.js_host.dispatch_rest_response_outcome(req, resp)
     }
 
     pub fn dispatch_rest_response(

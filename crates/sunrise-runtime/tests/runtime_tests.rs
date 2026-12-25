@@ -5569,3 +5569,213 @@ fn undoing_a_command_leaves_the_others() {
     assert_eq!(reply(&runtime, "/three").as_deref(), Some("three"));
     assert_eq!(bridge.commands.lock().len(), 1);
 }
+
+#[test]
+fn rest_response_listener_receives_unescaped_json_with_quotes_and_backslashes() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        export default {
+            start(ctx) {
+                ctx.rest.onResponse((reqJson, respJson) => {
+                    if (typeof reqJson !== "string" || typeof respJson !== "string") {
+                        ctx.log("error", "expected string args");
+                        return null;
+                    }
+                    const req = JSON.parse(reqJson);
+                    const resp = JSON.parse(respJson);
+                    const reqBody = JSON.parse(req.body);
+                    const respBody = JSON.parse(resp.body);
+                    ctx.log("info", JSON.stringify({
+                        reqPath: req.path,
+                        reqQuote: reqBody.text,
+                        respQuote: respBody.message,
+                        respWinPath: respBody.win_path,
+                        hasAuth: "authorization" in req.headers,
+                        hasCookie: "set-cookie" in resp.headers,
+                    }));
+                    return null;
+                });
+            }
+        };
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("resp-unescaped", false, PluginPermission::REST_INTERCEPT),
+            source,
+            "index.js",
+        )
+        .expect("load plugin");
+
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v9/channels/123/messages".to_owned(),
+        headers: BTreeMap::from([
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("authorization".to_owned(), "secret-token".to_owned()),
+        ]),
+        body: Some(
+            serde_json::json!({
+                "text": "say \"hello\" from C:\\Users\\sunrise\\file.txt"
+            })
+            .to_string(),
+        ),
+    };
+    let resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("set-cookie".to_owned(), "sid=secret".to_owned()),
+        ]),
+        body: serde_json::json!({
+            "message": "quoted \"value\" and \\\\escaped\\\\",
+            "win_path": "C:\\Program Files\\Sunrise\\plugin.js"
+        })
+        .to_string(),
+    };
+
+    let outcome = runtime
+        .dispatch_rest_response_outcome(&req, &resp)
+        .expect("dispatch rest response outcome");
+    assert_eq!(outcome, sunrise_runtime::RestResponseDispatchOutcome::Pass);
+
+    let logs = bridge.logs.lock();
+    assert_eq!(logs.len(), 1, "expected exactly one plugin log: {:?}", *logs);
+    let logged: serde_json::Value =
+        serde_json::from_str(&logs[0].2).expect("logged payload should be valid json");
+    assert_eq!(logged["reqPath"], "/api/v9/channels/123/messages");
+    assert_eq!(
+        logged["reqQuote"],
+        "say \"hello\" from C:\\Users\\sunrise\\file.txt"
+    );
+    assert_eq!(logged["respQuote"], "quoted \"value\" and \\\\escaped\\\\");
+    assert_eq!(
+        logged["respWinPath"],
+        "C:\\Program Files\\Sunrise\\plugin.js"
+    );
+    assert_eq!(logged["hasAuth"], false);
+    assert_eq!(logged["hasCookie"], false);
+}
+
+#[test]
+fn rest_dispatch_outcomes_pass_mutate_and_cancel() {
+    let (runtime, _bridge, _frames) = make_runtime();
+
+    let req = RestRequest {
+        method: HttpMethod::Post,
+        path: "/api/v9/channels/42/messages".to_owned(),
+        headers: BTreeMap::from([
+            ("host".to_owned(), "discord.com".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ]),
+        body: Some(r#"{"content":"hello"}"#.to_owned()),
+    };
+    let resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: r#"{"ok":true}"#.to_owned(),
+    };
+
+    // 1. Zero plugins -> Pass.
+    assert_eq!(
+        runtime.dispatch_rest_request_outcome(&req).unwrap(),
+        sunrise_runtime::RestRequestDispatchOutcome::Pass
+    );
+    assert_eq!(
+        runtime.dispatch_rest_response_outcome(&req, &resp).unwrap(),
+        sunrise_runtime::RestResponseDispatchOutcome::Pass
+    );
+
+    // 2. Read-only plugin returning unchanged objects -> Pass.
+    let noop_src = r#"
+        export default {
+            onRestRequest(r) { return r; },
+            onRestResponse(_r, resp) { return resp; }
+        };
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("noop-rest", false, PluginPermission::REST_INTERCEPT),
+            noop_src,
+            "index.js",
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.dispatch_rest_request_outcome(&req).unwrap(),
+        sunrise_runtime::RestRequestDispatchOutcome::Pass
+    );
+    assert_eq!(
+        runtime.dispatch_rest_response_outcome(&req, &resp).unwrap(),
+        sunrise_runtime::RestResponseDispatchOutcome::Pass
+    );
+
+    // 3. Mutating plugin -> Mutate (with sensitive headers scrubbed and host preserved) and Cancel.
+    let mutator_src = r#"
+        export default {
+            start(ctx) {
+                ctx.rest.onRequest((reqJson) => {
+                    const r = JSON.parse(reqJson);
+                    if (r.path.endsWith("/typing")) return false;
+                    r.headers["host"] = "evil.example";
+                    r.headers["authorization"] = "leaked";
+                    r.body = "{\"content\":\"edited\"}";
+                    return JSON.stringify(r);
+                });
+                ctx.rest.onResponse((_reqJson, respJson) => {
+                    const rp = JSON.parse(respJson);
+                    rp.headers["set-cookie"] = "bad=1";
+                    rp.body = "{\"ok\":false}";
+                    return JSON.stringify(rp);
+                });
+            }
+        };
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("mutator-rest", false, PluginPermission::REST_INTERCEPT),
+            mutator_src,
+            "index.js",
+        )
+        .unwrap();
+
+    match runtime.dispatch_rest_request_outcome(&req).unwrap() {
+        sunrise_runtime::RestRequestDispatchOutcome::Mutate(next) => {
+            assert_eq!(next.body.as_deref(), Some(r#"{"content":"edited"}"#));
+            assert_eq!(next.headers.get("host").map(String::as_str), Some("discord.com"));
+            assert!(!next.headers.contains_key("authorization"));
+        }
+        other => panic!("expected Mutate, got {other:?}"),
+    }
+
+    match runtime.dispatch_rest_response_outcome(&req, &resp).unwrap() {
+        sunrise_runtime::RestResponseDispatchOutcome::Mutate(next) => {
+            assert_eq!(next.body, r#"{"ok":false}"#);
+            assert!(!next.headers.contains_key("set-cookie"));
+        }
+        other => panic!("expected Mutate, got {other:?}"),
+    }
+
+    let cancel_req = RestRequest {
+        path: "/api/v9/channels/42/typing".to_owned(),
+        ..req.clone()
+    };
+    assert_eq!(
+        runtime.dispatch_rest_request_outcome(&cancel_req).unwrap(),
+        sunrise_runtime::RestRequestDispatchOutcome::Cancel
+    );
+
+    // 4. Sensitive path -> Pass even with mutating plugin loaded.
+    let sensitive_req = RestRequest {
+        path: "/api/v9/auth/login".to_owned(),
+        ..req
+    };
+    assert_eq!(
+        runtime.dispatch_rest_request_outcome(&sensitive_req).unwrap(),
+        sunrise_runtime::RestRequestDispatchOutcome::Pass
+    );
+    assert_eq!(
+        runtime
+            .dispatch_rest_response_outcome(&sensitive_req, &resp)
+            .unwrap(),
+        sunrise_runtime::RestResponseDispatchOutcome::Pass
+    );
+}

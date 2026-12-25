@@ -174,13 +174,21 @@ fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
     for _ in 0..50 {
         f();
     }
+    let mut samples_ns = Vec::with_capacity(iters as usize);
     let start = Instant::now();
     for _ in 0..iters {
+        let iter_start = Instant::now();
         f();
+        samples_ns.push(iter_start.elapsed().as_nanos() as u64);
     }
     let elapsed = start.elapsed();
+    samples_ns.sort_unstable();
+    let median_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
     let per_iter_ns = elapsed.as_nanos() as f64 / iters as f64;
-    println!("{name:<48} {:>10.2} ns/iter ({iters} iters, total {:.2?})", per_iter_ns, elapsed);
+    println!(
+        "{name:<54} median {:>9.3} µs | mean {:>10.2} ns/iter ({iters} iters, total {:.2?})",
+        median_us, per_iter_ns, elapsed
+    );
 }
 
 fn main() {
@@ -270,13 +278,78 @@ fn main() {
     bench("dispatch_gateway_event (matched, 5 plugins)", 2_000, || {
         black_box(runtime.dispatch_gateway_event(black_box(&matched_evt)).unwrap());
     });
-    bench("dispatch_rest_request (5 req-listener plugins)", 2_000, || {
-        black_box(runtime.dispatch_rest_request(black_box(&rest_req)).unwrap());
+    bench("dispatch_rest_request_outcome (5 req-listener plugins)", 2_000, || {
+        black_box(runtime.dispatch_rest_request_outcome(black_box(&rest_req)).unwrap());
     });
-    bench("dispatch_rest_response (5 plugins, no resp hook)", 2_000, || {
+    bench("dispatch_rest_response_outcome (5 plugins, no resp hook)", 2_000, || {
         black_box(
             runtime
-                .dispatch_rest_response(black_box(&rest_req), black_box(&rest_resp))
+                .dispatch_rest_response_outcome(black_box(&rest_req), black_box(&rest_resp))
+                .unwrap(),
+        );
+    });
+
+    // 512 KiB JSON RestResponse payload with quotes and backslashes.
+    let mut messages = Vec::new();
+    let mut approx_bytes = 0usize;
+    let mut idx = 0u64;
+    while approx_bytes < 512 * 1024 {
+        let entry = serde_json::json!({
+            "id": format!("130000000000{:07}", idx),
+            "channel_id": "100000000000000001",
+            "author": { "id": "42", "username": "tensor" },
+            "content": format!("Message #{idx} with \"quotes\" and C:\\\\path\\\\file_{idx}.json")
+        });
+        approx_bytes += entry.to_string().len() + 1;
+        messages.push(entry);
+        idx += 1;
+    }
+    let large_rest_resp = RestResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: serde_json::Value::Array(messages).to_string(),
+    };
+
+    let empty_bridge = Arc::new(BenchBridge);
+    let (empty_rpc, _) = IpcRpcClient::mock();
+    let empty_runtime =
+        SunriseRuntime::new(RuntimeConfig::default(), empty_bridge, Arc::new(empty_rpc), None)
+            .expect("empty runtime init");
+
+    let resp_bridge = Arc::new(BenchBridge);
+    let (resp_rpc, _) = IpcRpcClient::mock();
+    let resp_runtime =
+        SunriseRuntime::new(RuntimeConfig::default(), resp_bridge, Arc::new(resp_rpc), None)
+            .expect("resp runtime init");
+    for i in 0..5 {
+        let id = format!("resp-listener-plugin-{i}");
+        let src = r#"
+            export default {
+                start(ctx) {
+                    ctx.rest.onResponse((_req, _resp) => null);
+                }
+            };
+        "#;
+        resp_runtime
+            .load_js_plugin(
+                manifest(&id, PluginPermission::REST_INTERCEPT, vec![]),
+                src,
+                "index.js",
+            )
+            .expect("load resp listener plugin");
+    }
+
+    bench("dispatch_rest_response_outcome 512KiB (0 plugins)", 200, || {
+        black_box(
+            empty_runtime
+                .dispatch_rest_response_outcome(black_box(&rest_req), black_box(&large_rest_resp))
+                .unwrap(),
+        );
+    });
+    bench("dispatch_rest_response_outcome 512KiB (5 resp listeners)", 50, || {
+        black_box(
+            resp_runtime
+                .dispatch_rest_response_outcome(black_box(&rest_req), black_box(&large_rest_resp))
                 .unwrap(),
         );
     });
