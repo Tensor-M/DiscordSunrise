@@ -155,12 +155,12 @@ export interface RestClient {
     method: string,
     path: string,
     options?: { headers?: Record<string, string>; body?: unknown },
-  ): RestResponse;
-  get(path: string, headers?: Record<string, string>): RestResponse;
-  post(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  put(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  patch(path: string, body?: unknown, headers?: Record<string, string>): RestResponse;
-  delete(path: string, headers?: Record<string, string>): RestResponse;
+  ): Promise<RestResponse>;
+  get(path: string, headers?: Record<string, string>): Promise<RestResponse>;
+  post(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  put(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  patch(path: string, body?: unknown, headers?: Record<string, string>): Promise<RestResponse>;
+  delete(path: string, headers?: Record<string, string>): Promise<RestResponse>;
 }
 
 export interface StoreClient extends PresencesClient {
@@ -456,7 +456,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         active = false;
       };
     },
-    send(method, path, options) {
+    async send(method, path, options) {
       const host = resolveHost();
       const headersJson = options?.headers ? JSON.stringify(options.headers) : undefined;
       const bodyStr =
@@ -465,7 +465,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
           : typeof options.body === "string"
             ? options.body
             : JSON.stringify(options.body);
-      const raw = host.rest.send(method, path, headersJson, bodyStr);
+      const raw = await host.rest.send(method, path, headersJson, bodyStr);
       return parseJsonOrNull<RestResponse>(raw) ?? { status: 0, headers: {}, body: "" };
     },
     get(path, headers) {

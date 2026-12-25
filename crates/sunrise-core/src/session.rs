@@ -225,6 +225,7 @@ pub struct SunriseCoreSession {
     wanted_installs: Mutex<BTreeMap<String, u64>>,
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
+    http_rt: Arc<tokio::runtime::Runtime>,
     proxy: Mutex<Option<LoopbackProxy>>,
     ephemeral_ca: Option<Arc<EphemeralCa>>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
@@ -250,10 +251,17 @@ impl SunriseCoreSession {
                 .enable_all()
                 .build()?,
         );
+        let http_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("sunrise-http")
+                .enable_all()
+                .build()?,
+        );
 
         let rest_transport = match config.rest_transport {
             Some(t) => Some(t),
-            None if !config.sandbox_mode => HttpRestTransport::discord_https(tokio_rt.handle().clone())
+            None if !config.sandbox_mode => HttpRestTransport::discord_https(http_rt.handle().clone())
                 .ok()
                 .map(|t| Arc::new(t) as Arc<dyn RestTransport>),
             None => None,
@@ -290,7 +298,7 @@ impl SunriseCoreSession {
             Some(config.external_fetch.unwrap_or_else(|| {
                 Arc::new(WebRequests::new(
                     config.web_requests,
-                    tokio_rt.handle().clone(),
+                    http_rt.handle().clone(),
                     bridge.telemetry_blocker().clone(),
                 ))
             }));
@@ -360,11 +368,11 @@ impl SunriseCoreSession {
         let rt_for_rest_resp: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
         bridge
             .rest_pipeline()
-            .register_response_hook("sunrise-runtime", move |_caller, req, resp| {
+            .register_response_hook("sunrise-runtime", move |caller, req, resp| {
                 let Some(rt) = rt_for_rest_resp.upgrade() else {
                     return RestResponseHookOutcome::Pass;
                 };
-                match rt.dispatch_rest_response(req, resp) {
+                match rt.dispatch_rest_response_of(caller, req, resp) {
                     Ok(next) if next != *resp => RestResponseHookOutcome::MutateResponse(next),
                     Ok(_) => RestResponseHookOutcome::Pass,
                     Err(err) => {
@@ -415,6 +423,7 @@ impl SunriseCoreSession {
             wanted_installs: Mutex::new(BTreeMap::new()),
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
+            http_rt,
             proxy: Mutex::new(proxy),
             ephemeral_ca,
             stylesheet_watcher: Mutex::new(None),
@@ -800,6 +809,10 @@ impl SunriseCoreSession {
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
         self.tokio_rt.handle().clone()
+    }
+
+    pub fn http_tokio_handle(&self) -> tokio::runtime::Handle {
+        self.http_rt.handle().clone()
     }
 
     pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {

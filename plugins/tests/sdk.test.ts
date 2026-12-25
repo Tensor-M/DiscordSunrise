@@ -768,7 +768,7 @@ describe("@sunrise/sdk", () => {
     host.cleanup();
   });
 
-  test("covers host rest.onResponse, rest HTTP verbs, gui.removeRule/removeChatbarButton, keybinds.unregisterAll, and misc host clients", () => {
+  test("covers host rest.onResponse, rest HTTP verbs, gui.removeRule/removeChatbarButton, keybinds.unregisterAll, and misc host clients", async () => {
     const host = createMockHost("host-coverage");
     const ctx = createSunriseClient("host-coverage");
 
@@ -791,11 +791,11 @@ describe("@sunrise/sdk", () => {
 
     // rest.send + convenience verbs (get, post, put, patch, delete)
     host.state.restResponder = (req) => ({ status: 200, headers: {}, body: JSON.stringify({ m: req.method, p: req.path }) });
-    expect(ctx.rest.get("/items", { "X-Test": "1" }).status).toBe(200);
-    expect(ctx.rest.post("/items", { a: 1 }).status).toBe(200);
-    expect(ctx.rest.put("/items/1", "raw-body").status).toBe(200);
-    expect(ctx.rest.patch("/items/1", { b: 2 }).status).toBe(200);
-    expect(ctx.rest.delete("/items/1").status).toBe(200);
+    expect((await ctx.rest.get("/items", { "X-Test": "1" })).status).toBe(200);
+    expect((await ctx.rest.post("/items", { a: 1 })).status).toBe(200);
+    expect((await ctx.rest.put("/items/1", "raw-body")).status).toBe(200);
+    expect((await ctx.rest.patch("/items/1", { b: 2 })).status).toBe(200);
+    expect((await ctx.rest.delete("/items/1")).status).toBe(200);
     expect(host.state.sentRest.map((r) => r.method)).toEqual(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
     // gui.removeRule & gui.removeChatbarButton

@@ -1205,8 +1205,10 @@ export default definePlugin({
             if (req.path.indexOf("/typing") !== -1) return false;
             return null;
         });
-        const restResp = JSON.parse(ctx.rest.send("GET", "/users/@me", "{}", null));
-        ctx.storage.set("lastRest", JSON.stringify(restResp));
+        ctx.rest.send("GET", "/users/@me", "{}", null).then(function(raw) {
+            const restResp = JSON.parse(raw);
+            ctx.storage.set("lastRest", JSON.stringify(restResp));
+        });
         ctx.gateway.replay("MESSAGE_UPDATE", "{\"id\":\"9001\"}");
     }
 });
@@ -1240,6 +1242,7 @@ export default definePlugin({
             "latency.js",
         )
         .expect("load esm plugin");
+    runtime.js_host().answer_promises("latency-js");
 
     assert!(!runtime.wasm_host().is_initialized());
     assert_eq!(bridge.kv.lock().get(&("latency-js".to_owned(), "seen".to_owned())).map(String::as_str), Some("true"));

@@ -13,12 +13,12 @@ use sunrise_abi::ui::{
     TabItemSpec, TemplateChildSpec,
 };
 use sunrise_abi::{
-    ColorValue, CommandDef, CommandInvocation, CommandResult, Edges, EndpointRuleAction,
-    EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
-    NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef, PluginSvgQuotaTracker,
-    RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, StyleProps,
-    TemplateDef, UiEvent, UiNode, UiOp, WidgetType, normalize_and_validate_plugin_svg_path,
-    validate_plugin_svg_bytes,
+    BridgeError, ColorValue, CommandDef, CommandInvocation, CommandResult, Edges,
+    EndpointRuleAction, EndpointRuleSpec, FlexDir, HostBridge, HttpMethod, IntrinsicSize,
+    KeybindDef, LayerOrder, NoticeLevel, NoticeRequest, PluginPermission, PluginSettingDef,
+    PluginSvgQuotaTracker, RestRequest, ScrollPolicy, SettingOptionType, SettingSelectChoice,
+    SlotCommitBatch, StyleProps, TemplateDef, UiEvent, UiNode, UiOp, WidgetType,
+    normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap, UpdateDeadline};
@@ -837,7 +837,19 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .check_rest_request(&abi_req)
             .map_err(|e| e.to_string())?;
         let resp = self
-            .wait_for(|state| state.bridge.dispatch_rest(&state.plugin_id, checked))
+            .wait_for(|state| {
+                let (done, answer) = std::sync::mpsc::channel();
+                state.bridge.dispatch_rest_async(
+                    &state.plugin_id,
+                    checked,
+                    Box::new(move |reply| drop(done.send(reply))),
+                );
+                answer.recv_timeout(state.wait_left).unwrap_or_else(|_| {
+                    Err(BridgeError::Internal(
+                        "there was no answer in time".to_owned(),
+                    ))
+                })
+            })
             .map_err(|e| e.to_string())?
             .scrubbed();
         Ok(sunrise::plugin::types::RestResponse {

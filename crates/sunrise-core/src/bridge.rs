@@ -20,7 +20,7 @@ use sunrise_abi::{
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
     ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
-    ReadStateRecord, RelationshipRecord, RestDispatcher, RestRequest, RestResponse,
+    ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
@@ -29,6 +29,7 @@ use sunrise_abi::{
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
     RestTransport, ShadowStore, SunriseStorageBundle, TelemetryBlocker, TokenBlindRestClient,
+    TransportDone,
 };
 use sunrise_gpui::GpuiSubsystem;
 use sunrise_gpui::assets::{register_plugin_svg_asset, unregister_plugin_assets};
@@ -80,6 +81,15 @@ impl RestTransport for OfflineRestTransport {
             request.method.as_str(),
             request.path
         )))
+    }
+
+    fn send_async(
+        self: Arc<Self>,
+        request: RestRequest,
+        host_headers: BTreeMap<String, String>,
+        done: TransportDone,
+    ) {
+        done(self.send(&request, &host_headers));
     }
 }
 
@@ -1105,6 +1115,10 @@ impl RestDispatcher for SunriseHostBridge {
         request: RestRequest,
     ) -> Result<RestResponse, BridgeError> {
         self.rest_client.dispatch_rest(plugin_id, request)
+    }
+
+    fn dispatch_rest_async(&self, plugin_id: &str, request: RestRequest, done: RestDone) {
+        self.rest_client.dispatch_rest_async(plugin_id, request, done);
     }
 }
 
