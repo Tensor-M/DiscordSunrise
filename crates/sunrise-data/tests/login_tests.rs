@@ -411,3 +411,107 @@ fn a_cached_row_with_another_layout_is_refused_without_repeating_it() {
         store.ingest_cached_channel(incomplete).unwrap();
     }
 }
+
+#[test]
+fn partial_ready_hydrates_200_cached_guilds_and_dms_linearly() {
+    const GUILD_COUNT: u64 = 200;
+    const CHANNELS_PER_GUILD: u64 = 50;
+    const DM_COUNT: u64 = 200;
+
+    let store = ShadowStore::new();
+    let mut ready_guilds = Vec::with_capacity(GUILD_COUNT as usize);
+
+    for g in 0..GUILD_COUNT {
+        let guild_id = 1_000_000 + g;
+        let server_row = json!({
+            "member_count": 10,
+            "properties": {
+                "name": format!("Guild {g}"),
+                "icon": null,
+                "owner_id": "100",
+                "features": []
+            },
+            "roles": []
+        });
+        store
+            .ingest_cached_server(&guild_id.to_string(), &server_row.to_string())
+            .unwrap();
+
+        for c in 0..CHANNELS_PER_GUILD {
+            let channel_id = 10_000_000 + g * CHANNELS_PER_GUILD + c;
+            let channel_row = json!({
+                "id": channel_id.to_string(),
+                "guild_id": guild_id.to_string(),
+                "type": 0,
+                "name": format!("ch-{g}-{c}")
+            });
+            store
+                .ingest_cached_channel(&channel_row.to_string())
+                .unwrap();
+        }
+
+        ready_guilds.push(json!({
+            "id": guild_id.to_string(),
+            "data_mode": "partial",
+            "member_count": 10,
+            "partial_updates": {}
+        }));
+    }
+
+    for d in 0..DM_COUNT {
+        let dm_id = 20_000_000 + d;
+        let recipient_id = 30_000_000 + d;
+        let dm_row = json!({
+            "id": dm_id.to_string(),
+            "type": 1,
+            "recipient_ids": [recipient_id.to_string()]
+        });
+        store.ingest_cached_channel(&dm_row.to_string()).unwrap();
+    }
+
+    let ready_payload = json!({
+        "v": 9,
+        "session_id": "bench-session",
+        "user": { "id": "100", "username": "me", "discriminator": "0" },
+        "guilds": ready_guilds,
+        "merged_members": [],
+        "relationships": []
+    })
+    .to_string();
+
+    let start = std::time::Instant::now();
+    store.ingest_event("READY", &ready_payload).unwrap();
+    let elapsed = start.elapsed();
+    eprintln!(
+        "handle_ready (200 guilds x 50 channels + 200 DMs) elapsed: {:?}",
+        elapsed
+    );
+
+    assert_eq!(store.hydration_level(), HydrationLevel::Full);
+    assert_eq!(store.get_guild(1_000_000).unwrap().name, "Guild 0");
+    assert_eq!(store.get_guild(1_000_199).unwrap().name, "Guild 199");
+    assert_eq!(
+        store.get_channel(10_000_000).unwrap().name.as_deref(),
+        Some("ch-0-0")
+    );
+    assert_eq!(
+        store
+            .get_channel(10_000_000 + GUILD_COUNT * CHANNELS_PER_GUILD - 1)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("ch-199-49")
+    );
+    assert_eq!(
+        store.get_channel(20_000_000).unwrap().recipient_ids,
+        vec![30_000_000]
+    );
+    assert_eq!(
+        store.get_channel(20_000_199).unwrap().recipient_ids,
+        vec![30_000_199]
+    );
+    assert_eq!(
+        store.stats().channels as u64,
+        GUILD_COUNT * CHANNELS_PER_GUILD + DM_COUNT
+    );
+}
