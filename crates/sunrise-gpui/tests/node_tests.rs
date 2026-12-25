@@ -2,7 +2,6 @@ use parking_lot::{Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Instant;
 use sunrise_abi::*;
 use sunrise_gpui::avatar_dots::{
     AvatarCounts, avatar_counts, avatars_of_strangers, can_replace_dots,
@@ -13,9 +12,8 @@ use sunrise_gpui::avatar_dots::{
 };
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
-    ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
-    INTERACTIVITY_ELEMENT_ID_OFFSET, global_mutation_engine, install_div_request_layout_orig_ptr,
-    read_div_children, register_global_mutation_engine, sunrise_div_request_layout_detour,
+    ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule, global_mutation_engine,
+    install_div_request_layout_orig_ptr, register_global_mutation_engine,
 };
 use sunrise_gpui::interaction::register_owned_ui_event_sink;
 use sunrise_gpui::node_tree::{
@@ -29,6 +27,9 @@ use sunrise_gpui::seams::{
 use sunrise_gpui::splicer::{
     PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps,
     SimulatedPhoenixHostOps, VNodeMaterializer, register_global_materializer,
+};
+use sunrise_gpui::test_support::{
+    DrawableDivLayoutBuilder, PhoenixElementId, mock_div_request_layout_noop,
 };
 
 const WORDS: usize = 34;
@@ -273,8 +274,6 @@ unsafe extern "C" fn mock_render_plain(
     out
 }
 
-unsafe extern "C" fn mock_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
-
 struct Discord {
     host: Arc<SimulatedPhoenixHostOps>,
     engine: Arc<GuiMutationEngine>,
@@ -320,7 +319,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
         install_nodes_from_locators(BASE, &locators, |va| functions[va - BASE - 1].1);
         install_node_render_orig_ptr(mock_render as *mut c_void);
         install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
-        install_div_request_layout_orig_ptr(mock_layout as *mut c_void);
+        install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
 
         let host = Arc::new(SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET));
         let patcher = StyleRefinementPatcher::canonical();
@@ -389,37 +388,13 @@ fn lay_out(discord: &Discord, name: &str) -> usize {
 }
 
 fn lay_out_as(discord: &Discord, name: &str, number: Option<u64>) -> usize {
-    let host = discord.host.as_ref();
-    let mut div = [0; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div);
-    unsafe {
-        let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
-        let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        match number {
-            Some(number) => {
-                id.write(5);
-                word(id, 8).write(number);
-                write_text(id.add(16), name);
-            }
-            None => {
-                id.write(2);
-                write_text(id.add(8), name);
-            }
-        }
-    }
-    let mut drawable = [0u64; 0x22];
-    let null = std::ptr::null_mut();
-    unsafe {
-        let start = drawable.as_mut_ptr() as *mut u8;
-        std::ptr::copy_nonoverlapping(div.as_ptr(), start.add(0x88), PHOENIX_DIV_SIZE);
-        sunrise_div_request_layout_detour(start, null, null);
-        sunrise_div_request_layout_detour(start, null, null);
-        std::ptr::copy_nonoverlapping(start.add(0x88), div.as_mut_ptr(), PHOENIX_DIV_SIZE);
-    }
-    let children = read_div_children(host, &div).len();
-    let element = host.gpui_div_into_any(&mut div);
-    host.release_any_element(element);
-    children
+    let element_id = match number {
+        Some(number) => PhoenixElementId::Numbered(name, number),
+        None => PhoenixElementId::Named(name),
+    };
+    DrawableDivLayoutBuilder::new(discord.host.as_ref(), element_id)
+        .passes(2)
+        .run_layout()
 }
 
 fn host_of(row: &str) -> String {
@@ -1472,87 +1447,4 @@ fn an_avatar_made_of_nodes_gets_its_drawing_as_a_node() {
     assert_eq!(lay_out(discord, &shown[2]), 1);
     let widths: Vec<_> = discord.host.recorded_svgs().iter().map(|(_, width, _)| *width).collect();
     assert_eq!(widths, [LengthValue::Px(12.0)], "it fits an avatar of 32 pixels");
-}
-
-#[test]
-#[ignore = "prints what the hook costs"]
-fn cost() {
-    let (_guard, discord) = discord();
-    const ROUNDS: u32 = 200_000;
-    let time = |what: &str, run: &mut dyn FnMut()| {
-        let started = Instant::now();
-        for _ in 0..ROUNDS {
-            run();
-        }
-        println!("{what}: {:?}", started.elapsed() / ROUNDS);
-    };
-    let nodes = [
-        ("no name", node(Named { children: 1, ..Default::default() })),
-        ("other name", node(Named { key: Some("control"), children: 1, ..Default::default() })),
-        ("member row", node(Named { group: Some("member-row-100000000000000001"), children: 1, ..Default::default() })),
-    ];
-    let render = |node: *mut u64| {
-        let mut out = PhoenixAnyElement::empty();
-        let null = std::ptr::null_mut();
-        unsafe extern "C" fn nothing(
-            out: *mut PhoenixAnyElement, _: *mut u8, _: *mut c_void, _: *mut c_void,
-            _: *mut c_void, _: *mut c_void, _: *mut c_void,
-        ) -> *mut PhoenixAnyElement {
-            out
-        }
-        install_node_render_plain_orig_ptr(nothing as *mut c_void);
-        unsafe { sunrise_node_render_plain_detour(&mut out, inner(node), null, null, null, null, null) };
-    };
-    for (what, node) in nodes {
-        time(&format!("off, {what}"), &mut || render(node));
-    }
-    decorate("member-row-");
-    discord.engine.register_rule(rule("add", "#account-row", append("A")));
-    render(nodes[2].1);
-    answer(100_000_000_000_000_001, Some("online"));
-    for (what, node) in nodes {
-        time(&format!("on, {what}"), &mut || render(node));
-    }
-    let name = shown(inner(nodes[2].1)).pop().unwrap();
-    global_decorations().remove(PLUGIN, 7);
-    global_decorations().flush();
-    next_frame(discord);
-    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
-    known("member-row-", 100_000_000_000_000_001);
-    let plain = |count| -> Vec<*mut u64> { (0..count).map(|_| node(Named::default())).collect() };
-    let avatar = with_children(node(Named::default()), &plain(3));
-    let names = line(&[person(), node(Named::default())]);
-    let column = with_children(node(Named::default()), &[names, line(&plain(2))]);
-    let row = with_children(
-        node(Named { group: Some("member-row-100000000000000001"), ..Default::default() }),
-        &[avatar, column],
-    );
-    time("on, member row, beside the name", &mut || render(row));
-    assert_eq!(host_in(names), Some(1));
-    let time_layout = |what: &str, name: &str| {
-        let started = Instant::now();
-        for _ in 0..20_000 {
-            lay_out(discord, name);
-        }
-        println!("{what}: {:?}", started.elapsed() / 20_000);
-    };
-    time_layout("laying out an element without anything", "control");
-    time_layout("laying out one with a text", &name);
-    let icon = |id| UiNode {
-        id,
-        widget_type: WidgetType::Icon("sunrise/test/phone.svg".to_owned()),
-        tooltip: Some("Phone".to_owned()),
-        ..Default::default()
-    };
-    let row = UiNode { id: 4, children: vec![1, 2, 3], ..Default::default() };
-    let icons = Decoration {
-        id: 100_000_000_000_000_001,
-        root: Some(4),
-        nodes: vec![icon(1), icon(2), icon(3), row],
-        style: None,
-    };
-    global_decorations().set_drawn(PLUGIN, 7, vec![icons]);
-    global_decorations().flush();
-    time_layout("laying out one with three icons", &name);
-    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
 }

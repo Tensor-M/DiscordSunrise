@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 sunrise-abi.workspace = true
 sunrise-css.workspace = true
@@ -27,3 +31,14 @@ tracing.workspace = true
 webview2-com.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[dev-dependencies]
+sunrise-gpui = { path = ".", features = ["test-support"] }
+
+[[bench]]
+name = "overlay_renderer_bench"
+harness = false
+
+[[bench]]
+name = "node_hook_cost_bench"
+harness = false

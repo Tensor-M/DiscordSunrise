@@ -35,6 +35,8 @@ pub mod slots;
 mod smooth_scroll;
 pub mod splicer;
 pub mod theme_tokens;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod title_bar;
 pub mod title_bar_buttons;
 pub mod toast;

@@ -933,18 +933,11 @@ mod tests {
     }
 
     fn install_fakes() {
-        unsafe extern "C" fn nothing(_app: *mut c_void) {}
-        unsafe extern "C" fn drop_borrow(_guard: *const crate::redraw::AppRefMut) {}
-        unsafe extern "C" fn accounts(_app: *mut c_void) -> usize {
-            0
-        }
-        unsafe extern "C" fn first_account(_accounts: usize) -> usize {
-            0
-        }
+        use crate::test_support::{
+            mock_accounts_null, mock_app_update_bindings, mock_first_account_null,
+            mock_generation_zero,
+        };
         unsafe extern "C" fn account_by_id(_accounts: usize, _id: u64) -> usize {
-            0
-        }
-        unsafe extern "C" fn generation(_client: usize) -> u64 {
             0
         }
         unsafe extern "C" fn apply(_client: *const usize, _user_id: u64) {}
@@ -966,15 +959,11 @@ mod tests {
         unsafe extern "C" fn take_sliders(_: *mut [usize; 3], _: *mut c_void, _: usize) {}
         unsafe extern "C" fn drop_sliders(_: *mut [usize; 3]) {}
         *BINDINGS.lock() = Some(Bindings {
-            app: AppUpdateBindings {
-                pending_updates_off: 0,
-                finish_update: nothing,
-                drop_borrow,
-            },
-            accounts,
-            first_account,
+            app: mock_app_update_bindings(),
+            accounts: mock_accounts_null,
+            first_account: mock_first_account_null,
             account_by_id,
-            account_generation: generation,
+            account_generation: mock_generation_zero,
             client_off: 0,
             id_off: 0,
             apply_person: apply,
