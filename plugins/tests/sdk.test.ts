@@ -11,7 +11,10 @@ import {
   expr,
   flattenTree,
   h,
+  normalizeEdges,
   parseColor,
+  replaceTreeOp,
+  resetHandlerIds,
   snowflakeDeltaMs,
   snowflakeTimestampMs,
   ui,
@@ -630,5 +633,294 @@ describe("@sunrise/sdk", () => {
     expect([...hostB.state.guiRules.keys()]).toEqual(["gui-facade-b:append:1"]);
     offB();
     hostB.cleanup();
+  });
+
+  test("executes all five definePlugin dispatch wrappers with implicit and explicit ctx", () => {
+    const host = createMockHost("dispatch-plugin");
+    const calls: string[] = [];
+
+    const plugin = definePlugin({
+      id: "dispatch-plugin",
+      name: "DispatchPlugin",
+      description: "Exercises all definePlugin dispatch wrappers",
+      onGatewayEvent(event, ctx) {
+        calls.push(`gw:${event.name}:${ctx.pluginId}`);
+        return "Drop";
+      },
+      onRestRequest(req, ctx) {
+        calls.push(`req:${req.method}:${req.path}:${ctx.pluginId}`);
+        return { ...req, path: "/mutated" };
+      },
+      onRestResponse(req, resp, ctx) {
+        calls.push(`resp:${req.path}:${resp.status}:${ctx.pluginId}`);
+        return { ...resp, status: 201 };
+      },
+      onUiEvent(handlerId, event, ctx) {
+        calls.push(`ui:${handlerId}:${typeof event === "string" ? event : "obj"}:${ctx.pluginId}`);
+      },
+      onCommand(inv, ctx) {
+        calls.push(`cmd:${inv.command_name}:${ctx.pluginId}`);
+        return { ok: true, reply_text: "handled", send_content: null };
+      },
+    });
+
+    const gwOutcome = plugin.onGatewayEvent?.({
+      name: "MESSAGE_CREATE",
+      domain_id: 1,
+      payload_json: "{}",
+      seq: 1,
+      synthetic: false,
+    });
+    expect(gwOutcome).toBe("Drop");
+
+    const req = { method: "POST" as const, path: "/orig", headers: {}, body: null };
+    const reqOutcome = plugin.onRestRequest?.(req);
+    expect(reqOutcome).toEqual({ ...req, path: "/mutated" });
+
+    const resp = { status: 200, headers: {}, body: "{}" };
+    const respOutcome = plugin.onRestResponse?.(req, resp);
+    expect(respOutcome).toEqual({ ...resp, status: 201 });
+
+    plugin.onUiEvent?.(42, "Click");
+
+    const explicitCtx = createSunriseClient("explicit-ctx");
+    const cmdOutcome = plugin.onCommand?.(
+      { command_name: "ping", channel_id: "1", guild_id: "2", args_json: "{}" },
+      explicitCtx,
+    );
+    expect(cmdOutcome).toEqual({ ok: true, reply_text: "handled", send_content: null });
+
+    expect(calls).toEqual([
+      "gw:MESSAGE_CREATE:dispatch-plugin",
+      "req:POST:/orig:dispatch-plugin",
+      "resp:/orig:200:dispatch-plugin",
+      "ui:42:Click:dispatch-plugin",
+      "cmd:ping:explicit-ctx",
+    ]);
+    host.cleanup();
+  });
+
+  test("covers host rest.onResponse, rest HTTP verbs, gui.removeRule/removeChatbarButton, keybinds.unregisterAll, and misc host clients", () => {
+    const host = createMockHost("host-coverage");
+    const ctx = createSunriseClient("host-coverage");
+
+    // rest.onResponse: modify response, passthrough null, and disable on dispose
+    const offResp = ctx.rest.onResponse((req, resp) => {
+      if (req.path === "/rewrite") return { ...resp, status: 202, body: '{"ok":true}' };
+      return null;
+    });
+    const reqRewrite = { method: "GET" as const, path: "/rewrite", headers: {}, body: null };
+    const reqPass = { method: "GET" as const, path: "/pass", headers: {}, body: null };
+    const origResp = { status: 200, headers: {}, body: "{}" };
+    expect(host.emitRestResponse(reqRewrite, origResp)).toEqual({
+      status: 202,
+      headers: {},
+      body: '{"ok":true}',
+    });
+    expect(host.emitRestResponse(reqPass, origResp)).toEqual(origResp);
+    offResp();
+    expect(host.emitRestResponse(reqRewrite, origResp)).toEqual(origResp);
+
+    // rest.send + convenience verbs (get, post, put, patch, delete)
+    host.state.restResponder = (req) => ({ status: 200, headers: {}, body: JSON.stringify({ m: req.method, p: req.path }) });
+    expect(ctx.rest.get("/items", { "X-Test": "1" }).status).toBe(200);
+    expect(ctx.rest.post("/items", { a: 1 }).status).toBe(200);
+    expect(ctx.rest.put("/items/1", "raw-body").status).toBe(200);
+    expect(ctx.rest.patch("/items/1", { b: 2 }).status).toBe(200);
+    expect(ctx.rest.delete("/items/1").status).toBe(200);
+    expect(host.state.sentRest.map((r) => r.method)).toEqual(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
+    // gui.removeRule & gui.removeChatbarButton
+    ctx.gui.append("#target", ui.text("hi"), "explicit-rule");
+    expect(host.state.guiRules.has("explicit-rule")).toBe(true);
+    ctx.gui.removeRule("explicit-rule");
+    expect(host.state.guiRules.has("explicit-rule")).toBe(false);
+
+    ctx.gui.addChatbarButton({ id: "explicit-btn", tooltip: "Btn" });
+    expect(host.state.chatbarButtons.has("explicit-btn")).toBe(true);
+    ctx.gui.removeChatbarButton("explicit-btn");
+    expect(host.state.chatbarButtons.has("explicit-btn")).toBe(false);
+
+    // keybinds.unregisterAll
+    ctx.keybinds.register({ action_id: "k1", label: "K1", shortcut: "ctrl-1" }, () => {});
+    ctx.keybinds.register({ action_id: "k2", label: "K2", shortcut: "ctrl-2" }, () => {});
+    expect(host.state.keybinds).toHaveLength(2);
+    ctx.keybinds.unregisterAll();
+    expect(host.state.keybinds).toHaveLength(0);
+
+    // meta, secrets, rpc, slots.mountTemplate/status, store.stats
+    ctx.meta.set("100", "score", 99);
+    expect(ctx.meta.get<number>("100", "score")).toBe(99);
+    expect(ctx.meta.snapshot("100")).toEqual({ score: 99 });
+    ctx.meta.remove("100", "score");
+    expect(ctx.meta.get("100", "score")).toBeNull();
+    ctx.meta.set("100", "flag", true);
+    ctx.meta.clear();
+    expect(ctx.meta.snapshot("100")).toEqual({});
+
+    ctx.secrets.set("tok", "secret-val");
+    expect(ctx.secrets.get("tok")).toBe("secret-val");
+    ctx.secrets.delete("tok");
+    expect(ctx.secrets.get("tok")).toBeNull();
+
+    ctx.rpc.setActivity({ name: "Coding" });
+    expect(host.state.rpcActivity).toEqual({ name: "Coding" });
+    ctx.rpc.clearActivity();
+    expect(host.state.rpcActivity).toBeNull();
+
+    const unmountTpl = ctx.slots.mountTemplate("message.time", {
+      when: expr.bool(true),
+      badgeText: expr.str("ok"),
+      onClick: () => {},
+    });
+    expect(host.state.templates).toHaveLength(1);
+    expect(ctx.slots.status("message.time")).toBe("ActiveNative");
+    unmountTpl();
+
+    expect(ctx.store.stats()?.users).toBe(0);
+    host.cleanup();
+  });
+
+  test("forwards all guiFacade methods on ui.gui to the active host", () => {
+    const host = createMockHost("facade-coverage");
+
+    const dec = ui.gui.decorate("msg-", () => ui.text("tag"));
+    expect(host.decorate.prefixes).toContain("msg-");
+    dec.stop();
+
+    expect(ui.gui.canReplaceStatusDots()).toBe(true);
+    const statusDots = ui.gui.replaceStatusDots(() => ui.text("dot"));
+    statusDots.stop();
+
+    const stopMenu = ui.gui.showMenuTranslate(() => {});
+    expect(host.decorate.isMenuTranslateShown).toBe(true);
+    stopMenu();
+
+    ui.gui.prepend("#a", ui.text("p"), "f-pre");
+    ui.gui.insertBefore("#a", "child", ui.text("i"), "f-ins");
+    ui.gui.replaceChildren("#a", ui.text("r"), "f-rep");
+    ui.gui.removeChildren("#a", "f-rem");
+    expect(host.state.guiRules.size).toBe(4);
+    ui.gui.removeRule("f-pre");
+    expect(host.state.guiRules.has("f-pre")).toBe(false);
+
+    ui.gui.addChatbarButton({ id: "f-cb1", tooltip: "CB1" });
+    ui.gui.removeChatbarButton("f-cb1");
+    expect(host.state.chatbarButtons.has("f-cb1")).toBe(false);
+
+    ui.gui.mountChatbarButton({ id: "f-cb2", icon: 1, tooltip: "CB2" });
+    ui.gui.unmountChatbarButton("f-cb2");
+    expect(host.state.chatbarButtons.has("f-cb2")).toBe(false);
+
+    ui.gui.mountTitleBarButton({ id: "f-tb1", icon: 1, tooltip: "TB1" });
+    ui.gui.unmountTitleBarButton("f-tb1");
+    expect(host.titleBar.buttons.has("f-tb1")).toBe(false);
+
+    ui.gui.addContextMenuItem({ id: "f-ctx", label: "Inspect", danger: true, onClick: () => {} });
+    expect(host.state.contextMenuItems).toHaveLength(1);
+
+    ui.gui.registerSettingsSection({ id: "f-sec", title: "Sec", description: "Desc", tree: ui.text("body") });
+    expect(host.state.settingsSections).toHaveLength(1);
+
+    ui.gui.openModal({ id: "f-mod", title: "M", body: ui.text("hi") });
+    expect(host.state.modals.has("f-mod")).toBe(true);
+    ui.gui.closeModal("f-mod");
+    expect(host.state.modals.size).toBe(0);
+
+    ui.gui.clearAll();
+    expect(host.state.guiRules.size).toBe(0);
+    expect(host.state.contextMenuItems).toHaveLength(0);
+    expect(host.state.settingsSections).toHaveLength(0);
+    host.cleanup();
+  });
+
+  test("covers all expr builders in sdk/expr.ts", () => {
+    expect(expr.null()).toEqual({ Const: "Null" });
+    expect(expr.const(null)).toEqual({ Const: "Null" });
+    expect(expr.const(true)).toEqual({ Const: { Bool: true } });
+    expect(expr.const(42)).toEqual({ Const: { Int: 42 } });
+    expect(expr.const(3.5)).toEqual({ Const: { Float: 3.5 } });
+    expect(expr.const("abc")).toEqual({ Const: { Str: "abc" } });
+    expect(expr.const({ Int: 7 })).toEqual({ Const: { Int: 7 } });
+    expect(expr.bool(false)).toEqual({ Const: { Bool: false } });
+    expect(expr.int(9.9)).toEqual({ Const: { Int: 9 } });
+    expect(expr.float(1.25)).toEqual({ Const: { Float: 1.25 } });
+    expect(expr.str("hello")).toEqual({ Const: { Str: "hello" } });
+    expect(expr.store("author_id")).toEqual({ StoreField: "author_id" });
+    expect(expr.eq(expr.meta("x"), 1)).toEqual({ Eq: [{ Meta: "x" }, { Const: { Int: 1 } }] });
+    expect(expr.gt(expr.meta("x"), 0)).toEqual({ Gt: [{ Meta: "x" }, { Const: { Int: 0 } }] });
+    expect(expr.lt(expr.meta("x"), 10)).toEqual({ Lt: [{ Meta: "x" }, { Const: { Int: 10 } }] });
+    expect(expr.and()).toEqual({ Const: { Bool: true } });
+    expect(expr.and(expr.bool(true), expr.bool(false))).toEqual({
+      And: [{ Const: { Bool: true } }, { Const: { Bool: false } }],
+    });
+    expect(expr.or()).toEqual({ Const: { Bool: false } });
+    expect(expr.or(expr.bool(true), expr.bool(false))).toEqual({
+      Or: [{ Const: { Bool: true } }, { Const: { Bool: false } }],
+    });
+    expect(expr.not(expr.bool(true))).toEqual({ Not: { Const: { Bool: true } } });
+    expect(expr.add(expr.int(1), 2)).toEqual({ Add: [{ Const: { Int: 1 } }, { Const: { Int: 2 } }] });
+    expect(expr.sub(expr.int(5), 3)).toEqual({ Sub: [{ Const: { Int: 5 } }, { Const: { Int: 3 } }] });
+    expect(expr.concat("v", 1, expr.meta("tag"))).toEqual({
+      Concat: [{ Const: { Str: "v" } }, { Const: { Int: 1 } }, { Meta: "tag" }],
+    });
+  });
+
+  test("covers ui helpers, h() tag branches, color/edge parsing, and tree utilities in sdk/ui.ts", () => {
+    resetHandlerIds(2 << 20);
+    expect(parseColor("#f0a")).toEqual({ Rgba: [255, 0, 170, 255] });
+    expect(parseColor("#11223344")).toEqual({ Rgba: [17, 34, 51, 68] });
+    expect(parseColor("rgb(1, 2, 3)")).toEqual({ Rgba: [1, 2, 3, 255] });
+    expect(parseColor({ Rgba: [4, 5, 6, 7] })).toEqual({ Rgba: [4, 5, 6, 7] });
+
+    expect(normalizeEdges(8)).toEqual({ top: 8, right: 8, bottom: 8, left: 8 });
+    expect(normalizeEdges([4, 12])).toEqual({ top: 4, right: 12, bottom: 4, left: 12 });
+    expect(normalizeEdges({ top: 1, right: 2, bottom: 3, left: 4 })).toEqual({
+      top: 1,
+      right: 2,
+      bottom: 3,
+      left: 4,
+    });
+
+    const Custom = (props: { label?: string }) => ui.text(props.label ?? "");
+    const tree = h(
+      "div",
+      null,
+      h(Custom, { label: "custom" }),
+      h("col", null, h("scrollView", null, "inline", 123)),
+      h("spacer", null),
+      h("hr", null),
+      h("span", null, ["a", "b"]),
+      h("icon", { name: "Star" }),
+      h("img", { url: "https://example.com/a.png", width: 16, height: 16 }),
+      h("button", { label: "Click" }),
+      h("switch", { checked: true }),
+      h("checkbox", { checked: true, label: "Chk" }),
+      h("radio", { selected: true, value: "r1" }),
+      h("progress", { value: 0.5, label: "Half" }),
+      h("spinner", { size: 12 }),
+      h("tabs", { tabs: [{ id: "t1", label: "T1", badge: 1 }], activeId: "t1" }),
+      h("markdown", null, "# H1"),
+      h("input", { value: "v", placeholder: "p", password: true }),
+      h("select", { selected: "a", options: [["a", "A"]] }),
+      h("slider", { value: 5, min: 0, max: 10, step: 1 }),
+      h("badge", null, "B"),
+      h("tooltip", { text: "Tip" }, ui.text("inner")),
+      h("code", { language: "ts" }, "const x = 1;"),
+      h("unknown-tag", null),
+      ui.box({}, ui.scrollView({}, ui.spacer(), ui.toggle(true))),
+      ui.input("val", "ph", { password: true }),
+      ui.select("x", [["x", "X"]]),
+      ui.slider(50, 0, 100, 5),
+      ui.tooltip("Hover", {}, ui.text("target")),
+      ui.codeBlock("ts", "export {};"),
+      ui.fragment(ui.text("f1"), ui.text("f2")),
+    );
+
+    const flat = flattenTree(tree);
+    expect(flat.root).toBe(1);
+    expect(flat.nodes.length).toBeGreaterThan(20);
+    expect(replaceTreeOp(flat)).toEqual({ ReplaceTree: { root: flat.root, nodes: flat.nodes } });
+    expect(flattenTree(null)).toEqual({ root: null, nodes: [], handlers: new Map() });
   });
 });

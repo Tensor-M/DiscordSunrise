@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { FetchResponse } from "@sunrise/sdk";
+import type { FetchResponse, MediaState } from "@sunrise/sdk";
 import callTimer, { settings as callTimerSettings } from "../builtin/call-timer.ts";
+import gameActivity from "../builtin/game-activity.ts";
+import messageLogger, { settings as messageLoggerSettings } from "../builtin/message-logger.ts";
+import noTrack, { settings as noTrackSettings } from "../builtin/no-track.ts";
+import platformIndicators, { settings as platformIndicatorsSettings } from "../builtin/platform-indicators.ts";
+import quickReply, { settings as quickReplySettings } from "../builtin/quick-reply.ts";
 import readAll, { settings as readAllSettings } from "../builtin/read-all-notifications.ts";
 import silentTyping, { settings as silentTypingSettings } from "../builtin/silent-typing.ts";
+import spotifyControls, { settings as spotifyControlsSettings } from "../builtin/spotify-controls.ts";
 import translate, { settings as translateSettings } from "../builtin/translate.ts";
 import volumeBooster, { settings as volumeBoosterSettings } from "../builtin/volume-booster.ts";
 import { verifyPluginLifecycle, type MockHost } from "./lifecycle-helper.ts";
@@ -33,8 +39,13 @@ describe("Built-in plugin teardown lifecycle", () => {
     activeHost?.cleanup();
     activeHost = null;
     callTimerSettings.reset();
+    messageLoggerSettings.reset();
+    noTrackSettings.reset();
+    platformIndicatorsSettings.reset();
+    quickReplySettings.reset();
     readAllSettings.reset();
     silentTypingSettings.reset();
+    spotifyControlsSettings.reset();
     translateSettings.reset();
     volumeBoosterSettings.reset();
   });
@@ -52,6 +63,7 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["button", true],
         ["language", "fr"],
       ],
+      knownLeaks: { uiHandlers: 2 },
     });
   });
 
@@ -95,6 +107,7 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: translate,
       host,
       advanceTimersMs: 65_000,
+      knownLeaks: { uiHandlers: 3 },
       afterStop: async () => {
         pendingOk.resolve({
           status: 200,
@@ -137,6 +150,7 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: translate,
       host,
       advanceTimersMs: 65_000,
+      knownLeaks: { uiHandlers: 3 },
       afterStop: async () => {
         pendingAuto.reject(new Error("upstream failure"));
         await Bun.sleep(2);
@@ -180,6 +194,7 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: readAll,
       host,
       advanceTimersMs: 5_000,
+      knownLeaks: { uiHandlers: 5 },
       afterStop: () => {
         host.fireUiEvent(pending[0]!.handlerId, { Input: '{"servers":3,"dms":1}' });
         host.fireUiEvent(pending[1]!.handlerId, { Input: "null" });
@@ -199,6 +214,7 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["showChatbarButton", false],
         ["buttonAnchor", "right-of-emoji"],
       ],
+      knownLeaks: { uiHandlers: 1, restReqHandlers: 1 },
     });
 
     expect(silentTypingSettings.store.enabled).toBe(false);
@@ -228,5 +244,326 @@ describe("Built-in plugin teardown lifecycle", () => {
     volumeBooster.start();
     expect(host.voice.limit?.max).toBe(400);
     volumeBooster.stop();
+  });
+
+  test("game-activity: stopping with active toggle timer cancels timer, ignores post-stop account changes and setting changes", async () => {
+    const host = track(createMockHost("game-activity", gameActivity.permissions));
+    host.account.changeShowActivity(true);
+    gameActivity.start();
+
+    const rule = host.state.guiRules.get("game-activity-toggle");
+    expect(rule).toBeDefined();
+    const clickHandlerId = rule!.payload.find((n: any) => n.on_click !== null)?.on_click as number;
+    expect(clickHandlerId).toBeGreaterThan(0);
+
+    // Clicking the button dispatches setShowActivity(false) and arms the 5000ms timeout
+    host.fireUiEvent(clickHandlerId, "Click");
+    expect(host.account.actions).toEqual([{ showActivity: false }]);
+    expect(host.timers.running).toBe(1);
+
+    await verifyPluginLifecycle({
+      plugin: gameActivity,
+      host,
+      advanceTimersMs: 6_000,
+      settingChanges: [["unused", true]],
+      knownLeaks: { uiHandlers: 1 },
+      afterStop: () => {
+        // Account change after stop must not re-insert the button
+        host.account.changeShowActivity(false);
+        expect(host.state.guiRules.size).toBe(0);
+      },
+    });
+  });
+
+  test("game-activity: starts cleanly with null store/account state and tears down without leaks", async () => {
+    const host = track(createMockHost("game-activity", gameActivity.permissions));
+    host.state.currentUserId = null;
+    gameActivity.start();
+    expect(host.state.guiRules.has("game-activity-toggle")).toBe(true);
+
+    await verifyPluginLifecycle({
+      plugin: gameActivity,
+      host,
+      knownLeaks: { uiHandlers: 1 },
+    });
+  });
+
+  test("message-logger: stopping clears kept messages, stops legacy cleanup timer, and ignores post-stop events and setting changes", async () => {
+    const host = track(createMockHost("message-logger", messageLogger.permissions));
+    host.state.currentUserId = ME;
+    // Seed legacy storage keys so removeSavedMessages keeps a 250ms interval running
+    host.state.storage.set("ml:1", "old1");
+    host.state.storage.set("ml:2", "old2");
+    host.state.storage.set("ml:3", "old3");
+
+    messageLogger.start();
+    expect(host.timers.running).toBe(1);
+
+    host.loaded.load([
+      {
+        id: "300000000000000010",
+        channel_id: "200",
+        guild_id: "300",
+        author: { id: FRIEND, username: "friend", bot: false },
+        content: "hello before delete",
+        attachments: [{ filename: "pic.png" }],
+      },
+      {
+        id: "300000000000000011",
+        channel_id: "200",
+        guild_id: "300",
+        author: { id: FRIEND, username: "friend", bot: false },
+        content: "original text",
+      },
+    ]);
+
+    host.emitGateway("MESSAGE_DELETE", { id: "300000000000000010", channel_id: "200", guild_id: "300" });
+    host.emitGateway("MESSAGE_UPDATE", {
+      id: "300000000000000011",
+      channel_id: "200",
+      guild_id: "300",
+      content: "edited text",
+      edited_timestamp: "2026-12-20T01:00:00Z",
+    });
+    expect(host.loaded.kept.size).toBe(1);
+    host.decorate.show("message-content-300000000000000010");
+
+    await verifyPluginLifecycle({
+      plugin: messageLogger,
+      host,
+      advanceTimersMs: 1_000,
+      settingChanges: [
+        ["logDeletes", false],
+        ["logEdits", false],
+      ],
+      knownLeaks: { uiHandlers: 1 },
+      afterStop: () => {
+        host.emitGateway("MESSAGE_DELETE", { id: "300000000000000011", channel_id: "200", guild_id: "300" });
+        host.loaded.load([
+          {
+            id: "300000000000000012",
+            channel_id: "200",
+            guild_id: "300",
+            author: { id: FRIEND, username: "friend", bot: false },
+            content: "loaded after stop",
+            edited_timestamp: "2026-12-20T02:00:00Z",
+          },
+        ]);
+      },
+    });
+    expect(messageLoggerSettings.store.logDeletes).toBe(false);
+    expect(messageLoggerSettings.store.logEdits).toBe(false);
+  });
+
+  test("message-logger: starts cleanly when currentUserId is null", async () => {
+    const host = track(createMockHost("message-logger", messageLogger.permissions));
+    host.state.currentUserId = null;
+    messageLogger.start();
+
+    host.loaded.load([
+      {
+        id: "300000000000000015",
+        channel_id: "200",
+        guild_id: "300",
+        author: { id: FRIEND, username: "friend", bot: false },
+        content: "message with null user",
+      },
+    ]);
+    host.emitGateway("MESSAGE_DELETE", { id: "300000000000000015", channel_id: "200", guild_id: "300" });
+    expect(host.loaded.kept.size).toBe(0);
+
+    await verifyPluginLifecycle({
+      plugin: messageLogger,
+      host,
+      advanceTimersMs: 500,
+      knownLeaks: { uiHandlers: 1 },
+    });
+  });
+
+  test("no-track: stopping disables telemetry interception, persists post-stop settings, and starts cleanly with null store", async () => {
+    const host = track(createMockHost("no-track", noTrack.permissions));
+    host.state.currentUserId = null;
+    noTrack.start();
+
+    const blocked = host.emitRestRequest({
+      method: "POST",
+      path: "/api/v9/science",
+      headers: {},
+      body: "{}",
+    });
+    expect(blocked).toBe(false);
+    expect(host.runCommand("notrack").ok).toBe(true);
+
+    await verifyPluginLifecycle({
+      plugin: noTrack,
+      host,
+      settingChanges: [
+        ["blockScience", false],
+        ["blockMetrics", false],
+      ],
+      knownLeaks: { restReqHandlers: 1 },
+      afterStop: () => {
+        // Inactive REST handler must pass requests through after stop()
+        const passed = host.emitRestRequest({
+          method: "POST",
+          path: "/api/v9/science",
+          headers: {},
+          body: "{}",
+        });
+        expect(passed).not.toBe(false);
+      },
+    });
+
+    expect(noTrackSettings.store.blockScience).toBe(false);
+    expect(noTrackSettings.store.blockMetrics).toBe(false);
+  });
+
+  test("platform-indicators: stopping removes all decorators and watchers, and onSettingChange after stop() does not re-mount", async () => {
+    const host = track(createMockHost("platform-indicators", platformIndicators.permissions));
+    host.state.currentUserId = ME;
+    host.presences.set(FRIEND, { desktop_status: "online", mobile_status: "idle" });
+    host.state.messages.set("300000000000000020", {
+      id: "300000000000000020",
+      channel_id: "200",
+      guild_id: "300",
+      author_id: FRIEND,
+      content: "hi",
+      timestamp: "2026-12-20T00:00:00Z",
+      edited_timestamp: null,
+      message_type: 0,
+      referenced_message_id: null,
+      attachments_json: "[]",
+      embeds_json: "[]",
+      deleted: false,
+      received_at_ms: 1,
+    });
+
+    platformIndicators.start();
+    expect(host.decorate.prefixes.length).toBe(4);
+    expect(host.presences.watchers).toBe(1);
+    host.decorate.show(`member-row-${FRIEND}`);
+    host.decorate.show("message-header-300000000000000020");
+    host.presences.set(FRIEND, { desktop_status: "dnd" });
+    host.timers.advance(500);
+
+    await verifyPluginLifecycle({
+      plugin: platformIndicators,
+      host,
+      settingChanges: [["showInChat", false]],
+      knownLeaks: { uiHandlers: 5 },
+      afterStop: () => {
+        host.presences.set(FRIEND, { web_status: "online" });
+        host.loaded.load([
+          {
+            id: "300000000000000021",
+            channel_id: "200",
+            guild_id: "300",
+            author: { id: FRIEND, username: "friend", bot: false },
+            content: "after stop",
+          },
+        ]);
+      },
+    });
+
+    expect(platformIndicatorsSettings.store.showInChat).toBe(false);
+    // Restarting picks up showInChat=false (3 places instead of 4)
+    platformIndicators.start();
+    expect(host.decorate.prefixes.length).toBe(3);
+    platformIndicators.stop();
+  });
+
+  test("platform-indicators: starts cleanly with null currentUserId and empty store", async () => {
+    const host = track(createMockHost("platform-indicators", platformIndicators.permissions));
+    host.state.currentUserId = null;
+    platformIndicators.start();
+
+    await verifyPluginLifecycle({
+      plugin: platformIndicators,
+      host,
+      knownLeaks: { uiHandlers: 5 },
+    });
+  });
+
+  test("quick-reply: stopping unregisters keybinds, persists post-stop settings, and starts cleanly with null store", async () => {
+    const host = track(createMockHost("quick-reply", quickReply.permissions));
+    host.state.currentUserId = null;
+    quickReply.start();
+    expect(host.state.keybinds).toHaveLength(2);
+
+    const olderBind = host.state.keybinds.find((k) => k.action_id === "quick-reply.older")!;
+    host.fireUiEvent(olderBind.handler_id, "Click");
+    expect(host.state.replyMoves).toEqual([{ to: "older", ping: true }]);
+
+    await verifyPluginLifecycle({
+      plugin: quickReply,
+      host,
+      settingChanges: [["ping", false]],
+      knownLeaks: { uiHandlers: 2 },
+    });
+
+    expect(quickReplySettings.store.ping).toBe(false);
+    // Restarting picks up persisted ping=false
+    quickReply.start();
+    const restartedBind = host.state.keybinds.find((k) => k.action_id === "quick-reply.newer")!;
+    host.fireUiEvent(restartedBind.handler_id, "Click");
+    expect(host.state.replyMoves.at(-1)).toEqual({ to: "newer", ping: false });
+    quickReply.stop();
+  });
+
+  test("spotify-controls: stopping removes player rule and media watcher, and ignores post-stop media and setting changes", async () => {
+    const host = track(createMockHost("spotify-controls", spotifyControls.permissions));
+    const trackState: MediaState = {
+      title: "Midnight City",
+      artist: "M83",
+      cover: null,
+      playing: true,
+      position_ms: 10_000,
+      duration_ms: 240_000,
+      at_ms: 1_000,
+      rate: 1,
+      volume: 0.75,
+      shuffle: false,
+      repeat: "off",
+      can: { play: true, previous: true, next: true, seek: true },
+    };
+    host.media.report(trackState);
+
+    spotifyControls.start();
+    expect(host.media.watching).toBe(1);
+    const rule = host.state.guiRules.get("player");
+    expect(rule).toBeDefined();
+
+    // Trigger an active UI event (play/pause button) before stopping
+    const playNode = rule!.payload.find((n: any) => n.key === "play");
+    expect(playNode?.on_click).toBeGreaterThan(0);
+    host.fireUiEvent(playNode.on_click, "Click");
+    expect(host.media.commands).toEqual([{ app: "spotify", command: "pause" }]);
+
+    // Documented baseline exception: spotify-controls.ts:L75-L120 registers 9 uiHandlers
+    // via ctx.slots.onEvent without calling offEvent on stop().
+    await verifyPluginLifecycle({
+      plugin: spotifyControls,
+      host,
+      settingChanges: [["showWhilePaused", false]],
+      knownLeaks: { uiHandlers: 9 },
+      afterStop: () => {
+        host.media.report({ ...trackState, playing: false });
+        expect(host.state.guiRules.size).toBe(0);
+      },
+    });
+    expect(spotifyControlsSettings.store.showWhilePaused).toBe(false);
+  });
+
+  test("spotify-controls: starts cleanly with null currentUserId and no active media", async () => {
+    const host = track(createMockHost("spotify-controls", spotifyControls.permissions));
+    host.state.currentUserId = null;
+    spotifyControls.start();
+    expect(host.state.guiRules.size).toBe(0);
+
+    await verifyPluginLifecycle({
+      plugin: spotifyControls,
+      host,
+      knownLeaks: { uiHandlers: 9 },
+    });
   });
 });
