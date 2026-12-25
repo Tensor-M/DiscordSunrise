@@ -73,7 +73,7 @@ use crate::scope_tree::{
     ScopeTree, TopDownEvalReport, on_seam3_frame_committed, set_seam3_active,
 };
 use crate::seams::{SeamCoordinator, StyleRefinementPatcher};
-use crate::slots::{BoundsTreeSnapshot, MapTemplateContext, SlotRegistry};
+use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
 use crate::underlay::UnderlayWallpaper;
 use crate::webview_studio::{StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir};
@@ -315,7 +315,7 @@ impl GpuiSubsystem {
         &self,
         hwnd: HWND,
         bounds_tree: &BoundsTreeSnapshot,
-        template_ctx_provider: &dyn Fn(&str, u64) -> MapTemplateContext,
+        template_ctx_provider: &TemplateContextProvider<'_>,
         on_drawer_cmd: &mut dyn FnMut(DrawerCommand),
     ) -> Result<bool, GpuiError> {
         let mut host = self.live_overlay.lock();
@@ -353,7 +353,7 @@ impl GpuiSubsystem {
         now_ms: u64,
         delta_ms: u32,
         bounds_tree: &BoundsTreeSnapshot,
-        template_ctx_provider: &dyn Fn(&str, u64) -> MapTemplateContext,
+        template_ctx_provider: &TemplateContextProvider<'_>,
     ) -> FrameStepOutput {
         let hotkeys = {
             let mut router = self.input_router.lock();

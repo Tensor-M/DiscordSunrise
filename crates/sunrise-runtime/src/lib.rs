@@ -37,9 +37,9 @@ pub use slot_evaluator::{
     UiArena, merge_style_props,
 };
 pub use template_eval::{
-    CompactMetaEntry, CompiledExpr, CompiledTemplate, EvalRef, FastMetaStore, FastTemplateEnv,
-    KeyInterner, LockedTemplateEnv, RenderedTemplate, StoreFieldId, TemplateScratch,
-    parse_color_value, parse_expr_value_json,
+    CompactMetaEntry, CompiledExpr, CompiledTemplate, EvalRef, FastMetaLookup, FastMetaStore,
+    FastTemplateEnv, KeyInterner, LockedTemplateEnv, RenderedTemplate, StoreFieldId,
+    TemplateScratch, parse_color_value, parse_expr_value_json,
 };
 pub use ts_strip::{is_ts_strip_enabled, is_typescript_filename, strip_typescript};
 pub use wasm_host::{
