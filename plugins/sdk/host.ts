@@ -203,6 +203,7 @@ export interface SlotsClient {
   unmount(slotId: SlotId, targetId?: Snowflake | number): void;
   status(slotId: SlotId): SlotStatus;
   onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
+  offEvent(handlerId: HandlerId): void;
 }
 
 export interface StylesClient {
@@ -561,6 +562,9 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
       resolveHost().slots.onEvent(handlerId, (eventJson) => {
         handler(parseJsonOrNull<UiEvent>(eventJson) ?? "Click");
       });
+    },
+    offEvent(handlerId) {
+      resolveHost().slots.offEvent?.(handlerId);
     },
   };
 

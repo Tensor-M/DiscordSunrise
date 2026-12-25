@@ -76,6 +76,7 @@ function syncEndpointAndButton(client: SunriseClient): void {
         active: enabled,
         tooltip: tooltipFor(enabled),
         onClick: () => {
+          if (!isRunning) return;
           const next = !settings.store.enabled;
           settings.set("enabled", next);
           syncEndpointAndButton(client);

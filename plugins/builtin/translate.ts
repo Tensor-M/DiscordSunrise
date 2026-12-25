@@ -464,6 +464,7 @@ export default definePlugin({
     };
 
     const pressMenu = (id: string, language: string | null) => {
+      if (!isRunning) return;
       if (language === null) press(id);
       else translateNow(id, language in LANGUAGES ? language : baseLanguage(language));
     };
@@ -519,7 +520,9 @@ export default definePlugin({
 
     const draw = (id: string): VNode | null => {
       const state = states.get(id);
-      const hide = link("Hide", () => show(id, { kind: "hidden" }));
+      const hide = link("Hide", () => {
+        if (isRunning) show(id, { kind: "hidden" });
+      });
       const box = (...children: VNode[]) => ui.column({ style: { gap: 2, padding: [4, 0] } }, ...children);
       switch (state?.kind) {
         case undefined:
@@ -533,7 +536,13 @@ export default definePlugin({
           return box(line(note(`This is already in ${languageName(state.from)}.`), hide));
         case "failed":
           return box(
-            line(note(`${state.why}.`, "text-feedback-critical"), link("Try again", () => translateNow(id, state.to)), hide),
+            line(
+              note(`${state.why}.`, "text-feedback-critical"),
+              link("Try again", () => {
+                if (isRunning) translateNow(id, state.to);
+              }),
+              hide,
+            ),
           );
         case "done": {
           const from = state.from ? ` from ${languageName(state.from)}` : "";
@@ -550,7 +559,9 @@ export default definePlugin({
       return ui.row(
         {
           tooltip: `Translate into ${languageName(settings.store.language)}`,
-          onClick: () => press(id),
+          onClick: () => {
+            if (isRunning) press(id);
+          },
           style: {
             width: 28,
             height: 28,
@@ -592,7 +603,11 @@ export default definePlugin({
       slowTimers.add(offSlow);
       try {
         const { text, from } = await translate(message.content, to);
+        if (!isRunning) return;
         if (!isLanguage(from, to)) return { ...message, content: text };
+      } catch (err) {
+        if (!isRunning) return;
+        throw err;
       } finally {
         slowTimers.delete(offSlow);
         offSlow();
@@ -621,6 +636,7 @@ export default definePlugin({
       activeIcon: ctx.gui.registerSvgIcon("translate-on", ON_ICON),
     };
     const pressButton = () => {
+      if (!isRunning) return;
       const wasWriting = isWriting();
       setWriting(!wasWriting);
       if (wasWriting) {
@@ -684,7 +700,7 @@ export default definePlugin({
       isReady = true;
       remember(ctx.messages.loaded().filter(({ id }) => !older.has(id)));
       setWriting(settings.store.button && isWriting());
-      if (settings.store.place === "menu") showOnMessages();
+      if ((settings.store.place === "menu") !== (offMenu !== null)) showOnMessages();
       settle();
       translations.refresh();
     });

@@ -68,13 +68,19 @@ function startPlayer(ctx: SunriseClient): Player {
   const icons = Object.fromEntries(
     Object.entries(ICONS).map(([name, svg]) => [name, ctx.gui.registerSvgIcon(name, svg)]),
   ) as Record<OwnIcon, string>;
+  let isActive = true;
   let song: MediaState | null = null;
   let volumeBeforeMute = 0.5;
   let remove: (() => void) | null = null;
+  const handlerIds: HandlerId[] = [];
 
   const handle = (run: (event: UiEvent) => void): HandlerId => {
     const id = allocateHandlerId();
-    ctx.slots.onEvent(id, run);
+    handlerIds.push(id);
+    ctx.slots.onEvent(id, (event) => {
+      if (!isActive) return;
+      run(event);
+    });
     return id;
   };
   const withNumber = (run: (value: number) => void) =>
@@ -98,6 +104,7 @@ function startPlayer(ctx: SunriseClient): Player {
   };
 
   const update = () => {
+    if (!isActive) return;
     if (song && (song.playing || settings.store.showWhilePaused)) {
       remove = ctx.gui.prepend(PLACE, drawPlayer(song, on, icons), "player");
     } else {
@@ -115,8 +122,12 @@ function startPlayer(ctx: SunriseClient): Player {
   return {
     update,
     stop() {
+      isActive = false;
       stopWatching();
       remove?.();
+      remove = null;
+      for (const id of handlerIds) ctx.slots.offEvent(id);
+      handlerIds.length = 0;
     },
   };
 }
