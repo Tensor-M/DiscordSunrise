@@ -30,7 +30,7 @@ use sunrise_abi::ui::{
     ModalSpec, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent,
+    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
     NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef, ReplyMove,
     RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch, Snowflake, StyleProps, TemplateDef, UiEvent,
@@ -1040,6 +1040,132 @@ impl JsHost {
         }
         if let Some(current) = mutated_event {
             Ok(GatewayInterceptOutcome::MutateJson(current.payload_json))
+        } else {
+            Ok(GatewayInterceptOutcome::Pass)
+        }
+    }
+
+    pub fn dispatch_gateway_event_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, PermissionBroker)> = {
+            let plugins = self.plugins.lock();
+            plugins
+                .iter()
+                .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
+                .filter_map(|(id, p)| {
+                    let listeners = p.host_state.list_gateway_listeners(event.name);
+                    let has_matching_hook = p.has_gateway_hook
+                        && (p.manifest.subscribed_events.is_empty()
+                            || p.manifest
+                                .subscribed_events
+                                .iter()
+                                .any(|e| e == "*" || e.eq_ignore_ascii_case(event.name)));
+                    if listeners.is_empty() && !has_matching_hook {
+                        return None;
+                    }
+                    Some((id.clone(), p.as_ref_handle(), listeners, p.broker.clone()))
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Ok(GatewayInterceptOutcome::Pass);
+        }
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut mutated_payload: Option<String> = None;
+        let mut cached_event_json: Option<String> = None;
+        for (plugin_id, handle, listeners, broker) in targets {
+            if !listeners.is_empty() {
+                for id in listeners {
+                    let id_str = id.to_string();
+                    let event_json = match cached_event_json.as_deref() {
+                        Some(json) => json,
+                        None => {
+                            let current = GatewayEventRef {
+                                payload_json: mutated_payload
+                                    .as_deref()
+                                    .unwrap_or(event.payload_json),
+                                ..event
+                            };
+                            cached_event_json.insert(serialize_dispatch_payload(&current)?)
+                        }
+                    };
+                    let outcome_opt =
+                        match handle.call_dispatcher("gateway_listener", &id_str, Some(event_json))
+                        {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.bridge.log_plugin(&plugin_id, "error", &msg);
+                                if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                                    p.last_error = Some(msg);
+                                }
+                                continue;
+                            }
+                        };
+                    if let Some(raw) = outcome_opt {
+                        match parse_gateway_outcome(&raw) {
+                            GatewayInterceptOutcome::Pass => {}
+                            GatewayInterceptOutcome::Drop => {
+                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                    return Ok(GatewayInterceptOutcome::Drop);
+                                }
+                            }
+                            GatewayInterceptOutcome::MutateJson(next_json) => {
+                                if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                    mutated_payload = Some(next_json);
+                                    cached_event_json = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let event_json = match cached_event_json.as_deref() {
+                    Some(json) => json,
+                    None => {
+                        let current = GatewayEventRef {
+                            payload_json: mutated_payload
+                                .as_deref()
+                                .unwrap_or(event.payload_json),
+                            ..event
+                        };
+                        cached_event_json.insert(serialize_dispatch_payload(&current)?)
+                    }
+                };
+                let outcome_opt = match handle.call_dispatcher("gateway_hook", event_json, None) {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.bridge.log_plugin(&plugin_id, "error", &msg);
+                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                            p.last_error = Some(msg);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(raw) = outcome_opt {
+                    match parse_gateway_outcome(&raw) {
+                        GatewayInterceptOutcome::Pass => {}
+                        GatewayInterceptOutcome::Drop => {
+                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                return Ok(GatewayInterceptOutcome::Drop);
+                            }
+                        }
+                        GatewayInterceptOutcome::MutateJson(next_json) => {
+                            if broker.has(PluginPermission::GATEWAY_MUTATE) {
+                                mutated_payload = Some(next_json);
+                                cached_event_json = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(payload_json) = mutated_payload {
+            Ok(GatewayInterceptOutcome::MutateJson(payload_json))
         } else {
             Ok(GatewayInterceptOutcome::Pass)
         }

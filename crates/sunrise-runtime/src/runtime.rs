@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
-    CommandDef, CommandResult, GatewayEvent, GatewayInterceptOutcome, HostBridge, OwnedUiEvent,
+    CommandDef, CommandResult, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, HostBridge,
+    OwnedUiEvent,
     PluginManifest, RestRequest, RestResponse, Snowflake, UiEvent,
 };
 
@@ -136,6 +137,13 @@ impl SunriseRuntime {
         event: &GatewayEvent,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
         self.js_host.dispatch_gateway_event(event)
+    }
+
+    pub fn dispatch_gateway_event_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+    ) -> Result<GatewayInterceptOutcome, RuntimeError> {
+        self.js_host.dispatch_gateway_event_ref(event)
     }
 
     pub fn dispatch_rest_request(

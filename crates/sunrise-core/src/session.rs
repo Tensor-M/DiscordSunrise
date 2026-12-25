@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayInterceptOutcome,
+    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayEventRef,
+    GatewayInterceptOutcome,
     HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
     ShadowStoreReader, StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
@@ -302,7 +303,7 @@ impl SunriseCoreSession {
         bridge.attach_runtime_meta(runtime.meta().clone());
 
         let rt_for_gw: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
-        bridge.gateway_pipeline().register_inbound_fn(
+        bridge.gateway_pipeline().register_inbound_ref_fn(
             "sunrise-runtime",
             0,
             EventPredicate::allow_all_including_high_frequency(),
@@ -310,7 +311,7 @@ impl SunriseCoreSession {
                 let Some(rt) = rt_for_gw.upgrade() else {
                     return GatewayInterceptOutcome::Pass;
                 };
-                match rt.dispatch_gateway_event(event) {
+                match rt.dispatch_gateway_event_ref(event) {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         tracing::warn!(error = %err, event = %event.name, "gateway plugin dispatch failed");
@@ -1514,6 +1515,13 @@ impl SunriseCoreSession {
         let snap = (*watcher.snapshot()).clone();
         self.bridge.gpui().upsert_stylesheet(snap)?;
         Ok(Some(evt.compile_us))
+    }
+
+    pub fn process_gateway_event_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+    ) -> GatewayInterceptOutcome {
+        self.bridge.dispatch_inbound_gateway_ref(event)
     }
 
     pub fn process_gateway_event(

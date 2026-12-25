@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
-use sunrise_abi::{GatewayEvent, ShadowStoreReader, Snowflake};
+use sunrise_abi::{GatewayEventRef, ShadowStoreReader, Snowflake};
 
 use super::SunriseHostBridge;
 
@@ -51,10 +51,11 @@ impl SunriseHostBridge {
         if let Some(guild_id) = channel.and_then(|channel| channel.guild_id) {
             payload["guild_id"] = guild_id.to_string().into();
         }
-        self.dispatch_inbound_gateway(&GatewayEvent {
-            name: "MESSAGE_DELETE".to_owned(),
+        let payload_json = payload.to_string();
+        self.dispatch_inbound_gateway_ref(GatewayEventRef {
+            name: "MESSAGE_DELETE",
             domain_id: 0,
-            payload_json: payload.to_string(),
+            payload_json: &payload_json,
             seq: None,
             synthetic: false,
         });

@@ -445,7 +445,14 @@ struct SessionGatewayInterceptor {
 
 impl GatewayInterceptor for SessionGatewayInterceptor {
     fn intercept(&self, event: &sunrise_abi::GatewayEvent) -> sunrise_abi::GatewayInterceptOutcome {
-        self.session.process_gateway_event(event).0
+        self.session.process_gateway_event_ref(event.as_ref())
+    }
+
+    fn intercept_ref(
+        &self,
+        event: sunrise_abi::GatewayEventRef<'_>,
+    ) -> sunrise_abi::GatewayInterceptOutcome {
+        self.session.process_gateway_event_ref(event)
     }
 
     fn read_login(&self, name: &str, json: &str) {
