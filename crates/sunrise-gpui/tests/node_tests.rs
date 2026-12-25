@@ -2,6 +2,7 @@ use parking_lot::{Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Instant;
 use sunrise_abi::*;
 use sunrise_gpui::avatar_dots::{
     AvatarCounts, avatar_counts, avatars_of_strangers, can_replace_dots,
@@ -1447,4 +1448,87 @@ fn an_avatar_made_of_nodes_gets_its_drawing_as_a_node() {
     assert_eq!(lay_out(discord, &shown[2]), 1);
     let widths: Vec<_> = discord.host.recorded_svgs().iter().map(|(_, width, _)| *width).collect();
     assert_eq!(widths, [LengthValue::Px(12.0)], "it fits an avatar of 32 pixels");
+}
+
+#[test]
+#[ignore = "prints what the hook costs"]
+fn cost() {
+    let (_guard, discord) = discord();
+    const ROUNDS: u32 = 200_000;
+    let time = |what: &str, run: &mut dyn FnMut()| {
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            run();
+        }
+        println!("{what}: {:?}", started.elapsed() / ROUNDS);
+    };
+    let nodes = [
+        ("no name", node(Named { children: 1, ..Default::default() })),
+        ("other name", node(Named { key: Some("control"), children: 1, ..Default::default() })),
+        ("member row", node(Named { group: Some("member-row-100000000000000001"), children: 1, ..Default::default() })),
+    ];
+    let render = |node: *mut u64| {
+        let mut out = PhoenixAnyElement::empty();
+        let null = std::ptr::null_mut();
+        unsafe extern "C" fn nothing(
+            out: *mut PhoenixAnyElement, _: *mut u8, _: *mut c_void, _: *mut c_void,
+            _: *mut c_void, _: *mut c_void, _: *mut c_void,
+        ) -> *mut PhoenixAnyElement {
+            out
+        }
+        install_node_render_plain_orig_ptr(nothing as *mut c_void);
+        unsafe { sunrise_node_render_plain_detour(&mut out, inner(node), null, null, null, null, null) };
+    };
+    for (what, node) in nodes {
+        time(&format!("off, {what}"), &mut || render(node));
+    }
+    decorate("member-row-");
+    discord.engine.register_rule(rule("add", "#account-row", append("A")));
+    render(nodes[2].1);
+    answer(100_000_000_000_000_001, Some("online"));
+    for (what, node) in nodes {
+        time(&format!("on, {what}"), &mut || render(node));
+    }
+    let name = shown(inner(nodes[2].1)).pop().unwrap();
+    global_decorations().remove(PLUGIN, 7);
+    global_decorations().flush();
+    next_frame(discord);
+    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
+    known("member-row-", 100_000_000_000_000_001);
+    let plain = |count| -> Vec<*mut u64> { (0..count).map(|_| node(Named::default())).collect() };
+    let avatar = with_children(node(Named::default()), &plain(3));
+    let names = line(&[person(), node(Named::default())]);
+    let column = with_children(node(Named::default()), &[names, line(&plain(2))]);
+    let row = with_children(
+        node(Named { group: Some("member-row-100000000000000001"), ..Default::default() }),
+        &[avatar, column],
+    );
+    time("on, member row, beside the name", &mut || render(row));
+    assert_eq!(host_in(names), Some(1));
+    let time_layout = |what: &str, name: &str| {
+        let started = Instant::now();
+        for _ in 0..20_000 {
+            lay_out(discord, name);
+        }
+        println!("{what}: {:?}", started.elapsed() / 20_000);
+    };
+    time_layout("laying out an element without anything", "control");
+    time_layout("laying out one with a text", &name);
+    let icon = |id| UiNode {
+        id,
+        widget_type: WidgetType::Icon("sunrise/test/phone.svg".to_owned()),
+        tooltip: Some("Phone".to_owned()),
+        ..Default::default()
+    };
+    let row = UiNode { id: 4, children: vec![1, 2, 3], ..Default::default() };
+    let icons = Decoration {
+        id: 100_000_000_000_000_001,
+        root: Some(4),
+        nodes: vec![icon(1), icon(2), icon(3), row],
+        style: None,
+    };
+    global_decorations().set_drawn(PLUGIN, 7, vec![icons]);
+    global_decorations().flush();
+    time_layout("laying out one with three icons", &name);
+    install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
 }
