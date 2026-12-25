@@ -4,6 +4,7 @@
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use sunrise_abi::{AlignValue, ColorValue, Edges, JustifyValue, LengthValue};
 use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
@@ -72,6 +73,16 @@ struct Selects {
 }
 
 static SELECTS: Mutex<Option<Selects>> = Mutex::new(None);
+static SELECTS_VERSION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_selects_version() {
+    SELECTS_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn selects_version() -> u64 {
+    SELECTS_VERSION.load(Ordering::Acquire)
+}
 
 fn with_selects<T>(run: impl FnOnce(&mut Selects) -> T) -> T {
     run(SELECTS.lock().get_or_insert_with(Selects::default))
@@ -380,6 +391,7 @@ pub(crate) fn focus_pressed(hit: Option<&str>) {
         had_focus || selects.focus.is_some()
     });
     if changed {
+        bump_selects_version();
         crate::animations::request_animation_frame_pace();
     }
 }
@@ -390,6 +402,7 @@ pub(crate) fn note_click(id: &str) {
         if let Some(select) = selects.drawn.get(id) {
             let is_open = select.is_open;
             selects.set_open(id, !is_open);
+            bump_selects_version();
             return;
         }
         let picked_from = selects
@@ -399,6 +412,7 @@ pub(crate) fn note_click(id: &str) {
             .map(|select| select.id.clone());
         if let Some(field) = picked_from {
             selects.set_open(&field, false);
+            bump_selects_version();
         }
     });
 }
@@ -410,6 +424,7 @@ pub(crate) fn forget_highlight() {
         highlighted.flatten().is_some()
     });
     if had_highlight {
+        bump_selects_version();
         crate::animations::request_animation_frame_pace();
     }
 }
@@ -441,6 +456,7 @@ pub(crate) fn scroll_rows(wheel_delta: i16) -> bool {
         Some(())
     });
     if scrolled.is_some() {
+        bump_selects_version();
         crate::animations::request_animation_frame_pace();
     }
     scrolled.is_some()
@@ -448,6 +464,7 @@ pub(crate) fn scroll_rows(wheel_delta: i16) -> bool {
 
 pub(crate) fn forget_selects() {
     *SELECTS.lock() = None;
+    bump_selects_version();
 }
 
 /// Only on Sunrise's page. A select that a plugin has put into the chat must not take away what
@@ -559,6 +576,9 @@ fn highlight(find: impl FnOnce(&[SelectOption], Position) -> Option<usize>) -> b
         }
         Some(closed)
     });
+    if opens.is_some() {
+        bump_selects_version();
+    }
     match opens {
         Some(Some(id)) => {
             crate::prepaint::dispatch_native_hitbox_by_id(&id);
@@ -589,6 +609,7 @@ fn choose() -> bool {
         Some(target)
     });
     if let Some(id) = target {
+        bump_selects_version();
         crate::prepaint::dispatch_native_hitbox_by_id(&id);
     }
     true
@@ -606,6 +627,7 @@ fn close() -> bool {
     let Some(id) = open else {
         return false;
     };
+    bump_selects_version();
     crate::prepaint::dispatch_native_hitbox_by_id(&id);
     true
 }

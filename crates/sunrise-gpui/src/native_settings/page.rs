@@ -6,19 +6,21 @@
 //! decides what it does.
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use sunrise_abi::{
     AlignValue, Edges, JustifyValue, LengthValue, ModalSize, ModalSpec, NodeId, TabItemSpec,
     UiEvent, UiNode,
 };
 
 use super::{
-    NativeAuthorBadge, NativeMarketplaceEntry,
-    NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot, NativeThemeRow,
-    PluginCategoryFilter, PluginFilterMode, SettingsUiState, SunriseSettingsTab,
-    current_settings_grid_columns, emit_setting_value, format_number_json,
-    marketplace_install_progress, plugin_source_url, snapshot_store, ui_state, validate_discord_invite_url,
+    NativeAuthorBadge, NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
+    NativeSettingsPageSnapshot, NativeThemeRow, PluginCategoryFilter, PluginFilterMode,
+    SettingsUiState, SunriseSettingsTab, current_settings_grid_columns, current_snapshot,
+    emit_setting_value, format_number_json, marketplace_install_progress, plugin_source_url,
+    ui_state, validate_discord_invite_url,
 };
 use crate::animations::{
     LAYER_SLIDE_TIMING, MENU_TIMING, MotionCurve, MotionPass, PhoenixTimingSpec,
@@ -26,8 +28,8 @@ use crate::animations::{
 };
 use crate::dcomp::ClipRectF;
 use crate::interaction::{
-    ControlValue, PaintLayer, get_measured_anchor, set_pending_value, shown_bool, shown_number,
-    shown_text,
+    ControlValue, PaintLayer, control_state_version, get_measured_anchor, set_pending_value,
+    shown_bool, shown_number, shown_text,
 };
 use crate::markdown::build_markdown_nodes;
 use crate::redraw::{RedrawSurface, record_surface_view};
@@ -104,7 +106,7 @@ pub(super) fn render_native_page_into_div(
     crate::prepaint::await_render();
     let pass = MotionPass::begin(MOTION_SURFACE, window);
 
-    let page = build_settings_page();
+    let page = build_settings_page_shared();
     let patcher = global_seam_coordinator()
         .map(|s| s.style_patcher.read().clone())
         .unwrap_or_else(StyleRefinementPatcher::canonical);
@@ -134,11 +136,123 @@ pub(super) fn render_native_page_into_div(
     true
 }
 
-/// The whole page as it is right now, before any of it is turned into Phoenix elements.
-pub fn build_settings_page() -> RetainedNode {
-    let snap = snapshot_store().read().clone();
-    let state = ui_state().lock().clone();
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModalStageKey {
+    top: u32,
+    height: u32,
+    margins: [u32; 4],
+}
+
+impl From<ModalStage> for ModalStageKey {
+    fn from(stage: ModalStage) -> Self {
+        Self {
+            top: stage.top.to_bits(),
+            height: stage.height.to_bits(),
+            margins: [
+                stage.margins.top.to_bits(),
+                stage.margins.right.to_bits(),
+                stage.margins.bottom.to_bits(),
+                stage.margins.left.to_bits(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageCacheKey {
+    snapshot_version: u64,
+    ui_state_version: u64,
+    stage: ModalStageKey,
+    grid_columns: usize,
+    control_state_version: u64,
+    selects_version: u64,
+}
+
+struct CachedSettingsPage {
+    key: PageCacheKey,
+    tree: Arc<RetainedNode>,
+    motion_channels: Vec<String>,
+}
+
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 32;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MarkdownCacheKey {
+    package_id: String,
+    readme_hash: u64,
+    readme_len: usize,
+}
+
+static PAGE_TREE_CACHE: Mutex<Option<CachedSettingsPage>> = Mutex::new(None);
+static MARKDOWN_README_CACHE: Mutex<Option<FxHashMap<MarkdownCacheKey, Vec<RetainedNode>>>> =
+    Mutex::new(None);
+
+fn cached_markdown_nodes(package_id: &str, markdown: &str) -> Vec<RetainedNode> {
+    let mut hasher = FxHasher::default();
+    markdown.hash(&mut hasher);
+    let key = MarkdownCacheKey {
+        package_id: package_id.to_owned(),
+        readme_hash: hasher.finish(),
+        readme_len: markdown.len(),
+    };
+    {
+        let guard = MARKDOWN_README_CACHE.lock();
+        if let Some(nodes) = guard.as_ref().and_then(|map| map.get(&key)) {
+            return nodes.clone();
+        }
+    }
+    let nodes = build_markdown_nodes(markdown);
+    let mut guard = MARKDOWN_README_CACHE.lock();
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    if map.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, nodes.clone());
+    nodes
+}
+
+/// The whole page as it is right now, shared from the page-tree cache when inputs are unchanged.
+pub fn build_settings_page_shared() -> Arc<RetainedNode> {
+    let (snapshot_version, snap) = current_snapshot();
+    let ui_state_version = ui_state().lock().version;
     let stage = visible_stage();
+    let grid_columns = current_settings_grid_columns();
+    let control_ver = control_state_version();
+    let select_ver = select::selects_version();
+    let has_active_installs = global_motion_engine().lock().has_active_installs();
+
+    let mut key = PageCacheKey {
+        snapshot_version,
+        ui_state_version,
+        stage: stage.into(),
+        grid_columns,
+        control_state_version: control_ver,
+        selects_version: select_ver,
+    };
+
+    if !has_active_installs {
+        let cached = {
+            let guard = PAGE_TREE_CACHE.lock();
+            guard.as_ref().and_then(|entry| {
+                (entry.key == key)
+                    .then(|| (Arc::clone(&entry.tree), entry.motion_channels.clone()))
+            })
+        };
+        if let Some((tree, channels)) = cached {
+            let mut engine = global_motion_engine().lock();
+            for channel in &channels {
+                engine.touch_channel(channel);
+            }
+            return tree;
+        }
+    }
+
+    let state = ui_state().lock().clone();
+    key.ui_state_version = state.version;
+
+    let package = state.selected_marketplace_id.as_deref().unwrap_or_default();
+    let slide_key = format!("page:{}:{package}", state.active_tab.as_str());
+    let (active, slide_animating) = slide_in(active_view(&snap, &state), &slide_key);
 
     let content = col()
         .with_style(|s| {
@@ -149,45 +263,108 @@ pub fn build_settings_page() -> RetainedNode {
         .child(page_title())
         .child(tab_bar(&snap, state.active_tab))
         .children(notices(&snap, &state))
-        .child(slide_in(active_view(&snap, &state), &state));
+        .child(active);
 
-    let dialog = DIALOG.present(active_dialog(&snap, &state, stage), slide_dialog);
+    let (dialog, dialog_animating) =
+        DIALOG.present(active_dialog(&snap, &state, stage), slide_dialog);
     let list = open_select(&snap, &state).map(|select| below_field(select, stage));
     let menu = package_menu(&snap, &state, stage);
-    let backdrop = (list.is_some() || menu.is_some())
-        .then(|| menu_backdrop(stage, dialog.is_some()));
+    let has_open_popover = list.is_some() || menu.is_some();
+    let backdrop =
+        has_open_popover.then(|| menu_backdrop(stage, dialog.is_some()));
     let goes_below = list.as_ref().is_none_or(|(_, goes_below)| *goes_below);
-    let list = SELECT_LIST.present(list.map(|(list, _)| list), |list, shown| {
+    let (list, list_animating) = SELECT_LIST.present(list.map(|(list, _)| list), |list, shown| {
         select::growing(list, shown, goes_below)
     });
-    let menu = MENU.present(menu, slide_menu);
+    let (menu, menu_animating) = MENU.present(menu, slide_menu);
 
     let min_height = dialog
         .is_some()
         .then_some(stage.top + stage.height - PANE_PADDING_PX);
-    col()
-        .with_style(|s| {
-            let mut s = s
-                .w_full()
-                .min_size(None, min_height)
-                .align(AlignValue::Center)
-                .justify(JustifyValue::Start)
-                .gap(0.0)
-                .p(0.0)
-                .margin(Edges {
-                    bottom: -EMPTY_ROW_PX,
-                    ..Default::default()
-                });
-            // The page is added to an empty settings row. In reverse, that row's own space is
-            // below the page and not above it.
-            s.extra.flex_reverse = true;
-            s
-        })
-        .child(content)
-        .child_opt(dialog)
-        .child_opt(backdrop)
-        .child_opt(list)
-        .child_opt(menu)
+    let page = Arc::new(
+        col()
+            .with_style(|s| {
+                let mut s = s
+                    .w_full()
+                    .min_size(None, min_height)
+                    .align(AlignValue::Center)
+                    .justify(JustifyValue::Start)
+                    .gap(0.0)
+                    .p(0.0)
+                    .margin(Edges {
+                        bottom: -EMPTY_ROW_PX,
+                        ..Default::default()
+                    });
+                // The page is added to an empty settings row. In reverse, that row's own space is
+                // below the page and not above it.
+                s.extra.flex_reverse = true;
+                s
+            })
+            .child(content)
+            .child_opt(dialog)
+            .child_opt(backdrop)
+            .child_opt(list)
+            .child_opt(menu),
+    );
+
+    let mut motion_channels = vec![
+        slide_key,
+        DIALOG.motion_key.to_owned(),
+        SELECT_LIST.motion_key.to_owned(),
+        MENU.motion_key.to_owned(),
+    ];
+    if matches!(
+        state.active_tab,
+        SunriseSettingsTab::Plugins | SunriseSettingsTab::Marketplace
+    ) && state.selected_marketplace_id.is_none()
+    {
+        motion_channels.push("select:sunrise-filter-dropdown-trigger".to_owned());
+    }
+    if let Some(pid) = &state.active_plugin_modal_id {
+        if let Some(plugin) = snap.plugins.iter().find(|p| p.id == *pid) {
+            for item in &plugin.settings {
+                if !item.select_options.is_empty() {
+                    motion_channels.push(format!(
+                        "select:sunrise-modal-select-trigger-{pid}__{}",
+                        item.key
+                    ));
+                }
+            }
+        }
+    }
+
+    let chevron_animating = {
+        let engine = global_motion_engine().lock();
+        motion_channels
+            .iter()
+            .skip(4)
+            .any(|ch| engine.is_channel_active(ch))
+    };
+
+    let cacheable = !has_active_installs
+        && !slide_animating
+        && !dialog_animating
+        && !list_animating
+        && !menu_animating
+        && !has_open_popover
+        && !chevron_animating;
+
+    if cacheable {
+        *PAGE_TREE_CACHE.lock() = Some(CachedSettingsPage {
+            key,
+            tree: Arc::clone(&page),
+            motion_channels,
+        });
+    } else {
+        *PAGE_TREE_CACHE.lock() = None;
+    }
+
+    page
+}
+
+/// The whole page as it is right now, before any of it is turned into Phoenix elements.
+pub fn build_settings_page() -> RetainedNode {
+    (*build_settings_page_shared()).clone()
 }
 
 /// Something that floats above the page. It is drawn a moment longer than it is open, so that
@@ -219,28 +396,36 @@ impl Overlay {
         &self,
         open: Option<RetainedNode>,
         place: impl FnOnce(RetainedNode, f32) -> RetainedNode,
-    ) -> Option<RetainedNode> {
+    ) -> (Option<RetainedNode>, bool) {
         let target = if open.is_some() { 1.0 } else { 0.0 };
         let shown = global_motion_engine()
             .lock()
             .drive(self.motion_key, target, self.timing);
         let mut last_shown = self.last_shown.lock();
-        let node = match open {
+        let (node, animating) = match open {
             Some(node) => {
                 *last_shown = Some(node.clone());
-                node
+                (node, shown < 1.0)
             }
-            None if shown > 0.01 => without_input(last_shown.clone()?),
+            None if shown > 0.01 => match last_shown.clone() {
+                Some(prev) => (without_input(prev), true),
+                None => return (None, false),
+            },
             None => {
                 *last_shown = None;
-                return None;
+                return (None, false);
             }
         };
-        Some(if shown < 1.0 { place(node, shown) } else { node })
+        (
+            Some(if shown < 1.0 { place(node, shown) } else { node }),
+            animating,
+        )
     }
 }
 
 pub(super) fn forget_motion() {
+    *PAGE_TREE_CACHE.lock() = None;
+    *MARKDOWN_README_CACHE.lock() = None;
     *DIALOG.last_shown.lock() = None;
     *SELECT_LIST.last_shown.lock() = None;
     *MENU.last_shown.lock() = None;
@@ -285,16 +470,17 @@ fn slide_menu(mut menu: RetainedNode, shown: f32) -> RetainedNode {
 }
 
 /// Each tab, and each package within the marketplace, slides in when it is opened.
-fn slide_in(view: RetainedNode, state: &SettingsUiState) -> RetainedNode {
-    let package = state.selected_marketplace_id.as_deref().unwrap_or_default();
-    let shown = global_motion_engine().lock().enter(
-        &format!("page:{}:{package}", state.active_tab.as_str()),
-        LAYER_SLIDE_TIMING,
-    );
+fn slide_in(view: RetainedNode, key: &str) -> (RetainedNode, bool) {
+    let shown = global_motion_engine()
+        .lock()
+        .enter(key, LAYER_SLIDE_TIMING);
     if shown >= 1.0 {
-        return view;
+        return (view, false);
     }
-    view.with_style(|s| s.opacity(shown).shift(0.0, (1.0 - shown) * PAGE_SLIDE_PX))
+    (
+        view.with_style(|s| s.opacity(shown).shift(0.0, (1.0 - shown) * PAGE_SLIDE_PX)),
+        true,
+    )
 }
 
 /// The part of the page that is scrolled into view, so that dialogs open where they can be seen.
@@ -404,9 +590,42 @@ fn view(children: Vec<RetainedNode>) -> RetainedNode {
         .children(children)
 }
 
-fn matches_search(state: &SettingsUiState, fields: [&str; 3]) -> bool {
-    let query = state.search_query.trim().to_lowercase();
-    query.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(&query))
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let hay = haystack.as_bytes();
+    let end = hay.len() - needle.len();
+    for i in 0..=end {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + needle.len()]
+                .iter()
+                .zip(&needle[1..])
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_search(query_lower: &str, fields: [&str; 3]) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let query_ascii = query_lower.is_ascii();
+    fields.iter().any(|f| {
+        if query_ascii && f.is_ascii() {
+            contains_ascii_case_insensitive(f, query_lower)
+        } else {
+            f.to_lowercase().contains(query_lower)
+        }
+    })
 }
 
 fn matches_mode(state: &SettingsUiState, is_on: bool) -> bool {
@@ -418,11 +637,12 @@ fn matches_mode(state: &SettingsUiState, is_on: bool) -> bool {
 }
 
 fn plugins_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> RetainedNode {
+    let query = state.search_query.trim().to_lowercase();
     let cards: Vec<RetainedNode> = snap
         .plugins
         .iter()
         .filter(|p| matches_mode(state, p.enabled))
-        .filter(|p| matches_search(state, [&p.name, &p.description, &p.id]))
+        .filter(|p| matches_search(&query, [&p.name, &p.description, &p.id]))
         .map(plugin_card)
         .collect();
     let mut children = vec![toolbar(state, "Search plugins", Vec::new())];
@@ -441,10 +661,11 @@ fn plugins_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> R
 }
 
 fn themes_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> RetainedNode {
+    let query = state.search_query.trim().to_lowercase();
     let cards: Vec<RetainedNode> = snap
         .themes
         .iter()
-        .filter(|t| matches_search(state, [&t.name, &t.description, &t.id]))
+        .filter(|t| matches_search(&query, [&t.name, &t.description, &t.id]))
         .map(theme_card)
         .collect();
     let mut children = vec![toolbar(state, "Search themes", Vec::new())];
@@ -463,6 +684,7 @@ fn themes_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Re
 }
 
 fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> RetainedNode {
+    let query = state.search_query.trim().to_lowercase();
     let submit = sized_button(
         "sunrise-market-submit",
         "Submit Plugin",
@@ -484,7 +706,7 @@ fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) 
                 .category_filter
                 .matches_category(&m.category, m.installed)
         })
-        .filter(|m| matches_search(state, [&m.name, &m.description, &m.id]))
+        .filter(|m| matches_search(&query, [&m.name, &m.description, &m.id]))
         .map(|m| package_card(snap, m))
         .collect();
     if !cards.is_empty() {
@@ -962,7 +1184,7 @@ fn package_view(
                 col()
                     .with_id("sunrise-markdown-readme")
                     .with_style(|s| s.w_full().gap(8.0))
-                    .children(build_markdown_nodes(&entry.readme_markdown)),
+                    .children(cached_markdown_nodes(&entry.id, &entry.readme_markdown)),
             )
     });
     view(vec![

@@ -703,6 +703,27 @@ impl MotionTrackEngine {
         self.channels.values().any(|c| !c.track.settled) || !self.installs.is_empty()
     }
 
+    pub(crate) fn has_active_installs(&self) -> bool {
+        !self.installs.is_empty()
+    }
+
+    pub(crate) fn is_channel_active(&self, key: &str) -> bool {
+        self.channels.get(key).is_some_and(|c| !c.track.settled)
+    }
+
+    /// Marks an already-settled channel as still belonging to the current pass so
+    /// `end_pass` does not prune it when a cached tree is reused.
+    pub(crate) fn touch_channel(&mut self, key: &str) {
+        let Some(pass) = self.passes.last() else {
+            return;
+        };
+        if let Some(channel) = self.channels.get_mut(key) {
+            if channel.surface == pass.surface {
+                channel.last_pass = pass.id;
+            }
+        }
+    }
+
     pub fn step_dt(&mut self, dt_secs: f32) -> bool {
         let track_dt_ms = dt_secs.clamp(0.0, MAX_FRAME_STEP_SECS) * 1000.0;
         let reduced = match self.passes.last() {

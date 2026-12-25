@@ -5,6 +5,8 @@
 //! animations and breaks switches, sliders and other controls down into plain boxes. The second
 //! step hands those boxes to Phoenix.
 
+use parking_lot::MutexGuard;
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::rc::Rc;
 use sunrise_abi::{
@@ -17,14 +19,14 @@ use super::{
     UiStyle, icon_svg, row, text,
 };
 use crate::animations::{
-    FOCUS_TIMING, HOVER_TIMING, MotionCurve, PhoenixTimingSpec, SWING_TIMING, SWITCH_TIMING,
-    global_motion_engine, preset_timing, swing_angle_deg,
+    FOCUS_TIMING, HOVER_TIMING, MotionCurve, MotionTrackEngine, PhoenixTimingSpec, SWING_TIMING,
+    SWITCH_TIMING, global_motion_engine, preset_timing, swing_angle_deg,
 };
 use crate::assets::{quantize_svg_angle_deg, resolve_rotated_svg_asset};
 use crate::error::GpuiError;
 use crate::interaction::{
-    InteractiveTargetSpec, PaintLayer, dragged_slider_id, hovered_element_id, mark_pointer_sensitive, pressed_look,
-    register_interactive_target, set_clip_container, set_disabled, set_inert,
+    BorrowedRegistration, InteractiveTargetSpec, NodeRegistration, PaintLayer,
+    flush_borrowed_interaction_batch, flush_interaction_batch, pointer_snapshot,
 };
 use crate::seams::{StyleRefinementPatcher, srgba_to_hsla};
 use crate::smooth_scroll::note_box;
@@ -57,6 +59,50 @@ const SLIDER_HEIGHT: f32 = 24.0;
 
 type Rgba = [u8; 4];
 
+#[derive(Clone, Copy, Default)]
+struct NodeHitMeta {
+    has_hovered: bool,
+    has_dragged: bool,
+    /// Total number of nodes in this subtree (including self).
+    subtree_len: usize,
+}
+
+fn collect_hit_meta(
+    node: &RetainedNode,
+    hovered: Option<&str>,
+    dragged: Option<&str>,
+    out: &mut Vec<NodeHitMeta>,
+) -> (bool, bool) {
+    let idx = out.len();
+    out.push(NodeHitMeta::default());
+    let mut has_hovered = hovered.is_some_and(|id| node.id == id);
+    let mut has_dragged = dragged.is_some_and(|id| node.id == id);
+    for child in &node.children {
+        let (ch, cd) = collect_hit_meta(child, hovered, dragged, out);
+        has_hovered |= ch;
+        has_dragged |= cd;
+    }
+    out[idx] = NodeHitMeta {
+        has_hovered,
+        has_dragged,
+        subtree_len: out.len() - idx,
+    };
+    (has_hovered, has_dragged)
+}
+
+#[inline]
+fn next_child_meta<'m>(meta: &'m [NodeHitMeta], cursor: &mut usize) -> &'m [NodeHitMeta] {
+    if *cursor < meta.len() {
+        let len = meta[*cursor].subtree_len.max(1);
+        let end = (*cursor + len).min(meta.len());
+        let slice = &meta[*cursor..end];
+        *cursor = end;
+        slice
+    } else {
+        &[]
+    }
+}
+
 pub fn materialize_retained_node(
     host: &dyn PhoenixHostOps,
     patcher: &StyleRefinementPatcher,
@@ -65,7 +111,8 @@ pub fn materialize_retained_node(
     window: *mut c_void,
     app: *mut c_void,
 ) -> Result<PhoenixAnyElement, GpuiError> {
-    let resolved = resolve_node_tree(tokens, node.clone(), host.tier_a_caps());
+    let mut resolver = Resolver::new(tokens, host.tier_a_caps());
+    let hit_meta = resolver.build_hit_meta(node);
     let emitter = Emitter {
         host,
         patcher,
@@ -73,7 +120,19 @@ pub fn materialize_retained_node(
         window,
         app,
     };
-    emitter.emit(&resolved, 0)
+    let mut borrowed_regs = Vec::new();
+    let result = resolver.resolve_and_emit(
+        &emitter,
+        node,
+        &hit_meta,
+        Scope::default(),
+        0,
+        &mut borrowed_regs,
+    );
+    drop(resolver.motion.take());
+    flush_borrowed_interaction_batch(&borrowed_regs);
+    resolver.finish();
+    result
 }
 
 /// The tree with every control broken down into boxes and every colour as it is at this moment.
@@ -83,17 +142,11 @@ pub fn resolve_node_tree(
     node: RetainedNode,
     native: SunriseCaps,
 ) -> RetainedNode {
-    let (pressed, is_press_over) = pressed_look();
-    let resolver = Resolver {
-        tokens,
-        native,
-        reduced_motion: is_reduced_motion_enabled(),
-        hovered: hovered_element_id(),
-        dragged: dragged_slider_id(),
-        pressed,
-        is_press_over,
-    };
-    resolver.resolve(node, Scope::default())
+    let mut resolver = Resolver::new(tokens, native);
+    let hit_meta = resolver.build_hit_meta(&node);
+    let resolved = resolver.resolve(node, &hit_meta, Scope::default());
+    resolver.finish();
+    resolved
 }
 
 /// What an element takes over from the ones around it.
@@ -128,10 +181,147 @@ struct Resolver<'a> {
     pressed: Option<String>,
     /// The pressed one has been let go of and only still looks pressed.
     is_press_over: bool,
+    motion: Option<MutexGuard<'static, MotionTrackEngine>>,
+    key_buf: String,
+    registrations: Vec<NodeRegistration>,
 }
 
-impl Resolver<'_> {
-    fn resolve(&self, mut node: RetainedNode, outer: Scope) -> RetainedNode {
+impl<'a> Resolver<'a> {
+    fn new(tokens: &'a ManaThemeTokens, native: SunriseCaps) -> Self {
+        let snap = pointer_snapshot();
+        Self {
+            tokens,
+            native,
+            reduced_motion: is_reduced_motion_enabled(),
+            hovered: snap.hovered,
+            dragged: snap.dragged,
+            pressed: snap.pressed,
+            is_press_over: snap.is_press_over,
+            motion: None,
+            key_buf: String::new(),
+            registrations: Vec::new(),
+        }
+    }
+
+    fn build_hit_meta(&self, root: &RetainedNode) -> Vec<NodeHitMeta> {
+        if self.hovered.is_none() && self.dragged.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        collect_hit_meta(root, self.hovered.as_deref(), self.dragged.as_deref(), &mut out);
+        out
+    }
+
+    fn finish(mut self) {
+        drop(self.motion.take());
+        flush_interaction_batch(std::mem::take(&mut self.registrations));
+    }
+
+    #[inline]
+    fn motion(&mut self) -> &mut MotionTrackEngine {
+        self.motion
+            .get_or_insert_with(|| global_motion_engine().lock())
+    }
+
+    #[inline]
+    fn drive(&mut self, kind: &str, id: &str, active: bool, timing: PhoenixTimingSpec) -> f32 {
+        self.drive_to(kind, id, if active { 1.0 } else { 0.0 }, timing)
+    }
+
+    /// Follows `target` over time. Elements without an id have no state to animate from.
+    fn drive_to(&mut self, kind: &str, id: &str, target: f32, timing: PhoenixTimingSpec) -> f32 {
+        if id.is_empty() {
+            return target;
+        }
+        self.key_buf.clear();
+        self.key_buf.push_str(kind);
+        self.key_buf.push(':');
+        self.key_buf.push_str(id);
+        let engine = self
+            .motion
+            .get_or_insert_with(|| global_motion_engine().lock());
+        engine.drive(&self.key_buf, target, timing)
+    }
+
+    #[inline]
+    fn is_slider_dragged(&self, id: &str) -> bool {
+        !id.is_empty() && self.dragged.as_deref() == Some(id)
+    }
+
+    fn shallow_control_shell(node: &RetainedNode) -> RetainedNode {
+        RetainedNode {
+            id: node.id.clone(),
+            layer: node.layer,
+            style: node.style.clone(),
+            content: UiContent::None,
+            children: Vec::new(),
+            tooltip: node.tooltip.clone(),
+            disabled: node.disabled,
+            hovered: node.hovered,
+            blocks_clicks: node.blocks_clicks,
+            blocks_scroll: node.blocks_scroll,
+            show_on_hover: node.show_on_hover,
+            ..Default::default()
+        }
+    }
+
+    fn register_borrowed<'n>(
+        node: &'n RetainedNode,
+        scope: &Scope,
+        out: &mut Vec<BorrowedRegistration<'n>>,
+    ) {
+        if node.id.is_empty() {
+            return;
+        }
+        let is_clickable = node.is_clickable();
+        let has_callback = node.on_click.is_some()
+            || node.on_change.is_some()
+            || node.handler_id.is_some()
+            || node.bind.is_some()
+            || node.slider.is_some()
+            || node.focus_input.is_some();
+        let is_control = matches!(
+            node.content,
+            UiContent::ManaSwitch { .. }
+                | UiContent::ManaCheckbox { .. }
+                | UiContent::ManaRadio { .. }
+                | UiContent::ManaSlider { .. }
+                | UiContent::ThinSlider { .. }
+        );
+        out.push(BorrowedRegistration {
+            element_id: &node.id,
+            layer: scope.layer,
+            plugin_id: node.plugin_id.as_deref(),
+            surface_id: node.surface_id.as_deref(),
+            handler_id: node.handler_id,
+            bind: node.bind.as_ref(),
+            on_click: node.on_click.as_ref(),
+            on_change: node.on_change.as_ref(),
+            slider: node.slider,
+            focus_input: node.focus_input.as_ref(),
+            needs_target: has_callback || scope.layer != PaintLayer::Base,
+            clip: scope.clip.clone(),
+            inert: !is_clickable && !node.blocks_clicks,
+            disabled: scope.disabled && is_clickable,
+            pointer_sensitive: scope.inside_hover_style || is_control,
+        });
+    }
+
+    fn resolve_and_emit<'n>(
+        &mut self,
+        emitter: &Emitter<'_>,
+        node: &'n RetainedNode,
+        meta: &[NodeHitMeta],
+        outer: Scope,
+        depth: usize,
+        borrowed_regs: &mut Vec<BorrowedRegistration<'n>>,
+    ) -> Result<PhoenixAnyElement, GpuiError> {
+        if depth > MAX_DEPTH {
+            return Err(GpuiError::Slot(format!(
+                "element tree is deeper than {MAX_DEPTH} levels"
+            )));
+        }
+        let meta_self = meta.first().copied().unwrap_or_default();
         let mut scope = Scope {
             layer: outer.layer.max(node.layer),
             disabled: outer.disabled || node.disabled,
@@ -144,17 +334,481 @@ impl Resolver<'_> {
             clip: outer.clip.clone(),
         };
         if node.style.hover.is_some() {
-            scope.is_under_pointer = [&self.hovered, &self.dragged]
-                .into_iter()
-                .flatten()
-                .any(|id| node.contains_id(id));
+            scope.is_under_pointer = meta_self.has_hovered || meta_self.has_dragged;
+        }
+        Self::register_borrowed(node, &scope, borrowed_regs);
+        if crops_children(node) {
+            scope.clip = Some(node.id.as_str().into());
+        }
+        let pointer = self.pointer_on(node, &scope, meta_self);
+
+        match &node.content {
+            UiContent::ManaSwitch { checked, mode } => {
+                if *mode == SwitchStyleMode::ManaOfficial
+                    && self.native.contains(SunriseCaps::MANA_SWITCH)
+                {
+                    if let Some(control) = emitter.emit_native_control(node) {
+                        return Ok(control);
+                    }
+                    if depth + 1 > MAX_DEPTH {
+                        return Err(GpuiError::Slot(format!(
+                            "element tree is deeper than {MAX_DEPTH} levels"
+                        )));
+                    }
+                }
+                let mut local = Self::shallow_control_shell(node);
+                self.build_switch(&mut local, *checked, pointer);
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::ManaCheckbox {
+                checked,
+                has_border: _,
+                label,
+            } => {
+                if label.is_none() && self.native.contains(SunriseCaps::MANA_CHECKBOX) {
+                    if let Some(control) = emitter.emit_native_control(node) {
+                        return Ok(control);
+                    }
+                    if depth + 1 > MAX_DEPTH {
+                        return Err(GpuiError::Slot(format!(
+                            "element tree is deeper than {MAX_DEPTH} levels"
+                        )));
+                    }
+                }
+                let mut local = Self::shallow_control_shell(node);
+                self.build_checkbox(&mut local, *checked, label.clone(), pointer);
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::ManaRadio {
+                checked,
+                size,
+                label,
+            } => {
+                if label.is_none() && self.native.contains(SunriseCaps::MANA_RADIO) {
+                    if let Some(control) = emitter.emit_native_control(node) {
+                        return Ok(control);
+                    }
+                    if depth + 1 > MAX_DEPTH {
+                        return Err(GpuiError::Slot(format!(
+                            "element tree is deeper than {MAX_DEPTH} levels"
+                        )));
+                    }
+                }
+                let mut local = Self::shallow_control_shell(node);
+                self.build_radio(&mut local, *checked, *size, label.clone(), pointer);
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::ManaSlider { ratio, value_label } => {
+                let mut local = Self::shallow_control_shell(node);
+                self.build_slider(&mut local, *ratio, value_label.clone(), pointer);
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::ThinSlider {
+                ratio,
+                label,
+                height,
+                color,
+            } => {
+                let mut local = Self::shallow_control_shell(node);
+                self.build_thin_slider(
+                    &mut local,
+                    *ratio,
+                    label.clone(),
+                    *height,
+                    color.clone(),
+                    pointer,
+                );
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::Spinner { size, color } => {
+                let mut local = Self::shallow_control_shell(node);
+                self.build_spinner(&mut local, *size, color.clone());
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &[],
+                    &[],
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::TextInput(view) => {
+                let mut local = Self::shallow_control_shell(node);
+                self.build_text_input(&mut local, view.clone());
+                return self.finish_and_emit_expanded(
+                    emitter,
+                    &mut local,
+                    &node.children,
+                    meta,
+                    scope,
+                    outer.disabled,
+                    pointer,
+                    depth,
+                    borrowed_regs,
+                );
+            }
+            UiContent::ProgressBar {
+                ratio,
+                indeterminate,
+                width,
+                height,
+                color,
+            } => {
+                let mut local = Self::shallow_control_shell(node);
+                self.build_progress(
+                    &mut local,
+                    *ratio,
+                    *indeterminate,
+                    *width,
+                    *height,
+                    color.clone(),
+                );
+                if let Some(hover) = &local.style.hover {
+                    let rest = self
+                        .color(local.style.visual.text_color.as_ref())
+                        .or(scope.text_color);
+                    let over = self.color(hover.visual.text_color.as_ref()).or(rest);
+                    scope.button = Some((pointer.is_over, if pointer.is_over { over } else { rest }));
+                }
+                self.blend_pointer_styles(&mut local.style, pointer, scope.text_color);
+                if local.disabled && !outer.disabled {
+                    let opacity = local.style.visual.opacity.unwrap_or(1.0);
+                    local.style.visual.opacity = Some(opacity * DISABLED_OPACITY);
+                }
+                if let Some(rgba) = self.color(local.style.visual.text_color.as_ref()) {
+                    scope.text_color = Some(rgba);
+                }
+                let mut div = emitter.open_div(
+                    &local.id,
+                    local.tooltip.as_deref(),
+                    &local.style,
+                    local.blocks_clicks,
+                    local.blocks_scroll,
+                );
+                let mut cursor = 1;
+                for child in &node.children {
+                    let child_meta = next_child_meta(meta, &mut cursor);
+                    if child
+                        .show_on_hover
+                        .is_none_or(|on| on == scope.is_under_pointer)
+                    {
+                        let elem = self.resolve_and_emit(
+                            emitter,
+                            child,
+                            child_meta,
+                            scope.clone(),
+                            depth + 1,
+                            borrowed_regs,
+                        )?;
+                        div.push_child(elem)?;
+                    }
+                }
+                for child in &local.children {
+                    if child
+                        .show_on_hover
+                        .is_none_or(|on| on == scope.is_under_pointer)
+                    {
+                        let elem = self.emit_synthetic_child(
+                            emitter,
+                            child,
+                            scope.clone(),
+                            depth + 1,
+                        )?;
+                        div.push_child(elem)?;
+                    }
+                }
+                return Ok(div.into_any());
+            }
+            _ => {}
+        }
+
+        if let Some(hover) = &node.style.hover {
+            let rest = self
+                .color(node.style.visual.text_color.as_ref())
+                .or(scope.text_color);
+            let over = self.color(hover.visual.text_color.as_ref()).or(rest);
+            scope.button = Some((pointer.is_over, if pointer.is_over { over } else { rest }));
+        }
+
+        let hover_mutates = node.style.hover.as_deref().is_some_and(|h| {
+            pointer.hover > 0.0
+                || (h.extra.mouse_cursor.is_some()
+                    && h.extra.mouse_cursor != node.style.extra.mouse_cursor)
+        });
+        let pressed_mutates = node.style.pressed.as_deref().is_some_and(|p| {
+            pointer.press > 0.0
+                || (p.extra.mouse_cursor.is_some()
+                    && p.extra.mouse_cursor != node.style.extra.mouse_cursor)
+        });
+        let needs_style_mutation =
+            hover_mutates || pressed_mutates || (node.disabled && !outer.disabled);
+        let style: Cow<'_, UiStyle> = if needs_style_mutation {
+            let mut owned = node.style.clone();
+            self.blend_pointer_styles(&mut owned, pointer, scope.text_color);
+            if node.disabled && !outer.disabled {
+                let opacity = owned.visual.opacity.unwrap_or(1.0);
+                owned.visual.opacity = Some(opacity * DISABLED_OPACITY);
+            }
+            Cow::Owned(owned)
+        } else {
+            Cow::Borrowed(&node.style)
+        };
+
+        if let Some(rgba) = self.color(style.visual.text_color.as_ref()) {
+            scope.text_color = Some(rgba);
+        }
+
+        let mut div = emitter.open_div(
+            &node.id,
+            node.tooltip.as_deref(),
+            &style,
+            node.blocks_clicks,
+            node.blocks_scroll,
+        );
+
+        match &node.content {
+            UiContent::Text(s) | UiContent::WrappedText(s) => {
+                emitter.host.gpui_div_set_text(&mut div.buf, s);
+                if let Some(child) = emitter.host.gpui_shared_string_into_any(s) {
+                    div.push_child(child)?;
+                }
+            }
+            UiContent::Svg {
+                path,
+                size,
+                color,
+                hover_motion,
+            } => {
+                let (resolved_path, override_rgba): (Cow<'_, str>, Option<Rgba>) =
+                    if *hover_motion == Some(HoverMotion::Swing) {
+                        let (is_over, button_color) = scope.button.unwrap_or_default();
+                        let angle = self.swing(&node.id, is_over);
+                        let rotated = resolve_rotated_svg_asset(path, angle);
+                        (Cow::Owned(rotated), button_color)
+                    } else {
+                        (Cow::Borrowed(path.as_str()), None)
+                    };
+                let rgba = color
+                    .as_ref()
+                    .and_then(|c| emitter.tokens.resolve_color(c))
+                    .or(override_rgba)
+                    .or(scope.text_color)
+                    .or_else(|| emitter.tokens.resolve_token("icon_default"))
+                    .unwrap_or(emitter.tokens.interactive_hover);
+                if let Some(svg) = emitter.host.gpui_svg_into_any(
+                    &resolved_path,
+                    LengthValue::Px(*size),
+                    srgba_to_hsla(rgba),
+                ) {
+                    div.push_child(svg)?;
+                }
+            }
+            UiContent::Picture { path, size } => {
+                let radius = style.visual.corner_radii.map_or(0.0, |radii| radii.top);
+                let picture = emitter
+                    .host
+                    .gpui_picture_into_any(path, *size, radius)
+                    .or_else(|| emitter.picture_placeholder(*size));
+                if let Some(picture) = picture {
+                    div.push_child(picture)?;
+                }
+            }
+            UiContent::ManaIcon {
+                icon_id,
+                size,
+                active,
+            } => {
+                if let Some(icon) = emitter.host.mana_icon_into_any(
+                    &node.id,
+                    *icon_id,
+                    *size,
+                    *active,
+                    emitter.app,
+                ) {
+                    div.push_child(icon)?;
+                }
+            }
+            _ => {}
+        }
+
+        let mut cursor = 1;
+        for child in &node.children {
+            let child_meta = next_child_meta(meta, &mut cursor);
+            if child
+                .show_on_hover
+                .is_none_or(|on| on == scope.is_under_pointer)
+            {
+                let elem = self.resolve_and_emit(
+                    emitter,
+                    child,
+                    child_meta,
+                    scope.clone(),
+                    depth + 1,
+                    borrowed_regs,
+                )?;
+                div.push_child(elem)?;
+            }
+        }
+        Ok(div.into_any())
+    }
+
+    fn emit_synthetic_child(
+        &mut self,
+        emitter: &Emitter<'_>,
+        node: &RetainedNode,
+        outer: Scope,
+        depth: usize,
+    ) -> Result<PhoenixAnyElement, GpuiError> {
+        let mut local_regs = Vec::new();
+        let res = self.resolve_and_emit(emitter, node, &[], outer, depth, &mut local_regs);
+        if !local_regs.is_empty() {
+            flush_borrowed_interaction_batch(&local_regs);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_and_emit_expanded<'n>(
+        &mut self,
+        emitter: &Emitter<'_>,
+        local: &mut RetainedNode,
+        trailing_children: &'n [RetainedNode],
+        trailing_parent_meta: &[NodeHitMeta],
+        mut scope: Scope,
+        outer_disabled: bool,
+        pointer: Pointer,
+        depth: usize,
+        borrowed_regs: &mut Vec<BorrowedRegistration<'n>>,
+    ) -> Result<PhoenixAnyElement, GpuiError> {
+        if let Some(hover) = &local.style.hover {
+            let rest = self
+                .color(local.style.visual.text_color.as_ref())
+                .or(scope.text_color);
+            let over = self.color(hover.visual.text_color.as_ref()).or(rest);
+            scope.button = Some((pointer.is_over, if pointer.is_over { over } else { rest }));
+        }
+        self.blend_pointer_styles(&mut local.style, pointer, scope.text_color);
+        if local.disabled && !outer_disabled {
+            let opacity = local.style.visual.opacity.unwrap_or(1.0);
+            local.style.visual.opacity = Some(opacity * DISABLED_OPACITY);
+        }
+        if let Some(rgba) = self.color(local.style.visual.text_color.as_ref()) {
+            scope.text_color = Some(rgba);
+        }
+        let mut div = emitter.open_div(
+            &local.id,
+            local.tooltip.as_deref(),
+            &local.style,
+            local.blocks_clicks,
+            local.blocks_scroll,
+        );
+        for child in &local.children {
+            if child
+                .show_on_hover
+                .is_none_or(|on| on == scope.is_under_pointer)
+            {
+                let elem = self.emit_synthetic_child(emitter, child, scope.clone(), depth + 1)?;
+                div.push_child(elem)?;
+            }
+        }
+        let mut cursor = 1;
+        for child in trailing_children {
+            let child_meta = next_child_meta(trailing_parent_meta, &mut cursor);
+            if child
+                .show_on_hover
+                .is_none_or(|on| on == scope.is_under_pointer)
+            {
+                let elem = self.resolve_and_emit(
+                    emitter,
+                    child,
+                    child_meta,
+                    scope.clone(),
+                    depth + 1,
+                    borrowed_regs,
+                )?;
+                div.push_child(elem)?;
+            }
+        }
+        Ok(div.into_any())
+    }
+
+    fn resolve(&mut self, mut node: RetainedNode, meta: &[NodeHitMeta], outer: Scope) -> RetainedNode {
+        let meta_self = meta.first().copied().unwrap_or_default();
+        let mut scope = Scope {
+            layer: outer.layer.max(node.layer),
+            disabled: outer.disabled || node.disabled,
+            inside_hover_style: outer.inside_hover_style
+                || node.style.hover.is_some()
+                || node.style.pressed.is_some(),
+            is_under_pointer: outer.is_under_pointer,
+            text_color: outer.text_color,
+            button: outer.button,
+            clip: outer.clip.clone(),
+        };
+        if node.style.hover.is_some() {
+            scope.is_under_pointer = meta_self.has_hovered || meta_self.has_dragged;
         }
         self.register(&node, &scope);
         if crops_children(&node) {
             scope.clip = Some(node.id.as_str().into());
         }
-        let pointer = self.pointer_on(&node, &scope);
+        let pointer = self.pointer_on(&node, &scope, meta_self);
 
+        let mut leading_synthetic = 0usize;
+        let mut use_original_meta = true;
         match std::mem::take(&mut node.content) {
             UiContent::ManaSwitch { checked, mode } => {
                 if mode == SwitchStyleMode::ManaOfficial
@@ -164,6 +818,7 @@ impl Resolver<'_> {
                     return node;
                 }
                 self.build_switch(&mut node, checked, pointer);
+                use_original_meta = false;
             }
             UiContent::ManaCheckbox {
                 checked,
@@ -179,6 +834,7 @@ impl Resolver<'_> {
                     return node;
                 }
                 self.build_checkbox(&mut node, checked, label, pointer);
+                use_original_meta = false;
             }
             UiContent::ManaRadio {
                 checked,
@@ -194,25 +850,39 @@ impl Resolver<'_> {
                     return node;
                 }
                 self.build_radio(&mut node, checked, size, label, pointer);
+                use_original_meta = false;
             }
             UiContent::ManaSlider { ratio, value_label } => {
                 self.build_slider(&mut node, ratio, value_label, pointer);
+                use_original_meta = false;
             }
-            UiContent::TextInput(view) => self.build_text_input(&mut node, view),
+            UiContent::TextInput(view) => {
+                let original_len = node.children.len();
+                self.build_text_input(&mut node, view);
+                leading_synthetic = node.children.len().saturating_sub(original_len);
+            }
             UiContent::ProgressBar {
                 ratio,
                 indeterminate,
                 width,
                 height,
                 color,
-            } => self.build_progress(&mut node, ratio, indeterminate, width, height, color),
-            UiContent::Spinner { size, color } => self.build_spinner(&mut node, size, color),
+            } => {
+                self.build_progress(&mut node, ratio, indeterminate, width, height, color);
+            }
+            UiContent::Spinner { size, color } => {
+                self.build_spinner(&mut node, size, color);
+                use_original_meta = false;
+            }
             UiContent::ThinSlider {
                 ratio,
                 label,
                 height,
                 color,
-            } => self.build_thin_slider(&mut node, ratio, label, height, color, pointer),
+            } => {
+                self.build_thin_slider(&mut node, ratio, label, height, color, pointer);
+                use_original_meta = false;
+            }
             other => node.content = other,
         }
 
@@ -237,7 +907,8 @@ impl Resolver<'_> {
         } = &mut node.content
         {
             let (is_over, button_color) = scope.button.unwrap_or_default();
-            *path = resolve_rotated_svg_asset(path, self.swing(&node.id, is_over));
+            let angle = self.swing(&node.id, is_over);
+            *path = resolve_rotated_svg_asset(path, angle);
             *color = color.take().or(button_color.map(solid));
         }
         if let UiContent::Svg { color, .. } = &mut node.content {
@@ -248,23 +919,41 @@ impl Resolver<'_> {
                 });
             }
         }
-        node.children = std::mem::take(&mut node.children)
-            .into_iter()
-            .filter(|child| child.show_on_hover.is_none_or(|on| on == scope.is_under_pointer))
-            .map(|child| self.resolve(child, scope.clone()))
-            .collect();
+        let mut cursor = 1;
+        let old_children = std::mem::take(&mut node.children);
+        let mut resolved_children = Vec::with_capacity(old_children.len());
+        for (idx, child) in old_children.into_iter().enumerate() {
+            let child_meta = if use_original_meta && idx >= leading_synthetic {
+                next_child_meta(meta, &mut cursor)
+            } else {
+                &[]
+            };
+            if child
+                .show_on_hover
+                .is_none_or(|on| on == scope.is_under_pointer)
+            {
+                resolved_children.push(self.resolve(child, child_meta, scope.clone()));
+            }
+        }
+        node.children = resolved_children;
         node
     }
 
-    fn swing(&self, id: &str, is_over: bool) -> i16 {
+    fn swing(&mut self, id: &str, is_over: bool) -> i16 {
         if !is_over {
             return 0;
         }
-        let progress = global_motion_engine().lock().enter(&format!("swing:{id}"), SWING_TIMING);
+        self.key_buf.clear();
+        self.key_buf.push_str("swing:");
+        self.key_buf.push_str(id);
+        let progress = self
+            .motion
+            .get_or_insert_with(|| global_motion_engine().lock())
+            .enter(&self.key_buf, SWING_TIMING);
         quantize_svg_angle_deg(swing_angle_deg(progress))
     }
 
-    fn register(&self, node: &RetainedNode, scope: &Scope) {
+    fn register(&mut self, node: &RetainedNode, scope: &Scope) {
         if node.id.is_empty() {
             return;
         }
@@ -275,14 +964,14 @@ impl Resolver<'_> {
             || node.bind.is_some()
             || node.slider.is_some()
             || node.focus_input.is_some();
-        if has_callback || scope.layer != PaintLayer::Base {
+        let target = if has_callback || scope.layer != PaintLayer::Base {
             let (focus_key, focus_numeric, focus_secret, focus_value) = match &node.focus_input {
                 Some((key, numeric, secret, value)) => {
                     (Some(key.clone()), *numeric, *secret, value.clone())
                 }
                 None => (None, false, false, None),
             };
-            register_interactive_target(InteractiveTargetSpec {
+            Some(InteractiveTargetSpec {
                 element_id: node.id.clone(),
                 node_key: node.id.clone(),
                 layer: scope.layer,
@@ -297,11 +986,10 @@ impl Resolver<'_> {
                 focus_numeric,
                 focus_secret,
                 focus_initial_value: focus_value,
-            });
-        }
-        set_clip_container(&node.id, scope.clip.as_deref());
-        set_inert(&node.id, !is_clickable && !node.blocks_clicks);
-        set_disabled(&node.id, scope.disabled && is_clickable);
+            })
+        } else {
+            None
+        };
         let is_control = matches!(
             node.content,
             UiContent::ManaSwitch { .. }
@@ -310,12 +998,17 @@ impl Resolver<'_> {
                 | UiContent::ManaSlider { .. }
                 | UiContent::ThinSlider { .. }
         );
-        if scope.inside_hover_style || is_control {
-            mark_pointer_sensitive(&node.id);
-        }
+        self.registrations.push(NodeRegistration {
+            element_id: node.id.clone(),
+            target,
+            clip: scope.clip.as_deref().map(str::to_owned),
+            inert: !is_clickable && !node.blocks_clicks,
+            disabled: scope.disabled && is_clickable,
+            pointer_sensitive: scope.inside_hover_style || is_control,
+        });
     }
 
-    fn pointer_on(&self, node: &RetainedNode, scope: &Scope) -> Pointer {
+    fn pointer_on(&mut self, node: &RetainedNode, scope: &Scope, meta: NodeHitMeta) -> Pointer {
         let reacts = node.style.hover.is_some()
             || node.style.pressed.is_some()
             || matches!(
@@ -329,21 +1022,17 @@ impl Resolver<'_> {
         if !reacts || scope.disabled {
             return Pointer::default();
         }
-        let is_over = node.hovered
-            || self
-                .hovered
-                .as_deref()
-                .is_some_and(|id| node.contains_id(id));
+        let is_over = node.hovered || meta.has_hovered;
         let is_down = !node.id.is_empty() && self.pressed.as_deref() == Some(node.id.as_str());
         if is_down && self.is_press_over {
-            global_motion_engine().lock().keep_rendering();
+            self.motion().keep_rendering();
         }
         let timing = node.style.motion.as_ref().map_or(HOVER_TIMING, preset_timing);
         Pointer {
             is_over,
             is_down,
-            hover: drive("hover", &node.id, is_over, timing),
-            press: drive("press", &node.id, is_down, timing),
+            hover: self.drive("hover", &node.id, is_over, timing),
+            press: self.drive("press", &node.id, is_down, timing),
         }
     }
 
@@ -352,7 +1041,7 @@ impl Resolver<'_> {
     }
 
     fn token(&self, name: &str) -> Rgba {
-        self.tokens.resolve_color(&mana(name)).unwrap_or_default()
+        self.tokens.resolve_token(name).unwrap_or_default()
     }
 
     fn blend_pointer_styles(
@@ -402,7 +1091,7 @@ impl Resolver<'_> {
 
     /// Mana's switch. One value runs from 0 (off) to 1 (on), stops a tenth short while the switch
     /// is held down, and every measure of the thumb follows it through its own keyframes.
-    fn build_switch(&self, node: &mut RetainedNode, checked: bool, pointer: Pointer) {
+    fn build_switch(&mut self, node: &mut RetainedNode, checked: bool, pointer: Pointer) {
         const STOPS_OFF: [f32; 6] = [0.0, 0.1, 0.2, 0.5, 0.7, 1.0];
         const STOPS_ON: [f32; 6] = [0.0, 0.3, 0.5, 0.8, 0.9, 1.0];
         const WIDTH: [f32; 6] = [16.0, 16.0, 19.0, 22.0, 19.0, 16.0];
@@ -419,7 +1108,7 @@ impl Resolver<'_> {
             (true, true) => 0.9,
             (true, false) => 1.0,
         };
-        let v = drive_to("switch", &node.id, target, SWITCH_TIMING);
+        let v = self.drive_to("switch", &node.id, target, SWITCH_TIMING);
         let shape = |values: [f32; 6]| {
             if self.reduced_motion {
                 values[0]
@@ -476,14 +1165,14 @@ impl Resolver<'_> {
     }
 
     fn build_checkbox(
-        &self,
+        &mut self,
         node: &mut RetainedNode,
         checked: bool,
         label: Option<String>,
         pointer: Pointer,
     ) {
         let timing = preset_timing(&MotionPreset::Checkbox);
-        let v = drive("check", &node.id, checked, timing);
+        let v = self.drive("check", &node.id, checked, timing);
         let rest = mix(
             self.token("checkbox_background_default"),
             self.token("checkbox_background_hover"),
@@ -547,14 +1236,14 @@ impl Resolver<'_> {
     }
 
     fn build_radio(
-        &self,
+        &mut self,
         node: &mut RetainedNode,
         checked: bool,
         size: f32,
         label: Option<String>,
         pointer: Pointer,
     ) {
-        let v = drive("radio", &node.id, checked, RADIO_TIMING);
+        let v = self.drive("radio", &node.id, checked, RADIO_TIMING);
         let disc_scale = if checked {
             let u = (v * RADIO_TIMING.enter_ms / 225.0).min(1.0);
             keyframes(&[0.0, 0.35, 0.4, 1.0], &[0.0, 0.33, 1.15, 1.0], u)
@@ -627,14 +1316,14 @@ impl Resolver<'_> {
     }
 
     fn build_slider(
-        &self,
+        &mut self,
         node: &mut RetainedNode,
         ratio: f32,
         value_label: Option<String>,
         pointer: Pointer,
     ) {
-        let is_dragged = crate::interaction::is_slider_dragged(&node.id);
-        let grow = drive(
+        let is_dragged = self.is_slider_dragged(&node.id);
+        let grow = self.drive(
             "slide",
             &node.id,
             pointer.is_over || is_dragged,
@@ -655,7 +1344,7 @@ impl Resolver<'_> {
     }
 
     fn build_thin_slider(
-        &self,
+        &mut self,
         node: &mut RetainedNode,
         ratio: f32,
         label: String,
@@ -663,8 +1352,8 @@ impl Resolver<'_> {
         color: Option<ColorValue>,
         pointer: Pointer,
     ) {
-        let is_dragged = crate::interaction::is_slider_dragged(&node.id);
-        let grow = drive(
+        let is_dragged = self.is_slider_dragged(&node.id);
+        let grow = self.drive(
             "slide",
             &node.id,
             pointer.is_over || is_dragged,
@@ -686,8 +1375,8 @@ impl Resolver<'_> {
         }
     }
 
-    fn build_text_input(&self, node: &mut RetainedNode, view: InputView) {
-        let focus = drive("focus", &node.id, view.caret.is_some(), FOCUS_TIMING);
+    fn build_text_input(&mut self, node: &mut RetainedNode, view: InputView) {
+        let focus = self.drive("focus", &node.id, view.caret.is_some(), FOCUS_TIMING);
         let border = mix(
             self.token("input_border_default"),
             self.token("input_border_active"),
@@ -774,7 +1463,7 @@ impl Resolver<'_> {
     }
 
     fn build_progress(
-        &self,
+        &mut self,
         node: &mut RetainedNode,
         ratio: Option<f32>,
         indeterminate: bool,
@@ -786,13 +1475,13 @@ impl Resolver<'_> {
             let phase = if self.reduced_motion {
                 0.5
             } else {
-                global_motion_engine().lock().loop_phase(1400.0)
+                self.motion().loop_phase(1400.0)
             };
             // Runs in from the left and out on the right.
             (phase * 1.4 - 0.4, 0.4)
         } else {
             let target = ratio.unwrap_or(0.0).clamp(0.0, 1.0);
-            (0.0, drive_to("progress", &node.id, target, PROGRESS_TIMING))
+            (0.0, self.drive_to("progress", &node.id, target, PROGRESS_TIMING))
         };
         let fill = RetainedNode::default().with_style(|mut s| {
             s = s
@@ -827,11 +1516,11 @@ impl Resolver<'_> {
     }
 
     /// Three dots that light up one after the other.
-    fn build_spinner(&self, node: &mut RetainedNode, size: f32, color: Option<ColorValue>) {
+    fn build_spinner(&mut self, node: &mut RetainedNode, size: f32, color: Option<ColorValue>) {
         let phase = if self.reduced_motion {
             0.5
         } else {
-            global_motion_engine().lock().loop_phase(1400.0)
+            self.motion().loop_phase(1400.0)
         };
         let dot = (size * 0.3).max(4.0);
         let color = color.unwrap_or_else(|| mana("icon_subtle"));
@@ -958,20 +1647,6 @@ fn crops_children(node: &RetainedNode) -> bool {
     !node.id.is_empty() && (crops(&node.style.taffy.overflow_y) || crops(&node.style.taffy.overflow_x))
 }
 
-fn drive(kind: &str, id: &str, active: bool, timing: PhoenixTimingSpec) -> f32 {
-    drive_to(kind, id, if active { 1.0 } else { 0.0 }, timing)
-}
-
-/// Follows `target` over time. Elements without an id have no state to animate from.
-fn drive_to(kind: &str, id: &str, target: f32, timing: PhoenixTimingSpec) -> f32 {
-    if id.is_empty() {
-        return target;
-    }
-    global_motion_engine()
-        .lock()
-        .drive(&format!("{kind}:{id}"), target, timing)
-}
-
 fn solid(rgba: Rgba) -> ColorValue {
     ColorValue::Rgba(rgba[0], rgba[1], rgba[2], rgba[3])
 }
@@ -1062,106 +1737,45 @@ struct Emitter<'a> {
     app: *mut c_void,
 }
 
-impl Emitter<'_> {
-    fn emit(&self, node: &RetainedNode, depth: usize) -> Result<PhoenixAnyElement, GpuiError> {
-        if depth > MAX_DEPTH {
-            return Err(GpuiError::Slot(format!(
-                "element tree is deeper than {MAX_DEPTH} levels"
-            )));
-        }
-        if matches!(
-            node.content,
-            UiContent::ManaSwitch { .. }
-                | UiContent::ManaCheckbox { .. }
-                | UiContent::ManaRadio { .. }
-        ) {
-            if let Some(control) = self.emit_native_control(node) {
-                return Ok(control);
-            }
-            let drawn = resolve_node_tree(self.tokens, node.clone(), SunriseCaps::empty());
-            return self.emit(&drawn, depth + 1);
-        }
+impl<'a> Emitter<'a> {
+    fn open_div(
+        &self,
+        id: &str,
+        tooltip: Option<&str>,
+        style: &UiStyle,
+        blocks_clicks: bool,
+        blocks_scroll: bool,
+    ) -> DivGuard<'a> {
         let mut div = DivGuard::new(self.host);
-        if !node.id.is_empty() {
-            self.host.gpui_div_set_id_str(&mut div.buf, &node.id);
+        if !id.is_empty() {
+            self.host.gpui_div_set_id_str(&mut div.buf, id);
         }
-        if let Some(tip) = &node.tooltip {
+        if let Some(tip) = tooltip {
             self.host.gpui_div_set_tooltip(&mut div.buf, tip);
         }
-        if node.style.taffy.overflow_y == Some(OverflowValue::Scroll) {
-            note_box(&node.id, zoomed(vertical_padding(&node.style)));
+        if style.taffy.overflow_y == Some(OverflowValue::Scroll) {
+            note_box(id, zoomed(vertical_padding(style)));
         }
-        if node.blocks_clicks {
-            self.host
-                .gpui_div_block_mouse(&mut div.buf, node.blocks_scroll);
+        if blocks_clicks {
+            self.host.gpui_div_block_mouse(&mut div.buf, blocks_scroll);
         }
         patch_div_style_with(
             self.host,
             &mut div.buf,
             self.patcher,
             self.tokens,
-            &node.style.taffy,
-            &node.style.visual,
-            Some(&node.style.extra),
+            &style.taffy,
+            &style.visual,
+            Some(&style.extra),
         );
-        self.set_shadows(&mut div, node);
-
-        match &node.content {
-            UiContent::Text(s) | UiContent::WrappedText(s) => {
-                self.host.gpui_div_set_text(&mut div.buf, s);
-                if let Some(child) = self.host.gpui_shared_string_into_any(s) {
-                    div.push_child(child)?;
-                }
-            }
-            UiContent::Svg {
-                path, size, color, ..
-            } => {
-                let rgba = color
-                    .as_ref()
-                    .and_then(|c| self.tokens.resolve_color(c))
-                    .unwrap_or(self.tokens.interactive_hover);
-                if let Some(svg) = self
-                    .host
-                    .gpui_svg_into_any(path, LengthValue::Px(*size), srgba_to_hsla(rgba))
-                {
-                    div.push_child(svg)?;
-                }
-            }
-            UiContent::Picture { path, size } => {
-                let radius = node.style.visual.corner_radii.map_or(0.0, |radii| radii.top);
-                let picture = self
-                    .host
-                    .gpui_picture_into_any(path, *size, radius)
-                    .or_else(|| self.picture_placeholder(*size));
-                if let Some(picture) = picture {
-                    div.push_child(picture)?;
-                }
-            }
-            UiContent::ManaIcon {
-                icon_id,
-                size,
-                active,
-            } => {
-                if let Some(icon) =
-                    self.host
-                        .mana_icon_into_any(&node.id, *icon_id, *size, *active, self.app)
-                {
-                    div.push_child(icon)?;
-                }
-            }
-            _ => {}
-        }
-        for child in &node.children {
-            let child = self.emit(child, depth + 1)?;
-            div.push_child(child)?;
-        }
-        Ok(div.into_any())
+        self.set_shadows(&mut div, style);
+        div
     }
 
     fn picture_placeholder(&self, size: f32) -> Option<PhoenixAnyElement> {
         let color = self
             .tokens
-            .resolve_color(&mana("icon_muted"))
+            .resolve_token("icon_muted")
             .unwrap_or(self.tokens.interactive_hover);
         self.host.gpui_svg_into_any(
             PICTURE_PLACEHOLDER,
@@ -1206,8 +1820,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn set_shadows(&self, div: &mut DivGuard<'_>, node: &RetainedNode) {
-        let Some(specs) = &node.style.visual.box_shadow else {
+    fn set_shadows(&self, div: &mut DivGuard<'_>, style: &UiStyle) {
+        let Some(specs) = &style.visual.box_shadow else {
             return;
         };
         let Some(offset) = self.patcher.map().field("box_shadow") else {

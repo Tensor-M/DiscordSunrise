@@ -1,5 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{BindTarget, HandlerId, OwnedUiEvent, UiEvent};
@@ -272,6 +274,16 @@ type SettingMutator = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 static INTERACTION_STORE: OnceLock<RwLock<InteractionStore>> = OnceLock::new();
 static OWNED_EVENT_SINKS: OnceLock<Mutex<Vec<OwnedEventSink>>> = OnceLock::new();
 static LOCAL_SETTINGS_MUTATOR: Mutex<Option<SettingMutator>> = Mutex::new(None);
+static CONTROL_STATE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_control_state_version() {
+    CONTROL_STATE_VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn control_state_version() -> u64 {
+    CONTROL_STATE_VERSION.load(Ordering::Acquire)
+}
 
 fn store() -> &'static RwLock<InteractionStore> {
     INTERACTION_STORE.get_or_init(|| RwLock::new(InteractionStore::default()))
@@ -401,11 +413,10 @@ pub fn get_local_bind_number(surface_id: &str, key: &str) -> Option<f32> {
         .copied()
 }
 
-pub fn register_interactive_target(spec: InteractiveTargetSpec) {
+fn register_interactive_target_locked(guard: &mut InteractionStore, spec: InteractiveTargetSpec) {
     if spec.element_id.is_empty() {
         return;
     }
-    let mut guard = store().write();
     if let (Some(hid), Some(pid)) = (spec.handler_id, spec.plugin_id.as_ref()) {
         guard.handler_owners.insert(hid, pid.clone());
     }
@@ -436,6 +447,7 @@ pub fn register_interactive_target(spec: InteractiveTargetSpec) {
                     if !focused_match && &buf.value != val {
                         buf.value = val.clone();
                         buf.cursor_byte = buf.value.len();
+                        bump_control_state_version();
                     }
                 }
                 buf.handler_id = spec.handler_id;
@@ -445,6 +457,257 @@ pub fn register_interactive_target(spec: InteractiveTargetSpec) {
         }
     }
     guard.targets.insert(spec.element_id.clone(), spec);
+}
+
+pub fn register_interactive_target(spec: InteractiveTargetSpec) {
+    if spec.element_id.is_empty() {
+        return;
+    }
+    let mut guard = store().write();
+    register_interactive_target_locked(&mut guard, spec);
+}
+
+pub(crate) struct PointerSnapshot {
+    pub hovered: Option<String>,
+    pub dragged: Option<String>,
+    pub pressed: Option<String>,
+    pub is_press_over: bool,
+}
+
+/// Captures hovered, dragged, and pressed element IDs under a single read lock.
+pub(crate) fn pointer_snapshot() -> PointerSnapshot {
+    let guard = store().read();
+    let (pressed, is_press_over) = if guard.pressed.is_some() {
+        (guard.pressed.clone(), false)
+    } else {
+        match &guard.released {
+            Some((id, until)) if Instant::now() < *until => (Some(id.clone()), true),
+            _ => (None, false),
+        }
+    };
+    PointerSnapshot {
+        hovered: guard.hovered.clone(),
+        dragged: guard.active_slider.as_ref().map(|d| d.element_id.clone()),
+        pressed,
+        is_press_over,
+    }
+}
+
+pub(crate) struct NodeRegistration {
+    pub element_id: String,
+    pub target: Option<InteractiveTargetSpec>,
+    pub clip: Option<String>,
+    pub inert: bool,
+    pub disabled: bool,
+    pub pointer_sensitive: bool,
+}
+
+pub(crate) struct BorrowedRegistration<'a> {
+    pub element_id: &'a str,
+    pub layer: PaintLayer,
+    pub plugin_id: Option<&'a str>,
+    pub surface_id: Option<&'a str>,
+    pub handler_id: Option<HandlerId>,
+    pub bind: Option<&'a BindTarget>,
+    pub on_click: Option<&'a Arc<dyn Fn() + Send + Sync>>,
+    pub on_change: Option<&'a Arc<dyn Fn(UiEvent) + Send + Sync>>,
+    pub slider: Option<SliderDragSpec>,
+    pub focus_input: Option<&'a (String, bool, bool, Option<String>)>,
+    pub needs_target: bool,
+    pub clip: Option<Rc<str>>,
+    pub inert: bool,
+    pub disabled: bool,
+    pub pointer_sensitive: bool,
+}
+
+fn target_matches_borrowed(
+    existing: &InteractiveTargetSpec,
+    reg: &BorrowedRegistration<'_>,
+) -> bool {
+    let on_click_eq = match (&existing.on_click, reg.on_click) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    let on_change_eq = match (&existing.on_change, reg.on_change) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    let focus_eq = match reg.focus_input {
+        Some((key, numeric, secret, value)) => {
+            existing.focus_input_key.as_deref() == Some(key.as_str())
+                && existing.focus_numeric == *numeric
+                && existing.focus_secret == *secret
+                && existing.focus_initial_value.as_deref() == value.as_deref()
+        }
+        None => {
+            existing.focus_input_key.is_none()
+                && !existing.focus_numeric
+                && !existing.focus_secret
+                && existing.focus_initial_value.is_none()
+        }
+    };
+    existing.layer == reg.layer
+        && existing.plugin_id.as_deref() == reg.plugin_id
+        && existing.surface_id.as_deref() == reg.surface_id
+        && existing.handler_id == reg.handler_id
+        && existing.bind.as_ref() == reg.bind
+        && on_click_eq
+        && on_change_eq
+        && existing.slider == reg.slider
+        && focus_eq
+}
+
+/// Applies all per-node interaction registrations from a borrowed render pass under one write lock,
+/// skipping allocations for entries already matching the store.
+pub(crate) fn flush_borrowed_interaction_batch(batch: &[BorrowedRegistration<'_>]) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut guard = store().write();
+    for reg in batch {
+        if reg.needs_target {
+            let skip = guard
+                .targets
+                .get(reg.element_id)
+                .is_some_and(|existing| target_matches_borrowed(existing, reg))
+                && reg.handler_id.is_none_or(|h| {
+                    guard.handler_owners.get(&h).map(String::as_str) == Some(reg.element_id)
+                });
+            if !skip {
+                let (focus_key, focus_numeric, focus_secret, focus_value) = match reg.focus_input {
+                    Some((key, numeric, secret, value)) => {
+                        (Some(key.clone()), *numeric, *secret, value.clone())
+                    }
+                    None => (None, false, false, None),
+                };
+                let id = reg.element_id.to_owned();
+                register_interactive_target_locked(
+                    &mut guard,
+                    InteractiveTargetSpec {
+                        element_id: id.clone(),
+                        node_key: id,
+                        layer: reg.layer,
+                        plugin_id: reg.plugin_id.map(str::to_owned),
+                        surface_id: reg.surface_id.map(str::to_owned),
+                        handler_id: reg.handler_id,
+                        bind: reg.bind.cloned(),
+                        on_click: reg.on_click.cloned(),
+                        on_change: reg.on_change.cloned(),
+                        slider: reg.slider,
+                        focus_input_key: focus_key,
+                        focus_numeric,
+                        focus_secret,
+                        focus_initial_value: focus_value,
+                    },
+                );
+            }
+        }
+        match reg.clip.as_deref() {
+            Some(container) => {
+                if guard.clip_containers.get(reg.element_id).map(String::as_str) != Some(container) {
+                    guard
+                        .clip_containers
+                        .insert(reg.element_id.to_owned(), container.to_owned());
+                }
+            }
+            None => {
+                if guard.clip_containers.contains_key(reg.element_id) {
+                    guard.clip_containers.remove(reg.element_id);
+                }
+            }
+        }
+        if reg.inert {
+            if !guard.inert.contains(reg.element_id) {
+                guard.inert.insert(reg.element_id.to_owned());
+            }
+        } else if guard.inert.contains(reg.element_id) {
+            guard.inert.remove(reg.element_id);
+        }
+        if reg.disabled {
+            if !guard.disabled.contains(reg.element_id) {
+                guard.disabled.insert(reg.element_id.to_owned());
+            }
+        } else if guard.disabled.contains(reg.element_id) {
+            guard.disabled.remove(reg.element_id);
+        }
+        if reg.pointer_sensitive && !guard.pointer_sensitive.contains(reg.element_id) {
+            guard.pointer_sensitive.insert(reg.element_id.to_owned());
+        }
+    }
+}
+
+/// Applies all per-node interaction registrations from a single render pass under one write lock.
+pub(crate) fn flush_interaction_batch(batch: Vec<NodeRegistration>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut guard = store().write();
+    for reg in batch {
+        if let Some(spec) = reg.target {
+            let skip = guard.targets.get(&spec.element_id).is_some_and(|existing| {
+                let on_click_eq = match (&existing.on_click, &spec.on_click) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                let on_change_eq = match (&existing.on_change, &spec.on_change) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                existing.layer == spec.layer
+                    && existing.plugin_id == spec.plugin_id
+                    && existing.surface_id == spec.surface_id
+                    && existing.handler_id == spec.handler_id
+                    && existing.bind == spec.bind
+                    && on_click_eq
+                    && on_change_eq
+                    && existing.slider == spec.slider
+                    && existing.focus_input_key == spec.focus_input_key
+                    && existing.focus_numeric == spec.focus_numeric
+                    && existing.focus_secret == spec.focus_secret
+                    && existing.focus_initial_value == spec.focus_initial_value
+            }) && spec.handler_id.is_none_or(|h| {
+                guard.handler_owners.get(&h).map(String::as_str) == Some(spec.element_id.as_str())
+            });
+            if !skip {
+                register_interactive_target_locked(&mut guard, spec);
+            }
+        }
+        match reg.clip {
+            Some(container) => {
+                if guard.clip_containers.get(&reg.element_id).map(String::as_str)
+                    != Some(container.as_str())
+                {
+                    guard.clip_containers.insert(reg.element_id.clone(), container);
+                }
+            }
+            None => {
+                if guard.clip_containers.contains_key(&reg.element_id) {
+                    guard.clip_containers.remove(&reg.element_id);
+                }
+            }
+        }
+        if reg.inert {
+            if !guard.inert.contains(&reg.element_id) {
+                guard.inert.insert(reg.element_id.clone());
+            }
+        } else if guard.inert.contains(&reg.element_id) {
+            guard.inert.remove(&reg.element_id);
+        }
+        if reg.disabled {
+            if !guard.disabled.contains(&reg.element_id) {
+                guard.disabled.insert(reg.element_id.clone());
+            }
+        } else if guard.disabled.contains(&reg.element_id) {
+            guard.disabled.remove(&reg.element_id);
+        }
+        if reg.pointer_sensitive && !guard.pointer_sensitive.contains(&reg.element_id) {
+            guard.pointer_sensitive.insert(reg.element_id);
+        }
+    }
 }
 
 /// The control under the pointer. Rendering reads this to pick hover colours.
@@ -480,37 +743,6 @@ pub fn set_pressed_element(id: Option<&str>) -> bool {
         .filter(|_| id.is_none())
         .zip(since.map(|at| at + MIN_PRESS_SHOWN));
     true
-}
-
-/// The control to draw as pressed, and whether that is only for the rest of a quick click.
-pub(crate) fn pressed_look() -> (Option<String>, bool) {
-    let guard = store().read();
-    if guard.pressed.is_some() {
-        return (guard.pressed.clone(), false);
-    }
-    match &guard.released {
-        Some((id, until)) if Instant::now() < *until => (Some(id.clone()), true),
-        _ => (None, false),
-    }
-}
-
-/// Notes the element that crops `id`. What has scrolled out of it cannot be clicked.
-pub(crate) fn set_clip_container(id: &str, container: Option<&str>) {
-    let known = store().read().clip_containers.get(id).map(String::as_str) == container;
-    if id.is_empty() || known {
-        return;
-    }
-    let mut guard = store().write();
-    match container {
-        Some(container) => {
-            guard
-                .clip_containers
-                .insert(id.to_owned(), container.to_owned());
-        }
-        None => {
-            guard.clip_containers.remove(id);
-        }
-    }
 }
 
 /// Whether the part of `id` at this point has scrolled out of view.
@@ -602,6 +834,7 @@ pub fn set_pending_value(id: &str, value: ControlValue) {
         .write()
         .pending_values
         .insert(id.to_owned(), (value, Instant::now()));
+    bump_control_state_version();
 }
 
 /// The value `id` should show, given what the host last reported.
@@ -612,6 +845,7 @@ pub fn shown_value(id: &str, reported: ControlValue) -> ControlValue {
     };
     if since.elapsed() > PENDING_VALUE_TIMEOUT {
         store().write().pending_values.remove(id);
+        bump_control_state_version();
         return reported;
     }
     value
@@ -657,11 +891,16 @@ pub fn settle_pending_values(started: Instant) -> bool {
     let mut guard = store().write();
     let before = guard.pending_values.len();
     guard.pending_values.retain(|_, (_, since)| *since > started);
-    guard.pending_values.len() != before
+    let settled = guard.pending_values.len() != before;
+    if settled {
+        bump_control_state_version();
+    }
+    settled
 }
 
 pub fn forget_pending_values() {
     store().write().pending_values.clear();
+    bump_control_state_version();
 }
 
 pub fn clear_retained_targets_for_surface(surface_prefix: &str) {
@@ -736,6 +975,7 @@ pub fn set_focused_input_key(key: Option<&str>) {
         }
         guard.focused_input = key.map(str::to_owned);
     }
+    bump_control_state_version();
     crate::animations::request_animation_frame_pace();
 }
 
@@ -765,6 +1005,7 @@ pub fn set_text_input_value(key: &str, value: impl Into<String>) {
     let entry = guard.inputs.entry(key.to_owned()).or_default();
     entry.value = val;
     entry.cursor_byte = len;
+    bump_control_state_version();
 }
 
 pub fn handle_focused_input_char(codepoint: u32) -> bool {
@@ -791,6 +1032,7 @@ pub fn handle_focused_input_char(codepoint: u32) -> bool {
         )
     };
     if changed {
+        bump_control_state_version();
         dispatch_input_mutation(
             cb_key.as_deref(),
             bind.as_ref(),
@@ -881,6 +1123,7 @@ pub fn handle_focused_input_key_down(vk: u32, ctrl: bool) -> bool {
         );
     }
     if changed || caret_moved || clear_focus || submit {
+        bump_control_state_version();
         crate::animations::request_animation_frame_pace();
     }
     true
@@ -931,6 +1174,7 @@ pub fn begin_slider_drag_at(element_id: &str, rect: ClipRectF, logical_x: f32) -
             moved: false,
         });
     }
+    bump_control_state_version();
     update_active_slider_drag(logical_x)
 }
 
@@ -980,6 +1224,7 @@ pub fn update_active_slider_drag(logical_x: f32) -> bool {
             slider.value = snapped;
         }
     }
+    bump_control_state_version();
     emit_slider_value(&drag.element_id, snapped, SliderPhase::Dragging);
     crate::animations::request_animation_frame_pace();
     true
@@ -1024,6 +1269,7 @@ pub fn end_active_slider_drag() -> bool {
     let Some(drag) = store().write().active_slider.take() else {
         return false;
     };
+    bump_control_state_version();
     if drag.moved {
         // Only if letting go gives the host something to do, because that is what settles it.
         let is_saved = store().read().targets.get(&drag.element_id).is_some_and(|t| {
@@ -1040,11 +1286,6 @@ pub fn end_active_slider_drag() -> bool {
 
 pub fn is_slider_dragging() -> bool {
     store().read().active_slider.is_some()
-}
-
-pub(crate) fn dragged_slider_id() -> Option<String> {
-    let guard = store().read();
-    Some(guard.active_slider.as_ref()?.element_id.clone())
 }
 
 pub fn is_slider_dragged(element_id: &str) -> bool {

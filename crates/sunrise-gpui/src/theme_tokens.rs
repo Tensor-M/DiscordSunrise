@@ -240,12 +240,19 @@ impl ColorToken {
             .strip_prefix("var(")
             .and_then(|s| s.strip_suffix(')'))
             .map(str::trim)
-            .unwrap_or(trimmed);
-        let norm = inner
-            .trim_start_matches("--")
-            .replace(['-', '.'], "_")
-            .to_ascii_lowercase();
-        match norm.as_str() {
+            .unwrap_or(trimmed)
+            .trim_start_matches("--");
+        let norm: std::borrow::Cow<'_, str> =
+            if inner.bytes().all(|b| !b.is_ascii_uppercase() && b != b'-' && b != b'.') {
+                std::borrow::Cow::Borrowed(inner)
+            } else {
+                std::borrow::Cow::Owned(inner.replace(['-', '.'], "_").to_ascii_lowercase())
+            };
+        Self::match_normalized(&norm).unwrap_or_else(|| Self::Named(norm.into_owned()))
+    }
+
+    fn match_normalized(norm: &str) -> Option<Self> {
+        Some(match norm {
             "bg_base" | "background_base" | "background_base_lower" => Self::BgBase,
             "background_primary" | "bg_primary" => Self::BgPrimary,
             "background_secondary" | "bg_secondary" | "bg_secondary_alt" => Self::BgSecondary,
@@ -287,8 +294,8 @@ impl ColorToken {
             "warning" | "status_warning" | "text_warning" => Self::Warning,
             "danger" | "status_danger" | "text_danger" | "error" => Self::Danger,
             "badge_bg" => Self::BadgeBg,
-            _ => Self::Named(norm),
-        }
+            _ => return None,
+        })
     }
 
     pub fn to_color_value(&self) -> ColorValue {
@@ -537,18 +544,37 @@ impl ManaThemeTokens {
             })
     }
 
+    pub fn resolve_token(&self, name: &str) -> Option<[u8; 4]> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("transparent") {
+            return Some([0, 0, 0, 0]);
+        }
+        if let Some(rgba) = parse_css_rgba_token(trimmed) {
+            return Some(rgba);
+        }
+        let inner = trimmed
+            .strip_prefix("var(")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .unwrap_or(trimmed)
+            .trim_start_matches("--");
+        let norm: std::borrow::Cow<'_, str> =
+            if inner.bytes().all(|b| !b.is_ascii_uppercase() && b != b'-' && b != b'.') {
+                std::borrow::Cow::Borrowed(inner)
+            } else {
+                std::borrow::Cow::Owned(inner.replace(['-', '.'], "_").to_ascii_lowercase())
+            };
+        if let Some(token) = ColorToken::match_normalized(&norm) {
+            Some(self.color(&token))
+        } else {
+            self.named_color(&norm)
+        }
+    }
+
     pub fn resolve_color(&self, value: &ColorValue) -> Option<[u8; 4]> {
         match value {
             ColorValue::Rgba(r, g, b, a) => Some([*r, *g, *b, *a]),
-            ColorValue::Token(name) => {
-                if let Some(rgba) = parse_css_rgba_token(name) {
-                    return Some(rgba);
-                }
-                match ColorToken::parse(name) {
-                    ColorToken::Named(norm) => self.named_color(&norm),
-                    other => Some(self.color(&other)),
-                }
-            }
+            ColorValue::Token(name) => self.resolve_token(name),
         }
     }
 }

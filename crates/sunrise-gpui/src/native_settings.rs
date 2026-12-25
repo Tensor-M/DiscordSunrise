@@ -19,7 +19,7 @@ use crate::redraw::{RedrawSurface, redraw_surface};
 mod page;
 
 pub use crate::settings_shell::*;
-pub use page::build_settings_page;
+pub use page::{build_settings_page, build_settings_page_shared};
 pub(crate) use page::{is_outside_pane, pane_anchor_id};
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
@@ -271,6 +271,16 @@ pub struct NativeSettingsPageSnapshot {
 }
 
 impl NativeSettingsPageSnapshot {
+    fn same_page_content(&self, other: &Self) -> bool {
+        self.build_version == other.build_version
+            && self.telemetry_shield_enabled == other.telemetry_shield_enabled
+            && self.quarantined_count == other.quarantined_count
+            && self.plugins == other.plugins
+            && self.marketplace == other.marketplace
+            && self.themes == other.themes
+            && self.marketplace_status == other.marketplace_status
+    }
+
     /// None if the plugin is not installed.
     fn is_plugin_enabled(&self, plugin_id: &str) -> Option<bool> {
         match self.plugins.iter().find(|p| p.id == plugin_id) {
@@ -328,6 +338,7 @@ impl NativeSettingsPageSnapshot {
 
 #[derive(Clone, Default)]
 struct SettingsUiState {
+    version: u64,
     active_tab: SunriseSettingsTab,
     search_query: String,
     search_focused: bool,
@@ -373,16 +384,36 @@ impl SettingsUiState {
 
 type ActionCallback = Arc<dyn Fn(NativeSettingsAction) + Send + Sync>;
 
+struct VersionedSnapshot {
+    version: u64,
+    snapshot: Arc<NativeSettingsPageSnapshot>,
+}
+
+impl Default for VersionedSnapshot {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            snapshot: Arc::new(NativeSettingsPageSnapshot::default()),
+        }
+    }
+}
+
 static CALLBACKS_INIT: Once = Once::new();
-static PAGE_SNAPSHOT: OnceLock<RwLock<NativeSettingsPageSnapshot>> = OnceLock::new();
+static PAGE_SNAPSHOT: OnceLock<RwLock<VersionedSnapshot>> = OnceLock::new();
 static ACTION_CALLBACK: Mutex<Option<ActionCallback>> = Mutex::new(None);
 static SETTINGS_UI_STATE: OnceLock<Mutex<SettingsUiState>> = OnceLock::new();
+static NEXT_UI_STATE_VERSION: AtomicU64 = AtomicU64::new(1);
 static SETTINGS_TEXT_INPUT_FOCUSED: AtomicBool = AtomicBool::new(false);
 static NATIVE_ACTION_CLICKS: AtomicU64 = AtomicU64::new(0);
 static GRID_COLUMNS: AtomicUsize = AtomicUsize::new(DEFAULT_GRID_COLUMNS);
 
-fn snapshot_store() -> &'static RwLock<NativeSettingsPageSnapshot> {
-    PAGE_SNAPSHOT.get_or_init(|| RwLock::new(NativeSettingsPageSnapshot::default()))
+fn snapshot_store() -> &'static RwLock<VersionedSnapshot> {
+    PAGE_SNAPSHOT.get_or_init(|| RwLock::new(VersionedSnapshot::default()))
+}
+
+fn current_snapshot() -> (u64, Arc<NativeSettingsPageSnapshot>) {
+    let guard = snapshot_store().read();
+    (guard.version, Arc::clone(&guard.snapshot))
 }
 
 fn ui_state() -> &'static Mutex<SettingsUiState> {
@@ -392,6 +423,7 @@ fn ui_state() -> &'static Mutex<SettingsUiState> {
 fn update_state<R>(change: impl FnOnce(&mut SettingsUiState) -> R) -> R {
     let mut st = ui_state().lock();
     let out = change(&mut st);
+    st.version = NEXT_UI_STATE_VERSION.fetch_add(1, Ordering::Relaxed);
     SETTINGS_TEXT_INPUT_FOCUSED.store(st.search_focused, Ordering::Release);
     out
 }
@@ -574,10 +606,14 @@ pub fn update_native_settings_snapshot(snapshot: NativeSettingsPageSnapshot) {
     ensure_shell_callbacks();
     let has_changed = {
         let mut shown = snapshot_store().write();
-        // The page does not show this count, and it goes up all the time.
-        shown.blocked_telemetry_count = snapshot.blocked_telemetry_count;
-        let has_changed = *shown != snapshot;
-        *shown = snapshot;
+        // The page does not show blocked_telemetry_count, and it goes up all the time.
+        let has_changed = !shown.snapshot.same_page_content(&snapshot);
+        if has_changed {
+            shown.version = shown.version.wrapping_add(1);
+            shown.snapshot = Arc::new(snapshot);
+        } else if shown.snapshot.blocked_telemetry_count != snapshot.blocked_telemetry_count {
+            shown.snapshot = Arc::new(snapshot);
+        }
         has_changed
     };
     if has_changed && crate::settings_shell::is_sunrise_settings_page_active() {
@@ -651,7 +687,7 @@ pub fn active_plugin_settings_modal_id() -> Option<String> {
 
 pub fn open_plugin_settings_modal(plugin_id: &str) -> bool {
     ensure_shell_callbacks();
-    if snapshot_store().read().is_plugin_enabled(plugin_id).is_none() {
+    if snapshot_store().read().snapshot.is_plugin_enabled(plugin_id).is_none() {
         return false;
     }
     let replaced = update_state(|st| {
@@ -814,7 +850,7 @@ pub fn selected_marketplace_detail_id() -> Option<String> {
 
 pub fn open_marketplace_detail(plugin_id: &str) -> bool {
     ensure_shell_callbacks();
-    if snapshot_store().read().package(plugin_id).is_none() {
+    if snapshot_store().read().snapshot.package(plugin_id).is_none() {
         return false;
     }
     show_marketplace_page(Some(plugin_id));
@@ -1043,7 +1079,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
         return open_plugin_settings_modal(pid);
     }
     if let Some(pid) = element_id.strip_prefix("sunrise-plugin-toggle-") {
-        let reported = snapshot_store().read().is_plugin_enabled(pid);
+        let reported = snapshot_store().read().snapshot.is_plugin_enabled(pid);
         return toggle(element_id, reported, |next_enabled| {
             NativeSettingsAction::TogglePlugin {
                 plugin_id: pid.to_owned(),
@@ -1054,6 +1090,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
     if let Some(tid) = element_id.strip_prefix("sunrise-theme-toggle-") {
         let reported = snapshot_store()
             .read()
+            .snapshot
             .themes
             .iter()
             .find(|t| t.id == tid)
@@ -1068,6 +1105,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
     if let Some(compound) = element_id.strip_prefix("sunrise-plugin-setting-") {
         let found = snapshot_store()
             .read()
+            .snapshot
             .setting(compound)
             .map(|(plugin, item)| (plugin.id.clone(), item.key.clone(), item.bool_value));
         let Some((plugin_id, key, reported)) = found else {
@@ -1092,7 +1130,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
     }
     if let Some(compound) = element_id
         .strip_prefix("sunrise-modal-select-trigger-")
-        .filter(|compound| snapshot_store().read().setting(compound).is_some())
+        .filter(|compound| snapshot_store().read().snapshot.setting(compound).is_some())
     {
         set_focused_input_key(None);
         update_state(|st| {
@@ -1106,6 +1144,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
     if let Some(compound) = element_id.strip_prefix("sunrise-modal-action-") {
         let found = snapshot_store()
             .read()
+            .snapshot
             .setting(compound)
             .map(|(plugin, item)| (plugin.id.clone(), item.key.clone()));
         let Some((plugin_id, key)) = found else {
@@ -1116,7 +1155,7 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
         return true;
     }
     if let Some(rest) = element_id.strip_prefix("sunrise-modal-select-opt-") {
-        let found = snapshot_store().read().setting_option(rest);
+        let found = snapshot_store().read().snapshot.setting_option(rest);
         let Some((pid, key, value)) = found else {
             return false;
         };
@@ -1208,10 +1247,11 @@ fn dispatch_package_control(element_id: &str) -> bool {
     let github_page = {
         let snap = snapshot_store().read();
         if let Some(pid) = rest.strip_prefix("report-") {
-            snap.package(pid)
-                .map(|package| report_plugin_url(package, &snap.build_version))
+            snap.snapshot
+                .package(pid)
+                .map(|package| report_plugin_url(package, &snap.snapshot.build_version))
         } else if let Some(pid) = rest.strip_prefix("source-") {
-            snap.package(pid).and_then(plugin_source_url)
+            snap.snapshot.package(pid).and_then(plugin_source_url)
         } else {
             None
         }
@@ -1225,7 +1265,7 @@ fn dispatch_package_control(element_id: &str) -> bool {
         .strip_prefix("sunrise-market-copy-hash-")
         .or_else(|| element_id.strip_prefix("sunrise-overflow-item-copy-"))
     {
-        let Some(item) = snapshot_store().read().package(pid).cloned() else {
+        let Some(item) = snapshot_store().read().snapshot.package(pid).cloned() else {
             return false;
         };
         let summary = format!(
@@ -1248,6 +1288,7 @@ fn dispatch_package_control(element_id: &str) -> bool {
     if let Some(pid) = rest.strip_prefix("link-discord-") {
         let invite = snapshot_store()
             .read()
+            .snapshot
             .package(pid)
             .and_then(|m| m.discord_server.clone());
         return invite.is_some_and(|url| open_validated_discord_invite(&url));
