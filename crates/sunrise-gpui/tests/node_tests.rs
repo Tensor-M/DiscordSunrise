@@ -13,9 +13,8 @@ use sunrise_gpui::avatar_dots::{
 };
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::dom_mutations::{
-    ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
-    INTERACTIVITY_ELEMENT_ID_OFFSET, global_mutation_engine, install_div_request_layout_orig_ptr,
-    read_div_children, register_global_mutation_engine, sunrise_div_request_layout_detour,
+    ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule, global_mutation_engine,
+    install_div_request_layout_orig_ptr, register_global_mutation_engine,
 };
 use sunrise_gpui::interaction::register_owned_ui_event_sink;
 use sunrise_gpui::node_tree::{
@@ -29,6 +28,9 @@ use sunrise_gpui::seams::{
 use sunrise_gpui::splicer::{
     PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps,
     SimulatedPhoenixHostOps, VNodeMaterializer, register_global_materializer,
+};
+use sunrise_gpui::test_support::{
+    DrawableDivLayoutBuilder, PhoenixElementId, mock_div_request_layout_noop,
 };
 
 const WORDS: usize = 34;
@@ -273,8 +275,6 @@ unsafe extern "C" fn mock_render_plain(
     out
 }
 
-unsafe extern "C" fn mock_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
-
 struct Discord {
     host: Arc<SimulatedPhoenixHostOps>,
     engine: Arc<GuiMutationEngine>,
@@ -320,7 +320,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
         install_nodes_from_locators(BASE, &locators, |va| functions[va - BASE - 1].1);
         install_node_render_orig_ptr(mock_render as *mut c_void);
         install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
-        install_div_request_layout_orig_ptr(mock_layout as *mut c_void);
+        install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
 
         let host = Arc::new(SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET));
         let patcher = StyleRefinementPatcher::canonical();
@@ -389,37 +389,13 @@ fn lay_out(discord: &Discord, name: &str) -> usize {
 }
 
 fn lay_out_as(discord: &Discord, name: &str, number: Option<u64>) -> usize {
-    let host = discord.host.as_ref();
-    let mut div = [0; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div);
-    unsafe {
-        let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
-        let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        match number {
-            Some(number) => {
-                id.write(5);
-                word(id, 8).write(number);
-                write_text(id.add(16), name);
-            }
-            None => {
-                id.write(2);
-                write_text(id.add(8), name);
-            }
-        }
-    }
-    let mut drawable = [0u64; 0x22];
-    let null = std::ptr::null_mut();
-    unsafe {
-        let start = drawable.as_mut_ptr() as *mut u8;
-        std::ptr::copy_nonoverlapping(div.as_ptr(), start.add(0x88), PHOENIX_DIV_SIZE);
-        sunrise_div_request_layout_detour(start, null, null);
-        sunrise_div_request_layout_detour(start, null, null);
-        std::ptr::copy_nonoverlapping(start.add(0x88), div.as_mut_ptr(), PHOENIX_DIV_SIZE);
-    }
-    let children = read_div_children(host, &div).len();
-    let element = host.gpui_div_into_any(&mut div);
-    host.release_any_element(element);
-    children
+    let element_id = match number {
+        Some(number) => PhoenixElementId::Numbered(name, number),
+        None => PhoenixElementId::Named(name),
+    };
+    DrawableDivLayoutBuilder::new(discord.host.as_ref(), element_id)
+        .passes(2)
+        .run_layout()
 }
 
 fn host_of(row: &str) -> String {

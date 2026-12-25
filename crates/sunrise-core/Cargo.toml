@@ -28,6 +28,7 @@ tracing-subscriber.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
+sunrise-gpui = { workspace = true, features = ["test-support"] }
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true

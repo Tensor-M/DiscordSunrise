@@ -6173,6 +6173,7 @@ dependencies = [
  "smallvec",
  "sunrise-abi",
  "sunrise-css",
+ "sunrise-gpui",
  "thiserror 2.0.21",
  "tracing",
  "webview2-com",

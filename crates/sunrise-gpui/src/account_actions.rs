@@ -180,40 +180,24 @@ unsafe fn only_account(bindings: AccountBindings, app: *mut c_void) -> Option<Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        mock_accounts_identity, mock_app_update_bindings, mock_first_account_identity,
+        mock_first_account_null,
+    };
 
     const COUNT_AT: usize = 1;
     const CLIENT_AT: usize = 2;
     const ID_AT: usize = 3;
 
-    unsafe extern "C" fn accounts(app: *mut c_void) -> usize {
-        app as usize
-    }
-
-    unsafe extern "C" fn first_account(accounts: usize) -> usize {
-        accounts
-    }
-
-    unsafe extern "C" fn no_account(_accounts: usize) -> usize {
-        0
-    }
-
     unsafe extern "C" fn generation(client: usize) -> u64 {
         unsafe { read_at::<u64>(client, 0) + 1 }
     }
 
-    unsafe extern "C" fn finish_update(_app: *mut c_void) {}
-
-    unsafe extern "C" fn drop_borrow(_guard: *const crate::redraw::AppRefMut) {}
-
     fn bindings() -> AccountBindings {
         AccountBindings {
-            app: AppUpdateBindings {
-                pending_updates_off: 0,
-                finish_update,
-                drop_borrow,
-            },
-            accounts,
-            first_account,
+            app: mock_app_update_bindings(),
+            accounts: mock_accounts_identity,
+            first_account: mock_first_account_identity,
             generation,
             count_off: COUNT_AT * 8,
             client_off: CLIENT_AT * 8,
@@ -236,7 +220,7 @@ mod tests {
         assert_eq!(find(0, bindings()), None);
         assert_eq!(find(2, bindings()), None);
         let nobody = AccountBindings {
-            first_account: no_account,
+            first_account: mock_first_account_null,
             ..bindings()
         };
         assert_eq!(find(1, nobody), None);

@@ -14,16 +14,13 @@ use sunrise_abi::{
 use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::dom_mutations::{
-    DRAWABLE_DIV_INNER_OFFSET, INTERACTIVITY_ELEMENT_ID_OFFSET,
-    install_div_request_layout_orig_ptr, read_div_children, sunrise_div_request_layout_detour,
-};
+use sunrise_gpui::dom_mutations::install_div_request_layout_orig_ptr;
 use sunrise_gpui::native_settings::NativeSettingsAction;
 use sunrise_gpui::slash_commands::{
     Plan, ViewContext, install_chat_plan_orig_ptr, install_chat_submit_orig_ptr,
     install_slash_commands_from_locators, sunrise_chat_plan_detour, sunrise_chat_submit_detour,
 };
-use sunrise_gpui::splicer::PHOENIX_DIV_SIZE;
+use sunrise_gpui::test_support::{DrawableDivLayoutBuilder, mock_div_request_layout_noop};
 
 const PLUGIN: &str = "translate";
 const ME: &str = "1300000000000000001";
@@ -171,31 +168,10 @@ fn press_chatbar_button(session: &SunriseCoreSession) {
     assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
 }
 
-unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
-
 fn is_drawn_on(session: &SunriseCoreSession, name: &'static str) -> bool {
     global_decorations().flush();
     let host = session.bridge().gpui().splicer.host().clone();
-    let host = host.as_ref();
-    let mut div = [0; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div);
-    let mut drawable = [0u64; 0x22];
-    let start = drawable.as_mut_ptr() as *mut u8;
-    unsafe {
-        let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
-        let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        id.write(2);
-        id.add(8).write(sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG);
-        (id.add(16) as *mut *const u8).write(name.as_ptr());
-        (id.add(24) as *mut usize).write(name.len());
-        let inner = start.add(DRAWABLE_DIV_INNER_OFFSET);
-        std::ptr::copy_nonoverlapping(div.as_ptr(), inner, PHOENIX_DIV_SIZE);
-        sunrise_div_request_layout_detour(start, std::ptr::null_mut(), std::ptr::null_mut());
-        std::ptr::copy_nonoverlapping(inner, div.as_mut_ptr(), PHOENIX_DIV_SIZE);
-    }
-    let children = read_div_children(host, &div).len();
-    let element = host.gpui_div_into_any(&mut div);
-    host.release_any_element(element);
+    let children = DrawableDivLayoutBuilder::named(host.as_ref(), name).run_layout();
     global_decorations().on_frame_end();
     children > 0
 }
@@ -211,7 +187,7 @@ fn messages_are_translated_where_they_are_and_before_they_are_sent() {
     let session = SunriseCoreSession::new(config).expect("core session");
     session.bridge().gpui().install_global_singletons();
     session.install_global_ui_callbacks();
-    install_div_request_layout_orig_ptr(discords_layout as *mut c_void);
+    install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
     hook_message_box();
 
     for (key, value) in [

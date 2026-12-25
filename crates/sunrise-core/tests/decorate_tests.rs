@@ -8,12 +8,9 @@ use serde_json::{Value, json};
 use sunrise_abi::{GatewayEvent, GatewayInterceptOutcome, PluginManifest, PluginPermission, ShadowStoreReader};
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig, dispatch_qa_command};
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::dom_mutations::{
-    DRAWABLE_DIV_INNER_OFFSET, INTERACTIVITY_ELEMENT_ID_OFFSET,
-    install_div_request_layout_orig_ptr, read_div_children, sunrise_div_request_layout_detour,
-};
-use sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps};
+use sunrise_gpui::dom_mutations::install_div_request_layout_orig_ptr;
+use sunrise_gpui::splicer::PhoenixHostOps;
+use sunrise_gpui::test_support::{DrawableDivLayoutBuilder, mock_div_request_layout_noop};
 use sunrise_runtime::PermissionBroker;
 
 const PLUGIN: &str = "rows";
@@ -41,28 +38,8 @@ const SOURCE: &str = r#"
 
 static ONE_SESSION: Mutex<()> = Mutex::new(());
 
-unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
-
 fn lay_out(host: &dyn PhoenixHostOps, name: &str) -> usize {
-    let mut div = [0; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div);
-    let mut drawable = [0u64; 0x22];
-    let start = drawable.as_mut_ptr() as *mut u8;
-    unsafe {
-        let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
-        let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        id.write(2);
-        id.add(8).write(PHOENIX_SHARED_STRING_STATIC_FLAG);
-        id.add(16).cast::<*const u8>().write(name.as_ptr());
-        id.add(24).cast::<usize>().write(name.len());
-        let inner = start.add(DRAWABLE_DIV_INNER_OFFSET);
-        std::ptr::copy_nonoverlapping(div.as_ptr(), inner, PHOENIX_DIV_SIZE);
-        sunrise_div_request_layout_detour(start, std::ptr::null_mut(), std::ptr::null_mut());
-        std::ptr::copy_nonoverlapping(inner, div.as_mut_ptr(), PHOENIX_DIV_SIZE);
-    }
-    let children = read_div_children(host, &div).len();
-    let element = host.gpui_div_into_any(&mut div);
-    host.release_any_element(element);
+    let children = DrawableDivLayoutBuilder::named(host, name).run_layout();
     global_decorations().on_frame_end();
     children
 }
@@ -73,7 +50,7 @@ fn start_session(data_dir: &Path) -> Arc<SunriseCoreSession> {
     let session = SunriseCoreSession::new(config).expect("headless core session");
     session.bridge().gpui().install_global_singletons();
     session.install_global_ui_callbacks();
-    install_div_request_layout_orig_ptr(discords_layout as *mut c_void);
+    install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
     session
 }
 

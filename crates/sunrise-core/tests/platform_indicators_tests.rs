@@ -9,12 +9,12 @@ use sunrise_gpui::avatar_dots::{
     install_gpui_avatar_orig_ptr, install_native_avatar_orig_ptr, sunrise_gpui_avatar_detour,
 };
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::dom_mutations::{
-    DRAWABLE_DIV_INNER_OFFSET, INTERACTIVITY_ELEMENT_ID_OFFSET,
-    install_div_request_layout_orig_ptr, sunrise_div_request_layout_detour,
-};
+use sunrise_gpui::dom_mutations::install_div_request_layout_orig_ptr;
 use sunrise_gpui::splicer::{
     PHOENIX_DIV_SIZE, PhoenixAnyElement, PhoenixHostOps, SimulatedPhoenixHostOps,
+};
+use sunrise_gpui::test_support::{
+    DrawableDivLayoutBuilder, PhoenixElementId, mock_div_request_layout_noop,
 };
 
 const ME: u64 = 1_300_000_000_000_000_001;
@@ -27,42 +27,13 @@ enum Name {
     Numbered(&'static str, u64),
 }
 
-unsafe extern "C" fn discords_layout(_: *mut u8, _: *mut c_void, _: *mut c_void) {}
-
 fn lay_out(host: &SimulatedPhoenixHostOps, name: &Name) -> Vec<String> {
-    unsafe fn write_text(at: *mut u8, text: &str) {
-        unsafe {
-            at.write(24);
-            (at.add(8) as *mut *const u8).write(text.as_ptr());
-            (at.add(16) as *mut usize).write(text.len());
-        }
-    }
     let before = host.recorded_tooltips().len();
-    let mut div = [0; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div);
-    let mut drawable = [0u64; 0x22];
-    let start = drawable.as_mut_ptr() as *mut u8;
-    unsafe {
-        let interactivity = *(div.as_ptr().add(8) as *const *mut u8);
-        let id = interactivity.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-        match name {
-            Name::Text(text) => {
-                id.write(2);
-                write_text(id.add(8), text);
-            }
-            Name::Numbered(text, number) => {
-                id.write(5);
-                (id.add(8) as *mut u64).write(*number);
-                write_text(id.add(16), text);
-            }
-        }
-        let inner = start.add(DRAWABLE_DIV_INNER_OFFSET);
-        std::ptr::copy_nonoverlapping(div.as_ptr(), inner, PHOENIX_DIV_SIZE);
-        sunrise_div_request_layout_detour(start, std::ptr::null_mut(), std::ptr::null_mut());
-        std::ptr::copy_nonoverlapping(inner, div.as_mut_ptr(), PHOENIX_DIV_SIZE);
-    }
-    let element = host.gpui_div_into_any(&mut div);
-    host.release_any_element(element);
+    let element_id = match name {
+        Name::Text(text) => PhoenixElementId::Named(text),
+        Name::Numbered(text, number) => PhoenixElementId::Numbered(text, *number),
+    };
+    DrawableDivLayoutBuilder::new(host, element_id).run_layout();
     global_decorations().on_frame_end();
     global_decorations().flush();
     host.recorded_tooltips().split_off(before)
@@ -79,7 +50,7 @@ fn the_icons_follow_the_devices_everywhere() {
     let session = SunriseCoreSession::new(config).expect("core session");
     session.bridge().gpui().install_global_singletons();
     session.install_global_ui_callbacks();
-    install_div_request_layout_orig_ptr(discords_layout as *mut c_void);
+    install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
     session
         .install_marketplace_plugin("platform-indicators")
         .expect("run `bun run --cwd plugins build` first");

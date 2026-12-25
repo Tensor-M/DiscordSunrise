@@ -42,6 +42,7 @@ use sunrise_gpui::splicer::{
     DeferredDrawGuard, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PhoenixHostOps,
     SimulatedPhoenixHostOps, VNodeMaterializer, is_in_deferred_draw,
 };
+use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
 use sunrise_gpui::underlay::UnderlayWallpaper;
 use sunrise_gpui::webview_studio::{
     StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir,
@@ -677,6 +678,7 @@ fn slot_native_to_overlay_degradation_scissor_clip_and_bounds_tree_occlusion() {
 
 #[test]
 fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     let host = Arc::new(SimulatedPhoenixHostOps::new(
         PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET,
     ));
@@ -2016,6 +2018,7 @@ fn composite_asset_source_serves_sunrise_plugin_and_rotated_svgs() {
 
 #[test]
 fn universal_gui_mutation_engine_prepend_append_insert_replace_hide_and_patch_style() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::dom_mutations::{
         ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
         are_dom_mutations_active, clear_children_of_phoenix_div, read_div_children,
@@ -2156,9 +2159,8 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
         sunrise_us_render_nav_item_detour, update_native_settings_snapshot,
     };
     use sunrise_gpui::prepaint::{
-        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
         clear_committed_hitboxes, dispatch_native_hitbox_click, install_div_prepaint_orig_ptr,
-        on_prepaint_frame_committed, sunrise_div_prepaint_detour,
+        on_prepaint_frame_committed,
     };
     use sunrise_gpui::settings_nav::{
         SHARED_STRING_STATIC_TAG, SUNRISE_SETTINGS_ENTRY_ID, read_phoenix_shared_string_24,
@@ -2334,44 +2336,11 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
         fired_clone.lock().push(act);
     });
 
-    unsafe extern "C" fn mock_prepaint(
-        sret: *mut u8,
-        _drawable: *mut u8,
-        _win: *mut c_void,
-        _app: *mut c_void,
-    ) -> *mut u8 {
-        sret
-    }
-    install_div_prepaint_orig_ptr(mock_prepaint as *mut c_void);
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     clear_committed_hitboxes();
 
-    let mut fake_inter = [0u8; 0x450];
-    let static_row_id = "sunrise-plugin-toggle-silent-typing";
-    fake_inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
-    fake_inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-    fake_inter[0x3C8 + 16..0x3C8 + 24]
-        .copy_from_slice(&(static_row_id.as_ptr() as usize).to_le_bytes());
-    fake_inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&static_row_id.len().to_le_bytes());
-
-    let mut fake_drawable = [0u8; 0x110];
-    fake_drawable[0] = DRAWABLE_DIV_STATE_READY;
-    let bounds: [f32; 4] = [300.0, 200.0, 620.0, 56.0];
-    for (i, f) in bounds.iter().enumerate() {
-        let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-        fake_drawable[off..off + 4].copy_from_slice(&f.to_le_bytes());
-    }
-    fake_drawable[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
-        .copy_from_slice(&(fake_inter.as_ptr() as usize).to_le_bytes());
-
-    let mut prepaint_sret = [0u8; 32];
-    unsafe {
-        sunrise_div_prepaint_detour(
-            prepaint_sret.as_mut_ptr(),
-            fake_drawable.as_mut_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-    }
+    MockPrepaintDiv::new("sunrise-plugin-toggle-silent-typing", [300.0, 200.0, 620.0, 56.0])
+        .prepaint(std::ptr::null_mut());
     on_prepaint_frame_committed();
     assert!(dispatch_native_hitbox_click(450.0, 225.0));
     assert!(!dispatch_native_hitbox_click(10.0, 10.0));
@@ -3169,9 +3138,8 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;
     use sunrise_gpui::prepaint::{
-        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
         clear_committed_hitboxes, hit_test_native_clickable, install_div_prepaint_orig_ptr,
-        list_committed_hitboxes, record_native_hitbox_for_frame, sunrise_div_prepaint_detour,
+        list_committed_hitboxes, record_native_hitbox_for_frame,
     };
     use sunrise_gpui::wndproc::{post_background_client_click, post_ui_thread_task};
     use windows::Win32::Foundation::HWND;
@@ -3179,44 +3147,12 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
     assert!(!post_ui_thread_task(HWND(std::ptr::null_mut()), |_| {}));
     assert!(!post_background_client_click(HWND(std::ptr::null_mut()), 10, 10));
 
-    unsafe extern "C" fn mock_prepaint(
-        sret: *mut u8,
-        _d: *mut u8,
-        _w: *mut c_void,
-        _a: *mut c_void,
-    ) -> *mut u8 {
-        sret
-    }
-    install_div_prepaint_orig_ptr(mock_prepaint as *mut c_void);
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     clear_committed_hitboxes();
 
-    let mut fake_inter = [0u8; 0x450];
-    let prefixed_id = "control-sunrise-plugin-clear-urls";
-    fake_inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
-    fake_inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-    fake_inter[0x3C8 + 16..0x3C8 + 24]
-        .copy_from_slice(&(prefixed_id.as_ptr() as usize).to_le_bytes());
-    fake_inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&prefixed_id.len().to_le_bytes());
-
-    let mut fake_drawable = [0u8; 0x110];
-    fake_drawable[0] = DRAWABLE_DIV_STATE_READY;
-    for (i, f) in [800.0f32, 320.0, 90.0, 32.0].iter().enumerate() {
-        let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-        fake_drawable[off..off + 4].copy_from_slice(&f.to_le_bytes());
-    }
-    fake_drawable[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
-        .copy_from_slice(&(fake_inter.as_ptr() as usize).to_le_bytes());
-
     sunrise_gpui::prepaint::set_picker_active_fast(true);
-    let mut sret = [0u8; 32];
-    unsafe {
-        sunrise_div_prepaint_detour(
-            sret.as_mut_ptr(),
-            fake_drawable.as_mut_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-    }
+    MockPrepaintDiv::new("control-sunrise-plugin-clear-urls", [800.0, 320.0, 90.0, 32.0])
+        .prepaint(std::ptr::null_mut());
     record_native_hitbox_for_frame(
         "sunrise-plugin-clear-urls",
         ClipRectF::new(300.0, 310.0, 900.0, 366.0),
@@ -3236,27 +3172,11 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
 fn what_covers_a_button_does_not_take_its_clicks() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::prepaint::{
-        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
         clear_committed_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
-        sunrise_div_prepaint_detour,
     };
 
     let place = |id: &'static str| {
-        let mut inter = [0u8; 0x450];
-        inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
-        inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-        inter[0x3C8 + 16..0x3C8 + 24].copy_from_slice(&(id.as_ptr() as usize).to_le_bytes());
-        inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&id.len().to_le_bytes());
-        let mut div = [0u8; 0x110];
-        div[0] = DRAWABLE_DIV_STATE_READY;
-        for (i, side) in [10.0f32, 20.0, 32.0, 32.0].iter().enumerate() {
-            let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-            div[off..off + 4].copy_from_slice(&side.to_le_bytes());
-        }
-        div[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
-            .copy_from_slice(&(inter.as_ptr() as usize).to_le_bytes());
-        let (mut sret, null) = ([0u8; 32], std::ptr::null_mut());
-        unsafe { sunrise_div_prepaint_detour(sret.as_mut_ptr(), div.as_mut_ptr(), null, null) };
+        MockPrepaintDiv::new(id, [10.0, 20.0, 32.0, 32.0]).prepaint(std::ptr::null_mut());
         let is_clickable = list_committed_hitboxes().iter().any(|known| known.element_id == id);
         let is_picked = list_committed_picker_elements().iter().any(|known| known.element_id == id);
         [is_clickable, is_picked]
@@ -3271,7 +3191,7 @@ fn what_covers_a_button_does_not_take_its_clicks() {
 }
 
 #[test]
-fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
+fn settings_app_refresh_windows_invoked_on_entry_click_invalidation_and_nav_switch() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3285,13 +3205,7 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
         sunrise_us_render_nav_item_detour,
     };
     use sunrise_gpui::prepaint::{
-        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
-        clear_committed_hitboxes, install_div_prepaint_orig_ptr,
-        install_stateful_div_paint_orig_ptr, is_stateful_div_paint_hook_installed,
-        list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
-        note_settings_modal_div_painted, on_prepaint_frame_committed,
-        stateful_div_paint_hook_target, sunrise_div_prepaint_detour,
-        sunrise_stateful_div_paint_detour,
+        clear_committed_hitboxes, install_div_prepaint_orig_ptr, sunrise_div_prepaint_detour,
     };
     use sunrise_gpui::settings_nav::{
         register_settings_click_callback, sunrise_settings_entry_on_click,
@@ -3313,14 +3227,6 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
         0x10000usize as *mut c_void
     }
     unsafe extern "C" fn mock_nav_click(_d: *mut c_void, _w: *mut c_void, _a: *mut c_void) {}
-    unsafe extern "C" fn mock_prepaint(
-        sret: *mut u8,
-        _d: *mut u8,
-        _w: *mut c_void,
-        _a: *mut c_void,
-    ) -> *mut u8 {
-        sret
-    }
 
     open_settings_page_for_tests();
     deactivate_sunrise_settings_page();
@@ -3330,7 +3236,7 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
         0x52000 as *mut c_void,
     );
     install_us_nav_item_on_click_orig_ptr(mock_nav_click as *mut c_void);
-    install_div_prepaint_orig_ptr(mock_prepaint as *mut c_void);
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     install_gpui_app_refresh_windows_fn(mock_refresh_windows as *mut c_void);
     assert!(is_gpui_app_refresh_installed());
 
@@ -3382,54 +3288,38 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
     assert!(!is_sunrise_settings_page_active());
     assert_eq!(gpui_app_refresh_count(), count_before + 3);
 
+    clear_gpui_app_refresh_windows_fn();
+    clear_committed_hitboxes();
+    deactivate_sunrise_settings_page();
+}
+
+#[test]
+fn settings_prepaint_and_stateful_paint_record_close_and_plugin_hitboxes() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, install_div_prepaint_orig_ptr,
+        install_stateful_div_paint_orig_ptr, is_stateful_div_paint_hook_installed,
+        list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
+        stateful_div_paint_hook_target,
+    };
+
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     clear_committed_hitboxes();
     sunrise_gpui::prepaint::set_picker_active_fast(true);
-    let mut fake_inter = [0u8; 0x450];
-    let close_id = "user-settings-close";
-    fake_inter[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
-    fake_inter[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-    fake_inter[0x3C8 + 16..0x3C8 + 24]
-        .copy_from_slice(&(close_id.as_ptr() as usize).to_le_bytes());
-    fake_inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&close_id.len().to_le_bytes());
-    let mut fake_drawable = [0u8; 0x110];
-    fake_drawable[0] = DRAWABLE_DIV_STATE_READY;
-    for (i, f) in [1940.0f32, 80.0, 32.0, 32.0].iter().enumerate() {
-        let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-        fake_drawable[off..off + 4].copy_from_slice(&f.to_le_bytes());
-    }
-    fake_drawable[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
-        .copy_from_slice(&(fake_inter.as_ptr() as usize).to_le_bytes());
-    unsafe {
-        sunrise_div_prepaint_detour(
-            sret.as_mut_ptr(),
-            fake_drawable.as_mut_ptr(),
-            std::ptr::null_mut(),
-            app_ptr,
-        );
-    }
+
+    let mut fake_app = [0u8; 64];
+    let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
+    MockPrepaintDiv::new("user-settings-close", [1940.0, 80.0, 32.0, 32.0]).prepaint(app_ptr);
     assert_eq!(list_committed_close_hitboxes().len(), 1);
     assert_eq!(list_committed_close_hitboxes()[0].element_id, "user-settings-close");
 
     assert_ne!(stateful_div_paint_hook_target() as usize, 0);
-    install_stateful_div_paint_orig_ptr(mock_prepaint as *mut c_void);
+    install_stateful_div_paint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     assert!(is_stateful_div_paint_hook_installed());
 
-    let stateful_plugin_id = "control-sunrise-plugin-clear-urls";
-    fake_inter[0x3C8 + 16..0x3C8 + 24]
-        .copy_from_slice(&(stateful_plugin_id.as_ptr() as usize).to_le_bytes());
-    fake_inter[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&stateful_plugin_id.len().to_le_bytes());
-    for (i, f) in [1680.0f32, 560.0, 96.0, 36.0].iter().enumerate() {
-        let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-        fake_drawable[off..off + 4].copy_from_slice(&f.to_le_bytes());
-    }
-    unsafe {
-        sunrise_stateful_div_paint_detour(
-            sret.as_mut_ptr(),
-            fake_drawable.as_mut_ptr(),
-            std::ptr::null_mut(),
-            app_ptr,
-        );
-    }
+    MockPrepaintDiv::new("control-sunrise-plugin-clear-urls", [1680.0, 560.0, 96.0, 36.0])
+        .stateful_paint(app_ptr);
     assert!(
         list_committed_hitboxes()
             .iter()
@@ -3440,9 +3330,26 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
             .iter()
             .any(|h| h.element_id == "control-sunrise-plugin-clear-urls")
     );
-    sunrise_gpui::prepaint::set_picker_active_fast(false);
 
+    sunrise_gpui::prepaint::set_picker_active_fast(false);
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn settings_modal_auto_resets_after_sustained_unpainted_frames() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::{
+        activate_sunrise_settings_page, deactivate_sunrise_settings_page,
+        is_sunrise_settings_page_active,
+    };
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, note_settings_modal_div_painted, on_prepaint_frame_committed,
+    };
+
+    open_settings_page_for_tests();
+    deactivate_sunrise_settings_page();
     assert!(activate_sunrise_settings_page());
+
     note_settings_modal_div_painted(true);
     for _ in 0..8 {
         note_settings_modal_div_painted(false);
@@ -3472,30 +3379,20 @@ fn wave41_app_refresh_windows_and_settings_modal_close_auto_reset() {
     on_prepaint_frame_committed();
     assert!(!is_sunrise_settings_page_active());
 
-    clear_gpui_app_refresh_windows_fn();
     clear_committed_hitboxes();
     deactivate_sunrise_settings_page();
 }
 
 #[test]
-fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
+fn chatbar_handles_ten_rapid_click_and_dblclk_toggles_without_debounce() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use sunrise_gpui::chatbar::{
-        ChatbarButtonRegistry, ChatbarButtonSpec, ICON_EYE, ICON_EYE_SLASH,
-        chatbar_click_count, global_chatbar_registry, is_chatbar_animation_active,
-        register_chatbar_click_callback, register_global_chatbar_registry,
-        reset_chatbar_anim_state_for_tests,
+        ChatbarButtonRegistry, ChatbarButtonSpec, ICON_EYE, ICON_EYE_SLASH, chatbar_click_count,
+        global_chatbar_registry, is_chatbar_animation_active, register_chatbar_click_callback,
+        register_global_chatbar_registry, reset_chatbar_anim_state_for_tests,
     };
-    use sunrise_gpui::native_settings::{
-        NativePluginRow, NativeSettingsAction, NativeSettingsPageSnapshot,
-        build_native_sunrise_settings_section, clear_gpui_app_refresh_windows_fn,
-        deactivate_sunrise_settings_page, native_settings_action_clicks,
-        register_native_settings_action_callback, update_native_settings_snapshot,
-    };
-    use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, record_native_hitbox_for_frame,
-    };
+    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
     use sunrise_gpui::wndproc::handle_native_pointer_message;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP};
@@ -3568,6 +3465,27 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     assert_eq!(chatbar_click_count(), clicks_before + 10);
     assert!(is_chatbar_animation_active());
 
+    chatbar_reg.unregister_plugin_buttons("rapid-plugin");
+    reset_chatbar_anim_state_for_tests();
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn settings_plugin_toggle_handles_six_rapid_click_and_dblclk_releases_without_debounce() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativeSettingsAction, NativeSettingsPageSnapshot,
+        build_native_sunrise_settings_section, clear_gpui_app_refresh_windows_fn,
+        deactivate_sunrise_settings_page, native_settings_action_clicks,
+        register_native_settings_action_callback, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::prepaint::{clear_committed_hitboxes, record_native_hitbox_for_frame};
+    use sunrise_gpui::wndproc::handle_native_pointer_message;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    clear_committed_hitboxes();
     open_settings_page_for_tests();
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
@@ -3596,6 +3514,7 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
         ClipRectF::new(600.0, 400.0, 960.0, 448.0),
     );
     let settings_clicks_before = native_settings_action_clicks();
+    let null_hwnd = HWND(std::ptr::null_mut());
     let lp_row = LPARAM(((420isize & 0xFFFF) << 16) | (720isize & 0xFFFF));
     for i in 0..6usize {
         let msg = if i % 2 == 0 {
@@ -3622,8 +3541,6 @@ fn wave43_chatbar_and_settings_zero_debounce_dblclk_ten_rapid_toggles() {
     assert_eq!(settings_toggles.load(Ordering::Acquire), 6);
     assert_eq!(native_settings_action_clicks(), settings_clicks_before + 6);
 
-    chatbar_reg.unregister_plugin_buttons("rapid-plugin");
-    reset_chatbar_anim_state_for_tests();
     clear_gpui_app_refresh_windows_fn();
     clear_committed_hitboxes();
     deactivate_sunrise_settings_page();
@@ -3985,65 +3902,12 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     clear_committed_hitboxes();
 }
 
-#[test]
-fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetry_shield() {
-    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use parking_lot::Mutex;
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use sunrise_gpui::dom_mutations::{
-        INTERACTIVITY_ELEMENT_ID_OFFSET, clear_div_layout_core_orig_ptr,
-        install_div_layout_core_orig_ptr, read_div_children, sunrise_div_layout_core_detour,
-    };
+fn sample_native_settings_snapshot() -> sunrise_gpui::native_settings::NativeSettingsPageSnapshot {
     use sunrise_gpui::native_settings::{
-        NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
-        NativeSettingsPageSnapshot, NativeThemeRow, SUNRISE_NATIVE_PAGE_HOST_ID,
-        SunriseSettingsTab, active_settings_tab, build_native_sunrise_settings_section,
-        clear_gpui_app_refresh_windows_fn, deactivate_sunrise_settings_page,
-        dispatch_native_settings_hit, handle_settings_text_char, handle_settings_text_key_down,
-        is_settings_animation_active, is_settings_text_input_focused,
-        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
-        reset_settings_ui_state_for_tests, settings_search_query, tick_settings_animations_dt,
-        update_native_settings_snapshot,
+        NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot, NativeThemeRow,
     };
-    use sunrise_gpui::scope_tree::{
-        PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG,
-    };
-    use sunrise_gpui::splicer::{
-        PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer,
-        global_materializer, register_global_materializer,
-    };
-    use sunrise_gpui::wndproc::{
-        intercept_queued_message_with_mods, register_global_input_router,
-    };
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE};
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR, WM_KEYDOWN};
 
-    reset_settings_ui_state_for_tests();
-
-    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
-    let local_mat = Arc::new(VNodeMaterializer::new(
-        sim_host.clone(),
-        StyleRefinementPatcher::canonical(),
-    ));
-    register_global_materializer(local_mat.clone());
-
-    static DIV_CORE_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe extern "C" fn mock_div_layout_core(
-        _win: *mut c_void,
-        _eid: *const u8,
-        _ctx: *mut u8,
-    ) -> u64 {
-        DIV_CORE_CALLS.fetch_add(1, Ordering::AcqRel);
-        77
-    }
-
-    open_settings_page_for_tests();
-    install_div_layout_core_orig_ptr(mock_div_layout_core as *mut c_void);
-
-    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+    NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
         telemetry_shield_enabled: true,
         blocked_telemetry_count: 99,
@@ -4093,13 +3957,71 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
             },
         ],
         marketplace_status: "verified".to_owned(),
-    });
+    }
+}
 
-    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
-    let actions_cb = actions.clone();
-    register_native_settings_action_callback(move |act| {
-        actions_cb.lock().push(act);
-    });
+fn render_native_settings_page_texts(
+    sim_host: &SimulatedPhoenixHostOps,
+    target_div: &mut [u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE],
+) -> Vec<String> {
+    sim_host.clear_recorded_texts();
+    sim_host.clear_recorded_ids();
+    let ok = unsafe {
+        sunrise_gpui::native_settings::populate_sunrise_native_page_div_with_host(
+            sim_host,
+            target_div,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(ok);
+    sim_host.recorded_texts()
+}
+
+#[test]
+fn native_settings_div_layout_core_populates_host_div_and_hides_telemetry_shield() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sunrise_gpui::dom_mutations::{
+        INTERACTIVITY_ELEMENT_ID_OFFSET, clear_div_layout_core_orig_ptr,
+        install_div_layout_core_orig_ptr, read_div_children, sunrise_div_layout_core_detour,
+    };
+    use sunrise_gpui::native_settings::{
+        SUNRISE_NATIVE_PAGE_HOST_ID, build_native_sunrise_settings_section,
+        clear_gpui_app_refresh_windows_fn, deactivate_sunrise_settings_page,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::scope_tree::{
+        PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG,
+    };
+    use sunrise_gpui::splicer::{
+        PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer,
+        global_materializer, register_global_materializer,
+    };
+
+    reset_settings_ui_state_for_tests();
+
+    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
+    let local_mat = Arc::new(VNodeMaterializer::new(
+        sim_host.clone(),
+        StyleRefinementPatcher::canonical(),
+    ));
+    register_global_materializer(local_mat.clone());
+
+    static DIV_CORE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn mock_div_layout_core(
+        _win: *mut c_void,
+        _eid: *const u8,
+        _ctx: *mut u8,
+    ) -> u64 {
+        DIV_CORE_CALLS.fetch_add(1, Ordering::AcqRel);
+        77
+    }
+
+    open_settings_page_for_tests();
+    install_div_layout_core_orig_ptr(mock_div_layout_core as *mut c_void);
+    update_native_settings_snapshot(sample_native_settings_snapshot());
 
     let section = unsafe { build_native_sunrise_settings_section() };
     assert!(section.is_some());
@@ -4137,24 +4059,9 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     let top_children = read_div_children(active_mat.host().as_ref(), &host_div);
     assert!(!top_children.is_empty());
 
-    let render_texts = |target_div: &mut [u8; PHOENIX_DIV_SIZE]| -> Vec<String> {
-        sim_host.clear_recorded_texts();
-        sim_host.clear_recorded_ids();
-        let ok = unsafe {
-            populate_sunrise_native_page_div_with_host(
-                sim_host.as_ref(),
-                target_div,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert!(ok);
-        sim_host.recorded_texts()
-    };
-
     let mut test_div = [0u8; PHOENIX_DIV_SIZE];
     sim_host.gpui_div_new(&mut test_div);
-    let texts = render_texts(&mut test_div);
+    let texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(texts.iter().any(|t| t == "Sunrise"));
     assert!(texts.iter().any(|t| t == "Plugins (2)"));
     assert!(texts.iter().any(|t| t == "Marketplace (0)"));
@@ -4165,13 +4072,48 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     assert!(!texts.iter().any(|t| t.contains("QuickCSS")));
     assert!(!texts.iter().any(|t| t.to_ascii_lowercase().contains("telemetry")));
 
+    let cleanup_host = active_mat.host().gpui_div_into_any(&mut host_div);
+    active_mat.release_element(cleanup_host);
+    let cleanup_test = sim_host.gpui_div_into_any(&mut test_div);
+    local_mat.release_element(cleanup_test);
+    clear_div_layout_core_orig_ptr();
+    clear_gpui_app_refresh_windows_fn();
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn native_settings_search_filters_plugins_and_handles_keyboard_editing_and_escape() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        deactivate_sunrise_settings_page, dispatch_native_settings_hit, handle_settings_text_char,
+        handle_settings_text_key_down, is_settings_text_input_focused,
+        reset_settings_ui_state_for_tests, settings_search_query, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+    use sunrise_gpui::wndproc::{
+        intercept_queued_message_with_mods, register_global_input_router,
+    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR, WM_KEYDOWN};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_native_settings_snapshot());
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut test_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut test_div);
+
     assert!(dispatch_native_settings_hit("sunrise-search-input"));
     assert!(is_settings_text_input_focused());
     for ch in "echo".chars() {
         assert!(handle_settings_text_char(ch as u32));
     }
     assert_eq!(settings_search_query(), "echo");
-    let filtered_texts = render_texts(&mut test_div);
+    let filtered_texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(filtered_texts.iter().any(|t| t == "EchoUtility"));
     assert!(!filtered_texts.iter().any(|t| t == "AlphaPrivacy"));
 
@@ -4220,6 +4162,38 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     assert!(!is_settings_text_input_focused());
     assert!(!handle_settings_text_key_down(VK_BACK.0 as u32));
 
+    let cleanup_test = sim_host.gpui_div_into_any(&mut test_div);
+    sim_host.release_any_element(cleanup_test);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn native_settings_plugin_gear_modal_and_toggle_animation() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        is_settings_animation_active, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, tick_settings_animations_dt,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_native_settings_snapshot());
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut test_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut test_div);
+
     assert!(dispatch_native_settings_hit("sunrise-plugin-gear-alpha-privacy"));
     assert_eq!(
         sunrise_gpui::native_settings::active_plugin_settings_modal_id().as_deref(),
@@ -4229,7 +4203,7 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
         sunrise_gpui::native_settings::active_modal_id().as_deref(),
         Some("plugin-settings:alpha-privacy")
     );
-    let expanded_texts = render_texts(&mut test_div);
+    let expanded_texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(expanded_texts.iter().any(|t| t == "Strict Mode"));
     assert!(dispatch_native_settings_hit(
         "sunrise-plugin-setting-alpha-privacy__strictMode"
@@ -4260,75 +4234,46 @@ fn wave5_native_settings_div_layout_core_tabs_search_gear_switch_and_no_telemetr
     assert!(!is_settings_animation_active());
     assert!(anim_steps < 60);
 
+    let cleanup_test = sim_host.gpui_div_into_any(&mut test_div);
+    sim_host.release_any_element(cleanup_test);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn native_settings_tab_renders_runtime_sections_without_telemetry() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::{
+        SunriseSettingsTab, active_settings_tab, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, reset_settings_ui_state_for_tests,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_native_settings_snapshot());
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut test_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut test_div);
+
     assert!(dispatch_native_settings_hit("sunrise-tab-settings"));
     assert_eq!(active_settings_tab(), SunriseSettingsTab::Settings);
-    let settings_texts = render_texts(&mut test_div);
+    let settings_texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(settings_texts.iter().any(|t| t == "QuickCSS & Live Diagnostics"));
     assert!(settings_texts.iter().any(|t| t == "GPUI Element Picker"));
     assert!(settings_texts.iter().any(|t| t == "Phoenix Runtime & Console"));
     assert!(settings_texts.iter().any(|t| t == "Marketplace Catalog"));
     assert!(!settings_texts.iter().any(|t| t.to_ascii_lowercase().contains("telemetry")));
 
-    let cleanup_host = active_mat.host().gpui_div_into_any(&mut host_div);
-    active_mat.release_element(cleanup_host);
     let cleanup_test = sim_host.gpui_div_into_any(&mut test_div);
-    local_mat.release_element(cleanup_test);
-    clear_div_layout_core_orig_ptr();
-    clear_gpui_app_refresh_windows_fn();
+    sim_host.release_any_element(cleanup_test);
     deactivate_sunrise_settings_page();
     reset_settings_ui_state_for_tests();
 }
 
-#[test]
-fn wave5_marketplace_detail_markdown_overflow_menu_and_strict_discord_invite_security() {
-    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use parking_lot::Mutex;
-    use sunrise_gpui::markdown::{
-        InlineSpan, MarkdownBlock, parse_inline_spans, parse_markdown_blocks, render_markdown_card,
-    };
-    use sunrise_gpui::native_settings::{
-        NativeAuthorBadge, NativeMarketplaceEntry, NativeSettingsAction,
-        NativeSettingsPageSnapshot, SunriseSettingsTab, active_settings_tab,
-        close_marketplace_detail, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
-        handle_settings_text_char, last_copied_manifest_summary, open_marketplace_detail,
-        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
-        reset_settings_ui_state_for_tests, selected_marketplace_detail_id,
-        update_native_settings_snapshot, validate_discord_invite_url,
-    };
-    use sunrise_gpui::splicer::{
-        PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps,
-    };
-
-    assert_eq!(
-        validate_discord_invite_url("https://discord.gg/sunrise2026"),
-        Some("https://discord.gg/sunrise2026".to_owned())
-    );
-    assert_eq!(
-        validate_discord_invite_url("https://discord.com/invite/AbC-123_xyz"),
-        Some("https://discord.gg/AbC-123_xyz".to_owned())
-    );
-    for bad in [
-        "",
-        "http://discord.gg/sunrise",
-        "https://discord.gg/",
-        "https://discord.gg/bad/path",
-        "https://discord.com/invite/",
-        "https://discord.com/invite/AbC-123?query=1",
-        "https://discord.com/channels/123/456",
-        "https://example.com/sunrise",
-        "https://evil-discord.gg/phish",
-        "javascript:alert(1)",
-        "file:///C:/Windows/win.ini",
-        "https://discord.gg/abc def",
-    ] {
-        assert_eq!(
-            validate_discord_invite_url(bad),
-            None,
-            "invite validator must reject {bad:?}"
-        );
-    }
-
-    let md = "\
+const SAMPLE_MARKETPLACE_MARKDOWN: &str = "\
 # Plugin Guide
 ## Features
 ### Details
@@ -4340,46 +4285,13 @@ Use **bold**, *italic*, `inline_code`, and [Click Safe Label](https://evil.examp
 ```js
 const ok = true;
 ```";
-    let blocks = parse_markdown_blocks(md);
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 1, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Plugin Guide"))));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 2, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Features"))));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 3, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Details"))));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BulletItem { marker, .. } if marker == "\u{2022}")));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BulletItem { marker, .. } if marker == "1.")));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Blockquote(_))));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::HorizontalRule)));
-    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::CodeBlock { lines, .. } if lines.iter().any(|l| l.contains("const ok = true;")))));
 
-    let spans = parse_inline_spans("See [Plain Title](https://malicious.invalid/x) and `code`");
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Plain(t) if t.contains("Plain Title"))));
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(t) if t == "code")));
-    for span in &spans {
-        let txt = match span {
-            InlineSpan::Plain(s)
-            | InlineSpan::Bold(s)
-            | InlineSpan::Italic(s)
-            | InlineSpan::Code(s) => s,
-        };
-        assert!(!txt.contains("malicious.invalid"));
-        assert!(!txt.contains("https://"));
-    }
+fn sample_marketplace_snapshot() -> sunrise_gpui::native_settings::NativeSettingsPageSnapshot {
+    use sunrise_gpui::native_settings::{
+        NativeAuthorBadge, NativeMarketplaceEntry, NativeSettingsPageSnapshot,
+    };
 
-    let md_host = SimulatedPhoenixHostOps::default();
-    let card_any = render_markdown_card(&md_host, md).expect("markdown card");
-    assert!(card_any.is_valid());
-    let md_texts = md_host.recorded_texts();
-    assert!(md_texts.iter().any(|t| t == "Plugin Guide"));
-    assert!(md_texts.concat().contains("Click Safe Label"));
-    assert!(!md_texts.iter().any(|t| t.contains("evil.example")));
-    assert!(!md_texts.iter().any(|t| t.contains("phish")));
-    md_host.release_any_element(card_any);
-
-    reset_settings_ui_state_for_tests();
-    block_browser();
-    let sim_host = SimulatedPhoenixHostOps::default();
-    open_settings_page_for_tests();
-
-    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+    NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
         marketplace: vec![
             NativeMarketplaceEntry {
@@ -4388,7 +4300,7 @@ const ok = true;
                 version: "1.4.0".to_owned(),
                 new_version: None,
                 description: "Author owned package".to_owned(),
-                readme_markdown: md.to_owned(),
+                readme_markdown: SAMPLE_MARKETPLACE_MARKDOWN.to_owned(),
                 category: "Privacy".to_owned(),
                 authors: vec![NativeAuthorBadge {
                     name: "Tensor".to_owned(),
@@ -4418,7 +4330,104 @@ const ok = true;
             },
         ],
         ..Default::default()
-    });
+    }
+}
+
+#[test]
+fn discord_invite_url_validator_accepts_canonical_invites_and_rejects_untrusted_urls() {
+    use sunrise_gpui::native_settings::validate_discord_invite_url;
+
+    assert_eq!(
+        validate_discord_invite_url("https://discord.gg/sunrise2026"),
+        Some("https://discord.gg/sunrise2026".to_owned())
+    );
+    assert_eq!(
+        validate_discord_invite_url("https://discord.com/invite/AbC-123_xyz"),
+        Some("https://discord.gg/AbC-123_xyz".to_owned())
+    );
+    for bad in [
+        "",
+        "http://discord.gg/sunrise",
+        "https://discord.gg/",
+        "https://discord.gg/bad/path",
+        "https://discord.com/invite/",
+        "https://discord.com/invite/AbC-123?query=1",
+        "https://discord.com/channels/123/456",
+        "https://example.com/sunrise",
+        "https://evil-discord.gg/phish",
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "https://discord.gg/abc def",
+    ] {
+        assert_eq!(
+            validate_discord_invite_url(bad),
+            None,
+            "invite validator must reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn markdown_parser_and_card_renderer_strip_link_urls() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::markdown::{
+        InlineSpan, MarkdownBlock, parse_inline_spans, parse_markdown_blocks, render_markdown_card,
+    };
+    use sunrise_gpui::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    let blocks = parse_markdown_blocks(SAMPLE_MARKETPLACE_MARKDOWN);
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 1, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Plugin Guide"))));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 2, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Features"))));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Heading { level: 3, spans } if matches!(spans.first(), Some(InlineSpan::Plain(t)) if t == "Details"))));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BulletItem { marker, .. } if marker == "\u{2022}")));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BulletItem { marker, .. } if marker == "1.")));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Blockquote(_))));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::HorizontalRule)));
+    assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::CodeBlock { lines, .. } if lines.iter().any(|l| l.contains("const ok = true;")))));
+
+    let spans = parse_inline_spans("See [Plain Title](https://malicious.invalid/x) and `code`");
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Plain(t) if t.contains("Plain Title"))));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(t) if t == "code")));
+    for span in &spans {
+        let txt = match span {
+            InlineSpan::Plain(s)
+            | InlineSpan::Bold(s)
+            | InlineSpan::Italic(s)
+            | InlineSpan::Code(s) => s,
+        };
+        assert!(!txt.contains("malicious.invalid"));
+        assert!(!txt.contains("https://"));
+    }
+
+    let md_host = SimulatedPhoenixHostOps::default();
+    let card_any = render_markdown_card(&md_host, SAMPLE_MARKETPLACE_MARKDOWN).expect("markdown card");
+    assert!(card_any.is_valid());
+    let md_texts = md_host.recorded_texts();
+    assert!(md_texts.iter().any(|t| t == "Plugin Guide"));
+    assert!(md_texts.concat().contains("Click Safe Label"));
+    assert!(!md_texts.iter().any(|t| t.contains("evil.example")));
+    assert!(!md_texts.iter().any(|t| t.contains("phish")));
+    md_host.release_any_element(card_any);
+}
+
+#[test]
+fn marketplace_detail_renders_metadata_overflow_menu_copy_hash_and_install() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, SunriseSettingsTab, active_settings_tab,
+        deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        last_copied_manifest_summary, populate_sunrise_native_page_div_with_host,
+        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
+        selected_marketplace_detail_id, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    block_browser();
+    let sim_host = SimulatedPhoenixHostOps::default();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_marketplace_snapshot());
 
     let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
     let actions_cb = actions.clone();
@@ -4494,8 +4503,43 @@ const ok = true;
         )
     }));
 
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn marketplace_minimal_entry_omits_optional_links_and_supports_uninstall_and_close() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, close_marketplace_detail, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, handle_settings_text_char, open_marketplace_detail,
+        populate_sunrise_native_page_div_with_host, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, selected_marketplace_detail_id,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    block_browser();
+    let sim_host = SimulatedPhoenixHostOps::default();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_marketplace_snapshot());
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    assert!(dispatch_native_settings_hit("sunrise-tab-marketplace"));
     assert!(open_marketplace_detail("community-minimal"));
     assert!(dispatch_native_settings_hit("sunrise-market-more-community-minimal"));
+
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
     sim_host.clear_recorded_texts();
     sim_host.clear_recorded_ids();
     unsafe {
@@ -4533,163 +4577,15 @@ const ok = true;
     reset_settings_ui_state_for_tests();
 }
 
-#[test]
-fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
-    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use sunrise_gpui::interaction::{begin_slider_drag_at, end_active_slider_drag};
-    use parking_lot::Mutex;
-    use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
-    use sunrise_abi::{ModalSize, ModalSpec, SlotCommitSink, StyleProps, UiNode, WidgetType};
-    use sunrise_gpui::dom_mutations::{
-        INTERACTIVITY_ELEMENT_ID_OFFSET, clear_div_layout_core_orig_ptr,
-        install_div_layout_core_orig_ptr, sunrise_div_layout_core_detour,
-    };
+fn sample_responsive_settings_snapshot(
+    pkg_installed: bool,
+) -> sunrise_gpui::native_settings::NativeSettingsPageSnapshot {
     use sunrise_gpui::native_settings::{
-        NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem, NativeSettingsAction,
-        NativeSettingsPageSnapshot, PluginFilterMode, active_custom_modal_id, active_filter_mode,
-        active_modal_id, active_plugin_settings_modal_id, current_settings_grid_columns,
-        deactivate_sunrise_settings_page, dispatch_native_settings_hit, finish_marketplace_install,
-        is_filter_dropdown_open, is_settings_animation_active, is_sunrise_settings_page_active,
-        marketplace_install_progress, open_select_id, populate_sunrise_native_page_div_with_host,
-        record_live_settings_pane_width, register_native_settings_action_callback,
-        reset_settings_ui_state_for_tests, responsive_grid_columns,
-        sunrise_us_pane_dispatch_detour, tick_settings_animations_dt,
-        update_native_settings_snapshot,
+        NativeMarketplaceEntry, NativePluginRow, NativePluginSettingItem,
+        NativeSettingsPageSnapshot,
     };
-    use sunrise_gpui::prepaint::{
-        clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
-        record_native_hitbox_for_frame,
-    };
-    use sunrise_gpui::scope_tree::{PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG};
-    use sunrise_gpui::seams::{
-        SeamCoordinator, global_seam_coordinator, register_global_seam_coordinator,
-    };
-    use sunrise_gpui::splicer::{
-        ALIGN_ITEMS_STRETCH, PHOENIX_DIV_SIZE, PhoenixHostOps, STYLE_ALIGN_ITEMS_OFFSET,
-        STYLE_MAX_WIDTH_OFFSET, STYLE_PADDING_OFFSET, STYLE_WIDTH_OFFSET, SimulatedPhoenixHostOps,
-        VNodeMaterializer, global_materializer, register_global_materializer,
-    };
-    use sunrise_gpui::wndproc::{
-        InputRouter, intercept_queued_message_with_mods, register_global_input_router,
-    };
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
 
-    reset_settings_ui_state_for_tests();
-    clear_committed_hitboxes();
-
-    assert_eq!(responsive_grid_columns(560.0), 1);
-    assert_eq!(responsive_grid_columns(900.0), 2);
-    assert_eq!(responsive_grid_columns(1400.0), 3);
-    record_live_settings_pane_width(1360.0);
-    assert_eq!(current_settings_grid_columns(), 3);
-    record_live_settings_pane_width(920.0);
-    assert_eq!(current_settings_grid_columns(), 2);
-
-    let seams = global_seam_coordinator().unwrap_or_else(|| {
-        let s = Arc::new(SeamCoordinator::from_locators(&LocatorTable::default()));
-        register_global_seam_coordinator(s.clone());
-        s
-    });
-    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
-    let local_mat = Arc::new(VNodeMaterializer::new(
-        sim_host.clone(),
-        seams.style_patcher.read().clone(),
-    ));
-    register_global_materializer(local_mat.clone());
-    let active_mat = global_materializer().expect("materializer");
-
-    unsafe extern "C" fn mock_w52_div_core(
-        _w: *mut c_void,
-        _a: *const c_void,
-        _ctx: *mut u8,
-    ) -> u64 {
-        11
-    }
-
-    open_settings_page_for_tests();
-    install_div_layout_core_orig_ptr(mock_w52_div_core as *mut c_void);
-
-    let frame_calls_before = TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire);
-    let dispatched = unsafe {
-        sunrise_us_pane_dispatch_detour(
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(dispatched as usize, TEST_SETTINGS_V_FLEX_PTR);
-    assert_eq!(
-        TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire),
-        frame_calls_before
-    );
-
-    let check_neutralized = |elem_id: &str, expect_neutralized: bool| {
-        let mut d = [0u8; PHOENIX_DIV_SIZE];
-        active_mat.host().gpui_div_new(&mut d);
-        let inter_ptr = unsafe { *(d.as_ptr().add(8) as *const *mut u8) };
-        unsafe {
-            let eid = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
-            *eid = PHOENIX_ELEMENT_ID_TAG_NAME;
-            *eid.add(8) = PHOENIX_SHARED_STRING_STATIC_FLAG;
-            *(eid.add(16) as *mut usize) = elem_id.as_ptr() as usize;
-            *(eid.add(24) as *mut usize) = elem_id.len();
-        }
-        let mut ctx = [0usize; 6];
-        ctx[0] = d.as_mut_ptr() as usize;
-        ctx[1] = unsafe { d.as_mut_ptr().add(0x40) as usize };
-        let _ = unsafe {
-            sunrise_div_layout_core_detour(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                ctx.as_mut_ptr() as *mut u8,
-            )
-        };
-        let sp = unsafe {
-            *(inter_ptr.add(active_mat.host().interactivity_style_ptr_offset()) as *const *const u8)
-        };
-        let w = unsafe { *(sp.add(STYLE_WIDTH_OFFSET) as *const u64) };
-        let max_w = unsafe { *(sp.add(STYLE_MAX_WIDTH_OFFSET) as *const u64) };
-        let pad_t = unsafe { *(sp.add(STYLE_PADDING_OFFSET) as *const u64) };
-        let align = unsafe { *sp.add(STYLE_ALIGN_ITEMS_OFFSET) };
-        if expect_neutralized {
-            assert_eq!(w, 0x3F80_0000_0000_0002u64);
-            assert_eq!(max_w, 0x3F80_0000_0000_0002u64);
-            assert_eq!(pad_t, encode_gpui_length(LengthValue::Px(0.0)));
-            assert_eq!(align, ALIGN_ITEMS_STRETCH);
-        } else {
-            assert_ne!(max_w, 0x3F80_0000_0000_0002u64);
-        }
-        let any = active_mat.host().gpui_div_into_any(&mut d);
-        active_mat.release_element(any);
-    };
-    check_neutralized("us-panel-room", true);
-    check_neutralized("user-settings-content-anchor", true);
-    check_neutralized("us-page", true);
-    check_neutralized("control", false);
-
-    record_native_hitbox_for_frame("sunrise-market-open-card", ClipRectF::new(100.0, 100.0, 500.0, 300.0));
-    record_native_hitbox_for_frame("sunrise-plugin-toggle-card", ClipRectF::new(100.0, 100.0, 500.0, 300.0));
-    record_native_hitbox_for_frame("sunrise-modal-scrim", ClipRectF::new(100.0, 100.0, 500.0, 300.0));
-    record_native_hitbox_for_frame("sunrise-modal-close", ClipRectF::new(100.0, 100.0, 500.0, 300.0));
-    record_native_hitbox_for_frame("sunrise-dropdown-item-enabled", ClipRectF::new(100.0, 100.0, 500.0, 300.0));
-    on_prepaint_frame_committed();
-    assert_eq!(
-        hit_test_native_clickable(250.0, 200.0).as_deref(),
-        Some("sunrise-dropdown-item-enabled")
-    );
-    clear_committed_hitboxes();
-
-    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
-    let actions_cb = actions.clone();
-    register_native_settings_action_callback(move |act| {
-        actions_cb.lock().push(act);
-    });
-
-    let make_snapshot = |pkg_installed: bool| NativeSettingsPageSnapshot {
+    NativeSettingsPageSnapshot {
         build_version: "2.0.101989".to_owned(),
         plugins: vec![
             NativePluginRow {
@@ -4755,32 +4651,223 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
             installed: pkg_installed,
         }],
         ..Default::default()
-    };
-    update_native_settings_snapshot(make_snapshot(false));
+    }
+}
 
+fn render_native_settings_page(
+    sim_host: &SimulatedPhoenixHostOps,
+    div_buf: &mut [u8; sunrise_gpui::splicer::PHOENIX_DIV_SIZE],
+) -> (Vec<String>, Vec<String>) {
+    sim_host.clear_recorded_texts();
+    sim_host.clear_recorded_ids();
+    assert!(unsafe {
+        sunrise_gpui::native_settings::populate_sunrise_native_page_div_with_host(
+            sim_host,
+            div_buf,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    });
+    (sim_host.recorded_texts(), sim_host.recorded_ids())
+}
+
+#[test]
+fn settings_responsive_grid_columns_and_panel_width_neutralization() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use sunrise_gpui::dom_mutations::{
+        INTERACTIVITY_ELEMENT_ID_OFFSET, clear_div_layout_core_orig_ptr,
+        install_div_layout_core_orig_ptr, sunrise_div_layout_core_detour,
+    };
+    use sunrise_gpui::native_settings::{
+        current_settings_grid_columns, deactivate_sunrise_settings_page,
+        record_live_settings_pane_width, reset_settings_ui_state_for_tests,
+        responsive_grid_columns, sunrise_us_pane_dispatch_detour,
+    };
+    use sunrise_gpui::prepaint::clear_committed_hitboxes;
+    use sunrise_gpui::scope_tree::{PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_STATIC_FLAG};
+    use sunrise_gpui::seams::{
+        SeamCoordinator, global_seam_coordinator, register_global_seam_coordinator,
+    };
+    use sunrise_gpui::splicer::{
+        ALIGN_ITEMS_STRETCH, PHOENIX_DIV_SIZE, STYLE_ALIGN_ITEMS_OFFSET,
+        STYLE_MAX_WIDTH_OFFSET, STYLE_PADDING_OFFSET, STYLE_WIDTH_OFFSET, SimulatedPhoenixHostOps,
+        VNodeMaterializer, global_materializer, register_global_materializer,
+    };
+
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+
+    assert_eq!(responsive_grid_columns(560.0), 1);
+    assert_eq!(responsive_grid_columns(900.0), 2);
+    assert_eq!(responsive_grid_columns(1400.0), 3);
+    record_live_settings_pane_width(1360.0);
+    assert_eq!(current_settings_grid_columns(), 3);
+    record_live_settings_pane_width(920.0);
+    assert_eq!(current_settings_grid_columns(), 2);
+
+    let seams = global_seam_coordinator().unwrap_or_else(|| {
+        let s = Arc::new(SeamCoordinator::from_locators(&LocatorTable::default()));
+        register_global_seam_coordinator(s.clone());
+        s
+    });
+    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
+    let local_mat = Arc::new(VNodeMaterializer::new(
+        sim_host.clone(),
+        seams.style_patcher.read().clone(),
+    ));
+    register_global_materializer(local_mat.clone());
+    let active_mat = global_materializer().expect("materializer");
+
+    unsafe extern "C" fn mock_div_core(_w: *mut c_void, _a: *const c_void, _ctx: *mut u8) -> u64 {
+        11
+    }
+
+    open_settings_page_for_tests();
+    install_div_layout_core_orig_ptr(mock_div_core as *mut c_void);
+
+    let frame_calls_before = TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire);
+    let dispatched = unsafe {
+        sunrise_us_pane_dispatch_detour(
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(dispatched as usize, TEST_SETTINGS_V_FLEX_PTR);
+    assert_eq!(
+        TEST_SETTINGS_US_FRAME_CALLS.load(Ordering::Acquire),
+        frame_calls_before
+    );
+
+    let check_neutralized = |elem_id: &str, expect_neutralized: bool| {
+        let mut d = [0u8; PHOENIX_DIV_SIZE];
+        active_mat.host().gpui_div_new(&mut d);
+        let inter_ptr = unsafe { *(d.as_ptr().add(8) as *const *mut u8) };
+        unsafe {
+            let eid = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
+            *eid = PHOENIX_ELEMENT_ID_TAG_NAME;
+            *eid.add(8) = PHOENIX_SHARED_STRING_STATIC_FLAG;
+            *(eid.add(16) as *mut usize) = elem_id.as_ptr() as usize;
+            *(eid.add(24) as *mut usize) = elem_id.len();
+        }
+        let mut ctx = [0usize; 6];
+        ctx[0] = d.as_mut_ptr() as usize;
+        ctx[1] = unsafe { d.as_mut_ptr().add(0x40) as usize };
+        let _ = unsafe {
+            sunrise_div_layout_core_detour(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                ctx.as_mut_ptr() as *mut u8,
+            )
+        };
+        let sp = unsafe {
+            *(inter_ptr.add(active_mat.host().interactivity_style_ptr_offset()) as *const *const u8)
+        };
+        let w = unsafe { *(sp.add(STYLE_WIDTH_OFFSET) as *const u64) };
+        let max_w = unsafe { *(sp.add(STYLE_MAX_WIDTH_OFFSET) as *const u64) };
+        let pad_t = unsafe { *(sp.add(STYLE_PADDING_OFFSET) as *const u64) };
+        let align = unsafe { *sp.add(STYLE_ALIGN_ITEMS_OFFSET) };
+        if expect_neutralized {
+            assert_eq!(w, 0x3F80_0000_0000_0002u64);
+            assert_eq!(max_w, 0x3F80_0000_0000_0002u64);
+            assert_eq!(pad_t, encode_gpui_length(LengthValue::Px(0.0)));
+            assert_eq!(align, ALIGN_ITEMS_STRETCH);
+        } else {
+            assert_ne!(max_w, 0x3F80_0000_0000_0002u64);
+        }
+        let any = active_mat.host().gpui_div_into_any(&mut d);
+        active_mat.release_element(any);
+    };
+    check_neutralized("us-panel-room", true);
+    check_neutralized("user-settings-content-anchor", true);
+    check_neutralized("us-page", true);
+    check_neutralized("control", false);
+
+    clear_div_layout_core_orig_ptr();
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn settings_hitbox_z_order_prioritizes_dropdown_over_modal_and_cards() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::deactivate_sunrise_settings_page;
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, hit_test_native_clickable, on_prepaint_frame_committed,
+        record_native_hitbox_for_frame,
+    };
+
+    open_settings_page_for_tests();
+    clear_committed_hitboxes();
+    record_native_hitbox_for_frame(
+        "sunrise-market-open-card",
+        ClipRectF::new(100.0, 100.0, 500.0, 300.0),
+    );
+    record_native_hitbox_for_frame(
+        "sunrise-plugin-toggle-card",
+        ClipRectF::new(100.0, 100.0, 500.0, 300.0),
+    );
+    record_native_hitbox_for_frame(
+        "sunrise-modal-scrim",
+        ClipRectF::new(100.0, 100.0, 500.0, 300.0),
+    );
+    record_native_hitbox_for_frame(
+        "sunrise-modal-close",
+        ClipRectF::new(100.0, 100.0, 500.0, 300.0),
+    );
+    record_native_hitbox_for_frame(
+        "sunrise-dropdown-item-enabled",
+        ClipRectF::new(100.0, 100.0, 500.0, 300.0),
+    );
+    on_prepaint_frame_committed();
+    assert_eq!(
+        hit_test_native_clickable(250.0, 200.0).as_deref(),
+        Some("sunrise-dropdown-item-enabled")
+    );
+    deactivate_sunrise_settings_page();
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn settings_filter_dropdown_filters_enabled_plugins_and_closes_on_escape() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        PluginFilterMode, active_filter_mode, deactivate_sunrise_settings_page,
+        dispatch_native_settings_hit, is_filter_dropdown_open, is_sunrise_settings_page_active,
+        open_select_id, reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+    use sunrise_gpui::wndproc::{
+        InputRouter, intercept_queued_message_with_mods, register_global_input_router,
+    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(false));
+
+    let sim_host = SimulatedPhoenixHostOps::default();
     let mut page_div = [0u8; PHOENIX_DIV_SIZE];
     sim_host.gpui_div_new(&mut page_div);
-    let render_page = |div_buf: &mut [u8; PHOENIX_DIV_SIZE]| -> (Vec<String>, Vec<String>) {
-        sim_host.clear_recorded_texts();
-        sim_host.clear_recorded_ids();
-        assert!(unsafe {
-            populate_sunrise_native_page_div_with_host(
-                sim_host.as_ref(),
-                div_buf,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        });
-        (sim_host.recorded_texts(), sim_host.recorded_ids())
-    };
 
     assert!(!is_filter_dropdown_open());
     assert_eq!(open_select_id(), None);
     assert!(dispatch_native_settings_hit("sunrise-filter-dropdown-trigger"));
     assert!(is_filter_dropdown_open());
     assert_eq!(open_select_id().as_deref(), Some("filter-mode"));
-    let (_, dd_ids) = render_page(&mut page_div);
-    assert!(dd_ids.iter().any(|id| id == "sunrise-select-list-sunrise-filter-dropdown-trigger"));
+    let (_, dd_ids) = render_native_settings_page(&sim_host, &mut page_div);
+    assert!(
+        dd_ids
+            .iter()
+            .any(|id| id == "sunrise-select-list-sunrise-filter-dropdown-trigger")
+    );
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-all"));
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-enabled"));
     assert!(dd_ids.iter().any(|id| id == "sunrise-dropdown-item-disabled"));
@@ -4789,7 +4876,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(dispatch_native_settings_hit("sunrise-dropdown-item-enabled"));
     assert!(!is_filter_dropdown_open());
     assert_eq!(active_filter_mode(), PluginFilterMode::Enabled);
-    let (enabled_texts, _) = render_page(&mut page_div);
+    let (enabled_texts, _) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(enabled_texts.iter().any(|t| t == "AlphaMod"));
     assert!(!enabled_texts.iter().any(|t| t == "BetaUtil"));
 
@@ -4812,16 +4899,48 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(!is_filter_dropdown_open());
     assert!(is_sunrise_settings_page_active());
 
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn marketplace_card_install_progress_morphs_to_gear_toggle_and_handles_errors() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        finish_marketplace_install, is_settings_animation_active, marketplace_install_progress,
+        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
+        tick_settings_animations_dt, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(false));
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
+
     assert!(dispatch_native_settings_hit("sunrise-tab-marketplace"));
     assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
     assert!(marketplace_install_progress("pkg-a").is_some());
     assert!(is_settings_animation_active());
-    let (prog_texts, prog_ids) = render_page(&mut page_div);
+    let (prog_texts, prog_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(prog_texts.iter().any(|t| t.starts_with("Installing ")));
     assert!(!prog_texts.iter().any(|t| t.contains("Installing pkg-a")));
     assert!(!prog_ids.iter().any(|id| id == "sunrise-market-uninstall-pkg-a"));
 
-    update_native_settings_snapshot(make_snapshot(true));
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(true));
     finish_marketplace_install("pkg-a", None);
     let mut steps = 0usize;
     while tick_settings_animations_dt(1.0 / 60.0) && steps < 120 {
@@ -4829,20 +4948,20 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     }
     assert!(marketplace_install_progress("pkg-a").is_none());
     assert!(!is_settings_animation_active());
-    let (_, morphed_ids) = render_page(&mut page_div);
+    let (_, morphed_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(morphed_ids.iter().any(|id| id == "sunrise-market-gear-pkg-a"));
     assert!(morphed_ids.iter().any(|id| id == "sunrise-plugin-toggle-pkg-a"));
     assert!(!morphed_ids.iter().any(|id| id == "sunrise-market-install-pkg-a"));
 
     assert!(dispatch_native_settings_hit("sunrise-market-more-pkg-a"));
-    let (_, ov_ids) = render_page(&mut page_div);
+    let (_, ov_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(ov_ids.iter().any(|id| id == "sunrise-overflow-item-uninstall-pkg-a"));
     assert!(dispatch_native_settings_hit("sunrise-overflow-item-uninstall-pkg-a"));
     assert!(actions.lock().iter().any(|a| {
         matches!(a, NativeSettingsAction::UninstallMarketplacePlugin { plugin_id } if plugin_id == "pkg-a")
     }));
 
-    update_native_settings_snapshot(make_snapshot(false));
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(false));
     assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
     assert!(marketplace_install_progress("pkg-a").is_some());
     assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-b"));
@@ -4850,16 +4969,62 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(marketplace_install_progress("pkg-a").is_none());
     assert!(marketplace_install_progress("pkg-b").is_some());
     finish_marketplace_install("pkg-b", None);
-    let (err_texts, err_ids) = render_page(&mut page_div);
+    let (err_texts, err_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(err_texts.iter().any(|t| t == "SHA-256 verification failed"));
     assert!(err_ids.iter().any(|id| id == "sunrise-error-dismiss"));
     assert!(dispatch_native_settings_hit("sunrise-error-dismiss"));
+
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn plugin_settings_modal_select_slider_reset_and_layered_escape() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::interaction::{begin_slider_drag_at, end_active_slider_drag};
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, active_modal_id, active_plugin_settings_modal_id,
+        deactivate_sunrise_settings_page, dispatch_native_settings_hit,
+        is_sunrise_settings_page_active, open_select_id, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+    use sunrise_gpui::wndproc::{
+        InputRouter, intercept_queued_message_with_mods, register_global_input_router,
+    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(false));
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let router = sunrise_gpui::wndproc::global_input_router().unwrap_or_else(|| {
+        let r = Arc::new(Mutex::new(InputRouter::new()));
+        register_global_input_router(r.clone());
+        r
+    });
+    *router.lock() = InputRouter::new();
+
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
 
     assert!(dispatch_native_settings_hit("sunrise-tab-plugins"));
     assert!(dispatch_native_settings_hit("sunrise-plugin-gear-alpha"));
     assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("alpha"));
     assert_eq!(active_modal_id().as_deref(), Some("plugin-settings:alpha"));
-    let (modal_texts, modal_ids) = render_page(&mut page_div);
+    let (modal_texts, modal_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(modal_texts.iter().any(|t| t == "AlphaMod Settings"));
     assert!(modal_ids.iter().any(|id| id == "sunrise-modal-scrim"));
     assert!(modal_ids.iter().any(|id| id == "sunrise-modal-card"));
@@ -4869,7 +5034,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
 
     assert!(dispatch_native_settings_hit("sunrise-modal-select-trigger-alpha__anchor"));
     assert_eq!(open_select_id().as_deref(), Some("alpha__anchor"));
-    let (_, sel_ids) = render_page(&mut page_div);
+    let (_, sel_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(sel_ids.iter().any(|id| id == "sunrise-modal-select-opt-alpha__anchor__left"));
     assert!(dispatch_native_settings_hit("sunrise-modal-select-opt-alpha__anchor__left"));
     assert_eq!(open_select_id(), None);
@@ -4920,6 +5085,38 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     assert!(intercept_queued_message_with_mods(&mut esc_mod, false, false, false));
     assert_eq!(active_modal_id(), None);
     assert!(is_sunrise_settings_page_active());
+
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn sdk_custom_modal_renders_widgets_and_emits_on_close_when_cleared() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_abi::{ModalSize, ModalSpec, SlotCommitSink, StyleProps, UiNode, WidgetType};
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, active_custom_modal_id, active_modal_id,
+        deactivate_sunrise_settings_page, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(sample_responsive_settings_snapshot(false));
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
 
     let subsystem = GpuiSubsystem::new(LocatorTable::default(), Some(sim_host.clone()));
     let custom_spec = ModalSpec {
@@ -5012,7 +5209,7 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
     subsystem.open_modal(custom_spec).expect("open_modal");
     assert_eq!(active_custom_modal_id().as_deref(), Some("demo-wizard"));
     assert_eq!(active_modal_id().as_deref(), Some("demo-wizard"));
-    let (sdk_texts, sdk_ids) = render_page(&mut page_div);
+    let (sdk_texts, sdk_ids) = render_native_settings_page(&sim_host, &mut page_div);
     assert!(sdk_texts.iter().any(|t| t == "SDK Custom Modal"));
     assert!(sdk_texts.iter().any(|t| t == "Compact"));
     assert!(sdk_texts.iter().any(|t| t == "const ok = true;"));
@@ -5031,10 +5228,8 @@ fn wave52_responsive_grid_real_dropdown_modal_and_card_install_morph() {
 
     let cleanup = sim_host.gpui_div_into_any(&mut page_div);
     sim_host.release_any_element(cleanup);
-    clear_div_layout_core_orig_ptr();
     deactivate_sunrise_settings_page();
     reset_settings_ui_state_for_tests();
-    clear_committed_hitboxes();
 }
 
 #[test]
@@ -5923,10 +6118,7 @@ fn a_closed_menu_no_longer_takes_the_clicks_on_the_page() {
         deactivate_sunrise_settings_page, populate_sunrise_native_page_div_with_host,
         reset_settings_ui_state_for_tests,
     };
-    use sunrise_gpui::prepaint::{
-        DRAWABLE_DIV_BOUNDS_OFFSET, DRAWABLE_DIV_INTERACTIVITY_OFFSET, DRAWABLE_DIV_STATE_READY,
-        clear_committed_hitboxes, hit_test_native_clickable, sunrise_stateful_div_paint_detour,
-    };
+    use sunrise_gpui::prepaint::{clear_committed_hitboxes, hit_test_native_clickable};
     use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
     use sunrise_gpui::wndproc::{subclass_phoenix_window, unsubclass_phoenix_window};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -5935,30 +6127,8 @@ fn a_closed_menu_no_longer_takes_the_clicks_on_the_page() {
     };
     use windows::core::w;
 
-    fn paint(id: &'static str, [x, y, width, height]: [f32; 4]) {
-        let mut interactivity = [0u8; 0x450];
-        interactivity[0x3C8] = sunrise_gpui::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
-        interactivity[0x3C8 + 8] = sunrise_gpui::scope_tree::PHOENIX_SHARED_STRING_STATIC_FLAG;
-        interactivity[0x3C8 + 16..0x3C8 + 24]
-            .copy_from_slice(&(id.as_ptr() as usize).to_le_bytes());
-        interactivity[0x3C8 + 24..0x3C8 + 32].copy_from_slice(&id.len().to_le_bytes());
-        let mut drawable = [0u8; 0x110];
-        drawable[0] = DRAWABLE_DIV_STATE_READY;
-        for (i, side) in [x, y, width, height].iter().enumerate() {
-            let off = DRAWABLE_DIV_BOUNDS_OFFSET + i * 4;
-            drawable[off..off + 4].copy_from_slice(&side.to_le_bytes());
-        }
-        drawable[DRAWABLE_DIV_INTERACTIVITY_OFFSET..DRAWABLE_DIV_INTERACTIVITY_OFFSET + 8]
-            .copy_from_slice(&(interactivity.as_ptr() as usize).to_le_bytes());
-        let mut out = [0u8; 0x200];
-        unsafe {
-            sunrise_stateful_div_paint_detour(
-                out.as_mut_ptr(),
-                drawable.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-        }
+    fn paint(id: &'static str, bounds: [f32; 4]) {
+        MockPrepaintDiv::new(id, bounds).stateful_paint(std::ptr::null_mut());
     }
 
     reset_settings_ui_state_for_tests();
@@ -7136,9 +7306,8 @@ fn overlay_renderer_resolves_colors_from_passed_theme_tokens() {
 }
 
 #[test]
-fn overlay_renderer_benchmark_100_nodes_100_custom_overrides() {
+fn overlay_renderer_renders_100_nodes_with_100_custom_overrides() {
     use egui::{Context, Pos2, RawInput, Rect, Vec2};
-    use std::time::Instant;
     use sunrise_gpui::d3d11_renderer::{ScissorUiBatch, render_scissor_ui_batches_in_egui};
 
     let mut tokens = ManaThemeTokens::default();
@@ -7180,7 +7349,7 @@ fn overlay_renderer_benchmark_100_nodes_100_custom_overrides() {
     assert_eq!(nodes.len(), 100);
 
     let batches = [ScissorUiBatch {
-        slot_id: "bench-slot".to_owned(),
+        slot_id: "smoke-slot".to_owned(),
         target_id: 1,
         anchor_bounds: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
         content_mask: ClipRectF::new(0.0, 0.0, 800.0, 600.0),
@@ -7189,35 +7358,17 @@ fn overlay_renderer_benchmark_100_nodes_100_custom_overrides() {
     }];
 
     let ctx = Context::default();
-    let make_input = |time: f64| RawInput {
-        time: Some(time),
+    let input = RawInput {
+        time: Some(0.0),
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
         ..Default::default()
     };
 
-    // Warmup frame
-    let _ = ctx.run(make_input(0.0), |ctx| {
+    let out = ctx.run(input, |ctx| {
         let mut on_event = |_, _| {};
         render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
     });
-
-    const ITERATIONS: u32 = 50;
-    let start = Instant::now();
-    let mut total_shapes = 0usize;
-    for i in 0..ITERATIONS {
-        let out = ctx.run(make_input(1.0 + f64::from(i) * 0.016), |ctx| {
-            let mut on_event = |_, _| {};
-            render_scissor_ui_batches_in_egui(ctx, &batches, &tokens, &mut on_event);
-        });
-        total_shapes += out.shapes.len();
-    }
-    let elapsed = start.elapsed();
-    let avg_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(ITERATIONS);
-    assert!(total_shapes > 0, "benchmark frames must emit shapes");
-    eprintln!(
-        "overlay_renderer_benchmark_100_nodes_100_custom_overrides: {ITERATIONS} frames in {:?} ({avg_us:.1} us/frame)",
-        elapsed
-    );
+    assert!(!out.shapes.is_empty(), "single-frame smoke render must emit shapes");
 }
 
 #[test]
