@@ -463,7 +463,7 @@ fn parses_and_compiles_full_sunrisess_features() {
 
     let wp = sheet.wallpaper.as_ref().expect("wallpaper parsed");
     assert_eq!(
-        std::path::Path::new(&wp.url_or_path),
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
         fs::canonicalize(&wp_file).expect("canonical wallpaper")
     );
     assert!((wp.opacity - 0.45).abs() < 1e-4);
@@ -805,7 +805,7 @@ fn legacy_theme_import_and_alias_map() {
 
     let wp = imported.wallpaper.as_ref().expect("wallpaper imported");
     assert_eq!(
-        std::path::Path::new(&wp.url_or_path),
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
         fs::canonicalize(&dusk_file).expect("canonical dusk")
     );
     assert!((wp.blur_px - 16.0).abs() < 1e-4);
@@ -1219,7 +1219,7 @@ fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
     // :root background-image: url(var(--bg-file)) must resolve and update sheet.wallpaper
     let wp = sheet.wallpaper.as_ref().expect("root wallpaper extracted");
     assert_eq!(
-        std::path::Path::new(&wp.url_or_path),
+        fs::canonicalize(&wp.url_or_path).expect("wallpaper file"),
         fs::canonicalize(&root_bg_file).expect("canonical root-bg")
     );
 
@@ -1274,7 +1274,7 @@ fn layered_var_scope_lookup_shadowing_overrides_cycles_and_root_wallpaper() {
     );
     let wp2 = root_override_bg.wallpaper.as_ref().expect("root wallpaper extracted");
     assert_eq!(
-        std::path::Path::new(&wp2.url_or_path),
+        fs::canonicalize(&wp2.url_or_path).expect("wallpaper file"),
         fs::canonicalize(&second_gif_file).expect("canonical second.gif")
     );
     assert!(wp2.animated);
@@ -1501,8 +1501,8 @@ fn wallpaper_paths_confined_to_base_dir_and_block_unc() {
             .wallpaper
             .as_ref()
             .unwrap_or_else(|| panic!("{kind}: expected valid wallpaper, diagnostics={:?}", compiled.diagnostics));
-        assert_eq!(std::path::Path::new(&wp.url_or_path), canonical_valid);
-        assert!(std::path::Path::new(&wp.url_or_path).starts_with(&canonical_base));
+        assert_eq!(fs::canonicalize(&wp.url_or_path).expect("wallpaper file"), canonical_valid);
+        assert!(fs::canonicalize(&wp.url_or_path).expect("wallpaper file").starts_with(&canonical_base));
     }
 
     let legacy_valid = import_legacy_theme(
@@ -1515,7 +1515,7 @@ fn wallpaper_paths_confined_to_base_dir_and_block_unc() {
         .wallpaper
         .as_ref()
         .expect("legacy valid wallpaper");
-    assert_eq!(std::path::Path::new(&legacy_wp.url_or_path), canonical_valid);
+    assert_eq!(fs::canonicalize(&legacy_wp.url_or_path).expect("wallpaper file"), canonical_valid);
 }
 
 #[test]
