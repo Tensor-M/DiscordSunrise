@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::io::ErrorKind;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use sunrise_abi::{BootStage, SunriseCaps};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -22,8 +25,27 @@ const APP_NAME: &str = "Discord Sunrise";
 const CORE_DLL: &str = "sunrise_core.dll";
 const RECORD_FILE: &str = "install.json";
 const OLD_FILE_MARK: &str = ".old-";
+const NEW_FILE_MARK: &str = ".new-";
 const DELETE_TRIES: u32 = 30;
 const DELETE_WAIT: Duration = Duration::from_millis(100);
+const DELETE_AFTER_EXIT_SCRIPT: &str = "\
+Wait-Process -Id ([int]$env:SUNRISE_DELETE_PID) -Timeout 30 -ErrorAction SilentlyContinue; \
+$exe = $env:SUNRISE_DELETE_EXE; \
+$dir = $env:SUNRISE_DELETE_DIR; \
+if ($exe) { \
+    for ($i = 0; $i -lt 30; $i++) { \
+        if (-not (Test-Path -LiteralPath $exe)) { break } \
+        Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue; \
+        if (-not (Test-Path -LiteralPath $exe)) { break } \
+        Start-Sleep -Milliseconds 100 \
+    } \
+} \
+if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) { \
+    if (@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue).Length -eq 0) { \
+        Remove-Item -LiteralPath $dir -ErrorAction SilentlyContinue \
+    } \
+}";
+static NEXT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 const LEFTOVER_FILES: &[&str] = &[
     CORE_DLL,
     RECORD_FILE,
@@ -128,16 +150,93 @@ pub fn count_missing_features(places: &Places) -> Option<usize> {
     Some(missing.names().len() + crashes.quarantined_hooks.len())
 }
 
-fn put_file(path: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
-    let new = path.with_extension("new");
-    std::fs::write(&new, bytes)?;
-    if path.exists() && std::fs::remove_file(path).is_err() {
-        let mut old = path.as_os_str().to_owned();
-        old.push(format!("{OLD_FILE_MARK}{}", now_unix_ms()));
-        std::fs::rename(path, PathBuf::from(old))?;
+#[derive(Debug, Clone)]
+struct FileBackup {
+    target: PathBuf,
+    backup: PathBuf,
+}
+
+fn unique_sibling_path(path: &Path, marker: &str) -> PathBuf {
+    let seq = NEXT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut sibling: OsString = path.as_os_str().to_owned();
+    sibling.push(format!("{marker}{}-{}-{seq}", std::process::id(), now_unix_ms()));
+    PathBuf::from(sibling)
+}
+
+fn write_staged_file(staged: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
+    let result = (|| -> std::io::Result<()> {
+        let mut file = File::create(staged)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(staged);
+        return Err(err.into());
     }
-    std::fs::rename(&new, path)?;
     Ok(())
+}
+
+fn put_file_with_rename<F>(
+    path: &Path,
+    bytes: &[u8],
+    mut rename_fn: F,
+) -> Result<Option<PathBuf>, LauncherError>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let staged = unique_sibling_path(path, NEW_FILE_MARK);
+    write_staged_file(&staged, bytes)?;
+
+    let backup_candidate = unique_sibling_path(path, OLD_FILE_MARK);
+    let backup = match rename_fn(path, &backup_candidate) {
+        Ok(()) => Some(backup_candidate),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err.into());
+        }
+    };
+
+    if let Err(rename_err) = rename_fn(&staged, path) {
+        let _ = std::fs::remove_file(&staged);
+        if let Some(backup_path) = &backup
+            && let Err(restore_err) = rename_fn(backup_path, path)
+        {
+            tracing::error!(
+                backup = %backup_path.display(),
+                target = %path.display(),
+                error = %restore_err,
+                "failed to restore backup file after replacement rename error"
+            );
+        }
+        return Err(rename_err.into());
+    }
+
+    Ok(backup)
+}
+
+fn put_file(path: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, LauncherError> {
+    put_file_with_rename(path, bytes, |from, to| std::fs::rename(from, to))
+}
+
+fn restore_backups(backups: &[FileBackup]) {
+    for entry in backups.iter().rev() {
+        if let Err(err) = std::fs::rename(&entry.backup, &entry.target) {
+            tracing::error!(
+                backup = %entry.backup.display(),
+                target = %entry.target.display(),
+                error = %err,
+                "failed to restore backup file during upgrade rollback"
+            );
+        }
+    }
+}
+
+fn cleanup_backups(backups: &[FileBackup]) {
+    for entry in backups {
+        let _ = std::fs::remove_file(&entry.backup);
+    }
 }
 
 pub fn delete_old_files(places: &Places) {
@@ -177,21 +276,38 @@ fn put_everything(
     app: &Path,
     core: &[u8],
     version: &str,
+    backups: &mut Vec<FileBackup>,
 ) -> Result<(), LauncherError> {
     std::fs::create_dir_all(&places.sunrise_dir)?;
     delete_old_files(places);
-    put_file(&places.sunrise_dir.join(CORE_DLL), core)?;
-    if !is_same_file(app, &places.app_exe()) {
-        put_file(&places.app_exe(), &std::fs::read(app)?)?;
+    let core_path = places.sunrise_dir.join(CORE_DLL);
+    if let Some(backup) = put_file(&core_path, core)? {
+        backups.push(FileBackup {
+            target: core_path,
+            backup,
+        });
+    }
+    let app_path = places.app_exe();
+    if !is_same_file(app, &app_path) {
+        let app_bytes = std::fs::read(app)?;
+        if let Some(backup) = put_file(&app_path, &app_bytes)? {
+            backups.push(FileBackup {
+                target: app_path,
+                backup,
+            });
+        }
     }
     let record = InstallRecord {
         version: version.to_owned(),
         core_hash: blake3::hash(core).to_hex().to_string(),
     };
-    put_file(
-        &places.sunrise_dir.join(RECORD_FILE),
-        &serde_json::to_vec_pretty(&record)?,
-    )?;
+    let record_path = places.sunrise_dir.join(RECORD_FILE);
+    if let Some(backup) = put_file(&record_path, &serde_json::to_vec_pretty(&record)?)? {
+        backups.push(FileBackup {
+            target: record_path,
+            backup,
+        });
+    }
     QuarantineStore::default().save_atomic(&quarantine_store_path(&places.sunrise_dir))?;
     std::fs::create_dir_all(&places.start_menu)?;
     save_shortcut(
@@ -217,9 +333,16 @@ pub fn install(
         ));
     }
     let was_installed = is_installed(places);
-    let result = put_everything(places, app, core, version);
-    if result.is_err() && !was_installed {
-        let _ = uninstall(places, false);
+    let mut backups = Vec::new();
+    let result = put_everything(places, app, core, version, &mut backups);
+    if result.is_err() {
+        if was_installed {
+            restore_backups(&backups);
+        } else {
+            let _ = uninstall(places, false);
+        }
+    } else {
+        cleanup_backups(&backups);
     }
     result
 }
@@ -298,22 +421,237 @@ pub fn is_running_from(places: &Places) -> bool {
     std::env::current_exe().is_ok_and(|exe| is_same_file(&exe, &places.app_exe()))
 }
 
+fn build_delete_after_exit_command(places: &Places, pid: u32) -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        DELETE_AFTER_EXIT_SCRIPT,
+    ])
+    .env("SUNRISE_DELETE_PID", pid.to_string())
+    .env("SUNRISE_DELETE_EXE", places.app_exe())
+    .env("SUNRISE_DELETE_DIR", &places.sunrise_dir)
+    .current_dir(std::env::temp_dir())
+    .creation_flags(CREATE_NO_WINDOW.0);
+    cmd
+}
+
 pub fn delete_app_after_exit(places: &Places) {
     if is_installed(places) || !is_running_from(places) {
         return;
     }
-    let delete = format!(
-        "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\" 2>nul",
-        places.app_exe().display(),
-        places.sunrise_dir.display()
-    );
-    let _ = Command::new("cmd.exe")
-        .raw_arg(delete)
-        .current_dir(std::env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
+    let _ = build_delete_after_exit_command(places, std::process::id()).spawn();
 }
 
 pub fn clear_crashes(places: &Places) -> Result<(), LauncherError> {
     QuarantineStore::default().save_atomic(&quarantine_store_path(&places.sunrise_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn make_installed_layout(root: &Path) -> Places {
+        let places = Places::inside(root);
+        let phoenix = places.discord_dir.join("phoenix-2.0.101989");
+        std::fs::create_dir_all(&phoenix).unwrap();
+        std::fs::create_dir_all(places.discord_dir.join("install-state")).unwrap();
+        std::fs::create_dir_all(&places.sunrise_dir).unwrap();
+        std::fs::write(
+            places.discord_dir.join("launcher_settings.toml"),
+            "distribution = \"phoenix\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            places.discord_dir.join("install-state").join("phoenix.toml"),
+            "next = \"2.0.101989\"\n",
+        )
+        .unwrap();
+        std::fs::write(places.discord_exe(), b"discord").unwrap();
+        std::fs::write(phoenix.join("Discord.exe"), b"phoenix-discord").unwrap();
+
+        std::fs::write(places.sunrise_dir.join(CORE_DLL), b"old core").unwrap();
+        std::fs::write(places.app_exe(), b"old app").unwrap();
+        let record = InstallRecord {
+            version: "0.1.0".to_owned(),
+            core_hash: blake3::hash(b"old core").to_hex().to_string(),
+        };
+        std::fs::write(
+            places.sunrise_dir.join(RECORD_FILE),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+        places
+    }
+
+    #[test]
+    fn put_file_creates_backup_for_existing_and_none_for_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sunrise_core.dll");
+
+        let first_backup = put_file(&target, b"v1").unwrap();
+        assert!(first_backup.is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+        let second_backup = put_file(&target, b"v2").unwrap();
+        let backup_path = second_backup.expect("expected backup path when replacing existing file");
+        assert!(
+            backup_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(OLD_FILE_MARK)
+        );
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"v1");
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn put_file_restores_backup_when_final_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sunrise_core.dll");
+        std::fs::write(&target, b"original-bytes").unwrap();
+
+        let mut step = 0usize;
+        let err = put_file_with_rename(&target, b"replacement-bytes", |from, to| {
+            step += 1;
+            if step == 2 {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "simulated final rename failure",
+                ));
+            }
+            std::fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            LauncherError::Io(ref io_err) if io_err.kind() == ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-bytes");
+
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries, vec![target]);
+    }
+
+    #[test]
+    fn put_file_returns_original_error_when_backup_restore_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sunrise_core.dll");
+        std::fs::write(&target, b"original-bytes").unwrap();
+
+        let mut step = 0usize;
+        let err = put_file_with_rename(&target, b"replacement-bytes", |from, to| {
+            step += 1;
+            match step {
+                1 => std::fs::rename(from, to),
+                2 => Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "original rename failure",
+                )),
+                3 => Err(std::io::Error::new(
+                    ErrorKind::ResourceBusy,
+                    "transient restore lock",
+                )),
+                _ => unreachable!("unexpected rename call"),
+            }
+        })
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            LauncherError::Io(ref io_err) if io_err.kind() == ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn upgrade_rollback_preserves_installed_state_on_mid_upgrade_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let places = make_installed_layout(root.path());
+        assert_eq!(get_status(&places).state, State::Installed);
+
+        let missing_app = root.path().join("missing-sunrise.exe");
+        let err = install(&places, &missing_app, b"new core", "0.2.0");
+        assert!(err.is_err());
+
+        let status = get_status(&places);
+        assert_eq!(status.state, State::Installed);
+        assert_eq!(status.installed.unwrap().version, "0.1.0");
+        assert_eq!(
+            std::fs::read(places.sunrise_dir.join(CORE_DLL)).unwrap(),
+            b"old core"
+        );
+        assert_eq!(std::fs::read(places.app_exe()).unwrap(), b"old app");
+    }
+
+    #[test]
+    fn upgrade_rollback_restores_all_replaced_files_in_reverse_order() {
+        let root = tempfile::tempdir().unwrap();
+        let places = make_installed_layout(root.path());
+        // Create a file at start_menu so create_dir_all(&places.start_menu) fails
+        // after sunrise_core.dll, sunrise.exe, and install.json have all been replaced.
+        std::fs::write(&places.start_menu, b"not a directory").unwrap();
+        let new_app = root.path().join("new-sunrise.exe");
+        std::fs::write(&new_app, b"new app").unwrap();
+
+        assert_eq!(get_status(&places).state, State::Installed);
+        let err = install(&places, &new_app, b"new core", "0.2.0");
+        assert!(err.is_err());
+
+        let status = get_status(&places);
+        assert_eq!(status.state, State::Installed);
+        assert_eq!(status.installed.unwrap().version, "0.1.0");
+        assert_eq!(
+            std::fs::read(places.sunrise_dir.join(CORE_DLL)).unwrap(),
+            b"old core"
+        );
+        assert_eq!(std::fs::read(places.app_exe()).unwrap(), b"old app");
+    }
+
+    #[test]
+    fn delete_after_exit_command_avoids_shell_interpolation_for_metacharacters() {
+        let meta_root = Path::new(r#"C:\Users\a&b^c%TEMP%"d|e\root"#);
+        let places = Places::inside(meta_root);
+        let cmd = build_delete_after_exit_command(&places, 4242);
+
+        assert_eq!(cmd.get_program(), OsStr::new("powershell.exe"));
+
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args[0], OsStr::new("-NoProfile"));
+        assert_eq!(args[1], OsStr::new("-NonInteractive"));
+        assert_eq!(args[2], OsStr::new("-WindowStyle"));
+        assert_eq!(args[3], OsStr::new("Hidden"));
+        assert_eq!(args[4], OsStr::new("-Command"));
+        let script = args[5].to_string_lossy();
+        assert!(script.contains("$env:SUNRISE_DELETE_PID"));
+        assert!(script.contains("$env:SUNRISE_DELETE_EXE"));
+        assert!(script.contains("$env:SUNRISE_DELETE_DIR"));
+        assert!(script.contains("-LiteralPath"));
+
+        for arg in &args {
+            let text = arg.to_string_lossy();
+            assert!(!text.contains(r#"a&b^c%TEMP%"d|e"#));
+            assert!(!text.contains(&places.app_exe().to_string_lossy().into_owned()));
+            assert!(!text.contains(&places.sunrise_dir.to_string_lossy().into_owned()));
+        }
+
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("SUNRISE_DELETE_PID"), Some(OsStr::new("4242")))));
+        assert!(envs.contains(&(
+            OsStr::new("SUNRISE_DELETE_EXE"),
+            Some(places.app_exe().as_os_str()),
+        )));
+        assert!(envs.contains(&(
+            OsStr::new("SUNRISE_DELETE_DIR"),
+            Some(places.sunrise_dir.as_os_str()),
+        )));
+    }
 }
