@@ -557,6 +557,66 @@ describe("@sunrise/sdk", () => {
     host.cleanup();
   });
 
+  test("disposing a keybind on one client keeps sibling clients' keybinds registered", () => {
+    const host = createMockHost("multi-keybinds");
+    const clientA = createSunriseClient("multi-keybinds");
+    const clientB = createSunriseClient("multi-keybinds");
+    const pressed: string[] = [];
+    const press = () => {
+      for (const keybind of host.state.keybinds) host.fireUiEvent(keybind.handler_id);
+      return pressed.splice(0);
+    };
+
+    const offA = clientA.keybinds.register(
+      { action_id: "a", label: "A", shortcut: "ctrl-shift-1" },
+      () => pressed.push("a"),
+    );
+    const offB = clientB.keybinds.register(
+      { action_id: "b", label: "B", shortcut: "ctrl-shift-2" },
+      () => pressed.push("b"),
+    );
+    expect(press()).toEqual(["a", "b"]);
+
+    offA();
+    offA();
+    expect(host.state.keybinds.map((k) => k.action_id)).toEqual(["b"]);
+    expect(press()).toEqual(["b"]);
+
+    clientA.keybinds.register(
+      { action_id: "b", label: "B2", shortcut: "ctrl-shift-2" },
+      () => pressed.push("b2"),
+    );
+    offB();
+    const offC = clientB.keybinds.register(
+      { action_id: "c", label: "C", shortcut: "ctrl-shift-3" },
+      () => pressed.push("c"),
+    );
+    offC();
+    expect(host.state.keybinds.map((k) => k.label)).toEqual(["B2"]);
+    expect(press()).toEqual(["b2"]);
+
+    clientB.keybinds.unregisterAll();
+    expect(host.state.keybinds.length).toBe(0);
+    host.cleanup();
+  });
+
+  test("updateChatbarButton does not mount unmounted or cleared buttons", () => {
+    const host = createMockHost("chatbar-update");
+    const ctx = createSunriseClient("chatbar-update");
+
+    ctx.gui.updateChatbarButton({ id: "missing", tooltip: "Nope", active: true });
+    expect(host.state.chatbarButtons.size).toBe(0);
+
+    ctx.gui.mountChatbarButton({ id: "btn", tooltip: "Mounted", icon: 1, onClick: () => {} });
+    expect(host.state.chatbarButtons.size).toBe(1);
+    ctx.gui.clearAll();
+    expect(host.state.chatbarButtons.size).toBe(0);
+
+    ctx.gui.updateChatbarButton({ id: "btn", tooltip: "Still cleared", active: true });
+    expect(host.state.chatbarButtons.size).toBe(0);
+    host.cleanup();
+  });
+
   test("preserves stateful title bar buttons, chatbar buttons, and unique anonymous rule IDs across ui.gui calls", () => {
     const hostA = createMockHost("gui-facade-a");
 

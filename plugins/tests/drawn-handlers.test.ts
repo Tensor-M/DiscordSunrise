@@ -204,6 +204,77 @@ describe("handlers of drawings", () => {
     ctx.gui.updateTitleBarButton({ id: "shared", active: false });
     expect(host.titleBar.buttons.size).toBe(0);
   });
+
+  test("clearAll releases chatbar and title bar button handlers and prevents resurrection on update", () => {
+    ctx.gui.mountChatbarButton({ id: "chat", tooltip: "Chat", icon: 1, onClick: () => {} });
+    ctx.gui.mountTitleBarButton({
+      id: "title",
+      tooltip: "Title",
+      icon: 1,
+      onClick: () => {},
+      onClickOutside: () => {},
+    });
+    expect(host.state.chatbarButtons.size).toBe(1);
+    expect(host.titleBar.buttons.size).toBe(1);
+
+    ctx.gui.clearAll();
+    expect(host.state.chatbarButtons.size).toBe(0);
+    expect(host.titleBar.buttons.size).toBe(0);
+
+    ctx.gui.updateChatbarButton({ id: "chat", active: true, onClick: () => {} });
+    ctx.gui.updateTitleBarButton({ id: "title", active: true, onClick: () => {}, onClickOutside: () => {} });
+    expect(host.state.chatbarButtons.size).toBe(0);
+    expect(host.titleBar.buttons.size).toBe(0);
+
+    const left = drawOthers();
+    expect(left()).toEqual([]);
+  });
+
+  test("keybinds stay bounded across 2,500 register and dispose cycles and release on unregisterAll", () => {
+    for (let round = 0; round < 2500; round++) {
+      const dispose = ctx.keybinds.register(
+        { action_id: `action-${round % 5}`, label: "Action", shortcut: "ctrl-shift-k" },
+        () => {},
+      );
+      dispose();
+    }
+    expect(host.state.keybinds.length).toBe(0);
+    expect(handlers()).toBeLessThan(2010);
+
+    const before = allocateHandlerId();
+    ctx.keybinds.register({ action_id: "kept-a", label: "A", shortcut: "alt-1" }, () => {});
+    ctx.keybinds.register({ action_id: "kept-b", label: "B", shortcut: "alt-2" }, () => {});
+    ctx.keybinds.unregisterAll();
+    expect(host.state.keybinds.length).toBe(0);
+    const left = drawOthers();
+    expect(left().filter((id) => id >= before)).toEqual([]);
+  });
+
+  test("account.markAllRead unregisters its one-shot handler on completion and on synchronous throw", () => {
+    const baseline = handlers();
+    let completed = 0;
+    for (let round = 0; round < 2500; round++) {
+      ctx.account.markAllRead({ dms: true, mutedServers: false }, (marked) => {
+        if (marked?.servers === 1 && marked?.dms === 2) completed += 1;
+      });
+      const lastAction = host.account.actions.at(-1);
+      if (!lastAction || !("markAllRead" in lastAction)) throw new Error("expected markAllRead action");
+      const { handlerId } = lastAction.markAllRead;
+      expect(host.state.uiHandlers.has(handlerId)).toBe(true);
+      host.fireUiEvent(handlerId, { Input: JSON.stringify({ servers: 1, dms: 2 }) });
+      expect(host.state.uiHandlers.has(handlerId)).toBe(false);
+    }
+    expect(completed).toBe(2500);
+    expect(handlers()).toBe(baseline);
+
+    const { markAllRead } = host.raw.account;
+    host.raw.account.markAllRead = () => {
+      throw new Error("markAllRead failed");
+    };
+    expect(() => ctx.account.markAllRead({}, () => {})).toThrow("markAllRead failed");
+    host.raw.account.markAllRead = markAllRead;
+    expect(handlers()).toBe(baseline);
+  });
 });
 
 describe("handlers of decorated rows", () => {
@@ -450,10 +521,6 @@ test("whatever a plugin does, all that is shown can be clicked and nothing else 
     const dead = [...shown()].filter((id) => !host.state.uiHandlers.has(id));
     if (dead.length > 0) throw new Error(`step ${step}: ${dead} can no longer be clicked`);
     if (handlers() > 2700) throw new Error(`step ${step}: ${handlers()} handlers`);
-  }
-  for (const name of names) {
-    if (!host.state.chatbarButtons.has(name)) ctx.gui.unmountChatbarButton(name);
-    if (!host.titleBar.buttons.has(name)) ctx.gui.unmountTitleBarButton(name);
   }
   const last = [...shown()].sort((a, b) => a - b);
   const left = drawOthers(3000);
