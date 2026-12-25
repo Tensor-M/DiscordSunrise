@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -163,18 +163,85 @@ impl Target {
     }
 }
 
-async fn resolve_addresses(host: &str, port: u16, is_https: bool) -> Result<Vec<SocketAddr>, DataError> {
+async fn resolve_addresses(
+    host: &str,
+    port: u16,
+    is_https: bool,
+    allow_private_ips: bool,
+) -> Result<Vec<SocketAddr>, DataError> {
+    if !allow_private_ips && !is_https {
+        return Err(DataError::DisallowedHost(format!(
+            "{host} needs an address that starts with https://"
+        )));
+    }
     let found = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| DataError::Proxy(format!("{host} was not found")))?;
     let addresses: Vec<SocketAddr> = found
-        .filter(|address| is_https || is_at_home(address.ip()))
+        .filter(|address| {
+            if allow_private_ips {
+                is_https || is_at_home(address.ip())
+            } else {
+                is_https && is_public_ip(address.ip())
+            }
+        })
         .collect();
     match addresses.is_empty() {
+        true if !allow_private_ips => Err(DataError::DisallowedHost(format!(
+            "{host} resolves to a non-public address"
+        ))),
         true => Err(DataError::DisallowedHost(format!(
             "{host} needs an address that starts with https://"
         ))),
         false => Ok(addresses),
+    }
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let is_unspecified_net = a == 0;
+            let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+            let is_reserved_or_broadcast = a >= 240;
+            !(is_unspecified_net
+                || v4.is_private()
+                || is_cgnat
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || is_ietf_protocol
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_reserved_or_broadcast)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let v4 = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let is_ipv4_compatible = s[0..6] == [0, 0, 0, 0, 0, 0];
+            let is_ipv4_translated = s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0;
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+            let is_discard_only = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+            let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0;
+            let is_local_nat64 = s[..3] == [0x0064, 0xff9b, 1];
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || is_ipv4_compatible
+                || is_ipv4_translated
+                || is_site_local
+                || is_discard_only
+                || is_documentation
+                || is_benchmarking
+                || is_local_nat64)
+        }
     }
 }
 
@@ -190,6 +257,7 @@ fn is_at_home(ip: IpAddr) -> bool {
 #[derive(Clone)]
 struct PluginConnector {
     tls_config: Arc<rustls::ClientConfig>,
+    allow_private_ips: bool,
 }
 
 impl Service<Uri> for PluginConnector {
@@ -203,6 +271,7 @@ impl Service<Uri> for PluginConnector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let tls_config = Arc::clone(&self.tls_config);
+        let allow_private_ips = self.allow_private_ips;
         Box::pin(async move {
             let is_https = match uri.scheme_str() {
                 Some("https") => true,
@@ -220,7 +289,7 @@ impl Service<Uri> for PluginConnector {
                 .trim_matches(['[', ']'])
                 .to_ascii_lowercase();
             let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-            let addresses = resolve_addresses(&host, port, is_https).await?;
+            let addresses = resolve_addresses(&host, port, is_https, allow_private_ips).await?;
             let (v4, v6): (Vec<_>, Vec<_>) = addresses.into_iter().partition(SocketAddr::is_ipv4);
             let attempts = [v4, v6].map(|addresses| {
                 Box::pin(async move { TcpStream::connect(&addresses[..]).await })
@@ -244,17 +313,25 @@ impl Service<Uri> for PluginConnector {
 }
 
 pub struct PluginHttp {
-    client: PooledClient<PluginConnector>,
+    public_client: PooledClient<PluginConnector>,
+    private_client: PooledClient<PluginConnector>,
     timeout: Duration,
 }
 
 impl PluginHttp {
     pub fn new(timeout: Duration) -> Result<Self, DataError> {
-        let connector = PluginConnector {
-            tls_config: default_tls_config()?,
-        };
+        let tls_config = default_tls_config()?;
+        let public_client = build_pooled_client(PluginConnector {
+            tls_config: Arc::clone(&tls_config),
+            allow_private_ips: false,
+        });
+        let private_client = build_pooled_client(PluginConnector {
+            tls_config,
+            allow_private_ips: true,
+        });
         Ok(Self {
-            client: build_pooled_client(connector),
+            public_client,
+            private_client,
             timeout,
         })
     }
@@ -277,7 +354,9 @@ impl PluginHttp {
             .map_err(|_| DataError::InvalidArgument("unknown method".to_owned()))?;
         let exchange = async {
             for _ in 0..MAX_REDIRECTS {
-                let reply = self.send_once(&target, &method, options).await?;
+                let reply = self
+                    .send_once(&target, &method, options, allow_private_ips)
+                    .await?;
                 let next = reply
                     .headers
                     .get("location")
@@ -303,7 +382,13 @@ impl PluginHttp {
         target: &Target,
         method: &Method,
         options: &FetchOptions,
+        allow_private_ips: bool,
     ) -> Result<FetchReply, DataError> {
+        let client = if allow_private_ips {
+            &self.private_client
+        } else {
+            &self.public_client
+        };
         let mut request = hyper::Request::builder()
             .method(method)
             .uri(target.full_uri())
@@ -323,7 +408,7 @@ impl PluginHttp {
         let request = request
             .body(Full::new(body))
             .map_err(|err| DataError::InvalidArgument(err.to_string()))?;
-        let response = send_request(&self.client, request, |_| {
+        let response = send_request(client, request, |_| {
             DataError::Proxy(format!("the connection to {} broke", target.host))
         })
         .await?;
@@ -471,6 +556,98 @@ mod tests {
         assert!(matches!(err, DataError::DisallowedHost(_)), "{err}");
         assert!(!server.is_finished(), "the server was asked");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn https_disallows_private_and_loopback_ips_when_private_ips_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = http();
+        let get = FetchOptions::default();
+
+        let https_ip_res = client
+            .send(&format!("https://127.0.0.1:{port}/"), &get, false)
+            .await;
+        let https_localhost_res = client
+            .send(&format!("https://localhost:{port}/"), &get, false)
+            .await;
+        let https_v6_res = client
+            .send(&format!("https://[::1]:{port}/"), &get, false)
+            .await;
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(https_ip_res, Err(DataError::DisallowedHost(_))),
+            "{https_ip_res:?}"
+        );
+        assert!(
+            matches!(https_localhost_res, Err(DataError::DisallowedHost(_))),
+            "{https_localhost_res:?}"
+        );
+        assert!(
+            matches!(https_v6_res, Err(DataError::DisallowedHost(_))),
+            "{https_v6_res:?}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn is_public_ip_rejects_non_public_and_accepts_public_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::c0a8:101",
+            "64:ff9b:1::808:808",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "expected non-public: {ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "198.18.0.1",
+            "198.19.255.255",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "expected public: {ip}");
+        }
     }
 
     async fn serve_keep_alive() -> (u16, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -624,10 +801,20 @@ mod tests {
         use crate::http_client::build_pooled_client_with_pool;
 
         let (port, accepts, server) = serve_keep_alive().await;
+        let tls_config = default_tls_config().unwrap();
         let unpooled = PluginHttp {
-            client: build_pooled_client_with_pool(
+            public_client: build_pooled_client_with_pool(
                 PluginConnector {
-                    tls_config: default_tls_config().unwrap(),
+                    tls_config: Arc::clone(&tls_config),
+                    allow_private_ips: false,
+                },
+                0,
+                Some(Duration::ZERO),
+            ),
+            private_client: build_pooled_client_with_pool(
+                PluginConnector {
+                    tls_config,
+                    allow_private_ips: true,
                 },
                 0,
                 Some(Duration::ZERO),
