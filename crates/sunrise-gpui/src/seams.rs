@@ -1,5 +1,4 @@
 use parking_lot::RwLock;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -1277,10 +1276,9 @@ pub fn latest_gpui_app_ptr() -> *mut c_void {
 }
 
 pub unsafe extern "C" fn sunrise_mana_cx_theme_detour(cx: *mut u8) -> *mut u8 {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_mana_cx_theme_detour",
-        {
+        |done| {
         if (cx as usize) >= 0x10000 {
             LATEST_GPUI_APP_PTR.store(cx as *mut c_void, Ordering::Release);
         }

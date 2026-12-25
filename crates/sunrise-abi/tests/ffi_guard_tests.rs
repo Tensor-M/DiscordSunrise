@@ -80,6 +80,36 @@ unsafe extern "C" fn guarded_state_flag_callback(should_panic: bool) -> i32 {
     )
 }
 
+static DONE_SLOT_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn fake_done_slot_orig_add(a: i32, b: i32) -> i32 {
+    DONE_SLOT_ORIG_CALLS.fetch_add(1, Ordering::Relaxed);
+    a.wrapping_add(b)
+}
+
+unsafe extern "C" fn guarded_with_done_slot(
+    panic_before_orig: bool,
+    panic_after_orig: bool,
+    a: i32,
+    b: i32,
+) -> i32 {
+    ffi_guard!(
+        "test_guarded_with_done_slot",
+        |done| {
+            if panic_before_orig {
+                panic!("panic before invoking orig");
+            }
+            let res = unsafe { fake_done_slot_orig_add(a, b) };
+            done.set(Some(res));
+            if panic_after_orig {
+                panic!("panic after invoking orig");
+            }
+            res
+        },
+        fallback => done.get().unwrap_or_else(|| unsafe { fake_done_slot_orig_add(a, b) })
+    )
+}
+
 #[test]
 fn ffi_guard_fast_path_and_default_fallback() {
     let before = caught_panic_count();
@@ -158,4 +188,21 @@ fn panic_rate_limiter_allows_initial_burst_then_throttles_until_window_elapses()
         limiter.record_and_should_log(after_window),
         Some((PANIC_LOG_INITIAL_BURST + 3, 2))
     );
+}
+
+#[test]
+fn ffi_guard_done_slot_avoids_duplicate_orig_call_on_post_orig_panic() {
+    let orig_before = DONE_SLOT_ORIG_CALLS.load(Ordering::Relaxed);
+
+    // Normal path: orig called once.
+    assert_eq!(unsafe { guarded_with_done_slot(false, false, 4, 5) }, 9);
+    assert_eq!(DONE_SLOT_ORIG_CALLS.load(Ordering::Relaxed), orig_before + 1);
+
+    // Panic before orig: fallback invokes orig once.
+    assert_eq!(unsafe { guarded_with_done_slot(true, false, 6, 7) }, 13);
+    assert_eq!(DONE_SLOT_ORIG_CALLS.load(Ordering::Relaxed), orig_before + 2);
+
+    // Panic after orig: fallback returns recorded result without calling orig a second time.
+    assert_eq!(unsafe { guarded_with_done_slot(false, true, 8, 9) }, 17);
+    assert_eq!(DONE_SLOT_ORIG_CALLS.load(Ordering::Relaxed), orig_before + 3);
 }

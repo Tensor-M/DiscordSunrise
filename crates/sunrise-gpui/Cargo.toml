@@ -27,3 +27,6 @@ tracing.workspace = true
 webview2-com.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[lints]
+workspace = true

@@ -2,7 +2,6 @@ use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -960,10 +959,9 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
     elem_id_opt: *const u8,
     ctx: *mut u8,
 ) -> u64 {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_div_layout_core_detour",
-        {
+        |done| {
             let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
             let dom_active = are_dom_mutations_active();
             if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {

@@ -207,6 +207,17 @@ fn read_phase(phase: &DispatchPhase) -> DispatchPhase {
     unsafe { std::ptr::read_volatile(phase as *const DispatchPhase) }
 }
 
+struct PhaseRecorder<'a> {
+    phase: DispatchPhase,
+    slot: &'a std::cell::Cell<Option<DispatchPhase>>,
+}
+
+impl Drop for PhaseRecorder<'_> {
+    fn drop(&mut self) {
+        self.slot.set(Some(read_phase(&self.phase)));
+    }
+}
+
 unsafe extern "C" fn gateway_dispatch_single_detour(
     out_sret: *mut u8,
     state: *mut u8,
@@ -214,23 +225,36 @@ unsafe extern "C" fn gateway_dispatch_single_detour(
     json_ptr: *const u8,
     json_len: usize,
 ) -> *mut u8 {
-    let mut phase = DispatchPhase::BeforeOrig;
     sunrise_abi::ffi_guard!(
         "gateway_dispatch_single_detour",
-        unsafe {
-            dispatch_single_inner(out_sret, state, lookup, json_ptr, json_len, &mut phase);
+        |done| {
+            let mut recorder = PhaseRecorder {
+                phase: DispatchPhase::BeforeOrig,
+                slot: done,
+            };
+            unsafe {
+                dispatch_single_inner(
+                    out_sret,
+                    state,
+                    lookup,
+                    json_ptr,
+                    json_len,
+                    &mut recorder.phase,
+                );
+            }
+            out_sret
         },
-        fallback => ()
-    );
-
-    if read_phase(&phase) == DispatchPhase::BeforeOrig {
-        let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
-        if orig_addr != 0 {
-            let orig: GwDispatchSingleFn = unsafe { std::mem::transmute(orig_addr) };
-            return unsafe { orig(out_sret, state, lookup, json_ptr, json_len) };
+        fallback => {
+            if done.get().unwrap_or(DispatchPhase::BeforeOrig) == DispatchPhase::BeforeOrig {
+                let orig_addr = ORIG_DISPATCH_SINGLE.load(Ordering::Acquire);
+                if orig_addr != 0 {
+                    let orig: GwDispatchSingleFn = unsafe { std::mem::transmute(orig_addr) };
+                    return unsafe { orig(out_sret, state, lookup, json_ptr, json_len) };
+                }
+            }
+            out_sret
         }
-    }
-    out_sret
+    )
 }
 
 pub unsafe fn dispatch_single_with_fns(
@@ -637,22 +661,36 @@ unsafe extern "C" fn gw_thunk<const SLOT: usize>(
     payload: *const u8,
     events_vec: *mut u8,
 ) -> *mut u8 {
-    let mut phase = DispatchPhase::BeforeOrig;
     sunrise_abi::ffi_guard!(
         "gw_thunk",
-        unsafe {
-            dispatch_thunk_slot(SLOT, out_ret, state, payload, events_vec, &mut phase);
+        |done| {
+            let mut recorder = PhaseRecorder {
+                phase: DispatchPhase::BeforeOrig,
+                slot: done,
+            };
+            unsafe {
+                dispatch_thunk_slot(
+                    SLOT,
+                    out_ret,
+                    state,
+                    payload,
+                    events_vec,
+                    &mut recorder.phase,
+                );
+            }
+            out_ret
         },
-        fallback => ()
-    );
-    if read_phase(&phase) == DispatchPhase::BeforeOrig {
-        let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
-        if orig_addr != 0 {
-            let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
-            return unsafe { orig(out_ret, state, payload, events_vec) };
+        fallback => {
+            if done.get().unwrap_or(DispatchPhase::BeforeOrig) == DispatchPhase::BeforeOrig {
+                let orig_addr = GW_ORIG[SLOT].load(Ordering::Acquire);
+                if orig_addr != 0 {
+                    let orig: GwHandler = unsafe { std::mem::transmute(orig_addr) };
+                    return unsafe { orig(out_ret, state, payload, events_vec) };
+                }
+            }
+            out_ret
         }
-    }
-    out_ret
+    )
 }
 
 macro_rules! define_gw_thunks {

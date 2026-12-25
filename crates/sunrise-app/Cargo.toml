@@ -22,3 +22,6 @@ zstd.workspace = true
 blake3.workspace = true
 winresource.workspace = true
 zstd.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,4 @@
 use parking_lot::RwLock;
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -351,10 +350,9 @@ pub unsafe extern "system" fn sunrise_dwrite_create_factory(
     iid: *const GUID,
     out_factory: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dwrite_create_factory",
-        {
+        |done| {
         let orig_raw = ORIG_DWRITE_CREATE_FACTORY.load(Ordering::Acquire);
         if orig_raw.is_null() {
             return E_POINTER;

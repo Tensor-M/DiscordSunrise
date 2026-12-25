@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -541,10 +540,9 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_gpui_avatar_detour",
-        {
+        |done| {
             let orig = ORIG_GPUI.load(Ordering::Acquire);
             if orig.is_null() {
                 return out as *mut c_void;
@@ -582,10 +580,9 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut c_void {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_native_avatar_detour",
-        {
+        |done| {
             let orig = ORIG_NATIVE.load(Ordering::Acquire);
             if orig.is_null() {
                 unsafe { (out as *mut usize).write(0) };
@@ -632,10 +629,9 @@ pub unsafe extern "C" fn sunrise_node_avatar_detour(
     colors: *mut u8,
     rest: usize,
 ) -> *mut c_void {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_avatar_detour",
-        {
+        |done| {
             let orig = ORIG_NODE.load(Ordering::Acquire);
             if orig.is_null() {
                 return std::ptr::null_mut();

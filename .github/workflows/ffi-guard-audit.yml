@@ -1,27 +1,31 @@
-name: FFI Guard Audit
+name: FFI Guard Audit & Rust CI
 
 on:
   pull_request:
     paths:
-      - "crates/sunrise-abi/**"
-      - "crates/sunrise-gpui/**"
-      - "crates/sunrise-hooks/**"
-      - "crates/sunrise-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
       - "scripts/check_ffi_guards.py"
+      - "scripts/test_check_ffi_guards.py"
       - ".github/workflows/ffi-guard-audit.yml"
   push:
     branches: [main]
     paths:
-      - "crates/sunrise-abi/**"
-      - "crates/sunrise-gpui/**"
-      - "crates/sunrise-hooks/**"
-      - "crates/sunrise-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
       - "scripts/check_ffi_guards.py"
+      - "scripts/test_check_ffi_guards.py"
       - ".github/workflows/ffi-guard-audit.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: rust-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   audit:
@@ -31,7 +35,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Audit production FFI callbacks for panic guards
+      - name: Run FFI guard audit self-tests
+        run: python3 -m unittest -v scripts/test_check_ffi_guards.py
+      - name: Audit production FFI callbacks across all workspace crates
         run: python3 scripts/check_ffi_guards.py
-      - name: Run sunrise-abi FFI guard unit tests
-        run: cargo test -p sunrise-abi
+
+  rust-workspace:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain and clippy
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update
+      - name: Check workspace compilation
+        run: cargo check --workspace --locked
+      - name: Run workspace Clippy safety lints
+        run: cargo clippy --workspace --locked
+      - name: Run workspace native unit tests
+        run: cargo test --workspace --lib --locked
+      - name: Run sunrise-abi integration tests
+        run: cargo test -p sunrise-abi --locked

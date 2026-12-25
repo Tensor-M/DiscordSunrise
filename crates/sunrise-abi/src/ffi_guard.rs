@@ -169,6 +169,23 @@ where
 /// ```
 #[macro_export]
 macro_rules! ffi_guard {
+    ($hook_name:expr, |$done:ident| $body:expr, fallback => $fallback:expr $(,)?) => {{
+        static __SUNRISE_FFI_PANIC_LIMITER: $crate::PanicRateLimiter =
+            $crate::PanicRateLimiter::new();
+        let __sunrise_ffi_done = ::std::cell::Cell::new(::std::option::Option::None);
+        $crate::guard_ffi_with_limiter(
+            $hook_name,
+            &__SUNRISE_FFI_PANIC_LIMITER,
+            || {
+                let $done = &__sunrise_ffi_done;
+                $body
+            },
+            || {
+                let $done = &__sunrise_ffi_done;
+                $fallback
+            },
+        )
+    }};
     ($hook_name:expr, $body:expr, fallback => $fallback:expr $(,)?) => {{
         static __SUNRISE_FFI_PANIC_LIMITER: $crate::PanicRateLimiter =
             $crate::PanicRateLimiter::new();

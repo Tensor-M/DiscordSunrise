@@ -1210,10 +1210,9 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device",
-        {
+        |done| {
             let orig_raw = ORIG_DCOMP_CREATE_DEVICE.load(Ordering::Acquire);
             if orig_raw.is_null() {
                 return E_POINTER;
@@ -1236,10 +1235,9 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device2(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device2",
-        {
+        |done| {
             let orig_raw = ORIG_DCOMP_CREATE_DEVICE2.load(Ordering::Acquire);
             if orig_raw.is_null() {
                 return E_POINTER;
@@ -1262,10 +1260,9 @@ pub unsafe extern "system" fn sunrise_dcomp_create_device3(
     iid: *const GUID,
     out_device: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_device3",
-        {
+        |done| {
             let orig_raw = ORIG_DCOMP_CREATE_DEVICE3.load(Ordering::Acquire);
             if orig_raw.is_null() {
                 return E_POINTER;
@@ -1322,10 +1319,9 @@ pub unsafe extern "system" fn sunrise_dcomp_create_target_for_hwnd(
     topmost: BOOL,
     out_target: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_create_target_for_hwnd",
-        {
+        |done| {
             let orig_raw = unsafe {
                 lookup_vtable_orig(this, create_target_vtable_map(), &ORIG_CREATE_TARGET_FOR_HWND)
             };
@@ -1350,10 +1346,9 @@ pub unsafe extern "system" fn sunrise_dcomp_desktop_create_target_for_hwnd(
     topmost: BOOL,
     out_target: *mut *mut c_void,
 ) -> HRESULT {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_dcomp_desktop_create_target_for_hwnd",
-        {
+        |done| {
             let orig_raw = unsafe {
                 lookup_vtable_orig(
                     this,

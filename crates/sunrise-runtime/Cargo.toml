@@ -49,3 +49,6 @@ wit-parser = "0.244"
 [[bench]]
 name = "dispatch_bench"
 harness = false
+
+[lints]
+workspace = true

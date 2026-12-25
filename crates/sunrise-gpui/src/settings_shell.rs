@@ -1,6 +1,5 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -903,10 +902,9 @@ pub unsafe extern "C" fn sunrise_us_nav_item_on_click_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_us_nav_item_on_click_detour",
-        {
+        |done| {
             let was_sunrise = SUNRISE_PAGE_ACTIVE.swap(false, Ordering::AcqRel);
             if was_sunrise {
                 reset_page_state();

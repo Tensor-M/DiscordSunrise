@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -236,10 +235,9 @@ pub unsafe extern "C" fn sunrise_profile_name_detour<const WHICH: usize>(
     tag: *mut c_void,
     badges: *mut c_void,
 ) -> *mut c_void {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_profile_name_detour",
-        {
+        |done| {
         let orig = ORIG_PROFILE_NAME[WHICH].load(Ordering::Acquire);
         if orig.is_null() {
             return std::ptr::null_mut();
@@ -1036,10 +1034,9 @@ pub unsafe extern "C" fn sunrise_node_render_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_render_detour",
-        {
+        |done| {
             let orig = ORIG_RENDER.load(Ordering::Acquire);
             if orig.is_null() {
                 return out;
@@ -1074,10 +1071,9 @@ pub unsafe extern "C" fn sunrise_node_render_plain_detour(
     window: *mut c_void,
     app: *mut c_void,
 ) -> *mut PhoenixAnyElement {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_node_render_plain_detour",
-        {
+        |done| {
             let orig = ORIG_RENDER_PLAIN.load(Ordering::Acquire);
             if orig.is_null() {
                 return out;

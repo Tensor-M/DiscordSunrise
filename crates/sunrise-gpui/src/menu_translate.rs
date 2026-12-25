@@ -90,17 +90,17 @@ pub unsafe extern "C" fn sunrise_can_translate_detour(
     translations: *mut c_void,
     message: *const c_void,
 ) -> u8 {
-    let ask_discord = || {
-        let orig = ORIG_CAN_TRANSLATE.load(Ordering::Acquire);
-        if orig.is_null() {
-            return 0;
-        }
-        let orig: FnCanTranslate = unsafe { std::mem::transmute(orig) };
-        unsafe { orig(translations, message) }
-    };
     sunrise_abi::ffi_guard!(
         "sunrise_can_translate_detour",
         {
+            let ask_discord = || {
+                let orig = ORIG_CAN_TRANSLATE.load(Ordering::Acquire);
+                if orig.is_null() {
+                    return 0;
+                }
+                let orig: FnCanTranslate = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(translations, message) }
+            };
             match OFFSETS.get().filter(|_| OWNER.lock().is_some()) {
                 Some(offsets) => {
                     let len: usize = unsafe { read_at(message as usize, offsets.text_len) };

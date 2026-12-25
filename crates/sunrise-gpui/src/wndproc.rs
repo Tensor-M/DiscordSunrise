@@ -1192,21 +1192,24 @@ pub unsafe extern "system" fn sunrise_peek_message_w(
     msg_filter_max: u32,
     remove_msg: PEEK_MESSAGE_REMOVE_TYPE,
 ) -> BOOL {
-    let orig_raw = ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire);
-    if orig_raw.is_null() {
-        return BOOL(0);
-    }
-    let orig: FnPeekMessageW = unsafe { std::mem::transmute(orig_raw) };
-    let res = unsafe { orig(lpmsg, hwnd, msg_filter_min, msg_filter_max, remove_msg) };
     sunrise_abi::ffi_guard!(
         "sunrise_peek_message_w",
-        if res.as_bool() && !lpmsg.is_null() && (remove_msg.0 & PM_REMOVE.0) != 0 {
-            let msg = unsafe { &mut *lpmsg };
-            let _ = intercept_queued_message(msg);
+        |done| {
+            let orig_raw = ORIG_PEEK_MESSAGE_W.load(Ordering::Acquire);
+            if orig_raw.is_null() {
+                return BOOL(0);
+            }
+            let orig: FnPeekMessageW = unsafe { std::mem::transmute(orig_raw) };
+            let res = unsafe { orig(lpmsg, hwnd, msg_filter_min, msg_filter_max, remove_msg) };
+            done.set(Some(res));
+            if res.as_bool() && !lpmsg.is_null() && (remove_msg.0 & PM_REMOVE.0) != 0 {
+                let msg = unsafe { &mut *lpmsg };
+                let _ = intercept_queued_message(msg);
+            }
+            res
         },
-        fallback => ()
-    );
-    res
+        fallback => done.get().unwrap_or(BOOL(0))
+    )
 }
 
 fn current_module_hinstance() -> HINSTANCE {

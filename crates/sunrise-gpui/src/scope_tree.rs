@@ -2,7 +2,6 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -1025,10 +1024,9 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
     children_ptr: *const u64,
     children_len: usize,
 ) -> u64 {
-    let done = Cell::new(None);
     sunrise_abi::ffi_guard!(
         "sunrise_taffy_node_style_detour",
-        {
+        |done| {
         let orig_raw = ORIG_TAFFY_NODE_STYLE.load(Ordering::Acquire);
         let node_id = if !orig_raw.is_null() {
             let orig: FnTaffyNodeStyle = unsafe { std::mem::transmute(orig_raw) };
