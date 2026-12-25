@@ -101,7 +101,7 @@ impl MessageArc {
                 allocator.dealloc(message, layout.arc_size, 8);
                 return None;
             }
-            let read_id = message.add(layout.message_id).cast::<u64>().read();
+            let read_id = message.add(layout.message_id).cast::<u64>().read_unaligned();
             let message = Self {
                 message,
                 drop_message: layout.drop_message,
@@ -112,16 +112,28 @@ impl MessageArc {
 
     unsafe fn from_rows(layout: Layout, rows: &[usize], id: Snowflake) -> Option<Self> {
         let row_layout = layout.row?;
-        rows.iter().find_map(|row| unsafe {
-            if ((row + row_layout.id) as *const u64).read() != id {
+        rows.iter().find_map(|&row| unsafe {
+            if row == 0 {
                 return None;
             }
-            let message = ((row + row_layout.message) as *const *mut u8).read();
+            let row_id_ptr = row.checked_add(row_layout.id)? as *const u64;
+            if row_id_ptr.read_unaligned() != id {
+                return None;
+            }
+            let row_msg_ptr = row.checked_add(row_layout.message)? as *const *mut u8;
+            let message = NonNull::new(row_msg_ptr.read_unaligned())?;
+            if !message.cast::<AtomicUsize>().is_aligned() {
+                return None;
+            }
             let message = ManuallyDrop::new(Self {
-                message: NonNull::new(message)?,
+                message,
                 drop_message: layout.drop_message,
             });
-            let message_id = message.message.add(layout.message_id).cast::<u64>().read();
+            let message_id = message
+                .message
+                .add(layout.message_id)
+                .cast::<u64>()
+                .read_unaligned();
             (message_id == id).then(|| Self::clone(&message))
         })
     }
@@ -295,6 +307,9 @@ struct Shown {
 }
 
 fn kept_for(timeline: *const u8, rows: &[usize]) -> Option<Shown> {
+    if timeline.is_null() {
+        return None;
+    }
     let layout = (*LAYOUT.read())?;
     let mut kept = KEPT.lock();
     let kept = kept.as_mut().filter(|kept| !kept.channels.is_empty())?;
@@ -327,6 +342,16 @@ pub fn install_timeline_rows_orig(orig: usize) {
     ORIG_TIMELINE_ROWS.store(orig, Ordering::Release);
 }
 
+struct ShownGuard;
+
+impl Drop for ShownGuard {
+    fn drop(&mut self) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = SHOWN.try_with(|shown| drop(shown.borrow_mut().take()));
+        }));
+    }
+}
+
 unsafe extern "C" fn timeline_rows_detour(
     rows: *mut c_void,
     timeline: *const u8,
@@ -336,40 +361,53 @@ unsafe extern "C" fn timeline_rows_detour(
     old_len: usize,
     changed: usize,
 ) -> usize {
+    let orig_called = Cell::new(false);
+    let orig_result = Cell::new(0usize);
     sunrise_abi::ffi_guard!(
         "timeline_rows_detour",
         {
-            let orig: FnTimelineRows =
-                unsafe { std::mem::transmute(ORIG_TIMELINE_ROWS.load(Ordering::Acquire)) };
+            let orig_addr = ORIG_TIMELINE_ROWS.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return 0;
+            }
+            let orig: FnTimelineRows = unsafe { std::mem::transmute(orig_addr) };
             let shown = catch_unwind(AssertUnwindSafe(|| {
                 let rows = match old_rows {
                     0 => &[],
                     _ if old_len > MAX_WINDOW => &[],
+                    _ if !(old_rows as *const usize).is_aligned() => &[],
                     _ => unsafe { std::slice::from_raw_parts(old_rows as *const usize, old_len) },
                 };
                 kept_for(timeline, rows)
             }))
             .unwrap_or(None);
             let has_kept = shown.is_some();
-            let _waiting_guard = if has_kept {
+            let (_waiting_guard, _shown_guard) = if has_kept {
                 SHOWN.set(shown);
-                Some(sunrise_abi::ThreadLocalFlagGuard::set(&IS_WAITING, true))
+                (
+                    Some(sunrise_abi::ThreadLocalFlagGuard::set(&IS_WAITING, true)),
+                    Some(ShownGuard),
+                )
             } else {
-                None
+                (None, None)
             };
+            orig_called.set(true);
             let answer = unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) };
-            if has_kept {
-                drop(SHOWN.take());
-            }
+            orig_result.set(answer);
+            drop(_shown_guard);
             answer
         },
         fallback => {
-            let orig_addr = ORIG_TIMELINE_ROWS.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                0
+            if orig_called.get() {
+                orig_result.get()
             } else {
-                let orig: FnTimelineRows = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) }
+                let orig_addr = ORIG_TIMELINE_ROWS.load(Ordering::Acquire);
+                if orig_addr == 0 {
+                    0
+                } else {
+                    let orig: FnTimelineRows = unsafe { std::mem::transmute(orig_addr) };
+                    unsafe { orig(rows, timeline, state, locale, old_rows, old_len, changed) }
+                }
             }
         }
     )
@@ -387,19 +425,27 @@ unsafe extern "C" fn message_slices_detour(
     slices: *mut [usize; 4],
     messages: *const c_void,
 ) -> usize {
+    let orig_called = Cell::new(false);
+    let orig_result = Cell::new(0usize);
     sunrise_abi::ffi_guard!(
         "message_slices_detour",
         {
-            let orig: FnMessageSlices =
-                unsafe { std::mem::transmute(ORIG_MESSAGE_SLICES.load(Ordering::Acquire)) };
+            let orig_addr = ORIG_MESSAGE_SLICES.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return 0;
+            }
+            let orig: FnMessageSlices = unsafe { std::mem::transmute(orig_addr) };
+            orig_called.set(true);
             let answer = unsafe { orig(slices, messages) };
-            if IS_WAITING.replace(false) {
+            orig_result.set(answer);
+            if IS_WAITING.replace(false) && !slices.is_null() {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     SHOWN.with_borrow_mut(|shown| unsafe {
+                        let current = slices.read_unaligned();
                         if let Some(with_kept) =
-                            shown.as_mut().and_then(|shown| shown.add_to(*slices))
+                            shown.as_mut().and_then(|shown| shown.add_to(current))
                         {
-                            *slices = with_kept;
+                            slices.write_unaligned(with_kept);
                         }
                     });
                 }));
@@ -407,12 +453,16 @@ unsafe extern "C" fn message_slices_detour(
             answer
         },
         fallback => {
-            let orig_addr = ORIG_MESSAGE_SLICES.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                0
+            if orig_called.get() {
+                orig_result.get()
             } else {
-                let orig: FnMessageSlices = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(slices, messages) }
+                let orig_addr = ORIG_MESSAGE_SLICES.load(Ordering::Acquire);
+                if orig_addr == 0 {
+                    0
+                } else {
+                    let orig: FnMessageSlices = unsafe { std::mem::transmute(orig_addr) };
+                    unsafe { orig(slices, messages) }
+                }
             }
         }
     )
@@ -427,18 +477,25 @@ impl Shown {
             if size % ENTRY_SIZE != 0 || size > MAX_WINDOW * ENTRY_SIZE {
                 return None;
             }
+            if size > 0 && start == 0 {
+                return None;
+            }
             window.extend(
                 (0..size / ENTRY_SIZE)
-                    .map(|at| unsafe { (start as *const [usize; 2]).add(at).read() }),
+                    .map(|at| unsafe { (start as *const [usize; 2]).add(at).read_unaligned() }),
             );
         }
         let ids: Vec<(Snowflake, bool)> = window
             .iter()
-            .map(|[message, flag]| {
-                let id = unsafe { ((message + self.message_id_off) as *const u64).read() };
-                (id, *flag as u8 == 0)
+            .map(|&[message, flag]| {
+                if message == 0 {
+                    return None;
+                }
+                let id_ptr = message.checked_add(self.message_id_off)? as *const u64;
+                let id = unsafe { id_ptr.read_unaligned() };
+                Some((id, flag as u8 == 0))
             })
-            .collect();
+            .collect::<Option<_>>()?;
         let kept: Vec<Snowflake> = self.messages.iter().map(|(id, _)| *id).collect();
         let has_nothing_between = HAS_NOTHING_BETWEEN.read().clone()?;
         let places = place_kept(&ids, &kept, |a, b| {
@@ -518,15 +575,22 @@ unsafe extern "C" fn timeline_update_detour(
     client: *const c_void,
     force: u8,
 ) -> usize {
+    let orig_called = Cell::new(false);
+    let orig_result = Cell::new(0usize);
     sunrise_abi::ffi_guard!(
         "timeline_update_detour",
         {
-            let orig: FnTimelineUpdate =
-                unsafe { std::mem::transmute(ORIG_TIMELINE_UPDATE.load(Ordering::Acquire)) };
+            let orig_addr = ORIG_TIMELINE_UPDATE.load(Ordering::Acquire);
+            if orig_addr == 0 {
+                return 0;
+            }
+            let orig: FnTimelineUpdate = unsafe { std::mem::transmute(orig_addr) };
             let is_changed =
                 catch_unwind(AssertUnwindSafe(|| unsafe { before_update(timeline) }))
                     .unwrap_or(false);
+            orig_called.set(true);
             let answer = unsafe { orig(timeline, client, u8::from(force != 0 || is_changed)) };
+            orig_result.set(answer);
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 unsafe { set_alarm(timeline, client) };
                 let on_change = is_changed.then(|| *ON_SHOWN_CHANGE.read()).flatten();
@@ -537,12 +601,16 @@ unsafe extern "C" fn timeline_update_detour(
             answer
         },
         fallback => {
-            let orig_addr = ORIG_TIMELINE_UPDATE.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                0
+            if orig_called.get() {
+                orig_result.get()
             } else {
-                let orig: FnTimelineUpdate = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(timeline, client, force) }
+                let orig_addr = ORIG_TIMELINE_UPDATE.load(Ordering::Acquire);
+                if orig_addr == 0 {
+                    0
+                } else {
+                    let orig: FnTimelineUpdate = unsafe { std::mem::transmute(orig_addr) };
+                    unsafe { orig(timeline, client, force) }
+                }
             }
         }
     )
@@ -562,6 +630,9 @@ struct Alarm {
 type Due = [u64; 2];
 
 unsafe fn before_update(timeline: *mut c_void) -> bool {
+    if timeline.is_null() {
+        return false;
+    }
     let latest = CHANGES.load(Ordering::Acquire);
     if latest == 0 {
         return false;
@@ -574,11 +645,13 @@ unsafe fn before_update(timeline: *mut c_void) -> bool {
     }
     let known = known.entry(timeline).or_default();
     let clock = LAYOUT.read().and_then(|layout| layout.clock);
-    if let Some((alarm, clock)) = known.alarm.take().zip(clock) {
-        let due = (timeline + clock.due) as *mut Due;
+    if let Some((alarm, clock)) = known.alarm.take().zip(clock)
+        && let Some(due_addr) = timeline.checked_add(clock.due)
+    {
+        let due = due_addr as *mut Due;
         unsafe {
-            if due.read() == alarm.sunrises {
-                due.write(alarm.discords);
+            if due.read_unaligned() == alarm.sunrises {
+                due.write_unaligned(alarm.discords);
             }
         }
     }
@@ -586,6 +659,9 @@ unsafe fn before_update(timeline: *mut c_void) -> bool {
 }
 
 unsafe fn set_alarm(timeline: *mut c_void, client: *const c_void) {
+    if timeline.is_null() || client.is_null() {
+        return;
+    }
     let Some((layout, clock)) = LAYOUT
         .read()
         .and_then(|layout| Some((layout, layout.clock?)))
@@ -593,7 +669,13 @@ unsafe fn set_alarm(timeline: *mut c_void, client: *const c_void) {
         return;
     };
     let timeline = timeline as usize;
-    let channel_id = || unsafe { ((timeline + layout.channel) as *const u64).read() };
+    let Some(channel_addr) = timeline.checked_add(layout.channel) else {
+        return;
+    };
+    let Some(due_addr) = timeline.checked_add(clock.due) else {
+        return;
+    };
+    let channel_id = || unsafe { (channel_addr as *const u64).read_unaligned() };
     let has_kept = KEPT
         .lock()
         .as_ref()
@@ -601,9 +683,9 @@ unsafe fn set_alarm(timeline: *mut c_void, client: *const c_void) {
     if !has_kept {
         return;
     }
-    let due = (timeline + clock.due) as *mut Due;
-    let discords = unsafe { due.read() };
-    let sunrises = [1, unsafe { (clock.now)(client) } + ALARM_MS];
+    let due = due_addr as *mut Due;
+    let discords = unsafe { due.read_unaligned() };
+    let sunrises = [1, unsafe { (clock.now)(client) }.saturating_add(ALARM_MS)];
     if discords[0] == 1 && discords[1] <= sunrises[1] {
         return;
     }
@@ -613,7 +695,7 @@ unsafe fn set_alarm(timeline: *mut c_void, client: *const c_void) {
         .and_then(|known| known.get_mut(&timeline))
     {
         known.alarm = Some(Alarm { sunrises, discords });
-        unsafe { due.write(sunrises) };
+        unsafe { due.write_unaligned(sunrises) };
     }
 }
 
@@ -842,8 +924,30 @@ mod tests {
         0
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_test_state() {
+        ORIG_TIMELINE_ROWS.store(0, Ordering::Release);
+        ORIG_MESSAGE_SLICES.store(0, Ordering::Release);
+        ORIG_TIMELINE_UPDATE.store(0, Ordering::Release);
+        ORIG_MESSAGE_ACTION.store(0, Ordering::Release);
+        *LAYOUT.write() = None;
+        *KEPT.lock() = None;
+        *HAS_NOTHING_BETWEEN.write() = None;
+        CHANGES.store(0, Ordering::Release);
+        *KNOWN_TIMELINES.lock() = None;
+        *ON_SHOWN_CHANGE.write() = None;
+        IS_WAITING.set(false);
+        let _ = SHOWN.take();
+        UPDATES.lock().clear();
+        ACTIONS.lock().clear();
+        SHOWN_CHANGES.store(0, Ordering::SeqCst);
+    }
+
     #[test]
     fn discord_draws_kept_messages_and_nothing_is_left_of_forgotten_ones() {
+        let _guard = TEST_LOCK.lock();
+        reset_test_state();
         let allocator = unsafe {
             crate::allocator::TrackingAllocatorBridge::from_raw_fns(
                 test_alloc,
@@ -997,5 +1101,281 @@ mod tests {
         assert_eq!(messages.forget("logger", Some(1)), [1]);
         assert_eq!(messages.forget("logger", None), [3]);
         assert!(messages.find(2).is_some());
+    }
+
+    static NOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ROWS_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SLICES_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static UPDATE_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn counting_now(client: *const c_void) -> u64 {
+        NOW_CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe { client.cast::<u64>().read_unaligned() }
+    }
+
+    unsafe extern "C" fn counting_rows_orig_borrows_shown(
+        _rows: *mut c_void,
+        _timeline: *const u8,
+        _state: *const c_void,
+        _locale: usize,
+        _old_rows: usize,
+        _old_len: usize,
+        _changed: usize,
+    ) -> usize {
+        ROWS_ORIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        SHOWN.with(|shown| std::mem::forget(shown.borrow()));
+        123
+    }
+
+    unsafe extern "C" fn counting_slices_orig(
+        slices: *mut [usize; 4],
+        messages: *const c_void,
+    ) -> usize {
+        SLICES_ORIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        if !slices.is_null() && !messages.is_null() {
+            let entries = unsafe { &*messages.cast::<Vec<[usize; 2]>>() }.as_ptr_range();
+            let end = entries.end as usize;
+            unsafe { slices.write_unaligned([entries.start as usize, end, end, end]) };
+        }
+        456
+    }
+
+    unsafe extern "C" fn counting_update_orig(
+        _timeline: *mut c_void,
+        _client: *const c_void,
+        _force: u8,
+    ) -> usize {
+        UPDATE_ORIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        789
+    }
+
+    fn ensure_test_allocator() {
+        let allocator = unsafe {
+            crate::allocator::TrackingAllocatorBridge::from_raw_fns(
+                test_alloc,
+                test_dealloc,
+                &LIVE_BYTES,
+            )
+        };
+        crate::allocator::register_global_allocator(allocator.unwrap());
+        crate::loaded_messages::install_message_from_json_orig(
+            read_test_message as *const () as usize,
+        );
+    }
+
+    #[test]
+    fn null_pointers_are_handled_safely_in_kept_messages_helpers() {
+        let _guard = TEST_LOCK.lock();
+        reset_test_state();
+        ensure_test_allocator();
+
+        let counting_layout = Layout {
+            clock: Some(Clock {
+                now: counting_now,
+                due: 16,
+            }),
+            ..TEST_LAYOUT
+        };
+        *LAYOUT.write() = Some(counting_layout);
+        *HAS_NOTHING_BETWEEN.write() = Some(Arc::new(|_, _, _| true));
+        keep_message("null_test", 400, 15, "15".into());
+
+        // MessageArc::from_rows with null row pointer and null message pointer
+        assert!(unsafe { MessageArc::from_rows(counting_layout, &[0], 15) }.is_none());
+        let null_msg_row: [usize; 3] = [0, 15, 0];
+        assert!(
+            unsafe { MessageArc::from_rows(counting_layout, &[null_msg_row.as_ptr() as usize], 15) }
+                .is_none()
+        );
+
+        // kept_for with null timeline
+        assert!(kept_for(std::ptr::null(), &[]).is_none());
+
+        // Shown::add_to with null slice start and with null message entry
+        let kept_arc = MessageArc::from_json(counting_layout, 15, "15").unwrap();
+        let mut shown = Shown {
+            channel_id: 400,
+            message_id_off: counting_layout.message_id,
+            messages: vec![(15, kept_arc)],
+            entries: Vec::new(),
+        };
+        assert!(unsafe { shown.add_to([0, ENTRY_SIZE, 0, 0]) }.is_none());
+        let null_entry_window: [[usize; 2]; 1] = [[0, 0]];
+        let start = null_entry_window.as_ptr() as usize;
+        let end = start + ENTRY_SIZE;
+        assert!(unsafe { shown.add_to([start, end, end, end]) }.is_none());
+
+        // message_slices_detour with null slices pointer
+        SLICES_ORIG_CALLS.store(0, Ordering::SeqCst);
+        install_message_slices_orig(counting_slices_orig as *const () as usize);
+        SHOWN.set(Some(shown));
+        IS_WAITING.set(true);
+        let answer = unsafe { message_slices_detour(std::ptr::null_mut(), std::ptr::null()) };
+        assert_eq!(answer, 456);
+        assert_eq!(SLICES_ORIG_CALLS.load(Ordering::SeqCst), 1);
+        assert!(!IS_WAITING.get());
+        let _ = SHOWN.take();
+
+        // before_update with null timeline
+        assert!(!unsafe { before_update(std::ptr::null_mut()) });
+
+        // set_alarm with null timeline and with null client
+        NOW_CALLS.store(0, Ordering::SeqCst);
+        let now = 5_000u64;
+        let mut open_chat = [0u64, 400, 1, 100_000];
+        unsafe { set_alarm(std::ptr::null_mut(), (&raw const now).cast()) };
+        unsafe { set_alarm(open_chat.as_mut_ptr().cast(), std::ptr::null()) };
+        assert_eq!(NOW_CALLS.load(Ordering::SeqCst), 0);
+
+        reset_test_state();
+    }
+
+    #[test]
+    fn unaligned_pointers_are_read_and_written_safely() {
+        let _guard = TEST_LOCK.lock();
+        reset_test_state();
+        ensure_test_allocator();
+
+        let counting_layout = Layout {
+            clock: Some(Clock {
+                now: counting_now,
+                due: 16,
+            }),
+            ..TEST_LAYOUT
+        };
+        *LAYOUT.write() = Some(counting_layout);
+        *HAS_NOTHING_BETWEEN.write() = Some(Arc::new(|_, _, _| true));
+        keep_message("unaligned_test", 400, 15, "15".into());
+
+        // Unaligned row pointer in MessageArc::from_rows
+        let msg = MessageArc::from_json(counting_layout, 15, "15").unwrap();
+        let mut row_buf = [0u8; 32];
+        let row_base = unsafe { row_buf.as_mut_ptr().add(1) };
+        unsafe {
+            row_base.add(8).cast::<u64>().write_unaligned(15);
+            row_base
+                .add(16)
+                .cast::<*mut u8>()
+                .write_unaligned(msg.message.as_ptr());
+        }
+        let cloned =
+            unsafe { MessageArc::from_rows(counting_layout, &[row_base as usize], 15) }.unwrap();
+        assert_eq!(cloned.strong_count().load(Ordering::SeqCst), 2);
+        drop(cloned);
+
+        // Unaligned slices pointer in message_slices_detour
+        install_message_slices_orig(counting_slices_orig as *const () as usize);
+        let live_msg = MessageArc::from_json(counting_layout, 10, "10").unwrap();
+        let window: Vec<[usize; 2]> = vec![[live_msg.message.as_ptr() as usize, 0]];
+        SHOWN.set(Some(Shown {
+            channel_id: 400,
+            message_id_off: counting_layout.message_id,
+            messages: vec![(15, msg)],
+            entries: Vec::new(),
+        }));
+        IS_WAITING.set(true);
+        let mut slices_buf = [0u8; std::mem::size_of::<[usize; 4]>() + 1];
+        let unaligned_slices = unsafe { slices_buf.as_mut_ptr().add(1).cast::<[usize; 4]>() };
+        let answer =
+            unsafe { message_slices_detour(unaligned_slices, (&raw const window).cast()) };
+        assert_eq!(answer, 456);
+        let written = unsafe { unaligned_slices.read_unaligned() };
+        assert_eq!(written[1] - written[0], 2 * ENTRY_SIZE);
+        let _ = SHOWN.take();
+
+        // Unaligned timeline pointer in before_update and set_alarm
+        let mut timeline_buf = [0u8; 40];
+        let unaligned_timeline = unsafe { timeline_buf.as_mut_ptr().add(1) };
+        unsafe {
+            unaligned_timeline.add(8).cast::<u64>().write_unaligned(400);
+            unaligned_timeline
+                .add(16)
+                .cast::<Due>()
+                .write_unaligned([1, 100_000]);
+        }
+        let now = 5_000u64;
+        assert!(unsafe { before_update(unaligned_timeline.cast()) });
+        unsafe { set_alarm(unaligned_timeline.cast(), (&raw const now).cast()) };
+        let written_due = unsafe { unaligned_timeline.add(16).cast::<Due>().read_unaligned() };
+        assert_eq!(written_due, [1, now + ALARM_MS]);
+        assert!(!unsafe { before_update(unaligned_timeline.cast()) });
+        let restored_due = unsafe { unaligned_timeline.add(16).cast::<Due>().read_unaligned() };
+        assert_eq!(restored_due, [1, 100_000]);
+
+        reset_test_state();
+    }
+
+    #[test]
+    fn post_orig_panics_never_reinvoke_orig() {
+        let _guard = TEST_LOCK.lock();
+        reset_test_state();
+        ensure_test_allocator();
+
+        // 1. timeline_rows_detour: RefCell BorrowMutError during SHOWN cleanup after orig
+        *LAYOUT.write() = Some(TEST_LAYOUT);
+        *HAS_NOTHING_BETWEEN.write() = Some(Arc::new(|_, _, _| true));
+        keep_message("panic_test", 400, 15, "15".into());
+        install_timeline_rows_orig(counting_rows_orig_borrows_shown as *const () as usize);
+        ROWS_ORIG_CALLS.store(0, Ordering::SeqCst);
+        let (answer, waiting_after) = std::thread::spawn(|| {
+            let timeline = [0u64, 400];
+            let answer = unsafe {
+                timeline_rows_detour(
+                    std::ptr::null_mut(),
+                    timeline.as_ptr().cast(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            (answer, IS_WAITING.get())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(answer, 123);
+        assert_eq!(ROWS_ORIG_CALLS.load(Ordering::SeqCst), 1);
+        assert!(!waiting_after);
+        forget_kept_messages("panic_test", None);
+
+        // 2. message_slices_detour: panic in HAS_NOTHING_BETWEEN after orig
+        *LAYOUT.write() = Some(TEST_LAYOUT);
+        *HAS_NOTHING_BETWEEN.write() = Some(Arc::new(|_, _, _| panic!("gap check panic")));
+        install_message_slices_orig(counting_slices_orig as *const () as usize);
+        SLICES_ORIG_CALLS.store(0, Ordering::SeqCst);
+        let msg_kept = MessageArc::from_json(TEST_LAYOUT, 15, "15").unwrap();
+        let msg_live = MessageArc::from_json(TEST_LAYOUT, 10, "10").unwrap();
+        let window: Vec<[usize; 2]> = vec![[msg_live.message.as_ptr() as usize, 0]];
+        SHOWN.set(Some(Shown {
+            channel_id: 400,
+            message_id_off: TEST_LAYOUT.message_id,
+            messages: vec![(15, msg_kept)],
+            entries: Vec::new(),
+        }));
+        IS_WAITING.set(true);
+        let mut slices = [0usize; 4];
+        let answer =
+            unsafe { message_slices_detour(&mut slices, (&raw const window).cast()) };
+        assert_eq!(answer, 456);
+        assert_eq!(SLICES_ORIG_CALLS.load(Ordering::SeqCst), 1);
+        assert!(!IS_WAITING.get());
+        let _ = SHOWN.take();
+
+        // 3. timeline_update_detour: panic in ON_SHOWN_CHANGE after orig
+        *LAYOUT.write() = Some(TEST_LAYOUT);
+        keep_message("panic_test", 400, 15, "15".into());
+        set_shown_change_callback(|| panic!("on_shown_change panic"));
+        install_timeline_update_orig(counting_update_orig as *const () as usize);
+        UPDATE_ORIG_CALLS.store(0, Ordering::SeqCst);
+        let mut open_chat = [0u64, 400, 1, 100_000];
+        let now = 5_000u64;
+        let answer = unsafe {
+            timeline_update_detour(open_chat.as_mut_ptr().cast(), (&raw const now).cast(), 0)
+        };
+        assert_eq!(answer, 789);
+        assert_eq!(UPDATE_ORIG_CALLS.load(Ordering::SeqCst), 1);
+
+        reset_test_state();
     }
 }

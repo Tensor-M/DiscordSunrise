@@ -155,6 +155,9 @@ impl Blocked {
     }
 
     unsafe fn let_through(&self, future: *const u8) -> Option<usize> {
+        if future.is_null() {
+            return None;
+        }
         let original = self.original.load(Ordering::Acquire);
         let state_off = self.state_off.load(Ordering::Acquire);
         let is_new = unsafe { *future.add(state_off) } == NOT_STARTED;
@@ -182,14 +185,16 @@ unsafe extern "C" fn science_detour(out: *mut u64, future: *mut u8, cx: *mut u8)
                     std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
                 },
                 None => {
-                    unsafe { out.cast::<[u64; 2]>().write([DONE; 2]) };
+                    if !out.is_null() {
+                        unsafe { out.cast::<[u64; 2]>().write_unaligned([DONE; 2]) };
+                    }
                     out
                 }
             }
         },
         fallback => {
             if !out.is_null() {
-                unsafe { out.cast::<[u64; 2]>().write([DONE; 2]) };
+                unsafe { out.cast::<[u64; 2]>().write_unaligned([DONE; 2]) };
             }
             out
         }
@@ -209,14 +214,16 @@ unsafe extern "C" fn client_telemetry_detour(
                     std::mem::transmute::<usize, SendFn>(original)(out, future, cx)
                 },
                 None => {
-                    unsafe { out.write(DONE) };
+                    if !out.is_null() {
+                        unsafe { out.write_unaligned(DONE) };
+                    }
                     out
                 }
             }
         },
         fallback => {
             if !out.is_null() {
-                unsafe { out.write(DONE) };
+                unsafe { out.write_unaligned(DONE) };
             }
             out
         }
@@ -369,5 +376,123 @@ mod tests {
         assert_eq!(read(&metrics, Answer::Flag), Some(0x338));
         assert_eq!(read(&metrics, Answer::Words(1)), None);
         assert_eq!(read(&[READ_STATE_RCX, IS_PENDING, SETNE_AL], Answer::Flag), None);
+    }
+
+    static ANALYTICS_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dummy_send_orig(
+        out: *mut u64,
+        _future: *mut u8,
+        _cx: *mut u8,
+    ) -> *mut u64 {
+        ANALYTICS_ORIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        out
+    }
+
+    unsafe extern "C" fn dummy_metrics_orig(_future: *mut u8, _cx: *mut u8) -> u8 {
+        ANALYTICS_ORIG_CALLS.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    #[test]
+    fn null_future_and_out_pointers_are_handled_safely() {
+        ANALYTICS_ORIG_CALLS.store(0, Ordering::SeqCst);
+        SCIENCE
+            .original
+            .store(dummy_send_orig as *const () as usize, Ordering::Release);
+        SCIENCE.state_off.store(0, Ordering::Release);
+        CLIENT_TELEMETRY
+            .original
+            .store(dummy_send_orig as *const () as usize, Ordering::Release);
+        CLIENT_TELEMETRY.state_off.store(0, Ordering::Release);
+        METRICS
+            .original
+            .store(dummy_metrics_orig as *const () as usize, Ordering::Release);
+        METRICS.state_off.store(0, Ordering::Release);
+
+        // Blocked::let_through returns None on null future even when original is set
+        assert_eq!(unsafe { SCIENCE.let_through(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { CLIENT_TELEMETRY.let_through(std::ptr::null()) },
+            None
+        );
+        assert_eq!(unsafe { METRICS.let_through(std::ptr::null()) }, None);
+
+        // Detours handle null out and null future without dereferencing invalid memory
+        assert!(
+            unsafe {
+                science_detour(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+        assert!(
+            unsafe {
+                client_telemetry_detour(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+        assert_eq!(
+            unsafe { metrics_detour(std::ptr::null_mut(), std::ptr::null_mut()) },
+            0
+        );
+
+        // Valid out receives DONE when future is null
+        let mut science_out = [0u64; 2];
+        let returned = unsafe {
+            science_detour(
+                science_out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(returned, science_out.as_mut_ptr());
+        assert_eq!(science_out, [DONE; 2]);
+
+        let mut telemetry_out = 0u64;
+        let returned = unsafe {
+            client_telemetry_detour(
+                &mut telemetry_out,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(returned, &raw mut telemetry_out);
+        assert_eq!(telemetry_out, DONE);
+
+        // Valid NOT_STARTED future with null out does not crash when blocked
+        let mut new_future = [NOT_STARTED; 8];
+        assert!(
+            unsafe {
+                science_detour(
+                    std::ptr::null_mut(),
+                    new_future.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+        assert!(
+            unsafe {
+                client_telemetry_detour(
+                    std::ptr::null_mut(),
+                    new_future.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_null()
+        );
+        assert_eq!(ANALYTICS_ORIG_CALLS.load(Ordering::SeqCst), 0);
+
+        SCIENCE.original.store(0, Ordering::Release);
+        CLIENT_TELEMETRY.original.store(0, Ordering::Release);
+        METRICS.original.store(0, Ordering::Release);
     }
 }
