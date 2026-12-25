@@ -14,17 +14,7 @@ export function countMetaEntries(host: MockHost): number {
   return count;
 }
 
-export interface KnownResourceLeaks {
-  uiHandlers?: number;
-  restReqHandlers?: number;
-  restRespHandlers?: number;
-  accountListeners?: number;
-  contextMenuItems?: number;
-  templates?: number;
-  keptMessages?: number;
-}
-
-export function assertPluginClean(host: MockHost, knownLeaks: KnownResourceLeaks = {}): void {
+export function assertPluginClean(host: MockHost): void {
   expect(host.timers.running).toBe(0);
   expect(host.state.mountedSlots.size).toBe(0);
   expect(host.state.mountedTargets.size).toBe(0);
@@ -44,13 +34,11 @@ export function assertPluginClean(host: MockHost, knownLeaks: KnownResourceLeaks
   expect(host.decorate.isMenuTranslateShown).toBe(false);
   expect(host.outgoing.listening).toBe(0);
   expect(host.loaded.listening).toBe(0);
-  expect(host.state.uiHandlers.size).toBe(knownLeaks.uiHandlers ?? 0);
-  expect(host.state.restReqHandlers.length).toBe(knownLeaks.restReqHandlers ?? 0);
-  expect(host.state.restRespHandlers.length).toBe(knownLeaks.restRespHandlers ?? 0);
-  expect(host.account.listeners.size).toBe(knownLeaks.accountListeners ?? 0);
-  expect(host.state.contextMenuItems.length).toBe(knownLeaks.contextMenuItems ?? 0);
-  expect(host.state.templates.length).toBe(knownLeaks.templates ?? 0);
-  expect(host.loaded.kept.size).toBe(knownLeaks.keptMessages ?? 0);
+  expect(host.state.restRespHandlers.length).toBe(0);
+  expect(host.account.listeners.size).toBe(0);
+  expect(host.state.contextMenuItems.length).toBe(0);
+  expect(host.state.templates.length).toBe(0);
+  expect(host.loaded.kept.size).toBe(0);
 }
 
 export interface LifecycleVerificationOptions {
@@ -59,7 +47,6 @@ export interface LifecycleVerificationOptions {
   advanceTimersMs?: number;
   settingChanges?: [string, unknown][];
   afterStop?: () => void | Promise<void>;
-  knownLeaks?: KnownResourceLeaks;
 }
 
 export async function verifyPluginLifecycle({
@@ -68,10 +55,9 @@ export async function verifyPluginLifecycle({
   advanceTimersMs = 0,
   settingChanges = [],
   afterStop,
-  knownLeaks,
 }: LifecycleVerificationOptions): Promise<void> {
   plugin.stop();
-  assertPluginClean(host, knownLeaks);
+  assertPluginClean(host);
 
   const baseline = {
     notices: host.state.notices.length,
@@ -97,7 +83,7 @@ export async function verifyPluginLifecycle({
   // Calling stop() again must remain idempotent with zero side effects.
   plugin.stop();
 
-  assertPluginClean(host, knownLeaks);
+  assertPluginClean(host);
   expect(host.state.notices.length).toBe(baseline.notices);
   expect(host.state.rpcClearCount).toBe(baseline.rpcClearCount);
   expect(host.state.replays.length).toBe(baseline.replays);

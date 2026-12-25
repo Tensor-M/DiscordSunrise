@@ -63,7 +63,6 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["button", true],
         ["language", "fr"],
       ],
-      knownLeaks: { uiHandlers: 2 },
     });
   });
 
@@ -107,7 +106,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: translate,
       host,
       advanceTimersMs: 65_000,
-      knownLeaks: { uiHandlers: 3 },
       afterStop: async () => {
         pendingOk.resolve({
           status: 200,
@@ -150,7 +148,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: translate,
       host,
       advanceTimersMs: 65_000,
-      knownLeaks: { uiHandlers: 3 },
       afterStop: async () => {
         pendingAuto.reject(new Error("upstream failure"));
         await Bun.sleep(2);
@@ -194,7 +191,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: readAll,
       host,
       advanceTimersMs: 5_000,
-      knownLeaks: { uiHandlers: 5 },
       afterStop: () => {
         host.fireUiEvent(pending[0]!.handlerId, { Input: '{"servers":3,"dms":1}' });
         host.fireUiEvent(pending[1]!.handlerId, { Input: "null" });
@@ -214,7 +210,6 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["showChatbarButton", false],
         ["buttonAnchor", "right-of-emoji"],
       ],
-      knownLeaks: { uiHandlers: 1, restReqHandlers: 1 },
     });
 
     expect(silentTypingSettings.store.enabled).toBe(false);
@@ -266,7 +261,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       host,
       advanceTimersMs: 6_000,
       settingChanges: [["unused", true]],
-      knownLeaks: { uiHandlers: 1 },
       afterStop: () => {
         // Account change after stop must not re-insert the button
         host.account.changeShowActivity(false);
@@ -284,7 +278,6 @@ describe("Built-in plugin teardown lifecycle", () => {
     await verifyPluginLifecycle({
       plugin: gameActivity,
       host,
-      knownLeaks: { uiHandlers: 1 },
     });
   });
 
@@ -336,7 +329,6 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["logDeletes", false],
         ["logEdits", false],
       ],
-      knownLeaks: { uiHandlers: 1 },
       afterStop: () => {
         host.emitGateway("MESSAGE_DELETE", { id: "300000000000000011", channel_id: "200", guild_id: "300" });
         host.loaded.load([
@@ -376,7 +368,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: messageLogger,
       host,
       advanceTimersMs: 500,
-      knownLeaks: { uiHandlers: 1 },
     });
   });
 
@@ -401,7 +392,6 @@ describe("Built-in plugin teardown lifecycle", () => {
         ["blockScience", false],
         ["blockMetrics", false],
       ],
-      knownLeaks: { restReqHandlers: 1 },
       afterStop: () => {
         // Inactive REST handler must pass requests through after stop()
         const passed = host.emitRestRequest({
@@ -450,7 +440,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: platformIndicators,
       host,
       settingChanges: [["showInChat", false]],
-      knownLeaks: { uiHandlers: 5 },
       afterStop: () => {
         host.presences.set(FRIEND, { web_status: "online" });
         host.loaded.load([
@@ -480,7 +469,6 @@ describe("Built-in plugin teardown lifecycle", () => {
     await verifyPluginLifecycle({
       plugin: platformIndicators,
       host,
-      knownLeaks: { uiHandlers: 5 },
     });
   });
 
@@ -498,7 +486,6 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: quickReply,
       host,
       settingChanges: [["ping", false]],
-      knownLeaks: { uiHandlers: 2 },
     });
 
     expect(quickReplySettings.store.ping).toBe(false);
@@ -539,13 +526,10 @@ describe("Built-in plugin teardown lifecycle", () => {
     host.fireUiEvent(playNode.on_click, "Click");
     expect(host.media.commands).toEqual([{ app: "spotify", command: "pause" }]);
 
-    // Documented baseline exception: spotify-controls.ts:L75-L120 registers 9 uiHandlers
-    // via ctx.slots.onEvent without calling offEvent on stop().
     await verifyPluginLifecycle({
       plugin: spotifyControls,
       host,
       settingChanges: [["showWhilePaused", false]],
-      knownLeaks: { uiHandlers: 9 },
       afterStop: () => {
         host.media.report({ ...trackState, playing: false });
         expect(host.state.guiRules.size).toBe(0);
@@ -563,7 +547,6 @@ describe("Built-in plugin teardown lifecycle", () => {
     await verifyPluginLifecycle({
       plugin: spotifyControls,
       host,
-      knownLeaks: { uiHandlers: 9 },
     });
   });
 });
