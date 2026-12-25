@@ -3,28 +3,36 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream::{self, StreamExt};
 use http::Uri;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tower_service::Service;
 
 use crate::error::DataError;
+use crate::http_client::{
+    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, format_authority,
+    send_request,
+};
 use crate::storage::{atomic_write_file, validate_segment};
 
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
 pub const INSTALLED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADDRESSES: usize = 5;
+const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const MAX_REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_SUNRISE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The catalog that GitHub Actions builds from the plugins on the main branch.
@@ -32,6 +40,10 @@ pub const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/Tensor-M/DiscordSunrise/catalog/index.json";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+static DEFAULT_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+static SHARED_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+static SHARED_DOWNLOAD_CLIENT: OnceLock<Result<PooledClient<MarketplaceConnector>, String>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MarketplaceCategory {
@@ -275,6 +287,22 @@ enum Reply {
     Moved(String),
 }
 
+enum ResolvedResource {
+    Local(Vec<u8>),
+    Remote(String),
+}
+
+enum DownloadTarget {
+    Bundle,
+    Asset(usize),
+}
+
+struct PendingDownload {
+    target: DownloadTarget,
+    url: String,
+    expected_sha256: String,
+}
+
 struct ParsedUrl {
     scheme: String,
     host: String,
@@ -283,17 +311,122 @@ struct ParsedUrl {
     is_https: bool,
 }
 
+#[derive(Clone)]
+struct MarketplaceConnector {
+    tls_config: Arc<rustls::ClientConfig>,
+    allow_loopback_http: bool,
+}
+
+impl Service<Uri> for MarketplaceConnector {
+    type Response = MaybeTlsStream;
+    type Error = DataError;
+    type Future = BoxConnectFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls_config = Arc::clone(&self.tls_config);
+        let allow_loopback_http = self.allow_loopback_http;
+        Box::pin(async move {
+            let scheme = uri
+                .scheme_str()
+                .ok_or_else(|| DataError::InvalidArgument(format!("url missing scheme: {uri}")))?
+                .to_ascii_lowercase();
+            let host = uri
+                .host()
+                .ok_or_else(|| DataError::InvalidArgument(format!("url missing host: {uri}")))?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            if host.is_empty() {
+                return Err(DataError::InvalidArgument(format!("url host empty: {uri}")));
+            }
+            let is_https = match scheme.as_str() {
+                "https" => true,
+                "http" if allow_loopback_http && is_loopback_host(&host) => false,
+                "http" => {
+                    return Err(DataError::DisallowedHost(format!(
+                        "insecure http registry disallowed: {uri}"
+                    )));
+                }
+                other => {
+                    return Err(DataError::DisallowedHost(format!(
+                        "unsupported url scheme '{other}': {uri}"
+                    )));
+                }
+            };
+            let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+            let tcp = TcpStream::connect((host.as_str(), port)).await?;
+            if is_https {
+                let server_name = ServerName::try_from(host)
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                let connector = TlsConnector::from(tls_config);
+                let tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                Ok(MaybeTlsStream::tls(tls))
+            } else {
+                Ok(MaybeTlsStream::plain(tcp))
+            }
+        })
+    }
+}
+
+fn shared_runtime_handle() -> Result<tokio::runtime::Handle, DataError> {
+    let rt = SHARED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("sunrise-http")
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())
+    });
+    match rt {
+        Ok(rt) => Ok(rt.handle().clone()),
+        Err(msg) => Err(DataError::Io(std::io::Error::other(msg.clone()))),
+    }
+}
+
+fn block_on_handle<F, T>(handle: tokio::runtime::Handle, fut: F) -> Result<T, DataError>
+where
+    F: std::future::Future<Output = Result<T, DataError>> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || handle.block_on(fut))
+            .join()
+            .map_err(|_| DataError::Proxy("marketplace fetch worker panicked".to_owned()))?
+    } else {
+        handle.block_on(fut)
+    }
+}
+
+fn shared_download_client() -> Result<PooledClient<MarketplaceConnector>, DataError> {
+    let client = SHARED_DOWNLOAD_CLIENT.get_or_init(|| {
+        default_tls_config()
+            .map(|tls_config| {
+                build_pooled_client(MarketplaceConnector {
+                    tls_config,
+                    allow_loopback_http: true,
+                })
+            })
+            .map_err(|err| err.to_string())
+    });
+    match client {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(DataError::Tls(msg.clone())),
+    }
+}
+
 pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(MarketplaceClient::http_get_bytes(
-        url.to_owned(),
-        default_tls_config()?,
-        max_bytes,
-        timeout,
-        true,
-    ))
+    let client = shared_download_client()?;
+    let url = url.to_owned();
+    block_on_handle(shared_runtime_handle()?, async move {
+        MarketplaceClient::http_get_bytes(&client, url, max_bytes, timeout, true).await
+    })
 }
 
 pub struct MarketplaceClient {
@@ -304,7 +437,7 @@ pub struct MarketplaceClient {
     max_download_bytes: usize,
     request_timeout: Duration,
     allow_loopback_http: bool,
-    tls_config: Arc<rustls::ClientConfig>,
+    http_client: PooledClient<MarketplaceConnector>,
     runtime: Option<tokio::runtime::Handle>,
     registry_url: Option<String>,
     catalog: RwLock<Option<Catalog>>,
@@ -312,6 +445,9 @@ pub struct MarketplaceClient {
 }
 
 pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
+    if let Some(cfg) = DEFAULT_TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]
@@ -322,7 +458,8 @@ pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataErro
     .map_err(|err| DataError::Tls(err.to_string()))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    let cfg = Arc::new(cfg);
+    Ok(Arc::clone(DEFAULT_TLS_CONFIG.get_or_init(|| cfg)))
 }
 
 fn now_unix_secs() -> u64 {
@@ -661,6 +798,10 @@ impl MarketplaceClient {
             Some(cfg) => cfg,
             None => default_tls_config()?,
         };
+        let http_client = build_pooled_client(MarketplaceConnector {
+            tls_config,
+            allow_loopback_http: config.allow_loopback_http,
+        });
         let local_catalog_dir = config
             .local_catalog_dir
             .unwrap_or_else(|| config.data_dir.join("marketplace"));
@@ -673,7 +814,7 @@ impl MarketplaceClient {
             max_download_bytes: config.max_download_bytes,
             request_timeout: config.request_timeout,
             allow_loopback_http: config.allow_loopback_http,
-            tls_config,
+            http_client,
             runtime,
             registry_url: config.registry_url.map(|u| u.trim().to_owned()),
             catalog: RwLock::new(None),
@@ -719,43 +860,24 @@ impl MarketplaceClient {
         F: std::future::Future<Output = Result<T, DataError>> + Send + 'static,
         T: Send + 'static,
     {
-        if let Some(handle) = self.runtime.clone() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                std::thread::spawn(move || handle.block_on(fut))
-                    .join()
-                    .map_err(|_| DataError::Proxy("marketplace fetch worker panicked".to_owned()))?
-            } else {
-                handle.block_on(fut)
-            }
-        } else if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(DataError::Io)?;
-                rt.block_on(fut)
-            })
-            .join()
-            .map_err(|_| DataError::Proxy("marketplace fetch worker panicked".to_owned()))?
-        } else {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(DataError::Io)?;
-            rt.block_on(fut)
-        }
+        let handle = match &self.runtime {
+            Some(handle) => handle.clone(),
+            None => shared_runtime_handle()?,
+        };
+        block_on_handle(handle, fut)
     }
 
     async fn http_get_bytes(
+        client: &PooledClient<MarketplaceConnector>,
         mut url: String,
-        tls_config: Arc<rustls::ClientConfig>,
         max_bytes: usize,
         timeout_dur: Duration,
         allow_loopback_http: bool,
     ) -> Result<Vec<u8>, DataError> {
         for _ in 0..MAX_ADDRESSES {
-            let tls = tls_config.clone();
-            match Self::http_get_once(url, tls, max_bytes, timeout_dur, allow_loopback_http).await? {
+            match Self::http_get_once(client, url, max_bytes, timeout_dur, allow_loopback_http)
+                .await?
+            {
                 Reply::Body(bytes) => return Ok(bytes),
                 Reply::Moved(next) => url = next,
             }
@@ -764,84 +886,57 @@ impl MarketplaceClient {
     }
 
     async fn http_get_once(
+        client: &PooledClient<MarketplaceConnector>,
         url: String,
-        tls_config: Arc<rustls::ClientConfig>,
         max_bytes: usize,
         timeout_dur: Duration,
         allow_loopback_http: bool,
     ) -> Result<Reply, DataError> {
         let parsed = parse_remote_url(&url, allow_loopback_http)?;
+        let authority = format_authority(&parsed.host, parsed.port, parsed.is_https);
+        let full_uri = format!("{}://{}{}", parsed.scheme, authority, parsed.path_and_query);
         let fetch_fut = async move {
-            let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-            let (mut sender, conn_handle) = if parsed.is_https {
-                let server_name = ServerName::try_from(parsed.host.clone())
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                let connector = TlsConnector::from(tls_config);
-                let tls = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|err| DataError::Tls(err.to_string()))?;
-                let io = TokioIo::new(tls);
-                let (sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
-                let handle = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                (sender, handle)
-            } else {
-                let io = TokioIo::new(tcp);
-                let (sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
-                let handle = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                (sender, handle)
-            };
-
-            let host_header = if (parsed.is_https && parsed.port == 443)
-                || (!parsed.is_https && parsed.port == 80)
-            {
-                parsed.host.clone()
-            } else {
-                format!("{}:{}", parsed.host, parsed.port)
-            };
-
             let req = hyper::Request::builder()
                 .method(http::Method::GET)
-                .uri(&parsed.path_and_query)
-                .header(http::header::HOST, host_header)
+                .uri(full_uri)
+                .header(http::header::HOST, &authority)
                 .header(
                     http::header::ACCEPT,
                     "application/json, application/octet-stream, */*",
                 )
-                .body(Empty::<Bytes>::new())
+                .body(Full::new(Bytes::new()))
                 .map_err(|err| DataError::Proxy(err.to_string()))?;
 
-            let resp: hyper::Response<Incoming> = sender
-                .send_request(req)
-                .await
-                .map_err(|err| DataError::Proxy(err.to_string()))?;
+            let resp: hyper::Response<Incoming> =
+                send_request(client, req, |err| DataError::Proxy(err.to_string())).await?;
 
             let status = resp.status();
             let moved_to = resp
                 .headers()
                 .get(http::header::LOCATION)
-                .and_then(|location| location.to_str().ok());
+                .and_then(|location| location.to_str().ok())
+                .map(str::to_owned);
             if let Some(location) = moved_to.filter(|_| status.is_redirection()) {
-                conn_handle.abort();
                 let next = match location.strip_prefix('/') {
-                    Some(path) => {
-                        let (scheme, host, port) = (parsed.scheme, parsed.host, parsed.port);
-                        format!("{scheme}://{host}:{port}/{path}")
-                    }
-                    None => location.to_owned(),
+                    Some(path) => format!("{}://{authority}/{path}", parsed.scheme),
+                    None => location,
                 };
+                // Drain small redirect bodies so the keep-alive connection can be reused.
+                let mut body = resp.into_body();
+                let mut drained = 0usize;
+                while drained < MAX_REDIRECT_DRAIN_BYTES {
+                    match body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(chunk) = frame.into_data() {
+                                drained = drained.saturating_add(chunk.len());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
                 return Ok(Reply::Moved(next));
             }
             if !status.is_success() {
-                conn_handle.abort();
                 return Err(DataError::Proxy(format!(
                     "marketplace fetch failed: HTTP {} for {}://{}",
                     status.as_u16(),
@@ -857,7 +952,6 @@ impl MarketplaceClient {
                 .and_then(|s| s.parse::<usize>().ok())
             {
                 if len > max_bytes {
-                    conn_handle.abort();
                     return Err(DataError::QuotaExceeded(format!(
                         "marketplace payload exceeds limit: {len} > {max_bytes}"
                     )));
@@ -870,7 +964,6 @@ impl MarketplaceClient {
                 let frame = frame_res.map_err(|err| DataError::Proxy(err.to_string()))?;
                 if let Ok(chunk) = frame.into_data() {
                     if out.len().saturating_add(chunk.len()) > max_bytes {
-                        conn_handle.abort();
                         return Err(DataError::QuotaExceeded(format!(
                             "marketplace payload exceeds limit: > {max_bytes}"
                         )));
@@ -878,7 +971,6 @@ impl MarketplaceClient {
                     out.extend_from_slice(&chunk);
                 }
             }
-            conn_handle.abort();
             Ok(Reply::Body(out))
         };
 
@@ -1018,12 +1110,12 @@ impl MarketplaceClient {
     }
 
     fn download(&self, url: String) -> Result<Vec<u8>, DataError> {
-        let tls = Arc::clone(&self.tls_config);
+        let client = self.http_client.clone();
         let max_bytes = self.max_download_bytes;
         let timeout = self.request_timeout;
         let allow_loopback = self.allow_loopback_http;
         self.run_blocking(async move {
-            Self::http_get_bytes(url, tls, max_bytes, timeout, allow_loopback).await
+            Self::http_get_bytes(&client, url, max_bytes, timeout, allow_loopback).await
         })
     }
 
@@ -1050,20 +1142,24 @@ impl MarketplaceClient {
         Ok(Some(format!("{folder}/{path}")))
     }
 
-    fn read_resource(
+    fn resolve_resource(
         &self,
         loc: &str,
         sha256: &str,
         source: MarketplaceSource,
-    ) -> Result<Vec<u8>, DataError> {
+    ) -> Result<ResolvedResource, DataError> {
         let local = self.read_local_resource(loc);
         let Some(url) = self.resource_url(loc, source)? else {
-            return local;
+            let bytes = local?;
+            verify_sha256_hex(&bytes, sha256)?;
+            return Ok(ResolvedResource::Local(bytes));
         };
         // Most plugins come with Sunrise and need no download.
         match local {
-            Ok(bytes) if verify_sha256_hex(&bytes, sha256).is_ok() => Ok(bytes),
-            _ => self.download(url),
+            Ok(bytes) if verify_sha256_hex(&bytes, sha256).is_ok() => {
+                Ok(ResolvedResource::Local(bytes))
+            }
+            _ => Ok(ResolvedResource::Remote(url)),
         }
     }
 
@@ -1200,20 +1296,94 @@ impl MarketplaceClient {
     pub fn fetch_package(&self, id: &str) -> Result<MarketplacePackage, DataError> {
         let (entry, source) = self.resolve_entry(id)?;
         self.verify_entry(&entry)?;
-        let bundle = self.read_resource(&entry.bundle_path_or_url, &entry.sha256, source)?;
-        verify_sha256_hex(&bundle, &entry.sha256)?;
-        let mut assets = Vec::with_capacity(entry.assets.len());
-        for asset in &entry.assets {
+
+        let mut bundle_slot: Option<Vec<u8>> = None;
+        let mut asset_slots: Vec<(PathBuf, Option<Vec<u8>>)> =
+            Vec::with_capacity(entry.assets.len());
+        let mut pending: Vec<PendingDownload> = Vec::new();
+
+        match self.resolve_resource(&entry.bundle_path_or_url, &entry.sha256, source)? {
+            ResolvedResource::Local(bytes) => bundle_slot = Some(bytes),
+            ResolvedResource::Remote(url) => pending.push(PendingDownload {
+                target: DownloadTarget::Bundle,
+                url,
+                expected_sha256: entry.sha256.clone(),
+            }),
+        }
+
+        for (idx, asset) in entry.assets.iter().enumerate() {
             let path = validate_relative_path(&asset.path)?;
             let loc = if asset.source.trim().is_empty() {
                 &asset.path
             } else {
                 &asset.source
             };
-            let bytes = self.read_resource(loc, &asset.sha256, source)?;
-            verify_sha256_hex(&bytes, &asset.sha256)?;
+            match self.resolve_resource(loc, &asset.sha256, source)? {
+                ResolvedResource::Local(bytes) => asset_slots.push((path, Some(bytes))),
+                ResolvedResource::Remote(url) => {
+                    asset_slots.push((path, None));
+                    pending.push(PendingDownload {
+                        target: DownloadTarget::Asset(idx),
+                        url,
+                        expected_sha256: asset.sha256.clone(),
+                    });
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let client = self.http_client.clone();
+            let max_bytes = self.max_download_bytes;
+            let timeout = self.request_timeout;
+            let allow_loopback = self.allow_loopback_http;
+            let downloaded = self.run_blocking(async move {
+                let mut in_flight = stream::iter(pending.into_iter().map(|item| {
+                    let client = client.clone();
+                    async move {
+                        let bytes = Self::http_get_bytes(
+                            &client,
+                            item.url,
+                            max_bytes,
+                            timeout,
+                            allow_loopback,
+                        )
+                        .await?;
+                        verify_sha256_hex(&bytes, &item.expected_sha256)?;
+                        Ok::<(DownloadTarget, Vec<u8>), DataError>((item.target, bytes))
+                    }
+                }))
+                .buffer_unordered(MAX_CONCURRENT_DOWNLOADS);
+
+                let mut results = Vec::new();
+                while let Some(res) = in_flight.next().await {
+                    results.push(res?);
+                }
+                Ok(results)
+            })?;
+
+            for (target, bytes) in downloaded {
+                match target {
+                    DownloadTarget::Bundle => bundle_slot = Some(bytes),
+                    DownloadTarget::Asset(idx) => asset_slots[idx].1 = Some(bytes),
+                }
+            }
+        }
+
+        let bundle = bundle_slot.ok_or_else(|| {
+            DataError::Storage(format!("missing bundle payload for plugin {}", entry.id))
+        })?;
+        let mut assets = Vec::with_capacity(asset_slots.len());
+        for (path, maybe_bytes) in asset_slots {
+            let bytes = maybe_bytes.ok_or_else(|| {
+                DataError::Storage(format!(
+                    "missing asset payload {} for plugin {}",
+                    path.display(),
+                    entry.id
+                ))
+            })?;
             assets.push((path, bytes));
         }
+
         Ok(MarketplacePackage {
             entry,
             bundle,
@@ -1313,5 +1483,104 @@ impl MarketplaceClient {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{Request, Response, StatusCode};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn default_tls_config_is_cached_across_calls() {
+        let first = default_tls_config().expect("first default_tls_config");
+        let second = default_tls_config().expect("second default_tls_config");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "default_tls_config must reuse the cached Arc<rustls::ClientConfig>"
+        );
+    }
+
+    #[test]
+    fn standalone_download_reuses_tls_config_runtime_and_pool_outside_and_inside_tokio() {
+        let tls_before = default_tls_config().expect("default_tls_config before download");
+        let rt_handle_before = shared_runtime_handle().expect("shared runtime handle");
+
+        let (port, conns) = rt_handle_before.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let conns = Arc::new(AtomicUsize::new(0));
+            let conns_bg = Arc::clone(&conns);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let conns_bg = Arc::clone(&conns_bg);
+                    tokio::spawn(async move {
+                        conns_bg.fetch_add(1, Ordering::SeqCst);
+                        let service = service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"ok-download")))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            (port, conns)
+        });
+
+        let url = format!("http://127.0.0.1:{port}/check");
+
+        // Outside an active Tokio runtime: two consecutive downloads reuse one pooled connection.
+        let a = download(&url, 1024, Duration::from_secs(5)).expect("first download outside tokio");
+        let b = download(&url, 1024, Duration::from_secs(5)).expect("second download outside tokio");
+        assert_eq!(a, b"ok-download");
+        assert_eq!(b, b"ok-download");
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "two consecutive downloads must reuse the pooled keep-alive connection"
+        );
+
+        // Inside an active current-thread Tokio runtime: must not panic and must still reuse pool.
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url_inside = url.clone();
+        caller_rt.block_on(async move {
+            let c =
+                download(&url_inside, 1024, Duration::from_secs(5)).expect("download inside tokio");
+            let d = download(&url_inside, 1024, Duration::from_secs(5))
+                .expect("second download inside tokio");
+            assert_eq!(c, b"ok-download");
+            assert_eq!(d, b"ok-download");
+        });
+
+        let tls_after = default_tls_config().expect("default_tls_config after download");
+        assert!(
+            Arc::ptr_eq(&tls_before, &tls_after),
+            "default_tls_config Arc pointer must remain identical across downloads"
+        );
+        let rt_handle_after = shared_runtime_handle().expect("shared runtime handle after");
+        assert_eq!(
+            rt_handle_before.id(),
+            rt_handle_after.id(),
+            "shared runtime must be created once per process"
+        );
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "all four downloads across caller contexts should reuse the single pooled connection"
+        );
     }
 }

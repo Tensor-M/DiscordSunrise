@@ -345,28 +345,33 @@ async fn serve(files: Vec<(&'static str, Vec<u8>)>) -> (SocketAddr, Arc<rustls::
         .with_no_client_auth();
 
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let files = Arc::new(files);
     let listener = TcpListener::bind("localhost:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let Ok(tls_stream) = acceptor.accept(stream).await else {
-                continue;
-            };
-            let service = service_fn(|req: Request<Incoming>| {
-                let file = files.iter().find(|(path, _)| *path == req.uri().path());
-                let (status, body) = match file {
-                    Some((_, body)) => (StatusCode::OK, body.clone()),
-                    None => (StatusCode::NOT_FOUND, Vec::new()),
+            let acceptor = acceptor.clone();
+            let files = Arc::clone(&files);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
                 };
-                let answer = Response::builder()
-                    .status(status)
-                    .body(Full::new(Bytes::from(body)))
-                    .unwrap();
-                std::future::ready(Ok::<_, hyper::Error>(answer))
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let file = files.iter().find(|(path, _)| *path == req.uri().path());
+                    let (status, body) = match file {
+                        Some((_, body)) => (StatusCode::OK, body.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    };
+                    let answer = Response::builder()
+                        .status(status)
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap();
+                    std::future::ready(Ok::<_, hyper::Error>(answer))
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls_stream), service)
+                    .await;
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(tls_stream), service)
-                .await;
         }
     });
     (addr, Arc::new(client_tls))
@@ -591,5 +596,442 @@ fn installed_registry_is_cached_and_kept_consistent_on_mutations_and_failures() 
     let after_failed_save = client.list_installed().unwrap();
     assert_eq!(after_failed_save.len(), 1);
     assert_eq!(after_failed_save[0].id, "cache-b");
+}
+
+fn build_test_tls() -> (TlsAcceptor, Arc<rustls::ClientConfig>) {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der.into())
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (TlsAcceptor::from(Arc::new(server_cfg)), Arc::new(client_tls))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_multi_asset_fetch_reuses_connections_and_reduces_latency() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let rtt = Duration::from_millis(80);
+    let bundle = b"export default { name: 'BenchPlugin' };".to_vec();
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut assets = Vec::new();
+    let mut expected_asset_names = Vec::new();
+    for i in 0..8 {
+        let content = format!("asset-payload-{i}-{}", "x".repeat(1024)).into_bytes();
+        let rel_path = format!("assets/item_{i}.dat");
+        let source = format!("pkg/assets/item_{i}.dat");
+        expected_asset_names.push(rel_path.clone());
+        assets.push(MarketplaceAsset {
+            path: rel_path,
+            sha256: compute_sha256_hex(&content),
+            source: source.clone(),
+        });
+        files.insert(format!("/{source}"), content);
+    }
+    let entry = make_entry(
+        "bench-plugin",
+        "BenchPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        assets,
+        "pkg/bundle.js",
+    );
+    let index = MarketplaceIndex {
+        schema_version: MARKETPLACE_SCHEMA_VERSION,
+        registry_name: "Bench".to_owned(),
+        plugins: vec![entry],
+    };
+    files.insert("/index.json".to_owned(), serde_json::to_vec(&index).unwrap());
+    files.insert("/pkg/bundle.js".to_owned(), bundle.clone());
+    let files = Arc::new(files);
+
+    let (acceptor, client_tls) = build_test_tls();
+    let listener = TcpListener::bind("localhost:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let tls_conns = Arc::new(AtomicUsize::new(0));
+    let http_reqs = Arc::new(AtomicUsize::new(0));
+    {
+        let files = Arc::clone(&files);
+        let tls_conns = Arc::clone(&tls_conns);
+        let http_reqs = Arc::clone(&http_reqs);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let files = Arc::clone(&files);
+                let tls_conns = Arc::clone(&tls_conns);
+                let http_reqs = Arc::clone(&http_reqs);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    tls_conns.fetch_add(1, Ordering::SeqCst);
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let files = Arc::clone(&files);
+                        let http_reqs = Arc::clone(&http_reqs);
+                        async move {
+                            http_reqs.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(rtt).await;
+                            let (status, body) = match files.get(req.uri().path()) {
+                                Some(b) => (StatusCode::OK, b.clone()),
+                                None => (StatusCode::NOT_FOUND, Vec::new()),
+                            };
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = MarketplaceConfig::new(tmp.path().join("data"));
+    cfg.registry_url = Some(format!("https://localhost:{}/index.json", addr.port()));
+    cfg.tls_config = Some(client_tls);
+    cfg.request_timeout = Duration::from_secs(10);
+    let client = MarketplaceClient::new(cfg).unwrap();
+    client.load_index().unwrap();
+
+    // Reset counters before fetch_package
+    tls_conns.store(0, Ordering::SeqCst);
+    http_reqs.store(0, Ordering::SeqCst);
+    let start = Instant::now();
+    let pkg = client.fetch_package("bench-plugin").unwrap();
+    let elapsed_first = start.elapsed();
+    let conns_first = tls_conns.load(Ordering::SeqCst);
+    let reqs_first = http_reqs.load(Ordering::SeqCst);
+    let installed = client.install_package(&pkg).unwrap();
+    assert_eq!(installed.record.assets, expected_asset_names);
+    assert_eq!(reqs_first, 9, "expected 1 bundle + 8 asset requests");
+    assert!(
+        conns_first < reqs_first,
+        "expected pooled connection reuse (< {reqs_first} TLS connections), got {conns_first}"
+    );
+    // Sequential baseline for 9 files at 80 ms RTT is at least 720 ms; 60% reduction is <= 288 ms.
+    let sequential_floor = rtt * 9;
+    assert!(
+        elapsed_first.as_millis() * 100 <= sequential_floor.as_millis() * 40,
+        "expected >= 60% latency reduction vs sequential ({sequential_floor:?}), got {elapsed_first:?}"
+    );
+
+    // Second fetch_package should reuse the warm pool with zero new TLS connections.
+    let start2 = Instant::now();
+    let _pkg2 = client.fetch_package("bench-plugin").unwrap();
+    let elapsed_second = start2.elapsed();
+    let conns_after_second = tls_conns.load(Ordering::SeqCst);
+    let reqs_after_second = http_reqs.load(Ordering::SeqCst);
+    assert_eq!(reqs_after_second, 18);
+    assert_eq!(
+        conns_after_second, conns_first,
+        "second fetch_package should reuse warm pooled connections without opening new TLS sessions"
+    );
+    assert!(
+        elapsed_second.as_millis() * 100 <= sequential_floor.as_millis() * 40,
+        "expected warm fetch_package >= 60% faster than sequential ({sequential_floor:?}), got {elapsed_second:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_package_error_handling_redirects_and_deterministic_asset_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bundle = b"export default { id: 'edge-cases' };".to_vec();
+    let asset_payloads: Vec<Vec<u8>> = (0..4)
+        .map(|i| format!("ordered-asset-{i}").into_bytes())
+        .collect();
+    let oversized_payload = vec![b'A'; 16 * 1024];
+
+    let ordered_assets: Vec<MarketplaceAsset> = asset_payloads
+        .iter()
+        .enumerate()
+        .map(|(i, data)| MarketplaceAsset {
+            path: format!("assets/order_{i}.txt"),
+            sha256: compute_sha256_hex(data),
+            source: format!("ordered/asset_{i}.txt"),
+        })
+        .collect();
+
+    let ordered_entry = make_entry(
+        "ordered-plugin",
+        "OrderedPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        ordered_assets,
+        "redirect/bundle.js",
+    );
+    let bad_sha_entry = make_entry(
+        "bad-sha-plugin",
+        "BadShaPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        vec![MarketplaceAsset {
+            path: "assets/bad.txt".to_owned(),
+            sha256: compute_sha256_hex(b"expected-content"),
+            source: "tampered/asset.txt".to_owned(),
+        }],
+        "ok/bundle.js",
+    );
+    let http_err_entry = make_entry(
+        "http-err-plugin",
+        "HttpErrPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        vec![MarketplaceAsset {
+            path: "assets/missing.txt".to_owned(),
+            sha256: compute_sha256_hex(b"anything"),
+            source: "error/500".to_owned(),
+        }],
+        "ok/bundle.js",
+    );
+    let redirect_loop_entry = make_entry(
+        "loop-plugin",
+        "LoopPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        vec![],
+        "loop/a",
+    );
+    let timeout_entry = make_entry(
+        "timeout-plugin",
+        "TimeoutPlugin",
+        MarketplaceCategory::Utility,
+        &bundle,
+        vec![],
+        "slow/bundle.js",
+    );
+    let quota_header_entry = make_entry(
+        "quota-header-plugin",
+        "QuotaHeaderPlugin",
+        MarketplaceCategory::Utility,
+        &oversized_payload,
+        vec![],
+        "big/content-length",
+    );
+    let quota_stream_entry = make_entry(
+        "quota-stream-plugin",
+        "QuotaStreamPlugin",
+        MarketplaceCategory::Utility,
+        &oversized_payload,
+        vec![],
+        "big/chunked",
+    );
+
+    let index = MarketplaceIndex {
+        schema_version: MARKETPLACE_SCHEMA_VERSION,
+        registry_name: "EdgeCaseRegistry".to_owned(),
+        plugins: vec![
+            ordered_entry,
+            bad_sha_entry,
+            http_err_entry,
+            redirect_loop_entry,
+            timeout_entry,
+            quota_header_entry,
+            quota_stream_entry,
+        ],
+    };
+    let index_bytes = Arc::new(serde_json::to_vec(&index).unwrap());
+    let bundle_arc = Arc::new(bundle.clone());
+    let asset_payloads_arc = Arc::new(asset_payloads.clone());
+    let oversized_arc = Arc::new(oversized_payload.clone());
+
+    let (acceptor, client_tls) = build_test_tls();
+    let listener = TcpListener::bind("localhost:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls_conns = Arc::new(AtomicUsize::new(0));
+
+    {
+        let tls_conns = Arc::clone(&tls_conns);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let index_bytes = Arc::clone(&index_bytes);
+                let bundle_arc = Arc::clone(&bundle_arc);
+                let asset_payloads_arc = Arc::clone(&asset_payloads_arc);
+                let oversized_arc = Arc::clone(&oversized_arc);
+                let tls_conns = Arc::clone(&tls_conns);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    tls_conns.fetch_add(1, Ordering::SeqCst);
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let index_bytes = Arc::clone(&index_bytes);
+                        let bundle_arc = Arc::clone(&bundle_arc);
+                        let asset_payloads_arc = Arc::clone(&asset_payloads_arc);
+                        let oversized_arc = Arc::clone(&oversized_arc);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let resp = match path.as_str() {
+                                "/index.json" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from((*index_bytes).clone())))
+                                    .unwrap(),
+                                "/ok/bundle.js" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from((*bundle_arc).clone())))
+                                    .unwrap(),
+                                "/redirect/bundle.js" => Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(http::header::LOCATION, "/ok/bundle.js")
+                                    .body(Full::new(Bytes::from_static(b"moved")))
+                                    .unwrap(),
+                                "/ordered/asset_0.txt" => {
+                                    tokio::time::sleep(Duration::from_millis(90)).await;
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(asset_payloads_arc[0].clone())))
+                                        .unwrap()
+                                }
+                                "/ordered/asset_1.txt" => {
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(asset_payloads_arc[1].clone())))
+                                        .unwrap()
+                                }
+                                "/ordered/asset_2.txt" => {
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(asset_payloads_arc[2].clone())))
+                                        .unwrap()
+                                }
+                                "/ordered/asset_3.txt" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(asset_payloads_arc[3].clone())))
+                                    .unwrap(),
+                                "/tampered/asset.txt" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"wrong-content")))
+                                    .unwrap(),
+                                "/error/500" => Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(Full::new(Bytes::from_static(b"boom")))
+                                    .unwrap(),
+                                "/loop/a" => Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(http::header::LOCATION, "/loop/b")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/loop/b" => Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(http::header::LOCATION, "/loop/a")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/slow/bundle.js" => {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from((*bundle_arc).clone())))
+                                        .unwrap()
+                                }
+                                "/big/content-length" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(http::header::CONTENT_LENGTH, oversized_arc.len())
+                                    .body(Full::new(Bytes::from((*oversized_arc).clone())))
+                                    .unwrap(),
+                                "/big/chunked" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(http::header::TRANSFER_ENCODING, "chunked")
+                                    .body(Full::new(Bytes::from((*oversized_arc).clone())))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, hyper::Error>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = MarketplaceConfig::new(tmp.path().join("data"));
+    cfg.registry_url = Some(format!("https://localhost:{}/index.json", addr.port()));
+    cfg.tls_config = Some(client_tls);
+    cfg.request_timeout = Duration::from_millis(250);
+    cfg.max_download_bytes = 8192;
+    let client = MarketplaceClient::new(cfg).unwrap();
+    client.load_index().unwrap();
+
+    // 1. Out-of-order completion + same-origin redirect preserves deterministic entry.assets order.
+    let pkg = client.fetch_package("ordered-plugin").unwrap();
+    let installed = client.install_package(&pkg).unwrap();
+    assert_eq!(
+        installed.record.assets,
+        vec![
+            "assets/order_0.txt",
+            "assets/order_1.txt",
+            "assets/order_2.txt",
+            "assets/order_3.txt",
+        ]
+    );
+    for (i, path) in installed.asset_paths.iter().enumerate() {
+        assert_eq!(fs::read(path).unwrap(), asset_payloads[i]);
+    }
+
+    // 2. SHA-256 mismatch fails cleanly.
+    assert!(matches!(
+        client.fetch_package("bad-sha-plugin"),
+        Err(DataError::Storage(msg)) if msg.contains("sha256 mismatch")
+    ));
+
+    // 3. HTTP error status fails cleanly.
+    assert!(matches!(
+        client.fetch_package("http-err-plugin"),
+        Err(DataError::Proxy(msg)) if msg.contains("HTTP 500")
+    ));
+
+    // 4. Redirect loop fails cleanly at MAX_ADDRESSES.
+    assert!(matches!(
+        client.fetch_package("loop-plugin"),
+        Err(DataError::Proxy(msg)) if msg.contains("too many redirects")
+    ));
+
+    // 5. Timeout fails cleanly.
+    assert!(matches!(
+        client.fetch_package("timeout-plugin"),
+        Err(DataError::Proxy(msg)) if msg.contains("timed out")
+    ));
+
+    // 6. Byte-limit violation fails cleanly on both Content-Length and streamed body.
+    assert!(matches!(
+        client.fetch_package("quota-header-plugin"),
+        Err(DataError::QuotaExceeded(_))
+    ));
+    assert!(matches!(
+        client.fetch_package("quota-stream-plugin"),
+        Err(DataError::QuotaExceeded(_))
+    ));
 }
 
