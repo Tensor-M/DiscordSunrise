@@ -367,11 +367,11 @@ impl SunriseCoreSession {
         let rt_for_rest_resp: Weak<SunriseRuntime> = Arc::downgrade(&runtime);
         bridge
             .rest_pipeline()
-            .register_response_hook("sunrise-runtime", move |_caller, req, resp| {
+            .register_response_hook("sunrise-runtime", move |caller, req, resp| {
                 let Some(rt) = rt_for_rest_resp.upgrade() else {
                     return RestResponseHookOutcome::Pass;
                 };
-                match rt.dispatch_rest_response(req, resp) {
+                match rt.dispatch_rest_response_of(caller, req, resp) {
                     Ok(next) if next != *resp => RestResponseHookOutcome::MutateResponse(next),
                     Ok(_) => RestResponseHookOutcome::Pass,
                     Err(err) => {

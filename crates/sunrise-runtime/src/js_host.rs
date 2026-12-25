@@ -1153,6 +1153,15 @@ impl JsHost {
         req: &RestRequest,
         resp: &RestResponse,
     ) -> Result<RestResponse, RuntimeError> {
+        self.dispatch_rest_response_of("", req, resp)
+    }
+
+    pub fn dispatch_rest_response_of(
+        &self,
+        sender: &str,
+        req: &RestRequest,
+        resp: &RestResponse,
+    ) -> Result<RestResponse, RuntimeError> {
         if sunrise_abi::is_sensitive_rest_path(&req.path) {
             return Ok(resp.clone());
         }
@@ -1160,7 +1169,7 @@ impl JsHost {
             let plugins = self.plugins.lock();
             plugins
                 .iter()
-                .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
+                .filter(|(id, p)| *id != sender && p.broker.has(PluginPermission::REST_INTERCEPT))
                 .filter_map(|(id, p)| {
                     let listeners = p.host_state.rest_resp_listeners.lock().clone();
                     if listeners.is_empty() && !p.has_rest_response_hook {

@@ -153,6 +153,15 @@ impl SunriseRuntime {
         self.js_host.dispatch_rest_response(req, resp)
     }
 
+    pub fn dispatch_rest_response_of(
+        &self,
+        sender: &str,
+        req: &RestRequest,
+        resp: &RestResponse,
+    ) -> Result<RestResponse, RuntimeError> {
+        self.js_host.dispatch_rest_response_of(sender, req, resp)
+    }
+
     pub fn dispatch_ui_event(
         &self,
         plugin_id: &str,

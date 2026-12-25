@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sunrise_abi::{
     GatewayEvent, PluginManifest, PluginPermission, RestRequest, RestResponse, StorageProvider,
+    UiEvent,
 };
 use sunrise_core::ui_worker::UiJob;
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
@@ -300,4 +301,49 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
         assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for promises");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_plugin_does_not_hear_the_answers_to_its_own_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SunriseSessionConfig::headless(dir.path());
+    cfg.rest_transport = Some(Arc::new(SlowMockTransport {
+        delay: Duration::from_millis(1),
+    }));
+    let session = SunriseCoreSession::new(cfg).unwrap();
+    session.install_global_ui_callbacks();
+
+    let perms = PluginPermission::REST_SEND
+        | PluginPermission::REST_INTERCEPT
+        | PluginPermission::UI_SLOTS
+        | PluginPermission::STORAGE_KV;
+    let listener = r#"
+        globalThis.__sunrise_register({
+            start(ctx) { ctx.rest.onResponse(() => { ctx.storage.set("heard", "yes"); }); }
+        });
+    "#;
+    let sender = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const send = () => ctx.rest.send("GET", "/channels/1/messages", "{}", null);
+                ctx.rest.onResponse(() => { ctx.storage.set("heard", "yes"); send(); });
+                ctx.slots.onEvent(1, () => {
+                    send().then(() => ctx.storage.set("answered", "yes"));
+                });
+            }
+        });
+    "#;
+    for (id, source) in [("listener", listener), ("sender", sender)] {
+        session.runtime().load_js_plugin(manifest(id, perms), source, "index.js").unwrap();
+    }
+    session.runtime().dispatch_ui_event("sender", 1, UiEvent::Click).unwrap();
+
+    let read = |id: &str, key: &str| session.bridge().kv_get(id, key).unwrap();
+    let start = Instant::now();
+    while read("sender", "answered").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no answer came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(read("listener", "heard").as_deref(), Some("yes"));
+    assert_eq!(read("sender", "heard"), None);
 }
