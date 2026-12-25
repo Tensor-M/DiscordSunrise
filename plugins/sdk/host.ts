@@ -291,6 +291,7 @@ export interface EndpointRuleOptions {
 export interface NetClient {
   setEndpointRule(opts: EndpointRuleOptions): () => void;
   removeEndpointRule(ruleId: string): void;
+  onEndpointDropped(handler: (req: RestRequest) => void): () => void;
 }
 
 export interface ContextMenuItemOptions {
@@ -418,7 +419,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     onRequest(handler) {
       const host = resolveHost();
       let active = true;
-      host.rest.onRequest((reqJson) => {
+      const id = host.rest.onRequest((reqJson) => {
         if (!active) return null;
         const req = parseJsonOrNull<RestRequest>(reqJson);
         if (!req) return null;
@@ -428,13 +429,15 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         return JSON.stringify(out);
       });
       return () => {
+        if (!active) return;
         active = false;
+        host.rest.offRequest?.(id);
       };
     },
     onResponse(handler) {
       const host = resolveHost();
       let active = true;
-      host.rest.onResponse((reqJson, respJson) => {
+      const id = host.rest.onResponse((reqJson, respJson) => {
         if (!active) return null;
         const req = parseJsonOrNull<RestRequest>(reqJson);
         const resp = parseJsonOrNull<RestResponse>(respJson);
@@ -444,7 +447,9 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
         return JSON.stringify(out);
       });
       return () => {
+        if (!active) return;
         active = false;
+        host.rest.offResponse?.(id);
       };
     },
     send(method, path, options) {
@@ -662,6 +667,23 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     },
     removeEndpointRule(ruleId) {
       resolveHost().net?.removeEndpointRule(ruleId);
+    },
+    onEndpointDropped(handler) {
+      const host = resolveHost();
+      let active = true;
+      const id = host.net?.onEndpointDropped?.((reqJson) => {
+        if (!active) return;
+        const req = parseJsonOrNull<RestRequest>(reqJson);
+        if (!req) return;
+        handler(req);
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        if (id !== undefined) {
+          host.net?.offEndpointDropped?.(id);
+        }
+      };
     },
   };
 

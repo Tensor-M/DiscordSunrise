@@ -1805,6 +1805,9 @@ fn e2e_silent_typing_says_when_it_hid_your_typing_if_asked_to() {
         session.bridge().notices()
     };
 
+    assert_eq!(session.runtime().js_host().rest_request_listener_count(), 0);
+    assert_eq!(session.runtime().js_host().endpoint_dropped_listener_count(), 1);
+
     assert!(type_something().is_empty());
     session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
         plugin_id: "silent-typing".to_owned(),
@@ -1815,6 +1818,26 @@ fn e2e_silent_typing_says_when_it_hid_your_typing_if_asked_to() {
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].plugin_id, "silent-typing");
     assert_eq!(notices[0].message, "SilentTyping hid that you are typing");
+
+    let status = session
+        .runtime()
+        .commands()
+        .parse_and_dispatch("/silenttyping status", None, None)
+        .expect("silenttyping status")
+        .expect("known command");
+    assert_eq!(
+        status.reply_text.as_deref(),
+        Some("SilentTyping is enabled (2 blocked).")
+    );
+
+    // Disabling SilentTyping removes its dropped-request listener and keeps rest_req_listeners empty.
+    session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
+        plugin_id: "silent-typing".to_owned(),
+        key: "enabled".to_owned(),
+        value_json: "false".to_owned(),
+    });
+    assert_eq!(session.runtime().js_host().rest_request_listener_count(), 0);
+    assert_eq!(session.runtime().js_host().endpoint_dropped_listener_count(), 0);
 }
 
 #[test]

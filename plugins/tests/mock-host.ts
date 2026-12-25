@@ -95,6 +95,7 @@ export interface MockHostState {
   gatewayHandlers: { id: number; event: string; fn: (eventJson: string) => string | null | undefined }[];
   restReqHandlers: { id: number; fn: (reqJson: string) => string | boolean | null | undefined }[];
   restRespHandlers: { id: number; fn: (reqJson: string, respJson: string) => string | null | undefined }[];
+  endpointDroppedHandlers: { id: number; fn: (reqJson: string) => void }[];
   commands: Map<string, { def: CommandDef; fn: (invJson: string) => string }>;
   keybinds: KeybindDef[];
   replyMoves: ReplyMove[];
@@ -138,6 +139,8 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   "gateway.on": "GATEWAY_LISTEN",
   "gateway.replay": "GATEWAY_REPLAY",
   rest: "REST_INTERCEPT",
+  "rest.offRequest": null,
+  "rest.offResponse": null,
   "rest.send": "REST_SEND",
   store: "STORE_READ",
   slots: "UI_SLOTS",
@@ -146,6 +149,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   "slots.offEvent": null,
   gui: "UI_SLOTS",
   net: "REST_INTERCEPT",
+  "net.offEndpointDropped": null,
   styles: "STYLESHEETS",
   storage: "STORAGE_KV",
   secrets: "STORAGE_SECRETS",
@@ -221,6 +225,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     gatewayHandlers: [],
     restReqHandlers: [],
     restRespHandlers: [],
+    endpointDroppedHandlers: [],
     commands: new Map(),
     keybinds: [],
     replyMoves: [],
@@ -259,10 +264,20 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.restReqHandlers.push({ id, fn: handler });
         return id;
       },
+      offRequest(id) {
+        const before = state.restReqHandlers.length;
+        state.restReqHandlers = state.restReqHandlers.filter((h) => h.id !== id);
+        return state.restReqHandlers.length !== before;
+      },
       onResponse(handler) {
         const id = nextSubId++;
         state.restRespHandlers.push({ id, fn: handler });
         return id;
+      },
+      offResponse(id) {
+        const before = state.restRespHandlers.length;
+        state.restRespHandlers = state.restRespHandlers.filter((h) => h.id !== id);
+        return state.restRespHandlers.length !== before;
       },
       send(method, path, headersJson, body) {
         const req: RestRequest = {
@@ -498,6 +513,16 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       removeEndpointRule(ruleId) {
         state.endpointRules.delete(ruleId);
       },
+      onEndpointDropped(handler) {
+        const id = nextSubId++;
+        state.endpointDroppedHandlers.push({ id, fn: handler });
+        return id;
+      },
+      offEndpointDropped(id) {
+        const before = state.endpointDroppedHandlers.length;
+        state.endpointDroppedHandlers = state.endpointDroppedHandlers.filter((h) => h.id !== id);
+        return state.endpointDroppedHandlers.length !== before;
+      },
     },
     settings: {
       registerSchema(defsJson) {
@@ -644,6 +669,12 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         }
       }
       return current;
+    },
+    emitEndpointDropped(req: RestRequest): void {
+      const payload = JSON.stringify(req);
+      for (const h of state.endpointDroppedHandlers) {
+        h.fn(payload);
+      }
     },
     runCommand(name: string, args: Record<string, any> = {}, channelId: string | null = "200", guildId: string | null = "300"): CommandResult {
       const entry = state.commands.get(name);

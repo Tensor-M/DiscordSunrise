@@ -145,6 +145,10 @@ impl SunriseRuntime {
         self.js_host.dispatch_rest_request(req)
     }
 
+    pub fn dispatch_endpoint_dropped(&self, req: &RestRequest) -> Result<(), RuntimeError> {
+        self.js_host.dispatch_endpoint_dropped(req)
+    }
+
     pub fn dispatch_rest_response(
         &self,
         req: &RestRequest,

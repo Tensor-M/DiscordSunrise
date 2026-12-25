@@ -207,6 +207,7 @@ struct PluginHostState {
     gateway_listeners: Mutex<Vec<(u32, String)>>,
     rest_req_listeners: Mutex<Vec<u32>>,
     rest_resp_listeners: Mutex<Vec<u32>>,
+    endpoint_dropped_listeners: Mutex<Vec<u32>>,
     registered_styles: Mutex<Vec<String>>,
     next_listener_id: AtomicU32,
     timers: timers::PluginTimers,
@@ -243,6 +244,7 @@ impl PluginHostState {
             gateway_listeners: Mutex::new(Vec::new()),
             rest_req_listeners: Mutex::new(Vec::new()),
             rest_resp_listeners: Mutex::new(Vec::new()),
+            endpoint_dropped_listeners: Mutex::new(Vec::new()),
             registered_styles: Mutex::new(Vec::new()),
             next_listener_id: AtomicU32::new(1),
             timers,
@@ -274,6 +276,27 @@ impl PluginHostState {
         let mut list = self.gateway_listeners.lock();
         let before = list.len();
         list.retain(|(existing, _)| *existing != id);
+        list.len() != before
+    }
+
+    fn remove_rest_req_listener(&self, id: u32) -> bool {
+        let mut list = self.rest_req_listeners.lock();
+        let before = list.len();
+        list.retain(|existing| *existing != id);
+        list.len() != before
+    }
+
+    fn remove_rest_resp_listener(&self, id: u32) -> bool {
+        let mut list = self.rest_resp_listeners.lock();
+        let before = list.len();
+        list.retain(|existing| *existing != id);
+        list.len() != before
+    }
+
+    fn remove_endpoint_dropped_listener(&self, id: u32) -> bool {
+        let mut list = self.endpoint_dropped_listeners.lock();
+        let before = list.len();
+        list.retain(|existing| *existing != id);
         list.len() != before
     }
 
@@ -1148,6 +1171,74 @@ impl JsHost {
         Ok(Some(current))
     }
 
+    pub fn dispatch_endpoint_dropped(&self, req: &RestRequest) -> Result<(), RuntimeError> {
+        if sunrise_abi::is_sensitive_rest_path(&req.path) {
+            return Ok(());
+        }
+        let mut targets: Vec<(String, JsPluginRef, Vec<u32>)> = {
+            let plugins = self.plugins.lock();
+            plugins
+                .iter()
+                .filter(|(_, p)| p.broker.has(PluginPermission::REST_INTERCEPT))
+                .filter_map(|(id, p)| {
+                    let listeners = p.host_state.endpoint_dropped_listeners.lock().clone();
+                    if listeners.is_empty() {
+                        return None;
+                    }
+                    Some((id.clone(), p.as_ref_handle(), listeners))
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Ok(());
+        }
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let scrubbed = req.clone().scrubbed();
+        let mut cached_req_json: Option<String> = None;
+        for (plugin_id, handle, listeners) in targets {
+            for id in listeners {
+                let id_str = id.to_string();
+                let req_json = match cached_req_json.as_deref() {
+                    Some(json) => json,
+                    None => cached_req_json.insert(serialize_dispatch_payload(&scrubbed)?),
+                };
+                if let Err(err) = handle.call_dispatcher("endpoint_dropped", &id_str, Some(req_json)) {
+                    let msg = err.to_string();
+                    self.bridge.log_plugin(&plugin_id, "error", &msg);
+                    if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                        p.last_error = Some(msg);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rest_request_listener_count(&self) -> usize {
+        self.plugins
+            .lock()
+            .values()
+            .map(|p| p.host_state.rest_req_listeners.lock().len())
+            .sum()
+    }
+
+    pub fn rest_response_listener_count(&self) -> usize {
+        self.plugins
+            .lock()
+            .values()
+            .map(|p| p.host_state.rest_resp_listeners.lock().len())
+            .sum()
+    }
+
+    pub fn endpoint_dropped_listener_count(&self) -> usize {
+        self.plugins
+            .lock()
+            .values()
+            .map(|p| p.host_state.endpoint_dropped_listeners.lock().len())
+            .sum()
+    }
+
     pub fn dispatch_rest_response(
         &self,
         req: &RestRequest,
@@ -1600,6 +1691,7 @@ fn install_bootstrap_js<'js>(
 globalThis.__sunrise_gw_listeners = Object.create(null);
 globalThis.__sunrise_rest_req_listeners = Object.create(null);
 globalThis.__sunrise_rest_resp_listeners = Object.create(null);
+globalThis.__sunrise_endpoint_dropped_listeners = Object.create(null);
 globalThis.__sunrise_ui_handlers = Object.create(null);
 globalThis.__sunrise_cmd_handlers = Object.create(null);
 globalThis.__sunrise_cleanup = null;
@@ -1725,6 +1817,12 @@ globalThis.__sunrise_dispatch = function(tag, a, b) {
         if (!pp || typeof pp.onRestResponse !== "function") return null;
         var rp2 = pp.onRestResponse(JSON.parse(a), JSON.parse(b));
         return rp2 === undefined ? null : (typeof rp2 === "string" ? rp2 : JSON.stringify(rp2));
+    }
+    if (tag === "endpoint_dropped") {
+        var fnd = globalThis.__sunrise_endpoint_dropped_listeners[a];
+        if (!fnd) return null;
+        fnd(b);
+        return null;
     }
     if (tag === "ui_event") {
         var uh = globalThis.__sunrise_ui_handlers[a];
@@ -1874,6 +1972,19 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     }
     {
         let st = state.clone();
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> rquickjs::Result<bool> {
+            let removed = st.remove_rest_req_listener(id);
+            if let Ok(map) = ctx.globals().get::<_, Object>("__sunrise_rest_req_listeners") {
+                let _ = map.remove(id.to_string());
+            }
+            Ok(removed)
+        })
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        rest.set("offRequest", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, cb: Function<'js>| -> rquickjs::Result<u32> {
@@ -1889,6 +2000,19 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
         )
         .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
         rest.set("onResponse", f)
+            .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+    }
+    {
+        let st = state.clone();
+        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> rquickjs::Result<bool> {
+            let removed = st.remove_rest_resp_listener(id);
+            if let Ok(map) = ctx.globals().get::<_, Object>("__sunrise_rest_resp_listeners") {
+                let _ = map.remove(id.to_string());
+            }
+            Ok(removed)
+        })
+        .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
+        rest.set("offResponse", f)
             .map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     }
     {
@@ -3569,7 +3693,7 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     )
     .map_err(make_err)?;
 
-    let st = state;
+    let st = state.clone();
     net.set(
         "clearEndpointRules",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
@@ -3584,6 +3708,40 @@ fn build_net_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
                     .clear_plugin_endpoint_rules(&st.plugin_id)
                     .map_err(|e| throw_js(&ctx, e.into()))
             }
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    net.set(
+        "onEndpointDropped",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, cb: Function<'js>| -> rquickjs::Result<u32> {
+                st.broker
+                    .require(PluginPermission::REST_INTERCEPT, "net.onEndpointDropped")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let id = st.alloc_listener_id();
+                st.endpoint_dropped_listeners.lock().push(id);
+                let map: Object = ctx.globals().get("__sunrise_endpoint_dropped_listeners")?;
+                map.set(id.to_string(), cb)?;
+                Ok(id)
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state;
+    net.set(
+        "offEndpointDropped",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> rquickjs::Result<bool> {
+            let removed = st.remove_endpoint_dropped_listener(id);
+            if let Ok(map) = ctx.globals().get::<_, Object>("__sunrise_endpoint_dropped_listeners") {
+                let _ = map.remove(id.to_string());
+            }
+            Ok(removed)
         })
         .map_err(make_err)?,
     )
@@ -4072,5 +4230,152 @@ mod dispatch_tests {
         drop(old_state);
         assert!(context.upgrade().is_none(), "the context is still there");
         assert!(state.upgrade().is_none(), "the state is still there");
+    }
+
+    #[test]
+    fn rest_off_request_and_off_response_restore_empty_listener_fast_path() {
+        let host = make_host();
+        let perms = PluginPermission::REST_INTERCEPT | PluginPermission::UI_SLOTS;
+        let manifest = make_manifest("rest-off", perms);
+        let broker = PermissionBroker::from_manifest(&manifest);
+        let source = r#"
+            globalThis.__sunrise_register({
+                start(ctx) {
+                    const reqId = ctx.rest.onRequest(() => null);
+                    const respId = ctx.rest.onResponse(() => null);
+                    ctx.slots.onEvent(1, () => {
+                        const r1 = ctx.rest.offRequest(reqId);
+                        const r2 = ctx.rest.offRequest(reqId);
+                        const p1 = ctx.rest.offResponse(respId);
+                        const p2 = ctx.rest.offResponse(respId);
+                        if (!r1 || r2 !== false || !p1 || p2 !== false) {
+                            throw new Error(`unexpected off results: ${r1},${r2},${p1},${p2}`);
+                        }
+                        if (String(reqId) in globalThis.__sunrise_rest_req_listeners) {
+                            throw new Error("req listener still present in global map");
+                        }
+                        if (String(respId) in globalThis.__sunrise_rest_resp_listeners) {
+                            throw new Error("resp listener still present in global map");
+                        }
+                    });
+                },
+            });
+        "#;
+        host.load_plugin(manifest, broker, source, "index.js").expect("load");
+        assert_eq!(host.rest_request_listener_count(), 1);
+        assert_eq!(host.rest_response_listener_count(), 1);
+
+        let req = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/1/messages".to_owned(),
+            headers: BTreeMap::new(),
+            body: Some(r#"{"content":"hi"}"#.to_owned()),
+        };
+        let resp = RestResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"ok":true}"#.to_owned(),
+        };
+
+        // Active listeners invoke QuickJS.
+        dispatch_metrics::reset();
+        assert!(host.dispatch_rest_request(&req).expect("req").is_some());
+        assert_eq!(dispatch_metrics::snapshot(), (1, 1, 0));
+
+        dispatch_metrics::reset();
+        let _ = host.dispatch_rest_response(&req, &resp).expect("resp");
+        assert_eq!(dispatch_metrics::snapshot(), (1, 2, 0));
+
+        // Disposing removes IDs from Rust host and QuickJS globals, restoring fast path.
+        host.dispatch_ui_event("rest-off", 1, &UiEvent::Click).expect("dispose");
+        assert_eq!(host.rest_request_listener_count(), 0);
+        assert_eq!(host.rest_response_listener_count(), 0);
+
+        dispatch_metrics::reset();
+        assert!(host.dispatch_rest_request(&req).expect("req after off").is_some());
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+
+        dispatch_metrics::reset();
+        let _ = host.dispatch_rest_response(&req, &resp).expect("resp after off");
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+    }
+
+    #[test]
+    fn net_on_endpoint_dropped_dispatches_and_enforces_permission() {
+        let host = make_host();
+
+        // Without REST_INTERCEPT permission, net.onEndpointDropped throws.
+        let m_no_perm = make_manifest("no-perm-drop", PluginPermission::empty());
+        let b_no_perm = PermissionBroker::from_manifest(&m_no_perm);
+        let no_perm_src = r#"
+            globalThis.__sunrise_register({
+                start(ctx) {
+                    ctx.net.onEndpointDropped(() => {});
+                },
+            });
+        "#;
+        assert!(host.load_plugin(m_no_perm, b_no_perm, no_perm_src, "index.js").is_err());
+
+        // With REST_INTERCEPT, listener receives non-sensitive dropped requests and unregisters cleanly.
+        let perms = PluginPermission::REST_INTERCEPT | PluginPermission::UI_SLOTS | PluginPermission::COMMANDS;
+        let m_ok = make_manifest("drop-watcher", perms);
+        let b_ok = PermissionBroker::from_manifest(&m_ok);
+        let ok_src = r#"
+            let seen = [];
+            globalThis.__sunrise_register({
+                start(ctx) {
+                    const id = ctx.net.onEndpointDropped((reqJson) => {
+                        const req = JSON.parse(reqJson);
+                        seen.push(req.method + ":" + req.path);
+                    });
+                    ctx.commands.register(
+                        JSON.stringify({ plugin_id: "", name: "seen", description: "seen", options: [] }),
+                        () => JSON.stringify({ ok: true, reply_text: seen.join(","), send_content: null }),
+                    );
+                    ctx.slots.onEvent(1, () => {
+                        const first = ctx.net.offEndpointDropped(id);
+                        const second = ctx.net.offEndpointDropped(id);
+                        if (!first || second !== false) {
+                            throw new Error(`unexpected offEndpointDropped: ${first},${second}`);
+                        }
+                    });
+                },
+            });
+        "#;
+        host.load_plugin(m_ok, b_ok, ok_src, "index.js").expect("load drop-watcher");
+        assert_eq!(host.rest_request_listener_count(), 0);
+        assert_eq!(host.endpoint_dropped_listener_count(), 1);
+
+        // Sensitive path is skipped.
+        let sensitive = RestRequest {
+            method: HttpMethod::Post,
+            path: "/api/v9/auth/login".to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        dispatch_metrics::reset();
+        host.dispatch_endpoint_dropped(&sensitive).expect("sensitive dropped");
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
+
+        // Non-sensitive dropped typing request is delivered without touching rest_req_listeners.
+        let typing = RestRequest {
+            method: HttpMethod::Post,
+            path: "/channels/4001/typing".to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        };
+        dispatch_metrics::reset();
+        host.dispatch_endpoint_dropped(&typing).expect("typing dropped");
+        assert_eq!(dispatch_metrics::snapshot(), (1, 1, 0));
+
+        let res = host.commands.parse_and_dispatch("/seen", None, None).expect("cmd").expect("known");
+        assert_eq!(res.reply_text.as_deref(), Some("Post:/channels/4001/typing"));
+
+        // Dispose listener and confirm fast path (0 JS calls, 0 serializations).
+        host.dispatch_ui_event("drop-watcher", 1, &UiEvent::Click).expect("dispose");
+        assert_eq!(host.endpoint_dropped_listener_count(), 0);
+        dispatch_metrics::reset();
+        host.dispatch_endpoint_dropped(&typing).expect("dropped after off");
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0, 0));
     }
 }

@@ -47,6 +47,7 @@ let keyboardIconPath = "";
 let keyboardSlashIconPath = "";
 let buttonMounted = false;
 let isRunning = false;
+let offDropped: (() => void) | null = null;
 
 function tooltipFor(enabled: boolean): string {
   return enabled ? "SilentTyping: ON (typing hidden)" : "SilentTyping: OFF (typing visible)";
@@ -65,6 +66,23 @@ function syncEndpointAndButton(client: SunriseClient): void {
     pathPattern: TYPING_PATH_PATTERN,
     action: enabled ? "drop" : "pass",
   });
+
+  if (enabled) {
+    if (!offDropped) {
+      offDropped = client.net.onEndpointDropped((req) => {
+        if (!settings.store.enabled) return;
+        if (isTypingRequest(req.method, req.path)) {
+          blockedCount += 1;
+          if (settings.store.showNoticeOnBlock) {
+            client.notices.info("SilentTyping hid that you are typing", 2000);
+          }
+        }
+      });
+    }
+  } else if (offDropped) {
+    offDropped();
+    offDropped = null;
+  }
 
   if (settings.store.showChatbarButton) {
     if (!buttonMounted) {
@@ -123,21 +141,10 @@ export default definePlugin({
     isRunning = true;
     blockedCount = 0;
     buttonMounted = false;
+    offDropped = null;
     keyboardIconPath = ctx.gui.registerSvgIcon("keyboard", KEYBOARD_SVG);
     keyboardSlashIconPath = ctx.gui.registerSvgIcon("keyboard-slash", KEYBOARD_SLASH_SVG);
     syncEndpointAndButton(ctx);
-
-    const offRest = ctx.rest.onRequest((req) => {
-      if (!settings.store.enabled) return null;
-      if (isTypingRequest(req.method, req.path)) {
-        blockedCount += 1;
-        if (settings.store.showNoticeOnBlock) {
-          ctx.notices.info("SilentTyping hid that you are typing", 2000);
-        }
-        return false;
-      }
-      return null;
-    });
 
     const offCmd = ctx.commands.register(
       {
@@ -179,7 +186,8 @@ export default definePlugin({
 
     return () => {
       isRunning = false;
-      offRest();
+      offDropped?.();
+      offDropped = null;
       offCmd();
       ctx.gui.unmountChatbarButton(CHATBAR_BTN_ID);
       buttonMounted = false;

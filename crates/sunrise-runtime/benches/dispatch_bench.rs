@@ -280,4 +280,80 @@ fn main() {
                 .unwrap(),
         );
     });
+
+    // Empty-listener fast-path baseline (0 plugins)
+    let (empty_rpc, _) = IpcRpcClient::mock();
+    let empty_rt = SunriseRuntime::new(
+        RuntimeConfig::default(),
+        Arc::new(BenchBridge),
+        Arc::new(empty_rpc),
+        None,
+    )
+    .expect("empty runtime");
+    bench("dispatch_rest_request (0 plugins, fast-path baseline)", 1_000, || {
+        black_box(empty_rt.dispatch_rest_request(black_box(&rest_req)).unwrap());
+    });
+
+    // SilentTyping loaded (real plugins/dist/silent-typing.js bundle)
+    let dist_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/dist/silent-typing.js");
+    if let Ok(st_src) = std::fs::read_to_string(&dist_path) {
+        let (st_rpc, _) = IpcRpcClient::mock();
+        let st_rt = SunriseRuntime::new(
+            RuntimeConfig::default(),
+            Arc::new(BenchBridge),
+            Arc::new(st_rpc),
+            None,
+        )
+        .expect("silent-typing runtime");
+        let st_perms = PluginPermission::REST_INTERCEPT
+            | PluginPermission::UI_SLOTS
+            | PluginPermission::STORAGE_KV
+            | PluginPermission::COMMANDS;
+        st_rt
+            .load_js_plugin(
+                manifest("silent-typing", st_perms, vec![]),
+                &st_src,
+                "silent-typing.js",
+            )
+            .expect("load silent-typing");
+        bench("dispatch_rest_request (SilentTyping loaded, 1000 non-typing)", 1_000, || {
+            black_box(st_rt.dispatch_rest_request(black_box(&rest_req)).unwrap());
+        });
+    }
+
+    // Plugin that registers and immediately disposes an SDK rest.onRequest listener
+    let (disposed_rpc, _) = IpcRpcClient::mock();
+    let disposed_rt = SunriseRuntime::new(
+        RuntimeConfig::default(),
+        Arc::new(BenchBridge),
+        Arc::new(disposed_rpc),
+        None,
+    )
+    .expect("disposed runtime");
+    let disposed_src = r#"
+        import { definePlugin } from "@sunrise/sdk";
+        export default definePlugin({
+            id: "disposed-rest",
+            name: "DisposedRest",
+            version: "1.0.0",
+            description: "Registers and disposes rest.onRequest",
+            authors: ["Bench"],
+            permissions: ["REST_INTERCEPT"],
+            start(ctx) {
+                const off = ctx.rest.onRequest(() => null);
+                off();
+            },
+        });
+    "#;
+    disposed_rt
+        .load_js_plugin(
+            manifest("disposed-rest", PluginPermission::REST_INTERCEPT, vec![]),
+            disposed_src,
+            "disposed-rest.js",
+        )
+        .expect("load disposed-rest");
+    bench("dispatch_rest_request (disposed SDK rest.onRequest, 1000 reqs)", 1_000, || {
+        black_box(disposed_rt.dispatch_rest_request(black_box(&rest_req)).unwrap());
+    });
 }

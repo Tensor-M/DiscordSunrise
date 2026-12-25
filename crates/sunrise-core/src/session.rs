@@ -2033,8 +2033,8 @@ impl SunriseCoreSession {
             UiJob::OverlayEvents => self.drain_and_dispatch_ui_events(),
             UiJob::DroppedRequest(request) => {
                 // It is gone already, whatever the plugins answer.
-                if let Err(err) = self.runtime.dispatch_rest_request(request) {
-                    tracing::warn!(error = %err, path = %request.path, "rest request hook failed");
+                if let Err(err) = self.runtime.dispatch_endpoint_dropped(request) {
+                    tracing::warn!(error = %err, path = %request.path, "endpoint dropped hook failed");
                 }
             }
             UiJob::LoadedMessages => self.dispatch_loaded_messages(),

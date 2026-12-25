@@ -2429,6 +2429,9 @@ fn quickjs_loads_real_dist_plugin_bundles() {
             .unwrap_or_else(|e| panic!("failed to load {id}.js: {e}"));
     }
 
+    assert_eq!(runtime.js_host().rest_request_listener_count(), 0);
+    assert_eq!(runtime.js_host().endpoint_dropped_listener_count(), 1);
+
     let typing_req = RestRequest {
         method: HttpMethod::Post,
         path: "/channels/123456/typing".to_owned(),
@@ -2438,8 +2441,20 @@ fn quickjs_loads_real_dist_plugin_bundles() {
     assert!(
         runtime
             .dispatch_rest_request(&typing_req)
-            .expect("silent typing dispatch")
-            .is_none()
+            .expect("non-intercepted rest dispatch")
+            .is_some()
+    );
+    runtime
+        .dispatch_endpoint_dropped(&typing_req)
+        .expect("silent typing dropped dispatch");
+    let status = runtime
+        .commands()
+        .parse_and_dispatch("/silenttyping status", None, None)
+        .expect("silenttyping status")
+        .expect("known command");
+    assert_eq!(
+        status.reply_text.as_deref(),
+        Some("SilentTyping is enabled (1 blocked).")
     );
 
     let msg_evt = GatewayEvent {
@@ -3972,6 +3987,9 @@ fn externalized_sdk_plugin_loads_reloads_and_coexists_with_legacy_bundle() {
     assert_eq!(bridge.endpoint_rules.lock().len(), 1);
     assert_eq!(bridge.endpoint_rules.lock()[0].action, EndpointRuleAction::Drop);
 
+    assert_eq!(runtime.js_host().rest_request_listener_count(), 0);
+    assert_eq!(runtime.js_host().endpoint_dropped_listener_count(), 1);
+
     let typing_req = RestRequest {
         method: HttpMethod::Post,
         path: "/channels/123456/typing".to_owned(),
@@ -3982,7 +4000,46 @@ fn externalized_sdk_plugin_loads_reloads_and_coexists_with_legacy_bundle() {
         runtime
             .dispatch_rest_request(&typing_req)
             .expect("rest dispatch before reload")
-            .is_none()
+            .is_some()
+    );
+    runtime
+        .dispatch_endpoint_dropped(&typing_req)
+        .expect("dropped dispatch before reload");
+    let status_before = runtime
+        .commands()
+        .parse_and_dispatch("/silenttyping status", None, None)
+        .expect("status before reload")
+        .expect("known command");
+    assert_eq!(
+        status_before.reply_text.as_deref(),
+        Some("SilentTyping is enabled (1 blocked).")
+    );
+
+    // Toggling enabled off removes the dropped-request listener while keeping rest_req_listeners empty.
+    runtime
+        .notify_setting_change("silent-typing", "enabled", "false")
+        .expect("disable silent-typing");
+    assert_eq!(runtime.js_host().rest_request_listener_count(), 0);
+    assert_eq!(runtime.js_host().endpoint_dropped_listener_count(), 0);
+
+    // Re-enabling and turning on showNoticeOnBlock restores the dropped listener and fires notices.
+    runtime
+        .notify_setting_change("silent-typing", "enabled", "true")
+        .expect("re-enable silent-typing");
+    runtime
+        .notify_setting_change("silent-typing", "showNoticeOnBlock", "true")
+        .expect("enable showNoticeOnBlock");
+    assert_eq!(runtime.js_host().rest_request_listener_count(), 0);
+    assert_eq!(runtime.js_host().endpoint_dropped_listener_count(), 1);
+    runtime
+        .dispatch_endpoint_dropped(&typing_req)
+        .expect("dropped dispatch with notice");
+    assert!(
+        bridge
+            .notices
+            .lock()
+            .iter()
+            .any(|n| n.message == "SilentTyping hid that you are typing")
     );
 
     // Reload the externalized plugin and verify hooks and host calls still succeed.
@@ -3993,11 +4050,25 @@ fn externalized_sdk_plugin_loads_reloads_and_coexists_with_legacy_bundle() {
     assert_eq!(bridge.svg_assets.lock().len(), 2);
     assert_eq!(bridge.chatbar_buttons.lock().len(), 1);
     assert_eq!(bridge.endpoint_rules.lock().len(), 1);
+    assert_eq!(runtime.js_host().rest_request_listener_count(), 0);
+    assert_eq!(runtime.js_host().endpoint_dropped_listener_count(), 1);
     assert!(
         runtime
             .dispatch_rest_request(&typing_req)
             .expect("rest dispatch after reload")
-            .is_none()
+            .is_some()
+    );
+    runtime
+        .dispatch_endpoint_dropped(&typing_req)
+        .expect("dropped dispatch after reload");
+    let status_after = runtime
+        .commands()
+        .parse_and_dispatch("/silenttyping status", None, None)
+        .expect("status after reload")
+        .expect("known command");
+    assert_eq!(
+        status_after.reply_text.as_deref(),
+        Some("SilentTyping is enabled (1 blocked).")
     );
 
     // Coexist with a legacy self-contained plugin that does not import @sunrise/sdk.

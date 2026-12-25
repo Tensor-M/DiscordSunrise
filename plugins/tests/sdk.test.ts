@@ -631,4 +631,89 @@ describe("@sunrise/sdk", () => {
     offB();
     hostB.cleanup();
   });
+
+  test("rest.onRequest, rest.onResponse, and net.onEndpointDropped unregister on host once on disposal", () => {
+    const host = createMockHost("rest-off-tester");
+    let offReqCalls = 0;
+    let offRespCalls = 0;
+    let offDropCalls = 0;
+    const origOffReq = host.raw.rest.offRequest!;
+    const origOffResp = host.raw.rest.offResponse!;
+    const origOffDrop = host.raw.net!.offEndpointDropped!;
+    host.raw.rest.offRequest = (id) => {
+      offReqCalls += 1;
+      return origOffReq(id);
+    };
+    host.raw.rest.offResponse = (id) => {
+      offRespCalls += 1;
+      return origOffResp(id);
+    };
+    host.raw.net!.offEndpointDropped = (id) => {
+      offDropCalls += 1;
+      return origOffDrop(id);
+    };
+
+    const seenDropped: string[] = [];
+    const plugin = definePlugin({
+      id: "rest-off-tester",
+      name: "RestOffTester",
+      version: "1.0.0",
+      description: "Tests host unregistration",
+      authors: ["Test"],
+      permissions: ["REST_INTERCEPT"],
+      start(ctx) {
+        const offReq = ctx.rest.onRequest(() => null);
+        const offResp = ctx.rest.onResponse(() => null);
+        const offDrop = ctx.net.onEndpointDropped((req) => {
+          seenDropped.push(`${req.method}:${req.path}`);
+        });
+
+        expect(host.state.restReqHandlers.length).toBe(1);
+        expect(host.state.restRespHandlers.length).toBe(1);
+        expect(host.state.endpointDroppedHandlers.length).toBe(1);
+
+        host.emitEndpointDropped({ method: "POST", path: "/channels/99/typing", headers: {}, body: null });
+        expect(seenDropped).toEqual(["POST:/channels/99/typing"]);
+
+        // Calling each disposer twice must invoke host off* exactly once.
+        offReq();
+        offReq();
+        offResp();
+        offResp();
+        offDrop();
+        offDrop();
+
+        expect(host.state.restReqHandlers.length).toBe(0);
+        expect(host.state.restRespHandlers.length).toBe(0);
+        expect(host.state.endpointDroppedHandlers.length).toBe(0);
+        expect(offReqCalls).toBe(1);
+        expect(offRespCalls).toBe(1);
+        expect(offDropCalls).toBe(1);
+
+        // Further dropped events do not reach disposed callback.
+        host.emitEndpointDropped({ method: "POST", path: "/channels/100/typing", headers: {}, body: null });
+        expect(seenDropped).toEqual(["POST:/channels/99/typing"]);
+      },
+    });
+    plugin.start();
+    plugin.stop();
+    host.cleanup();
+
+    // Verify net.onEndpointDropped enforces REST_INTERCEPT permission.
+    const noPermHost = createMockHost("no-perm", []);
+    const noPermPlugin = definePlugin({
+      id: "no-perm",
+      name: "NoPerm",
+      version: "1.0.0",
+      description: "Missing REST_INTERCEPT",
+      authors: ["Test"],
+      permissions: [],
+      start(ctx) {
+        expect(() => ctx.net.onEndpointDropped(() => {})).toThrow(/REST_INTERCEPT/);
+      },
+    });
+    noPermPlugin.start();
+    noPermPlugin.stop();
+    noPermHost.cleanup();
+  });
 });

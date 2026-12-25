@@ -27,22 +27,41 @@ describe("Tier 1 built-in plugins", () => {
       action: "drop",
     });
 
-    const typingReq = host.emitRestRequest({ method: "POST", path: "/api/v10/channels/12345/typing", headers: {}, body: null });
+    expect(host.state.restReqHandlers.length).toBe(0);
+    expect(host.state.endpointDroppedHandlers.length).toBe(1);
+
+    // Non-typing REST requests pass through untouched with no JS REST listener registered.
     const msgReq = host.emitRestRequest({ method: "POST", path: "/api/v10/channels/12345/messages", headers: {}, body: "{}" });
-    expect(typingReq).toBe(false);
     expect(msgReq).not.toBe(false);
+
+    // Native endpoint drops notify SilentTyping via net.onEndpointDropped.
+    host.emitEndpointDropped({ method: "POST", path: "/api/v10/channels/12345/typing", headers: {}, body: null });
+    host.emitEndpointDropped({ method: "POST", path: "/api/v10/channels/12345/messages", headers: {}, body: "{}" });
     expect(getBlockedTypingCount()).toBe(1);
     expect(host.runCommand("silenttyping").reply_text).toContain("1 blocked");
+    expect(host.state.notices.length).toBe(0);
+
+    // Enabling showNoticeOnBlock triggers toast on dropped typing requests.
+    silentTyping.onSettingChange?.("showNoticeOnBlock", true);
+    host.emitEndpointDropped({ method: "POST", path: "/api/v10/channels/12345/typing", headers: {}, body: null });
+    expect(getBlockedTypingCount()).toBe(2);
+    expect(host.state.notices.some((n) => n.message === "SilentTyping hid that you are typing")).toBe(true);
+    silentTyping.onSettingChange?.("showNoticeOnBlock", false);
 
     host.fireUiEvent(mounted.handler_id, "Click");
     const afterOff = host.state.chatbarButtons.get("silent-typing-toggle");
     expect(afterOff.active).toBe(false);
     expect(host.state.endpointRules.get("silent-typing:drop-typing")?.action).toBe("pass");
-    expect(host.emitRestRequest({ method: "POST", path: "/api/v10/channels/12345/typing", headers: {}, body: null })).not.toBe(false);
+    expect(host.state.restReqHandlers.length).toBe(0);
+    expect(host.state.endpointDroppedHandlers.length).toBe(0);
+    host.emitEndpointDropped({ method: "POST", path: "/api/v10/channels/12345/typing", headers: {}, body: null });
+    expect(getBlockedTypingCount()).toBe(2);
 
     host.fireUiEvent(afterOff.handler_id, "Click");
     expect(host.state.chatbarButtons.get("silent-typing-toggle")?.active).toBe(true);
     expect(host.state.endpointRules.get("silent-typing:drop-typing")?.action).toBe("drop");
+    expect(host.state.restReqHandlers.length).toBe(0);
+    expect(host.state.endpointDroppedHandlers.length).toBe(1);
 
     silentTyping.onSettingChange?.("buttonAnchor", "right-of-emoji");
     expect(host.state.chatbarButtons.get("silent-typing-toggle")?.anchor).toBe("right-of-emoji");
@@ -52,6 +71,8 @@ describe("Tier 1 built-in plugins", () => {
     silentTyping.stop();
     expect(host.state.chatbarButtons.size).toBe(0);
     expect(host.state.endpointRules.size).toBe(0);
+    expect(host.state.restReqHandlers.length).toBe(0);
+    expect(host.state.endpointDroppedHandlers.length).toBe(0);
     host.cleanup();
   });
 

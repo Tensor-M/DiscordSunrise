@@ -643,7 +643,9 @@ export interface RawSunriseHost {
   };
   rest: {
     onRequest(handler: (reqJson: string) => string | boolean | null | undefined): number;
+    offRequest?(id: number): boolean;
     onResponse(handler: (reqJson: string, respJson: string) => string | null | undefined): number;
+    offResponse?(id: number): boolean;
     send(method: string, path: string, headersJson?: string, body?: string | null): string;
   };
   fetch(url: string, optionsJson?: string): Promise<string>;
@@ -711,6 +713,8 @@ export interface RawSunriseHost {
   net?: {
     setEndpointRule(ruleJson: string): void;
     removeEndpointRule(ruleId: string): void;
+    onEndpointDropped?(handler: (reqJson: string) => void): number;
+    offEndpointDropped?(id: number): boolean;
   };
   styles: {
     add(styleId: string, cssSource: string, layer?: StyleLayer): void;
