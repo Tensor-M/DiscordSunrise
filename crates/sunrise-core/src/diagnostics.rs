@@ -1,11 +1,14 @@
-//! The file from "Produce Diagnostics Log". People send it to others, so nothing personal may be
-//! in it: no names, no IDs, no messages and no logins.
+//! The files from "Diagnostics Report" and "Diagnostics Report With Log". People post the first one
+//! in public, so nothing personal may be in it: no names, no IDs, no folders, no messages and no
+//! logins. Redaction cannot promise that for the log, so that is only in the second one.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use regex::{NoExpand, Regex, RegexBuilder};
 use sunrise_abi::{ShadowStoreReader, SunriseCaps};
+use sunrise_data::MarketplaceClient;
 use sunrise_gpui::{decorate, live_overlay, narrow, node_tree, share_activity, wndproc, zoom};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -22,17 +25,17 @@ pub(crate) const SESSION_START: &str = "sunrise entrypoint bootstrap started";
 const MAX_LOG_LINES: usize = 500;
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) fn save(session: &SunriseCoreSession) -> std::io::Result<PathBuf> {
+pub(crate) fn save(session: &SunriseCoreSession, with_log: bool) -> std::io::Result<PathBuf> {
     let now = unsafe { GetLocalTime() };
-    let log = read_end(&session.data_dir().join("logs").join("sunrise.log"));
-    let text = Redaction::of_this_pc().apply(&report(session, &log));
+    let log = with_log.then(|| read_end(&session.data_dir().join("logs").join("sunrise.log")));
+    let text = Redaction::of_this_pc().apply(&report(session, log.as_deref()));
     let folder = if sunrise_abi::is_sandbox_isolated() {
         None
     } else {
         directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
     };
     let folder = folder.unwrap_or_else(|| session.data_dir().join("logs"));
-    let path = folder.join(file_name(now));
+    let path = folder.join(file_name(now, with_log));
     std::fs::write(&path, text)?;
     Ok(path)
 }
@@ -44,9 +47,10 @@ pub(crate) fn show_in_explorer(path: &Path) {
     };
 }
 
-fn file_name(now: SYSTEMTIME) -> String {
+fn file_name(now: SYSTEMTIME, with_log: bool) -> String {
+    let name = if with_log { "sunrise-diagnostics-with-log" } else { "sunrise-diagnostics" };
     format!(
-        "sunrise-diagnostics-{}-{:02}-{:02}-{:02}{:02}{:02}.txt",
+        "{name}-{}-{:02}-{:02}-{:02}{:02}{:02}.txt",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
     )
 }
@@ -57,7 +61,32 @@ fn read_end(path: &Path) -> String {
     String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
-fn report(session: &SunriseCoreSession, log: &str) -> String {
+struct PluginNames {
+    public: HashSet<String>,
+    local: Vec<String>,
+}
+
+impl PluginNames {
+    fn new(marketplace: &MarketplaceClient) -> Self {
+        let index = marketplace.registry_url().and_then(|_| marketplace.cached_index_arc());
+        let public = index.iter().flat_map(|index| &index.plugins).map(|plugin| plugin.id.clone());
+        Self { public: public.collect(), local: Vec::new() }
+    }
+
+    fn describe(&mut self, plugin_id: &str, details: &str) -> String {
+        if self.public.contains(plugin_id) {
+            return format!("{plugin_id} {details}");
+        }
+        let known = self.local.iter().position(|id| id == plugin_id);
+        let at = known.unwrap_or_else(|| {
+            self.local.push(plugin_id.to_owned());
+            self.local.len() - 1
+        });
+        format!("local plugin {}", at + 1)
+    }
+}
+
+fn report(session: &SunriseCoreSession, log: Option<&str>) -> String {
     let mut out = String::new();
     let mut section = |title: &str, lines: Vec<String>| {
         let _ = writeln!(out, "== {title}");
@@ -69,6 +98,7 @@ fn report(session: &SunriseCoreSession, log: &str) -> String {
     let gpui = session.bridge().gpui();
     let locators = gpui.locators.read().clone();
     let missing_caps = (SunriseCaps::all_verified() - locators.caps()).names();
+    let mut names = PluginNames::new(session.marketplace());
 
     section("Versions", vec![
         format!("Sunrise {VERSION}"),
@@ -103,15 +133,24 @@ fn report(session: &SunriseCoreSession, log: &str) -> String {
         format!("nodes: {nodes}, {ns_per_node} ns each"),
         "additions:".to_owned(),
     ];
-    drawing.extend(gpui.mutations.overview().into_iter().map(|line| format!("  {line}")));
+    let additions = gpui.mutations.overview();
+    drawing.extend(additions.iter().map(|(rule, counts)| {
+        let place = format!("{} in {}", rule.rule_id, rule.selector.canonical_text());
+        format!("  {}: {counts}", names.describe(&rule.plugin_id, &place))
+    }));
     drawing.push("room:".to_owned());
-    drawing.extend(narrow::overview().into_iter().map(|line| format!("  {line}")));
+    drawing.extend(narrow::overview().into_iter().filter_map(|(rule_id, room)| {
+        let (rule, _) = additions.iter().find(|(rule, _)| rule.rule_id == rule_id)?;
+        Some(format!("  {}: {room}", names.describe(&rule.plugin_id, &rule_id)))
+    }));
     drawing.push("rows:".to_owned());
     drawing.extend(decorate::global_decorations().overview().into_iter().map(
-        |(plugin, prefix, seen, drawn)| format!("  {plugin} {prefix}: {seen} seen, {drawn} drawn"),
+        |(plugin, prefix, seen, drawn)| {
+            format!("  {}: {seen} seen, {drawn} drawn", names.describe(&plugin, &prefix))
+        },
     ));
     drawing.extend(gpui.chatbar.list_buttons().into_iter().map(|button| {
-        format!("  chat bar: {} {:?}", button.id, button.anchor)
+        format!("  chat bar: {} {:?}", names.describe(&button.plugin_id, &button.id), button.anchor)
     }));
     section("Drawing", drawing);
 
@@ -131,16 +170,17 @@ fn report(session: &SunriseCoreSession, log: &str) -> String {
         .map(|plugin| {
             let id = &plugin.manifest.id;
             let is_running = running.contains(id);
-            format!("{id} {}: on {}, running {is_running}", plugin.manifest.version, plugin.enabled)
+            let name = names.describe(id, &plugin.manifest.version);
+            format!("{name}: on {}, running {is_running}", plugin.enabled)
         })
         .collect();
-    plugins.extend(
-        drawer.themes.iter().filter(|theme| theme.enabled).map(|theme| format!("theme {}", theme.id)),
-    );
+    plugins.push(format!("themes on: {}", drawer.themes.iter().filter(|theme| theme.enabled).count()));
     drop(drawer);
     section("Plugins", plugins);
 
-    section("Log", log_lines(log));
+    if let Some(log) = log {
+        section("Log (can contain private details, read it before you share this)", log_lines(log));
+    }
     out
 }
 
@@ -213,7 +253,101 @@ impl Redaction {
 
 #[cfg(test)]
 mod tests {
+    use sunrise_abi::{PluginManifest, PluginPermission};
+    use sunrise_gpui::chatbar::ChatbarButtonSpec;
+    use sunrise_gpui::dom_mutations::{ElementSelector, GuiMutationOp, GuiMutationRule};
+    use sunrise_gpui::drawer::{DrawerPluginEntry, DrawerThemeEntry};
+
     use super::*;
+    use crate::session::SunriseSessionConfig;
+
+    const LOG: &str = "2026-12-24T11:00:00Z  INFO sunrise entrypoint bootstrap started version=\"0.3.1\"\n\
+                       2026-12-24T11:00:01Z  INFO loaded js plugins dir=D:\\PrivateProject\\plugins";
+
+    fn session_with_plugins(dir: &Path, registry_url: Option<&str>) -> std::sync::Arc<SunriseCoreSession> {
+        let mut config = SunriseSessionConfig::headless(dir);
+        config.marketplace_dir =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../marketplace-all"));
+        config.registry_url = registry_url.map(str::to_owned);
+        let session = SunriseCoreSession::new(config).unwrap();
+        let gpui = session.bridge().gpui();
+        for (id, version) in [("quick-reply", "1.0.0"), ("private-project", "private-version")] {
+            gpui.drawer.lock().plugins.push(DrawerPluginEntry {
+                manifest: PluginManifest {
+                    id: id.to_owned(),
+                    name: id.to_owned(),
+                    version: version.to_owned(),
+                    description: String::new(),
+                    authors: Vec::new(),
+                    entry: String::new(),
+                    builtin: false,
+                    is_wasm: false,
+                    permissions: PluginPermission::empty(),
+                    subscribed_events: Vec::new(),
+                },
+                enabled: true,
+                settings_defs: Vec::new(),
+                settings_values: Default::default(),
+            });
+            gpui.mutations.register_rule(GuiMutationRule {
+                rule_id: format!("{id}:hide:0"),
+                plugin_id: id.to_owned(),
+                selector: ElementSelector::parse(&format!("#{id}-place")),
+                op: GuiMutationOp::Hide,
+                priority: 0,
+                enabled: true,
+            });
+            let button = format!("{id}-button");
+            gpui.chatbar.upsert_button(ChatbarButtonSpec::custom_svg(button, id, "", "", None, false, None));
+        }
+        gpui.drawer.lock().themes.push(DrawerThemeEntry {
+            id: "private-theme".to_owned(),
+            name: "private-theme".to_owned(),
+            author: None,
+            description: None,
+            enabled: true,
+            is_legacy: false,
+            diagnostics: Vec::new(),
+        });
+        session
+    }
+
+    #[test]
+    fn only_plugins_from_the_marketplace_are_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session_with_plugins(tmp.path(), Some(sunrise_data::CATALOG_URL));
+        let text = report(&session, None);
+        assert!(!text.to_lowercase().contains("private"), "{text}");
+        for line in [
+            "quick-reply 1.0.0: on true, running false",
+            "local plugin 1: on true, running false",
+            "  quick-reply quick-reply:hide:0 in #quick-reply-place: never asked for",
+            "  local plugin 1: never asked for",
+            "  chat bar: quick-reply quick-reply-button LeftOfGift",
+            "  chat bar: local plugin 1 LeftOfGift",
+            "themes on: 1",
+        ] {
+            assert!(text.lines().any(|shown| shown == line), "{line:?} is not in {text}");
+        }
+    }
+
+    #[test]
+    fn plugins_from_a_marketplace_on_this_pc_are_not_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = report(&session_with_plugins(tmp.path(), None), None);
+        assert!(!text.contains("quick-reply"), "{text}");
+        assert!(text.contains("\nlocal plugin 2: on true"), "{text}");
+    }
+
+    #[test]
+    fn the_log_is_only_in_the_file_when_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session_with_plugins(tmp.path(), None);
+        assert!(!report(&session, None).contains("== Log"));
+        let text = report(&session, Some(LOG));
+        assert!(text.contains("== Log (can contain private details"), "{text}");
+        assert!(text.contains(r"dir=D:\PrivateProject\plugins"), "{text}");
+    }
 
     #[test]
     fn nothing_personal_is_left() {

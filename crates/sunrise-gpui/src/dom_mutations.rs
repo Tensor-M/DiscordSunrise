@@ -429,25 +429,23 @@ impl GuiMutationEngine {
         self.rules.read().len()
     }
 
-    /// Every addition and how its drawing went, for the diagnostics log.
-    pub fn overview(&self) -> Vec<String> {
+    /// Every addition and how its drawing went, for the diagnostics report.
+    pub fn overview(&self) -> Vec<(Arc<GuiMutationRule>, String)> {
         let draws = self.draws.lock();
-        let mut lines: Vec<String> = self
-            .list_rules()
-            .iter()
+        let mut rules = self.list_rules();
+        rules.sort_by(|a, b| (&a.plugin_id, &a.rule_id).cmp(&(&b.plugin_id, &b.rule_id)));
+        rules
+            .into_iter()
             .map(|rule| {
-                let place = rule.selector.canonical_text();
                 let counts = match draws.get(&rule.rule_id) {
                     Some(Draws { drawn, hidden, failed }) => {
                         format!("drawn {drawn}, no room {hidden}, failed {failed}")
                     }
                     None => "never asked for".to_owned(),
                 };
-                format!("{} {} in {place}: {counts}", rule.plugin_id, rule.rule_id)
+                (rule, counts)
             })
-            .collect();
-        lines.sort();
-        lines
+            .collect()
     }
 
     fn count_draw(&self, host: u32, count: impl FnOnce(&mut Draws)) {

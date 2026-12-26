@@ -52,12 +52,13 @@ impl Room {
     }
 }
 
-/// What is known about the room for each rule, for the diagnostics log.
-pub fn overview() -> Vec<String> {
+/// What is known about the room for each rule, for the diagnostics report.
+pub fn overview() -> Vec<(String, String)> {
     let rooms = ROOMS.lock();
     let line = |room: &Room| {
         let Room { rule_id, needed, width, is_hidden, measured, .. } = room;
-        format!("{rule_id}: hidden {is_hidden}, width {width:?}, needs {needed}, measured {measured} times")
+        let known = format!("hidden {is_hidden}, width {width:?}, needs {needed}, measured {measured} times");
+        (rule_id.clone(), known)
     };
     rooms.iter().map(line).collect()
 }

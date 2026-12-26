@@ -5821,6 +5821,7 @@ fn native_settings_page_controls_take_the_pointer() {
         "sunrise-runtime-console",
         "sunrise-market-refresh",
         "sunrise-diagnostics",
+        "sunrise-diagnostics-with-log",
     ]);
 
     deactivate_sunrise_settings_page();

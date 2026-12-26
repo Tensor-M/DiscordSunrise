@@ -1009,9 +1009,15 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
         ))
         .child(setting_row(
             "sunrise-tool-diagnostics",
-            "Diagnostics Log",
-            Some("Saves a text file you can send when something does not work. Your messages, logins and names are not in it."),
-            button("sunrise-diagnostics", "Produce Diagnostics Log", "secondary", false),
+            "Diagnostics Report",
+            Some("Saves a text file you can post. Your messages, logins, names and folders are not in it."),
+            button("sunrise-diagnostics", "Save Report", "secondary", false),
+        ))
+        .child(setting_row(
+            "sunrise-tool-diagnostics-with-log",
+            "Diagnostics Report With Log",
+            Some("The log can contain folder names and other private details. Read the file before you share it."),
+            button("sunrise-diagnostics-with-log", "Save With Log", "secondary", false),
         ))
         .child(setting_row(
             "sunrise-tool-build",

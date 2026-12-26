@@ -1968,8 +1968,8 @@ impl SunriseCoreSession {
                 self.bridge.gpui().open_drawer_live();
                 return;
             }
-            NativeSettingsAction::ProduceDiagnostics => {
-                self.produce_diagnostics();
+            NativeSettingsAction::ProduceDiagnostics { with_log } => {
+                self.produce_diagnostics(*with_log);
                 return;
             }
             NativeSettingsAction::StartElementPicker => {
@@ -1980,19 +1980,24 @@ impl SunriseCoreSession {
         self.sync_native_settings_snapshot();
     }
 
-    fn produce_diagnostics(&self) {
-        let (level, message) = match crate::diagnostics::save(self) {
+    fn produce_diagnostics(&self, with_log: bool) {
+        let (level, message) = match crate::diagnostics::save(self, with_log) {
             Ok(path) => {
                 if !sunrise_abi::is_sandbox_isolated() {
                     crate::diagnostics::show_in_explorer(&path);
                 }
                 let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
                 let folder = folder.to_string_lossy();
-                (NoticeLevel::Info, format!("Saved the diagnostics log to {folder}"))
+                let message = if with_log {
+                    format!("Saved to {folder}. Read it before you share it")
+                } else {
+                    format!("Saved the diagnostics report to {folder}")
+                };
+                (NoticeLevel::Info, message)
             }
             Err(err) => {
-                tracing::warn!(error = %err, "could not save the diagnostics log");
-                (NoticeLevel::Error, "Could not save the diagnostics log".to_owned())
+                tracing::warn!(error = %err, "could not save the diagnostics report");
+                (NoticeLevel::Error, "Could not save the diagnostics report".to_owned())
             }
         };
         self.bridge.show_notice(NoticeRequest {
