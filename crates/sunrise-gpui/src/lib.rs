@@ -33,6 +33,7 @@ pub mod share_activity;
 pub mod settings_shell;
 pub mod slash_commands;
 pub mod slots;
+pub mod sidebar;
 mod smooth_scroll;
 pub mod splicer;
 pub mod theme_tokens;

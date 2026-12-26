@@ -24,7 +24,7 @@ use sunrise_abi::{
     RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_AVATAR_IN_PANEL, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
@@ -40,6 +40,10 @@ use sunrise_gpui::avatar_dots::{
     install_node_avatar_orig_ptr, install_panel_avatar_orig_ptr, install_person_picture,
     install_profile_avatar_orig_ptr, native_avatar_hook_target, node_avatar_hook_target,
     panel_avatar_hook_target, profile_avatar_hook_targets,
+};
+use sunrise_gpui::sidebar::{
+    install_profile_width_orig_ptr, install_sidebar_width_orig_ptr, profile_width_hook_target,
+    sidebar_width_hook_target,
 };
 use sunrise_gpui::chatbar::{
     composer_apps_hook_target, composer_gift_hook_target, install_composer_apps_orig_ptr,
@@ -478,6 +482,7 @@ pub struct ActiveHooksBundle {
     pub node_render_plain_detour: Option<InlineDetour>,
     pub profile_name_detours: [Option<InlineDetour>; 2],
     pub avatar_detours: Vec<InlineDetour>,
+    pub sidebar_detours: Vec<InlineDetour>,
     pub div_prepaint_detour: Option<InlineDetour>,
     pub stateful_div_paint_detour: Option<InlineDetour>,
     pub composer_gift_detour: Option<InlineDetour>,
@@ -526,6 +531,7 @@ impl Default for ActiveHooksBundle {
             node_render_plain_detour: None,
             profile_name_detours: [None, None],
             avatar_detours: Vec::new(),
+            sidebar_detours: Vec::new(),
             div_prepaint_detour: None,
             stateful_div_paint_detour: None,
             composer_gift_detour: None,
@@ -1525,6 +1531,8 @@ impl ActiveHooksBundle {
             }
             self.avatar_detours =
                 install_avatar_hooks(module_base, locators, quarantined, boot_state);
+            self.sidebar_detours =
+                install_sidebar_hooks(module_base, locators, quarantined, boot_state);
         }
 
         if caps.contains(SunriseCaps::VOICE_VOLUME)
@@ -1927,6 +1935,31 @@ fn install_menu_translate_hooks(
         )
     };
     hooks.into_iter().filter_map(install).collect()
+}
+
+fn install_sidebar_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    quarantined: &[String],
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: [(&str, *const c_void, u32, fn(*mut c_void)); 2] = [
+        // First, so the profile never gets the width of a sidebar that a plugin made smaller.
+        (RVA_PROFILE_WIDTH, profile_width_hook_target(), 126, install_profile_width_orig_ptr),
+        (RVA_SIDEBAR_WIDTH, sidebar_width_hook_target(), 127, install_sidebar_width_orig_ptr),
+    ];
+    let mut installed = Vec::new();
+    for (key, target, id, set_orig) in hooks {
+        let detour = locators.rva(key).filter(|_| !is_hook_quarantined(quarantined, key)).and_then(|rva| {
+            install_tracked_detour(module_base, rva, target as usize, id, key, boot_state, |tramp| {
+                set_orig(tramp as *mut c_void)
+            })
+        });
+        let Some(detour) = detour else { break };
+        installed.push(detour);
+    }
+    tracing::info!(hooks = installed.len(), "sidebar width");
+    installed
 }
 
 fn install_avatar_hooks(

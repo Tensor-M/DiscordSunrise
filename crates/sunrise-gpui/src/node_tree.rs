@@ -906,6 +906,19 @@ unsafe fn visit_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
         tracing::warn!("Discord's interface is not built as expected, plugins cannot draw on it");
         return None;
     };
+    if crate::sidebar::is_profile_wider() {
+        if let Some((start, len)) = unsafe { this.children() }.filter(|(_, len)| *len > 1) {
+            unsafe {
+                let children = std::slice::from_raw_parts_mut(start as *mut [u64; CHILD_SIZE / 8], len);
+                crate::sidebar::bring_profile_forward(children, |child| {
+                    let node = (child[0] as u32 == CHILD_NODE).then_some(child[1] as usize)?;
+                    let node = NodeRef::check(node.wrapping_add(COUNTS_SIZE) as *const u8, this.layout)?;
+                    let (start, len) = node.children()?;
+                    Some(std::slice::from_raw_parts(start as *const [u64; CHILD_SIZE / 8], len))
+                });
+            }
+        }
+    }
     if unsafe { this.has_no_name() } && !is_profile_name(this.at) {
         return None;
     }

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 33;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 34;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -195,6 +195,8 @@ pub const RVA_AVATAR_GPUI: &str = "avatar_gpui";
 pub const RVA_AVATAR_NATIVE: &str = "avatar_native";
 pub const RVA_AVATAR_AS_NODE: &str = "avatar_as_node";
 pub const RVA_AVATAR_IN_PANEL: &str = "avatar_in_panel";
+pub const RVA_SIDEBAR_WIDTH: &str = "sidebar_width";
+pub const RVA_PROFILE_WIDTH: &str = "profile_width";
 pub const RVA_PROFILE_AVATAR: &str = "profile_avatar";
 pub const RVA_PROFILE_AVATAR_OTHER: &str = "profile_avatar_other";
 pub const RVA_ACCOUNT_BY_ID: &str = "account_by_id";
@@ -452,6 +454,8 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_AVATAR_NATIVE,
     RVA_AVATAR_AS_NODE,
     RVA_AVATAR_IN_PANEL,
+    RVA_SIDEBAR_WIDTH,
+    RVA_PROFILE_WIDTH,
     RVA_PROFILE_AVATAR,
     RVA_PROFILE_AVATAR_OTHER,
     RVA_ACCOUNT_BY_ID,

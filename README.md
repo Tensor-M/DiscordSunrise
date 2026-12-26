@@ -16,7 +16,7 @@ Download [sunrise.exe](https://github.com/Tensor-M/DiscordSunrise/releases/lates
 
 ## Build
 
-You need [Rust](https://rustup.rs) with its MSVC toolchain and [Bun](https://bun.sh).
+You need [Rust](https://rustup.rs) 1.100 or newer with its MSVC toolchain and [Bun](https://bun.sh) 1.3.14.
 
 ```powershell
 bun run --cwd plugins build

@@ -1532,3 +1532,49 @@ fn cost() {
     time_layout("laying out one with three icons", &name);
     install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
 }
+
+#[test]
+fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
+    use sunrise_gpui::sidebar::{
+        install_profile_width_orig_ptr, open_dm_list_for_tests, sunrise_profile_width_detour,
+    };
+    const ELEMENT: u64 = 10;
+    static GIVEN: Mutex<f32> = Mutex::new(0.0);
+    unsafe extern "C" fn discords(_: usize, _: usize, _: *mut c_void, width: *const f32) -> usize {
+        *GIVEN.lock() = unsafe { *width };
+        0
+    }
+    let (_guard, discord) = discord();
+    let part = |name: &str| {
+        let element = Box::leak(Box::new([0u64; 0x168 / 8]));
+        unsafe { write_text(element.as_mut_ptr().add(6) as *mut u8, name) };
+        [ELEMENT, element.as_ptr() as u64, 0, 0]
+    };
+    let [list, handle, panel, page] = ["list", "handle", "panel", "page"].map(part);
+    let row = || {
+        let (row, around) = (new_node(), new_node());
+        unsafe {
+            mock_push_child(inner(around), &panel);
+            let around = [0, around as u64, 0, 0];
+            for child in [&list, &handle, &around, &page] {
+                mock_push_child(inner(row), child);
+            }
+            draw(row);
+            let after = children_of(inner(row));
+            after.iter().map(|child| [list, handle, around, page].iter().position(|it| it == child).unwrap()).collect::<Vec<_>>()
+        }
+    };
+    let set_width = || unsafe { sunrise_profile_width_detour(1, 1, std::ptr::null_mut(), &318.0) };
+    install_profile_width_orig_ptr(discords as *mut c_void);
+    let style = StyleProps { width: Some(362.0), ..Default::default() };
+    discord.engine.register_rule(rule("wider", "#dm-profile", GuiMutationOp::PatchStyle { style }));
+    set_width();
+    assert_eq!((*GIVEN.lock(), row()), (318.0, vec![0, 1, 2, 3]), "in a server");
+    open_dm_list_for_tests(true);
+    set_width();
+    assert_eq!((*GIVEN.lock(), row()), (362.0, vec![0, 1, 3, 2]));
+    discord.engine.unregister_rule("wider");
+    set_width();
+    assert_eq!((*GIVEN.lock(), row()), (318.0, vec![0, 1, 2, 3]));
+    open_dm_list_for_tests(false);
+}

@@ -443,11 +443,13 @@ impl Decorations {
                 continue;
             };
             let was_node = state.on_node.contains(name);
-            if state.divs.contains(&div_addr) || (was_node && can_style_nodes()) {
+            if was_node && can_style_nodes() {
                 break;
             }
+            // Discord may draw it again without a new frame, and what is added must not be there twice.
+            let has_addition = state.divs.contains(&div_addr);
             if let Some((host, mut look)) = state.see(index, id, window, &mut is_asking) {
-                if was_node {
+                if was_node || has_addition {
                     look.tree = None;
                 }
                 found.push((HostId::Decoration(host), look));

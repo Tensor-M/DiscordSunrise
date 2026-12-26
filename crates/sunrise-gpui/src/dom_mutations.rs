@@ -356,9 +356,10 @@ pub struct GuiMutationEngine {
     draws: Mutex<FxHashMap<String, Draws>>,
 }
 
-/// How often an addition was drawn, had no room and could not be drawn.
+/// How often a rule matched a node, and how its addition's drawing went.
 #[derive(Default)]
 struct Draws {
+    matched: u32,
     drawn: u32,
     hidden: u32,
     failed: u32,
@@ -400,27 +401,40 @@ impl GuiMutationEngine {
     }
 
     pub fn register_rule(&self, rule: GuiMutationRule) {
-        self.change(|rules| rules.insert(rule.rule_id.clone(), Arc::new(rule)));
+        let rule = Arc::new(rule);
+        self.change(|rules| rules.insert(rule.rule_id.clone(), rule.clone()));
+        crate::sidebar::rule_changed(&rule);
     }
 
     pub fn unregister_rule(&self, rule_id: &str) -> bool {
-        self.change(|rules| rules.remove(rule_id).is_some())
-    }
-
-    pub fn unregister_plugin_rules(&self, plugin_id: &str) -> usize {
-        self.change(|rules| {
-            let before = rules.len();
-            rules.retain(|_, rule| rule.plugin_id != plugin_id);
-            before - rules.len()
+        let removed = self.change(|rules| rules.remove(rule_id));
+        removed.is_some_and(|rule| {
+            crate::sidebar::rule_changed(&rule);
+            true
         })
     }
 
+    pub fn unregister_plugin_rules(&self, plugin_id: &str) -> usize {
+        let removed: Vec<Arc<GuiMutationRule>> = self.change(|rules| {
+            let is_removed = |rule: &Arc<GuiMutationRule>| rule.plugin_id == plugin_id;
+            let removed = rules.values().filter(|rule| is_removed(rule)).cloned().collect();
+            rules.retain(|_, rule| !is_removed(rule));
+            removed
+        });
+        removed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
+        removed.len()
+    }
+
     pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> bool {
-        self.change(|rules| {
+        let changed = self.change(|rules| {
             let Some(rule) = rules.get_mut(rule_id) else {
-                return false;
+                return None;
             };
             Arc::make_mut(rule).enabled = enabled;
+            Some(rule.clone())
+        });
+        changed.is_some_and(|rule| {
+            crate::sidebar::rule_changed(&rule);
             true
         })
     }
@@ -438,14 +452,24 @@ impl GuiMutationEngine {
             .into_iter()
             .map(|rule| {
                 let counts = match draws.get(&rule.rule_id) {
-                    Some(Draws { drawn, hidden, failed }) => {
-                        format!("drawn {drawn}, no room {hidden}, failed {failed}")
+                    Some(Draws { matched, drawn, hidden, failed }) => {
+                        format!("matched {matched}, drawn {drawn}, no room {hidden}, failed {failed}")
                     }
                     None => "never asked for".to_owned(),
                 };
                 (rule, counts)
             })
             .collect()
+    }
+
+    fn count_match(&self, rule_id: &str) {
+        if let Some(mut draws) = self.draws.try_lock() {
+            if let Some(entry) = draws.get_mut(rule_id) {
+                entry.matched = entry.matched.wrapping_add(1);
+            } else {
+                draws.insert(rule_id.to_owned(), Draws { matched: 1, ..Draws::default() });
+            }
+        }
     }
 
     fn count_draw(&self, host: u32, count: impl FnOnce(&mut Draws)) {
@@ -517,8 +541,10 @@ impl GuiMutationEngine {
         if drawing.on_node.contains(name) {
             rules.retain(|rule| !rule.op.works_on_nodes());
         }
-        if rules.is_empty() || !drawing.mutated_divs.insert(div_addr) {
-            return SmallVec::new();
+        // Discord also draws without a new frame, at addresses it used before. What is added must
+        // not be there twice, but a look has to be there every time.
+        if !rules.is_empty() && !drawing.mutated_divs.insert(div_addr) {
+            rules.retain(|rule| matches!(rule.op, GuiMutationOp::Hide | GuiMutationOp::PatchStyle { .. }));
         }
         rules
     }
@@ -552,6 +578,7 @@ impl GuiMutationEngine {
                         if !plan.hosts.contains(&host) {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
+                            self.count_match(&rule.rule_id);
                             DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -559,9 +586,13 @@ impl GuiMutationEngine {
                         Some(style) => {
                             if !plan.styles.iter().any(|known| Arc::ptr_eq(known, style)) {
                                 plan.styles.push(style.clone());
+                                self.count_match(&rule.rule_id);
                             }
                         }
-                        None => plan.is_hidden = true,
+                        None => {
+                            plan.is_hidden = true;
+                            self.count_match(&rule.rule_id);
+                        }
                     },
                 }
             }
@@ -964,6 +995,8 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
         {
             let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
             let dom_active = are_dom_mutations_active();
+            // Until its content is laid out.
+            let mut in_sidebar = None;
             if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
                 let div_ptr = unsafe { *(ctx as *const *mut u8) };
                 let app_ptr = unsafe { *(ctx.add(0x20) as *const *mut c_void) };
@@ -1011,6 +1044,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                         } else if dom_active {
                             unsafe { draw_on_div(div_ptr, id_str, window, app_ptr) };
                         }
+                        in_sidebar = Some(crate::sidebar::enter(id_str));
                     } else if dom_active && (inter_ptr as usize) >= MIN_VALID_USER_PTR {
                         unsafe {
                             let elem_id_ptr = inter_ptr.add(INTERACTIVITY_ELEMENT_ID_OFFSET);
@@ -1018,6 +1052,9 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                                 draw_on_div(div_ptr, &name, window, app_ptr);
                             }
                         }
+                    }
+                    if let Some(name) = in_sidebar.as_ref().and_then(|it| it.also_named) {
+                        unsafe { draw_on_div(div_ptr, name, window, app_ptr) };
                     }
                 }
             }
@@ -1245,4 +1282,66 @@ fn patch_div_style_refinement(
     tokens: &ManaThemeTokens,
 ) -> bool {
     patch_div_style_with(host, div_buf, patcher, tokens, taffy, visual, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_stays_when_discord_draws_again_without_a_new_frame() {
+        let engine = GuiMutationEngine::new();
+        let taken = |op: GuiMutationOp| {
+            engine.register_rule(GuiMutationRule {
+                rule_id: "test".to_owned(),
+                plugin_id: "test".to_owned(),
+                selector: ElementSelector::parse("#dm-avatar-7"),
+                op,
+                priority: 0,
+                enabled: true,
+            });
+            engine.on_frame_end();
+            [(); 3].map(|()| engine.take_rules_for_div("dm-avatar-7", 0x1000).len())
+        };
+        assert_eq!(taken(GuiMutationOp::Hide), [1, 1, 1]);
+        assert_eq!(taken(GuiMutationOp::PatchStyle { style: StyleProps::default() }), [1, 1, 1]);
+        assert_eq!(taken(GuiMutationOp::Append { root: 1, nodes: Vec::new() }), [1, 0, 0]);
+    }
+
+    #[test]
+    fn overview_distinguishes_unmatched_rules_from_matched_but_undrawn_hosts() {
+        let engine = GuiMutationEngine::new();
+        engine.register_rule(GuiMutationRule {
+            rule_id: "seen".to_owned(),
+            plugin_id: "test".to_owned(),
+            selector: ElementSelector::parse("#account-row"),
+            op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
+            priority: 0,
+            enabled: true,
+        });
+        engine.register_rule(GuiMutationRule {
+            rule_id: "unseen".to_owned(),
+            plugin_id: "test".to_owned(),
+            selector: ElementSelector::parse("#missing-row"),
+            op: GuiMutationOp::Append { root: 1, nodes: Vec::new() },
+            priority: 0,
+            enabled: true,
+        });
+        let mut plan = NodePlan::default();
+        engine.plan_node(&[("account-row", true)], &mut plan);
+        let mut plan = NodePlan::default();
+        engine.plan_node(&[("account-row", true)], &mut plan);
+        let summary: Vec<(String, String)> = engine
+            .overview()
+            .into_iter()
+            .map(|(rule, counts)| (rule.rule_id.clone(), counts))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("seen".to_owned(), "matched 2, drawn 0, no room 0, failed 0".to_owned()),
+                ("unseen".to_owned(), "never asked for".to_owned()),
+            ]
+        );
+    }
 }

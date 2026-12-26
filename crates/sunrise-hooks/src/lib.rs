@@ -27,6 +27,7 @@ mod removed_messages;
 pub mod sandbox_shield;
 mod share_activity;
 mod shared_number;
+mod sidebar;
 pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;

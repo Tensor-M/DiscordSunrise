@@ -1086,6 +1086,7 @@ pub fn resolve_binary_with_report(
     add_menu_translate_locators(&pe, &xref_index, &mut table);
     voice_volume::add_volume_locators(&pe, &xref_index, &mut table);
     crate::zoom::add_locators(&pe, &mut table);
+    crate::sidebar::add_locators(&pe, &xref_index, &mut table);
 
     insert_node_render(&pe, &xref_index, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
