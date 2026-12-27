@@ -88,6 +88,7 @@ const MAX_DRAWN = 2048;
 
 interface Place {
   isInChat?: boolean;
+  isMessageKeyed?: boolean;
   prefix: string;
   space: number;
   height?: number;
@@ -97,7 +98,7 @@ interface Place {
 
 const PLACES: Place[] = [
   { prefix: "member-row-", space: 0, beside: "name", userOf: (_, id) => id },
-  { isInChat: true, prefix: "message-header-", space: 0, height: 22, beside: "name", userOf: authorOf },
+  { isInChat: true, isMessageKeyed: true, prefix: "message-header-", space: 0, height: 22, beside: "name", userOf: authorOf },
   { prefix: "dm-name-box-", space: 4, userOf: recipientOf },
   { prefix: "profile-card-", space: 4, beside: "name", userOf: (_, id) => id },
 ];
@@ -156,28 +157,77 @@ function follow(
   start: (draw: Draw) => Decorator,
 ) {
   const drawn = new Map<Snowflake, Snowflake | null>();
+  const slotsByUser = new Map<Snowflake, Set<Snowflake>>();
+  const unresolved = new Set<Snowflake>();
+  const remove = (id: Snowflake) => {
+    const prev = drawn.get(id);
+    if (prev === undefined) return;
+    drawn.delete(id);
+    if (prev === null) {
+      unresolved.delete(id);
+    } else {
+      const slots = slotsByUser.get(prev);
+      if (slots) {
+        slots.delete(id);
+        if (slots.size === 0) slotsByUser.delete(prev);
+      }
+    }
+  };
   const decorator = start((id) => {
     const userId = userOf(id);
-    drawn.delete(id);
+    remove(id);
     drawn.set(id, userId);
-    if (drawn.size > MAX_DRAWN) drawn.delete(drawn.keys().next().value!);
+    if (userId === null) {
+      unresolved.add(id);
+    } else {
+      let slots = slotsByUser.get(userId);
+      if (!slots) {
+        slots = new Set();
+        slotsByUser.set(userId, slots);
+      }
+      slots.add(id);
+    }
+    if (drawn.size > MAX_DRAWN) remove(drawn.keys().next().value!);
     return userId === null ? null : drawFor(userId);
   });
-  const refresh = (isOutdated: (userId: Snowflake | null, id: Snowflake) => boolean) => {
-    const ids = [...drawn].filter(([id, userId]) => isOutdated(userId, id)).map(([id]) => id);
-    if (ids.length > 0) decorator.refresh(ids);
-  };
   return {
-    usersChanged: (users: Set<Snowflake>) => refresh((userId) => userId !== null && users.has(userId)),
-    becameKnown: (ids: Set<Snowflake>) => refresh((userId, id) => userId === null && ids.has(id)),
-    stop: decorator.stop,
+    usersChanged(users: Set<Snowflake>) {
+      const ids: Snowflake[] = [];
+      for (const userId of users) {
+        const slots = slotsByUser.get(userId);
+        if (slots) {
+          for (const id of slots) ids.push(id);
+        }
+      }
+      if (ids.length > 0) decorator.refresh(ids);
+    },
+    becameKnown(ids: Set<Snowflake>) {
+      if (unresolved.size === 0 || ids.size === 0) return;
+      const matched: Snowflake[] = [];
+      if (unresolved.size <= ids.size) {
+        for (const id of unresolved) {
+          if (ids.has(id)) matched.push(id);
+        }
+      } else {
+        for (const id of ids) {
+          if (unresolved.has(id)) matched.push(id);
+        }
+      }
+      if (matched.length > 0) decorator.refresh(matched);
+    },
+    stop() {
+      drawn.clear();
+      slotsByUser.clear();
+      unresolved.clear();
+      decorator.stop();
+    },
   };
 }
 
 export default definePlugin({
   id: "platform-indicators",
   name: "PlatformIndicators",
-  version: "2.2.0",
+  version: "2.2.1",
   description: "Shows whether people are on their computer, phone, browser, console or VR headset.",
   authors: ["Sunrise"],
   permissions: ["STORE_READ", "UI_SLOTS"],
@@ -211,8 +261,13 @@ export default definePlugin({
         for (const place of places.values()) place.usersChanged(users);
       }),
       ctx.messages.onLoaded((messages) => {
-        const ids = new Set(messages.map((message) => message.id));
-        for (const place of places.values()) place.becameKnown(ids);
+        if (messages.length === 0) return;
+        let ids: Set<Snowflake> | null = null;
+        for (const [place, followed] of places) {
+          if (!place.isMessageKeyed) continue;
+          ids ??= new Set(messages.map((message) => message.id));
+          followed.becameKnown(ids);
+        }
       }),
       () => places.forEach((place) => place.stop()),
     ];

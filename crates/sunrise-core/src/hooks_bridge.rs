@@ -1046,8 +1046,15 @@ impl ActiveHooksBundle {
         if let Some(rva) = locators.rva(RVA_GPUI_APP_REFRESH_WINDOWS) {
             if rva != 0 && module_base != 0 {
                 let raw_va = module_base.wrapping_add(rva as usize);
-                let safe_va = make_cfg_call_thunk(raw_va).unwrap_or(raw_va);
-                install_gpui_app_refresh_windows_fn(safe_va as *mut c_void);
+                match make_cfg_call_thunk(raw_va) {
+                    Ok(safe_va) => install_gpui_app_refresh_windows_fn(safe_va as *mut c_void),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "skipping gpui_app_refresh_windows: CFG call thunk allocation failed"
+                        );
+                    }
+                }
             }
         }
 
@@ -1175,17 +1182,34 @@ impl ActiveHooksBundle {
                         session_for_settings.bridge().gpui().open_drawer_live();
                     }
                 });
-                let raw_grow_va = module_base.wrapping_add(grow_rva as usize);
-                let grow_va = make_cfg_call_thunk(raw_grow_va).unwrap_or(raw_grow_va) as *mut c_void;
-                self.settings_sidebar_detour = install_tracked_detour(
-                    module_base,
-                    commit_rva,
-                    settings_sidebar_hook_target() as usize,
-                    31,
-                    "settings_sidebar_sunrise",
-                    boot_state,
-                    |tramp| install_settings_sidebar_orig_ptrs(tramp as *mut c_void, grow_va),
-                );
+                if grow_rva != 0 && module_base != 0 {
+                    let raw_grow_va = module_base.wrapping_add(grow_rva as usize);
+                    match make_cfg_call_thunk(raw_grow_va) {
+                        Ok(safe_grow_va) => {
+                            let grow_va = safe_grow_va as *mut c_void;
+                            self.settings_sidebar_detour = install_tracked_detour(
+                                module_base,
+                                commit_rva,
+                                settings_sidebar_hook_target() as usize,
+                                31,
+                                "settings_sidebar_sunrise",
+                                boot_state,
+                                |tramp| {
+                                    install_settings_sidebar_orig_ptrs(
+                                        tramp as *mut c_void,
+                                        grow_va,
+                                    )
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "skipping settings_sidebar_sunrise: CFG call thunk allocation failed"
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -2121,7 +2145,17 @@ fn clear_active(boot_state: Option<&Arc<BootStateHandle>>) {
     }
 }
 
-fn resolve_fn<F: Copy>(module_base: usize, locators: &LocatorTable, key: &str) -> Option<F> {
+pub(crate) fn resolve_host_fn<F: Copy>(
+    module_base: usize,
+    locators: &LocatorTable,
+    key: &str,
+) -> Option<F> {
+    const {
+        assert!(
+            std::mem::size_of::<F>() == std::mem::size_of::<*const ()>(),
+            "resolve_host_fn requires a function-pointer-sized type",
+        );
+    }
     let rva = locators.rva(key)?;
     if rva == 0 || module_base == 0 {
         return None;
@@ -2137,10 +2171,10 @@ fn resolve_native_settings_bindings(
     locators: &LocatorTable,
 ) -> NativeSettingsBindings {
     NativeSettingsBindings {
-        us_content: resolve_fn(module_base, locators, RVA_US_CONTENT),
-        us_frame: resolve_fn(module_base, locators, RVA_US_FRAME),
-        settings_row_wrap: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
-        node_v_flex: resolve_fn(module_base, locators, RVA_NODE_V_FLEX),
+        us_content: resolve_host_fn(module_base, locators, RVA_US_CONTENT),
+        us_frame: resolve_host_fn(module_base, locators, RVA_US_FRAME),
+        settings_row_wrap: resolve_host_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
+        node_v_flex: resolve_host_fn(module_base, locators, RVA_NODE_V_FLEX),
     }
 }
 
@@ -2239,6 +2273,21 @@ mod tests {
                 "drop:1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_host_fn_returns_none_for_missing_or_zero_rva_or_base() {
+        type DummyFn = unsafe extern "C" fn();
+
+        let empty = LocatorTable::default();
+        assert!(resolve_host_fn::<DummyFn>(0x1_4000_0000, &empty, "missing").is_none());
+
+        let mut locators = LocatorTable::default();
+        locators.rvas.insert("zero_rva".to_owned(), 0);
+        locators.rvas.insert("valid_rva".to_owned(), 0x1000);
+
+        assert!(resolve_host_fn::<DummyFn>(0x1_4000_0000, &locators, "zero_rva").is_none());
+        assert!(resolve_host_fn::<DummyFn>(0, &locators, "valid_rva").is_none());
     }
 
     #[test]

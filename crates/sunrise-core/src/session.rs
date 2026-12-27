@@ -1073,7 +1073,7 @@ impl SunriseCoreSession {
     var p = globalThis.__sunrise_plugin;
     if (!p || !p.settings || !p.settings.def) return JSON.stringify({ defs: [], values: {} });
     var defs = [];
-    var values = {};
+    var values = [];
     var defMap = p.settings.def;
     var store = p.settings.store || {};
     var keys = Object.keys(defMap);
@@ -1090,7 +1090,8 @@ impl SunriseCoreSession {
             defVal = (marked || d.options[0]).value;
         }
         var val = store[k] !== undefined ? store[k] : defVal;
-        values[k] = val;
+        var json = __sunrise_json(val);
+        if (json !== undefined) values.push(JSON.stringify(k) + ":" + json);
         var choices = [];
         if (Array.isArray(d.options)) {
             for (var j = 0; j < d.options.length; j++) {
@@ -1104,7 +1105,7 @@ impl SunriseCoreSession {
             label: String(d.title || d.label || k),
             description: String(d.description || ""),
             option_type: optType,
-            default_json: JSON.stringify(defVal),
+            default_json: __sunrise_json(defVal),
             choices: choices,
             min: typeof d.min === "number" ? d.min : null,
             max: typeof d.max === "number" ? d.max : null,
@@ -1112,7 +1113,7 @@ impl SunriseCoreSession {
             restart_needed: Boolean(d.restartNeeded)
         });
     }
-    return JSON.stringify({ defs: defs, values: values });
+    return '{"defs":' + JSON.stringify(defs) + ',"values":{' + values.join() + "}}";
 })()
 "#;
 

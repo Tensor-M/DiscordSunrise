@@ -44,6 +44,22 @@ fn print_json<T: Serialize>(value: &T, pretty: bool) -> Result<(), LauncherError
     Ok(())
 }
 
+fn restart_discord(places: &Places) -> Result<(), LauncherError> {
+    restart_discord_with(
+        || close_discord(&places.discord_dir),
+        || open_discord(&LaunchOptions::default(), places).map(|_| ()),
+    )
+}
+
+fn restart_discord_with<C, O>(close: C, open: O) -> Result<(), LauncherError>
+where
+    C: FnOnce() -> Result<(), LauncherError>,
+    O: FnOnce() -> Result<(), LauncherError>,
+{
+    close()?;
+    open()
+}
+
 pub fn run(cli: Cli) -> Result<(), LauncherError> {
     match cli.command {
         Command::Launch {
@@ -75,8 +91,7 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
         }
         Command::Restart => {
             let places = Places::find();
-            close_discord(&places.discord_dir)?;
-            open_discord(&LaunchOptions::default(), &places)?;
+            restart_discord(&places)?;
         }
         Command::PublicKey { key } => {
             println!("{}", hex::encode(read_key(&key)?.verifying_key().to_bytes()));
@@ -186,4 +201,40 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_discord_halts_relaunch_when_close_fails() {
+        let mut relaunched = false;
+        let err = restart_discord_with(
+            || Err(LauncherError::CloseDiscord("pid 99: access denied".to_owned())),
+            || {
+                relaunched = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, LauncherError::CloseDiscord(_)));
+        assert!(!relaunched);
+    }
+
+    #[test]
+    fn restart_discord_relaunches_when_close_succeeds() {
+        let mut relaunched = false;
+        restart_discord_with(
+            || Ok(()),
+            || {
+                relaunched = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(relaunched);
+    }
 }

@@ -1,5 +1,6 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -500,19 +501,64 @@ fn edited_icon(path: &str) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PANIC_IN_EDIT_LOADED_ICON: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Changes the icon that Discord just loaded and keeps it for the next time. This never frees the
-/// icon itself, but there are only a few changes for each of the few icons that need one.
+/// edited icon itself, but there are only a few changes for each of the few icons that need one.
+/// If the original loaded icon was `Cow::Owned`, its host-allocated buffer is released after
+/// replacing `*loaded`.
 unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
+    #[cfg(test)]
+    if TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.replace(false)) {
+        panic!("simulated panic in edit_loaded_icon");
+    }
+    let dealloc = global_materializer().map(|m| {
+        move |ptr: *mut u8, size: usize, align: usize| {
+            m.host().tracking_dealloc(ptr, size, align);
+        }
+    });
+    unsafe { edit_loaded_icon_with_dealloc(loaded, path, edit, dealloc) };
+}
+
+unsafe fn edit_loaded_icon_with_dealloc<F>(
+    loaded: &mut [u64; 3],
+    path: &str,
+    edit: IconEdit,
+    dealloc: Option<F>,
+) where
+    F: FnOnce(*mut u8, usize, usize),
+{
     let [tag, ptr, len] = *loaded;
     if tag == COW_OPTION_NONE_TAG {
         return;
     }
+    let is_owned = tag != COW_OPTION_BORROWED_TAG;
     let Ok(ptr_addr) = usize::try_from(ptr) else {
         return;
     };
     let Ok(len) = usize::try_from(len) else {
         return;
     };
+    let owned_cap = if is_owned {
+        let Ok(cap) = usize::try_from(tag) else {
+            return;
+        };
+        if cap < len || cap > isize::MAX as usize {
+            return;
+        }
+        Some(cap)
+    } else {
+        None
+    };
+    if let Some(cap) = owned_cap
+        && cap > 0
+        && dealloc.is_none()
+    {
+        return;
+    }
     let Some(original) =
         (unsafe { bounded_raw_slice(ptr_addr as *const u8, len, MAX_EDITABLE_ICON_BYTES) })
     else {
@@ -522,6 +568,12 @@ unsafe fn edit_loaded_icon(loaded: &mut [u64; 3], path: &str, edit: IconEdit) {
         let bytes: &'static [u8] = bytes.leak();
         EDITED_ICONS.lock().push((path.to_owned(), bytes));
         *loaded = borrowed_cow(bytes);
+        if let Some(cap) = owned_cap
+            && cap > 0
+            && let Some(dealloc) = dealloc
+        {
+            dealloc(ptr_addr as *mut u8, cap, 1);
+        }
     }
 }
 
@@ -551,6 +603,7 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
     path_ptr: *const u8,
     path_len: usize,
 ) -> *mut [u64; 3] {
+    let done = Cell::new(false);
     sunrise_abi::ffi_guard!(
         "sunrise_composite_asset_load_detour",
         {
@@ -590,6 +643,7 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
                 if let Some((path, base, edit)) = edited {
                     unsafe {
                         orig(out, self_ptr, base.as_ptr(), base.len());
+                        done.set(true);
                         edit_loaded_icon(&mut *out, path, edit);
                     }
                     return out;
@@ -606,6 +660,9 @@ pub unsafe extern "C" fn sunrise_composite_asset_load_detour(
             out
         },
         fallback => {
+            if done.get() {
+                return out;
+            }
             let orig_raw = ORIG_COMPOSITE_ASSET_LOAD.load(Ordering::Acquire);
             if !orig_raw.is_null() {
                 let orig: FnCompositeAssetLoad = unsafe { std::mem::transmute(orig_raw) };
@@ -771,5 +828,165 @@ mod tests {
     #[test]
     fn owned_cow_rejects_empty_slice_without_allocating() {
         assert_eq!(owned_cow(&[]), None);
+    }
+
+    #[test]
+    fn edit_loaded_icon_frees_owned_cow_buffer_on_replacement() {
+        let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+        let mut buf = Vec::with_capacity(icon.len() + 16);
+        buf.extend_from_slice(icon);
+        let mut buf = std::mem::ManuallyDrop::new(buf);
+        let ptr = buf.as_mut_ptr();
+        let len = buf.len();
+        let cap = buf.capacity();
+
+        let mut loaded = [cap as u64, ptr as u64, len as u64];
+        let mut freed: Option<(*mut u8, usize, usize)> = None;
+
+        unsafe {
+            edit_loaded_icon_with_dealloc(
+                &mut loaded,
+                "icons/owned-dealloc-test.svg#half=left",
+                IconEdit::Half(IconHalf::Left),
+                Some(|p, size, align| {
+                    freed = Some((p, size, align));
+                    drop(Vec::from_raw_parts(p, len, size));
+                }),
+            );
+        }
+
+        assert_eq!(freed, Some((ptr, cap, 1)));
+        assert_eq!(loaded[0], COW_OPTION_BORROWED_TAG);
+        assert_ne!(loaded[1], ptr as u64);
+        assert!(loaded[2] > 0);
+        let edited_slice =
+            unsafe { std::slice::from_raw_parts(loaded[1] as *const u8, loaded[2] as usize) };
+        let edited_str = std::str::from_utf8(edited_slice).expect("valid utf8 svg");
+        assert!(edited_str.contains(r#"<rect x="0.00" width="12.00" height="24.00"/>"#));
+    }
+
+    #[test]
+    fn edit_loaded_icon_preserves_owned_cow_when_deallocator_missing() {
+        let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+        let buf = icon.to_vec();
+        let ptr = buf.as_ptr();
+        let len = buf.len();
+        let cap = buf.capacity();
+
+        let mut loaded = [cap as u64, ptr as u64, len as u64];
+        let expected = loaded;
+
+        unsafe {
+            edit_loaded_icon_with_dealloc::<fn(*mut u8, usize, usize)>(
+                &mut loaded,
+                "icons/owned-no-dealloc-test.svg#half=left",
+                IconEdit::Half(IconHalf::Left),
+                None,
+            );
+        }
+
+        assert_eq!(loaded, expected);
+        drop(buf);
+    }
+
+    #[test]
+    fn edit_loaded_icon_skips_dealloc_for_zero_cap_invalid_cap_and_non_svg() {
+        let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+        let mut dealloc_calls = 0usize;
+
+        let mut zero_cap = [0u64, icon.as_ptr() as u64, 0u64];
+        unsafe {
+            edit_loaded_icon_with_dealloc(
+                &mut zero_cap,
+                "icons/zero-cap.svg#half=left",
+                IconEdit::Half(IconHalf::Left),
+                Some(|_, _, _| dealloc_calls += 1),
+            );
+        }
+        assert_eq!(zero_cap, [0u64, icon.as_ptr() as u64, 0u64]);
+        assert_eq!(dealloc_calls, 0);
+
+        let mut cap_lt_len = [(icon.len() - 1) as u64, icon.as_ptr() as u64, icon.len() as u64];
+        let expected_cap_lt_len = cap_lt_len;
+        unsafe {
+            edit_loaded_icon_with_dealloc(
+                &mut cap_lt_len,
+                "icons/cap-lt-len.svg#half=left",
+                IconEdit::Half(IconHalf::Left),
+                Some(|_, _, _| dealloc_calls += 1),
+            );
+        }
+        assert_eq!(cap_lt_len, expected_cap_lt_len);
+        assert_eq!(dealloc_calls, 0);
+
+        let non_svg = b"not an svg document";
+        let mut non_svg_loaded = [
+            non_svg.len() as u64,
+            non_svg.as_ptr() as u64,
+            non_svg.len() as u64,
+        ];
+        let expected_non_svg = non_svg_loaded;
+        unsafe {
+            edit_loaded_icon_with_dealloc(
+                &mut non_svg_loaded,
+                "icons/non-svg.svg#half=left",
+                IconEdit::Half(IconHalf::Left),
+                Some(|_, _, _| dealloc_calls += 1),
+            );
+        }
+        assert_eq!(non_svg_loaded, expected_non_svg);
+        assert_eq!(dealloc_calls, 0);
+    }
+
+    #[test]
+    fn detour_does_not_reinvoke_orig_when_edit_loaded_icon_panics() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static SENTINEL_SVG: &[u8] =
+            br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
+
+        unsafe extern "C" fn fake_orig(
+            out: *mut [u64; 3],
+            _self_ptr: *const u8,
+            _path_ptr: *const u8,
+            _path_len: usize,
+        ) -> *mut [u64; 3] {
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            if !out.is_null() {
+                unsafe {
+                    *out = borrowed_cow(SENTINEL_SVG);
+                }
+            }
+            out
+        }
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        let prev_orig = ORIG_COMPOSITE_ASSET_LOAD.swap(
+            fake_orig as *const () as *mut c_void,
+            Ordering::AcqRel,
+        );
+        let prev_active = ASSET_HOOK_ACTIVE.swap(true, Ordering::AcqRel);
+
+        let path = b"icons/panic-guard-test.svg#half=left";
+        let mut out = [COW_OPTION_NONE_TAG, 0, 0];
+
+        TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.set(true));
+        let returned = unsafe {
+            sunrise_composite_asset_load_detour(
+                &mut out as *mut [u64; 3],
+                std::ptr::null(),
+                path.as_ptr(),
+                path.len(),
+            )
+        };
+        TEST_PANIC_IN_EDIT_LOADED_ICON.with(|flag| flag.set(false));
+
+        ORIG_COMPOSITE_ASSET_LOAD.store(prev_orig, Ordering::Release);
+        ASSET_HOOK_ACTIVE.store(prev_active, Ordering::Release);
+
+        assert_eq!(returned, &mut out as *mut [u64; 3]);
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(out, borrowed_cow(SENTINEL_SVG));
     }
 }

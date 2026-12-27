@@ -351,13 +351,13 @@ pub fn are_option_fields_installed() -> bool {
 pub fn install_slash_commands_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> bool {
     let function = |key: &str| {
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let (Some(app), Some(entity), Some(plan_drop)) = (
         AppUpdateBindings::from_locators(module_base, locators, &wrap),
@@ -2703,7 +2703,7 @@ pub(crate) mod tests {
     #[test]
     fn commands_are_sent_as_text_if_something_was_not_found() {
         let locators = LocatorTable::default();
-        assert!(!install_slash_commands_from_locators(0x1_4000_0000, &locators, |va| va));
+        assert!(!install_slash_commands_from_locators(0x1_4000_0000, &locators, Some));
     }
 
     #[test]

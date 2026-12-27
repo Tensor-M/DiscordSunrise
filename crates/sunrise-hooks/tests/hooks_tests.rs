@@ -720,6 +720,180 @@ fn sandbox_shield_registry_and_known_folder_filters() {
 }
 
 #[test]
+fn sandbox_shield_hkcu_handle_tracking_and_relative_resolution() {
+    use windows::Win32::System::Registry::{
+        KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ,
+        KEY_SET_VALUE, KEY_WRITE,
+    };
+
+    let hkcu = HKEY_CURRENT_USER.0 as usize;
+    let hklm = HKEY_LOCAL_MACHINE.0 as usize;
+
+    // Distinct synthetic handles so parallel tests cannot collide.
+    let h_software: usize = 0x7000_0010;
+    let h_classes_ro: usize = 0x7000_0020;
+    let h_allowed: usize = 0x7000_0030;
+    let h_win: usize = 0x7000_0040;
+    let h_hklm_software: usize = 0x7000_0050;
+    let h_root_dup: usize = 0x7000_0060;
+
+    // Clean any prior state for our synthetic handles.
+    for h in [
+        h_software,
+        h_classes_ro,
+        h_allowed,
+        h_win,
+        h_hklm_software,
+        h_root_dup,
+    ] {
+        untrack_hkcu_handle(h);
+    }
+
+    // 1. SAM write-capability classification.
+    assert!(!is_write_capable_reg_sam(KEY_READ.0));
+    assert!(!is_write_capable_reg_sam(KEY_QUERY_VALUE.0));
+    assert!(!is_write_capable_reg_sam(KEY_ENUMERATE_SUB_KEYS.0));
+    assert!(is_write_capable_reg_sam(KEY_SET_VALUE.0));
+    assert!(is_write_capable_reg_sam(KEY_CREATE_SUB_KEY.0));
+    assert!(is_write_capable_reg_sam(KEY_WRITE.0));
+    assert!(is_write_capable_reg_sam(KEY_ALL_ACCESS.0));
+    assert!(is_write_capable_reg_sam(0x0001_0000)); // DELETE
+    assert!(is_write_capable_reg_sam(0x0004_0000)); // WRITE_DAC
+    assert!(is_write_capable_reg_sam(0x0008_0000)); // WRITE_OWNER
+    assert!(is_write_capable_reg_sam(0x0200_0000));
+
+    // 2. Open HKCU\Software and track handle.
+    assert_eq!(
+        record_hkcu_handle_open(hkcu, r"Software\", h_software).as_deref(),
+        Some("software")
+    );
+    assert_eq!(
+        tracked_hkcu_handle_path(h_software).as_deref(),
+        Some("software")
+    );
+
+    // 3. Relative child resolution from HKCU\Software to Classes\discord.
+    assert_eq!(
+        resolve_hkcu_subkey_path(h_software, r"Classes\discord").as_deref(),
+        Some(r"software\classes\discord")
+    );
+    assert!(should_block_hkcu_registry(h_software, r"Classes\discord"));
+    assert!(should_block_hkcu_registry(h_software, r"CLASSES//discord"));
+    assert!(should_block_hkcu_open(
+        h_software,
+        r"Classes\discord",
+        KEY_WRITE.0
+    ));
+    assert!(should_block_hkcu_open(
+        h_software,
+        r"Classes\discord",
+        KEY_SET_VALUE.0
+    ));
+    assert!(should_block_hkcu_open(
+        h_software,
+        r"Classes\discord",
+        KEY_CREATE_SUB_KEY.0
+    ));
+    assert!(should_block_hkcu_open(
+        h_software,
+        r"Classes\discord",
+        KEY_ALL_ACCESS.0
+    ));
+    // Read-only open on HKCU\Software\Classes is allowed.
+    assert!(!should_block_hkcu_open(
+        h_software,
+        r"Classes\discord",
+        KEY_READ.0
+    ));
+
+    // 4. Multi-level relative child resolution for Windows Error Reporting.
+    assert_eq!(
+        record_hkcu_handle_open(h_software, r"Microsoft\Windows", h_win).as_deref(),
+        Some(r"software\microsoft\windows")
+    );
+    assert!(should_block_hkcu_registry(
+        h_win,
+        r"Windows Error Reporting\RuntimeExceptionHelperModules"
+    ));
+
+    // 5. Read-only handle to HKCU\Software\Classes is tracked; value writes and child creates on it are blocked.
+    assert_eq!(
+        record_hkcu_handle_open(h_software, "Classes", h_classes_ro).as_deref(),
+        Some(r"software\classes")
+    );
+    assert!(should_block_hkcu_value_write(h_classes_ro));
+    assert!(should_block_hkcu_value_write(hkcu));
+    assert!(should_block_hkcu_registry(h_classes_ro, "discord"));
+    assert!(should_block_hkcu_set_key_value(h_classes_ro, ""));
+    assert!(should_block_hkcu_set_key_value(h_software, r"Classes\discord"));
+
+    // Duplicate handle opened to HKCU root itself also blocks direct value writes.
+    assert_eq!(
+        record_hkcu_handle_open(hkcu, "", h_root_dup).as_deref(),
+        Some("")
+    );
+    assert!(should_block_hkcu_value_write(h_root_dup));
+
+    // 6. Allowed HKCU subkey (Software\DiscordSunrise\Settings) passes through.
+    assert_eq!(
+        record_hkcu_handle_open(h_software, r"DiscordSunrise\Settings", h_allowed).as_deref(),
+        Some(r"software\discordsunrise\settings")
+    );
+    assert!(!should_block_hkcu_registry(
+        h_software,
+        r"DiscordSunrise\Settings"
+    ));
+    assert!(!should_block_hkcu_open(
+        h_software,
+        r"DiscordSunrise\Settings",
+        KEY_WRITE.0
+    ));
+    assert!(!should_block_hkcu_value_write(h_allowed));
+    assert!(!should_block_hkcu_set_key_value(h_allowed, ""));
+    assert!(!should_block_hkcu_set_key_value(
+        h_software,
+        r"DiscordSunrise\Settings"
+    ));
+
+    // 7. Non-HKCU hive (HKLM) is never tracked or blocked.
+    assert_eq!(
+        record_hkcu_handle_open(hklm, "Software", h_hklm_software),
+        None
+    );
+    assert!(!should_block_hkcu_registry(
+        h_hklm_software,
+        r"Classes\discord"
+    ));
+    assert!(!should_block_hkcu_value_write(h_hklm_software));
+
+    // 8. Handle cleanup on RegCloseKey prevents stale blocks after handle reuse.
+    untrack_hkcu_handle(h_classes_ro);
+    assert_eq!(tracked_hkcu_handle_path(h_classes_ro), None);
+    assert!(!should_block_hkcu_value_write(h_classes_ro));
+    assert!(!should_block_hkcu_registry(h_classes_ro, "discord"));
+
+    // Reusing the closed handle value for an allowed HKCU path or HKLM works cleanly.
+    assert_eq!(
+        record_hkcu_handle_open(h_software, r"DiscordSunrise", h_classes_ro).as_deref(),
+        Some(r"software\discordsunrise")
+    );
+    assert!(!should_block_hkcu_value_write(h_classes_ro));
+    assert_eq!(record_hkcu_handle_open(hklm, "Software", h_classes_ro), None);
+    assert_eq!(tracked_hkcu_handle_path(h_classes_ro), None);
+
+    for h in [
+        h_software,
+        h_classes_ro,
+        h_allowed,
+        h_win,
+        h_hklm_software,
+        h_root_dup,
+    ] {
+        untrack_hkcu_handle(h);
+    }
+}
+
+#[test]
 fn veh_boot_state_attribution_lock_free() {
     reset_prologue_registry();
     let mut state = BootState::new(9001, 123_456);

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use crate::dcomp::ClipRectF;
 use crate::error::GpuiError;
 use crate::scope_tree::{PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree};
-use crate::zoom::{zoomed, zoomed_line};
+use crate::zoom::{zoom, zoomed_line_with, zoomed_with};
 pub use crate::theme_tokens::{ColorToken, ManaThemeTokens, parse_css_rgba_token};
 
 pub type FnManaCxTheme = unsafe extern "C" fn(*mut u8) -> *mut u8;
@@ -233,15 +233,19 @@ pub fn canonical_phoenix_style_map() -> StyleOffsetMap {
 }
 
 pub fn encode_gpui_length(value: LengthValue) -> u64 {
+    encode_gpui_length_with_zoom(value, zoom())
+}
+
+fn encode_gpui_length_with_zoom(value: LengthValue, scale: f32) -> u64 {
     match value {
         LengthValue::Auto => 0xFFFF_FFFF_FFFF_FFFEu64,
-        LengthValue::Px(px) => encode_px(zoomed(px)),
+        LengthValue::Px(px) => encode_px(zoomed_with(px, scale)),
         LengthValue::Percent(pct) => (((pct / 100.0).to_bits() as u64) << 32) | 2u64,
         LengthValue::Calc { percent, px } => {
             if percent.abs() > 1e-4 {
                 (((percent / 100.0).to_bits() as u64) << 32) | 2u64
             } else {
-                encode_px(zoomed(px))
+                encode_px(zoomed_with(px, scale))
             }
         }
     }
@@ -276,9 +280,116 @@ const WHITE_SPACE_NOWRAP: u8 = 1;
 const FLEX_ROW_REVERSE: u8 = 2;
 const FLEX_COLUMN_REVERSE: u8 = 3;
 
+#[derive(Debug, Clone, Copy)]
+struct ResolvedStyleOffsets {
+    background: Option<usize>,
+    border_color: Option<usize>,
+    opacity: Option<usize>,
+    corner_radii: Option<usize>,
+    border_widths: Option<usize>,
+    visibility: Option<usize>,
+    display: Option<usize>,
+    position: Option<usize>,
+    overflow: Option<usize>,
+    flex_direction: Option<usize>,
+    gap: Option<usize>,
+    flex_grow: Option<usize>,
+    flex_shrink: Option<usize>,
+    align_items: Option<usize>,
+    justify_content: Option<usize>,
+    aspect_ratio: Option<usize>,
+    scrollbar_width: Option<usize>,
+    padding: Option<usize>,
+    margin: Option<usize>,
+    inset: Option<usize>,
+    size: Option<usize>,
+    min_size: Option<usize>,
+    max_size: Option<usize>,
+    flex_basis: Option<usize>,
+    flex_wrap: Option<usize>,
+    mouse_cursor: Option<usize>,
+    text_color: Option<usize>,
+    text_font_size: Option<usize>,
+    text_font_weight: Option<usize>,
+    text_line_height: Option<usize>,
+    text_font_family: Option<usize>,
+    text_background_color: Option<usize>,
+    text_strikethrough: Option<usize>,
+    text_overflow: Option<usize>,
+    text_white_space: Option<usize>,
+    text_line_clamp: Option<usize>,
+    text_underline: Option<usize>,
+}
+
+fn resolve_text_field_abs(map: &StyleOffsetMap, name: &str) -> Option<usize> {
+    let base = map.field("text").unwrap_or(0);
+    if let Some(rel) = map.text_field(name) {
+        return Some(base + rel);
+    }
+    match name {
+        "font_weight" => map.field("font_weight").or(Some(base + 0x30)),
+        "font_size" => map.field("font_size").or(Some(base + 0x38)),
+        "strikethrough" => map.field("strikethrough").or(Some(base + 0x40)),
+        "line_height" => map.field("line_height").or(Some(base + 0x58)),
+        "font_family" => map.field("font_family").or(Some(base + 0x60)),
+        "color" => map
+            .field("text_color")
+            .or_else(|| map.field("color"))
+            .or(Some(base + 0x88)),
+        "background_color" => map.field("background_color").or(Some(base + 0x9C)),
+        "underline" => map.field("underline").or(Some(base + 0xB0)),
+        _ => None,
+    }
+}
+
+impl ResolvedStyleOffsets {
+    fn from_map(map: &StyleOffsetMap) -> Self {
+        Self {
+            background: map.field("background"),
+            border_color: map.field("border_color"),
+            opacity: map.field("opacity"),
+            corner_radii: map.field("corner_radii"),
+            border_widths: map.field("border_widths"),
+            visibility: map.field("visibility"),
+            display: map.field("display"),
+            position: map.field("position"),
+            overflow: map.field("overflow"),
+            flex_direction: map.field("flex_direction"),
+            gap: map.field("gap"),
+            flex_grow: map.field("flex_grow"),
+            flex_shrink: map.field("flex_shrink"),
+            align_items: map.field("align_items"),
+            justify_content: map.field("justify_content"),
+            aspect_ratio: map.field("aspect_ratio"),
+            scrollbar_width: map.field("scrollbar_width"),
+            padding: map.field("padding"),
+            margin: map.field("margin"),
+            inset: map.field("inset"),
+            size: map.field("size"),
+            min_size: map.field("min_size"),
+            max_size: map.field("max_size"),
+            flex_basis: map.field("flex_basis"),
+            flex_wrap: map.field("flex_wrap"),
+            mouse_cursor: map.field("mouse_cursor"),
+            text_color: resolve_text_field_abs(map, "color"),
+            text_font_size: resolve_text_field_abs(map, "font_size"),
+            text_font_weight: resolve_text_field_abs(map, "font_weight"),
+            text_line_height: resolve_text_field_abs(map, "line_height"),
+            text_font_family: resolve_text_field_abs(map, "font_family"),
+            text_background_color: resolve_text_field_abs(map, "background_color"),
+            text_strikethrough: resolve_text_field_abs(map, "strikethrough"),
+            text_overflow: resolve_text_field_abs(map, "text_overflow"),
+            text_white_space: resolve_text_field_abs(map, "white_space"),
+            text_line_clamp: resolve_text_field_abs(map, "line_clamp"),
+            text_underline: resolve_text_field_abs(map, "underline"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StyleRefinementPatcher {
     map: StyleOffsetMap,
+    offsets: ResolvedStyleOffsets,
     valid: bool,
 }
 
@@ -333,7 +444,12 @@ impl StyleRefinementPatcher {
                 "text field offset out of TextStyleRefinement bounds".to_owned(),
             ));
         }
-        Ok(Self { map, valid: true })
+        let offsets = ResolvedStyleOffsets::from_map(&map);
+        Ok(Self {
+            map,
+            offsets,
+            valid: true,
+        })
     }
 
     pub fn canonical() -> Self {
@@ -353,25 +469,7 @@ impl StyleRefinementPatcher {
     }
 
     pub fn text_field_abs(&self, name: &str) -> Option<usize> {
-        let base = self.map.field("text").unwrap_or(0);
-        if let Some(rel) = self.map.text_field(name) {
-            return Some(base + rel);
-        }
-        match name {
-            "font_weight" => self.map.field("font_weight").or(Some(base + 0x30)),
-            "font_size" => self.map.field("font_size").or(Some(base + 0x38)),
-            "strikethrough" => self.map.field("strikethrough").or(Some(base + 0x40)),
-            "line_height" => self.map.field("line_height").or(Some(base + 0x58)),
-            "font_family" => self.map.field("font_family").or(Some(base + 0x60)),
-            "color" => self
-                .map
-                .field("text_color")
-                .or_else(|| self.map.field("color"))
-                .or(Some(base + 0x88)),
-            "background_color" => self.map.field("background_color").or(Some(base + 0x9C)),
-            "underline" => self.map.field("underline").or(Some(base + 0xB0)),
-            _ => None,
-        }
+        resolve_text_field_abs(&self.map, name)
     }
 
     pub fn resolve_box_model_owner(&self, caps: SunriseCaps) -> BoxModelOwner {
@@ -402,11 +500,24 @@ impl StyleRefinementPatcher {
                 "buffer too small for StyleRefinement".to_owned(),
             ));
         }
+        let scale = zoom();
+        Ok(self.patch_buffer_with_zoom(buf, taffy, visual, tokens, apply_box_model, scale))
+    }
+
+    fn patch_buffer_with_zoom(
+        &self,
+        buf: &mut [u8],
+        taffy: &TaffyPatch,
+        visual: &VisualStylePatch,
+        tokens: &ManaThemeTokens,
+        apply_box_model: bool,
+        scale: f32,
+    ) -> usize {
+        let offsets = &self.offsets;
         let mut writes = 0usize;
 
         if let Some(bg) = &visual.background {
-            if let (Some(off), Some(rgba)) = (self.map.field("background"), tokens.resolve_color(bg))
-            {
+            if let (Some(off), Some(rgba)) = (offsets.background, tokens.resolve_color(bg)) {
                 if off + 72 <= buf.len() {
                     let hsla = srgba_to_hsla(rgba);
                     write_u32_le(buf, off, 0);
@@ -421,10 +532,9 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(border_col) = &visual.border_color {
-            if let (Some(off), Some(rgba)) = (
-                self.map.field("border_color"),
-                tokens.resolve_color(border_col),
-            ) {
+            if let (Some(off), Some(rgba)) =
+                (offsets.border_color, tokens.resolve_color(border_col))
+            {
                 if off + 20 <= buf.len() {
                     let hsla = srgba_to_hsla(rgba);
                     write_u32_le(buf, off, 1);
@@ -437,7 +547,7 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(text_col) = &visual.text_color {
-            if let (Some(off), Some(rgba)) = (self.text_field_abs("color"), tokens.resolve_color(text_col)) {
+            if let (Some(off), Some(rgba)) = (offsets.text_color, tokens.resolve_color(text_col)) {
                 if off + 20 <= buf.len() {
                     let hsla = srgba_to_hsla(rgba);
                     write_u32_le(buf, off, 1);
@@ -450,16 +560,16 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(fs) = visual.font_size {
-            if let Some(off) = self.text_field_abs("font_size") {
+            if let Some(off) = offsets.text_font_size {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, encode_px(zoomed(fs)));
+                    write_u64_le(buf, off, encode_px(zoomed_with(fs, scale)));
                     writes += 1;
                 }
             }
         }
 
         if let Some(fw) = visual.font_weight {
-            if let Some(off) = self.text_field_abs("font_weight") {
+            if let Some(off) = offsets.text_font_weight {
                 if off + 8 <= buf.len() {
                     write_u32_le(buf, off, 1);
                     write_f32_le(buf, off + 4, fw as f32);
@@ -469,16 +579,16 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(lh) = visual.line_height {
-            if let Some(off) = self.text_field_abs("line_height") {
+            if let Some(off) = offsets.text_line_height {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, encode_px(zoomed(lh)));
+                    write_u64_le(buf, off, encode_px(zoomed_with(lh, scale)));
                     writes += 1;
                 }
             }
         }
 
         if let Some(ref fam) = visual.font_family {
-            if let Some(off) = self.text_field_abs("font_family") {
+            if let Some(off) = offsets.text_font_family {
                 if off + 24 <= buf.len() {
                     let ss = crate::settings_shell::make_shared_string_24_static(fam);
                     buf[off..off + 24].copy_from_slice(&ss);
@@ -488,7 +598,7 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(opacity) = visual.opacity {
-            if let Some(off) = self.map.field("opacity") {
+            if let Some(off) = offsets.opacity {
                 if off + 8 <= buf.len() {
                     write_u32_le(buf, off, 1);
                     write_f32_le(buf, off + 4, opacity.clamp(0.0, 1.0));
@@ -498,27 +608,39 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(radii) = visual.corner_radii {
-            if let Some(off) = self.map.field("corner_radii") {
+            if let Some(off) = offsets.corner_radii {
                 if off + 32 <= buf.len() {
-                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Px(radii.top)));
-                    write_u64_le(buf, off + 8, encode_gpui_length(LengthValue::Px(radii.right)));
+                    write_u64_le(
+                        buf,
+                        off,
+                        encode_gpui_length_with_zoom(LengthValue::Px(radii.top), scale),
+                    );
+                    write_u64_le(
+                        buf,
+                        off + 8,
+                        encode_gpui_length_with_zoom(LengthValue::Px(radii.right), scale),
+                    );
                     write_u64_le(
                         buf,
                         off + 16,
-                        encode_gpui_length(LengthValue::Px(radii.bottom)),
+                        encode_gpui_length_with_zoom(LengthValue::Px(radii.bottom), scale),
                     );
-                    write_u64_le(buf, off + 24, encode_gpui_length(LengthValue::Px(radii.left)));
+                    write_u64_le(
+                        buf,
+                        off + 24,
+                        encode_gpui_length_with_zoom(LengthValue::Px(radii.left), scale),
+                    );
                     writes += 1;
                 }
             }
         }
 
         if let Some(borders) = visual.border_widths {
-            if let Some(off) = self.map.field("border_widths") {
+            if let Some(off) = offsets.border_widths {
                 if off + 32 <= buf.len() {
                     let sides = [borders.top, borders.right, borders.bottom, borders.left];
                     for (idx, px) in sides.into_iter().enumerate() {
-                        write_u64_le(buf, off + idx * 8, encode_px(zoomed_line(px)));
+                        write_u64_le(buf, off + idx * 8, encode_px(zoomed_line_with(px, scale)));
                     }
                     writes += 1;
                 }
@@ -526,7 +648,7 @@ impl StyleRefinementPatcher {
         }
 
         if let Some(hidden) = visual.visibility_hidden {
-            if let Some(off) = self.map.field("visibility") {
+            if let Some(off) = offsets.visibility {
                 buf[off] = if hidden { 1 } else { 0 };
                 writes += 1;
             }
@@ -534,7 +656,7 @@ impl StyleRefinementPatcher {
 
         if apply_box_model {
             if let Some(display) = taffy.display {
-                if let Some(off) = self.map.field("display") {
+                if let Some(off) = offsets.display {
                     buf[off] = match display {
                         DisplayValue::Block => 0,
                         DisplayValue::Flex => 1,
@@ -546,7 +668,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(pos) = taffy.position {
-                if let Some(off) = self.map.field("position") {
+                if let Some(off) = offsets.position {
                     buf[off] = match pos {
                         PositionValue::Relative => 0,
                         PositionValue::Absolute => 1,
@@ -556,7 +678,7 @@ impl StyleRefinementPatcher {
             }
 
             if taffy.overflow_x.is_some() || taffy.overflow_y.is_some() {
-                if let Some(off) = self.map.field("overflow") {
+                if let Some(off) = offsets.overflow {
                     if off + 2 <= buf.len() {
                         if let Some(ox) = taffy.overflow_x {
                             buf[off] = encode_overflow(ox);
@@ -571,7 +693,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(dir) = taffy.flex_direction {
-                if let Some(off) = self.map.field("flex_direction") {
+                if let Some(off) = offsets.flex_direction {
                     buf[off] = match dir {
                         FlexDir::Row => 0,
                         FlexDir::Column => 1,
@@ -581,13 +703,13 @@ impl StyleRefinementPatcher {
             }
 
             if taffy.gap_x.is_some() || taffy.gap_y.is_some() {
-                if let Some(off) = self.map.field("gap") {
-                    writes += write_optional_size(buf, off, taffy.gap_x, taffy.gap_y);
+                if let Some(off) = offsets.gap {
+                    writes += write_optional_size(buf, off, taffy.gap_x, taffy.gap_y, scale);
                 }
             }
 
             if let Some(grow) = taffy.flex_grow {
-                if let Some(off) = self.map.field("flex_grow") {
+                if let Some(off) = offsets.flex_grow {
                     if off + 8 <= buf.len() {
                         write_u32_le(buf, off, 1);
                         write_f32_le(buf, off + 4, grow);
@@ -597,7 +719,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(shrink) = taffy.flex_shrink {
-                if let Some(off) = self.map.field("flex_shrink") {
+                if let Some(off) = offsets.flex_shrink {
                     if off + 8 <= buf.len() {
                         write_u32_le(buf, off, 1);
                         write_f32_le(buf, off + 4, shrink);
@@ -607,7 +729,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(ai) = taffy.align_items {
-                if let Some(off) = self.map.field("align_items") {
+                if let Some(off) = offsets.align_items {
                     if off < buf.len() {
                         buf[off] = encode_align(ai);
                         writes += 1;
@@ -616,7 +738,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(jc) = taffy.justify_content {
-                if let Some(off) = self.map.field("justify_content") {
+                if let Some(off) = offsets.justify_content {
                     if off < buf.len() {
                         buf[off] = encode_justify(jc);
                         writes += 1;
@@ -625,7 +747,7 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(aspect) = taffy.aspect_ratio {
-                if let Some(off) = self.map.field("aspect_ratio") {
+                if let Some(off) = offsets.aspect_ratio {
                     if off + 8 <= buf.len() {
                         write_u32_le(buf, off, 1);
                         write_f32_le(buf, off + 4, aspect);
@@ -635,52 +757,58 @@ impl StyleRefinementPatcher {
             }
 
             if let Some(sbw) = taffy.scrollbar_width {
-                if let Some(off) = self.map.field("scrollbar_width") {
+                if let Some(off) = offsets.scrollbar_width {
                     if off + 8 <= buf.len() {
-                        write_u64_le(buf, off, encode_gpui_length(LengthValue::Px(sbw)));
+                        write_u64_le(
+                            buf,
+                            off,
+                            encode_gpui_length_with_zoom(LengthValue::Px(sbw), scale),
+                        );
                         writes += 1;
                     }
                 }
             }
 
             if let Some(padding) = taffy.padding {
-                if let Some(off) = self.map.field("padding") {
-                    writes += write_optional_edges(buf, off, padding);
+                if let Some(off) = offsets.padding {
+                    writes += write_optional_edges(buf, off, padding, scale);
                 }
             }
 
             if let Some(margin) = taffy.margin {
-                if let Some(off) = self.map.field("margin") {
-                    writes += write_optional_edges(buf, off, margin);
+                if let Some(off) = offsets.margin {
+                    writes += write_optional_edges(buf, off, margin, scale);
                 }
             }
 
             if let Some(inset) = taffy.inset {
-                if let Some(off) = self.map.field("inset") {
-                    writes += write_optional_edges(buf, off, inset);
+                if let Some(off) = offsets.inset {
+                    writes += write_optional_edges(buf, off, inset, scale);
                 }
             }
 
             if taffy.width.is_some() || taffy.height.is_some() {
-                if let Some(off) = self.map.field("size") {
-                    writes += write_optional_size(buf, off, taffy.width, taffy.height);
+                if let Some(off) = offsets.size {
+                    writes += write_optional_size(buf, off, taffy.width, taffy.height, scale);
                 }
             }
 
             if taffy.min_width.is_some() || taffy.min_height.is_some() {
-                if let Some(off) = self.map.field("min_size") {
-                    writes += write_optional_size(buf, off, taffy.min_width, taffy.min_height);
+                if let Some(off) = offsets.min_size {
+                    writes +=
+                        write_optional_size(buf, off, taffy.min_width, taffy.min_height, scale);
                 }
             }
 
             if taffy.max_width.is_some() || taffy.max_height.is_some() {
-                if let Some(off) = self.map.field("max_size") {
-                    writes += write_optional_size(buf, off, taffy.max_width, taffy.max_height);
+                if let Some(off) = offsets.max_size {
+                    writes +=
+                        write_optional_size(buf, off, taffy.max_width, taffy.max_height, scale);
                 }
             }
         }
 
-        Ok(writes)
+        writes
     }
 
     pub fn patch_buffer_extended(
@@ -692,17 +820,25 @@ impl StyleRefinementPatcher {
         tokens: &ManaThemeTokens,
         apply_box_model: bool,
     ) -> Result<usize, GpuiError> {
-        let mut writes = self.patch_buffer(buf, taffy, visual, tokens, apply_box_model)?;
+        if !self.valid || buf.len() < self.map.struct_size {
+            return Err(GpuiError::InvalidStyleMap(
+                "buffer too small for StyleRefinement".to_owned(),
+            ));
+        }
+        let scale = zoom();
+        let offsets = &self.offsets;
+        let mut writes =
+            self.patch_buffer_with_zoom(buf, taffy, visual, tokens, apply_box_model, scale);
         if let Some(basis) = extra.flex_basis {
-            if let Some(off) = self.map.field("flex_basis") {
+            if let Some(off) = offsets.flex_basis {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, encode_gpui_length(basis));
+                    write_u64_le(buf, off, encode_gpui_length_with_zoom(basis, scale));
                     writes += 1;
                 }
             }
         }
         if extra.flex_reverse {
-            if let Some(off) = self.map.field("flex_direction") {
+            if let Some(off) = offsets.flex_direction {
                 buf[off] = match taffy.flex_direction {
                     Some(FlexDir::Column) => FLEX_COLUMN_REVERSE,
                     _ => FLEX_ROW_REVERSE,
@@ -711,7 +847,7 @@ impl StyleRefinementPatcher {
             }
         }
         if let Some(wrap) = extra.flex_wrap {
-            if let Some(off) = self.map.field("flex_wrap") {
+            if let Some(off) = offsets.flex_wrap {
                 if off < buf.len() {
                     buf[off] = if wrap { 1 } else { 0 };
                     writes += 1;
@@ -719,7 +855,7 @@ impl StyleRefinementPatcher {
             }
         }
         if let Some(cursor) = extra.mouse_cursor {
-            if let Some(off) = self.map.field("mouse_cursor") {
+            if let Some(off) = offsets.mouse_cursor {
                 if off < buf.len() {
                     buf[off] = cursor;
                     writes += 1;
@@ -727,12 +863,16 @@ impl StyleRefinementPatcher {
             }
         }
         if let Some(edges) = extra.border_widths_opt {
-            if let Some(off) = self.map.field("border_widths") {
+            if let Some(off) = offsets.border_widths {
                 if off + 32 <= buf.len() {
                     for (idx, edge) in edges.iter().enumerate() {
                         if let Some(px) = edge {
                             if *px > 0.0 {
-                                write_u64_le(buf, off + idx * 8, encode_px(zoomed_line(*px)));
+                                write_u64_le(
+                                    buf,
+                                    off + idx * 8,
+                                    encode_px(zoomed_line_with(*px, scale)),
+                                );
                                 writes += 1;
                             }
                         }
@@ -741,22 +881,31 @@ impl StyleRefinementPatcher {
             }
         }
         if extra.clear_max_width {
-            if let Some(off) = self.map.field("max_size") {
+            if let Some(off) = offsets.max_size {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Auto));
+                    write_u64_le(
+                        buf,
+                        off,
+                        encode_gpui_length_with_zoom(LengthValue::Auto, scale),
+                    );
                     writes += 1;
                 }
             }
         } else if extra.max_width_relative_one {
-            if let Some(off) = self.map.field("max_size") {
+            if let Some(off) = offsets.max_size {
                 if off + 8 <= buf.len() {
-                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Percent(100.0)));
+                    write_u64_le(
+                        buf,
+                        off,
+                        encode_gpui_length_with_zoom(LengthValue::Percent(100.0), scale),
+                    );
                     writes += 1;
                 }
             }
         }
         if let Some(ref bg) = extra.text_bg_color {
-            if let (Some(off), Some(rgba)) = (self.text_field_abs("background_color"), tokens.resolve_color(bg)) {
+            if let (Some(off), Some(rgba)) = (offsets.text_background_color, tokens.resolve_color(bg))
+            {
                 if off + 20 <= buf.len() {
                     let hsla = srgba_to_hsla(rgba);
                     write_u32_le(buf, off, 1);
@@ -768,7 +917,7 @@ impl StyleRefinementPatcher {
             }
         }
         if extra.strikethrough {
-            if let Some(off) = self.text_field_abs("strikethrough") {
+            if let Some(off) = offsets.text_strikethrough {
                 if off + 4 <= buf.len() {
                     write_u32_le(buf, off, 1);
                     writes += 1;
@@ -776,7 +925,7 @@ impl StyleRefinementPatcher {
             }
         }
         if extra.truncate || extra.max_lines.is_some() {
-            if let Some(off) = self.text_field_abs("text_overflow") {
+            if let Some(off) = offsets.text_overflow {
                 if off + 32 <= buf.len() {
                     write_u64_le(buf, off, 0);
                     let ellipsis = crate::settings_shell::make_shared_string_24_static("\u{2026}");
@@ -786,7 +935,7 @@ impl StyleRefinementPatcher {
             }
         }
         if extra.truncate || extra.nowrap {
-            if let Some(off) = self.text_field_abs("white_space") {
+            if let Some(off) = offsets.text_white_space {
                 if off < buf.len() {
                     buf[off] = WHITE_SPACE_NOWRAP;
                     writes += 1;
@@ -794,7 +943,7 @@ impl StyleRefinementPatcher {
             }
         }
         if let Some(lines) = extra.max_lines {
-            if let Some(off) = self.text_field_abs("line_clamp") {
+            if let Some(off) = offsets.text_line_clamp {
                 if off + 16 <= buf.len() {
                     write_u64_le(buf, off, 1);
                     write_u64_le(buf, off + 8, lines as u64);
@@ -803,7 +952,7 @@ impl StyleRefinementPatcher {
             }
         }
         if extra.underline {
-            if let Some(off) = self.text_field_abs("underline") {
+            if let Some(off) = offsets.text_underline {
                 if off + 4 <= buf.len() {
                     write_u32_le(buf, off, 1);
                     writes += 1;
@@ -844,14 +993,19 @@ fn encode_overflow(ov: OverflowValue) -> u8 {
     }
 }
 
-fn write_optional_edges(buf: &mut [u8], off: usize, edges: [Option<LengthValue>; 4]) -> usize {
+fn write_optional_edges(
+    buf: &mut [u8],
+    off: usize,
+    edges: [Option<LengthValue>; 4],
+    scale: f32,
+) -> usize {
     if off + 32 > buf.len() {
         return 0;
     }
     let mut written = 0usize;
     for (idx, edge) in edges.iter().enumerate() {
         if let Some(val) = edge {
-            write_u64_le(buf, off + idx * 8, encode_gpui_length(*val));
+            write_u64_le(buf, off + idx * 8, encode_gpui_length_with_zoom(*val, scale));
             written += 1;
         }
     }
@@ -863,17 +1017,18 @@ fn write_optional_size(
     off: usize,
     width: Option<LengthValue>,
     height: Option<LengthValue>,
+    scale: f32,
 ) -> usize {
     if off + 16 > buf.len() {
         return 0;
     }
     let mut written = 0usize;
     if let Some(w) = width {
-        write_u64_le(buf, off, encode_gpui_length(w));
+        write_u64_le(buf, off, encode_gpui_length_with_zoom(w, scale));
         written += 1;
     }
     if let Some(h) = height {
-        write_u64_le(buf, off + 8, encode_gpui_length(h));
+        write_u64_le(buf, off + 8, encode_gpui_length_with_zoom(h, scale));
         written += 1;
     }
     written
@@ -1365,4 +1520,579 @@ pub unsafe extern "C" fn sunrise_mana_palette_pool_64_detour(
     },
         fallback => out_sret,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zoom::with_zoom_for_tests;
+    use sunrise_abi::Edges;
+
+    fn full_patches() -> (TaffyPatch, VisualStylePatch, StyleExtraPatch) {
+        let px = |v: f32| Some(LengthValue::Px(v));
+        let taffy = TaffyPatch {
+            display: Some(DisplayValue::Flex),
+            position: Some(PositionValue::Absolute),
+            overflow_x: Some(OverflowValue::Hidden),
+            overflow_y: Some(OverflowValue::Scroll),
+            flex_direction: Some(FlexDir::Column),
+            gap_x: px(6.0),
+            gap_y: px(8.0),
+            flex_grow: Some(1.0),
+            flex_shrink: Some(0.5),
+            align_items: Some(AlignValue::Center),
+            justify_content: Some(JustifyValue::SpaceBetween),
+            aspect_ratio: Some(1.5),
+            scrollbar_width: Some(8.0),
+            padding: Some([px(4.0), px(8.0), px(12.0), px(16.0)]),
+            margin: Some([px(2.0), px(4.0), px(6.0), px(8.0)]),
+            inset: Some([px(1.0), px(2.0), px(3.0), px(4.0)]),
+            width: px(120.0),
+            height: Some(LengthValue::Percent(50.0)),
+            min_width: px(60.0),
+            min_height: px(24.0),
+            max_width: px(240.0),
+            max_height: px(96.0),
+            ..Default::default()
+        };
+        let visual = VisualStylePatch {
+            background: Some(ColorValue::Rgba(49, 51, 56, 255)),
+            border_color: Some(ColorValue::Rgba(88, 101, 242, 255)),
+            text_color: Some(ColorValue::Rgba(242, 243, 245, 255)),
+            font_size: Some(16.0),
+            font_weight: Some(600),
+            line_height: Some(22.0),
+            font_family: Some("gg sans".to_owned()),
+            opacity: Some(0.85),
+            corner_radii: Some(Edges::all(8.0)),
+            border_widths: Some(Edges::all(1.0)),
+            visibility_hidden: Some(true),
+            ..Default::default()
+        };
+        let extra = StyleExtraPatch {
+            flex_basis: px(100.0),
+            flex_wrap: Some(true),
+            flex_reverse: true,
+            mouse_cursor: Some(2),
+            border_widths_opt: Some([Some(1.0), Some(2.0), None, Some(3.0)]),
+            max_width_relative_one: true,
+            clear_max_width: false,
+            text_bg_color: Some(ColorValue::Rgba(30, 31, 34, 255)),
+            underline: true,
+            strikethrough: true,
+            nowrap: true,
+            truncate: true,
+            max_lines: Some(3),
+        };
+        (taffy, visual, extra)
+    }
+
+    /// Reference uncached implementation matching the original `BTreeMap` + per-field `zoom()`
+    /// logic, used to verify bit-for-bit equivalence across canonical/legacy maps and zoom scales.
+    fn reference_patch_buffer_extended(
+        patcher: &StyleRefinementPatcher,
+        buf: &mut [u8],
+        taffy: &TaffyPatch,
+        visual: &VisualStylePatch,
+        extra: &StyleExtraPatch,
+        tokens: &ManaThemeTokens,
+        apply_box_model: bool,
+        include_extended: bool,
+    ) -> usize {
+        let map = patcher.map();
+        let mut writes = 0usize;
+
+        if let Some(bg) = &visual.background {
+            if let (Some(off), Some(rgba)) = (map.field("background"), tokens.resolve_color(bg)) {
+                if off + 72 <= buf.len() {
+                    let hsla = srgba_to_hsla(rgba);
+                    write_u32_le(buf, off, 0);
+                    write_u32_le(buf, off + 4, 0);
+                    for (i, c) in hsla.iter().enumerate() {
+                        write_f32_le(buf, off + 8 + i * 4, *c);
+                    }
+                    buf[off + 24..off + 72].fill(0);
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(border_col) = &visual.border_color {
+            if let (Some(off), Some(rgba)) =
+                (map.field("border_color"), tokens.resolve_color(border_col))
+            {
+                if off + 20 <= buf.len() {
+                    let hsla = srgba_to_hsla(rgba);
+                    write_u32_le(buf, off, 1);
+                    for (i, c) in hsla.iter().enumerate() {
+                        write_f32_le(buf, off + 4 + i * 4, *c);
+                    }
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(text_col) = &visual.text_color {
+            if let (Some(off), Some(rgba)) =
+                (patcher.text_field_abs("color"), tokens.resolve_color(text_col))
+            {
+                if off + 20 <= buf.len() {
+                    let hsla = srgba_to_hsla(rgba);
+                    write_u32_le(buf, off, 1);
+                    for (i, c) in hsla.iter().enumerate() {
+                        write_f32_le(buf, off + 4 + i * 4, *c);
+                    }
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(fs) = visual.font_size {
+            if let Some(off) = patcher.text_field_abs("font_size") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, encode_px(crate::zoom::zoomed(fs)));
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(fw) = visual.font_weight {
+            if let Some(off) = patcher.text_field_abs("font_weight") {
+                if off + 8 <= buf.len() {
+                    write_u32_le(buf, off, 1);
+                    write_f32_le(buf, off + 4, fw as f32);
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(lh) = visual.line_height {
+            if let Some(off) = patcher.text_field_abs("line_height") {
+                if off + 8 <= buf.len() {
+                    write_u64_le(buf, off, encode_px(crate::zoom::zoomed(lh)));
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(ref fam) = visual.font_family {
+            if let Some(off) = patcher.text_field_abs("font_family") {
+                if off + 24 <= buf.len() {
+                    let ss = crate::settings_shell::make_shared_string_24_static(fam);
+                    buf[off..off + 24].copy_from_slice(&ss);
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(opacity) = visual.opacity {
+            if let Some(off) = map.field("opacity") {
+                if off + 8 <= buf.len() {
+                    write_u32_le(buf, off, 1);
+                    write_f32_le(buf, off + 4, opacity.clamp(0.0, 1.0));
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(radii) = visual.corner_radii {
+            if let Some(off) = map.field("corner_radii") {
+                if off + 32 <= buf.len() {
+                    write_u64_le(buf, off, encode_gpui_length(LengthValue::Px(radii.top)));
+                    write_u64_le(buf, off + 8, encode_gpui_length(LengthValue::Px(radii.right)));
+                    write_u64_le(
+                        buf,
+                        off + 16,
+                        encode_gpui_length(LengthValue::Px(radii.bottom)),
+                    );
+                    write_u64_le(buf, off + 24, encode_gpui_length(LengthValue::Px(radii.left)));
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(borders) = visual.border_widths {
+            if let Some(off) = map.field("border_widths") {
+                if off + 32 <= buf.len() {
+                    for (idx, px) in [borders.top, borders.right, borders.bottom, borders.left]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        write_u64_le(buf, off + idx * 8, encode_px(crate::zoom::zoomed_line(px)));
+                    }
+                    writes += 1;
+                }
+            }
+        }
+        if let Some(hidden) = visual.visibility_hidden {
+            if let Some(off) = map.field("visibility") {
+                buf[off] = if hidden { 1 } else { 0 };
+                writes += 1;
+            }
+        }
+        if apply_box_model {
+            if let Some(display) = taffy.display {
+                if let Some(off) = map.field("display") {
+                    buf[off] = match display {
+                        DisplayValue::Block => 0,
+                        DisplayValue::Flex => 1,
+                        DisplayValue::Grid => 2,
+                        DisplayValue::None => 3,
+                    };
+                    writes += 1;
+                }
+            }
+            if let Some(pos) = taffy.position {
+                if let Some(off) = map.field("position") {
+                    buf[off] = match pos {
+                        PositionValue::Relative => 0,
+                        PositionValue::Absolute => 1,
+                    };
+                    writes += 1;
+                }
+            }
+            if taffy.overflow_x.is_some() || taffy.overflow_y.is_some() {
+                if let Some(off) = map.field("overflow") {
+                    if off + 2 <= buf.len() {
+                        if let Some(ox) = taffy.overflow_x {
+                            buf[off] = encode_overflow(ox);
+                            writes += 1;
+                        }
+                        if let Some(oy) = taffy.overflow_y {
+                            buf[off + 1] = encode_overflow(oy);
+                            writes += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(dir) = taffy.flex_direction {
+                if let Some(off) = map.field("flex_direction") {
+                    buf[off] = match dir {
+                        FlexDir::Row => 0,
+                        FlexDir::Column => 1,
+                    };
+                    writes += 1;
+                }
+            }
+            if taffy.gap_x.is_some() || taffy.gap_y.is_some() {
+                if let Some(off) = map.field("gap") {
+                    writes += write_optional_size(buf, off, taffy.gap_x, taffy.gap_y, zoom());
+                }
+            }
+            if let Some(grow) = taffy.flex_grow {
+                if let Some(off) = map.field("flex_grow") {
+                    if off + 8 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        write_f32_le(buf, off + 4, grow);
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(shrink) = taffy.flex_shrink {
+                if let Some(off) = map.field("flex_shrink") {
+                    if off + 8 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        write_f32_le(buf, off + 4, shrink);
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(ai) = taffy.align_items {
+                if let Some(off) = map.field("align_items") {
+                    if off < buf.len() {
+                        buf[off] = encode_align(ai);
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(jc) = taffy.justify_content {
+                if let Some(off) = map.field("justify_content") {
+                    if off < buf.len() {
+                        buf[off] = encode_justify(jc);
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(aspect) = taffy.aspect_ratio {
+                if let Some(off) = map.field("aspect_ratio") {
+                    if off + 8 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        write_f32_le(buf, off + 4, aspect);
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(sbw) = taffy.scrollbar_width {
+                if let Some(off) = map.field("scrollbar_width") {
+                    if off + 8 <= buf.len() {
+                        write_u64_le(buf, off, encode_gpui_length(LengthValue::Px(sbw)));
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(padding) = taffy.padding {
+                if let Some(off) = map.field("padding") {
+                    writes += write_optional_edges(buf, off, padding, zoom());
+                }
+            }
+            if let Some(margin) = taffy.margin {
+                if let Some(off) = map.field("margin") {
+                    writes += write_optional_edges(buf, off, margin, zoom());
+                }
+            }
+            if let Some(inset) = taffy.inset {
+                if let Some(off) = map.field("inset") {
+                    writes += write_optional_edges(buf, off, inset, zoom());
+                }
+            }
+            if taffy.width.is_some() || taffy.height.is_some() {
+                if let Some(off) = map.field("size") {
+                    writes += write_optional_size(buf, off, taffy.width, taffy.height, zoom());
+                }
+            }
+            if taffy.min_width.is_some() || taffy.min_height.is_some() {
+                if let Some(off) = map.field("min_size") {
+                    writes +=
+                        write_optional_size(buf, off, taffy.min_width, taffy.min_height, zoom());
+                }
+            }
+            if taffy.max_width.is_some() || taffy.max_height.is_some() {
+                if let Some(off) = map.field("max_size") {
+                    writes +=
+                        write_optional_size(buf, off, taffy.max_width, taffy.max_height, zoom());
+                }
+            }
+        }
+        if include_extended {
+            if let Some(basis) = extra.flex_basis {
+                if let Some(off) = map.field("flex_basis") {
+                    if off + 8 <= buf.len() {
+                        write_u64_le(buf, off, encode_gpui_length(basis));
+                        writes += 1;
+                    }
+                }
+            }
+            if extra.flex_reverse {
+                if let Some(off) = map.field("flex_direction") {
+                    buf[off] = match taffy.flex_direction {
+                        Some(FlexDir::Column) => FLEX_COLUMN_REVERSE,
+                        _ => FLEX_ROW_REVERSE,
+                    };
+                    writes += 1;
+                }
+            }
+            if let Some(wrap) = extra.flex_wrap {
+                if let Some(off) = map.field("flex_wrap") {
+                    if off < buf.len() {
+                        buf[off] = if wrap { 1 } else { 0 };
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(cursor) = extra.mouse_cursor {
+                if let Some(off) = map.field("mouse_cursor") {
+                    if off < buf.len() {
+                        buf[off] = cursor;
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(edges) = extra.border_widths_opt {
+                if let Some(off) = map.field("border_widths") {
+                    if off + 32 <= buf.len() {
+                        for (idx, edge) in edges.iter().enumerate() {
+                            if let Some(px) = edge {
+                                if *px > 0.0 {
+                                    write_u64_le(
+                                        buf,
+                                        off + idx * 8,
+                                        encode_px(crate::zoom::zoomed_line(*px)),
+                                    );
+                                    writes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if extra.clear_max_width {
+                if let Some(off) = map.field("max_size") {
+                    if off + 8 <= buf.len() {
+                        write_u64_le(buf, off, encode_gpui_length(LengthValue::Auto));
+                        writes += 1;
+                    }
+                }
+            } else if extra.max_width_relative_one {
+                if let Some(off) = map.field("max_size") {
+                    if off + 8 <= buf.len() {
+                        write_u64_le(buf, off, encode_gpui_length(LengthValue::Percent(100.0)));
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(ref bg) = extra.text_bg_color {
+                if let (Some(off), Some(rgba)) = (
+                    patcher.text_field_abs("background_color"),
+                    tokens.resolve_color(bg),
+                ) {
+                    if off + 20 <= buf.len() {
+                        let hsla = srgba_to_hsla(rgba);
+                        write_u32_le(buf, off, 1);
+                        for (i, c) in hsla.iter().enumerate() {
+                            write_f32_le(buf, off + 4 + i * 4, *c);
+                        }
+                        writes += 1;
+                    }
+                }
+            }
+            if extra.strikethrough {
+                if let Some(off) = patcher.text_field_abs("strikethrough") {
+                    if off + 4 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        writes += 1;
+                    }
+                }
+            }
+            if extra.truncate || extra.max_lines.is_some() {
+                if let Some(off) = patcher.text_field_abs("text_overflow") {
+                    if off + 32 <= buf.len() {
+                        write_u64_le(buf, off, 0);
+                        let ellipsis =
+                            crate::settings_shell::make_shared_string_24_static("\u{2026}");
+                        buf[off + 8..off + 32].copy_from_slice(&ellipsis);
+                        writes += 1;
+                    }
+                }
+            }
+            if extra.truncate || extra.nowrap {
+                if let Some(off) = patcher.text_field_abs("white_space") {
+                    if off < buf.len() {
+                        buf[off] = WHITE_SPACE_NOWRAP;
+                        writes += 1;
+                    }
+                }
+            }
+            if let Some(lines) = extra.max_lines {
+                if let Some(off) = patcher.text_field_abs("line_clamp") {
+                    if off + 16 <= buf.len() {
+                        write_u64_le(buf, off, 1);
+                        write_u64_le(buf, off + 8, lines as u64);
+                        writes += 1;
+                    }
+                }
+            }
+            if extra.underline {
+                if let Some(off) = patcher.text_field_abs("underline") {
+                    if off + 4 <= buf.len() {
+                        write_u32_le(buf, off, 1);
+                        writes += 1;
+                    }
+                }
+            }
+        }
+        writes
+    }
+
+    #[test]
+    fn preresolved_patcher_matches_reference_bytes_across_maps_and_zooms() {
+        let (taffy, visual, extra) = full_patches();
+        let tokens = ManaThemeTokens::default();
+
+        // 1. Canonical map
+        let canonical = StyleRefinementPatcher::canonical();
+
+        // 2. Custom legacy map omitting `text_fields` and using a shifted `text` base (0x10)
+        // so all fallback offsets (`base + 0x30`, `0x38`, `0x40`, `0x58`, `0x60`, `0x88`,
+        // `0x9C`, `0xB0`) are exercised.
+        let mut legacy_fields = BTreeMap::new();
+        legacy_fields.insert("text".to_owned(), 0x10);
+        legacy_fields.insert("background".to_owned(), 256);
+        legacy_fields.insert("border_color".to_owned(), 336);
+        legacy_fields.insert("opacity".to_owned(), 360);
+        legacy_fields.insert("corner_radii".to_owned(), 368);
+        legacy_fields.insert("border_widths".to_owned(), 400);
+        legacy_fields.insert("padding".to_owned(), 432);
+        legacy_fields.insert("margin".to_owned(), 464);
+        legacy_fields.insert("inset".to_owned(), 496);
+        legacy_fields.insert("size".to_owned(), 528);
+        legacy_fields.insert("min_size".to_owned(), 544);
+        legacy_fields.insert("max_size".to_owned(), 560);
+        legacy_fields.insert("gap".to_owned(), 576);
+        legacy_fields.insert("flex_basis".to_owned(), 592);
+        legacy_fields.insert("flex_grow".to_owned(), 600);
+        legacy_fields.insert("flex_shrink".to_owned(), 608);
+        legacy_fields.insert("aspect_ratio".to_owned(), 616);
+        legacy_fields.insert("scrollbar_width".to_owned(), 624);
+        legacy_fields.insert("overflow".to_owned(), 632);
+        legacy_fields.insert("visibility".to_owned(), 634);
+        legacy_fields.insert("position".to_owned(), 635);
+        legacy_fields.insert("flex_wrap".to_owned(), 636);
+        legacy_fields.insert("display".to_owned(), 637);
+        legacy_fields.insert("flex_direction".to_owned(), 638);
+        legacy_fields.insert("align_items".to_owned(), 639);
+        legacy_fields.insert("justify_content".to_owned(), 640);
+        legacy_fields.insert("mouse_cursor".to_owned(), 641);
+        let legacy_map = StyleOffsetMap {
+            struct_size: 656,
+            interactivity_style_ptr_offset: INTERACTIVITY_STYLE_PTR_OFFSET,
+            fields: legacy_fields,
+            text_struct_size: 0,
+            text_fields: BTreeMap::new(),
+        };
+        let legacy = StyleRefinementPatcher::from_map(legacy_map).expect("legacy map is valid");
+
+        // Verify fallback offsets were pre-resolved on the legacy patcher.
+        assert_eq!(legacy.offsets.text_font_weight, Some(0x10 + 0x30));
+        assert_eq!(legacy.offsets.text_font_size, Some(0x10 + 0x38));
+        assert_eq!(legacy.offsets.text_strikethrough, Some(0x10 + 0x40));
+        assert_eq!(legacy.offsets.text_line_height, Some(0x10 + 0x58));
+        assert_eq!(legacy.offsets.text_font_family, Some(0x10 + 0x60));
+        assert_eq!(legacy.offsets.text_color, Some(0x10 + 0x88));
+        assert_eq!(legacy.offsets.text_background_color, Some(0x10 + 0x9C));
+        assert_eq!(legacy.offsets.text_underline, Some(0x10 + 0xB0));
+        assert_eq!(legacy.offsets.text_overflow, None);
+        assert_eq!(legacy.offsets.text_white_space, None);
+        assert_eq!(legacy.offsets.text_line_clamp, None);
+
+        for patcher in [&canonical, &legacy] {
+            let size = patcher.struct_size();
+            for scale in [0.75_f32, 1.0, 2.0] {
+                with_zoom_for_tests(scale, || {
+                    let mut actual = vec![0xA5u8; size];
+                    let mut expected = vec![0xA5u8; size];
+                    let actual_writes = patcher
+                        .patch_buffer(&mut actual, &taffy, &visual, &tokens, true)
+                        .unwrap();
+                    let expected_writes = reference_patch_buffer_extended(
+                        patcher,
+                        &mut expected,
+                        &taffy,
+                        &visual,
+                        &extra,
+                        &tokens,
+                        true,
+                        false,
+                    );
+                    assert_eq!(actual_writes, expected_writes);
+                    assert_eq!(actual, expected);
+
+                    let mut actual_ext = vec![0x5Au8; size];
+                    let mut expected_ext = vec![0x5Au8; size];
+                    let actual_ext_writes = patcher
+                        .patch_buffer_extended(
+                            &mut actual_ext,
+                            &taffy,
+                            &visual,
+                            &extra,
+                            &tokens,
+                            true,
+                        )
+                        .unwrap();
+                    let expected_ext_writes = reference_patch_buffer_extended(
+                        patcher,
+                        &mut expected_ext,
+                        &taffy,
+                        &visual,
+                        &extra,
+                        &tokens,
+                        true,
+                        true,
+                    );
+                    assert_eq!(actual_ext_writes, expected_ext_writes);
+                    assert_eq!(actual_ext, expected_ext);
+                });
+            }
+        }
+    }
 }

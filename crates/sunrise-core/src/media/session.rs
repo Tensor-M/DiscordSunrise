@@ -11,7 +11,7 @@ use windows::Media::Control::{
 };
 use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Foundation::{E_FAIL, ERROR_TIMEOUT};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, ERROR_TIMEOUT};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{Interface, Result, RuntimeType};
 
@@ -104,35 +104,39 @@ fn is_playing(session: &Session) -> bool {
 
 pub(super) struct Player {
     session: Session,
-    time_changed: EventRegistrationToken,
-    playback_changed: EventRegistrationToken,
-    song_changed: EventRegistrationToken,
+    time_changed: Option<EventRegistrationToken>,
+    playback_changed: Option<EventRegistrationToken>,
+    song_changed: Option<EventRegistrationToken>,
 }
 
 impl Player {
     fn follow(session: Session, wake: &Sender<Wake>) -> Result<Self> {
+        let mut player = Self {
+            session,
+            time_changed: None,
+            playback_changed: None,
+            song_changed: None,
+        };
         let (on_time, on_playback, on_song) = (wake.clone(), wake.clone(), wake.clone());
-        let time_changed =
-            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        player.time_changed = Some(player.session.TimelinePropertiesChanged(
+            &TypedEventHandler::new(move |_, _| {
                 let _ = on_time.send(Wake::Look);
                 Ok(())
-            }))?;
-        let playback_changed =
-            session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+            }),
+        )?);
+        player.playback_changed = Some(player.session.PlaybackInfoChanged(
+            &TypedEventHandler::new(move |_, _| {
                 let _ = on_playback.send(Wake::Look);
                 Ok(())
-            }))?;
-        let song_changed =
-            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            }),
+        )?);
+        player.song_changed = Some(player.session.MediaPropertiesChanged(
+            &TypedEventHandler::new(move |_, _| {
                 let _ = on_song.send(Wake::Song);
                 Ok(())
-            }))?;
-        Ok(Self {
-            session,
-            time_changed,
-            playback_changed,
-            song_changed,
-        })
+            }),
+        )?);
+        Ok(player)
     }
 
     pub(super) fn read(&self) -> Result<Option<MediaState>> {
@@ -207,7 +211,10 @@ impl Player {
             MediaCommand::Previous => session.TrySkipPreviousAsync(),
             MediaCommand::Seek(ms) => {
                 let start = session.GetTimelineProperties()?.StartTime()?.Duration;
-                session.TryChangePlaybackPositionAsync(start + (ms * TICKS_PER_MS) as i64)
+                let Some(target) = seek_position_ticks(start, ms) else {
+                    return Err(E_INVALIDARG.into());
+                };
+                session.TryChangePlaybackPositionAsync(target)
             }
             MediaCommand::Shuffle(on) => session.TryChangeShuffleActiveAsync(on),
             MediaCommand::Repeat(mode) => session.TryChangeAutoRepeatModeAsync(match mode {
@@ -223,8 +230,57 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        let _ = self.session.RemoveTimelinePropertiesChanged(self.time_changed);
-        let _ = self.session.RemovePlaybackInfoChanged(self.playback_changed);
-        let _ = self.session.RemoveMediaPropertiesChanged(self.song_changed);
+        if let Some(token) = self.time_changed.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
+        }
+        if let Some(token) = self.playback_changed.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(token);
+        }
+        if let Some(token) = self.song_changed.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(token);
+        }
+    }
+}
+
+fn seek_position_ticks(start: i64, ms: f64) -> Option<i64> {
+    if !ms.is_finite() {
+        return None;
+    }
+    let offset = ms.max(0.0) * TICKS_PER_MS;
+    if !offset.is_finite() || offset >= i64::MAX as f64 {
+        return None;
+    }
+    start.checked_add(offset as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_position_ticks_handles_valid_and_negative_values() {
+        assert_eq!(seek_position_ticks(1_000, 0.0), Some(1_000));
+        assert_eq!(seek_position_ticks(1_000, -0.0), Some(1_000));
+        assert_eq!(seek_position_ticks(1_000, -250.0), Some(1_000));
+        assert_eq!(seek_position_ticks(1_000, 500.0), Some(5_001_000));
+        assert_eq!(seek_position_ticks(i64::MIN, 1.0), Some(i64::MIN + 10_000));
+    }
+
+    #[test]
+    fn seek_position_ticks_rejects_non_finite_values() {
+        assert_eq!(seek_position_ticks(0, f64::NAN), None);
+        assert_eq!(seek_position_ticks(0, f64::INFINITY), None);
+        assert_eq!(seek_position_ticks(0, f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn seek_position_ticks_rejects_i64_overflow_boundaries() {
+        assert_eq!(seek_position_ticks(0, f64::MAX), None);
+        assert_eq!(seek_position_ticks(0, (i64::MAX as f64) / TICKS_PER_MS), None);
+        assert_eq!(seek_position_ticks(i64::MAX, 0.0), Some(i64::MAX));
+        assert_eq!(seek_position_ticks(i64::MAX, -10.0), Some(i64::MAX));
+        assert_eq!(seek_position_ticks(i64::MAX, 1.0), None);
+        assert_eq!(seek_position_ticks(i64::MAX - 9_999, 1.0), None);
+        assert_eq!(seek_position_ticks(i64::MAX - 10_000, 1.0), Some(i64::MAX));
     }
 }

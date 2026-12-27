@@ -606,6 +606,28 @@ fn sensitive_rest_path_detection_covers_auth_mfa_and_fail_closed_variants() {
         "",
         "   ",
         "?only=query",
+        // Percent-encoded route segments (single-encoded)
+        "/api/v10/%61uth/login",
+        "/api/v10/%41UTH/login",
+        "/api/v10/users/%40%6de",
+        "/api/v10/users/@me/%74okens",
+        "/%61pi/v10/auth/login",
+        "/api/%7610/auth/login",
+        "/api/v10/users/%40me/%6dfa/codes",
+        // Double-encoded paths (fail closed)
+        "/api/v10/channels/%252e%252e/auth/login",
+        "/api/v10/%2561uth/login",
+        // Malformed percent escapes, invalid UTF-8, and decoded control/separator bytes (fail closed)
+        "/api/v10/channels/%",
+        "/api/v10/channels/%2",
+        "/api/v10/channels/%ZZ",
+        "/api/v10/channels/%FF/messages",
+        "/api/v10/channels/123%00",
+        "/api/v10/channels/123%0a",
+        "/api/v10/channels/123%5c456",
+        "/api/v10/channels/%2e/messages",
+        "/api/v10/channels/.%2e/auth/login",
+        "/api/v10/channels/..;/auth/login",
     ];
     for path in sensitive {
         assert!(is_sensitive_rest_path(path), "expected sensitive: {path}");
