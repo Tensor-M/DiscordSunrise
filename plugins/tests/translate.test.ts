@@ -859,6 +859,31 @@ describe("batching and bounded concurrency", () => {
     expect(lastNotice()).toContain("mixed up the links and mentions");
   });
 
+  test("a language chosen while messages are translated is used for all of them", async () => {
+    for (const status of [200, 500]) {
+      start({ auto: true });
+      const answers: (() => void)[] = [];
+      host.state.fetchResponder = (url, { body }) => {
+        const to = /tl=(\w+)/.exec(url)![1];
+        const answer = json({ sentences: [{ trans: `${to} ${sentText(body)}` }], src: "de" }, to === "en" ? status : 200);
+        return new Promise((resolve) => answers.push(() => resolve(answer)));
+      };
+      below(HELLO);
+      expect(answers.length).toBe(1);
+
+      change("language", "fr");
+      answers.shift()!();
+      await settle();
+      expect(answers.length).toBe(1);
+      answers.shift()!();
+      await settle();
+      expect(below(HELLO)[0]).toBe("fr hallo welt");
+      expect(host.state.notices).toEqual([]);
+      translate.stop();
+      host.cleanup();
+    }
+  });
+
   test("duplicate texts in a batch share one cached translation result", async () => {
     start({ auto: true, service: "google-cloud", key: "made-up" });
     host.state.fetchResponder = async (_url, { body }) => {

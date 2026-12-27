@@ -495,10 +495,15 @@ interface PreparedText {
 }
 
 function prepareText(text: string): PreparedText {
-  const kept = text.match(KEPT) ?? [];
-  if (kept.length === 0) return { kept, pieces: [], payload: stripSurrogates(text) };
-  const pieces = text.split(KEPT);
-  const masked = pieces.map((piece, i) => (i < kept.length ? `${piece}⟦${i}⟧` : piece)).join("");
+  const kept: string[] = [];
+  const pieces: string[] = [];
+  let end = 0;
+  const masked = text.replace(KEPT, (found: string, at: number) => {
+    pieces.push(text.slice(end, at));
+    end = at + found.length;
+    return `⟦${kept.push(found) - 1}⟧`;
+  });
+  pieces.push(text.slice(end));
   return { kept, pieces, payload: stripSurrogates(masked) };
 }
 
@@ -742,7 +747,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.1.0",
+  version: "1.1.1",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
@@ -899,8 +904,8 @@ export default definePlugin({
         service === "google" ? MAX_AUTO_GOOGLE_FETCHES : MAX_AUTO_FETCHES;
 
       const handleAutoError = (err: unknown) => {
-        waiting.length = 0;
         if (!isRunning || generation !== runGen) return;
+        waiting.length = 0;
         breakUntil = Date.now() + SHORT_BREAK;
         ctx.notices.error(`Automatic translation stops for a minute. ${reason(err)}.`, 6000);
         offBreak?.();
@@ -936,7 +941,7 @@ export default definePlugin({
               failed = true;
               firstError = err;
             }
-            waiting.length = 0;
+            if (generation === runGen) waiting.length = 0;
           };
 
           if (isBatchService) {
@@ -996,6 +1001,7 @@ export default definePlugin({
         handleAutoError(err);
       } finally {
         isBusy = false;
+        if (generation !== runGen) void workOff();
       }
     };
 
