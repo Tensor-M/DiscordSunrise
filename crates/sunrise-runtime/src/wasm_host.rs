@@ -415,8 +415,14 @@ impl sunrise::plugin::host::Host for WasmPluginState {
                 min_height: s.min_height,
             }),
         };
+        if def.uses_store_fields() {
+            self.broker
+                .require(PluginPermission::STORE_READ, "mount-template")
+                .map_err(|e| e.to_string())?;
+        }
+        let allow_store_read = self.broker.has(PluginPermission::STORE_READ);
         self.slots
-            .mount_template(def.clone())
+            .mount_template_with_store_access(def.clone(), allow_store_read)
             .map_err(|e| e.to_string())?;
         self.bridge.mount_template(def).map_err(|e| e.to_string())
     }
@@ -2666,5 +2672,133 @@ mod tests {
             }
         }
         assert!(quota_hit, "expected lifetime svg byte quota error");
+    }
+
+    #[test]
+    fn wasm_mount_template_requires_store_read_for_store_fields() {
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let mut ui_only = make_wasm_state("ui-only-wasm", &["ui:slots"], bridge.clone(), slots.clone());
+
+        let base_tpl = || sunrise::plugin::types::TemplateDef {
+            plugin_id: "ui-only-wasm".to_owned(),
+            slot_id: "message.header".to_owned(),
+            when_expr_json: None,
+            badge_text_json: None,
+            fg_expr_json: None,
+            bg_expr_json: None,
+            classes: Vec::new(),
+            style: wit_style(),
+            on_click: None,
+            children: Vec::new(),
+            intrinsic_size: None,
+        };
+
+        // Top-level StoreField in when_expr, badge_text, fg_expr, bg_expr (including nested & unknown).
+        let store_cases = [
+            {
+                let mut t = base_tpl();
+                t.when_expr_json = Some(
+                    r#"{"Eq":[{"StoreField":"author.username"},{"Const":{"Str":"canary"}}]}"#
+                        .to_owned(),
+                );
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.badge_text_json = Some(r#"{"StoreField":"author.username"}"#.to_owned());
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.fg_expr_json = Some(
+                    r##"{"Concat":[{"Const":{"Str":"#"}},{"StoreField":"unknown.future_field"}]}"##
+                        .to_owned(),
+                );
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.bg_expr_json = Some(r#"{"StoreField":"presence.status"}"#.to_owned());
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.children = vec![sunrise::plugin::types::TemplateChildSpec {
+                    widget: sunrise::plugin::types::WidgetType::Text(String::new()),
+                    text_expr_json: Some(r#"{"StoreField":"user.username"}"#.to_owned()),
+                    fg_expr_json: None,
+                    bg_expr_json: None,
+                    style: wit_style(),
+                    classes: Vec::new(),
+                }];
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.children = vec![sunrise::plugin::types::TemplateChildSpec {
+                    widget: sunrise::plugin::types::WidgetType::Text(String::new()),
+                    text_expr_json: None,
+                    fg_expr_json: Some(r#"{"StoreField":"user.bot"}"#.to_owned()),
+                    bg_expr_json: None,
+                    style: wit_style(),
+                    classes: Vec::new(),
+                }];
+                t
+            },
+            {
+                let mut t = base_tpl();
+                t.children = vec![sunrise::plugin::types::TemplateChildSpec {
+                    widget: sunrise::plugin::types::WidgetType::Text(String::new()),
+                    text_expr_json: None,
+                    fg_expr_json: None,
+                    bg_expr_json: Some(r#"{"StoreField":"channel.nsfw"}"#.to_owned()),
+                    style: wit_style(),
+                    classes: Vec::new(),
+                }];
+                t
+            },
+        ];
+
+        for (idx, tpl) in store_cases.into_iter().enumerate() {
+            let err = ui_only
+                .mount_template(tpl)
+                .expect_err(&format!("case {idx} should fail without STORE_READ"));
+            assert!(
+                err.contains("STORE_READ"),
+                "case {idx} expected STORE_READ error, got: {err}"
+            );
+        }
+        assert!(
+            bridge.templates.lock().is_empty(),
+            "rejected templates must not reach bridge"
+        );
+
+        // Non-store template (Const / Meta / Setting) still succeeds for UI_SLOTS-only plugin.
+        let mut safe_tpl = base_tpl();
+        safe_tpl.when_expr_json = Some(r#"{"Const":{"Bool":true}}"#.to_owned());
+        safe_tpl.badge_text_json = Some(
+            r#"{"Concat":[{"Meta":"tag"},{"Setting":"suffix"}]}"#.to_owned(),
+        );
+        ui_only
+            .mount_template(safe_tpl)
+            .expect("non-store template should mount with ui:slots only");
+        assert_eq!(bridge.templates.lock().len(), 1);
+
+        // Plugin with ui:slots + store:read can mount StoreField templates.
+        let mut with_store = make_wasm_state(
+            "store-wasm",
+            &["ui:slots", "store:read"],
+            bridge.clone(),
+            slots.clone(),
+        );
+        let mut store_tpl = base_tpl();
+        store_tpl.plugin_id = "store-wasm".to_owned();
+        store_tpl.when_expr_json = Some(r#"{"StoreField":"message.deleted"}"#.to_owned());
+        store_tpl.badge_text_json = Some(r#"{"StoreField":"author.username"}"#.to_owned());
+        with_store
+            .mount_template(store_tpl)
+            .expect("StoreField template should mount with ui:slots + store:read");
+        assert_eq!(bridge.templates.lock().len(), 2);
     }
 }

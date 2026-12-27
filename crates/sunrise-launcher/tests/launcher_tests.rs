@@ -6,10 +6,10 @@ use sunrise_abi::{
     BootPhase, BootStage, BootState, FORBIDDEN_SANDBOX_FILES, SANDBOX_ENV_VAR, SandboxPaths,
 };
 use sunrise_launcher::cli::{Cli, Command};
-use sunrise_launcher::error::LauncherError;
+use sunrise_launcher::error::{LauncherError, win32_error_code};
 use sunrise_launcher::injector::{
     SpawnRequest, build_startup_info, build_unicode_env_block, build_windows_command_line,
-    spawn_process,
+    spawn_process, validate_wow64_flag, validate_wow64_machine,
 };
 use sunrise_launcher::phoenix_locator::{
     parse_launcher_distribution, parse_phoenix_state_version, resolve_core_dll,
@@ -73,7 +73,8 @@ fn command_line_and_env_block_formatting() {
             "--label".to_owned(),
             r#"a "quoted" path\"#.to_owned(),
         ],
-    );
+    )
+    .unwrap();
     assert_eq!(wide_cmd.last(), Some(&0));
     let cmd_str = String::from_utf16(&wide_cmd[..wide_cmd.len() - 1]).unwrap();
     assert!(cmd_str.starts_with(r#""C:\Program Files\App\test.exe""#));
@@ -469,4 +470,122 @@ fn cli_parses_all_subcommands() {
     assert_eq!(bg_si.wShowWindow, 4);
     let fg_si = build_startup_info(false);
     assert_eq!(fg_si.dwFlags.0, 0);
+}
+
+#[test]
+fn command_line_and_spawn_reject_interior_nuls() {
+    assert!(matches!(
+        build_windows_command_line(Path::new("C:\\app\0evil.exe"), &[]),
+        Err(LauncherError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        build_windows_command_line(
+            Path::new(r"C:\Program Files\App\test.exe"),
+            &["--ok".to_owned(), "bad\0arg".to_owned()],
+        ),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    let base_req = SpawnRequest {
+        exe_path: PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+        args: vec!["/c".to_owned(), "exit 0".to_owned()],
+        working_dir: None,
+        env_overrides: BTreeMap::new(),
+        inherit_env: false,
+        dll_path: None,
+        use_job_object: false,
+        background: true,
+    };
+
+    let mut nul_exe = base_req.clone();
+    nul_exe.exe_path = PathBuf::from("C:\\Windows\\System32\\cmd\0.exe");
+    assert!(matches!(
+        spawn_process(&nul_exe),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    let mut nul_arg = base_req.clone();
+    nul_arg.args = vec!["/c".to_owned(), "echo\0evil".to_owned()];
+    assert!(matches!(
+        spawn_process(&nul_arg),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    let mut nul_cwd = base_req.clone();
+    nul_cwd.working_dir = Some(PathBuf::from("C:\\bad\0dir"));
+    assert!(matches!(
+        spawn_process(&nul_cwd),
+        Err(LauncherError::InvalidArg(_))
+    ));
+
+    let mut nul_dll = base_req;
+    nul_dll.dll_path = Some(PathBuf::from("C:\\bad\0hook.dll"));
+    assert!(matches!(
+        spawn_process(&nul_dll),
+        Err(LauncherError::InvalidArg(_))
+    ));
+}
+
+#[test]
+fn win32_error_code_normalizes_facility_win32_and_preserves_other_hresults() {
+    use windows::Win32::Foundation::{
+        CO_E_NOTINITIALIZED, E_FAIL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    };
+    use windows::core::Error;
+
+    let access_denied: Error = ERROR_ACCESS_DENIED.into();
+    assert_eq!(win32_error_code(&access_denied), ERROR_ACCESS_DENIED.0);
+
+    let file_not_found: Error = ERROR_FILE_NOT_FOUND.into();
+    assert_eq!(win32_error_code(&file_not_found), ERROR_FILE_NOT_FOUND.0);
+
+    let e_fail = Error::from(E_FAIL);
+    assert_eq!(win32_error_code(&e_fail), E_FAIL.0 as u32);
+
+    let co_not_init = Error::from(CO_E_NOTINITIALIZED);
+    assert_eq!(win32_error_code(&co_not_init), CO_E_NOTINITIALIZED.0 as u32);
+}
+
+#[test]
+fn wow64_target_validation_rejects_wow64_and_accepts_native() {
+    use windows::Win32::System::SystemInformation::{
+        IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN,
+    };
+
+    assert!(validate_wow64_machine(IMAGE_FILE_MACHINE_UNKNOWN).is_ok());
+    assert!(matches!(
+        validate_wow64_machine(IMAGE_FILE_MACHINE_I386),
+        Err(LauncherError::UnsafeTarget(_))
+    ));
+
+    assert!(validate_wow64_flag(false).is_ok());
+    assert!(matches!(
+        validate_wow64_flag(true),
+        Err(LauncherError::UnsafeTarget(_))
+    ));
+
+    // Integration check on 64-bit Windows: attempting APC injection into a
+    // 32-bit SysWOW64 process must fail with UnsafeTarget and terminate the
+    // suspended child process before VirtualAllocEx / QueueUserAPC.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let wow64_cmd = PathBuf::from(system_root).join("SysWOW64").join("cmd.exe");
+    if wow64_cmd.is_file() {
+        let tmp = tempdir().unwrap();
+        let dummy_dll = tmp.path().join("dummy.dll");
+        fs::write(&dummy_dll, b"stub").unwrap();
+        let req = SpawnRequest {
+            exe_path: wow64_cmd,
+            args: vec!["/c".to_owned(), "exit 0".to_owned()],
+            working_dir: None,
+            env_overrides: BTreeMap::new(),
+            inherit_env: true,
+            dll_path: Some(dummy_dll),
+            use_job_object: true,
+            background: true,
+        };
+        assert!(matches!(
+            spawn_process(&req),
+            Err(LauncherError::UnsafeTarget(_))
+        ));
+    }
 }

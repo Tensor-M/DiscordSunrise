@@ -4,11 +4,12 @@ use std::sync::Arc;
 use sunrise_abi::{
     A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir, FontFaceSpec,
     IntrinsicSize, KeyframeDef, KeyframeStop, LayerOrder, LengthValue, LocatorTable, OverflowValue,
-    PluginManifest, PluginPermission, PluginSettingDef, PositionValue, SLOT_MESSAGE_ACCESSORY,
-    SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, ScrollPolicy, SettingOptionType, SettingSelectChoice,
-    SlotCommitBatch, SlotCommitSink, SlotStatus, StyleProps, StylesheetRegistry,
-    SunriseCaps, TaffyPatch, TemplateDef, TemplateExpr, TransitionSpec, UiNode, UiOp,
-    VisualStylePatch, WallpaperSpec, WidgetType,
+    PluginManifest, PluginPermission, PluginSettingDef, PositionValue, SLOT_CONTEXT_MENU,
+    SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
+    ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, SlotCommitSink,
+    SlotStatus, StyleProps, StylesheetRegistry, SunriseCaps, TaffyPatch, TemplateChildSpec,
+    TemplateDef, TemplateExpr, TransitionSpec, UiNode, UiOp, VisualStylePatch, WallpaperSpec,
+    WidgetType,
 };
 use sunrise_css::compile_stylesheet;
 use sunrise_gpui::animations::{AnimatedPropertyValue, AnimationClock, CubicBezier};
@@ -36,7 +37,7 @@ use sunrise_gpui::seams::{
 };
 use sunrise_gpui::slots::{
     BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, TemplateEvalContext,
-    evaluate_template_to_node,
+    evaluate_template_to_node, evaluate_template_tree,
 };
 use sunrise_gpui::splicer::{
     DeferredDrawGuard, PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, PhoenixHostOps,
@@ -6451,7 +6452,7 @@ fn elements_are_only_clickable_where_discord_leaves_them_visible() {
     ] {
         locators.struct_offsets.insert(key.to_owned(), offset);
     }
-    install_window_redraw_from_locators(0x7FF0_0000_0000, &locators, |addr| addr);
+    install_window_redraw_from_locators(0x7FF0_0000_0000, &locators, Some);
     clear_committed_hitboxes();
     set_picker_active_fast(true);
 
@@ -7609,4 +7610,576 @@ fn batch_upsert_stylesheets_rebuilds_index_and_side_effects_once_preserving_casc
         ]
     );
 }
+
+#[test]
+fn evaluate_template_tree_evaluates_each_child_once() {
+    use std::cell::RefCell;
+
+    struct CountingContext {
+        meta_calls: RefCell<BTreeMap<String, usize>>,
+        setting_calls: RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl TemplateEvalContext for CountingContext {
+        fn get_meta(&self, key: &str) -> Option<ExprValue> {
+            *self.meta_calls.borrow_mut().entry(key.to_owned()).or_insert(0) += 1;
+            match key {
+                "child_a" => Some(ExprValue::Str("alpha".to_owned())),
+                "child_b" => Some(ExprValue::Str("beta".to_owned())),
+                "root_fg" => Some(ExprValue::Str("#23a55a".to_owned())),
+                _ => None,
+            }
+        }
+
+        fn get_setting(&self, key: &str) -> Option<ExprValue> {
+            *self
+                .setting_calls
+                .borrow_mut()
+                .entry(key.to_owned())
+                .or_insert(0) += 1;
+            match key {
+                "child_a_fg" => Some(ExprValue::Str("#ffffff".to_owned())),
+                "child_b_bg" => Some(ExprValue::Str("#1e1f22".to_owned())),
+                _ => None,
+            }
+        }
+
+        fn get_store_field(&self, _key: &str) -> Option<ExprValue> {
+            None
+        }
+    }
+
+    let tpl = TemplateDef {
+        plugin_id: "counting-plugin".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        when_expr: Some(TemplateExpr::Const(ExprValue::Bool(true))),
+        badge_text: Some(TemplateExpr::Const(ExprValue::Str("root".to_owned()))),
+        fg_expr: Some(TemplateExpr::Meta("root_fg".to_owned())),
+        bg_expr: None,
+        classes: vec!["root-cls".to_owned()],
+        style: StyleProps::default(),
+        on_click: Some(42),
+        children: vec![
+            TemplateChildSpec {
+                widget_type: WidgetType::Badge(String::new()),
+                text_expr: Some(TemplateExpr::Meta("child_a".to_owned())),
+                fg_expr: Some(TemplateExpr::Setting("child_a_fg".to_owned())),
+                bg_expr: None,
+                classes: vec!["c1".to_owned()],
+                style: StyleProps::default(),
+            },
+            TemplateChildSpec {
+                widget_type: WidgetType::Text(String::new()),
+                text_expr: Some(TemplateExpr::Meta("child_b".to_owned())),
+                fg_expr: None,
+                bg_expr: Some(TemplateExpr::Setting("child_b_bg".to_owned())),
+                classes: vec!["c2".to_owned()],
+                style: StyleProps::default(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ctx = CountingContext {
+        meta_calls: RefCell::new(BTreeMap::new()),
+        setting_calls: RefCell::new(BTreeMap::new()),
+    };
+    let nodes = evaluate_template_tree(&tpl, &ctx, 1).expect("template tree");
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].widget_type, WidgetType::Row);
+    assert_eq!(nodes[0].children, vec![101, 102]);
+    assert_eq!(nodes[1].widget_type, WidgetType::Badge("alpha".to_owned()));
+    assert_eq!(nodes[2].widget_type, WidgetType::Text("beta".to_owned()));
+
+    let meta_calls = ctx.meta_calls.borrow();
+    assert_eq!(meta_calls.get("root_fg").copied(), Some(1));
+    assert_eq!(
+        meta_calls.get("child_a").copied(),
+        Some(1),
+        "child_a expression must be evaluated exactly once"
+    );
+    assert_eq!(
+        meta_calls.get("child_b").copied(),
+        Some(1),
+        "child_b expression must be evaluated exactly once"
+    );
+    let setting_calls = ctx.setting_calls.borrow();
+    assert_eq!(setting_calls.get("child_a_fg").copied(), Some(1));
+    assert_eq!(setting_calls.get("child_b_bg").copied(), Some(1));
+}
+
+#[test]
+fn find_anchor_by_slot_matches_all_keys_and_skips_suppressed() {
+    let mut tree = ScopeTree::new();
+    tree.begin_frame();
+
+    // Node 1: canonical snowflake slot (message-time-1001) -> slot_id = SLOT_MESSAGE_TIME, snowflake = 1001
+    tree.on_scope_push("message-time-1001");
+    tree.on_taffy_node_sync(1, &[], TaffyGeometrySnapshot::with_bounds(10.0, 20.0, 40.0, 16.0));
+    tree.on_scope_drop();
+
+    // Node 2: duplicate canonical snowflake slot (message-time-1001) to test fallback when node 1 is suppressed
+    tree.on_scope_push("message-time-1001");
+    tree.on_taffy_node_sync(2, &[], TaffyGeometrySnapshot::with_bounds(15.0, 20.0, 40.0, 16.0));
+    tree.on_scope_drop();
+
+    // Node 3: static owner_element_id match
+    tree.on_scope_push("custom-static-owner");
+    tree.on_taffy_node_sync(3, &[], TaffyGeometrySnapshot::with_bounds(30.0, 40.0, 80.0, 24.0));
+    tree.on_scope_drop();
+
+    // Node 4: view_tag match via set_node_metadata
+    tree.on_scope_push("generic-wrapper");
+    tree.on_taffy_node_sync(4, &[], TaffyGeometrySnapshot::with_bounds(50.0, 60.0, 90.0, 30.0));
+    tree.on_scope_drop();
+    tree.set_node_metadata(
+        4,
+        Some("old-view-tag".to_owned()),
+        None,
+        Vec::new(),
+        Vec::new(),
+        0,
+    );
+    assert_eq!(
+        tree.find_anchor_by_slot("old-view-tag", None).map(|n| n.node_id),
+        Some(4)
+    );
+    // Updating view_tag must retire the old key and index the new key.
+    tree.set_node_metadata(
+        4,
+        Some("new-view-tag".to_owned()),
+        None,
+        Vec::new(),
+        Vec::new(),
+        0,
+    );
+    assert!(tree.find_anchor_by_slot("old-view-tag", None).is_none());
+    assert_eq!(
+        tree.find_anchor_by_slot("new-view-tag", None).map(|n| n.node_id),
+        Some(4)
+    );
+
+    // Match by (slot_id, snowflake)
+    assert_eq!(
+        tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, Some(1001))
+            .map(|n| n.node_id),
+        Some(1)
+    );
+    assert!(tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, Some(9999)).is_none());
+
+    // Match by static slot_id, owner_element_id, and view_tag
+    assert_eq!(
+        tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, None)
+            .map(|n| n.node_id),
+        Some(1)
+    );
+    assert_eq!(
+        tree.find_anchor_by_slot("custom-static-owner", None)
+            .map(|n| n.node_id),
+        Some(3)
+    );
+
+    // Suppress only node 1 via CSS class -> find_anchor_by_slot must skip node 1 and return node 2.
+    tree.set_node_metadata(
+        1,
+        None,
+        None,
+        vec!["suppress-me".to_owned()],
+        Vec::new(),
+        0,
+    );
+    let mut sheet_one = compile_stylesheet(".suppress-me { display: none; }");
+    sheet_one.id = "suppress-node-1".to_owned();
+    sheet_one.layer_order = LayerOrder::User;
+    tree.upsert_stylesheet(sheet_one);
+    let report = tree.evaluate_top_down_before_compute();
+    assert!(report.suppressed_hitboxes.contains(&1));
+    assert!(!report.suppressed_hitboxes.contains(&2));
+    assert_eq!(
+        tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, Some(1001))
+            .map(|n| n.node_id),
+        Some(2),
+        "find_anchor_by_slot must skip suppressed node 1 and fall through to node 2"
+    );
+    assert_eq!(
+        tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, None)
+            .map(|n| n.node_id),
+        Some(2)
+    );
+
+    // Suppress both node 1 and node 2 -> find_anchor_by_slot must return None.
+    let mut sheet_all = compile_stylesheet("#message-time-1001 { display: none; }");
+    sheet_all.id = "suppress-all".to_owned();
+    sheet_all.layer_order = LayerOrder::User;
+    tree.upsert_stylesheet(sheet_all);
+    let report = tree.evaluate_top_down_before_compute();
+    assert!(report.suppressed_hitboxes.contains(&1));
+    assert!(report.suppressed_hitboxes.contains(&2));
+    assert!(
+        tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, Some(1001))
+            .is_none(),
+        "suppressed nodes must be skipped by find_anchor_by_slot"
+    );
+    assert!(tree.find_anchor_by_slot(SLOT_MESSAGE_TIME, None).is_none());
+
+    // begin_frame must clear all anchor indexes.
+    tree.begin_frame();
+    assert!(tree.find_anchor_by_slot("custom-static-owner", None).is_none());
+    assert!(tree.find_anchor_by_slot("new-view-tag", None).is_none());
+}
+
+#[test]
+fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
+    // 1. Quarantined hook with OVERLAY_DCOMP -> DegradedOverlay with exact quarantine reason.
+    let caps_full = SunriseCaps::OVERLAY_DCOMP
+        | SunriseCaps::NATIVE_DIV_SPLICE
+        | SunriseCaps::MESSAGE_SLOTS
+        | SunriseCaps::SHELL_SLOTS
+        | SunriseCaps::SETTINGS_PAGE
+        | SunriseCaps::LEYLINE_MENUS;
+    let registry = SlotRegistry::new(caps_full, vec!["message_slots".to_owned()]);
+    assert_eq!(
+        registry.slot_status(SLOT_MESSAGE_TIME),
+        SlotStatus::DegradedOverlay
+    );
+    assert_eq!(
+        registry.slot_status(SLOT_SETTINGS_PAGE),
+        SlotStatus::ActiveNative
+    );
+
+    let diags = registry.slot_diagnostics();
+    let msg_time_diag = diags
+        .iter()
+        .find(|d| d.slot_id == SLOT_MESSAGE_TIME)
+        .expect("message_time diag");
+    assert_eq!(msg_time_diag.status, SlotStatus::DegradedOverlay);
+    assert_eq!(
+        msg_time_diag.fallback_reason.as_deref(),
+        Some("hook 'message_slots' quarantined; degraded to OverlayLayer")
+    );
+    let settings_diag = diags
+        .iter()
+        .find(|d| d.slot_id == SLOT_SETTINGS_PAGE)
+        .expect("settings_page diag");
+    assert_eq!(settings_diag.status, SlotStatus::ActiveNative);
+    assert_eq!(settings_diag.fallback_reason, None);
+
+    // 2. Missing native cap with OVERLAY_DCOMP -> DegradedOverlay with exact missing-cap reason.
+    registry.set_quarantined(Vec::new());
+    registry.set_caps(SunriseCaps::OVERLAY_DCOMP);
+    assert_eq!(
+        registry.slot_status(SLOT_USER_AREA_BUTTON),
+        SlotStatus::DegradedOverlay
+    );
+    assert_eq!(
+        registry.slot_status(SLOT_CONTEXT_MENU),
+        SlotStatus::DegradedOverlay
+    );
+    let diags = registry.slot_diagnostics();
+    let shell_diag = diags
+        .iter()
+        .find(|d| d.slot_id == SLOT_USER_AREA_BUTTON)
+        .expect("user_area_button diag");
+    assert_eq!(shell_diag.status, SlotStatus::DegradedOverlay);
+    assert_eq!(
+        shell_diag.fallback_reason.as_deref(),
+        Some(
+            format!(
+                "missing native cap {:?}; degraded to OverlayLayer",
+                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SHELL_SLOTS
+            )
+            .as_str()
+        )
+    );
+    let ctx_diag = diags
+        .iter()
+        .find(|d| d.slot_id == SLOT_CONTEXT_MENU)
+        .expect("context_menu diag");
+    assert_eq!(ctx_diag.status, SlotStatus::DegradedOverlay);
+    assert_eq!(
+        ctx_diag.fallback_reason.as_deref(),
+        Some(
+            format!(
+                "missing native cap {:?}; degraded to OverlayLayer",
+                SunriseCaps::LEYLINE_MENUS
+            )
+            .as_str()
+        )
+    );
+
+    // 3. No native cap and no OVERLAY_DCOMP -> Unavailable with exact reason.
+    registry.set_caps(SunriseCaps::empty());
+    assert_eq!(
+        registry.slot_status(SLOT_MESSAGE_TIME),
+        SlotStatus::Unavailable
+    );
+    let diags = registry.slot_diagnostics();
+    let unavail_diag = diags
+        .iter()
+        .find(|d| d.slot_id == SLOT_MESSAGE_TIME)
+        .expect("unavailable diag");
+    assert_eq!(unavail_diag.status, SlotStatus::Unavailable);
+    assert_eq!(
+        unavail_diag.fallback_reason.as_deref(),
+        Some("both native splice and OVERLAY_DCOMP unavailable")
+    );
+}
+
+#[test]
+fn build_overlay_fallback_batches_short_circuits_empty_templates_and_groups_by_slot() {
+    let registry = SlotRegistry::new(SunriseCaps::OVERLAY_DCOMP, Vec::new());
+    let mut scope_tree = ScopeTree::new();
+    scope_tree.begin_frame();
+    scope_tree.on_scope_push("message-time-501");
+    scope_tree.on_taffy_node_sync(1, &[], TaffyGeometrySnapshot::with_bounds(100.0, 100.0, 50.0, 18.0));
+    scope_tree.on_scope_drop();
+    scope_tree.set_node_bounds_and_mask(
+        1,
+        rect_from_xywh(100.0, 100.0, 50.0, 18.0),
+        rect_from_xywh(0.0, 0.0, 1280.0, 720.0),
+    );
+
+    let bounds = BoundsTreeSnapshot::new();
+    let ctx = MapTemplateContext::default();
+    let provider_called = std::cell::Cell::new(false);
+    let provider =
+        |_plugin: &str, _slot: &str, _sf: u64, eval: &mut dyn FnMut(&dyn TemplateEvalContext)| {
+            provider_called.set(true);
+            eval(&ctx);
+        };
+
+    // With no templates registered, template pass short-circuits without calling provider.
+    let (batches, hits) =
+        registry.build_overlay_fallback_batches(&mut scope_tree, &bounds, &provider);
+    assert!(batches.is_empty());
+    assert!(hits.is_empty());
+    assert!(!provider_called.get());
+
+    // Mount two templates on SLOT_MESSAGE_TIME and one on SLOT_MESSAGE_ACCESSORY.
+    registry
+        .mount_template(TemplateDef {
+            plugin_id: "p1".to_owned(),
+            slot_id: SLOT_MESSAGE_TIME.to_owned(),
+            badge_text: Some(TemplateExpr::Const(ExprValue::Str("t1".to_owned()))),
+            ..Default::default()
+        })
+        .expect("mount p1");
+    registry
+        .mount_template(TemplateDef {
+            plugin_id: "p2".to_owned(),
+            slot_id: SLOT_MESSAGE_TIME.to_owned(),
+            badge_text: Some(TemplateExpr::Const(ExprValue::Str("t2".to_owned()))),
+            ..Default::default()
+        })
+        .expect("mount p2");
+    registry
+        .mount_template(TemplateDef {
+            plugin_id: "p1".to_owned(),
+            slot_id: SLOT_MESSAGE_ACCESSORY.to_owned(),
+            badge_text: Some(TemplateExpr::Const(ExprValue::Str("acc".to_owned()))),
+            ..Default::default()
+        })
+        .expect("mount p1 accessory");
+
+    assert_eq!(registry.templates_for_slot(SLOT_MESSAGE_TIME).len(), 2);
+    assert_eq!(registry.templates_for_slot(SLOT_MESSAGE_ACCESSORY).len(), 1);
+
+    let (batches, hits) =
+        registry.build_overlay_fallback_batches(&mut scope_tree, &bounds, &provider);
+    assert!(provider_called.get());
+    assert_eq!(batches.len(), 2);
+    assert_eq!(hits.len(), 2);
+
+    // Unmount p1 across all slots; p2 remains on SLOT_MESSAGE_TIME.
+    registry.unmount_plugin_slots("p1").expect("unmount p1");
+    assert_eq!(registry.templates_for_slot(SLOT_MESSAGE_TIME).len(), 1);
+    assert!(registry.templates_for_slot(SLOT_MESSAGE_ACCESSORY).is_empty());
+
+    // Unmount p2 from SLOT_MESSAGE_TIME -> empty again.
+    registry
+        .unmount_slot_target("p2", SLOT_MESSAGE_TIME, None)
+        .expect("unmount p2");
+    assert!(registry.templates_for_slot(SLOT_MESSAGE_TIME).is_empty());
+
+    provider_called.set(false);
+    let (batches, hits) =
+        registry.build_overlay_fallback_batches(&mut scope_tree, &bounds, &provider);
+    assert!(batches.is_empty());
+    assert!(hits.is_empty());
+    assert!(!provider_called.get());
+}
+
+
+#[test]
+fn visit_committed_bounds_matches_legacy_bounds_tree_snapshot_occlusion() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, install_div_prepaint_orig_ptr,
+        install_stateful_div_paint_orig_ptr, list_committed_close_hitboxes,
+        list_committed_hitboxes, list_committed_picker_elements, set_picker_active_fast,
+        visit_committed_bounds,
+    };
+
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+    install_stateful_div_paint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+    clear_committed_hitboxes();
+    set_picker_active_fast(true);
+
+    let mut fake_app = [0u8; 64];
+    let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
+
+    // Close hitbox (also starts with "us-" -> modal)
+    MockPrepaintDiv::new("user-settings-close", [1000.0, 40.0, 32.0, 32.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("us-close", [940.0, 40.0, 28.0, 28.0]).prepaint(app_ptr);
+
+    // Hitboxes (settings/chatbar/modal)
+    MockPrepaintDiv::new("sunrise-chatbar-test-btn", [200.0, 620.0, 36.0, 36.0])
+        .stateful_paint(app_ptr);
+    MockPrepaintDiv::new("sunrise-modal-card", [320.0, 180.0, 260.0, 220.0])
+        .stateful_paint(app_ptr);
+
+    // Picker elements (normal, popover, dropdown, us- prefix, and zero-area)
+    MockPrepaintDiv::new("message-row-1001", [80.0, 120.0, 420.0, 44.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("reaction-popover-1", [520.0, 260.0, 140.0, 90.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("channel-dropdown-list", [680.0, 90.0, 180.0, 160.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("us-panel-content", [120.0, 420.0, 300.0, 150.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("zero-area-modal", [20.0, 20.0, 0.0, 50.0]).prepaint(app_ptr);
+
+    // Sanity check: all three stores are populated.
+    assert!(!list_committed_hitboxes().is_empty());
+    assert!(!list_committed_picker_elements().is_empty());
+    assert!(!list_committed_close_hitboxes().is_empty());
+
+    let mut legacy = BoundsTreeSnapshot::new();
+    let mut legacy_modals = Vec::new();
+    for entry in list_committed_picker_elements()
+        .into_iter()
+        .chain(list_committed_hitboxes())
+        .chain(list_committed_close_hitboxes())
+    {
+        if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
+            continue;
+        }
+        let is_modal = entry.element_id.contains("modal")
+            || entry.element_id.contains("popover")
+            || entry.element_id.contains("dropdown")
+            || entry.element_id.starts_with("us-");
+        legacy.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+        if is_modal {
+            legacy_modals.push(entry.rect);
+        }
+    }
+    if !legacy_modals.is_empty() {
+        legacy.set_modal_rects(legacy_modals);
+    }
+
+    let mut visited = BoundsTreeSnapshot::new();
+    let mut visited_modals = Vec::new();
+    visit_committed_bounds(|element_id, rect| {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let is_modal = element_id.contains("modal")
+            || element_id.contains("popover")
+            || element_id.contains("dropdown")
+            || element_id.starts_with("us-");
+        visited.insert_draw_rect(rect, if is_modal { 10 } else { 1 });
+        if is_modal {
+            visited_modals.push(rect);
+        }
+    });
+    if !visited_modals.is_empty() {
+        visited.set_modal_rects(visited_modals);
+    }
+
+    for draw_order in [0u64, 1, 5, 10, 100] {
+        for y in (0..720).step_by(32) {
+            for x in (0..1088).step_by(32) {
+                let query = ClipRectF::new(x as f32, y as f32, (x + 24) as f32, (y + 24) as f32);
+                assert_eq!(
+                    visited.is_occluded(query, draw_order),
+                    legacy.is_occluded(query, draw_order),
+                    "occlusion mismatch at ({x}, {y}) draw_order={draw_order}"
+                );
+            }
+        }
+    }
+
+    set_picker_active_fast(false);
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn slot_registry_has_degraded_overlay_work_tracks_trees_and_templates() {
+    // 1. Empty registry has no degraded overlay work even when OVERLAY_DCOMP is present.
+    let reg = SlotRegistry::new(SunriseCaps::OVERLAY_DCOMP, Vec::new());
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 2. Native-capable slot with mounted tree and template is ActiveNative -> false.
+    reg.set_caps(
+        SunriseCaps::OVERLAY_DCOMP | SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
+    );
+    reg.commit_slot_batch(SlotCommitBatch {
+        plugin_id: "p-tree".to_owned(),
+        slot_id: SLOT_MESSAGE_ACCESSORY.to_owned(),
+        target_id: 1,
+        ops: vec![UiOp::ReplaceTree {
+            root: Some(1),
+            nodes: vec![UiNode {
+                id: 1,
+                widget_type: WidgetType::Badge("ok".to_owned()),
+                ..Default::default()
+            }],
+        }],
+        intrinsic_size: IntrinsicSize::default(),
+        scroll_policy: ScrollPolicy::default(),
+    })
+    .expect("commit tree");
+    reg.mount_template(TemplateDef {
+        plugin_id: "p-tpl".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        ..Default::default()
+    })
+    .expect("mount template");
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_ACCESSORY), SlotStatus::ActiveNative);
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_TIME), SlotStatus::ActiveNative);
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 3. Unavailable slots (no native cap, no OVERLAY_DCOMP) -> false.
+    reg.set_caps(SunriseCaps::empty());
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_ACCESSORY), SlotStatus::Unavailable);
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 4. Mounted tree targeting a DegradedOverlay slot -> true.
+    reg.unmount_plugin_slots("p-tpl").expect("unmount tpl");
+    reg.set_caps(SunriseCaps::OVERLAY_DCOMP);
+    assert_eq!(
+        reg.slot_status(SLOT_MESSAGE_ACCESSORY),
+        SlotStatus::DegradedOverlay
+    );
+    assert!(reg.has_degraded_overlay_work());
+
+    // Unmounting the tree drops degraded work back to false.
+    reg.unmount_plugin_slots("p-tree").expect("unmount tree");
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 5. Template targeting a DegradedOverlay slot (via quarantined hook) -> true.
+    reg.set_caps(
+        SunriseCaps::OVERLAY_DCOMP | SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
+    );
+    reg.set_quarantined(vec!["message_slots".to_owned()]);
+    reg.mount_template(TemplateDef {
+        plugin_id: "p-tpl".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        ..Default::default()
+    })
+    .expect("mount degraded template");
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_TIME), SlotStatus::DegradedOverlay);
+    assert!(reg.has_degraded_overlay_work());
+
+    reg.unmount_plugin_slots("p-tpl").expect("unmount degraded tpl");
+    assert!(!reg.has_degraded_overlay_work());
+}
+
 

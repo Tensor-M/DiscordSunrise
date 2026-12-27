@@ -64,6 +64,47 @@ pub fn is_login_event(name: &str) -> bool {
     name.eq_ignore_ascii_case("READY") || name.eq_ignore_ascii_case("READY_SUPPLEMENTAL")
 }
 
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_path_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if byte == b'/'
+            || byte == b'\\'
+            || byte == b'\0'
+            || byte.is_ascii_control()
+            || byte == b'%'
+        {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    Some(text.to_ascii_lowercase())
+}
+
 pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
     let trimmed = raw_path.trim();
     if trimmed.is_empty()
@@ -81,23 +122,19 @@ pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
         return true;
     }
 
-    let lower = path_only.to_ascii_lowercase();
-    if lower.contains("..")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-        || lower.contains("%00")
-    {
-        return true;
+    let mut segments = Vec::new();
+    for raw_segment in path_only.split('/').filter(|s| !s.is_empty()) {
+        let Some(decoded) = decode_path_segment(raw_segment) else {
+            return true;
+        };
+        if decoded == "." || decoded.contains("..") {
+            return true;
+        }
+        segments.push(decoded);
     }
 
-    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.iter().any(|s| *s == "." || *s == "..") {
-        return true;
-    }
-
-    let rest = if segments.first() == Some(&"api") {
-        match segments.get(1) {
+    let rest = if segments.first().map(String::as_str) == Some("api") {
+        match segments.get(1).map(String::as_str) {
             Some(ver)
                 if ver.starts_with('v')
                     && ver.len() >= 2
@@ -111,15 +148,15 @@ pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
         &segments[..]
     };
 
-    match rest.first().copied() {
+    match rest.first().map(String::as_str) {
         Some(
             "auth" | "oauth2" | "remote-auth" | "mfa" | "phone-verifications" | "billing"
             | "connections",
         ) => true,
         Some("users") => {
-            matches!(rest.get(1).copied(), Some("@me" | "%40me"))
+            matches!(rest.get(1).map(String::as_str), Some("@me"))
                 && matches!(
-                    rest.get(2).copied(),
+                    rest.get(2).map(String::as_str),
                     None | Some(
                         "mfa"
                             | "tokens"

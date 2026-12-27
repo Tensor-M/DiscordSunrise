@@ -33,7 +33,8 @@ use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
 use crate::hooks_bridge::{
-    ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, save_cached_telemetry_chokes,
+    ActiveHooksBundle, BootStateHandle, load_cached_telemetry_chokes, resolve_host_fn,
+    save_cached_telemetry_chokes,
 };
 use crate::qa_pipe::{QA_CONTROL_PIPE_NAME, QaPipeServer, should_enable_qa_pipe};
 use crate::session::{SunriseCoreSession, SunriseSessionConfig};
@@ -314,7 +315,13 @@ fn run_entrypoint_bootstrap() {
             .filter(|&&r| r != 0)
             .map(|&r| host_base.wrapping_add(r as usize))
             .collect();
-        let _ = prewarm_cfg_call_thunks(&all_rva_targets);
+        if let Err(error) = prewarm_cfg_call_thunks(&all_rva_targets) {
+            tracing::warn!(
+                %error,
+                count = all_rva_targets.len(),
+                "failed to prewarm CFG call thunks"
+            );
+        }
         let _ = ActiveHooksBundle::install_tracking_allocator(host_base, &locators, &quarantined);
     }
 
@@ -324,10 +331,19 @@ fn run_entrypoint_bootstrap() {
         LivePhoenixHostOps::resolve(host_base, &locators)
             .inspect_err(|error| tracing::warn!(%error, "cannot draw in this version of Discord"))
             .ok()
+            .and_then(|ops| {
+                ops.with_fn_wrapper(make_cfg_call_thunk)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            %error,
+                            "failed to wrap Phoenix host ops with CFG call thunks; disabling native draw"
+                        );
+                    })
+                    .ok()
+            })
             .map(|ops| {
                 Arc::new(
-                    ops.with_fn_wrapper(|va| make_cfg_call_thunk(va).unwrap_or(va))
-                        .with_native_components(native_fns)
+                    ops.with_native_components(native_fns)
                         .with_tier_a_components(tier_a_fns),
                 ) as Arc<dyn PhoenixHostOps>
             })
@@ -395,7 +411,15 @@ fn run_entrypoint_bootstrap() {
             .bridge()
             .gpui()
             .install_host_motion_and_theme_hooks(host_base, |va| {
-                make_cfg_call_thunk(va).unwrap_or(va)
+                make_cfg_call_thunk(va)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            %error,
+                            target = format_args!("{va:#x}"),
+                            "failed to allocate CFG call thunk for host binding"
+                        );
+                    })
+                    .ok()
             });
     }
     session.install_global_ui_callbacks();
@@ -785,17 +809,6 @@ fn current_dll_directory() -> Option<PathBuf> {
     }
     let full = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
     full.parent().map(Path::to_path_buf)
-}
-
-fn resolve_host_fn<F: Copy>(module_base: usize, locators: &LocatorTable, key: &str) -> Option<F> {
-    let rva = locators.rva(key)?;
-    if rva == 0 || module_base == 0 {
-        return None;
-    }
-    let raw_va = module_base.wrapping_add(rva as usize);
-    let safe_va = make_cfg_call_thunk(raw_va).ok()?;
-    let ptr = safe_va as *const ();
-    Some(unsafe { std::mem::transmute_copy::<*const (), F>(&ptr) })
 }
 
 fn resolve_native_component_fns(

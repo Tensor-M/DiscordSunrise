@@ -5756,6 +5756,313 @@ fn plugin_svg_scoping_and_quotas_block_hijacking_and_host_memory_exhaustion() {
 }
 
 #[test]
+fn js_mount_template_requires_store_read_for_store_fields_and_gates_evaluator() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    bridge.users.lock().insert(
+        42,
+        UserRecord {
+            id: 42,
+            username: "canary_user".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: Some("Canary".to_owned()),
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.messages.lock().insert(
+        1001,
+        MessageRecord {
+            id: 1001,
+            channel_id: 200,
+            guild_id: Some(1),
+            author_id: 42,
+            content: "secret".to_owned(),
+            timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            edited_timestamp: None,
+            message_type: 0,
+            deleted: false,
+            referenced_message_id: None,
+            attachments_json: "[]".to_owned(),
+            embeds_json: "[]".to_owned(),
+            received_at_ms: Some(0),
+        },
+    );
+
+    // 1. UI_SLOTS-only plugin mounting a template with StoreField during start() is rejected.
+    let ui_only_store_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "ui-only-plugin",
+                    slot_id: "message_header",
+                    when_expr: { Eq: [{ StoreField: "author.username" }, { Const: { Str: "canary_user" } }] },
+                    badge_text: { StoreField: "author.username" },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: null,
+                    children: [],
+                    intrinsic_size: null
+                }));
+            }
+        });
+    "#;
+    let err = runtime
+        .load_js_plugin(
+            manifest("ui-only-plugin", false, PluginPermission::UI_SLOTS),
+            ui_only_store_script,
+            "ui_only.js",
+        )
+        .expect_err("UI_SLOTS-only plugin must be rejected when mounting StoreField template");
+    assert!(
+        err.to_string().contains("STORE_READ"),
+        "expected STORE_READ permission error, got: {err}"
+    );
+    assert!(
+        runtime
+            .slots()
+            .evaluate_slot("message_header", 1001, Some(bridge.as_ref()))
+            .is_empty(),
+        "rejected template must not evaluate or leak store data"
+    );
+    let mut scratch = TemplateScratch::default();
+    assert!(
+        !runtime
+            .slots()
+            .evaluate_templates_fast("message_header", 1001, Some(bridge.as_ref()), &mut scratch),
+        "rejected template must not evaluate in fast path"
+    );
+
+    // 2. UI_SLOTS-only plugin with nested/unknown/children StoreField is also rejected,
+    //    while Const/Meta/Setting templates succeed (both during start() and live in event handler).
+    let ui_only_mixed_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const blocked = [
+                    {
+                        plugin_id: "ui-only-safe",
+                        slot_id: "message_header",
+                        when_expr: { Not: { Eq: [{ StoreField: "unknown.future_field" }, { Const: { Str: "x" } }] } },
+                        badge_text: null,
+                        fg_expr: null,
+                        bg_expr: null,
+                        classes: [],
+                        style: {},
+                        on_click: null,
+                        children: [],
+                        intrinsic_size: null
+                    },
+                    {
+                        plugin_id: "ui-only-safe",
+                        slot_id: "message_header",
+                        when_expr: null,
+                        badge_text: null,
+                        fg_expr: null,
+                        bg_expr: null,
+                        classes: [],
+                        style: {},
+                        on_click: null,
+                        children: [{
+                            widget_type: { Text: "" },
+                            text_expr: { Concat: [{ Const: { Str: "u:" } }, { StoreField: "author.username" }] },
+                            fg_expr: null,
+                            bg_expr: null,
+                            style: {},
+                            classes: []
+                        }],
+                        intrinsic_size: null
+                    }
+                ];
+                for (const tpl of blocked) {
+                    let failed = false;
+                    try {
+                        ctx.slots.mountTemplate(JSON.stringify(tpl));
+                    } catch (e) {
+                        if (String(e).includes("STORE_READ")) {
+                            failed = true;
+                        } else {
+                            throw e;
+                        }
+                    }
+                    if (!failed) {
+                        throw new Error("expected STORE_READ permission error");
+                    }
+                }
+
+                // Const/Meta/Setting-only template succeeds with UI_SLOTS only.
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "ui-only-safe",
+                    slot_id: "safe_slot",
+                    when_expr: { Const: { Bool: true } },
+                    badge_text: { Concat: [{ Const: { Str: "ok:" } }, { Meta: "k" }, { Setting: "s" }] },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: 1,
+                    children: [],
+                    intrinsic_size: null
+                }));
+
+                // Also verify live (non-staging) mountTemplate rejects StoreField.
+                ctx.slots.onEvent(1, () => {
+                    let failed = false;
+                    try {
+                        ctx.slots.mountTemplate(JSON.stringify({
+                            plugin_id: "ui-only-safe",
+                            slot_id: "live_slot",
+                            when_expr: null,
+                            badge_text: { StoreField: "author.username" },
+                            fg_expr: null,
+                            bg_expr: null,
+                            classes: [],
+                            style: {},
+                            on_click: null,
+                            children: [],
+                            intrinsic_size: null
+                        }));
+                    } catch (e) {
+                        if (String(e).includes("STORE_READ")) {
+                            failed = true;
+                        } else {
+                            throw e;
+                        }
+                    }
+                    if (!failed) {
+                        throw new Error("expected live STORE_READ permission error");
+                    }
+                });
+            }
+        });
+    "#;
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()));
+    runtime
+        .slots()
+        .meta_store()
+        .set_setting_value("ui-only-safe", "s", ExprValue::Str("v".to_owned()));
+    runtime
+        .load_js_plugin(
+            manifest("ui-only-safe", false, PluginPermission::UI_SLOTS),
+            ui_only_mixed_script,
+            "ui_only_safe.js",
+        )
+        .expect("Const/Meta/Setting template should succeed for UI_SLOTS-only plugin");
+    runtime
+        .dispatch_ui_event("ui-only-safe", 1, UiEvent::Click)
+        .expect("live mountTemplate rejection check");
+    assert!(
+        runtime
+            .slots()
+            .evaluate_slot("live_slot", 1001, Some(bridge.as_ref()))
+            .is_empty()
+    );
+    let safe_results = runtime
+        .slots()
+        .evaluate_slot("safe_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(safe_results.len(), 1);
+    match &safe_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "ok:mv"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+
+    // 3. Plugin with UI_SLOTS | STORE_READ can mount and evaluate StoreField templates.
+    let authorized_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "store-reader-plugin",
+                    slot_id: "authorized_slot",
+                    when_expr: { Eq: [{ StoreField: "author.username" }, { Const: { Str: "canary_user" } }] },
+                    badge_text: { StoreField: "author.username" },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: null,
+                    children: [],
+                    intrinsic_size: null
+                }));
+            }
+        });
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest(
+                "store-reader-plugin",
+                false,
+                PluginPermission::UI_SLOTS | PluginPermission::STORE_READ,
+            ),
+            authorized_script,
+            "store_reader.js",
+        )
+        .expect("UI_SLOTS | STORE_READ plugin should mount StoreField template");
+    let auth_results = runtime
+        .slots()
+        .evaluate_slot("authorized_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(auth_results.len(), 1);
+    match &auth_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "canary_user"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+    assert!(runtime.slots().evaluate_templates_fast(
+        "authorized_slot",
+        1001,
+        Some(bridge.as_ref()),
+        &mut scratch,
+    ));
+    assert_eq!(scratch.text, "canary_user");
+
+    // 4. Defense-in-depth: SlotEvaluator::mount_template defaults to allow_store_read = false,
+    //    preventing store reads in both evaluate_slot and evaluate_templates_fast.
+    let direct_tpl = TemplateDef {
+        plugin_id: "direct-unprivileged".to_owned(),
+        slot_id: "direct_slot".to_owned(),
+        when_expr: Some(TemplateExpr::Const(ExprValue::Bool(true))),
+        badge_text: Some(TemplateExpr::StoreField("author.username".to_owned())),
+        ..TemplateDef::default()
+    };
+    runtime
+        .slots()
+        .mount_template(direct_tpl.clone())
+        .expect("direct mount");
+    let direct_results = runtime
+        .slots()
+        .evaluate_slot("direct_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(direct_results.len(), 1);
+    match &direct_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, ""),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+    assert!(runtime.slots().evaluate_templates_fast(
+        "direct_slot",
+        1001,
+        Some(bridge.as_ref()),
+        &mut scratch,
+    ));
+    assert_eq!(scratch.text, "");
+
+    // Explicitly authorizing store access allows evaluating StoreField.
+    runtime
+        .slots()
+        .mount_template_with_store_access(direct_tpl, true)
+        .expect("authorized direct mount");
+    let direct_auth_results = runtime
+        .slots()
+        .evaluate_slot("direct_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(direct_auth_results.len(), 1);
+    match &direct_auth_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "canary_user"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+}
+
+#[test]
 fn command_registry_rejects_cross_plugin_overwrite_and_allows_self_update() {
     let registry = CommandRegistry::new();
     let make_def = |plugin_id: &str, name: &str, description: &str| CommandDef {

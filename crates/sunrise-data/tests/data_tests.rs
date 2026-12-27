@@ -2473,6 +2473,61 @@ fn rest_allowlist_rejects_traversal_and_absolute_urls() {
     }
 }
 
+#[test]
+fn rest_allowlist_normalize_api_path_prefix_and_query_cases() {
+    assert_eq!(
+        RestAllowlist::normalize_api_path("/api/v10/channels/123").unwrap(),
+        "/channels/123"
+    );
+    assert_eq!(RestAllowlist::normalize_api_path("/api/v9/").unwrap(), "/");
+    assert_eq!(
+        RestAllowlist::normalize_api_path("/channels/123").unwrap(),
+        "/channels/123"
+    );
+    assert_eq!(
+        RestAllowlist::normalize_api_path("/api/v10/channels/123/messages?limit=50&before=99")
+            .unwrap(),
+        "/channels/123/messages"
+    );
+    assert_eq!(
+        RestAllowlist::normalize_api_path("/channels/123?foo=bar#section").unwrap(),
+        "/channels/123"
+    );
+    assert_eq!(
+        RestAllowlist::normalize_api_path("  /api/v10/users/@me?with_counts=true  ").unwrap(),
+        "/users/@me"
+    );
+
+    for bad_path in [
+        "/api/v10",
+        "/api/v/channels",
+        "/api/v10a/channels",
+        "/api/V10/channels/123",
+        "/api/users/@me",
+        "/api/",
+    ] {
+        assert!(
+            matches!(
+                RestAllowlist::normalize_api_path(bad_path),
+                Err(DataError::DisallowedEndpoint(_))
+            ),
+            "expected DisallowedEndpoint for {bad_path}"
+        );
+    }
+
+    assert_eq!(
+        route_bucket_key(
+            HttpMethod::Get,
+            "/api/v10/channels/123/messages/456?limit=50"
+        ),
+        "GET /channels/123/messages/:id"
+    );
+    assert_eq!(
+        route_bucket_key(HttpMethod::Get, "/channels/123/messages/456"),
+        "GET /channels/123/messages/:id"
+    );
+}
+
 #[tokio::test]
 async fn loopback_proxy_scrubs_mfa_headers_and_blocks_plugin_framing_overrides() {
     assert!(is_scrubbed_header("X-Discord-MFA-Authorization"));

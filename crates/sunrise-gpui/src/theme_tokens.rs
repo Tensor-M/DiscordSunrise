@@ -606,13 +606,14 @@ pub fn parse_css_rgba_token(raw: &str) -> Option<[u8; 4]> {
 pub fn install_mana_palette_resolver_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
     if module_base >= MIN_VALID_USER_PTR {
         if let Some(rva) = locators.rva(RVA_MANA_PALETTE_GET_TOKEN) {
             if rva > 0 {
-                let va = wrap(module_base.saturating_add(rva as usize));
-                MANA_PALETTE_GET_TOKEN_FN.store(va as *mut c_void, Ordering::Release);
+                if let Some(va) = wrap(module_base.saturating_add(rva as usize)) {
+                    MANA_PALETTE_GET_TOKEN_FN.store(va as *mut c_void, Ordering::Release);
+                }
             }
         }
     }

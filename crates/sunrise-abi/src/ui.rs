@@ -394,6 +394,31 @@ pub enum TemplateExpr {
     Concat(Vec<TemplateExpr>),
 }
 
+impl TemplateExpr {
+    /// Returns `true` if this expression or any nested sub-expression references
+    /// a `StoreField` (including unknown field names).
+    pub fn uses_store_fields(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::Meta(_) | Self::Setting(_) => false,
+            Self::StoreField(_) => true,
+            Self::Eq(a, b)
+            | Self::Gt(a, b)
+            | Self::Gte(a, b)
+            | Self::Lt(a, b)
+            | Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b) => a.uses_store_fields() || b.uses_store_fields(),
+            Self::Not(inner) | Self::FormatDecimal { value: inner, .. } => {
+                inner.uses_store_fields()
+            }
+            Self::Concat(parts) => parts.iter().any(Self::uses_store_fields),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TemplateChildSpec {
     pub widget_type: WidgetType,
@@ -407,6 +432,22 @@ pub struct TemplateChildSpec {
     pub style: StyleProps,
     #[serde(default)]
     pub classes: Vec<String>,
+}
+
+impl TemplateChildSpec {
+    pub fn uses_store_fields(&self) -> bool {
+        self.text_expr
+            .as_ref()
+            .is_some_and(TemplateExpr::uses_store_fields)
+            || self
+                .fg_expr
+                .as_ref()
+                .is_some_and(TemplateExpr::uses_store_fields)
+            || self
+                .bg_expr
+                .as_ref()
+                .is_some_and(TemplateExpr::uses_store_fields)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -424,6 +465,29 @@ pub struct TemplateDef {
     pub children: Vec<TemplateChildSpec>,
     #[serde(default)]
     pub intrinsic_size: Option<IntrinsicSize>,
+}
+
+impl TemplateDef {
+    /// Returns `true` if any expression in this template or its children
+    /// references `TemplateExpr::StoreField`.
+    pub fn uses_store_fields(&self) -> bool {
+        self.when_expr
+            .as_ref()
+            .is_some_and(TemplateExpr::uses_store_fields)
+            || self
+                .badge_text
+                .as_ref()
+                .is_some_and(TemplateExpr::uses_store_fields)
+            || self
+                .fg_expr
+                .as_ref()
+                .is_some_and(TemplateExpr::uses_store_fields)
+            || self
+                .bg_expr
+                .as_ref()
+                .is_some_and(TemplateExpr::uses_store_fields)
+            || self.children.iter().any(TemplateChildSpec::uses_store_fields)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,4 +697,113 @@ pub struct ModalSpec {
     pub footer_nodes: Vec<UiNode>,
     #[serde(default)]
     pub on_close: Option<HandlerId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_expr_uses_store_fields_walks_all_variants() {
+        let leaf_const = TemplateExpr::Const(ExprValue::Int(1));
+        let leaf_meta = TemplateExpr::Meta("k".to_owned());
+        let leaf_setting = TemplateExpr::Setting("s".to_owned());
+        let leaf_store = TemplateExpr::StoreField("author.username".to_owned());
+        let unknown_store = TemplateExpr::StoreField("future.unknown_field".to_owned());
+
+        assert!(!leaf_const.uses_store_fields());
+        assert!(!leaf_meta.uses_store_fields());
+        assert!(!leaf_setting.uses_store_fields());
+        assert!(leaf_store.uses_store_fields());
+        assert!(unknown_store.uses_store_fields());
+
+        let binary_constructors: Vec<fn(Box<TemplateExpr>, Box<TemplateExpr>) -> TemplateExpr> = vec![
+            TemplateExpr::Eq,
+            TemplateExpr::Gt,
+            TemplateExpr::Gte,
+            TemplateExpr::Lt,
+            TemplateExpr::And,
+            TemplateExpr::Or,
+            TemplateExpr::Add,
+            TemplateExpr::Sub,
+            TemplateExpr::Mul,
+            TemplateExpr::Div,
+        ];
+        for ctor in binary_constructors {
+            assert!(!ctor(Box::new(leaf_const.clone()), Box::new(leaf_meta.clone())).uses_store_fields());
+            assert!(ctor(Box::new(leaf_store.clone()), Box::new(leaf_const.clone())).uses_store_fields());
+            assert!(ctor(Box::new(leaf_const.clone()), Box::new(unknown_store.clone())).uses_store_fields());
+        }
+
+        assert!(!TemplateExpr::Not(Box::new(leaf_setting.clone())).uses_store_fields());
+        assert!(TemplateExpr::Not(Box::new(leaf_store.clone())).uses_store_fields());
+
+        assert!(!TemplateExpr::FormatDecimal {
+            value: Box::new(leaf_meta.clone()),
+            precision: 2,
+            suffix: "s".to_owned(),
+        }
+        .uses_store_fields());
+        assert!(TemplateExpr::FormatDecimal {
+            value: Box::new(leaf_store.clone()),
+            precision: 2,
+            suffix: "s".to_owned(),
+        }
+        .uses_store_fields());
+
+        assert!(!TemplateExpr::Concat(vec![leaf_const.clone(), leaf_meta.clone()]).uses_store_fields());
+        assert!(TemplateExpr::Concat(vec![
+            leaf_const,
+            TemplateExpr::Not(Box::new(unknown_store)),
+        ])
+        .uses_store_fields());
+    }
+
+    #[test]
+    fn template_def_uses_store_fields_checks_top_level_and_children() {
+        let base = TemplateDef {
+            plugin_id: "p".to_owned(),
+            slot_id: "message.header".to_owned(),
+            when_expr: Some(TemplateExpr::Meta("m".to_owned())),
+            badge_text: Some(TemplateExpr::Const(ExprValue::Str("ok".to_owned()))),
+            fg_expr: Some(TemplateExpr::Setting("fg".to_owned())),
+            bg_expr: None,
+            children: vec![TemplateChildSpec {
+                text_expr: Some(TemplateExpr::Const(ExprValue::Str("child".to_owned()))),
+                ..TemplateChildSpec::default()
+            }],
+            ..TemplateDef::default()
+        };
+        assert!(!base.uses_store_fields());
+
+        let sf = TemplateExpr::StoreField("author.username".to_owned());
+
+        let mut t = base.clone();
+        t.when_expr = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base.clone();
+        t.badge_text = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base.clone();
+        t.fg_expr = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base.clone();
+        t.bg_expr = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base.clone();
+        t.children[0].text_expr = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base.clone();
+        t.children[0].fg_expr = Some(sf.clone());
+        assert!(t.uses_store_fields());
+
+        let mut t = base;
+        t.children[0].bg_expr = Some(sf);
+        assert!(t.uses_store_fields());
+    }
 }

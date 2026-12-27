@@ -95,7 +95,9 @@ export function definePluginSettings<Def extends SettingsDefMap>(def: Def): Plug
   initDefaults();
 
   const notify = (key: string, value: unknown) => {
-    def[key]?.onChange?.(value);
+    if (Object.hasOwn(def, key)) {
+      def[key]?.onChange?.(value);
+    }
     for (const listener of listeners) {
       listener(key, value);
     }
@@ -124,7 +126,7 @@ export function definePluginSettings<Def extends SettingsDefMap>(def: Def): Plug
     load(values: Record<string, unknown> | null | undefined) {
       if (!values || typeof values !== "object" || Array.isArray(values)) return;
       for (const [key, value] of Object.entries(values)) {
-        if (key in def) {
+        if (Object.hasOwn(def, key)) {
           backing[key] = value;
         }
       }
@@ -177,13 +179,23 @@ function optionTypeName(type: OptionTypeValue): SettingOptionType {
   }
 }
 
+function serializeSettingDefault(value: unknown): string {
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  const serialized = JSON.stringify(value, (_key, nested) =>
+    typeof nested === "bigint" ? nested.toString() : nested,
+  );
+  return serialized ?? "null";
+}
+
 export function toPluginSettingDefs(def: SettingsDefMap): PluginSettingDef[] {
   return Object.entries(def).map(([key, opt]) => ({
     key,
     label: opt.title ?? key,
     description: opt.description ?? "",
     option_type: optionTypeName(opt.type),
-    default_json: JSON.stringify(defaultForOption(opt)),
+    default_json: serializeSettingDefault(defaultForOption(opt)),
     choices: (opt.options ?? []).map((o) => ({ label: String(o.label), value: String(o.value) })),
     min: opt.min !== undefined ? opt.min : null,
     max: opt.max !== undefined ? opt.max : null,

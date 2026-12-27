@@ -370,8 +370,10 @@ impl PluginHostState {
             let _ = self.slots.commit_ops(batch.clone())?;
             self.bridge.commit_slot_batch(batch)?;
         }
+        let allow_store_read = self.broker.has(PluginPermission::STORE_READ);
         for template in mutations.templates {
-            self.slots.mount_template(template.clone())?;
+            self.slots
+                .mount_template_with_store_access(template.clone(), allow_store_read)?;
             self.bridge.mount_template(template)?;
         }
         for style_id in mutations.removed_stylesheets {
@@ -1685,6 +1687,11 @@ globalThis.__sunrise_register = function(def) {
     globalThis.__sunrise_plugin = def;
 };
 
+globalThis.__sunrise_json = function(value) {
+    if (typeof value === "bigint") return String(value);
+    return JSON.stringify(value, function(_, v) { return typeof v === "bigint" ? String(v) : v; });
+};
+
 globalThis.__sunrise_start_plugin = function() {
     var p = globalThis.__sunrise_plugin;
     if (!p || typeof p !== "object") return;
@@ -1703,7 +1710,7 @@ globalThis.__sunrise_start_plugin = function() {
                 label: String(d.title || k),
                 description: String(d.description || ""),
                 option_type: optType,
-                default_json: JSON.stringify(d.default !== undefined ? d.default : (t === 0 ? false : (t === 2 || t === 5 ? (d.min || 0) : ""))),
+                default_json: __sunrise_json(d.default !== undefined ? d.default : (t === 0 ? false : (t === 2 || t === 5 ? (d.min || 0) : ""))),
                 choices: choices,
                 min: d.min !== undefined ? Number(d.min) : null,
                 max: d.max !== undefined ? Number(d.max) : null,
@@ -2615,13 +2622,19 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .map_err(|e| throw_js(&ctx, e))?;
                 let mut template: TemplateDef = serde_json::from_str(&template_json)
                     .map_err(|e| throw_js(&ctx, e.into()))?;
+                if template.uses_store_fields() {
+                    st.broker
+                        .require(PluginPermission::STORE_READ, "slots.mountTemplate")
+                        .map_err(|e| throw_js(&ctx, e))?;
+                }
                 template.plugin_id = st.plugin_id.clone();
                 if st.is_staging() {
                     st.pending.lock().templates.push(template);
                     Ok(())
                 } else {
+                    let allow_store_read = st.broker.has(PluginPermission::STORE_READ);
                     st.slots
-                        .mount_template(template.clone())
+                        .mount_template_with_store_access(template.clone(), allow_store_read)
                         .map_err(|e| throw_js(&ctx, e))?;
                     st.bridge
                         .mount_template(template)
