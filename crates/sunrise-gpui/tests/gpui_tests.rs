@@ -3063,7 +3063,7 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
 
     clear_committed_hitboxes();
     record_native_hitbox_for_frame(
-        "sunrise-chatbar-sample-chat-toggle",
+        "sunrise-chatbar-sample-chat-plugin::sample-chat-toggle",
         ClipRectF::new(920.0, 960.0, 952.0, 992.0),
     );
     record_native_hitbox_for_frame(
@@ -3073,8 +3073,8 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     clear_settings_hitboxes();
     let listed = list_committed_hitboxes();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].element_id, "sunrise-chatbar-sample-chat-toggle");
-    assert!(dispatch_native_hitbox_by_id("sunrise-chatbar-sample-chat-toggle"));
+    assert_eq!(listed[0].element_id, "sunrise-chatbar-sample-chat-plugin::sample-chat-toggle");
+    assert!(dispatch_native_hitbox_by_id("sunrise-chatbar-sample-chat-plugin::sample-chat-toggle"));
     assert!(toggled.load(Ordering::Acquire));
 
     let mut gift_out_on = PhoenixAnyElement::empty();
@@ -3129,7 +3129,7 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     assert!(
         !list_committed_hitboxes()
             .iter()
-            .any(|h| h.element_id == "sunrise-chatbar-sample-chat-toggle")
+            .any(|h| h.element_id == "sunrise-chatbar-sample-chat-plugin::sample-chat-toggle")
     );
     assert_eq!(unregister_plugin_assets("sample-chat-plugin"), 3);
     clear_committed_hitboxes();
@@ -3625,7 +3625,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     chatbar_reg.upsert_button(spec);
 
     record_native_hitbox_for_frame(
-        "sunrise-chatbar-hover-chat-toggle",
+        "sunrise-chatbar-hover-plugin::hover-chat-toggle",
         ClipRectF::new(1100.0, 1280.0, 1132.0, 1312.0),
     );
 
@@ -3660,8 +3660,8 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         unsafe { std::slice::from_raw_parts(style_ptr, STYLE_REFINEMENT_SIZE).to_vec() }
     };
 
-    let resting_off = chatbar_button_visual_snapshot("hover-chat-toggle", false);
-    let resting_on = chatbar_button_visual_snapshot("hover-chat-toggle", true);
+    let resting_off = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", false);
+    let resting_on = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", true);
     assert_eq!(resting_off.icon_rgba, resting_on.icon_rgba);
     assert_eq!(
         resting_on.icon_rgba,
@@ -3717,7 +3717,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     assert!(is_any_chatbar_button_hovered());
     assert_eq!(
         hovered_chatbar_button_id().as_deref(),
-        Some("hover-chat-toggle")
+        Some("hover-plugin::hover-chat-toggle")
     );
     assert_eq!(last_real_mouse_lparam(), lp_inside);
     assert!(is_chatbar_animation_active());
@@ -3737,7 +3737,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     let mut saw_rotated_path = false;
     for step in 0..45 {
         let _ = tick_chatbar_animations_dt(1.0 / 60.0);
-        let vis = chatbar_button_visual_snapshot("hover-chat-toggle", false);
+        let vis = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", false);
         assert_eq!(vis.lift_px, 0.0);
         hover_min_deg = hover_min_deg.min(vis.angle_deg);
         hover_max_deg = hover_max_deg.max(vis.angle_deg);
@@ -3800,7 +3800,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         "hover teeter must rock right (got {hover_max_deg})"
     );
     assert!(!is_chatbar_animation_active());
-    let hovered_vis = chatbar_button_visual_snapshot("hover-chat-toggle", false);
+    let hovered_vis = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", false);
     assert!(hovered_vis.hovered);
     assert!((hovered_vis.hover_bg - 1.0).abs() < 0.01);
     assert!((hovered_vis.icon_size_px - COMPOSER_ICON_SIZE_PX).abs() < 0.05);
@@ -3853,9 +3853,9 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     assert!(last_spliced_chatbar_pill_alpha() >= 48);
     mat.release_element(out_hovered);
 
-    trigger_chatbar_click_animation("hover-chat-toggle");
+    trigger_chatbar_click_animation("hover-plugin::hover-chat-toggle");
     assert!(is_chatbar_animation_active());
-    let squish_vis = chatbar_button_visual_snapshot("hover-chat-toggle", true);
+    let squish_vis = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", true);
     assert!(squish_vis.icon_size_px < 19.0);
     assert!(squish_vis.click_flash > 0.9);
     let mut peak_size = squish_vis.icon_size_px;
@@ -3863,7 +3863,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
     let mut max_angle = 0.0f32;
     let mut steps = 0usize;
     while tick_chatbar_animations_dt(1.0 / 60.0) && steps < 60 {
-        let cur = chatbar_button_visual_snapshot("hover-chat-toggle", true);
+        let cur = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", true);
         if cur.icon_size_px > peak_size {
             peak_size = cur.icon_size_px;
         }
@@ -3893,7 +3893,7 @@ fn chatbar_resting_color_hover_pill_teeter_and_click_spring_animation() {
         leave_steps += 1;
     }
     assert!(!is_chatbar_animation_active());
-    let settled = chatbar_button_visual_snapshot("hover-chat-toggle", false);
+    let settled = chatbar_button_visual_snapshot("hover-plugin::hover-chat-toggle", false);
     assert_eq!(settled.pill_alpha_u8, 0);
     assert!((settled.icon_size_px - COMPOSER_ICON_SIZE_PX).abs() < 0.01);
     assert!(settled.lift_px < 0.01);

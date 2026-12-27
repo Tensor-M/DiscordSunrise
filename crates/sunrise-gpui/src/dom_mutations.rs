@@ -285,7 +285,7 @@ impl Drawing {
         let mut sorted: Vec<&Arc<GuiMutationRule>> =
             rules.values().filter(|rule| rule.enabled).collect();
         sorted.sort_by(|a, b| {
-            (a.priority, &a.plugin_id, &a.rule_id).cmp(&(b.priority, &b.plugin_id, &b.rule_id))
+            (a.priority, &a.rule_id, &a.plugin_id).cmp(&(b.priority, &b.rule_id, &b.plugin_id))
         });
         let mut index = RuleIndex::default();
         let mut old_trees = std::mem::take(&mut self.trees);

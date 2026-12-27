@@ -576,13 +576,6 @@ pub fn remove_chatbar_hitbox(button_id: &str) {
         .remove(&format!("sunrise-chatbar-{button_id}"));
 }
 
-pub fn remove_chatbar_hitbox_for_plugin(plugin_id: &str, button_id: &str) {
-    store()
-        .write()
-        .hitboxes
-        .remove(&format!("sunrise-chatbar-{plugin_id}::{button_id}"));
-}
-
 pub fn clear_committed_hitboxes() {
     let mut guard = store().write();
     guard.hitboxes.clear();
