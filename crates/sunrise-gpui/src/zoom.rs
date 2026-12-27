@@ -107,7 +107,6 @@ mod tests {
     use crate::seams::{
         ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleExtraPatch, StyleRefinementPatcher,
     };
-    use std::sync::atomic::AtomicUsize;
     use sunrise_abi::{
         AlignValue, ColorValue, DisplayValue, Edges, FlexDir, JustifyValue, LengthValue,
         OverflowValue, PositionValue, TaffyPatch, VisualStylePatch,
@@ -169,10 +168,10 @@ mod tests {
 
     #[test]
     fn patch_buffer_and_extended_probe_zoom_at_most_once() {
-        static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
         unsafe extern "C" fn counting_mock(size: u8) -> f32 {
-            PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
-            f32::from(size) * 1.5
+            PROBE_CALLS.set(PROBE_CALLS.get() + 1);
+            f32::from(size)
         }
 
         let _guard = TEST_ZOOM_LOCK.lock();
@@ -239,7 +238,7 @@ mod tests {
         let mut buf = [0u8; STYLE_REFINEMENT_SIZE];
 
         // 1. Undersized buffer must fail before calling zoom().
-        PROBE_CALLS.store(0, Ordering::Relaxed);
+        PROBE_CALLS.set(0);
         let mut small = [0u8; 16];
         assert!(matches!(
             patcher.patch_buffer(&mut small, &taffy, &visual, &tokens, true),
@@ -249,19 +248,19 @@ mod tests {
             patcher.patch_buffer_extended(&mut small, &taffy, &visual, &extra, &tokens, true),
             Err(GpuiError::InvalidStyleMap(_))
         ));
-        assert_eq!(PROBE_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(PROBE_CALLS.get(), 0);
 
         // 2. Full patch_buffer invokes ZOOMED_SIZE at most once.
-        PROBE_CALLS.store(0, Ordering::Relaxed);
+        PROBE_CALLS.set(0);
         patcher.patch_buffer(&mut buf, &taffy, &visual, &tokens, true).unwrap();
-        assert_eq!(PROBE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(PROBE_CALLS.get(), 1);
 
         // 3. Full patch_buffer_extended invokes ZOOMED_SIZE at most once.
-        PROBE_CALLS.store(0, Ordering::Relaxed);
+        PROBE_CALLS.set(0);
         patcher
             .patch_buffer_extended(&mut buf, &taffy, &visual, &extra, &tokens, true)
             .unwrap();
-        assert_eq!(PROBE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(PROBE_CALLS.get(), 1);
 
         ZOOMED_SIZE.store(prev, Ordering::Release);
     }
