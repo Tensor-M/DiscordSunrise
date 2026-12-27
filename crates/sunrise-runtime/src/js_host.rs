@@ -347,9 +347,7 @@ impl PluginHostState {
             let plugin_ref = slot.upgrade().and_then(|slot| slot.lock().clone());
             plugin_ref.ok_or_else(&unloaded)?.call_command(inv)
         });
-        self.commands.register(cmd.clone(), handler)?;
-        self.bridge.register_command(cmd)?;
-        Ok(())
+        self.commands.register_on(self.bridge.as_ref(), cmd, handler)
     }
 
     fn commit_pending(&self) -> Result<(), RuntimeError> {

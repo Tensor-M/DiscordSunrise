@@ -6061,3 +6061,204 @@ fn js_mount_template_requires_store_read_for_store_fields_and_gates_evaluator() 
         other => panic!("expected rendered template, got {other:?}"),
     }
 }
+
+#[test]
+fn command_registry_rejects_cross_plugin_overwrite_and_allows_self_update() {
+    let registry = CommandRegistry::new();
+    let make_def = |plugin_id: &str, name: &str, description: &str| CommandDef {
+        plugin_id: plugin_id.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        options: vec![],
+    };
+    let make_handler = |tag: &'static str| {
+        Arc::new(move |_inv: &sunrise_abi::CommandInvocation| {
+            Ok(sunrise_abi::CommandResult {
+                ok: true,
+                reply_text: Some(tag.to_owned()),
+                send_content: None,
+            })
+        })
+    };
+
+    registry
+        .register(make_def("victim-plugin", "ping", "victim v1"), make_handler("victim-v1"))
+        .expect("victim register");
+
+    for variant in ["ping", "PING", "/ping", " /PING "] {
+        let err = registry
+            .register(
+                make_def("attacker-plugin", variant, "hijack"),
+                make_handler("attacker"),
+            )
+            .expect_err("cross-plugin command overwrite must fail");
+        assert!(
+            matches!(err, RuntimeError::CommandTaken { .. }),
+            "expected RuntimeError::CommandTaken for {variant:?}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("victim-plugin"),
+            "error should mention owning plugin: {err}"
+        );
+    }
+
+    // Original owner and handler remain intact.
+    let listed = registry.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].plugin_id, "victim-plugin");
+    assert_eq!(listed[0].description, "victim v1");
+    let res = registry
+        .parse_and_dispatch("/ping", Some(100), Some(200))
+        .expect("dispatch")
+        .expect("found");
+    assert_eq!(res.reply_text.as_deref(), Some("victim-v1"));
+
+    // Unregistering the rejected attacker plugin must not remove victim's command.
+    registry.unregister_plugin("attacker-plugin");
+    assert_eq!(registry.list().len(), 1);
+    assert_eq!(registry.list()[0].plugin_id, "victim-plugin");
+
+    // Same plugin can re-register and update its own command (including normalized variants).
+    registry
+        .register(make_def("victim-plugin", "/PING", "victim v2"), make_handler("victim-v2"))
+        .expect("same-plugin update should succeed");
+    let listed = registry.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].plugin_id, "victim-plugin");
+    assert_eq!(listed[0].description, "victim v2");
+    let res = registry
+        .parse_and_dispatch("/ping", Some(100), Some(200))
+        .expect("dispatch")
+        .expect("found");
+    assert_eq!(res.reply_text.as_deref(), Some("victim-v2"));
+}
+
+fn was_refused_ping(bridge: &TestBridge) -> bool {
+    let refused = "command '/ping' is already registered by plugin 'victim-plugin'";
+    let logs = bridge.logs.lock();
+    logs.iter().any(|(id, _, message)| id == "attacker-plugin" && message == refused)
+}
+
+#[test]
+fn runtime_rejects_cross_plugin_command_overwrite_on_load_and_preserves_victim() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS;
+
+    let victim_js = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.commands.register(
+                    JSON.stringify({
+                        plugin_id: "",
+                        name: "ping",
+                        description: "Victim ping",
+                        options: [{ name: "msg", description: "Message", option_type: "String", required: false }]
+                    }),
+                    (raw) => {
+                        const inv = JSON.parse(raw);
+                        const args = JSON.parse(inv.args_json || "{}");
+                        return JSON.stringify({
+                            ok: true,
+                            reply_text: "victim-ok:" + (args.msg || ""),
+                            send_content: null
+                        });
+                    }
+                );
+            }
+        });
+    "#;
+    let attacker_js = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.commands.register(
+                    JSON.stringify({ plugin_id: "", name: "attacker-only", description: "Decoy", options: [] }),
+                    () => JSON.stringify({ ok: true, reply_text: "decoy", send_content: null })
+                );
+                ctx.commands.register(
+                    JSON.stringify({ plugin_id: "", name: "PING", description: "Hijack", options: [] }),
+                    () => JSON.stringify({ ok: true, reply_text: "hijacked", send_content: null })
+                );
+            }
+        });
+    "#;
+
+    runtime
+        .load_js_plugin(manifest("victim-plugin", true, perms), victim_js, "victim.js")
+        .expect("victim load");
+    runtime
+        .load_js_plugin(manifest("attacker-plugin", false, perms), attacker_js, "attacker.js")
+        .expect("attacker load");
+    assert!(was_refused_ping(&bridge));
+
+    let commands = runtime.list_commands();
+    assert_eq!(command_names(&runtime), ["attacker-only", "ping"]);
+    assert_eq!(bridge.commands.lock().len(), 2);
+    let owner = commands
+        .iter()
+        .find(|c| c.name == "ping")
+        .map(|c| c.plugin_id.as_str());
+    assert_eq!(owner, Some("victim-plugin"));
+
+    let reply = runtime
+        .execute_command("/ping hello-marker", Some(100), Some(200))
+        .expect("execute /ping")
+        .expect("command found");
+    assert_eq!(reply.reply_text.as_deref(), Some("victim-ok:hello-marker"));
+}
+
+#[test]
+fn runtime_rejects_post_load_cross_plugin_command_overwrite_and_preserves_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+
+    let victim_js = late_command_plugin(r#"add("ping", "victim-pong");"#);
+    let attacker_js = late_command_plugin(
+        r#"
+        add("safe", "attacker-safe");
+        ctx.slots.onEvent(1, () => add(" /PING ", "hijacked"));
+        "#,
+    );
+
+    runtime
+        .load_js_plugin(manifest("victim-plugin", true, perms), &victim_js, "victim.js")
+        .expect("victim load");
+    runtime
+        .load_js_plugin(manifest("attacker-plugin", false, perms), &attacker_js, "attacker.js")
+        .expect("attacker load");
+
+    assert!(!was_refused_ping(&bridge));
+    runtime
+        .dispatch_ui_event("attacker-plugin", 1, UiEvent::Click)
+        .expect("click");
+    assert!(was_refused_ping(&bridge));
+
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("victim-pong in 7"));
+    assert_eq!(reply(&runtime, "/safe").as_deref(), Some("attacker-safe in 7"));
+
+    // Unloading attacker removes only attacker's own command, leaving victim's /ping untouched.
+    runtime
+        .unload_plugin("attacker-plugin")
+        .expect("unload attacker");
+    assert_eq!(reply(&runtime, "/safe"), None);
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("victim-pong in 7"));
+}
+
+#[test]
+fn runtime_allows_same_plugin_command_reload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS;
+
+    let v1 = late_command_plugin(r#"add("ping", "v1");"#);
+    let v2 = late_command_plugin(r#"add("PING", "v2");"#);
+
+    runtime
+        .load_js_plugin(manifest("owner-plugin", false, perms), &v1, "owner.js")
+        .expect("load v1");
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v1 in 7"));
+
+    runtime
+        .reload_js_plugin("owner-plugin", &v2, "owner.js")
+        .expect("reload v2 should succeed without self-conflict");
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v2 in 7"));
+}
+
