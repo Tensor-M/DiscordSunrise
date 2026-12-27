@@ -1405,8 +1405,8 @@ mod tests {
         // Unaligned spilled pointer is rejected by read_div_children and clear_children_of_phoenix_div.
         let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
         let off = PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET;
-        let mut raw_backing = [0u8; PHOENIX_ANY_ELEMENT_SIZE * 4 + 1];
-        let unaligned_ptr = unsafe { raw_backing.as_mut_ptr().add(1) as usize };
+        let mut raw_backing = [PhoenixAnyElement::empty(); 5];
+        let unaligned_ptr = unsafe { raw_backing.as_mut_ptr().byte_add(1) as usize };
         assert_ne!(unaligned_ptr % std::mem::align_of::<PhoenixAnyElement>(), 0);
 
         div_buf.fill(0);
