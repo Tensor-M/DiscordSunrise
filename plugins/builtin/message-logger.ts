@@ -62,30 +62,58 @@ function toggleIgnored(id: string, name: string): boolean {
   return isNew;
 }
 
-function readRules(ctx: SunriseClient): (message: LoadedMessage, guildId?: string) => boolean {
-  const me = ctx.store.currentUserId();
-  if (me === null) {
-    ctx.log("warn", "left out a message, because Discord has not said yet who the user is");
-    return () => true;
-  }
-  const blocked = new Set(
-    ctx.store
-      .getRelationships()
-      .filter((person) => person.relationship_type === BLOCKED)
-      .map((person) => String(person.user_id)),
-  );
-  const { ignoreSelf, ignoreBots } = settings.store;
-  const ignored = idsIn(settings.store.ignored);
-  return (message, guildId = message.guild_id) => {
-    const { author } = message;
-    if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
-    if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blocked.has(author.id)) return true;
-    if (ignored.length === 0) return false;
-    if (ignored.includes(message.channel_id) || (guildId !== undefined && ignored.includes(guildId))) return true;
-    const channel = ctx.store.getChannel(message.channel_id);
-    if (!channel) return guildId === undefined;
-    return channel.parent_id !== null && ignored.includes(String(channel.parent_id));
+function createRuleReader(ctx: SunriseClient) {
+  let blocked: Set<string> | null = null;
+  let cachedIgnoredRaw: string | null = null;
+  let cachedIgnoredIds = new Set<string>();
+
+  const getBlocked = (): Set<string> => {
+    if (blocked === null) {
+      blocked = new Set(
+        ctx.store
+          .getRelationships()
+          .filter((person) => person.relationship_type === BLOCKED)
+          .map((person) => String(person.user_id)),
+      );
+    }
+    return blocked;
   };
+
+  const getIgnoredIds = (): Set<string> => {
+    const raw = settings.store.ignored;
+    if (raw !== cachedIgnoredRaw) {
+      cachedIgnoredRaw = raw;
+      cachedIgnoredIds = new Set(idsIn(raw));
+    }
+    return cachedIgnoredIds;
+  };
+
+  const readRules = (): ((message: LoadedMessage, guildId?: string) => boolean) => {
+    const me = ctx.store.currentUserId();
+    if (me === null) {
+      ctx.log("warn", "left out a message, because Discord has not said yet who the user is");
+      return () => true;
+    }
+    const blockedIds = getBlocked();
+    const { ignoreSelf, ignoreBots } = settings.store;
+    const ignored = getIgnoredIds();
+    return (message, guildId = message.guild_id) => {
+      const { author } = message;
+      if (((message.flags ?? 0) & ONLY_YOU_CAN_SEE_THIS) !== 0) return true;
+      if ((ignoreSelf && author.id === me) || (ignoreBots && author.bot) || blockedIds.has(author.id)) return true;
+      if (ignored.size === 0) return false;
+      if (ignored.has(message.channel_id) || (guildId !== undefined && ignored.has(guildId))) return true;
+      const channel = ctx.store.getChannel(message.channel_id);
+      if (!channel) return guildId === undefined;
+      return channel.parent_id !== null && ignored.has(String(channel.parent_id));
+    };
+  };
+
+  const invalidateBlocked = () => {
+    blocked = null;
+  };
+
+  return { readRules, invalidateBlocked };
 }
 
 function readable(ctx: SunriseClient, text: string): string {
@@ -127,13 +155,21 @@ export default definePlugin({
   description: "Keeps deleted messages in the chat and shows what edited ones said before.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "GATEWAY_MUTATE", "STORE_READ", "UI_SLOTS", "STORAGE_KV", "COMMANDS"],
-  subscribedEvents: ["MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK"],
+  subscribedEvents: [
+    "READY",
+    "RELATIONSHIP_ADD",
+    "RELATIONSHIP_REMOVE",
+    "MESSAGE_UPDATE",
+    "MESSAGE_DELETE",
+    "MESSAGE_DELETE_BULK",
+  ],
   settings,
 
   start(ctx) {
     const deleted = new Map<string, string[]>();
     const edited = new Map<string, Version[]>();
     let textLength = 0;
+    const { readRules, invalidateBlocked } = createRuleReader(ctx);
 
     const drawings = ctx.gui.decorate("message-content-", (id) => {
       const files = deleted.get(id);
@@ -176,10 +212,12 @@ export default definePlugin({
 
     const keep = (ids: string[], guildId?: string) => {
       if (!settings.store.logDeletes) return;
-      const isIgnored = readRules(ctx);
+      let isIgnored: ReturnType<typeof readRules> | null = null;
       const kept = ids.filter((id) => {
         const message = ctx.messages.get(id);
-        if (!message || isIgnored(message, guildId) || !ctx.messages.keep(id)) return false;
+        if (!message) return false;
+        isIgnored ??= readRules();
+        if (isIgnored(message, guildId) || !ctx.messages.keep(id)) return false;
         deleted.set(id, (message.attachments ?? []).map((file) => file.filename));
         return true;
       });
@@ -193,22 +231,28 @@ export default definePlugin({
     const stops = [
       removeSavedMessages(ctx),
 
+      ctx.gateway.on("READY", invalidateBlocked),
+      ctx.gateway.on("RELATIONSHIP_ADD", invalidateBlocked),
+      ctx.gateway.on("RELATIONSHIP_REMOVE", invalidateBlocked),
+
       ctx.gateway.on("MESSAGE_DELETE", (event) => keep([String(event.id)], event.guild_id)),
       ctx.gateway.on("MESSAGE_DELETE_BULK", (event) => keep(event.ids.map(String), event.guild_id)),
 
       ctx.gateway.on("MESSAGE_UPDATE", (event) => {
         if (!settings.store.logEdits || typeof event.content !== "string") return;
         const before = ctx.messages.get(String(event.id));
-        if (!before || before.content === event.content || readRules(ctx)(before, event.guild_id)) return;
+        if (!before || before.content === event.content || readRules()(before, event.guild_id)) return;
         const version = { text: before.content, until: event.edited_timestamp ?? new Date().toISOString() };
         setVersions(before.id, [version, ...(edited.get(before.id) ?? [])]);
       }),
 
       ctx.messages.onLoaded((messages) => {
         if (!settings.store.logEdits) return;
-        const isIgnored = readRules(ctx);
+        let isIgnored: ReturnType<typeof readRules> | null = null;
         for (const message of messages) {
-          if (!message.edited_timestamp || isIgnored(message)) continue;
+          if (!message.edited_timestamp) continue;
+          isIgnored ??= readRules();
+          if (isIgnored(message)) continue;
           const versions = ctx.store.getMessageEdits(message.id);
           if (versions.length <= (edited.get(message.id)?.length ?? 0)) continue;
           setVersions(
