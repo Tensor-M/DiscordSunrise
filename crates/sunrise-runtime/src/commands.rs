@@ -47,7 +47,16 @@ impl CommandRegistry {
         for option in &mut normalized.options {
             check_choices(option)?;
         }
-        self.commands.write().insert(
+        let mut commands = self.commands.write();
+        if let Some(existing) = commands.get(&name) {
+            if existing.def.plugin_id != normalized.plugin_id {
+                return Err(RuntimeError::Command(format!(
+                    "command '/{}' is already registered by plugin '{}'",
+                    name, existing.def.plugin_id
+                )));
+            }
+        }
+        commands.insert(
             name,
             RegisteredCommand {
                 def: normalized,
