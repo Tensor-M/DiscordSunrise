@@ -6451,7 +6451,7 @@ fn elements_are_only_clickable_where_discord_leaves_them_visible() {
     ] {
         locators.struct_offsets.insert(key.to_owned(), offset);
     }
-    install_window_redraw_from_locators(0x7FF0_0000_0000, &locators, |addr| addr);
+    install_window_redraw_from_locators(0x7FF0_0000_0000, &locators, Some);
     clear_committed_hitboxes();
     set_picker_active_fast(true);
 
