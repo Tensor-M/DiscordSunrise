@@ -28,27 +28,21 @@ pub fn do_action(
         }
         Action::Install | Action::Update | Action::Repair => install_this_app(places),
         Action::OpenDiscord => open_discord(places),
-        Action::RestartDiscord => {
-            close_discord(&places.discord_dir)?;
-            open_discord(places)
-        }
-        Action::TryAgain => {
-            clear_crashes(places)?;
-            close_discord(&places.discord_dir)?;
-            open_discord(places)
-        }
-        Action::Uninstall => {
-            let running = find_running(&places.discord_dir);
-            let had_sunrise = running.iter().any(|discord| discord.has_sunrise);
-            if had_sunrise {
-                close_discord(&places.discord_dir)?;
-            }
-            uninstall(places, delete_user_files)?;
-            if had_sunrise {
-                open_without_sunrise(&places.discord_exe(), &[])?;
-            }
-            Ok(())
-        }
+        Action::RestartDiscord => restart_discord_with(
+            || close_discord(&places.discord_dir),
+            || open_discord(places),
+        ),
+        Action::TryAgain => try_again_with(
+            || close_discord(&places.discord_dir),
+            || clear_crashes(places),
+            || open_discord(places),
+        ),
+        Action::Uninstall => uninstall_with(
+            || find_running(&places.discord_dir),
+            || close_discord(&places.discord_dir),
+            || uninstall(places, delete_user_files),
+            || open_without_sunrise(&places.discord_exe(), &[]).map(|_| ()),
+        ),
         Action::GetDiscord => Ok(()),
     }
 }
@@ -65,4 +59,121 @@ fn open_discord(places: &Places) -> Result<(), LauncherError> {
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
+}
+
+fn restart_discord_with<C, O>(close: C, open: O) -> Result<(), LauncherError>
+where
+    C: FnOnce() -> Result<(), LauncherError>,
+    O: FnOnce() -> Result<(), LauncherError>,
+{
+    close()?;
+    open()
+}
+
+fn try_again_with<C, R, O>(close: C, clear: R, open: O) -> Result<(), LauncherError>
+where
+    C: FnOnce() -> Result<(), LauncherError>,
+    R: FnOnce() -> Result<(), LauncherError>,
+    O: FnOnce() -> Result<(), LauncherError>,
+{
+    close()?;
+    clear()?;
+    open()
+}
+
+fn uninstall_with<F, C, U, O>(
+    find: F,
+    close: C,
+    remove: U,
+    reopen: O,
+) -> Result<(), LauncherError>
+where
+    F: FnOnce() -> Vec<sunrise_launcher::discord::RunningDiscord>,
+    C: FnOnce() -> Result<(), LauncherError>,
+    U: FnOnce() -> Result<(), LauncherError>,
+    O: FnOnce() -> Result<(), LauncherError>,
+{
+    let running = find();
+    let had_sunrise = running.iter().any(|discord| discord.has_sunrise);
+    if had_sunrise {
+        close()?;
+    }
+    remove()?;
+    if had_sunrise {
+        reopen()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_launcher::discord::RunningDiscord;
+
+    #[test]
+    fn restart_aborts_relaunch_when_close_discord_fails() {
+        let mut opened = false;
+        let err = restart_discord_with(
+            || Err(LauncherError::CloseDiscord("pid 42: access denied".to_owned())),
+            || {
+                opened = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, LauncherError::CloseDiscord(_)));
+        assert!(!opened);
+    }
+
+    #[test]
+    fn try_again_aborts_clear_and_relaunch_when_close_discord_fails() {
+        let mut cleared = false;
+        let mut opened = false;
+        let err = try_again_with(
+            || Err(LauncherError::CloseDiscord("pid 42: timed out".to_owned())),
+            || {
+                cleared = true;
+                Ok(())
+            },
+            || {
+                opened = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, LauncherError::CloseDiscord(_)));
+        assert!(!cleared);
+        assert!(!opened);
+    }
+
+    #[test]
+    fn uninstall_aborts_file_deletion_and_reopen_when_close_discord_fails() {
+        let mut removed = false;
+        let mut reopened = false;
+        let err = uninstall_with(
+            || {
+                vec![RunningDiscord {
+                    pid: 42,
+                    has_sunrise: true,
+                    started_ms: 1_000,
+                }]
+            },
+            || Err(LauncherError::CloseDiscord("pid 42: access denied".to_owned())),
+            || {
+                removed = true;
+                Ok(())
+            },
+            || {
+                reopened = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, LauncherError::CloseDiscord(_)));
+        assert!(!removed);
+        assert!(!reopened);
+    }
 }
