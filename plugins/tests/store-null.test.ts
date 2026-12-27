@@ -193,4 +193,22 @@ describe("what the core does not know", () => {
     expect(settings.store.enabled).toBe(true);
     expect(settings.store.label).toBe("keep");
   });
+
+  test("settings.load ignores inherited Object.prototype keys", () => {
+    const settings = definePluginSettings({
+      enabled: { type: OptionType.BOOLEAN, default: true },
+    });
+
+    settings.load({
+      enabled: false,
+      toString: "polluted",
+      valueOf: "polluted",
+      constructor: "polluted",
+    });
+
+    expect(settings.store.enabled).toBe(false);
+    expect(Object.hasOwn(settings.plain, "toString")).toBe(false);
+    expect(Object.hasOwn(settings.plain, "valueOf")).toBe(false);
+    expect(Object.hasOwn(settings.plain, "constructor")).toBe(false);
+  });
 });

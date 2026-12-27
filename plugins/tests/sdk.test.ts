@@ -17,6 +17,7 @@ import {
   resetHandlerIds,
   snowflakeDeltaMs,
   snowflakeTimestampMs,
+  toPluginSettingDefs,
   ui,
 } from "@sunrise/sdk";
 import { jsx } from "@sunrise/sdk/jsx-runtime";
@@ -95,6 +96,76 @@ describe("@sunrise/sdk", () => {
     expect(settings.store.label).toBe("bye");
     plugin.stop();
     expect(host.state.styles.has("sample-plugin.managed")).toBe(false);
+    host.cleanup();
+  });
+
+  test("serializes OptionType.BIGINT and nested bigint defaults without throwing during plugin startup", () => {
+    const host = createMockHost("bigint-plugin");
+    const settings = definePluginSettings({
+      snowflake: { type: OptionType.BIGINT, default: 1234567890123456789n },
+      negative: { type: OptionType.BIGINT, default: -42n },
+      unsetBigInt: { type: OptionType.BIGINT },
+      customNested: {
+        type: OptionType.CUSTOM,
+        default: { id: 9007199254740993n, tags: [1n, 2n] },
+      },
+      customFunc: {
+        type: OptionType.CUSTOM,
+        default: () => {},
+      },
+    });
+
+    const defs = toPluginSettingDefs(settings.def);
+    const byKey = Object.fromEntries(defs.map((d) => [d.key, d]));
+    expect(byKey.snowflake?.option_type).toBe("Integer");
+    expect(byKey.snowflake?.default_json).toBe("1234567890123456789");
+    expect(byKey.negative?.default_json).toBe("-42");
+    expect(byKey.unsetBigInt?.default_json).toBe("null");
+    expect(byKey.customNested?.default_json).toBe('{"id":"9007199254740993","tags":["1","2"]}');
+    expect(byKey.customFunc?.default_json).toBe("null");
+
+    const plugin = definePlugin({
+      id: "bigint-plugin",
+      name: "BigIntPlugin",
+      description: "Verifies BIGINT defaults serialize cleanly during start()",
+      settings,
+    });
+    expect(() => plugin.start()).not.toThrow();
+    expect(host.state.settingsSchemas).toHaveLength(5);
+    expect(host.state.settingsSchemas.find((d) => d.key === "snowflake")?.default_json).toBe(
+      "1234567890123456789",
+    );
+    plugin.stop();
+    host.cleanup();
+  });
+
+  test("ignores inherited Object.prototype keys in definePlugin.onSettingChange", () => {
+    const host = createMockHost("proto-plugin");
+    const settings = definePluginSettings({
+      enabled: { type: OptionType.BOOLEAN, default: true },
+    });
+    const observed: Array<[string, unknown]> = [];
+    settings.onChange((key, value) => observed.push([key, value]));
+
+    const plugin = definePlugin({
+      id: "proto-plugin",
+      name: "ProtoPlugin",
+      description: "Verifies prototype keys are ignored by onSettingChange",
+      settings,
+    });
+    plugin.start();
+
+    for (const protoKey of ["toString", "valueOf", "constructor"]) {
+      plugin.onSettingChange?.(protoKey, "polluted");
+      expect(Object.hasOwn(settings.plain, protoKey)).toBe(false);
+    }
+    expect(observed).toEqual([]);
+
+    plugin.onSettingChange?.("enabled", false);
+    expect(settings.store.enabled).toBe(false);
+    expect(observed).toEqual([["enabled", false]]);
+
+    plugin.stop();
     host.cleanup();
   });
 
