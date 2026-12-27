@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use sunrise_abi::{
     PANIC_LOG_INITIAL_BURST, PANIC_LOG_RATE_LIMIT_MS, PanicRateLimiter, ThreadLocalFlagGuard,
@@ -12,6 +13,11 @@ thread_local! {
 }
 
 static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+static PANIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_panics() -> MutexGuard<'static, ()> {
+    PANIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 unsafe extern "C" fn fake_orig_add(a: i32, b: i32) -> i32 {
     ORIG_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -82,6 +88,7 @@ unsafe extern "C" fn guarded_state_flag_callback(should_panic: bool) -> i32 {
 
 #[test]
 fn ffi_guard_fast_path_and_default_fallback() {
+    let _lock = lock_panics();
     let before = caught_panic_count();
     assert_eq!(unsafe { guarded_c_callback_with_default(false, 21) }, 42);
     assert_eq!(caught_panic_count(), before);
@@ -92,6 +99,7 @@ fn ffi_guard_fast_path_and_default_fallback() {
 
 #[test]
 fn ffi_guard_delegates_to_original_function_on_panic() {
+    let _lock = lock_panics();
     let orig_before = ORIG_CALLS.load(Ordering::Relaxed);
     assert_eq!(
         unsafe { guarded_system_callback_delegates_orig(false, 10, 3) },
@@ -108,6 +116,7 @@ fn ffi_guard_delegates_to_original_function_on_panic() {
 
 #[test]
 fn raii_reentrancy_flag_resets_after_panic_unwind() {
+    let _lock = lock_panics();
     TEST_REENTRANT_FLAG.set(false);
     // Trigger panic while inside the guarded section; RAII guard must clear the flag.
     assert_eq!(unsafe { guarded_reentrant_callback(true) }, -7);
@@ -123,6 +132,7 @@ fn raii_reentrancy_flag_resets_after_panic_unwind() {
 
 #[test]
 fn raii_state_flag_restores_previous_value_on_panic_and_nesting() {
+    let _lock = lock_panics();
     TEST_STATE_FLAG.set(false);
     assert_eq!(unsafe { guarded_state_flag_callback(true) }, 0);
     assert!(!TEST_STATE_FLAG.get());
