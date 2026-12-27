@@ -106,7 +106,7 @@ export interface MockHostState {
   notices: RecordedNotice[];
   logs: { level: string; message: string }[];
 
-  restResponder?: (req: RestRequest) => RestResponse;
+  restResponder?: (req: RestRequest) => RestResponse | Promise<RestResponse>;
   fetchResponder?: (url: string, options: any) => FetchResponse | Promise<FetchResponse>;
 }
 
@@ -264,7 +264,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.restRespHandlers.push({ id, fn: handler });
         return id;
       },
-      send(method, path, headersJson, body) {
+      async send(method, path, headersJson, body) {
         const req: RestRequest = {
           method: method.toUpperCase() as RestRequest["method"],
           path,
@@ -273,7 +273,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         };
         state.sentRest.push(req);
         const resp = state.restResponder
-          ? state.restResponder(req)
+          ? await state.restResponder(req)
           : { status: 200, headers: {}, body: "{}" };
         return JSON.stringify(resp);
       },
