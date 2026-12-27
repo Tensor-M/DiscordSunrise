@@ -627,6 +627,7 @@ fn sensitive_rest_path_detection_covers_auth_mfa_and_fail_closed_variants() {
         "/api/v10/channels/123%5c456",
         "/api/v10/channels/%2e/messages",
         "/api/v10/channels/.%2e/auth/login",
+        "/api/v10/channels/..;/auth/login",
     ];
     for path in sensitive {
         assert!(is_sensitive_rest_path(path), "expected sensitive: {path}");

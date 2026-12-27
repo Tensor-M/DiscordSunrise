@@ -127,7 +127,7 @@ pub fn is_sensitive_rest_path(raw_path: &str) -> bool {
         let Some(decoded) = decode_path_segment(raw_segment) else {
             return true;
         };
-        if decoded == "." || decoded == ".." {
+        if decoded == "." || decoded.contains("..") {
             return true;
         }
         segments.push(decoded);
