@@ -539,9 +539,21 @@ impl GatewayPipeline {
         outcome
     }
 
+    pub fn process_outbound_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        self.process_outbound_inner(event, None)
+    }
+
     pub fn process_outbound(&self, event: &GatewayEvent) -> GatewayInterceptOutcome {
+        self.process_outbound_inner(event.as_ref(), Some(event))
+    }
+
+    fn process_outbound_inner(
+        &self,
+        event: GatewayEventRef<'_>,
+        owned_initial: Option<&GatewayEvent>,
+    ) -> GatewayInterceptOutcome {
         self.counters.outbound_seen.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.run_chain_ref(GatewayDirection::Outbound, event.as_ref(), Some(event));
+        let outcome = self.run_chain_ref(GatewayDirection::Outbound, event, owned_initial);
         match &outcome {
             GatewayInterceptOutcome::Pass => {}
             GatewayInterceptOutcome::MutateJson(_) => {

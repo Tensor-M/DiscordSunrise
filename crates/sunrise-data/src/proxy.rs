@@ -674,30 +674,40 @@ async fn relay_ws_bidi<C, U>(
                 };
                 match msg {
                     WsMessage::Binary(bin) => {
-                        let Ok(res) = relay.process_inbound_chunk(&bin, &ctx.gateway_pipeline) else {
-                            break;
+                        let out_msg = match relay.process_inbound_chunk_with_store(
+                            &bin,
+                            &ctx.gateway_pipeline,
+                            ctx.shadow_store.as_deref(),
+                        ) {
+                            Ok(Some(std::borrow::Cow::Borrowed(_))) => Some(WsMessage::Binary(bin)),
+                            Ok(Some(std::borrow::Cow::Owned(bytes))) => {
+                                Some(WsMessage::Binary(bytes.into()))
+                            }
+                            Ok(None) => None,
+                            Err(_) => break,
                         };
-                        if let (Some(ev), Some(store)) = (res.effective_event, &ctx.shadow_store) {
-                            let _ = store.ingest_gateway_event(&ev);
-                        }
-                        if let Some(bytes) = res.wire_bytes {
-                            if client_ws.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                        if let Some(msg) = out_msg {
+                            if client_ws.send(msg).await.is_err() {
                                 break;
                             }
                         }
                     }
                     WsMessage::Text(text) => {
-                        let Ok(res) = relay.process_inbound_chunk(text.as_bytes(), &ctx.gateway_pipeline) else {
-                            break;
+                        let out_msg = match relay.process_inbound_chunk_with_store(
+                            text.as_bytes(),
+                            &ctx.gateway_pipeline,
+                            ctx.shadow_store.as_deref(),
+                        ) {
+                            Ok(Some(std::borrow::Cow::Borrowed(_))) => Some(WsMessage::Text(text)),
+                            Ok(Some(std::borrow::Cow::Owned(bytes))) => String::from_utf8(bytes)
+                                .ok()
+                                .map(|out_text| WsMessage::Text(out_text.into())),
+                            Ok(None) => None,
+                            Err(_) => break,
                         };
-                        if let (Some(ev), Some(store)) = (res.effective_event, &ctx.shadow_store) {
-                            let _ = store.ingest_gateway_event(&ev);
-                        }
-                        if let Some(bytes) = res.wire_bytes {
-                            if let Ok(out_text) = String::from_utf8(bytes) {
-                                if client_ws.send(WsMessage::Text(out_text.into())).await.is_err() {
-                                    break;
-                                }
+                        if let Some(msg) = out_msg {
+                            if client_ws.send(msg).await.is_err() {
+                                break;
                             }
                         }
                     }
