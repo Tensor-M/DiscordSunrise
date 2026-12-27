@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memchr::memmem;
 use parking_lot::RwLock;
@@ -9,6 +9,7 @@ use rustc_hash::FxHashSet;
 use sunrise_abi::{LocatorTable, RVA_CACHED_CHANNEL, RVA_CACHED_SERVER};
 
 use crate::chat_commands::{decode, rdata_lea, single};
+use crate::detour::load_trampoline;
 use crate::pe::PeImage;
 use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
@@ -27,8 +28,8 @@ pub enum CachedRow<'a> {
 type RowCallback = Arc<dyn Fn(CachedRow<'_>) + Send + Sync>;
 
 static ON_ROW: RwLock<Option<RowCallback>> = RwLock::new(None);
-static ORIG_SERVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_CHANNEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_SERVER: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_cached_row_callback(callback: impl Fn(CachedRow<'_>) + Send + Sync + 'static) {
     *ON_ROW.write() = Some(Arc::new(callback));
@@ -138,11 +139,11 @@ pub fn cached_channel_hook_target() -> usize {
 }
 
 pub fn install_cached_server_orig(orig: usize) {
-    ORIG_SERVER.store(orig as *mut c_void, Ordering::Release);
+    ORIG_SERVER.store(orig, Ordering::Release);
 }
 
 pub fn install_cached_channel_orig(orig: usize) {
-    ORIG_CHANNEL.store(orig as *mut c_void, Ordering::Release);
+    ORIG_CHANNEL.store(orig, Ordering::Release);
 }
 
 unsafe fn text<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
@@ -170,10 +171,14 @@ pub unsafe extern "C" fn sunrise_cached_server_detour(
     sunrise_abi::ffi_guard!(
         "sunrise_cached_server_detour",
         {
-            let orig: FnServerRow =
-                unsafe { std::mem::transmute(ORIG_SERVER.load(Ordering::Acquire)) };
+            let Some(orig) = (unsafe { load_trampoline::<FnServerRow>(&ORIG_SERVER) }) else {
+                return out;
+            };
             let result = unsafe { orig(out, closure, id, id_len, json, json_len) };
             let _ = catch_unwind(AssertUnwindSafe(|| {
+                if out.is_null() {
+                    return;
+                }
                 let is_ok = unsafe { out.read_unaligned() } == SERVER_OK;
                 let row = unsafe { text(id, id_len).zip(text(json, json_len)) };
                 if let (true, Some((id, json))) = (is_ok, row) {
@@ -194,10 +199,14 @@ pub unsafe extern "C" fn sunrise_cached_channel_detour(
     sunrise_abi::ffi_guard!(
         "sunrise_cached_channel_detour",
         {
-            let orig: FnChannelFromJson =
-                unsafe { std::mem::transmute(ORIG_CHANNEL.load(Ordering::Acquire)) };
+            let Some(orig) = (unsafe { load_trampoline::<FnChannelFromJson>(&ORIG_CHANNEL) }) else {
+                return out;
+            };
             let result = unsafe { orig(out, json, json_len) };
             let _ = catch_unwind(AssertUnwindSafe(|| {
+                if out.is_null() {
+                    return;
+                }
                 let is_channel =
                     unsafe { out.cast::<i32>().read_unaligned() } != NOT_A_CHANNEL as i32;
                 if let (true, Some(json)) = (is_channel, unsafe { text(json, json_len) }) {
@@ -208,4 +217,101 @@ pub unsafe extern "C" fn sunrise_cached_channel_detour(
         },
         fallback => out
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static CALLBACK_CALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn mock_server_returns_sentinel(
+        _out: *mut i64,
+        _closure: *mut c_void,
+        _id: *const u8,
+        _id_len: usize,
+        _json: *const u8,
+        _json_len: usize,
+    ) -> *mut i64 {
+        0x1000 as *mut i64
+    }
+
+    unsafe extern "C" fn mock_channel_returns_sentinel(
+        _out: *mut i64,
+        _json: *const u8,
+        _json_len: usize,
+    ) -> *mut i64 {
+        0x2000 as *mut i64
+    }
+
+    #[test]
+    fn detours_return_out_without_callback_when_trampoline_is_zero() {
+        let _guard = TEST_LOCK.lock();
+        install_cached_server_orig(0);
+        install_cached_channel_orig(0);
+        CALLBACK_CALLED.store(false, Ordering::SeqCst);
+        set_cached_row_callback(|_| {
+            CALLBACK_CALLED.store(true, Ordering::SeqCst);
+        });
+
+        let mut out = SERVER_OK;
+        let place = &raw mut out;
+        let id = b"200";
+        let json = b"{}";
+
+        let server_res = unsafe {
+            sunrise_cached_server_detour(
+                place,
+                std::ptr::null_mut(),
+                id.as_ptr(),
+                id.len(),
+                json.as_ptr(),
+                json.len(),
+            )
+        };
+        assert_eq!(server_res, place);
+
+        let channel_res =
+            unsafe { sunrise_cached_channel_detour(place, json.as_ptr(), json.len()) };
+        assert_eq!(channel_res, place);
+        assert!(!CALLBACK_CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn detours_skip_reading_null_out_and_return_trampoline_result() {
+        let _guard = TEST_LOCK.lock();
+        install_cached_server_orig(mock_server_returns_sentinel as *const () as usize);
+        install_cached_channel_orig(mock_channel_returns_sentinel as *const () as usize);
+        CALLBACK_CALLED.store(false, Ordering::SeqCst);
+        set_cached_row_callback(|_| {
+            CALLBACK_CALLED.store(true, Ordering::SeqCst);
+        });
+
+        let id = b"200";
+        let json = b"{}";
+
+        let server_res = unsafe {
+            sunrise_cached_server_detour(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                id.as_ptr(),
+                id.len(),
+                json.as_ptr(),
+                json.len(),
+            )
+        };
+        assert_eq!(server_res, 0x1000 as *mut i64);
+
+        let channel_res = unsafe {
+            sunrise_cached_channel_detour(std::ptr::null_mut(), json.as_ptr(), json.len())
+        };
+        assert_eq!(channel_res, 0x2000 as *mut i64);
+        assert!(!CALLBACK_CALLED.load(Ordering::SeqCst));
+
+        install_cached_server_orig(0);
+        install_cached_channel_orig(0);
+    }
 }

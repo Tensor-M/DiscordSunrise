@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use sunrise_abi::Snowflake;
 
 use crate::chat_commands::{call_target, decode, single};
+use crate::detour::load_trampoline;
 use crate::pe::PeImage;
 use crate::timeline::functions_with_bytes;
 
@@ -42,23 +43,23 @@ unsafe extern "C" fn remove_message_detour(
     sunrise_abi::ffi_guard!(
         "remove_message_detour",
         {
+            let Some(orig) =
+                (unsafe { load_trampoline::<FnRemoveMessage>(&ORIG_REMOVE_MESSAGE) })
+            else {
+                return 0;
+            };
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let callback = ON_REMOVED_MESSAGE.read().clone();
                 if let Some(callback) = callback {
                     callback(channel_id, message_id);
                 }
             }));
-            let orig: FnRemoveMessage =
-                unsafe { std::mem::transmute(ORIG_REMOVE_MESSAGE.load(Ordering::Acquire)) };
             unsafe { orig(client, channel_id, message_id) }
         },
         fallback => {
-            let orig_addr = ORIG_REMOVE_MESSAGE.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                0
-            } else {
-                let orig: FnRemoveMessage = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(client, channel_id, message_id) }
+            match unsafe { load_trampoline::<FnRemoveMessage>(&ORIG_REMOVE_MESSAGE) } {
+                Some(orig) => unsafe { orig(client, channel_id, message_id) },
+                None => 0,
             }
         }
     )
@@ -115,6 +116,7 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static STEPS_TAKEN: Mutex<Vec<(&str, u64, u64)>> = Mutex::new(Vec::new());
 
     unsafe extern "C" fn test_remove(_client: *mut u8, channel_id: u64, message_id: u64) -> usize {
@@ -124,6 +126,8 @@ mod tests {
 
     #[test]
     fn sunrise_hears_of_a_message_before_it_is_gone() {
+        let _guard = TEST_LOCK.lock();
+        STEPS_TAKEN.lock().clear();
         install_remove_message_orig(test_remove as *const () as usize);
         set_removed_message_callback(|channel_id, message_id| {
             STEPS_TAKEN.lock().push(("told", channel_id, message_id));
@@ -137,5 +141,20 @@ mod tests {
         }
         let steps = [15, 16].map(|id| [("told", 400, id), ("removed", 400, id)]);
         assert_eq!(*STEPS_TAKEN.lock(), steps.concat());
+    }
+
+    #[test]
+    fn remove_message_detour_returns_zero_without_callback_when_trampoline_is_zero() {
+        let _guard = TEST_LOCK.lock();
+        STEPS_TAKEN.lock().clear();
+        install_remove_message_orig(0);
+        set_removed_message_callback(|channel_id, message_id| {
+            STEPS_TAKEN.lock().push(("told", channel_id, message_id));
+        });
+        assert_eq!(
+            unsafe { remove_message_detour(std::ptr::null_mut(), 400, 15) },
+            0
+        );
+        assert!(STEPS_TAKEN.lock().is_empty());
     }
 }

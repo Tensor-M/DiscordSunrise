@@ -12,6 +12,7 @@ use sunrise_abi::{
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::chat_reply::functions_with_texts;
+use crate::detour::load_trampoline;
 use crate::pe::PeImage;
 use crate::solver::TextXrefIndex;
 use crate::removed_messages::solve_remove_message;
@@ -45,14 +46,13 @@ pub fn install_message_from_json_orig(orig: usize) {
 }
 
 pub(crate) unsafe fn read_message(message: *mut u8, json: &str) -> bool {
-    let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
-    if orig == 0 {
+    let Some(orig) = (unsafe { load_trampoline::<FnMessageFromJson>(&ORIG_MESSAGE_FROM_JSON) })
+    else {
         return false;
-    }
-    let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
+    };
     unsafe {
         orig(message, json.as_ptr(), json.len());
-        message.cast::<u32>().read_unaligned() != NOT_A_MESSAGE
+        !message.is_null() && message.cast::<u32>().read_unaligned() != NOT_A_MESSAGE
     }
 }
 
@@ -64,12 +64,19 @@ unsafe extern "C" fn message_from_json_detour(
     sunrise_abi::ffi_guard!(
         "message_from_json_detour",
         {
-            let orig = ORIG_MESSAGE_FROM_JSON.load(Ordering::Acquire);
-            let orig: FnMessageFromJson = unsafe { std::mem::transmute(orig) };
+            let Some(orig) =
+                (unsafe { load_trampoline::<FnMessageFromJson>(&ORIG_MESSAGE_FROM_JSON) })
+            else {
+                return message;
+            };
             let answer = unsafe { orig(message, json, len) };
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let is_message = unsafe { message.cast::<u32>().read_unaligned() } != NOT_A_MESSAGE;
-                if !is_message || json.is_null() || len > MAX_JSON_LEN {
+                if message.is_null() || json.is_null() || len > MAX_JSON_LEN {
+                    return;
+                }
+                let is_message =
+                    unsafe { message.cast::<u32>().read_unaligned() } != NOT_A_MESSAGE;
+                if !is_message {
                     return;
                 }
                 let json = unsafe { std::slice::from_raw_parts(json, len) };
@@ -166,4 +173,59 @@ fn only_calls_one(pe: &PeImage, rva: u32) -> bool {
             && f.len() <= MAX_READER_LEN
             && decode(pe, f).iter().filter_map(call_target).count() == 1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static CALLBACK_CALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn mock_message_returns_sentinel(
+        _message: *mut u8,
+        _json: *const u8,
+        _len: usize,
+    ) -> *mut u8 {
+        0x3000 as *mut u8
+    }
+
+    #[test]
+    fn detour_returns_message_and_read_message_returns_false_when_trampoline_is_zero() {
+        let _guard = TEST_LOCK.lock();
+        install_message_from_json_orig(0);
+        CALLBACK_CALLED.store(false, Ordering::SeqCst);
+        set_loaded_message_callback(|_| {
+            CALLBACK_CALLED.store(true, Ordering::SeqCst);
+        });
+
+        let mut tag = 0u32;
+        let msg_ptr = (&raw mut tag).cast::<u8>();
+        let json = b"{\"id\":\"1\"}";
+
+        let res = unsafe { message_from_json_detour(msg_ptr, json.as_ptr(), json.len()) };
+        assert_eq!(res, msg_ptr);
+        assert!(!unsafe { read_message(msg_ptr, "{\"id\":\"1\"}") });
+        assert!(!CALLBACK_CALLED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn detour_skips_reading_null_message_and_returns_trampoline_result() {
+        let _guard = TEST_LOCK.lock();
+        install_message_from_json_orig(mock_message_returns_sentinel as *const () as usize);
+        CALLBACK_CALLED.store(false, Ordering::SeqCst);
+        set_loaded_message_callback(|_| {
+            CALLBACK_CALLED.store(true, Ordering::SeqCst);
+        });
+
+        let json = b"{\"id\":\"1\"}";
+        let res =
+            unsafe { message_from_json_detour(std::ptr::null_mut(), json.as_ptr(), json.len()) };
+        assert_eq!(res, 0x3000 as *mut u8);
+        assert!(!CALLBACK_CALLED.load(Ordering::SeqCst));
+
+        install_message_from_json_orig(0);
+    }
 }

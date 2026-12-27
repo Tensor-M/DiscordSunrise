@@ -20,6 +20,24 @@ use crate::error::HooksError;
 pub const ABS_JMP_LEN: usize = 14;
 const CFG_CALL_TARGET_VALID: usize = 0x0000_0001;
 
+/// Loads an installed trampoline function pointer from an atomic address slot.
+///
+/// Returns `None` if no trampoline is currently installed (`0`).
+///
+/// # Safety
+/// Any non-zero address stored in `slot` must be a valid function pointer of type `F`.
+#[inline]
+pub(crate) unsafe fn load_trampoline<F: Copy>(slot: &AtomicUsize) -> Option<F> {
+    const {
+        assert!(std::mem::size_of::<F>() == std::mem::size_of::<usize>());
+    }
+    let addr = slot.load(Ordering::Acquire);
+    if addr == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute_copy(&addr) })
+}
+
 #[derive(Debug, Clone)]
 pub struct RelocatedPrologue {
     pub stolen_bytes: Vec<u8>,
@@ -706,4 +724,25 @@ unsafe fn read_module_entry_rva(module_base: usize) -> Result<u32, HooksError> {
         return Err(HooksError::InvalidPe("module has zero AddressOfEntryPoint".to_owned()));
     }
     Ok(entry_rva)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestFn = unsafe extern "C" fn(u32) -> u32;
+
+    unsafe extern "C" fn add_one(value: u32) -> u32 {
+        value + 1
+    }
+
+    #[test]
+    fn load_trampoline_returns_none_when_zero_and_some_when_installed() {
+        let slot = AtomicUsize::new(0);
+        assert!(unsafe { load_trampoline::<TestFn>(&slot) }.is_none());
+
+        slot.store(add_one as *const () as usize, Ordering::Release);
+        let loaded = unsafe { load_trampoline::<TestFn>(&slot) }.expect("trampoline should load");
+        assert_eq!(unsafe { loaded(41) }, 42);
+    }
 }
