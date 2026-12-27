@@ -213,4 +213,16 @@ fn colliding_ui_ids_and_handlers_stay_isolated_and_survive_peer_unload() {
     assert!(trigger_chatbar_button_click_for_plugin("plugin-a", "shared-btn"));
     assert!(session.wait_for_ui_jobs(Duration::from_secs(15)));
     assert_eq!(clicks_of("plugin-a").as_deref(), Some("4"));
+
+    let broken = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            ctx.slots.onEvent(1, () => {});
+            ctx.slots.offEvent(1);
+            throw new Error("broken");
+        }
+    });"#;
+    assert!(session.runtime().reload_js_plugin("plugin-a", broken, "plugin-a.js").is_err());
+    assert!(trigger_chatbar_button_click_for_plugin("plugin-a", "shared-btn"));
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(15)));
+    assert_eq!(clicks_of("plugin-a").as_deref(), Some("5"));
 }
