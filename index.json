@@ -61,7 +61,7 @@
     {
       "id": "message-logger",
       "name": "MessageLogger",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -81,21 +81,24 @@
         "COMMANDS"
       ],
       "subscribed_events": [
+        "READY",
+        "RELATIONSHIP_ADD",
+        "RELATIONSHIP_REMOVE",
         "MESSAGE_UPDATE",
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "42fe81290539b3fa53cfb4380af755e3543b2ec4a0876bbe2a7e9132e25d4287",
+      "sha256": "7610c68de18704c809b6ac5dd8b2ecc4daf7daa8a3776aa3e649b6397b7ac813",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/42fe81290539b3fa.js",
+      "bundle_path_or_url": "packages/message-logger/7610c68de18704c8.js",
       "assets": [],
       "min_sunrise_version": "0.3.0"
     },
     {
       "id": "platform-indicators",
       "name": "PlatformIndicators",
-      "version": "2.2.0",
+      "version": "2.2.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -111,10 +114,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "d81510bb7ee897c175aeaa4c9a11de7618398674039fd87ff626e89cec357b3b",
+      "sha256": "a6218e014f2ef8fbb86bc1d92fa8fb1c64562347d9104a9334a228be193458af",
       "source_path": "plugins/builtin/platform-indicators.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/platform-indicators/d81510bb7ee897c1.js",
+      "bundle_path_or_url": "packages/platform-indicators/a6218e014f2ef8fb.js",
       "assets": [],
       "min_sunrise_version": "0.3.0"
     },
@@ -226,7 +229,7 @@
     {
       "id": "translate",
       "name": "Translate",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -249,10 +252,10 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "1cbe030f249b973b5a6cb2e5c812c9d713677d30640898127dda377fb20543bc",
+      "sha256": "f61df006d4bc2eae8e9484a8a39c3b1c5f4f8be8482df333d107dcfacf4101b1",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/1cbe030f249b973b.js",
+      "bundle_path_or_url": "packages/translate/f61df006d4bc2eae.js",
       "assets": [],
       "min_sunrise_version": "0.3.0"
     },
