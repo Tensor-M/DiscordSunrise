@@ -92,9 +92,12 @@ pub use pe::{
     DataDirectory, GuardCfInfo, ImportEntry, PeImage, PeSection, RuntimeFunction, RustLocation,
 };
 pub use sandbox_shield::{
-    SANDBOX_PROFILE_GUID, SandboxShield, clear_sandbox_guard_events, fill_wide_profile_buffer,
-    format_guid_folder_name, is_readonly_system_known_folder, resolve_sandbox_known_folder,
-    sandbox_guard_events, sandbox_profile_dir, should_block_hkcu_registry,
+    SANDBOX_PROFILE_GUID, SandboxShield, clear_sandbox_guard_events, clear_tracked_hkcu_handles,
+    fill_wide_profile_buffer, format_guid_folder_name, is_readonly_system_known_folder,
+    is_write_capable_reg_sam, record_hkcu_handle_open, resolve_hkcu_subkey_path,
+    resolve_sandbox_known_folder, sandbox_guard_events, sandbox_profile_dir,
+    should_block_hkcu_open, should_block_hkcu_registry, should_block_hkcu_set_key_value,
+    should_block_hkcu_value_write, tracked_hkcu_handle_path, untrack_hkcu_handle,
 };
 pub use shared_number::SharedNumber;
 pub use solver::{
