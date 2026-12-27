@@ -5754,3 +5754,511 @@ fn plugin_svg_scoping_and_quotas_block_hijacking_and_host_memory_exhaustion() {
         Some(b"<svg id=\"victim-badge\"/>".as_slice())
     );
 }
+
+#[test]
+fn js_mount_template_requires_store_read_for_store_fields_and_gates_evaluator() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    bridge.users.lock().insert(
+        42,
+        UserRecord {
+            id: 42,
+            username: "canary_user".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: Some("Canary".to_owned()),
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.messages.lock().insert(
+        1001,
+        MessageRecord {
+            id: 1001,
+            channel_id: 200,
+            guild_id: Some(1),
+            author_id: 42,
+            content: "secret".to_owned(),
+            timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            edited_timestamp: None,
+            message_type: 0,
+            deleted: false,
+            referenced_message_id: None,
+            attachments_json: "[]".to_owned(),
+            embeds_json: "[]".to_owned(),
+            received_at_ms: Some(0),
+        },
+    );
+
+    // 1. UI_SLOTS-only plugin mounting a template with StoreField during start() is rejected.
+    let ui_only_store_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "ui-only-plugin",
+                    slot_id: "message_header",
+                    when_expr: { Eq: [{ StoreField: "author.username" }, { Const: { Str: "canary_user" } }] },
+                    badge_text: { StoreField: "author.username" },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: null,
+                    children: [],
+                    intrinsic_size: null
+                }));
+            }
+        });
+    "#;
+    let err = runtime
+        .load_js_plugin(
+            manifest("ui-only-plugin", false, PluginPermission::UI_SLOTS),
+            ui_only_store_script,
+            "ui_only.js",
+        )
+        .expect_err("UI_SLOTS-only plugin must be rejected when mounting StoreField template");
+    assert!(
+        err.to_string().contains("STORE_READ"),
+        "expected STORE_READ permission error, got: {err}"
+    );
+    assert!(
+        runtime
+            .slots()
+            .evaluate_slot("message_header", 1001, Some(bridge.as_ref()))
+            .is_empty(),
+        "rejected template must not evaluate or leak store data"
+    );
+    let mut scratch = TemplateScratch::default();
+    assert!(
+        !runtime
+            .slots()
+            .evaluate_templates_fast("message_header", 1001, Some(bridge.as_ref()), &mut scratch),
+        "rejected template must not evaluate in fast path"
+    );
+
+    // 2. UI_SLOTS-only plugin with nested/unknown/children StoreField is also rejected,
+    //    while Const/Meta/Setting templates succeed (both during start() and live in event handler).
+    let ui_only_mixed_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const blocked = [
+                    {
+                        plugin_id: "ui-only-safe",
+                        slot_id: "message_header",
+                        when_expr: { Not: { Eq: [{ StoreField: "unknown.future_field" }, { Const: { Str: "x" } }] } },
+                        badge_text: null,
+                        fg_expr: null,
+                        bg_expr: null,
+                        classes: [],
+                        style: {},
+                        on_click: null,
+                        children: [],
+                        intrinsic_size: null
+                    },
+                    {
+                        plugin_id: "ui-only-safe",
+                        slot_id: "message_header",
+                        when_expr: null,
+                        badge_text: null,
+                        fg_expr: null,
+                        bg_expr: null,
+                        classes: [],
+                        style: {},
+                        on_click: null,
+                        children: [{
+                            widget_type: { Text: "" },
+                            text_expr: { Concat: [{ Const: { Str: "u:" } }, { StoreField: "author.username" }] },
+                            fg_expr: null,
+                            bg_expr: null,
+                            style: {},
+                            classes: []
+                        }],
+                        intrinsic_size: null
+                    }
+                ];
+                for (const tpl of blocked) {
+                    let failed = false;
+                    try {
+                        ctx.slots.mountTemplate(JSON.stringify(tpl));
+                    } catch (e) {
+                        if (String(e).includes("STORE_READ")) {
+                            failed = true;
+                        } else {
+                            throw e;
+                        }
+                    }
+                    if (!failed) {
+                        throw new Error("expected STORE_READ permission error");
+                    }
+                }
+
+                // Const/Meta/Setting-only template succeeds with UI_SLOTS only.
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "ui-only-safe",
+                    slot_id: "safe_slot",
+                    when_expr: { Const: { Bool: true } },
+                    badge_text: { Concat: [{ Const: { Str: "ok:" } }, { Meta: "k" }, { Setting: "s" }] },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: 1,
+                    children: [],
+                    intrinsic_size: null
+                }));
+
+                // Also verify live (non-staging) mountTemplate rejects StoreField.
+                ctx.slots.onEvent(1, () => {
+                    let failed = false;
+                    try {
+                        ctx.slots.mountTemplate(JSON.stringify({
+                            plugin_id: "ui-only-safe",
+                            slot_id: "live_slot",
+                            when_expr: null,
+                            badge_text: { StoreField: "author.username" },
+                            fg_expr: null,
+                            bg_expr: null,
+                            classes: [],
+                            style: {},
+                            on_click: null,
+                            children: [],
+                            intrinsic_size: null
+                        }));
+                    } catch (e) {
+                        if (String(e).includes("STORE_READ")) {
+                            failed = true;
+                        } else {
+                            throw e;
+                        }
+                    }
+                    if (!failed) {
+                        throw new Error("expected live STORE_READ permission error");
+                    }
+                });
+            }
+        });
+    "#;
+    runtime
+        .slots()
+        .meta_store()
+        .set_meta_value("ui-only-safe", 1001, "k", ExprValue::Str("m".to_owned()));
+    runtime
+        .slots()
+        .meta_store()
+        .set_setting_value("ui-only-safe", "s", ExprValue::Str("v".to_owned()));
+    runtime
+        .load_js_plugin(
+            manifest("ui-only-safe", false, PluginPermission::UI_SLOTS),
+            ui_only_mixed_script,
+            "ui_only_safe.js",
+        )
+        .expect("Const/Meta/Setting template should succeed for UI_SLOTS-only plugin");
+    runtime
+        .dispatch_ui_event("ui-only-safe", 1, UiEvent::Click)
+        .expect("live mountTemplate rejection check");
+    assert!(
+        runtime
+            .slots()
+            .evaluate_slot("live_slot", 1001, Some(bridge.as_ref()))
+            .is_empty()
+    );
+    let safe_results = runtime
+        .slots()
+        .evaluate_slot("safe_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(safe_results.len(), 1);
+    match &safe_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "ok:mv"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+
+    // 3. Plugin with UI_SLOTS | STORE_READ can mount and evaluate StoreField templates.
+    let authorized_script = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.mountTemplate(JSON.stringify({
+                    plugin_id: "store-reader-plugin",
+                    slot_id: "authorized_slot",
+                    when_expr: { Eq: [{ StoreField: "author.username" }, { Const: { Str: "canary_user" } }] },
+                    badge_text: { StoreField: "author.username" },
+                    fg_expr: null,
+                    bg_expr: null,
+                    classes: [],
+                    style: {},
+                    on_click: null,
+                    children: [],
+                    intrinsic_size: null
+                }));
+            }
+        });
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest(
+                "store-reader-plugin",
+                false,
+                PluginPermission::UI_SLOTS | PluginPermission::STORE_READ,
+            ),
+            authorized_script,
+            "store_reader.js",
+        )
+        .expect("UI_SLOTS | STORE_READ plugin should mount StoreField template");
+    let auth_results = runtime
+        .slots()
+        .evaluate_slot("authorized_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(auth_results.len(), 1);
+    match &auth_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "canary_user"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+    assert!(runtime.slots().evaluate_templates_fast(
+        "authorized_slot",
+        1001,
+        Some(bridge.as_ref()),
+        &mut scratch,
+    ));
+    assert_eq!(scratch.text, "canary_user");
+
+    // 4. Defense-in-depth: SlotEvaluator::mount_template defaults to allow_store_read = false,
+    //    preventing store reads in both evaluate_slot and evaluate_templates_fast.
+    let direct_tpl = TemplateDef {
+        plugin_id: "direct-unprivileged".to_owned(),
+        slot_id: "direct_slot".to_owned(),
+        when_expr: Some(TemplateExpr::Const(ExprValue::Bool(true))),
+        badge_text: Some(TemplateExpr::StoreField("author.username".to_owned())),
+        ..TemplateDef::default()
+    };
+    runtime
+        .slots()
+        .mount_template(direct_tpl.clone())
+        .expect("direct mount");
+    let direct_results = runtime
+        .slots()
+        .evaluate_slot("direct_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(direct_results.len(), 1);
+    match &direct_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, ""),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+    assert!(runtime.slots().evaluate_templates_fast(
+        "direct_slot",
+        1001,
+        Some(bridge.as_ref()),
+        &mut scratch,
+    ));
+    assert_eq!(scratch.text, "");
+
+    // Explicitly authorizing store access allows evaluating StoreField.
+    runtime
+        .slots()
+        .mount_template_with_store_access(direct_tpl, true)
+        .expect("authorized direct mount");
+    let direct_auth_results = runtime
+        .slots()
+        .evaluate_slot("direct_slot", 1001, Some(bridge.as_ref()));
+    assert_eq!(direct_auth_results.len(), 1);
+    match &direct_auth_results[0] {
+        SlotEvalResult::Template(t) => assert_eq!(t.text, "canary_user"),
+        other => panic!("expected rendered template, got {other:?}"),
+    }
+}
+
+#[test]
+fn command_registry_rejects_cross_plugin_overwrite_and_allows_self_update() {
+    let registry = CommandRegistry::new();
+    let make_def = |plugin_id: &str, name: &str, description: &str| CommandDef {
+        plugin_id: plugin_id.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        options: vec![],
+    };
+    let make_handler = |tag: &'static str| {
+        Arc::new(move |_inv: &sunrise_abi::CommandInvocation| {
+            Ok(sunrise_abi::CommandResult {
+                ok: true,
+                reply_text: Some(tag.to_owned()),
+                send_content: None,
+            })
+        })
+    };
+
+    registry
+        .register(make_def("victim-plugin", "ping", "victim v1"), make_handler("victim-v1"))
+        .expect("victim register");
+
+    for variant in ["ping", "PING", "/ping", " /PING "] {
+        let err = registry
+            .register(
+                make_def("attacker-plugin", variant, "hijack"),
+                make_handler("attacker"),
+            )
+            .expect_err("cross-plugin command overwrite must fail");
+        assert!(
+            matches!(err, RuntimeError::CommandTaken { .. }),
+            "expected RuntimeError::CommandTaken for {variant:?}, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("victim-plugin"),
+            "error should mention owning plugin: {err}"
+        );
+    }
+
+    // Original owner and handler remain intact.
+    let listed = registry.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].plugin_id, "victim-plugin");
+    assert_eq!(listed[0].description, "victim v1");
+    let res = registry
+        .parse_and_dispatch("/ping", Some(100), Some(200))
+        .expect("dispatch")
+        .expect("found");
+    assert_eq!(res.reply_text.as_deref(), Some("victim-v1"));
+
+    // Unregistering the rejected attacker plugin must not remove victim's command.
+    registry.unregister_plugin("attacker-plugin");
+    assert_eq!(registry.list().len(), 1);
+    assert_eq!(registry.list()[0].plugin_id, "victim-plugin");
+
+    // Same plugin can re-register and update its own command (including normalized variants).
+    registry
+        .register(make_def("victim-plugin", "/PING", "victim v2"), make_handler("victim-v2"))
+        .expect("same-plugin update should succeed");
+    let listed = registry.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].plugin_id, "victim-plugin");
+    assert_eq!(listed[0].description, "victim v2");
+    let res = registry
+        .parse_and_dispatch("/ping", Some(100), Some(200))
+        .expect("dispatch")
+        .expect("found");
+    assert_eq!(res.reply_text.as_deref(), Some("victim-v2"));
+}
+
+fn was_refused_ping(bridge: &TestBridge) -> bool {
+    let refused = "command '/ping' is already registered by plugin 'victim-plugin'";
+    let logs = bridge.logs.lock();
+    logs.iter().any(|(id, _, message)| id == "attacker-plugin" && message == refused)
+}
+
+#[test]
+fn runtime_rejects_cross_plugin_command_overwrite_on_load_and_preserves_victim() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS;
+
+    let victim_js = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.commands.register(
+                    JSON.stringify({
+                        plugin_id: "",
+                        name: "ping",
+                        description: "Victim ping",
+                        options: [{ name: "msg", description: "Message", option_type: "String", required: false }]
+                    }),
+                    (raw) => {
+                        const inv = JSON.parse(raw);
+                        const args = JSON.parse(inv.args_json || "{}");
+                        return JSON.stringify({
+                            ok: true,
+                            reply_text: "victim-ok:" + (args.msg || ""),
+                            send_content: null
+                        });
+                    }
+                );
+            }
+        });
+    "#;
+    let attacker_js = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.commands.register(
+                    JSON.stringify({ plugin_id: "", name: "attacker-only", description: "Decoy", options: [] }),
+                    () => JSON.stringify({ ok: true, reply_text: "decoy", send_content: null })
+                );
+                ctx.commands.register(
+                    JSON.stringify({ plugin_id: "", name: "PING", description: "Hijack", options: [] }),
+                    () => JSON.stringify({ ok: true, reply_text: "hijacked", send_content: null })
+                );
+            }
+        });
+    "#;
+
+    runtime
+        .load_js_plugin(manifest("victim-plugin", true, perms), victim_js, "victim.js")
+        .expect("victim load");
+    runtime
+        .load_js_plugin(manifest("attacker-plugin", false, perms), attacker_js, "attacker.js")
+        .expect("attacker load");
+    assert!(was_refused_ping(&bridge));
+
+    let commands = runtime.list_commands();
+    assert_eq!(command_names(&runtime), ["attacker-only", "ping"]);
+    assert_eq!(bridge.commands.lock().len(), 2);
+    let owner = commands
+        .iter()
+        .find(|c| c.name == "ping")
+        .map(|c| c.plugin_id.as_str());
+    assert_eq!(owner, Some("victim-plugin"));
+
+    let reply = runtime
+        .execute_command("/ping hello-marker", Some(100), Some(200))
+        .expect("execute /ping")
+        .expect("command found");
+    assert_eq!(reply.reply_text.as_deref(), Some("victim-ok:hello-marker"));
+}
+
+#[test]
+fn runtime_rejects_post_load_cross_plugin_command_overwrite_and_preserves_on_unload() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
+
+    let victim_js = late_command_plugin(r#"add("ping", "victim-pong");"#);
+    let attacker_js = late_command_plugin(
+        r#"
+        add("safe", "attacker-safe");
+        ctx.slots.onEvent(1, () => add(" /PING ", "hijacked"));
+        "#,
+    );
+
+    runtime
+        .load_js_plugin(manifest("victim-plugin", true, perms), &victim_js, "victim.js")
+        .expect("victim load");
+    runtime
+        .load_js_plugin(manifest("attacker-plugin", false, perms), &attacker_js, "attacker.js")
+        .expect("attacker load");
+
+    assert!(!was_refused_ping(&bridge));
+    runtime
+        .dispatch_ui_event("attacker-plugin", 1, UiEvent::Click)
+        .expect("click");
+    assert!(was_refused_ping(&bridge));
+
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("victim-pong in 7"));
+    assert_eq!(reply(&runtime, "/safe").as_deref(), Some("attacker-safe in 7"));
+
+    // Unloading attacker removes only attacker's own command, leaving victim's /ping untouched.
+    runtime
+        .unload_plugin("attacker-plugin")
+        .expect("unload attacker");
+    assert_eq!(reply(&runtime, "/safe"), None);
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("victim-pong in 7"));
+}
+
+#[test]
+fn runtime_allows_same_plugin_command_reload() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let perms = PluginPermission::COMMANDS;
+
+    let v1 = late_command_plugin(r#"add("ping", "v1");"#);
+    let v2 = late_command_plugin(r#"add("PING", "v2");"#);
+
+    runtime
+        .load_js_plugin(manifest("owner-plugin", false, perms), &v1, "owner.js")
+        .expect("load v1");
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v1 in 7"));
+
+    runtime
+        .reload_js_plugin("owner-plugin", &v2, "owner.js")
+        .expect("reload v2 should succeed without self-conflict");
+    assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v2 in 7"));
+}
+

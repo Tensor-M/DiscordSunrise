@@ -145,7 +145,7 @@ export function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
       ? (invocation, ctx) => def.onCommand!(invocation, ensureCtx(ctx))
       : undefined,
     onSettingChange(key, value, ctx) {
-      if (def.settings && key in def.settings.def) {
+      if (def.settings && Object.hasOwn(def.settings.def, key)) {
         def.settings.set(key, value);
       }
       def.onSettingChange?.(key, value, ensureCtx(ctx));

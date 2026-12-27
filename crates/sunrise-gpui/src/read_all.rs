@@ -65,11 +65,11 @@ static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
 pub fn install_read_all_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> bool {
     let function = |key: &str| {
         let rva = locators.rva(key).filter(|rva| *rva > 0)?;
-        Some(wrap(module_base.saturating_add(rva as usize)))
+        wrap(module_base.saturating_add(rva as usize))
     };
     let find = || {
         let servers_unread = function(RVA_SERVERS_UNREAD)?;
@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn it_is_off_in_a_discord_that_was_not_recognized() {
         let locators = LocatorTable::default();
-        assert!(!install_read_all_from_locators(0x1000, &locators, |at| at));
+        assert!(!install_read_all_from_locators(0x1000, &locators, Some));
         let targets = ReadTargets::default();
         assert!(!mark_read(targets, ReadMode::Mark, |_| panic!("nothing ran")));
     }

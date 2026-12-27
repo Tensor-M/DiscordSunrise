@@ -14,6 +14,9 @@ use sunrise_abi::{
 use sunrise_css::{MatchNode, SelectorIndex, merge_stylesheets, state_flags};
 
 use crate::dcomp::ClipRectF;
+use crate::ffi_guard::{
+    bounded_typed_slice, checked_read_at, is_valid_user_addr, read_phoenix_shared_string,
+};
 
 pub type FnElemIdPush = unsafe extern "C" fn(*mut u8, *const u8);
 pub type FnElemIdGuardDrop = unsafe extern "C" fn(*mut u8);
@@ -61,7 +64,7 @@ pub const PHOENIX_SHARED_STRING_STATIC_FLAG: u8 = 24;
 pub const PHOENIX_SHARED_STRING_ARC_FLAG: u8 = 25;
 pub const PHOENIX_INLINE_STACK_CAP: usize = 32;
 pub const PHOENIX_TAFFY_DISPLAY_NONE_BYTE: u8 = 4;
-const MIN_VALID_USER_PTR: usize = 0x10000;
+const MAX_TAFFY_SYNC_CHILDREN: usize = 65_535;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaffyGeometrySnapshot {
@@ -174,66 +177,58 @@ pub fn extract_trailing_snowflake(element_id: &str) -> Option<u64> {
 }
 
 pub unsafe fn read_phoenix_element_id(elem_ptr: *const u8) -> Option<String> {
-    if (elem_ptr as usize) < MIN_VALID_USER_PTR {
-        return None;
-    }
-    let tag = unsafe { *elem_ptr };
+    let base = elem_ptr as usize;
+    let tag = unsafe { checked_read_at::<u8>(base, 0) }?;
     if tag != PHOENIX_ELEMENT_ID_TAG_NAME {
         return None;
     }
-    let s_tag = unsafe { *elem_ptr.add(8) };
-    if s_tag < PHOENIX_SHARED_STRING_STATIC_FLAG {
-        let len = s_tag as usize;
-        if len == 0 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(elem_ptr.add(9), len) };
-        return std::str::from_utf8(bytes).ok().map(str::to_owned);
-    }
-    if s_tag == PHOENIX_SHARED_STRING_STATIC_FLAG {
-        let str_ptr = unsafe { *(elem_ptr.add(16) as *const *const u8) };
-        let str_len = unsafe { *(elem_ptr.add(24) as *const usize) };
-        if (str_ptr as usize) < MIN_VALID_USER_PTR || str_len == 0 || str_len > 4096 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(str_ptr, str_len) };
-        return std::str::from_utf8(bytes).ok().map(str::to_owned);
-    }
-    if s_tag == PHOENIX_SHARED_STRING_ARC_FLAG {
-        let arc_ptr = unsafe { *(elem_ptr.add(16) as *const *const u8) };
-        let str_len = unsafe { *(elem_ptr.add(24) as *const usize) };
-        if (arc_ptr as usize) < MIN_VALID_USER_PTR || str_len == 0 || str_len > 4096 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(arc_ptr.add(16), str_len) };
-        return std::str::from_utf8(bytes).ok().map(str::to_owned);
-    }
-    None
+    let str_addr = base.checked_add(8)?;
+    unsafe { read_phoenix_shared_string(str_addr as *const u8) }.map(str::to_owned)
 }
 
 pub unsafe fn read_window_element_id_stack(
     window_ptr: *const u8,
     elem_stack_offset: usize,
 ) -> Vec<String> {
-    if window_ptr.is_null() || elem_stack_offset == 0 {
+    let window_addr = window_ptr as usize;
+    if !is_valid_user_addr(window_addr) || elem_stack_offset == 0 {
         return Vec::new();
     }
-    let stack_base = unsafe { window_ptr.add(elem_stack_offset) };
-    let len_tag = unsafe { *(stack_base.add(0x500) as *const usize) };
-    let (data_ptr, count) = if len_tag <= PHOENIX_INLINE_STACK_CAP {
+    let Some(stack_base) = window_addr.checked_add(elem_stack_offset) else {
+        return Vec::new();
+    };
+    let Some(len_tag) = (unsafe { checked_read_at::<usize>(stack_base, 0x500) }) else {
+        return Vec::new();
+    };
+    let (data_addr, count) = if len_tag <= PHOENIX_INLINE_STACK_CAP {
         (stack_base, len_tag)
     } else {
-        let spilled_ptr = unsafe { *(stack_base as *const *const u8) };
-        let spilled_len = unsafe { *(stack_base.add(8) as *const usize) };
+        let Some(spilled_ptr) = (unsafe { checked_read_at::<usize>(stack_base, 0) }) else {
+            return Vec::new();
+        };
+        let Some(spilled_len) = (unsafe { checked_read_at::<usize>(stack_base, 8) }) else {
+            return Vec::new();
+        };
         (spilled_ptr, spilled_len.min(256))
     };
-    if data_ptr.is_null() {
+    if count == 0 || !is_valid_user_addr(data_addr) {
+        return Vec::new();
+    }
+    let Some(total_bytes) = count.checked_mul(PHOENIX_ELEMENT_ID_SIZE) else {
+        return Vec::new();
+    };
+    let Some(end_addr) = data_addr.checked_add(total_bytes - 1) else {
+        return Vec::new();
+    };
+    if !is_valid_user_addr(end_addr) {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let entry = unsafe { data_ptr.add(i * PHOENIX_ELEMENT_ID_SIZE) };
-        if let Some(id) = unsafe { read_phoenix_element_id(entry) } {
+        let Some(entry_addr) = data_addr.checked_add(i * PHOENIX_ELEMENT_ID_SIZE) else {
+            break;
+        };
+        if let Some(id) = unsafe { read_phoenix_element_id(entry_addr as *const u8) } {
             out.push(id);
         }
     }
@@ -1048,6 +1043,12 @@ pub unsafe extern "C" fn sunrise_elem_id_guard_drop_detour(guard: *mut u8) {
     )
 }
 
+#[inline]
+unsafe fn taffy_children_slice<'a>(children_ptr: *const u64, children_len: usize) -> &'a [u64] {
+    unsafe { bounded_typed_slice::<u64>(children_ptr, children_len, MAX_TAFFY_SYNC_CHILDREN) }
+        .unwrap_or(&[])
+}
+
 pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
     engine: *mut u8,
     key: u64,
@@ -1071,12 +1072,7 @@ pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
         done.set(Some(node_id));
         if SEAM3_ACTIVE.load(Ordering::Relaxed) {
             if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-                let children =
-                    if !children_ptr.is_null() && children_len > 0 && children_len < 65_536 {
-                        unsafe { std::slice::from_raw_parts(children_ptr, children_len) }
-                    } else {
-                        &[]
-                    };
+                let children = unsafe { taffy_children_slice(children_ptr, children_len) };
                 if let Some(mut guard) = tree.try_write() {
                     if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
                         guard.begin_frame();
@@ -1130,4 +1126,101 @@ pub unsafe extern "C" fn sunrise_taffy_compute_child_layout_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi_guard::{MAX_PHOENIX_SHARED_STRING_LEN, MAX_VALID_USER_PTR};
+
+    fn make_inline_elem_id(name: &str) -> [u8; PHOENIX_ELEMENT_ID_SIZE] {
+        let mut entry = [0u8; PHOENIX_ELEMENT_ID_SIZE];
+        entry[0] = PHOENIX_ELEMENT_ID_TAG_NAME;
+        entry[8] = name.len() as u8;
+        entry[9..9 + name.len()].copy_from_slice(name.as_bytes());
+        entry
+    }
+
+    #[test]
+    fn read_phoenix_element_id_and_stack_validate_pointers_and_overflow() {
+        let elem = make_inline_elem_id("dm-sidebar");
+        assert_eq!(
+            unsafe { read_phoenix_element_id(elem.as_ptr()) }.as_deref(),
+            Some("dm-sidebar")
+        );
+
+        // Reject null, below-MIN, above-MAX, and overflowing pointers.
+        for bad_ptr in [
+            std::ptr::null::<u8>(),
+            0x200 as *const u8,
+            (MAX_VALID_USER_PTR + 1) as *const u8,
+            usize::MAX as *const u8,
+        ] {
+            assert_eq!(unsafe { read_phoenix_element_id(bad_ptr) }, None);
+        }
+
+        // Unknown SharedString tag (42) rejected without dereferencing.
+        let mut bad_tag = [0u8; PHOENIX_ELEMENT_ID_SIZE];
+        bad_tag[0] = PHOENIX_ELEMENT_ID_TAG_NAME;
+        bad_tag[8] = 42;
+        bad_tag[16..24].copy_from_slice(&0xDEAD_BEEFusize.to_le_bytes());
+        bad_tag[24..32].copy_from_slice(&16usize.to_le_bytes());
+        assert_eq!(unsafe { read_phoenix_element_id(bad_tag.as_ptr()) }, None);
+
+        // Oversized static length rejected.
+        bad_tag[8] = PHOENIX_SHARED_STRING_STATIC_FLAG;
+        bad_tag[16..24].copy_from_slice(&(b"abc".as_ptr() as usize).to_le_bytes());
+        bad_tag[24..32].copy_from_slice(&(MAX_PHOENIX_SHARED_STRING_LEN + 1).to_le_bytes());
+        assert_eq!(unsafe { read_phoenix_element_id(bad_tag.as_ptr()) }, None);
+
+        // Valid inline window element ID stack.
+        let mut window_buf = vec![0u8; 0x600];
+        let stack_off = 0x40;
+        let e0 = make_inline_elem_id("root");
+        let e1 = make_inline_elem_id("panel");
+        window_buf[stack_off..stack_off + PHOENIX_ELEMENT_ID_SIZE].copy_from_slice(&e0);
+        window_buf[stack_off + PHOENIX_ELEMENT_ID_SIZE..stack_off + 2 * PHOENIX_ELEMENT_ID_SIZE]
+            .copy_from_slice(&e1);
+        window_buf[stack_off + 0x500..stack_off + 0x508].copy_from_slice(&2usize.to_le_bytes());
+        assert_eq!(
+            unsafe { read_window_element_id_stack(window_buf.as_ptr(), stack_off) },
+            vec!["root".to_owned(), "panel".to_owned()]
+        );
+
+        // Invalid window pointer, zero offset, and overflowing offset return empty.
+        assert!(unsafe { read_window_element_id_stack(std::ptr::null(), stack_off) }.is_empty());
+        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), 0) }.is_empty());
+        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), usize::MAX) }.is_empty());
+
+        // Corrupted spilled stack pointer below MIN_VALID_USER_PTR returns empty safely.
+        window_buf[stack_off + 0x500..stack_off + 0x508].copy_from_slice(&64usize.to_le_bytes());
+        window_buf[stack_off..stack_off + 8].copy_from_slice(&0x100usize.to_le_bytes());
+        window_buf[stack_off + 8..stack_off + 16].copy_from_slice(&4usize.to_le_bytes());
+        assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), stack_off) }.is_empty());
+    }
+
+    #[test]
+    fn taffy_children_slice_enforces_alignment_bounds_and_cap() {
+        let children = [1u64, 2, 3];
+        assert_eq!(
+            unsafe { taffy_children_slice(children.as_ptr(), children.len()) },
+            &[1, 2, 3]
+        );
+
+        // Unaligned pointer for u64 must be rejected.
+        let unaligned = unsafe { (children.as_ptr() as *const u8).add(1) as *const u64 };
+        assert!(unsafe { taffy_children_slice(unaligned, 1) }.is_empty());
+
+        // Null, below-MIN, above-MAX, zero-len, and oversized len must be rejected.
+        assert!(unsafe { taffy_children_slice(std::ptr::null(), 1) }.is_empty());
+        assert!(unsafe { taffy_children_slice(0x200 as *const u64, 1) }.is_empty());
+        assert!(
+            unsafe { taffy_children_slice((MAX_VALID_USER_PTR & !7) as *const u64, 2) }.is_empty()
+        );
+        assert!(unsafe { taffy_children_slice(children.as_ptr(), 0) }.is_empty());
+        assert!(
+            unsafe { taffy_children_slice(children.as_ptr(), MAX_TAFFY_SYNC_CHILDREN + 1) }
+                .is_empty()
+        );
+    }
 }

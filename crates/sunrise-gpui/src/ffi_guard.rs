@@ -15,6 +15,19 @@ pub const MAX_VALID_USER_PTR: usize = 0x7FFF_FFFE_FFFF;
 /// Hard upper bound on UTF-16 code units scanned from Windows clipboard memory.
 pub const MAX_CLIPBOARD_UTF16_UNITS: usize = 1_048_576;
 
+/// Tag byte for a Phoenix 24-byte `SharedString` backed by a `&'static str`.
+pub const PHOENIX_SHARED_STRING_STATIC_TAG: u8 = 24;
+
+/// Tag byte for a Phoenix 24-byte `SharedString` backed by an `Arc<str>`.
+pub const PHOENIX_SHARED_STRING_ARC_TAG: u8 = 25;
+
+/// Byte offset from an `ArcInner` allocation pointer to the UTF-8 string bytes
+/// (skipping strong + weak `AtomicUsize` counts on 64-bit targets).
+pub const PHOENIX_SHARED_STRING_ARC_DATA_OFFSET: usize = 16;
+
+/// Default maximum byte length accepted when decoding a Phoenix `SharedString`.
+pub const MAX_PHOENIX_SHARED_STRING_LEN: usize = 4096;
+
 /// Returns `true` if `addr` falls within the valid user-mode address range.
 #[inline]
 pub fn is_valid_user_addr(addr: usize) -> bool {
@@ -123,6 +136,124 @@ pub unsafe fn bounded_raw_slice<'a>(
         return None;
     }
     Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+#[inline]
+fn validate_typed_slice_bounds<T>(start: usize, len: usize, max_len: usize) -> bool {
+    if len == 0 || len > max_len {
+        return false;
+    }
+    let align = std::mem::align_of::<T>();
+    if !is_valid_user_addr(start) || start % align != 0 {
+        return false;
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size == 0 {
+        return len <= isize::MAX as usize;
+    }
+    let Some(byte_len) = len.checked_mul(elem_size) else {
+        return false;
+    };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
+    let Some(end) = start.checked_add(byte_len - 1) else {
+        return false;
+    };
+    is_valid_user_addr(end)
+}
+
+/// Constructs a typed slice from a raw host pointer and element count after
+/// validating non-zero length, `max_len`, user-mode start and end bounds,
+/// arithmetic overflow, and `std::mem::align_of::<T>()`.
+///
+/// # Safety
+/// When `ptr` and `len` pass validation, the caller must ensure `[ptr, ptr + len)`
+/// points to `len` properly initialized values of `T` valid for reads for lifetime `'a`.
+pub unsafe fn bounded_typed_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    max_len: usize,
+) -> Option<&'a [T]> {
+    if !validate_typed_slice_bounds::<T>(ptr as usize, len, max_len) {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Constructs a mutable typed slice from a raw host pointer and element count after
+/// validating non-zero length, `max_len`, user-mode start and end bounds,
+/// arithmetic overflow, and `std::mem::align_of::<T>()`.
+///
+/// # Safety
+/// When `ptr` and `len` pass validation, the caller must ensure `[ptr, ptr + len)`
+/// points to `len` properly initialized values of `T` with exclusive access for lifetime `'a`.
+pub unsafe fn bounded_typed_slice_mut<'a, T>(
+    ptr: *mut T,
+    len: usize,
+    max_len: usize,
+) -> Option<&'a mut [T]> {
+    if !validate_typed_slice_bounds::<T>(ptr as usize, len, max_len) {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// Reads the raw UTF-8 byte slice of a 24-byte Phoenix `SharedString` using
+/// `checked_read_at` and `bounded_raw_slice`.
+///
+/// Only inline tags (`1..24`), static tag (`24`), and `Arc` tag (`25`) are accepted.
+/// Tag `0` (empty) and unknown/sentinel tags (`26..=255`) are rejected without
+/// dereferencing pointer fields.
+///
+/// # Safety
+/// When `ptr` passes user-space range validation, the caller must ensure the 24-byte
+/// `SharedString` header and any referenced static/`Arc` byte range remain valid for
+/// reads for lifetime `'a`.
+pub unsafe fn read_phoenix_shared_string_bytes<'a>(
+    ptr: *const u8,
+    max_len: usize,
+) -> Option<&'a [u8]> {
+    let base = ptr as usize;
+    let tag = unsafe { checked_read_at::<u8>(base, 0) }?;
+    if tag < PHOENIX_SHARED_STRING_STATIC_TAG {
+        let len = tag as usize;
+        if len == 0 {
+            return None;
+        }
+        let data_addr = base.checked_add(1)?;
+        return unsafe {
+            bounded_raw_slice(
+                data_addr as *const u8,
+                len,
+                max_len.min((PHOENIX_SHARED_STRING_STATIC_TAG - 1) as usize),
+            )
+        };
+    }
+    if tag == PHOENIX_SHARED_STRING_STATIC_TAG {
+        let str_ptr = unsafe { checked_read_at::<usize>(base, 8) }?;
+        let str_len = unsafe { checked_read_at::<usize>(base, 16) }?;
+        return unsafe { bounded_raw_slice(str_ptr as *const u8, str_len, max_len) };
+    }
+    if tag == PHOENIX_SHARED_STRING_ARC_TAG {
+        let arc_ptr = unsafe { checked_read_at::<usize>(base, 8) }?;
+        let str_len = unsafe { checked_read_at::<usize>(base, 16) }?;
+        if !is_valid_user_addr(arc_ptr) {
+            return None;
+        }
+        let data_addr = arc_ptr.checked_add(PHOENIX_SHARED_STRING_ARC_DATA_OFFSET)?;
+        return unsafe { bounded_raw_slice(data_addr as *const u8, str_len, max_len) };
+    }
+    None
+}
+
+/// Reads a lifetime-bound UTF-8 `&'a str` from a 24-byte Phoenix `SharedString`.
+///
+/// # Safety
+/// Same requirements as [`read_phoenix_shared_string_bytes`].
+pub unsafe fn read_phoenix_shared_string<'a>(ptr: *const u8) -> Option<&'a str> {
+    let bytes = unsafe { read_phoenix_shared_string_bytes(ptr, MAX_PHOENIX_SHARED_STRING_LEN) }?;
+    std::str::from_utf8(bytes).ok()
 }
 
 /// Allocates a non-empty copy of `bytes` via `alloc` and copies `bytes` into it.
@@ -353,6 +484,131 @@ mod tests {
                 decode_bounded_utf16_lossy(non_terminated.as_ptr(), 1, MAX_CLIPBOARD_UTF16_UNITS)
             },
             Some(String::new())
+        );
+    }
+
+    #[test]
+    fn bounded_typed_slice_enforces_alignment_bounds_length_and_overflow() {
+        let mut aligned = [10u64, 20, 30, 40];
+        let slice = unsafe { bounded_typed_slice(aligned.as_ptr(), aligned.len(), 16) };
+        assert_eq!(slice, Some(&aligned[..]));
+
+        let mut_slice = unsafe { bounded_typed_slice_mut(aligned.as_mut_ptr(), 2, 16) }
+            .expect("aligned mut slice should succeed");
+        mut_slice[0] = 99;
+        assert_eq!(aligned[0], 99);
+
+        // Zero length and oversized length.
+        assert_eq!(unsafe { bounded_typed_slice(aligned.as_ptr(), 0, 16) }, None);
+        assert_eq!(
+            unsafe { bounded_typed_slice_mut(aligned.as_mut_ptr(), 0, 16) },
+            None
+        );
+        assert_eq!(
+            unsafe { bounded_typed_slice(aligned.as_ptr(), 5, 4) },
+            None
+        );
+        assert_eq!(
+            unsafe { bounded_typed_slice_mut(aligned.as_mut_ptr(), 5, 4) },
+            None
+        );
+
+        // Unaligned pointer for 8-byte-aligned u64.
+        let unaligned_ptr = unsafe { (aligned.as_ptr() as *const u8).add(1) as *const u64 };
+        assert_eq!(unsafe { bounded_typed_slice(unaligned_ptr, 1, 16) }, None);
+        assert_eq!(
+            unsafe { bounded_typed_slice_mut(unaligned_ptr as *mut u64, 1, 16) },
+            None
+        );
+
+        // Null, below MIN_VALID_USER_PTR, and overflowing past MAX_VALID_USER_PTR.
+        assert_eq!(
+            unsafe { bounded_typed_slice::<u64>(std::ptr::null(), 1, 16) },
+            None
+        );
+        assert_eq!(
+            unsafe { bounded_typed_slice::<u64>(0x1000 as *const u64, 1, 16) },
+            None
+        );
+        let near_max = (MAX_VALID_USER_PTR & !7) as *const u64;
+        assert_eq!(unsafe { bounded_typed_slice(near_max, 2, 16) }, None);
+
+        // Multiplication overflow.
+        assert_eq!(
+            unsafe { bounded_typed_slice(aligned.as_ptr(), usize::MAX, usize::MAX) },
+            None
+        );
+    }
+
+    #[test]
+    fn read_phoenix_shared_string_handles_valid_variants_and_rejects_malformed_tags() {
+        // Inline string (tag < 24).
+        let mut inline = [0u8; 24];
+        let text = b"sunrise-nav";
+        inline[0] = text.len() as u8;
+        inline[1..1 + text.len()].copy_from_slice(text);
+        assert_eq!(
+            unsafe { read_phoenix_shared_string(inline.as_ptr()) },
+            Some("sunrise-nav")
+        );
+
+        // Empty inline string (tag == 0) returns None.
+        let empty = [0u8; 24];
+        assert_eq!(unsafe { read_phoenix_shared_string(empty.as_ptr()) }, None);
+
+        // Static string (tag == 24).
+        let static_text = b"a static phoenix shared string";
+        let mut static_hdr = [0u8; 24];
+        static_hdr[0] = PHOENIX_SHARED_STRING_STATIC_TAG;
+        static_hdr[8..16].copy_from_slice(&(static_text.as_ptr() as usize).to_le_bytes());
+        static_hdr[16..24].copy_from_slice(&static_text.len().to_le_bytes());
+        assert_eq!(
+            unsafe { read_phoenix_shared_string(static_hdr.as_ptr()) },
+            Some("a static phoenix shared string")
+        );
+
+        // Arc string (tag == 25) with 16-byte refcount header.
+        let arc_payload = b"an arc-backed phoenix shared string";
+        let mut arc_buf = vec![0u8; PHOENIX_SHARED_STRING_ARC_DATA_OFFSET + arc_payload.len()];
+        arc_buf[PHOENIX_SHARED_STRING_ARC_DATA_OFFSET..].copy_from_slice(arc_payload);
+        let mut arc_hdr = [0u8; 24];
+        arc_hdr[0] = PHOENIX_SHARED_STRING_ARC_TAG;
+        arc_hdr[8..16].copy_from_slice(&(arc_buf.as_ptr() as usize).to_le_bytes());
+        arc_hdr[16..24].copy_from_slice(&arc_payload.len().to_le_bytes());
+        assert_eq!(
+            unsafe { read_phoenix_shared_string(arc_hdr.as_ptr()) },
+            Some("an arc-backed phoenix shared string")
+        );
+
+        // Tags 26..=255 must be rejected WITHOUT dereferencing pointer fields.
+        let mut bad_tag_hdr = [0u8; 24];
+        bad_tag_hdr[8..16].copy_from_slice(&0xDEAD_BEEFusize.to_le_bytes());
+        bad_tag_hdr[16..24].copy_from_slice(&16usize.to_le_bytes());
+        for tag in 26u8..=255 {
+            bad_tag_hdr[0] = tag;
+            assert_eq!(
+                unsafe { read_phoenix_shared_string(bad_tag_hdr.as_ptr()) },
+                None,
+                "tag {tag} must be rejected"
+            );
+        }
+
+        // Oversized length (> MAX_PHOENIX_SHARED_STRING_LEN) rejected.
+        static_hdr[16..24].copy_from_slice(&(MAX_PHOENIX_SHARED_STRING_LEN + 1).to_le_bytes());
+        assert_eq!(
+            unsafe { read_phoenix_shared_string(static_hdr.as_ptr()) },
+            None
+        );
+
+        // Arc pointer just below MIN_VALID_USER_PTR rejected even though arc_ptr + 16 >= MIN.
+        arc_hdr[8..16].copy_from_slice(&(MIN_VALID_USER_PTR - 8).to_le_bytes());
+        assert_eq!(unsafe { read_phoenix_shared_string(arc_hdr.as_ptr()) }, None);
+
+        // Null / out-of-range header pointers rejected.
+        assert_eq!(unsafe { read_phoenix_shared_string(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { read_phoenix_shared_string((MAX_VALID_USER_PTR + 1) as *const u8) },
+            None
         );
     }
 }

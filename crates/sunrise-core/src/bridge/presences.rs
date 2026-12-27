@@ -34,7 +34,8 @@ impl PresenceWatchers {
             }
         }
         for (plugin_id, handler_id) in to_tell {
-            emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, UiEvent::Click);
+            let changed = UiEvent::Input(String::new());
+            emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, changed);
         }
     }
 }

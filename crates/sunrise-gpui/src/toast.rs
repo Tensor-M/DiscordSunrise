@@ -58,13 +58,13 @@ static WAITING: Mutex<Vec<NoticeRequest>> = Mutex::new(Vec::new());
 pub fn install_toasts_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
     let function = |key: &str| {
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let (Some(new), Some(show_for), Some(kind), Some(id)) = (
         function(RVA_TOAST_NEW),

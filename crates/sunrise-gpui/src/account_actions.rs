@@ -45,7 +45,7 @@ static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
 pub fn install_account_actions_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> bool {
     let bindings = find_bindings(module_base, locators, wrap);
     let is_found = bindings.is_some();
@@ -56,13 +56,13 @@ pub fn install_account_actions_from_locators(
 fn find_bindings(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> Option<Bindings> {
     let function = |key: &str| {
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let accounts = function(RVA_ACCOUNTS)?;
     let first_account = function(RVA_FIRST_ACCOUNT)?;

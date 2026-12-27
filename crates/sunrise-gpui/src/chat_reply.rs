@@ -139,7 +139,7 @@ pub fn is_chat_reply_hook_installed() -> bool {
 pub fn install_chat_reply_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> bool {
     let bindings = find_bindings(module_base, locators, wrap);
     let is_found = bindings.is_some();
@@ -150,7 +150,7 @@ pub fn install_chat_reply_from_locators(
 fn find_bindings(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> Option<Bindings> {
     let address = |key: &str| {
         locators
@@ -158,7 +158,7 @@ fn find_bindings(
             .filter(|rva| *rva > 0)
             .map(|rva| module_base.saturating_add(rva as usize))
     };
-    let function = |key: &str| address(key).map(&wrap);
+    let function = |key: &str| address(key).and_then(&wrap);
     let entity = function(RVA_APP_ENTITY)?;
     let dispatch_action = function(RVA_WINDOW_DISPATCH_ACTION)?;
     let message_action = function(RVA_MESSAGE_ACTION)?;

@@ -137,11 +137,16 @@ impl RestAllowlist {
         {
             return Err(DataError::DisallowedEndpoint(trimmed.to_string()));
         }
-        let api_version = Regex::new(r"^/api/v[0-9]+(/.*)$").expect("static api prefix regex");
-        let normalized = if let Some(caps) = api_version.captures(path_part) {
-            caps.get(1).map(|m| m.as_str()).unwrap_or("/")
-        } else if let Some(stripped) = path_part.strip_prefix("/api/") {
-            return Err(DataError::DisallowedEndpoint(format!("/api/{stripped}")));
+        let normalized = if let Some(stripped) = path_part.strip_prefix("/api/") {
+            let Some(rest) = stripped.strip_prefix('v') else {
+                return Err(DataError::DisallowedEndpoint(format!("/api/{stripped}")));
+            };
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'/') {
+                &rest[digits_len..]
+            } else {
+                return Err(DataError::DisallowedEndpoint(format!("/api/{stripped}")));
+            }
         } else {
             path_part
         };
@@ -175,9 +180,8 @@ impl RestAllowlist {
     }
 }
 
-pub fn route_bucket_key(method: HttpMethod, raw_path: &str) -> String {
-    let path = RestAllowlist::normalize_api_path(raw_path).unwrap_or_else(|_| raw_path.to_string());
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+fn route_bucket_key_from_normalized(method: HttpMethod, normalized_path: &str) -> String {
+    let segs: Vec<&str> = normalized_path.split('/').filter(|s| !s.is_empty()).collect();
     let mut out = Vec::with_capacity(segs.len());
     let mut idx = 0usize;
     while idx < segs.len() {
@@ -203,6 +207,11 @@ pub fn route_bucket_key(method: HttpMethod, raw_path: &str) -> String {
         idx += 1;
     }
     format!("{} /{}", method.as_str(), out.join("/"))
+}
+
+pub fn route_bucket_key(method: HttpMethod, raw_path: &str) -> String {
+    let path = RestAllowlist::normalize_api_path(raw_path).unwrap_or_else(|_| raw_path.to_string());
+    route_bucket_key_from_normalized(method, &path)
 }
 
 #[derive(Debug, Clone)]
@@ -646,8 +655,8 @@ impl TokenBlindRestClient {
         ) {
             return Ok(PreparedRest::ShortCircuit(blocked_resp));
         }
-        self.allowlist.check(request.method, &request.path)?;
-        let route_key = route_bucket_key(request.method, &request.path);
+        let normalized_path = self.allowlist.check(request.method, &request.path)?;
+        let route_key = route_bucket_key_from_normalized(request.method, &normalized_path);
         let now = Instant::now();
         let delay = self.rate_limits.check_delay(&route_key, now);
         if !delay.is_zero() {

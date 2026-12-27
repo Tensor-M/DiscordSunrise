@@ -73,7 +73,7 @@ static WAKE_UPS: Mutex<Vec<(HostView, Instant)>> = Mutex::new(Vec::new());
 pub fn install_window_redraw_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
     if module_base < MIN_VALID_USER_PTR {
         return;
@@ -82,7 +82,7 @@ pub fn install_window_redraw_from_locators(
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let offset = |key: &str, max: usize| locators.offset(key).filter(|o| *o >= 8 && *o < max);
 
@@ -189,13 +189,13 @@ impl AppUpdateBindings {
     pub fn from_locators(
         module_base: usize,
         locators: &LocatorTable,
-        wrap: impl Fn(usize) -> usize,
+        wrap: impl Fn(usize) -> Option<usize>,
     ) -> Option<Self> {
         let function = |key: &str| {
             locators
                 .rva(key)
                 .filter(|rva| *rva > 0)
-                .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+                .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
         };
         let pending_updates_off = locators.offset(OFF_APP_PENDING_UPDATES)?;
         let finish_update = function(RVA_APP_FINISH_UPDATE)?;
@@ -811,7 +811,7 @@ mod tests {
             table
                 .struct_offsets
                 .insert(OFF_APP_WINDOWS.to_owned(), FAKE_APP_WINDOWS_OFF);
-            install_window_redraw_from_locators(0x1_4000_0000, &table, |va| va);
+            install_window_redraw_from_locators(0x1_4000_0000, &table, Some);
             crate::seams::set_latest_gpui_app_ptr_for_tests(app_ptr);
             crate::wndproc::set_ui_thread_for_tests(true);
             Self
@@ -886,7 +886,7 @@ mod tests {
         table
             .rvas
             .insert(RVA_WINDOW_REFRESH.to_owned(), 0x1000);
-        install_window_redraw_from_locators(0x1_4000_0000, &table, |va| va);
+        install_window_redraw_from_locators(0x1_4000_0000, &table, Some);
         assert!(!is_window_redraw_installed());
     }
 

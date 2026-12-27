@@ -143,7 +143,7 @@ fn hook_message_box() {
     ] {
         locators.struct_offsets.insert(key.to_owned(), 0);
     }
-    assert!(install_slash_commands_from_locators(0, &locators, |va| va));
+    assert!(install_slash_commands_from_locators(0, &locators, Some));
     install_chat_submit_orig_ptr(discords_submit as *mut c_void);
     install_chat_plan_orig_ptr(discords_plan as *mut c_void);
 }

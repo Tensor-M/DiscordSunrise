@@ -206,4 +206,116 @@ describe("MessageLogger", () => {
     expect(host.loaded.kept.has("3")).toBe(false);
     expect(host.loaded.kept.has("4")).toBe(true);
   });
+
+  test("skips getRelationships for uncached deletes and unedited loaded batches, and caches across repeated events", () => {
+    let relationshipReads = 0;
+    const origGetRelationships = host.raw.store.getRelationships;
+    host.raw.store.getRelationships = () => {
+      relationshipReads++;
+      return origGetRelationships();
+    };
+
+    // Uncached deletes and unedited loads should never fetch relationships
+    remove("missing-1");
+    host.emitGateway("MESSAGE_DELETE_BULK", { ids: ["missing-2", "missing-3"], ...inServer });
+    load("1", "hello");
+    load("2", "world");
+    expect(relationshipReads).toBe(0);
+
+    // Repeated edits and cached deletes should fetch relationships only once
+    change("1", "hello edited 1");
+    change("1", "hello edited 2");
+    remove("1");
+    remove("2");
+    expect(relationshipReads).toBe(1);
+    expect([...host.loaded.kept]).toEqual(["1", "2"]);
+  });
+
+  test("invalidates cached blocked users on RELATIONSHIP_ADD, RELATIONSHIP_REMOVE, and READY", () => {
+    let relationshipReads = 0;
+    const origGetRelationships = host.raw.store.getRelationships;
+    host.raw.store.getRelationships = () => {
+      relationshipReads++;
+      return origGetRelationships();
+    };
+
+    const userA = "700000000000000001";
+    const userB = "700000000000000002";
+
+    // Pre-READY: currentUserId is null, should not fetch or cache relationships
+    host.state.currentUserId = null;
+    load("0", "pre-ready", { author: { id: userA, username: "a" } });
+    remove("0");
+    expect(relationshipReads).toBe(0);
+    expect(host.loaded.kept.has("0")).toBe(false);
+
+    // READY sets currentUserId and invalidates cache
+    host.state.currentUserId = ME;
+    host.emitGateway("READY", {});
+    load("1", "from A", { author: { id: userA, username: "a" } });
+    remove("1");
+    expect(relationshipReads).toBe(1);
+    expect(host.loaded.kept.has("1")).toBe(true);
+
+    // RELATIONSHIP_ADD blocks userA -> next event refreshes cache and ignores userA
+    host.state.relationships.push({ id: userA, user_id: userA, relationship_type: 2, nickname: null });
+    host.emitGateway("RELATIONSHIP_ADD", { id: userA, type: 2 });
+    load("2", "from blocked A", { author: { id: userA, username: "a" } });
+    remove("2");
+    expect(relationshipReads).toBe(2);
+    expect(host.loaded.kept.has("2")).toBe(false);
+
+    // RELATIONSHIP_REMOVE unblocks userA -> next event refreshes cache and keeps userA
+    host.state.relationships.length = 0;
+    host.emitGateway("RELATIONSHIP_REMOVE", { id: userA, type: 2 });
+    load("3", "from unblocked A", { author: { id: userA, username: "a" } });
+    remove("3");
+    expect(relationshipReads).toBe(3);
+    expect(host.loaded.kept.has("3")).toBe(true);
+
+    // READY refreshes cache when relationships change on reconnect
+    host.state.relationships.push({ id: userB, user_id: userB, relationship_type: 2, nickname: null });
+    host.emitGateway("READY", {});
+    load("4", "from blocked B", { author: { id: userB, username: "b" } });
+    remove("4");
+    expect(relationshipReads).toBe(4);
+    expect(host.loaded.kept.has("4")).toBe(false);
+  });
+
+  test("applies ignored setting and /ml-ignore changes immediately and removes all gateway listeners on stop", () => {
+    host.state.channels.set(CHANNEL, { id: CHANNEL, name: "general", parent_id: null } as any);
+    host.state.guilds.set(SERVER, { id: SERVER, name: "Guild" } as any);
+
+    // Initially kept
+    load("1", "one");
+    remove("1");
+    expect(host.loaded.kept.has("1")).toBe(true);
+
+    // settings.set("ignored", ...) takes effect immediately
+    messageLogger.settings!.set("ignored", CHANNEL);
+    load("2", "two");
+    remove("2");
+    expect(host.loaded.kept.has("2")).toBe(false);
+
+    // Clearing via settings.set("ignored", "") takes effect immediately
+    messageLogger.settings!.set("ignored", "");
+    load("3", "three");
+    remove("3");
+    expect(host.loaded.kept.has("3")).toBe(true);
+
+    // /ml-ignore toggles immediately
+    expect(host.runCommand("ml-ignore", {}, CHANNEL, SERVER).ok).toBe(true);
+    load("4", "four");
+    remove("4");
+    expect(host.loaded.kept.has("4")).toBe(false);
+
+    // Gateway listeners include READY, RELATIONSHIP_ADD, RELATIONSHIP_REMOVE and are all removed on stop()
+    const registeredEvents = new Set(host.state.gatewayHandlers.map((h) => h.event));
+    expect(registeredEvents.has("READY")).toBe(true);
+    expect(registeredEvents.has("RELATIONSHIP_ADD")).toBe(true);
+    expect(registeredEvents.has("RELATIONSHIP_REMOVE")).toBe(true);
+
+    messageLogger.stop();
+    expect(host.state.gatewayHandlers).toEqual([]);
+  });
 });

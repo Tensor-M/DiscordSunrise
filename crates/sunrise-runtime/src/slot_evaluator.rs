@@ -631,6 +631,14 @@ impl SlotEvaluator {
     }
 
     pub fn mount_template(&self, template: TemplateDef) -> Result<(), RuntimeError> {
+        self.mount_template_with_store_access(template, false)
+    }
+
+    pub fn mount_template_with_store_access(
+        &self,
+        template: TemplateDef,
+        allow_store_read: bool,
+    ) -> Result<(), RuntimeError> {
         if template.slot_id.is_empty() {
             return Err(RuntimeError::InvalidArgument("template slot_id must not be empty".to_owned()));
         }
@@ -638,7 +646,9 @@ impl SlotEvaluator {
             let mut gens = self.plugin_generations.write();
             *gens.entry(template.plugin_id.clone()).or_insert(1)
         };
-        let compiled = self.meta.compile_template(&template);
+        let compiled = self
+            .meta
+            .compile_template_with_store_access(&template, allow_store_read);
         if let Some(h) = compiled.on_click {
             self.handlers.write().insert(
                 HandlerKey {

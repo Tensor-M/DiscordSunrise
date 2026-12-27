@@ -19,6 +19,6 @@
       "@sunrise/vencord-compat": ["./vencord-compat/index.ts"]
     }
   },
-  "include": ["sdk", "vencord-compat", "builtin", "community"],
+  "include": ["sdk", "vencord-compat", "builtin", "community", "tests/mock-host.ts", "tests/mock-api"],
   "exclude": ["**/*.test.ts"]
 }

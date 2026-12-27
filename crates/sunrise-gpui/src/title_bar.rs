@@ -150,11 +150,11 @@ pub fn install_title_bar_button_orig_ptr(orig: *mut c_void) {
 pub fn install_title_bar_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
     let function = |key: &str| {
         let rva = locators.rva(key).filter(|rva| *rva > 0)?;
-        Some(wrap(module_base.saturating_add(rva as usize)))
+        wrap(module_base.saturating_add(rva as usize))
     };
     let offset = |key: &str| locators.offset(key).filter(|off| *off < MAX_CLICKABLE_SIZE);
     let (Some(update_state), Some(occlude), Some(into_any), Some(push_child)) = (

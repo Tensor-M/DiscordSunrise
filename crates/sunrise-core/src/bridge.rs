@@ -1287,7 +1287,16 @@ impl ActionKeybindRegistry for SunriseHostBridge {
                 "command name must not be empty".to_owned(),
             ));
         }
-        self.commands.write().insert(key, command);
+        let mut commands = self.commands.write();
+        if let Some(existing) = commands.get(&key) {
+            if existing.plugin_id != command.plugin_id {
+                return Err(BridgeError::InvalidArgument(format!(
+                    "command '/{}' is already registered by plugin '{}'",
+                    key, existing.plugin_id
+                )));
+            }
+        }
+        commands.insert(key, command);
         Ok(())
     }
 
@@ -1818,6 +1827,49 @@ mod template_context_tests {
             after_20k_median <= scaling_ceiling,
             "expected O(1) scaling from 200 ({after_200_median}us) to 20,000 ({after_20k_median}us), ceiling {scaling_ceiling}us"
         );
+    }
+
+    #[test]
+    fn register_command_rejects_cross_plugin_overwrite_and_allows_self_update() {
+        let bridge = test_bridge("cmd-ownership");
+        let make_cmd = |plugin_id: &str, name: &str, description: &str| CommandDef {
+            plugin_id: plugin_id.to_owned(),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            options: vec![],
+        };
+
+        bridge
+            .register_command(make_cmd("victim-plugin", "ping", "v1"))
+            .expect("victim register");
+
+        for variant in ["ping", "PING", "/ping", " /PING "] {
+            let err = bridge
+                .register_command(make_cmd("attacker-plugin", variant, "hijack"))
+                .expect_err("cross-plugin overwrite must fail");
+            assert!(
+                matches!(err, BridgeError::InvalidArgument(_)),
+                "expected BridgeError::InvalidArgument for {variant:?}, got {err:?}"
+            );
+        }
+
+        // Unregistering attacker must not remove victim's command.
+        bridge
+            .unregister_plugin_commands("attacker-plugin")
+            .expect("unregister attacker");
+        let cmds = bridge.list_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].plugin_id, "victim-plugin");
+        assert_eq!(cmds[0].description, "v1");
+
+        // Same plugin can update its own command.
+        bridge
+            .register_command(make_cmd("victim-plugin", "/PING", "v2"))
+            .expect("same-plugin update should succeed");
+        let cmds = bridge.list_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].plugin_id, "victim-plugin");
+        assert_eq!(cmds[0].description, "v2");
     }
 }
 
