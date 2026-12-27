@@ -272,6 +272,7 @@ impl GpuiSubsystem {
 
     pub fn on_dcomp_commit_frame_end(&self) {
         on_seam3_frame_committed();
+        crate::theme_tokens::on_theme_frame_committed();
         self.mutations.on_frame_end();
         crate::decorate::global_decorations().on_frame_end();
         crate::prepaint::on_prepaint_frame_committed();
@@ -469,7 +470,7 @@ impl GpuiSubsystem {
         }
 
         crate::theme_tokens::sync_live_tokens_if_changed();
-        let tokens = self.seams.theme_tokens.read().clone();
+        let tokens = Arc::clone(&self.seams.theme_tokens.read());
         let mut drawer_commands = Vec::new();
         let raw_input = RawInput {
             screen_rect: Some(Rect::from_min_size(

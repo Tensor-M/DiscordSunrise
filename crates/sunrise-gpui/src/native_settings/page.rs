@@ -36,7 +36,9 @@ use crate::settings_shell::SUNRISE_NATIVE_PAGE_HOST_ID;
 use crate::splicer::{
     PHOENIX_DIV_SIZE, PhoenixHostOps, patch_div_style_with, push_child_into_phoenix_div,
 };
-use crate::theme_tokens::{ColorToken, current_live_tokens, mana, sync_live_tokens_if_changed};
+use crate::theme_tokens::{
+    ColorToken, current_live_tokens_arc, mana, sync_live_tokens_if_changed,
+};
 use crate::zoom::unzoomed;
 use crate::ui_kit::{
     ControlSize, InputView, ModalStage, RetainedNode, Select, SelectOption, SwitchStyleMode,
@@ -108,7 +110,7 @@ pub(super) fn render_native_page_into_div(
     let patcher = global_seam_coordinator()
         .map(|s| s.style_patcher.read().clone())
         .unwrap_or_else(StyleRefinementPatcher::canonical);
-    let tokens = current_live_tokens();
+    let tokens = current_live_tokens_arc();
     patch_div_style_with(
         host,
         div_buf,

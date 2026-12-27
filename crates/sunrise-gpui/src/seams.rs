@@ -1130,7 +1130,7 @@ impl InvalidationCoordinator {
 }
 
 pub struct SeamCoordinator {
-    pub theme_tokens: RwLock<ManaThemeTokens>,
+    pub theme_tokens: RwLock<Arc<ManaThemeTokens>>,
     user_theme: RwLock<(BTreeMap<String, String>, Option<f32>)>,
     pub palette_token_offsets: RwLock<BTreeMap<String, usize>>,
     pub palette_pool_state: RwLock<ManaPalettePoolState>,
@@ -1150,7 +1150,7 @@ impl SeamCoordinator {
             StyleRefinementPatcher::canonical()
         };
         Self {
-            theme_tokens: RwLock::new(ManaThemeTokens::default()),
+            theme_tokens: RwLock::new(Arc::new(ManaThemeTokens::default())),
             user_theme: RwLock::new((BTreeMap::new(), None)),
             palette_token_offsets: RwLock::new(BTreeMap::new()),
             palette_pool_state: RwLock::new(ManaPalettePoolState::default()),
@@ -1208,7 +1208,7 @@ impl SeamCoordinator {
         let user = self.user_theme.read();
         next.apply_token_map(&user.0);
         next.translucent_root_alpha = user.1;
-        *self.theme_tokens.write() = next;
+        *self.theme_tokens.write() = Arc::new(next);
     }
 
     pub fn ingest_a11y_snapshot(

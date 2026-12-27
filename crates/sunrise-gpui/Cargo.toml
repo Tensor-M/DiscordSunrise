@@ -38,3 +38,7 @@ sunrise-gpui = { path = ".", features = ["test-support"] }
 [[bench]]
 name = "overlay_renderer_bench"
 harness = false
+
+[[bench]]
+name = "theme_sync_bench"
+harness = false

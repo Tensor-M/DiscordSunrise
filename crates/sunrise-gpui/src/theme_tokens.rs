@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use sunrise_abi::{ColorValue, LocatorTable, OFF_MANA_PALETTE_SIZE, RVA_MANA_PALETTE_GET_TOKEN};
 use windows::Win32::System::Memory::{
@@ -33,154 +34,160 @@ static KNOWN_REDUCED_MOTION: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 const REDUCED_MOTION_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// Tokens as Discord's current theme defines them, without the user's CSS on top.
-static LIVE_BASE_TOKENS: RwLock<Option<ManaThemeTokens>> = RwLock::new(None);
+static LIVE_BASE_TOKENS: RwLock<Option<Arc<ManaThemeTokens>>> = RwLock::new(None);
+static DEFAULT_THEME_TOKENS: LazyLock<Arc<ManaThemeTokens>> =
+    LazyLock::new(|| Arc::new(ManaThemeTokens::default()));
 static LIVE_PALETTE_HASH: AtomicU64 = AtomicU64::new(0);
+static CURRENT_FRAME_GEN: AtomicU64 = AtomicU64::new(1);
+static SYNCED_FRAME_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static VIRTUAL_QUERY_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Discord design tokens the UI kit draws with, sorted by name. The colours are the Darker
-/// theme's (RGBA) and only show until the live palette has been read.
-const NATIVE_TOKENS: &[(&str, u32)] = &[
-    ("background_base_low", 0x202024ff),
-    ("background_base_lower", 0x1a1a1eff),
-    ("background_base_lowest", 0x121214ff),
-    ("background_code", 0x5865f214),
-    ("background_feedback_mod_critical", 0xd22d3914),
-    ("background_feedback_mod_info", 0x0074e314),
-    ("background_feedback_mod_positive", 0x00854514),
-    ("background_feedback_mod_warning", 0xf8a30014),
-    ("background_mod_normal", 0x97979f29),
-    ("background_mod_strong", 0x97979f33),
-    ("background_mod_subtle", 0x97979f1f),
-    ("badge_secondary_background", 0x97979f29),
-    ("badge_secondary_text", 0xfbfbfbff),
-    ("border_feedback_critical", 0xf87e7aff),
-    ("border_feedback_info", 0x66a5f3ff),
-    ("border_feedback_positive", 0x5eb479ff),
-    ("border_feedback_warning", 0xea9800ff),
-    ("border_muted", 0x97979f0a),
-    ("checkbox_background_default", 0x00000014),
-    ("checkbox_background_hover", 0x00000014),
-    ("checkbox_background_selected_default", 0x5865f2ff),
-    ("checkbox_background_selected_hover", 0x4452bbff),
-    ("checkbox_border_default", 0x97979fa3),
-    ("checkbox_border_hover", 0x97979fcc),
-    ("checkbox_border_selected_default", 0x97979f1f),
-    ("checkbox_icon_active", 0xffffffff),
-    ("chip_blurple_dark_background", 0x303e8dff),
-    ("chip_blurple_dark_text", 0xe6eaffff),
-    ("chip_gray_dark_background", 0x292a2fff),
-    ("chip_gray_dark_text", 0xebecedff),
-    ("chip_green_dark_background", 0x005428ff),
-    ("chip_green_dark_text", 0xc8ffd8ff),
-    ("control_connected_background_active", 0x005f30ff),
-    ("control_connected_background_default", 0x008545ff),
-    ("control_connected_background_hover", 0x006c37ff),
-    ("control_connected_border_active", 0xffffff14),
-    ("control_connected_border_default", 0xffffff14),
-    ("control_connected_border_hover", 0xffffff14),
-    ("control_connected_text_active", 0xffffffff),
-    ("control_connected_text_default", 0xffffffff),
-    ("control_connected_text_hover", 0xffffffff),
-    ("control_critical_primary_background_active", 0x971d28ff),
-    ("control_critical_primary_background_default", 0xd22d39ff),
-    ("control_critical_primary_background_hover", 0xa9232eff),
-    ("control_critical_primary_border_active", 0xffffff14),
-    ("control_critical_primary_border_default", 0xffffff14),
-    ("control_critical_primary_border_hover", 0xffffff14),
-    ("control_critical_primary_text_active", 0xffffffff),
-    ("control_critical_primary_text_default", 0xffffffff),
-    ("control_critical_primary_text_hover", 0xffffffff),
-    ("control_critical_secondary_background_active", 0x97979f33),
-    ("control_critical_secondary_background_default", 0x97979f1f),
-    ("control_critical_secondary_background_hover", 0x97979f29),
-    ("control_critical_secondary_border_active", 0x97979f0a),
-    ("control_critical_secondary_border_default", 0x97979f0a),
-    ("control_critical_secondary_border_hover", 0x97979f0a),
-    ("control_critical_secondary_text_active", 0xf87e7aff),
-    ("control_critical_secondary_text_default", 0xf87e7aff),
-    ("control_critical_secondary_text_hover", 0xf87e7aff),
-    ("control_icon_only_background_active", 0x97979f33),
-    ("control_icon_only_background_hover", 0x97979f29),
-    ("control_icon_only_icon_active", 0xfbfbfbff),
-    ("control_icon_only_icon_default", 0xabacb2ff),
-    ("control_icon_only_icon_hover", 0xfbfbfbff),
-    ("control_primary_background_active", 0x3a48a3ff),
-    ("control_primary_background_default", 0x5865f2ff),
-    ("control_primary_background_hover", 0x4452bbff),
-    ("control_primary_border_active", 0xffffff14),
-    ("control_primary_border_default", 0xffffff14),
-    ("control_primary_border_hover", 0xffffff14),
-    ("control_primary_text_active", 0xffffffff),
-    ("control_primary_text_default", 0xffffffff),
-    ("control_primary_text_hover", 0xffffffff),
-    ("control_secondary_background_active", 0x97979f33),
-    ("control_secondary_background_default", 0x97979f1f),
-    ("control_secondary_background_hover", 0x97979f29),
-    ("control_secondary_border_active", 0x97979f0a),
-    ("control_secondary_border_default", 0x97979f0a),
-    ("control_secondary_border_hover", 0x97979f0a),
-    ("control_secondary_text_active", 0xfbfbfbff),
-    ("control_secondary_text_default", 0xfbfbfbff),
-    ("control_secondary_text_hover", 0xfbfbfbff),
-    ("icon_default", 0xefeff1ff),
-    ("icon_feedback_critical", 0xf87e7aff),
-    ("icon_feedback_info", 0x66a5f3ff),
-    ("icon_feedback_positive", 0x5eb479ff),
-    ("icon_feedback_warning", 0xea9800ff),
-    ("icon_muted", 0x96979eff),
-    ("icon_status_dnd", 0xd83a42ff),
-    ("icon_status_idle", 0xca9654ff),
-    ("icon_status_online", 0x43a25aff),
-    ("icon_strong", 0xfbfbfbff),
-    ("icon_subtle", 0xabacb2ff),
-    ("input_background_default", 0x0000001f),
-    ("input_background_error_default", 0xd22d390a),
-    ("input_border_active", 0x5865f2ff),
-    ("input_border_default", 0x97979f33),
-    ("input_border_error_default", 0xf87e7aff),
-    ("input_icon_default", 0xabacb2ff),
-    ("input_placeholder_text_default", 0x8f9097ff),
-    ("input_text_default", 0xefeff1ff),
-    ("interactive_background_active", 0x97979f29),
-    ("interactive_background_hover", 0x97979f1f),
-    ("interactive_background_selected", 0x97979f33),
-    ("interactive_text_active", 0xfbfbfbff),
-    ("interactive_text_default", 0xabacb2ff),
-    ("interactive_text_hover", 0xfbfbfbff),
-    ("progressbar_indicator_background", 0x5865f2ff),
-    ("progressbar_track_background", 0x97979f33),
-    ("radio_background_default", 0x00000014),
-    ("radio_background_selected_default", 0x5865f2ff),
-    ("radio_background_selected_hover", 0x4452bbff),
-    ("radio_border_default", 0x97979fa3),
-    ("radio_border_hover", 0x97979fcc),
-    ("radio_border_selected_default", 0x97979f1f),
-    ("radio_thumb_background_active", 0xffffffff),
-    ("slider_indicator_background", 0x5865f2ff),
-    ("slider_track_background", 0x474851ff),
-    ("switch_background_active", 0x3a48a3ff),
-    ("switch_background_default", 0x0000001f),
-    ("switch_background_hover", 0x0000001f),
-    ("switch_background_selected_default", 0x5865f2ff),
-    ("switch_background_selected_hover", 0x4452bbff),
-    ("switch_border_default", 0x97979f33),
-    ("switch_border_hover", 0x97979f66),
-    ("switch_border_selected_default", 0x97979f1f),
-    ("switch_thumb_background_default", 0xffffffff),
-    ("switch_thumb_background_selected_default", 0xffffffff),
-    ("switch_thumb_icon_active", 0x5865f2ff),
-    ("switch_thumb_icon_default", 0x2f3035ff),
-    ("text_brand", 0x798df9ff),
-    ("text_feedback_critical", 0xf87e7aff),
-    ("text_feedback_info", 0x66a5f3ff),
-    ("text_feedback_positive", 0x5eb479ff),
-    ("text_feedback_warning", 0xea9800ff),
-    ("text_link", 0x4d96eeff),
-    ("text_strong", 0xfbfbfbff),
-    ("text_subtle", 0xabacb2ff),
+/// Discord design tokens the UI kit draws with, sorted by snake_case name.
+/// Each entry stores `(snake_case, kebab-case, darker_default_rgba)`.
+const NATIVE_TOKENS: &[(&str, &str, u32)] = &[
+    ("background_base_low", "background-base-low", 0x202024ff),
+    ("background_base_lower", "background-base-lower", 0x1a1a1eff),
+    ("background_base_lowest", "background-base-lowest", 0x121214ff),
+    ("background_code", "background-code", 0x5865f214),
+    ("background_feedback_mod_critical", "background-feedback-mod-critical", 0xd22d3914),
+    ("background_feedback_mod_info", "background-feedback-mod-info", 0x0074e314),
+    ("background_feedback_mod_positive", "background-feedback-mod-positive", 0x00854514),
+    ("background_feedback_mod_warning", "background-feedback-mod-warning", 0xf8a30014),
+    ("background_mod_normal", "background-mod-normal", 0x97979f29),
+    ("background_mod_strong", "background-mod-strong", 0x97979f33),
+    ("background_mod_subtle", "background-mod-subtle", 0x97979f1f),
+    ("badge_secondary_background", "badge-secondary-background", 0x97979f29),
+    ("badge_secondary_text", "badge-secondary-text", 0xfbfbfbff),
+    ("border_feedback_critical", "border-feedback-critical", 0xf87e7aff),
+    ("border_feedback_info", "border-feedback-info", 0x66a5f3ff),
+    ("border_feedback_positive", "border-feedback-positive", 0x5eb479ff),
+    ("border_feedback_warning", "border-feedback-warning", 0xea9800ff),
+    ("border_muted", "border-muted", 0x97979f0a),
+    ("checkbox_background_default", "checkbox-background-default", 0x00000014),
+    ("checkbox_background_hover", "checkbox-background-hover", 0x00000014),
+    ("checkbox_background_selected_default", "checkbox-background-selected-default", 0x5865f2ff),
+    ("checkbox_background_selected_hover", "checkbox-background-selected-hover", 0x4452bbff),
+    ("checkbox_border_default", "checkbox-border-default", 0x97979fa3),
+    ("checkbox_border_hover", "checkbox-border-hover", 0x97979fcc),
+    ("checkbox_border_selected_default", "checkbox-border-selected-default", 0x97979f1f),
+    ("checkbox_icon_active", "checkbox-icon-active", 0xffffffff),
+    ("chip_blurple_dark_background", "chip-blurple-dark-background", 0x303e8dff),
+    ("chip_blurple_dark_text", "chip-blurple-dark-text", 0xe6eaffff),
+    ("chip_gray_dark_background", "chip-gray-dark-background", 0x292a2fff),
+    ("chip_gray_dark_text", "chip-gray-dark-text", 0xebecedff),
+    ("chip_green_dark_background", "chip-green-dark-background", 0x005428ff),
+    ("chip_green_dark_text", "chip-green-dark-text", 0xc8ffd8ff),
+    ("control_connected_background_active", "control-connected-background-active", 0x005f30ff),
+    ("control_connected_background_default", "control-connected-background-default", 0x008545ff),
+    ("control_connected_background_hover", "control-connected-background-hover", 0x006c37ff),
+    ("control_connected_border_active", "control-connected-border-active", 0xffffff14),
+    ("control_connected_border_default", "control-connected-border-default", 0xffffff14),
+    ("control_connected_border_hover", "control-connected-border-hover", 0xffffff14),
+    ("control_connected_text_active", "control-connected-text-active", 0xffffffff),
+    ("control_connected_text_default", "control-connected-text-default", 0xffffffff),
+    ("control_connected_text_hover", "control-connected-text-hover", 0xffffffff),
+    ("control_critical_primary_background_active", "control-critical-primary-background-active", 0x971d28ff),
+    ("control_critical_primary_background_default", "control-critical-primary-background-default", 0xd22d39ff),
+    ("control_critical_primary_background_hover", "control-critical-primary-background-hover", 0xa9232eff),
+    ("control_critical_primary_border_active", "control-critical-primary-border-active", 0xffffff14),
+    ("control_critical_primary_border_default", "control-critical-primary-border-default", 0xffffff14),
+    ("control_critical_primary_border_hover", "control-critical-primary-border-hover", 0xffffff14),
+    ("control_critical_primary_text_active", "control-critical-primary-text-active", 0xffffffff),
+    ("control_critical_primary_text_default", "control-critical-primary-text-default", 0xffffffff),
+    ("control_critical_primary_text_hover", "control-critical-primary-text-hover", 0xffffffff),
+    ("control_critical_secondary_background_active", "control-critical-secondary-background-active", 0x97979f33),
+    ("control_critical_secondary_background_default", "control-critical-secondary-background-default", 0x97979f1f),
+    ("control_critical_secondary_background_hover", "control-critical-secondary-background-hover", 0x97979f29),
+    ("control_critical_secondary_border_active", "control-critical-secondary-border-active", 0x97979f0a),
+    ("control_critical_secondary_border_default", "control-critical-secondary-border-default", 0x97979f0a),
+    ("control_critical_secondary_border_hover", "control-critical-secondary-border-hover", 0x97979f0a),
+    ("control_critical_secondary_text_active", "control-critical-secondary-text-active", 0xf87e7aff),
+    ("control_critical_secondary_text_default", "control-critical-secondary-text-default", 0xf87e7aff),
+    ("control_critical_secondary_text_hover", "control-critical-secondary-text-hover", 0xf87e7aff),
+    ("control_icon_only_background_active", "control-icon-only-background-active", 0x97979f33),
+    ("control_icon_only_background_hover", "control-icon-only-background-hover", 0x97979f29),
+    ("control_icon_only_icon_active", "control-icon-only-icon-active", 0xfbfbfbff),
+    ("control_icon_only_icon_default", "control-icon-only-icon-default", 0xabacb2ff),
+    ("control_icon_only_icon_hover", "control-icon-only-icon-hover", 0xfbfbfbff),
+    ("control_primary_background_active", "control-primary-background-active", 0x3a48a3ff),
+    ("control_primary_background_default", "control-primary-background-default", 0x5865f2ff),
+    ("control_primary_background_hover", "control-primary-background-hover", 0x4452bbff),
+    ("control_primary_border_active", "control-primary-border-active", 0xffffff14),
+    ("control_primary_border_default", "control-primary-border-default", 0xffffff14),
+    ("control_primary_border_hover", "control-primary-border-hover", 0xffffff14),
+    ("control_primary_text_active", "control-primary-text-active", 0xffffffff),
+    ("control_primary_text_default", "control-primary-text-default", 0xffffffff),
+    ("control_primary_text_hover", "control-primary-text-hover", 0xffffffff),
+    ("control_secondary_background_active", "control-secondary-background-active", 0x97979f33),
+    ("control_secondary_background_default", "control-secondary-background-default", 0x97979f1f),
+    ("control_secondary_background_hover", "control-secondary-background-hover", 0x97979f29),
+    ("control_secondary_border_active", "control-secondary-border-active", 0x97979f0a),
+    ("control_secondary_border_default", "control-secondary-border-default", 0x97979f0a),
+    ("control_secondary_border_hover", "control-secondary-border-hover", 0x97979f0a),
+    ("control_secondary_text_active", "control-secondary-text-active", 0xfbfbfbff),
+    ("control_secondary_text_default", "control-secondary-text-default", 0xfbfbfbff),
+    ("control_secondary_text_hover", "control-secondary-text-hover", 0xfbfbfbff),
+    ("icon_default", "icon-default", 0xefeff1ff),
+    ("icon_feedback_critical", "icon-feedback-critical", 0xf87e7aff),
+    ("icon_feedback_info", "icon-feedback-info", 0x66a5f3ff),
+    ("icon_feedback_positive", "icon-feedback-positive", 0x5eb479ff),
+    ("icon_feedback_warning", "icon-feedback-warning", 0xea9800ff),
+    ("icon_muted", "icon-muted", 0x96979eff),
+    ("icon_status_dnd", "icon-status-dnd", 0xd83a42ff),
+    ("icon_status_idle", "icon-status-idle", 0xca9654ff),
+    ("icon_status_online", "icon-status-online", 0x43a25aff),
+    ("icon_strong", "icon-strong", 0xfbfbfbff),
+    ("icon_subtle", "icon-subtle", 0xabacb2ff),
+    ("input_background_default", "input-background-default", 0x0000001f),
+    ("input_background_error_default", "input-background-error-default", 0xd22d390a),
+    ("input_border_active", "input-border-active", 0x5865f2ff),
+    ("input_border_default", "input-border-default", 0x97979f33),
+    ("input_border_error_default", "input-border-error-default", 0xf87e7aff),
+    ("input_icon_default", "input-icon-default", 0xabacb2ff),
+    ("input_placeholder_text_default", "input-placeholder-text-default", 0x8f9097ff),
+    ("input_text_default", "input-text-default", 0xefeff1ff),
+    ("interactive_background_active", "interactive-background-active", 0x97979f29),
+    ("interactive_background_hover", "interactive-background-hover", 0x97979f1f),
+    ("interactive_background_selected", "interactive-background-selected", 0x97979f33),
+    ("interactive_text_active", "interactive-text-active", 0xfbfbfbff),
+    ("interactive_text_default", "interactive-text-default", 0xabacb2ff),
+    ("interactive_text_hover", "interactive-text-hover", 0xfbfbfbff),
+    ("progressbar_indicator_background", "progressbar-indicator-background", 0x5865f2ff),
+    ("progressbar_track_background", "progressbar-track-background", 0x97979f33),
+    ("radio_background_default", "radio-background-default", 0x00000014),
+    ("radio_background_selected_default", "radio-background-selected-default", 0x5865f2ff),
+    ("radio_background_selected_hover", "radio-background-selected-hover", 0x4452bbff),
+    ("radio_border_default", "radio-border-default", 0x97979fa3),
+    ("radio_border_hover", "radio-border-hover", 0x97979fcc),
+    ("radio_border_selected_default", "radio-border-selected-default", 0x97979f1f),
+    ("radio_thumb_background_active", "radio-thumb-background-active", 0xffffffff),
+    ("slider_indicator_background", "slider-indicator-background", 0x5865f2ff),
+    ("slider_track_background", "slider-track-background", 0x474851ff),
+    ("switch_background_active", "switch-background-active", 0x3a48a3ff),
+    ("switch_background_default", "switch-background-default", 0x0000001f),
+    ("switch_background_hover", "switch-background-hover", 0x0000001f),
+    ("switch_background_selected_default", "switch-background-selected-default", 0x5865f2ff),
+    ("switch_background_selected_hover", "switch-background-selected-hover", 0x4452bbff),
+    ("switch_border_default", "switch-border-default", 0x97979f33),
+    ("switch_border_hover", "switch-border-hover", 0x97979f66),
+    ("switch_border_selected_default", "switch-border-selected-default", 0x97979f1f),
+    ("switch_thumb_background_default", "switch-thumb-background-default", 0xffffffff),
+    ("switch_thumb_background_selected_default", "switch-thumb-background-selected-default", 0xffffffff),
+    ("switch_thumb_icon_active", "switch-thumb-icon-active", 0x5865f2ff),
+    ("switch_thumb_icon_default", "switch-thumb-icon-default", 0x2f3035ff),
+    ("text_brand", "text-brand", 0x798df9ff),
+    ("text_feedback_critical", "text-feedback-critical", 0xf87e7aff),
+    ("text_feedback_info", "text-feedback-info", 0x66a5f3ff),
+    ("text_feedback_positive", "text-feedback-positive", 0x5eb479ff),
+    ("text_feedback_warning", "text-feedback-warning", 0xea9800ff),
+    ("text_link", "text-link", 0x4d96eeff),
+    ("text_strong", "text-strong", 0xfbfbfbff),
+    ("text_subtle", "text-subtle", 0xabacb2ff),
 ];
 
 fn native_token_index(name: &str) -> Option<usize> {
-    NATIVE_TOKENS.binary_search_by(|(n, _)| (*n).cmp(name)).ok()
+    NATIVE_TOKENS.binary_search_by(|(n, _, _)| (*n).cmp(name)).ok()
 }
 
 /// A Discord token by its own name, written with underscores.
@@ -411,7 +418,7 @@ impl Default for ManaThemeTokens {
             green_toggle_hover: [0x00, 0x85, 0x45, 0xFF],
             badge_background: [0x58, 0x65, 0xF2, 0x30],
             white: [0xFF, 0xFF, 0xFF, 0xFF],
-            native: std::array::from_fn(|i| NATIVE_TOKENS[i].1.to_be_bytes()),
+            native: std::array::from_fn(|i| NATIVE_TOKENS[i].2.to_be_bytes()),
             reduced_motion: false,
             resolved_from_live_palette: false,
         }
@@ -550,6 +557,11 @@ impl ManaThemeTokens {
                 }
             }
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn native_color_at_for_tests(&self, idx: usize) -> [u8; 4] {
+        self.native[idx]
     }
 }
 
@@ -705,16 +717,34 @@ pub fn latest_mana_theme_ptr() -> *const c_void {
     LIVE_THEME_PTR.load(Ordering::Acquire) as *const c_void
 }
 
-pub fn current_live_tokens() -> ManaThemeTokens {
+pub fn current_live_tokens_arc() -> Arc<ManaThemeTokens> {
     match crate::seams::global_seam_coordinator() {
-        Some(seams) => seams.theme_tokens.read().clone(),
-        None => live_base_tokens(),
+        Some(seams) => Arc::clone(&seams.theme_tokens.read()),
+        None => live_base_tokens_arc(),
     }
+}
+
+pub fn current_live_tokens() -> ManaThemeTokens {
+    (*current_live_tokens_arc()).clone()
+}
+
+/// Discord's theme without user CSS, or the built-in Darker colours before one has been seen.
+pub fn live_base_tokens_arc() -> Arc<ManaThemeTokens> {
+    LIVE_BASE_TOKENS
+        .read()
+        .clone()
+        .unwrap_or_else(|| Arc::clone(&DEFAULT_THEME_TOKENS))
 }
 
 /// Discord's theme without user CSS, or the built-in Darker colours before one has been seen.
 pub fn live_base_tokens() -> ManaThemeTokens {
-    LIVE_BASE_TOKENS.read().clone().unwrap_or_default()
+    (*live_base_tokens_arc()).clone()
+}
+
+/// Advances the shared frame generation so the next UI caller in the new frame probes the live
+/// palette at most once.
+pub fn on_theme_frame_committed() {
+    CURRENT_FRAME_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub unsafe fn unwrap_palette_from_cx_theme(wrapped_ret: *const u8) -> *const c_void {
@@ -760,14 +790,23 @@ pub unsafe fn record_live_cx_theme(theme: *const u8) -> Option<*const c_void> {
     }
     LIVE_PALETTE_PTR.store(palette as *mut c_void, Ordering::Release);
     if LIVE_PALETTE_HASH.load(Ordering::Acquire) == 0 {
-        sync_live_tokens_if_changed();
+        sync_live_tokens_if_changed_inner(true);
     }
     Some(palette)
 }
 
 /// Re-reads Discord's palette if its colours changed. A theme switch can reuse the same memory,
-/// so the pointer alone does not tell.
+/// so the pointer alone does not tell. Coalesced to at most one check per committed frame.
 pub fn sync_live_tokens_if_changed() -> bool {
+    sync_live_tokens_if_changed_inner(false)
+}
+
+fn sync_live_tokens_if_changed_inner(force: bool) -> bool {
+    let frame_gen = CURRENT_FRAME_GEN.load(Ordering::Acquire);
+    let prev = SYNCED_FRAME_GEN.swap(frame_gen, Ordering::AcqRel);
+    if !force && prev == frame_gen {
+        return false;
+    }
     let palette = LIVE_PALETTE_PTR.load(Ordering::Acquire) as *const u8;
     let size = MANA_PALETTE_RESOLVED_SIZE.load(Ordering::Acquire);
     if MANA_PALETTE_GET_TOKEN_FN.load(Ordering::Acquire).is_null()
@@ -784,11 +823,14 @@ pub fn sync_live_tokens_if_changed() -> bool {
         return false;
     }
     let mut tokens = ManaThemeTokens::default();
-    if unsafe { sync_tokens_from_live_palette(palette as *const c_void, &mut tokens) } == 0 {
+    if unsafe {
+        sync_tokens_from_live_palette_with_region(palette as *const c_void, size, &mut tokens, true)
+    } == 0
+    {
         return false;
     }
     tokens.reduced_motion = reduced_motion;
-    *LIVE_BASE_TOKENS.write() = Some(tokens);
+    *LIVE_BASE_TOKENS.write() = Some(Arc::new(tokens));
     if let Some(seams) = crate::seams::global_seam_coordinator() {
         seams.rebuild_theme_tokens();
     }
@@ -800,6 +842,8 @@ fn is_readable_range(ptr: *const u8, len: usize) -> bool {
     if addr < MIN_VALID_USER_PTR || len == 0 {
         return false;
     }
+    #[cfg(any(test, feature = "test-support"))]
+    VIRTUAL_QUERY_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     let queried = unsafe {
         VirtualQuery(
@@ -817,6 +861,33 @@ fn is_readable_range(ptr: *const u8, len: usize) -> bool {
     );
     let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
     readable && region_end >= addr.saturating_add(len)
+}
+
+/// Queries a token from a palette whose `[palette_ptr, palette_ptr + palette_sz)` range has
+/// already been validated with `is_readable_range`. Strictly bounds-checks the returned slot
+/// pointer against `[palette_ptr, palette_ptr + palette_sz)` without issuing `VirtualQuery`.
+unsafe fn query_live_palette_token_rgba_unchecked_region(
+    get_token: FnManaPaletteGetToken,
+    palette_ptr: *const c_void,
+    palette_sz: usize,
+    token_name: &str,
+) -> Option<[u8; 4]> {
+    let slot_ptr = unsafe { get_token(palette_ptr, token_name.as_ptr(), token_name.len()) };
+    let slot_addr = slot_ptr as usize;
+    let base_addr = palette_ptr as usize;
+    if slot_addr < MIN_VALID_USER_PTR
+        || palette_sz < 4
+        || slot_addr < base_addr
+        || slot_addr - base_addr > palette_sz - 4
+    {
+        return None;
+    }
+    let packed = unsafe { std::ptr::read_unaligned(slot_ptr) };
+    let rgba = packed.to_be_bytes();
+    if rgba[3] == 0 {
+        return None;
+    }
+    Some(rgba)
 }
 
 pub unsafe fn query_live_palette_token_rgba(
@@ -856,15 +927,56 @@ pub unsafe fn sync_tokens_from_live_palette(
     palette_ptr: *const c_void,
     tokens: &mut ManaThemeTokens,
 ) -> usize {
-    if MANA_PALETTE_GET_TOKEN_FN.load(Ordering::Acquire).is_null() {
+    let palette_sz = MANA_PALETTE_RESOLVED_SIZE.load(Ordering::Acquire);
+    unsafe { sync_tokens_from_live_palette_with_region(palette_ptr, palette_sz, tokens, false) }
+}
+
+unsafe fn sync_tokens_from_live_palette_with_region(
+    palette_ptr: *const c_void,
+    palette_sz: usize,
+    tokens: &mut ManaThemeTokens,
+    initial_region_validated: bool,
+) -> usize {
+    let raw_fn = MANA_PALETTE_GET_TOKEN_FN.load(Ordering::Acquire);
+    if raw_fn.is_null() {
         return 0;
     }
+    let get_token: FnManaPaletteGetToken = unsafe { std::mem::transmute(raw_fn) };
+
     let mut active_palette = palette_ptr;
-    if unsafe { query_live_palette_token_rgba(active_palette, PALETTE_PROBE_TOKEN) }.is_none() {
-        let plus_10 = (palette_ptr as usize).saturating_add(0x10) as *const c_void;
-        if unsafe { query_live_palette_token_rgba(plus_10, PALETTE_PROBE_TOKEN) }.is_some() {
-            active_palette = plus_10;
+    let mut region_valid =
+        initial_region_validated || is_readable_range(active_palette as *const u8, palette_sz);
+    let probe_ok = region_valid
+        && unsafe {
+            query_live_palette_token_rgba_unchecked_region(
+                get_token,
+                active_palette,
+                palette_sz,
+                PALETTE_PROBE_TOKEN,
+            )
         }
+        .is_some();
+
+    if !probe_ok {
+        let plus_10 = (palette_ptr as usize).saturating_add(0x10) as *const c_void;
+        if is_readable_range(plus_10 as *const u8, palette_sz)
+            && unsafe {
+                query_live_palette_token_rgba_unchecked_region(
+                    get_token,
+                    plus_10,
+                    palette_sz,
+                    PALETTE_PROBE_TOKEN,
+                )
+            }
+            .is_some()
+        {
+            active_palette = plus_10;
+            region_valid = true;
+        }
+    }
+
+    if !region_valid {
+        return 0;
     }
 
     let queries: &[(&str, fn(&mut ManaThemeTokens, [u8; 4]))] = &[
@@ -907,14 +1019,27 @@ pub unsafe fn sync_tokens_from_live_palette(
 
     let mut matched = 0usize;
     for &(name, apply) in queries {
-        if let Some(rgba) = unsafe { query_live_palette_token_rgba(active_palette, name) } {
+        if let Some(rgba) = unsafe {
+            query_live_palette_token_rgba_unchecked_region(
+                get_token,
+                active_palette,
+                palette_sz,
+                name,
+            )
+        } {
             apply(tokens, rgba);
             matched += 1;
         }
     }
-    for (i, (name, _)) in NATIVE_TOKENS.iter().enumerate() {
-        let dashed = name.replace('_', "-");
-        if let Some(rgba) = unsafe { query_live_palette_token_rgba(active_palette, &dashed) } {
+    for (i, &(_, dashed, _)) in NATIVE_TOKENS.iter().enumerate() {
+        if let Some(rgba) = unsafe {
+            query_live_palette_token_rgba_unchecked_region(
+                get_token,
+                active_palette,
+                palette_sz,
+                dashed,
+            )
+        } {
             tokens.native[i] = rgba;
         }
     }
@@ -922,6 +1047,45 @@ pub unsafe fn sync_tokens_from_live_palette(
         tokens.resolved_from_live_palette = true;
     }
     matched
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn virtual_query_call_count() -> usize {
+    VIRTUAL_QUERY_CALL_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_virtual_query_call_count() {
+    VIRTUAL_QUERY_CALL_COUNT.store(0, Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_live_palette_ptr_for_tests(ptr: *const c_void) {
+    LIVE_PALETTE_PTR.store(ptr as *mut c_void, Ordering::Release);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_theme_sync_state_for_tests() {
+    MANA_PALETTE_GET_TOKEN_FN.store(std::ptr::null_mut(), Ordering::Release);
+    LIVE_PALETTE_PTR.store(std::ptr::null_mut(), Ordering::Release);
+    LIVE_THEME_PTR.store(std::ptr::null_mut(), Ordering::Release);
+    MANA_PALETTE_RESOLVED_SIZE.store(DEFAULT_MANA_PALETTE_SIZE, Ordering::Release);
+    LIVE_PALETTE_HASH.store(0, Ordering::Release);
+    CURRENT_FRAME_GEN.store(1, Ordering::Release);
+    SYNCED_FRAME_GEN.store(0, Ordering::Release);
+    *LIVE_BASE_TOKENS.write() = None;
+    *KNOWN_REDUCED_MOTION.lock() = None;
+    VIRTUAL_QUERY_CALL_COUNT.store(0, Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn native_tokens_for_tests() -> &'static [(&'static str, &'static str, u32)] {
+    NATIVE_TOKENS
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_readable_range_for_tests(ptr: *const u8, len: usize) -> bool {
+    is_readable_range(ptr, len)
 }
 
 pub fn live_interactive_text_default_rgb_from_palette() -> Option<[u8; 3]> {

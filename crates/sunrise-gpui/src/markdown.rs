@@ -1,7 +1,7 @@
 use sunrise_abi::{AlignValue, Edges};
 
 use crate::splicer::{PhoenixAnyElement, PhoenixHostOps};
-use crate::theme_tokens::{ColorToken, current_live_tokens, mana};
+use crate::theme_tokens::{ColorToken, current_live_tokens_arc, mana};
 use crate::ui_kit::{
     MONOSPACE_FONT, RetainedNode, code_block, col, divider, fill_col, materialize_retained_node,
     row, text, wrapped_text,
@@ -394,7 +394,7 @@ pub fn render_markdown_card(
     let patcher = crate::seams::global_seam_coordinator()
         .map(|s| s.style_patcher.read().clone())
         .unwrap_or_else(crate::seams::StyleRefinementPatcher::canonical);
-    let tokens = current_live_tokens();
+    let tokens = current_live_tokens_arc();
     materialize_retained_node(
         host,
         &patcher,

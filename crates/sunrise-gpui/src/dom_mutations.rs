@@ -351,7 +351,6 @@ pub struct GuiMutationEngine {
     version: AtomicU64,
     has_rules: AtomicBool,
     filter: NameFilter,
-    has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
     draws: Mutex<FxHashMap<String, Draws>>,
 }
@@ -378,7 +377,6 @@ impl GuiMutationEngine {
             version: AtomicU64::new(0),
             has_rules: AtomicBool::new(false),
             filter: NameFilter::default(),
-            has_colors: AtomicBool::new(false),
             drawing: Mutex::new(Drawing::default()),
             draws: Mutex::default(),
         }
@@ -503,13 +501,10 @@ impl GuiMutationEngine {
     }
 
     pub(crate) fn sync_colors(&self) {
-        if !self.has_colors.swap(true, Ordering::Relaxed) {
-            crate::theme_tokens::sync_live_tokens_if_changed();
-        }
+        crate::theme_tokens::sync_live_tokens_if_changed();
     }
 
     pub fn on_frame_end(&self) {
-        self.has_colors.store(false, Ordering::Relaxed);
         crate::node_tree::on_frame_end();
         crate::avatar_dots::on_frame_end();
         if let Some(mut drawing) = self.drawing.try_lock() {
