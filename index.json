@@ -33,6 +33,32 @@
       "min_sunrise_version": "0.3.0"
     },
     {
+      "id": "emoji-cloner",
+      "name": "EmojiCloner",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Right-click an emoji or sticker to add it to one of your servers.",
+      "readme_markdown": "# EmojiCloner\n\nRight-click an emoji or sticker to add it to one of your servers.\n\n## Features\n- **Clone Emoji** and **Clone Sticker** are in the right-click menus of messages and the emoji picker.\n- Shows the picture first and lets you change the name. Animated ones stay animated.\n- Lists only the servers where you may add emojis and stickers.\n- Tells you if a server has no free slots.\n\n> Discord's own animated stickers cannot be added to servers.\n\n```text\nRight-click an emoji -> Clone Emoji -> pick a server -> Add to Server\n```",
+      "category": "Utility",
+      "permissions": [
+        "ADD_EXPRESSIONS",
+        "UI_SLOTS"
+      ],
+      "subscribed_events": [],
+      "sha256": "d9e2941146c3fa153e2e5f1b126d00ffca986b3203a46cc5359e5f5ad882bbae",
+      "source_path": "plugins/builtin/emoji-cloner.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/emoji-cloner/d9e2941146c3fa15.js",
+      "assets": [],
+      "min_sunrise_version": "0.4.0"
+    },
+    {
       "id": "game-activity",
       "name": "GameActivityToggle",
       "version": "1.0.1",
