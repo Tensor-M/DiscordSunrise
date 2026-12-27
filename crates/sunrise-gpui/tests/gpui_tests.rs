@@ -8010,3 +8010,176 @@ fn build_overlay_fallback_batches_short_circuits_empty_templates_and_groups_by_s
 }
 
 
+#[test]
+fn visit_committed_bounds_matches_legacy_bounds_tree_snapshot_occlusion() {
+    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use std::ffi::c_void;
+    use sunrise_gpui::prepaint::{
+        clear_committed_hitboxes, install_div_prepaint_orig_ptr,
+        install_stateful_div_paint_orig_ptr, list_committed_close_hitboxes,
+        list_committed_hitboxes, list_committed_picker_elements, set_picker_active_fast,
+        visit_committed_bounds,
+    };
+
+    install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+    install_stateful_div_paint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+    clear_committed_hitboxes();
+    set_picker_active_fast(true);
+
+    let mut fake_app = [0u8; 64];
+    let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
+
+    // Close hitbox (also starts with "us-" -> modal)
+    MockPrepaintDiv::new("user-settings-close", [1000.0, 40.0, 32.0, 32.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("us-close", [940.0, 40.0, 28.0, 28.0]).prepaint(app_ptr);
+
+    // Hitboxes (settings/chatbar/modal)
+    MockPrepaintDiv::new("sunrise-chatbar-test-btn", [200.0, 620.0, 36.0, 36.0])
+        .stateful_paint(app_ptr);
+    MockPrepaintDiv::new("sunrise-modal-card", [320.0, 180.0, 260.0, 220.0])
+        .stateful_paint(app_ptr);
+
+    // Picker elements (normal, popover, dropdown, us- prefix, and zero-area)
+    MockPrepaintDiv::new("message-row-1001", [80.0, 120.0, 420.0, 44.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("reaction-popover-1", [520.0, 260.0, 140.0, 90.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("channel-dropdown-list", [680.0, 90.0, 180.0, 160.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("us-panel-content", [120.0, 420.0, 300.0, 150.0]).prepaint(app_ptr);
+    MockPrepaintDiv::new("zero-area-modal", [20.0, 20.0, 0.0, 50.0]).prepaint(app_ptr);
+
+    // Sanity check: all three stores are populated.
+    assert!(!list_committed_hitboxes().is_empty());
+    assert!(!list_committed_picker_elements().is_empty());
+    assert!(!list_committed_close_hitboxes().is_empty());
+
+    let mut legacy = BoundsTreeSnapshot::new();
+    let mut legacy_modals = Vec::new();
+    for entry in list_committed_picker_elements()
+        .into_iter()
+        .chain(list_committed_hitboxes())
+        .chain(list_committed_close_hitboxes())
+    {
+        if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
+            continue;
+        }
+        let is_modal = entry.element_id.contains("modal")
+            || entry.element_id.contains("popover")
+            || entry.element_id.contains("dropdown")
+            || entry.element_id.starts_with("us-");
+        legacy.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+        if is_modal {
+            legacy_modals.push(entry.rect);
+        }
+    }
+    if !legacy_modals.is_empty() {
+        legacy.set_modal_rects(legacy_modals);
+    }
+
+    let mut visited = BoundsTreeSnapshot::new();
+    let mut visited_modals = Vec::new();
+    visit_committed_bounds(|element_id, rect| {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let is_modal = element_id.contains("modal")
+            || element_id.contains("popover")
+            || element_id.contains("dropdown")
+            || element_id.starts_with("us-");
+        visited.insert_draw_rect(rect, if is_modal { 10 } else { 1 });
+        if is_modal {
+            visited_modals.push(rect);
+        }
+    });
+    if !visited_modals.is_empty() {
+        visited.set_modal_rects(visited_modals);
+    }
+
+    for draw_order in [0u64, 1, 5, 10, 100] {
+        for y in (0..720).step_by(32) {
+            for x in (0..1088).step_by(32) {
+                let query = ClipRectF::new(x as f32, y as f32, (x + 24) as f32, (y + 24) as f32);
+                assert_eq!(
+                    visited.is_occluded(query, draw_order),
+                    legacy.is_occluded(query, draw_order),
+                    "occlusion mismatch at ({x}, {y}) draw_order={draw_order}"
+                );
+            }
+        }
+    }
+
+    set_picker_active_fast(false);
+    clear_committed_hitboxes();
+}
+
+#[test]
+fn slot_registry_has_degraded_overlay_work_tracks_trees_and_templates() {
+    // 1. Empty registry has no degraded overlay work even when OVERLAY_DCOMP is present.
+    let reg = SlotRegistry::new(SunriseCaps::OVERLAY_DCOMP, Vec::new());
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 2. Native-capable slot with mounted tree and template is ActiveNative -> false.
+    reg.set_caps(
+        SunriseCaps::OVERLAY_DCOMP | SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
+    );
+    reg.commit_slot_batch(SlotCommitBatch {
+        plugin_id: "p-tree".to_owned(),
+        slot_id: SLOT_MESSAGE_ACCESSORY.to_owned(),
+        target_id: 1,
+        ops: vec![UiOp::ReplaceTree {
+            root: Some(1),
+            nodes: vec![UiNode {
+                id: 1,
+                widget_type: WidgetType::Badge("ok".to_owned()),
+                ..Default::default()
+            }],
+        }],
+        intrinsic_size: IntrinsicSize::default(),
+        scroll_policy: ScrollPolicy::default(),
+    })
+    .expect("commit tree");
+    reg.mount_template(TemplateDef {
+        plugin_id: "p-tpl".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        ..Default::default()
+    })
+    .expect("mount template");
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_ACCESSORY), SlotStatus::ActiveNative);
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_TIME), SlotStatus::ActiveNative);
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 3. Unavailable slots (no native cap, no OVERLAY_DCOMP) -> false.
+    reg.set_caps(SunriseCaps::empty());
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_ACCESSORY), SlotStatus::Unavailable);
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 4. Mounted tree targeting a DegradedOverlay slot -> true.
+    reg.unmount_plugin_slots("p-tpl").expect("unmount tpl");
+    reg.set_caps(SunriseCaps::OVERLAY_DCOMP);
+    assert_eq!(
+        reg.slot_status(SLOT_MESSAGE_ACCESSORY),
+        SlotStatus::DegradedOverlay
+    );
+    assert!(reg.has_degraded_overlay_work());
+
+    // Unmounting the tree drops degraded work back to false.
+    reg.unmount_plugin_slots("p-tree").expect("unmount tree");
+    assert!(!reg.has_degraded_overlay_work());
+
+    // 5. Template targeting a DegradedOverlay slot (via quarantined hook) -> true.
+    reg.set_caps(
+        SunriseCaps::OVERLAY_DCOMP | SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
+    );
+    reg.set_quarantined(vec!["message_slots".to_owned()]);
+    reg.mount_template(TemplateDef {
+        plugin_id: "p-tpl".to_owned(),
+        slot_id: SLOT_MESSAGE_TIME.to_owned(),
+        ..Default::default()
+    })
+    .expect("mount degraded template");
+    assert_eq!(reg.slot_status(SLOT_MESSAGE_TIME), SlotStatus::DegradedOverlay);
+    assert!(reg.has_degraded_overlay_work());
+
+    reg.unmount_plugin_slots("p-tpl").expect("unmount degraded tpl");
+    assert!(!reg.has_degraded_overlay_work());
+}
+
+

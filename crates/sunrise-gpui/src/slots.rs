@@ -618,6 +618,16 @@ impl SlotRegistry {
             .collect()
     }
 
+    pub fn has_degraded_overlay_work(&self) -> bool {
+        let status_snapshot = SlotStatusSnapshot::from_registry(self);
+        let is_degraded =
+            |slot_id: &str| status_snapshot.classify(slot_id) == SlotStatus::DegradedOverlay;
+        if self.arena.read().values().any(|tree| is_degraded(&tree.slot_id)) {
+            return true;
+        }
+        self.templates.read().keys().any(|slot_id| is_degraded(slot_id))
+    }
+
     pub fn build_overlay_fallback_batches(
         &self,
         scope_tree: &mut ScopeTree,
