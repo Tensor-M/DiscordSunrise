@@ -16,10 +16,14 @@ static LAST: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 pub(crate) fn install_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
-    if let Some(rva) = locators.rva(RVA_ZOOMED_SIZE).filter(|rva| *rva > 0) {
-        install(wrap(module_base + rva as usize));
+    if let Some(va) = locators
+        .rva(RVA_ZOOMED_SIZE)
+        .filter(|rva| *rva > 0)
+        .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
+    {
+        install(va);
     }
 }
 

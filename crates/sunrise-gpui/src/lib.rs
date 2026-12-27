@@ -211,7 +211,7 @@ impl GpuiSubsystem {
     pub fn install_host_motion_and_theme_hooks(
         &self,
         module_base: usize,
-        wrap: impl Fn(usize) -> usize + Copy,
+        wrap: impl Fn(usize) -> Option<usize> + Copy,
     ) {
         let locators = self.locators.read().clone();
         crate::theme_tokens::install_mana_palette_resolver_from_locators(
