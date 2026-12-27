@@ -120,7 +120,7 @@ describe("themes and dist bundle", () => {
     };
     expect(index.schema_version).toBe(1);
     const builtins = index.plugins.filter((p) => p.source_path.startsWith("plugins/builtin/"));
-    expect(builtins.length).toBe(10);
+    expect(builtins.length).toBe(11);
     expect(index.plugins.some((p) => p.id === "silent-typing")).toBe(true);
     expect(index.plugins.some((p) => p.id === "no-track")).toBe(false);
 

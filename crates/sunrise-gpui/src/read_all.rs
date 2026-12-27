@@ -244,6 +244,7 @@ mod tests {
 
     fn run_with(bindings: Bindings, targets: ReadTargets, mode: ReadMode) -> (Marked, Vec<Call>) {
         let account = Account {
+            record: 0,
             client: CLIENT,
             id: [42, 7],
         };

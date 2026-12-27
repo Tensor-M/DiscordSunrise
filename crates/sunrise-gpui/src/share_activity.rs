@@ -293,6 +293,7 @@ mod tests {
     const LOADED_OFF: usize = 16;
     const SESSION_OFF: usize = 24;
     const ACCOUNT: Account = Account {
+        record: 0,
         client: 0x5000,
         id: [42, 7],
     };

@@ -279,6 +279,12 @@ pub enum MotionCurve {
     Bezier(CubicBezier),
     Keyframes(&'static [(f32, f32)]),
     QuadOut,
+    /// Starts at rest, with a mass of 1.
+    Spring {
+        stiffness: f32,
+        damping: f32,
+        seconds: f32,
+    },
 }
 
 impl MotionCurve {
@@ -293,8 +299,26 @@ impl MotionCurve {
             Self::Bezier(b) => b.sample(t),
             Self::Keyframes(stops) => sample_piecewise_stops(stops, t),
             Self::QuadOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::Spring { stiffness, damping, seconds } => {
+                sample_spring(stiffness, damping, t * seconds)
+            }
         }
     }
+}
+
+fn sample_spring(stiffness: f32, damping: f32, secs: f32) -> f32 {
+    let half = damping / 2.0;
+    let inside = half * half - stiffness;
+    let left = if inside < 0.0 {
+        let speed = (-inside).sqrt();
+        let turn = speed * secs;
+        (-half * secs).exp() * (turn.cos() + half / speed * turn.sin())
+    } else {
+        let speed = inside.sqrt().max(1e-3);
+        let (slow, fast) = (half - speed, half + speed);
+        (fast * (-slow * secs).exp() - slow * (-fast * secs).exp()) / (fast - slow)
+    };
+    1.0 - left
 }
 
 fn sample_piecewise_stops(stops: &[(f32, f32)], t: f32) -> f32 {
@@ -332,6 +356,14 @@ impl PhoenixTimingSpec {
         }
     }
 }
+
+/// Discord's own dialogs.
+pub const DIALOG_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
+    enter_ms: 300.0,
+    exit_ms: 250.0,
+    enter_curve: MotionCurve::Spring { stiffness: 1000.0, damping: 48.0, seconds: 0.3 },
+    exit_curve: MotionCurve::Spring { stiffness: 1200.0, damping: 80.0, seconds: 0.25 },
+};
 
 /// Mana buttons, rows and icon buttons: colours ease in on hover or press and drop out fast.
 pub const HOVER_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
@@ -650,6 +682,11 @@ impl MotionTrackEngine {
     /// Follows `target`. An element that was just mounted starts on its target.
     pub fn drive(&mut self, key: &str, target: f32, timing: PhoenixTimingSpec) -> f32 {
         self.sample(key, target, target, timing)
+    }
+
+    /// Follows `target`, but an element that was just mounted starts at 0.
+    pub fn open(&mut self, key: &str, target: f32, timing: PhoenixTimingSpec) -> f32 {
+        self.sample(key, target, 0.0, timing)
     }
 
     /// Runs from 0 to 1 when the element is mounted.
@@ -1089,5 +1126,40 @@ fn apply_visual_patch(dst: &mut VisualStylePatch, src: &VisualStylePatch) {
     }
     if src.corner_radii.is_some() {
         dst.corner_radii = src.corner_radii;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialogs_move_on_discords_springs() {
+        for (curve, ms) in [
+            (DIALOG_TIMING.enter_curve, DIALOG_TIMING.enter_ms),
+            (DIALOG_TIMING.exit_curve, DIALOG_TIMING.exit_ms),
+        ] {
+            let MotionCurve::Spring { stiffness, damping, seconds } = curve else {
+                panic!("not a spring");
+            };
+            assert!((seconds * 1000.0 - ms).abs() < 0.01);
+            let mut spring = Spring1D::new(0.0, stiffness, damping, 1.0);
+            spring.set_target(1.0);
+            for step in 1..=20 {
+                spring.step(seconds / 20.0);
+                let shown = curve.sample(step as f32 / 20.0);
+                assert!((spring.value - shown).abs() < 0.02, "{} {shown}", spring.value);
+            }
+            assert!((curve.sample(1.0) - 1.0).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn what_was_just_opened_starts_hidden() {
+        let mut engine = MotionTrackEngine::new();
+        assert!(engine.open("dialog", 1.0, DIALOG_TIMING) < 0.01);
+        engine.step_dt(0.1);
+        let shown = engine.open("dialog", 1.0, DIALOG_TIMING);
+        assert!(shown > 0.5, "{shown}");
     }
 }

@@ -223,6 +223,22 @@ pub(crate) struct AppRefMut {
     borrow: *mut isize,
 }
 
+/// Discord's pop-out windows do not have this element.
+pub(crate) const MAIN_WINDOW_ELEMENT: &str = "rail";
+static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_main_window(window: *mut c_void) {
+    MAIN_WINDOW.store(window as usize, Ordering::Relaxed);
+}
+
+/// None while Discord is busy with an update.
+pub(crate) fn main_window() -> Option<usize> {
+    let windows = live_windows();
+    let seen = MAIN_WINDOW.load(Ordering::Relaxed);
+    let is_open = windows.contains(&seen);
+    if is_open { Some(seen) } else { windows.first().copied() }
+}
+
 /// Runs `update` with Discord's main window and its App the way GPUI does it: the App is
 /// borrowed, and what the update caused is handled once it is over. False while Discord is busy
 /// with an update of its own. True even if `update` panics, so that nobody runs it again.

@@ -16,6 +16,7 @@ use crate::ffi_guard::{
 };
 use crate::narrow::{fill_ruler, is_too_narrow, lay_flat, needed_width};
 use crate::node_tree::{HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes};
+use crate::redraw::{MAIN_WINDOW_ELEMENT, note_main_window};
 use crate::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
 use crate::splicer::{
@@ -35,6 +36,8 @@ pub const PHOENIX_DIV_LAYOUT_CORE_PROLOGUE: [u8; 16] = [
 pub const DRAWABLE_DIV_INNER_OFFSET: usize = 0x88;
 pub const INTERACTIVITY_ELEMENT_ID_OFFSET: usize = 0x3C8;
 const MIN_VALID_USER_PTR: usize = 0x10000;
+/// Discord's element around everything in a window.
+const WINDOW_ROOT: &str = "root";
 
 pub type FnDrawableDivRequestLayout =
     unsafe extern "C" fn(drawable_div: *mut u8, window: *mut c_void, app: *mut c_void);
@@ -812,7 +815,9 @@ pub(crate) fn mutation_engine() -> Option<&'static GuiMutationEngine> {
 }
 
 pub fn are_dom_mutations_active() -> bool {
-    DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed) || global_decorations().is_active()
+    DOM_MUTATIONS_ACTIVE.load(Ordering::Relaxed)
+        || global_decorations().is_active()
+        || crate::native_settings::is_window_dialog_shown()
 }
 
 pub fn dom_mutation_hits() -> u64 {
@@ -889,6 +894,25 @@ unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
 }
 
 unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *mut c_void) {
+    unsafe { draw_additions_on_div(div_ptr, name, window, app) };
+    if name == MAIN_WINDOW_ELEMENT {
+        note_main_window(window);
+    }
+    if name == WINDOW_ROOT && crate::native_settings::is_window_dialog_in(window) {
+        if let Some(materializer) = global_materializer() {
+            let div = unsafe { &mut *(div_ptr as *mut [u8; PHOENIX_DIV_SIZE]) };
+            let host = materializer.host().as_ref();
+            crate::native_settings::draw_window_dialog(host, div, window, app);
+        }
+    }
+}
+
+unsafe fn draw_additions_on_div(
+    div_ptr: *mut u8,
+    name: &str,
+    window: *mut c_void,
+    app: *mut c_void,
+) {
     let (Some(engine), Some(materializer), Some(seams)) = (
         mutation_engine(),
         global_materializer(),
@@ -988,6 +1012,8 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
         {
             let sunrise_page = crate::native_settings::is_sunrise_settings_page_active();
             let dom_active = are_dom_mutations_active();
+            let has_sunrise_boxes =
+                sunrise_page || crate::native_settings::is_window_dialog_shown();
             // Until its content is laid out.
             let mut in_sidebar = None;
             if (sunrise_page || dom_active) && (ctx as usize) >= MIN_VALID_USER_PTR {
@@ -1055,7 +1081,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
             let orig_raw = ORIG_DIV_LAYOUT_CORE.load(Ordering::Acquire);
             if !orig_raw.is_null() {
                 let orig: FnDivLayoutCore = unsafe { std::mem::transmute(orig_raw) };
-                let div_ptr = if sunrise_page && (ctx as usize) >= MIN_VALID_USER_PTR {
+                let div_ptr = if has_sunrise_boxes && (ctx as usize) >= MIN_VALID_USER_PTR {
                     unsafe { *(ctx as *const *const u8) }
                 } else {
                     std::ptr::null()

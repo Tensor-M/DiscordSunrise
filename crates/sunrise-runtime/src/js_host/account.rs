@@ -57,6 +57,14 @@ impl JsHost {
 
 fn check_click<'js>(ctx: &Ctx<'js>, state: &PluginHostState, name: &str) -> rquickjs::Result<()> {
     require(ctx, state, name)?;
+    take_click(ctx, state, name)
+}
+
+pub(super) fn take_click<'js>(
+    ctx: &Ctx<'js>,
+    state: &PluginHostState,
+    name: &str,
+) -> rquickjs::Result<()> {
     if !use_click(&state.plugin_id) {
         let message = format!("{name} only works once for each click, while the click is handled");
         return Err(throw_js(ctx, RuntimeError::PermissionDenied(message)));

@@ -1,4 +1,5 @@
 import { createAccount, type AccountClient } from "./api/account.ts";
+import { createExpressions, type ExpressionsClient } from "./api/expressions.ts";
 import { createDecorate, type DecorateClient, type Decorator } from "./api/decorate.ts";
 import { createDrawnHandlers, type Drawings, type DrawnHandlers } from "./api/drawn-handlers.ts";
 import { createLoaded, type LoadedClient } from "./api/loaded.ts";
@@ -369,6 +370,7 @@ export interface SunriseClient {
   log(level: LogLevel, message: string): void;
   fetch(url: string, options?: FetchOptions): Promise<FetchResponse>;
   account: AccountClient;
+  expressions: ExpressionsClient;
   gateway: GatewayClient;
   media: MediaClient;
   messages: OutgoingClient & LoadedClient;
@@ -1049,6 +1051,7 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     keybinds,
     chat,
     account: createAccount(() => resolveHost().account, (run) => bindOnce(resolveHost(), run)),
+    expressions: createExpressions(() => resolveHost().expressions, (run) => bindOnce(resolveHost(), run)),
     media: createMedia(() => resolveHost().media),
     messages: {
       ...createOutgoing(() => resolveHost().messages),

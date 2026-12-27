@@ -10,6 +10,7 @@ import spotifyControls from "./spotify-controls.ts";
 import quickReply from "./quick-reply.ts";
 import gameActivity from "./game-activity.ts";
 import volumeBooster from "./volume-booster.ts";
+import emojiCloner from "./emoji-cloner.ts";
 
 export const builtinPlugins: SunrisePlugin<any>[] = [
   silentTyping,
@@ -23,6 +24,7 @@ export const builtinPlugins: SunrisePlugin<any>[] = [
   quickReply,
   gameActivity,
   volumeBooster,
+  emojiCloner,
 ];
 
 export {
@@ -37,4 +39,5 @@ export {
   quickReply,
   gameActivity,
   volumeBooster,
+  emojiCloner,
 };

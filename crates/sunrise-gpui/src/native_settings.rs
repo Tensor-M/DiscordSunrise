@@ -2,19 +2,24 @@
 //! `page` builds what it looks like, `settings_shell` puts it into Discord's settings.
 
 use parking_lot::{Mutex, RwLock};
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
+use std::time::Duration;
 use sunrise_abi::{HandlerId, ModalSpec};
 
 use crate::animations::global_motion_engine;
+use crate::dom_mutations::read_div_children;
 use crate::interaction::{
     ControlValue, clear_retained_targets_for_surface, forget_pending_values,
     forget_settings_page_elements, set_focused_input_key,
     set_open_select_overlay, set_pending_value, shown_bool,
 };
 use crate::picker::copy_text_to_windows_clipboard;
-use crate::redraw::{RedrawSurface, redraw_surface};
+use crate::redraw::{RedrawSurface, main_window, redraw_surface};
+use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
+use crate::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps};
 
 mod page;
 
@@ -29,6 +34,8 @@ const TWO_COLUMNS_FROM_PX: f32 = 660.0;
 const THREE_COLUMNS_FROM_PX: f32 = 1220.0;
 const GRID_HYSTERESIS_PX: f32 = 24.0;
 const DEFAULT_GRID_COLUMNS: usize = 2;
+const MAX_WINDOW_RETRIES: u32 = 50;
+const WINDOW_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SunriseSettingsTab {
@@ -378,6 +385,9 @@ static PAGE_SNAPSHOT: OnceLock<RwLock<NativeSettingsPageSnapshot>> = OnceLock::n
 static ACTION_CALLBACK: Mutex<Option<ActionCallback>> = Mutex::new(None);
 static SETTINGS_UI_STATE: OnceLock<Mutex<SettingsUiState>> = OnceLock::new();
 static SETTINGS_TEXT_INPUT_FOCUSED: AtomicBool = AtomicBool::new(false);
+static IS_WINDOW_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+static DIALOG_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static DRAWN_WINDOW_DIALOG: Mutex<Option<usize>> = Mutex::new(None);
 static NATIVE_ACTION_CLICKS: AtomicU64 = AtomicU64::new(0);
 static GRID_COLUMNS: AtomicUsize = AtomicUsize::new(DEFAULT_GRID_COLUMNS);
 
@@ -676,6 +686,66 @@ pub(crate) fn is_dialog_open() -> bool {
     crate::settings_shell::is_sunrise_settings_page_active() && active_modal_id().is_some()
 }
 
+fn show_over_main_window(retries: u32) {
+    let Some(hwnd) = subclassed_hwnd() else {
+        IS_WINDOW_DIALOG_SHOWN.store(true, Ordering::Relaxed);
+        return;
+    };
+    post_ui_thread_task_after(hwnd, Duration::ZERO, move |hwnd| match main_window() {
+        Some(window) => {
+            DIALOG_WINDOW.store(window, Ordering::Relaxed);
+            IS_WINDOW_DIALOG_SHOWN.store(true, Ordering::Relaxed);
+            invalidate_phoenix_window();
+        }
+        None if retries > 0 => {
+            post_ui_thread_task_after(hwnd, WINDOW_RETRY_INTERVAL, move |_| {
+                show_over_main_window(retries - 1);
+            });
+        }
+        None => tracing::warn!("found no window to show a dialog in"),
+    });
+}
+
+pub(crate) fn is_window_dialog_in(window: *mut c_void) -> bool {
+    is_window_dialog_shown() && DIALOG_WINDOW.load(Ordering::Relaxed) == window as usize
+}
+
+/// Whether a dialog has to be drawn over the window. It stays true while the dialog fades out.
+pub(crate) fn is_window_dialog_shown() -> bool {
+    IS_WINDOW_DIALOG_SHOWN.load(Ordering::Relaxed)
+}
+
+/// Whether a dialog covers the window, outside of the settings page.
+pub(crate) fn is_window_dialog_open() -> bool {
+    is_window_dialog_shown()
+        && !crate::settings_shell::is_sunrise_settings_page_active()
+        && ui_state().lock().active_custom_modal.is_some()
+}
+
+/// Discord also draws without a new frame. The dialog must not be in its window twice.
+pub(crate) fn draw_window_dialog(
+    host: &dyn PhoenixHostOps,
+    root: &mut [u8; PHOENIX_DIV_SIZE],
+    window: *mut c_void,
+    app: *mut c_void,
+) {
+    let mut drawn = DRAWN_WINDOW_DIALOG.lock();
+    let last = read_div_children(host, root).last().map(|child| child.element_ptr);
+    if last.is_some() && last == *drawn {
+        return;
+    }
+    if page::render_window_dialog(host, root, window, app) {
+        *drawn = read_div_children(host, root).last().map(|child| child.element_ptr);
+        return;
+    }
+    *drawn = None;
+    IS_WINDOW_DIALOG_SHOWN.store(false, Ordering::Relaxed);
+    page::forget_window_dialog();
+    crate::smooth_scroll::forget_boxes();
+    crate::interaction::forget_settings_page_elements();
+    crate::prepaint::clear_settings_hitboxes();
+}
+
 pub fn active_modal_id() -> Option<String> {
     let st = ui_state().lock();
     if let Some(pid) = &st.active_plugin_modal_id {
@@ -700,6 +770,9 @@ pub fn open_custom_modal(spec: ModalSpec) {
     if !is_update {
         // Typing must not go on into a field that the dialog now covers.
         set_focused_input_key(None);
+    }
+    if !crate::settings_shell::is_sunrise_settings_page_active() {
+        show_over_main_window(MAX_WINDOW_RETRIES);
     }
     notify_custom_modal_closed(replaced);
     invalidate_phoenix_window();
@@ -755,6 +828,9 @@ pub fn close_active_modal() -> bool {
 }
 
 pub fn dismiss_active_settings_overlay_on_escape() -> bool {
+    if is_window_dialog_open() {
+        return close_active_modal();
+    }
     if !crate::settings_shell::is_sunrise_settings_page_active() {
         return false;
     }

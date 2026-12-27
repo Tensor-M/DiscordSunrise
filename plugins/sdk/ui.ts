@@ -773,6 +773,8 @@ export const ui = {
       },
       {
         id: props.icon ? undefined : props.id,
+        key: props.icon ? undefined : props.key,
+        tooltip: props.icon ? undefined : props.tooltip,
         onClick: props.onClick,
         style: props.icon ? undefined : props.style,
         classes: props.icon ? ["sunrise-btn", `sunrise-btn-${variant}`] : props.classes,
@@ -784,6 +786,8 @@ export const ui = {
       "Row",
       {
         id: props.id,
+        key: props.key,
+        tooltip: props.tooltip,
         classes: ["sunrise-btn-with-icon", `sunrise-btn-${variant}`, ...(props.classes ?? [])],
         className: props.className,
         style: { direction: "Row", gap: 6, ...props.style },

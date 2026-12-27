@@ -42,6 +42,8 @@ pub const CHATBAR_ANIM_TIMER_INTERVAL_MS: u32 = 16;
 const MK_LBUTTON_FLAG: usize = 0x0001;
 /// A key code that no key has.
 const UNASSIGNED_KEY: usize = 0xE8;
+/// Windows leaves this bit of a key message unused.
+const FOR_DISCORD_ONLY: isize = 1 << 25;
 
 pub type FnPeekMessageW =
     unsafe extern "system" fn(*mut MSG, HWND, u32, u32, PEEK_MESSAGE_REMOVE_TYPE) -> BOOL;
@@ -528,6 +530,20 @@ pub fn post_ui_thread_task(hwnd: HWND, task: impl FnOnce(HWND) + Send + 'static)
     let queue = UI_THREAD_TASKS.get_or_init(|| Mutex::new(VecDeque::new()));
     queue.lock().push_back(Box::new(task));
     unsafe { PostMessageW(hwnd, WM_SUNRISE_UI_TASK, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
+/// Closes what Discord has open. Sunrise leaves the key alone, as its own dialog could be open.
+pub fn press_escape_in_discord() -> bool {
+    subclassed_hwnd().is_some_and(|main| {
+        [(WM_KEYDOWN, 1), (WM_KEYUP, 0xC000_0001)].into_iter().all(|(msg, state)| {
+            let escape = WPARAM(usize::from(VK_ESCAPE.0));
+            unsafe { PostMessageW(main, msg, escape, LPARAM(state | FOR_DISCORD_ONLY)) }.is_ok()
+        })
+    })
+}
+
+fn is_for_discord_only(msg: u32, lparam: LPARAM) -> bool {
+    matches!(msg, WM_KEYDOWN | WM_KEYUP) && lparam.0 & FOR_DISCORD_ONLY != 0
 }
 
 pub fn post_ui_thread_task_after(
@@ -1045,7 +1061,7 @@ pub fn intercept_queued_message_with_mods(
     shift: bool,
     alt: bool,
 ) -> bool {
-    if msg.message == WM_NULL {
+    if msg.message == WM_NULL || is_for_discord_only(msg.message, msg.lParam) {
         return false;
     }
     if !matches!(
@@ -1160,6 +1176,13 @@ pub fn intercept_queued_message_with_mods(
             return true;
         }
     } else if !ctrl && !alt && (route_key_to_select(msg) || scrolls_behind_dialog(msg)) {
+        msg.message = WM_NULL;
+        return true;
+    } else if msg.wParam.0 as u32 != VK_ESCAPE.0 as u32
+        && matches!(msg.message, WM_KEYDOWN | WM_CHAR)
+        && crate::native_settings::is_window_dialog_open()
+    {
+        // It would go into the message box behind the dialog.
         msg.message = WM_NULL;
         return true;
     } else if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -1408,7 +1431,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 None
             };
 
-    if WNDPROC_PASSTHROUGH.load(Ordering::Acquire) {
+    if WNDPROC_PASSTHROUGH.load(Ordering::Acquire) || is_for_discord_only(msg, lparam) {
         return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
     }
 

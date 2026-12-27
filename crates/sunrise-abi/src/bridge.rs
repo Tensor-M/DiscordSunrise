@@ -5,7 +5,8 @@ use thiserror::Error;
 
 use crate::css::CompiledStylesheet;
 use crate::plugin_api::{
-    AccountActions, LoadedMessages, MediaControl, PresenceFeed, RowDecorator, VoiceVolume,
+    AccountActions, Expressions, LoadedMessages, MediaControl, PresenceFeed, RowDecorator,
+    VoiceVolume,
 };
 use crate::proto::{
     CommandDef, EndpointRuleSpec, KeybindDef, ReplyMove, RestRequest, RestResponse,
@@ -60,6 +61,7 @@ bitflags! {
         const MEDIA_CONTROL      = 1 << 16;
         const ACCOUNT_ACTIONS    = 1 << 17;
         const VOICE_VOLUME       = 1 << 18;
+        const ADD_EXPRESSIONS    = 1 << 19;
     }
 }
 
@@ -311,6 +313,7 @@ pub trait HostBridge:
     + ActionKeybindRegistry
     + MessageBox
     + AccountActions
+    + Expressions
     + RowDecorator
     + LoadedMessages
     + MediaControl
@@ -333,6 +336,7 @@ impl<T> HostBridge for T where
         + ActionKeybindRegistry
         + MessageBox
         + AccountActions
+        + Expressions
         + RowDecorator
         + LoadedMessages
         + MediaControl

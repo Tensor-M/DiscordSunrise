@@ -36,6 +36,7 @@ struct Bindings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Account {
+    pub record: usize,
     pub client: usize,
     pub id: [u64; 2],
 }
@@ -168,6 +169,7 @@ unsafe fn only_account(bindings: AccountBindings, app: *mut c_void) -> Option<Ac
         }
         let client = account + bindings.client_off;
         Some(Account {
+            record: account,
             client: read_at(client, 0),
             id: [
                 read_at(account, bindings.id_off),
@@ -205,18 +207,16 @@ mod tests {
         }
     }
 
-    fn find(count: u64, bindings: AccountBindings) -> Option<Account> {
+    fn find(count: u64, bindings: AccountBindings) -> Option<(usize, [u64; 2])> {
         let mut memory = [0, count, 0x5000, 42];
-        unsafe { only_account(bindings, memory.as_mut_ptr().cast()) }
+        let account = unsafe { only_account(bindings, memory.as_mut_ptr().cast()) }?;
+        assert_eq!(account.record, memory.as_ptr() as usize);
+        Some((account.client, account.id))
     }
 
     #[test]
     fn an_account_is_only_used_if_it_is_the_only_one() {
-        let account = Account {
-            client: 0x5000,
-            id: [42, 0x5001],
-        };
-        assert_eq!(find(1, bindings()), Some(account));
+        assert_eq!(find(1, bindings()), Some((0x5000, [42, 0x5001])));
         assert_eq!(find(0, bindings()), None);
         assert_eq!(find(2, bindings()), None);
         let nobody = AccountBindings {

@@ -334,6 +334,7 @@ pub fn set_chatbar_hovered_button(button_id: Option<&str>) -> bool {
 pub fn sync_chatbar_hover_from_hit_test(logical_x: f32, logical_y: f32) -> (bool, bool) {
     if !are_chatbar_buttons_active()
         || crate::native_settings::is_sunrise_settings_page_active()
+        || crate::native_settings::is_window_dialog_open()
     {
         return (set_chatbar_hovered_button(None), false);
     }

@@ -21,7 +21,7 @@ use super::{
     marketplace_install_progress, plugin_source_url, snapshot_store, ui_state, validate_discord_invite_url,
 };
 use crate::animations::{
-    LAYER_SLIDE_TIMING, MENU_TIMING, MotionCurve, MotionPass, PhoenixTimingSpec,
+    DIALOG_TIMING, LAYER_SLIDE_TIMING, MENU_TIMING, MotionPass, PhoenixTimingSpec,
     global_motion_engine,
 };
 use crate::dcomp::ClipRectF;
@@ -47,6 +47,9 @@ use crate::ui_kit::{
 };
 
 const MOTION_SURFACE: &str = "settings";
+const WINDOW_MOTION_SURFACE: &str = "window-dialog";
+/// Discord's title bar stays free, so that the window can still be moved and closed.
+const TITLE_BAR_PX: f32 = 32.0;
 const CONTENT_MAX_WIDTH: f32 = 696.0;
 const PAGE_SLIDE_PX: f32 = 8.0;
 const MENU_SLIDE_PX: f32 = 4.0;
@@ -63,13 +66,6 @@ const UNKNOWN_ANCHOR: ClipRectF = ClipRectF {
 };
 /// How far a select's list stays away from the edge of the window.
 const SELECT_MARGIN_PX: f32 = 12.0;
-
-const DIALOG_TIMING: PhoenixTimingSpec = PhoenixTimingSpec {
-    enter_ms: 200.0,
-    exit_ms: 120.0,
-    enter_curve: MotionCurve::EaseOut,
-    exit_curve: MotionCurve::EaseIn,
-};
 
 const ICON_SETTINGS: &str = "icons/Settings.svg";
 const ICON_SEARCH: &str = "icons/MagnifyingGlass.svg";
@@ -134,6 +130,60 @@ pub(super) fn render_native_page_into_div(
     true
 }
 
+/// Draws the dialog of a plugin over the whole window. False once it is closed and gone.
+pub(super) fn render_window_dialog(
+    host: &dyn PhoenixHostOps,
+    root: &mut [u8; PHOENIX_DIV_SIZE],
+    window: *mut c_void,
+    app: *mut c_void,
+) -> bool {
+    let _ = sync_live_tokens_if_changed();
+    let open = ui_state().lock().active_custom_modal.clone();
+    let open = open.filter(|_| !crate::settings_shell::is_sunrise_settings_page_active());
+    record_surface_view(RedrawSurface::SettingsPage, window);
+    crate::prepaint::await_render();
+    let pass = MotionPass::begin(WINDOW_MOTION_SURFACE, window);
+    let dialog = open.map(|spec| custom_dialog(&spec, window_stage()));
+    let dialog = WINDOW_DIALOG.present(dialog, pop_dialog);
+    if let Some(dialog) = &dialog {
+        let patcher = global_seam_coordinator()
+            .map(|s| s.style_patcher.read().clone())
+            .unwrap_or_else(StyleRefinementPatcher::canonical);
+        let tokens = current_live_tokens();
+        match materialize_retained_node(host, &patcher, &tokens, dialog, window, app) {
+            Ok(elem) => {
+                if push_child_into_phoenix_div(host, root, elem).is_err() {
+                    host.release_any_element(elem);
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "could not draw a dialog"),
+        }
+    }
+    pass.complete();
+    dialog.is_some()
+}
+
+pub(super) fn forget_window_dialog() {
+    *WINDOW_DIALOG.last_shown.lock() = None;
+    global_motion_engine().lock().forget_surface(WINDOW_MOTION_SURFACE);
+}
+
+fn window_stage() -> ModalStage {
+    let height = crate::wndproc::subclassed_hwnd()
+        .map(crate::live_overlay::query_hwnd_metrics)
+        .map(|(_, height, scale)| unzoomed(height as f32 / scale.max(0.5)))
+        .filter(|height| *height > 0.0)
+        .unwrap_or(ModalStage::default().height);
+    ModalStage {
+        top: TITLE_BAR_PX,
+        height: (height - TITLE_BAR_PX).max(200.0),
+        margins: Edges {
+            top: -TITLE_BAR_PX,
+            ..Default::default()
+        },
+    }
+}
+
 /// The whole page as it is right now, before any of it is turned into Phoenix elements.
 pub fn build_settings_page() -> RetainedNode {
     let snap = snapshot_store().read().clone();
@@ -151,7 +201,7 @@ pub fn build_settings_page() -> RetainedNode {
         .children(notices(&snap, &state))
         .child(slide_in(active_view(&snap, &state), &state));
 
-    let dialog = DIALOG.present(active_dialog(&snap, &state, stage), slide_dialog);
+    let dialog = DIALOG.present(active_dialog(&snap, &state, stage), pop_dialog);
     let list = open_select(&snap, &state).map(|select| below_field(select, stage));
     let menu = package_menu(&snap, &state, stage);
     let backdrop = (list.is_some() || menu.is_some())
@@ -203,6 +253,11 @@ static DIALOG: Overlay = Overlay {
     timing: DIALOG_TIMING,
     last_shown: Mutex::new(None),
 };
+static WINDOW_DIALOG: Overlay = Overlay {
+    motion_key: "overlay:window-dialog",
+    timing: DIALOG_TIMING,
+    last_shown: Mutex::new(None),
+};
 static SELECT_LIST: Overlay = Overlay {
     motion_key: "overlay:select",
     timing: select::LIST_TIMING,
@@ -223,7 +278,7 @@ impl Overlay {
         let target = if open.is_some() { 1.0 } else { 0.0 };
         let shown = global_motion_engine()
             .lock()
-            .drive(self.motion_key, target, self.timing);
+            .open(self.motion_key, target, self.timing);
         let mut last_shown = self.last_shown.lock();
         let node = match open {
             Some(node) => {
@@ -236,7 +291,7 @@ impl Overlay {
                 return None;
             }
         };
-        Some(if shown < 1.0 { place(node, shown) } else { node })
+        Some(if shown == 1.0 { node } else { place(node, shown) })
     }
 }
 
@@ -264,15 +319,12 @@ fn without_input(mut node: RetainedNode) -> RetainedNode {
     node
 }
 
-fn slide_dialog(mut scrim: RetainedNode, shown: f32) -> RetainedNode {
-    scrim.style = scrim.style.opacity(shown);
-    if let Some(window) = scrim
-        .children
-        .first_mut()
-        .and_then(|centred| centred.children.first_mut())
-    {
-        window.style = std::mem::take(&mut window.style).shift(0.0, (1.0 - shown) * PAGE_SLIDE_PX);
+fn pop_dialog(mut scrim: RetainedNode, shown: f32) -> RetainedNode {
+    let opacity = shown.clamp(0.0, 1.0);
+    if let Some(centred) = scrim.children.first_mut() {
+        centred.pop = Some(shown);
     }
+    scrim.style = scrim.style.opacity(opacity);
     scrim
 }
 
@@ -732,6 +784,7 @@ fn permission_text(scope: &str) -> String {
         "external:fetch" => "Connect to websites",
         "local:ipc" => "Change your activity",
         "message:box" => "Start replies",
+        "expressions:add" => "Add emojis and stickers to your servers",
         other => other,
     };
     text.to_owned()

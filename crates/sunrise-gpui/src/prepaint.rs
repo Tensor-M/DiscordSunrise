@@ -726,10 +726,11 @@ fn settings_hitbox_priority(id: &str) -> u8 {
 /// The topmost Sunrise element at a point. The settings page covers the chat, so while it is
 /// open nothing behind it can be hit.
 pub fn hit_test_native_clickable(logical_x: f32, logical_y: f32) -> Option<String> {
-    let settings_active = is_sunrise_settings_page_active();
-    if settings_active && crate::native_settings::is_outside_pane(logical_x, logical_y) {
+    let is_page_open = is_sunrise_settings_page_active();
+    if is_page_open && crate::native_settings::is_outside_pane(logical_x, logical_y) {
         return None;
     }
+    let settings_active = is_page_open || crate::native_settings::is_window_dialog_open();
     let guard = store().read();
     let mut best: Option<(u8, f32, &str)> = None;
     for (element_id, hitbox) in &guard.hitboxes {

@@ -453,7 +453,8 @@ pub(crate) fn forget_selects() {
 /// Only on Sunrise's page. A select that a plugin has put into the chat must not take away what
 /// is typed into the message box.
 pub(crate) fn takes_keyboard() -> bool {
-    crate::settings_shell::is_sunrise_settings_page_active()
+    (crate::settings_shell::is_sunrise_settings_page_active()
+        || crate::native_settings::is_window_dialog_open())
         && with_selects(|selects| selects.focus.as_ref().map(|focus| focus.id.clone()))
             .is_some_and(|id| {
                 crate::prepaint::has_hitbox(&id) && !crate::interaction::is_disabled(&id)

@@ -40,7 +40,7 @@ fn is_session_field(name: &str) -> bool {
 fn is_server_field(name: &str) -> bool {
     !matches!(
         name,
-        "emojis" | "stickers" | "experiments" | "guild_scheduled_events" | "activity_instances"
+        "emojis" | "experiments" | "guild_scheduled_events" | "activity_instances"
     )
 }
 
@@ -347,6 +347,7 @@ impl ShadowStore {
     }
 
     pub(super) fn handle_server(&self, id: Snowflake, server: &Value) {
+        self.take_sticker_names(server);
         if has_only_changes(server) {
             self.handle_server_changes(id, server);
         } else {
@@ -359,6 +360,7 @@ impl ShadowStore {
         let nothing = Value::Null;
         let changes = server.get("partial_updates").unwrap_or(&nothing);
         self.guilds.entry(id).or_insert_with(|| unknown_server(id));
+        self.take_sticker_names(changes);
         self.fill_from_cache(id);
         if let Some(mut record) = self.guilds.get_mut(&id) {
             update_server(&mut record, server);

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use memchr::memmem;
 use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
-use sunrise_abi::{LocatorTable, RVA_CACHED_CHANNEL, RVA_CACHED_SERVER};
+use sunrise_abi::{LocatorTable, RVA_CACHED_CHANNEL, RVA_CACHED_SERVER, RVA_CACHED_STICKERS};
 
 use crate::chat_commands::{decode, rdata_lea, single};
 use crate::pe::PeImage;
@@ -14,6 +14,8 @@ use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const SERVER_FIELDS: &[u8] = b"struct GuildRecord with ";
 const CHANNEL_FIELDS: &[u8] = b"struct WireChannel with ";
+const STICKER_FIELDS: &[u8] = b"struct Sticker with ";
+const MAX_CALLS_TO_STICKER: usize = 5;
 const CLOSURE_CALL_OFF: u32 = 32;
 const MAX_ROW_LEN: usize = 32 * 1024 * 1024;
 const SERVER_OK: i64 = -1;
@@ -22,6 +24,7 @@ const NOT_A_CHANNEL: i64 = 2;
 pub enum CachedRow<'a> {
     Server { id: &'a str, json: &'a str },
     Channel { json: &'a str },
+    Stickers { json: &'a str },
 }
 
 type RowCallback = Arc<dyn Fn(CachedRow<'_>) + Send + Sync>;
@@ -29,6 +32,7 @@ type RowCallback = Arc<dyn Fn(CachedRow<'_>) + Send + Sync>;
 static ON_ROW: RwLock<Option<RowCallback>> = RwLock::new(None);
 static ORIG_SERVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_CHANNEL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_STICKERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn set_cached_row_callback(callback: impl Fn(CachedRow<'_>) + Send + Sync + 'static) {
     *ON_ROW.write() = Some(Arc::new(callback));
@@ -39,13 +43,16 @@ pub(crate) fn add_cached_server_locators(
     xref_index: &TextXrefIndex,
     table: &mut LocatorTable,
 ) {
-    if let Some((server, channel)) = solve(pe, xref_index) {
+    if let Some((server, channel, rows)) = solve(pe, xref_index) {
+        if let Some(stickers) = solve_stickers(pe, xref_index, server, &rows) {
+            table.rvas.insert(RVA_CACHED_STICKERS.to_owned(), stickers.into());
+        }
         table.rvas.insert(RVA_CACHED_SERVER.to_owned(), server.into());
         table.rvas.insert(RVA_CACHED_CHANNEL.to_owned(), channel.into());
     }
 }
 
-fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32)> {
+fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32, FxHashSet<u32>)> {
     let [server, channel] = functions_with_strs(pe, xref_index, [SERVER_FIELDS, CHANNEL_FIELDS])?;
     let callers = find_direct_callers_batch(pe, xref_index, &[server, channel]);
     let only_caller = |rva: u32| single(callers.get(&rva)?.iter().copied());
@@ -71,7 +78,28 @@ fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32)> {
         callers.get(*reader).is_some_and(|callers| callers.iter().any(|rva| rows.contains(rva)))
     };
     let channel_from_json = single(readers.iter().filter(reads_rows))?;
-    Some((server_row, *channel_from_json))
+    Some((server_row, *channel_from_json, rows))
+}
+
+/// A server's own row holds stickers too, but fewer calls lead there from the row with only them.
+fn solve_stickers(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    server: u32,
+    rows: &FxHashSet<u32>,
+) -> Option<u32> {
+    let [sticker] = functions_with_strs(pe, xref_index, [STICKER_FIELDS])?;
+    let mut seen = FxHashSet::from_iter([sticker]);
+    let mut readers = vec![sticker];
+    for _ in 0..MAX_CALLS_TO_STICKER {
+        let callers = find_direct_callers_batch(pe, xref_index, &readers);
+        readers = callers.into_values().flatten().filter(|rva| seen.insert(*rva)).collect();
+        let mut found = readers.iter().copied().filter(|rva| rows.contains(rva)).peekable();
+        if found.peek().is_some() {
+            return single(found).filter(|rva| *rva != server);
+        }
+    }
+    None
 }
 
 fn functions_with_strs<const N: usize>(
@@ -137,6 +165,14 @@ pub fn cached_channel_hook_target() -> usize {
     sunrise_cached_channel_detour as *const () as usize
 }
 
+pub fn cached_stickers_hook_target() -> usize {
+    sunrise_cached_stickers_detour as *const () as usize
+}
+
+pub fn install_cached_stickers_orig(orig: usize) {
+    ORIG_STICKERS.store(orig as *mut c_void, Ordering::Release);
+}
+
 pub fn install_cached_server_orig(orig: usize) {
     ORIG_SERVER.store(orig as *mut c_void, Ordering::Release);
 }
@@ -178,6 +214,32 @@ pub unsafe extern "C" fn sunrise_cached_server_detour(
                 let row = unsafe { text(id, id_len).zip(text(json, json_len)) };
                 if let (true, Some((id, json))) = (is_ok, row) {
                     tell(CachedRow::Server { id, json });
+                }
+            }));
+            result
+        },
+        fallback => out
+    )
+}
+
+pub unsafe extern "C" fn sunrise_cached_stickers_detour(
+    out: *mut i64,
+    closure: *mut c_void,
+    id: *const u8,
+    id_len: usize,
+    json: *const u8,
+    json_len: usize,
+) -> *mut i64 {
+    sunrise_abi::ffi_guard!(
+        "sunrise_cached_stickers_detour",
+        {
+            let orig: FnServerRow =
+                unsafe { std::mem::transmute(ORIG_STICKERS.load(Ordering::Acquire)) };
+            let result = unsafe { orig(out, closure, id, id_len, json, json_len) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let is_ok = unsafe { out.read_unaligned() } == SERVER_OK;
+                if let (true, Some(json)) = (is_ok, unsafe { text(json, json_len) }) {
+                    tell(CachedRow::Stickers { json });
                 }
             }));
             result

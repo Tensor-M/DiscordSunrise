@@ -1,5 +1,6 @@
 import type { RawAccount } from "./api/account.ts";
 import type { RawDecorate } from "./api/decorate.ts";
+import type { RawExpressions } from "./api/expressions.ts";
 import type { RawPresences } from "./api/presences.ts";
 import type { RawTitleBar } from "./api/title-bar.ts";
 import type { RawLoaded } from "./api/loaded.ts";
@@ -741,6 +742,7 @@ export interface RawSunriseHost {
     moveReply(replyJson: string): void;
   };
   account: RawAccount;
+  expressions: RawExpressions;
   media: RawMedia;
   messages: RawOutgoing & RawLoaded;
   timers: RawTimers;

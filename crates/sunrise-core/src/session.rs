@@ -2804,6 +2804,7 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
             "MEDIA_CONTROL" => perms |= PluginPermission::MEDIA_CONTROL,
             "ACCOUNT_ACTIONS" => perms |= PluginPermission::ACCOUNT_ACTIONS,
             "VOICE_VOLUME" => perms |= PluginPermission::VOICE_VOLUME,
+            "ADD_EXPRESSIONS" => perms |= PluginPermission::ADD_EXPRESSIONS,
             _ => {}
         }
     }

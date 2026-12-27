@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 34;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 35;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -13,6 +13,7 @@ pub const RVA_GATEWAY_DISPATCH_SINGLE: &str = "gateway_dispatch_single";
 pub const RVA_GATEWAY_READY: &str = "gateway_ready";
 pub const RVA_GATEWAY_READY_SUPPLEMENTAL: &str = "gateway_ready_supplemental";
 pub const RVA_CACHED_SERVER: &str = "cached_server";
+pub const RVA_CACHED_STICKERS: &str = "cached_stickers";
 pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
@@ -183,6 +184,19 @@ pub const RVA_MARK_SERVERS_READ: &str = "mark_servers_read";
 pub const RVA_MENU_TRANSLATE_CLICK: &str = "menu_translate_click";
 pub const RVA_CAN_TRANSLATE: &str = "can_translate";
 pub const RVA_MARK_CHANNELS_READ: &str = "mark_channels_read";
+pub const RVA_MESSAGE_MENU_ITEMS: &str = "message_menu_items";
+pub const RVA_MENU_ITEM_NEW: &str = "menu_item_new";
+pub const RVA_MENU_ITEM_WITH_ID: &str = "menu_item_with_id";
+pub const RVA_MENU_ITEM_WITH_ICON: &str = "menu_item_with_icon";
+pub const RVA_CREATE_EMOJI: &str = "create_emoji";
+pub const RVA_CREATE_STICKER: &str = "create_sticker";
+pub const RVA_RUNTIME_ENTER: &str = "runtime_enter";
+pub const RVA_RUNTIME_LEAVE: &str = "runtime_leave";
+pub const RVA_MANA_SCALE_FADE: &str = "mana_scale_fade";
+pub const RVA_PICKER_MENU: &str = "picker_menu";
+pub const RVA_PICKER_ITEM_NEW: &str = "picker_item_new";
+pub const RVA_PICKER_EMOJI_CHOSEN: &str = "picker_emoji_chosen";
+pub const RVA_PICKER_STICKER_CHOSEN: &str = "picker_sticker_chosen";
 pub const RVA_NODE_RENDER: &str = "node_render";
 pub const RVA_NODE_RENDER_PLAIN: &str = "node_render_plain";
 pub const RVA_NODE_SET_NAME: &str = "node_set_name";
@@ -261,6 +275,8 @@ pub const OFF_ACCOUNT_SESSION: &str = "account_session";
 pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_MENU_TRANSLATE_MESSAGE: &str = "menu_translate_message";
 pub const OFF_MESSAGE_TEXT_LEN: &str = "message_text_len";
+pub const OFF_MENU_EXPRESSION: &str = "menu_expression";
+pub const OFF_HTTP_CLIENT: &str = "http_client";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
 pub const OFF_NODE_LABELS_NAME: &str = "node_labels_name";
@@ -293,6 +309,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_GATEWAY_READY,
     RVA_GATEWAY_READY_SUPPLEMENTAL,
     RVA_CACHED_SERVER,
+    RVA_CACHED_STICKERS,
     RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
@@ -442,6 +459,19 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MENU_TRANSLATE_CLICK,
     RVA_CAN_TRANSLATE,
     RVA_MARK_CHANNELS_READ,
+    RVA_MESSAGE_MENU_ITEMS,
+    RVA_MENU_ITEM_NEW,
+    RVA_MENU_ITEM_WITH_ID,
+    RVA_MENU_ITEM_WITH_ICON,
+    RVA_CREATE_EMOJI,
+    RVA_CREATE_STICKER,
+    RVA_RUNTIME_ENTER,
+    RVA_RUNTIME_LEAVE,
+    RVA_MANA_SCALE_FADE,
+    RVA_PICKER_MENU,
+    RVA_PICKER_ITEM_NEW,
+    RVA_PICKER_EMOJI_CHOSEN,
+    RVA_PICKER_STICKER_CHOSEN,
     RVA_NODE_RENDER,
     RVA_NODE_RENDER_PLAIN,
     RVA_NODE_SET_NAME,
@@ -538,6 +568,8 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MARK_CHANNELS_STATE,
     OFF_MENU_TRANSLATE_MESSAGE,
     OFF_MESSAGE_TEXT_LEN,
+    OFF_MENU_EXPRESSION,
+    OFF_HTTP_CLIENT,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,
     OFF_NODE_LABELS_NAME,

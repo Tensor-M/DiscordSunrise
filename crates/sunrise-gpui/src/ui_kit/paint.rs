@@ -1064,6 +1064,18 @@ struct Emitter<'a> {
 
 impl Emitter<'_> {
     fn emit(&self, node: &RetainedNode, depth: usize) -> Result<PhoenixAnyElement, GpuiError> {
+        let element = self.emit_still(node, depth)?;
+        let popped = node
+            .pop
+            .and_then(|shown| self.host.mana_scale_fade_into_any(element, shown));
+        Ok(popped.unwrap_or(element))
+    }
+
+    fn emit_still(
+        &self,
+        node: &RetainedNode,
+        depth: usize,
+    ) -> Result<PhoenixAnyElement, GpuiError> {
         if depth > MAX_DEPTH {
             return Err(GpuiError::Slot(format!(
                 "element tree is deeper than {MAX_DEPTH} levels"

@@ -449,6 +449,34 @@ pub type FnGpuiImageNew =
 pub type FnGpuiImageIntoAny =
     unsafe extern "C" fn(*mut PhoenixAnyElement, *mut u8) -> *mut PhoenixAnyElement;
 
+pub type FnManaScaleFade =
+    unsafe extern "C" fn(*mut PhoenixAnyElement, *const ManaScaleFade) -> *mut PhoenixAnyElement;
+
+/// How small Discord's dialogs start.
+const DIALOG_START_SCALE: f32 = 0.9;
+
+#[repr(C)]
+pub struct ManaScaleFade {
+    child: PhoenixAnyElement,
+    origin: [u64; 2],
+    from_opacity: f32,
+    to_opacity: f32,
+    /// No name.
+    name: [u64; 3],
+    id: [u8; 40],
+    progress: f32,
+    from_scale: f32,
+    _rest: [u32; 3],
+    is_reduced: u8,
+    takes_input: [u8; 2],
+    _last: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ManaScaleFade>() == 0x90);
+const _: () = assert!(std::mem::offset_of!(ManaScaleFade, id) == 0x50);
+const _: () = assert!(std::mem::offset_of!(ManaScaleFade, progress) == 0x78);
+const _: () = assert!(std::mem::offset_of!(ManaScaleFade, is_reduced) == 0x8C);
+
 #[repr(C)]
 pub struct PhoenixImageSource {
     kind: u64,
@@ -605,6 +633,7 @@ pub struct NativeComponentFns {
     pub gpui_svg_into_any: Option<FnGpuiSvgIntoAny>,
     pub gpui_image_new: Option<FnGpuiImageNew>,
     pub gpui_image_into_any: Option<FnGpuiImageIntoAny>,
+    pub mana_scale_fade: Option<FnManaScaleFade>,
 }
 
 thread_local! {
@@ -728,6 +757,15 @@ pub trait PhoenixHostOps: Send + Sync {
         radius_px: f32,
     ) -> Option<PhoenixAnyElement> {
         let _ = (path, size_px, radius_px);
+        None
+    }
+    /// None leaves `child` with the caller.
+    fn mana_scale_fade_into_any(
+        &self,
+        child: PhoenixAnyElement,
+        progress: f32,
+    ) -> Option<PhoenixAnyElement> {
+        let _ = (child, progress);
         None
     }
     /// Sets the shadows of a new div that has none yet.
@@ -998,6 +1036,11 @@ impl LivePhoenixHostOps {
                 .gpui_image_into_any
                 .and_then(|f| wrap(f as usize).ok())
                 .map(|va| std::mem::transmute::<usize, FnGpuiImageIntoAny>(va));
+            self.native_components.mana_scale_fade = self
+                .native_components
+                .mana_scale_fade
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaScaleFade>(va));
             self.tier_a.div_set_label = self
                 .tier_a
                 .div_set_label
@@ -1223,6 +1266,31 @@ impl PhoenixHostOps for LivePhoenixHostOps {
             }
             image_into_any(&mut out, image.0.as_mut_ptr());
         }
+        out.is_valid().then_some(out)
+    }
+
+    fn mana_scale_fade_into_any(
+        &self,
+        child: PhoenixAnyElement,
+        progress: f32,
+    ) -> Option<PhoenixAnyElement> {
+        let scale_fade = self.native_components.mana_scale_fade?;
+        let props = ManaScaleFade {
+            child,
+            origin: [0; 2],
+            from_opacity: 0.0,
+            to_opacity: 1.0,
+            name: [0xFF, 0, 0],
+            id: make_element_id_name_40("sunrise-pop"),
+            progress,
+            from_scale: DIALOG_START_SCALE,
+            _rest: [0; 3],
+            is_reduced: 0,
+            takes_input: [1; 2],
+            _last: 0,
+        };
+        let mut out = PhoenixAnyElement::empty();
+        unsafe { scale_fade(&mut out, &props) };
         out.is_valid().then_some(out)
     }
 

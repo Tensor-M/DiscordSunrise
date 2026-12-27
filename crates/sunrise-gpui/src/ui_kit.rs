@@ -447,6 +447,8 @@ pub struct RetainedNode {
     pub blocks_clicks: bool,
     pub blocks_scroll: bool,
     pub show_on_hover: Option<bool>,
+    /// How far it has popped up, from 0 to 1, the way Discord's own dialogs do.
+    pub pop: Option<f32>,
     pub handler_id: Option<HandlerId>,
     pub plugin_id: Option<String>,
     pub surface_id: Option<String>,
@@ -1426,24 +1428,25 @@ pub fn modal_shell(
         .child(header)
         .child(content)
         .child_opt(actions);
+    let mut centred = row()
+        .with_style(|s| {
+            let top = stage.top + stage.margins.top;
+            s.absolute(Some(top), Some(0.0), None, Some(0.0))
+                .h(stage.height)
+                .p(16.0)
+                .align(AlignValue::Center)
+                .justify(JustifyValue::Center)
+        })
+        .child(window);
+    // Also set while nothing moves, or what is inside forgets how far it was scrolled.
+    centred.pop = Some(1.0);
     stage
         .cover(col())
         .with_id("sunrise-modal-scrim")
         .with_layer(PaintLayer::OverlayScrim)
         .blocks_mouse()
         .with_style(|s| s.bg(ColorToken::Scrim.to_color_value()))
-        .child(
-            row()
-                .with_style(|s| {
-                    let top = stage.top + stage.margins.top;
-                    s.absolute(Some(top), Some(0.0), None, Some(0.0))
-                        .h(stage.height)
-                        .p(16.0)
-                        .align(AlignValue::Center)
-                        .justify(JustifyValue::Center)
-                })
-                .child(window),
-        )
+        .child(centred)
 }
 
 pub fn code_block(code: impl Into<String>) -> RetainedNode {

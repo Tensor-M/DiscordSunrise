@@ -24,7 +24,7 @@ use sunrise_abi::{
     RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
@@ -81,6 +81,12 @@ use sunrise_gpui::settings_nav::{
 use sunrise_gpui::chat_edits::{
     install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
     save_edit_hook_target, set_chat_edits_hooked,
+};
+use sunrise_gpui::expression_menu::{
+    install_message_menu_items_orig_ptr, install_picker_emoji_chosen_orig_ptr,
+    install_picker_menu_orig_ptr, install_picker_sticker_chosen_orig_ptr,
+    message_menu_items_hook_target, picker_emoji_chosen_hook_target, picker_menu_hook_target,
+    picker_sticker_chosen_hook_target,
 };
 use sunrise_gpui::menu_translate::{
     can_translate_hook_target, install_can_translate_orig_ptr,
@@ -488,6 +494,7 @@ pub struct ActiveHooksBundle {
     pub kept_message_detours: Vec<InlineDetour>,
     pub chat_reply_detours: Vec<InlineDetour>,
     pub menu_translate_detours: Vec<InlineDetour>,
+    pub expression_menu_detours: Vec<InlineDetour>,
     pub user_setting_detours: Vec<InlineDetour>,
     pub volume_detours: Vec<InlineDetour>,
     pub chat_edit_detours: Vec<InlineDetour>,
@@ -537,6 +544,7 @@ impl Default for ActiveHooksBundle {
             kept_message_detours: Vec::new(),
             chat_reply_detours: Vec::new(),
             menu_translate_detours: Vec::new(),
+            expression_menu_detours: Vec::new(),
             user_setting_detours: Vec::new(),
             volume_detours: Vec::new(),
             chat_edit_detours: Vec::new(),
@@ -1455,6 +1463,8 @@ impl ActiveHooksBundle {
 
         self.menu_translate_detours =
             install_menu_translate_hooks(module_base, locators, quarantined, boot_state);
+        self.expression_menu_detours =
+            install_expression_menu_hooks(module_base, locators, quarantined, boot_state);
 
         if caps.contains(SunriseCaps::LOADED_MESSAGES)
             && !is_hook_quarantined(quarantined, "message_from_json")
@@ -1725,6 +1735,12 @@ impl ActiveHooksBundle {
                 cached::cached_channel_hook_target(),
                 cached::install_cached_channel_orig,
             );
+            install(
+                sunrise_abi::RVA_CACHED_STICKERS,
+                114,
+                cached::cached_stickers_hook_target(),
+                cached::install_cached_stickers_orig,
+            );
         }
 
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)
@@ -1950,6 +1966,47 @@ fn install_menu_translate_hooks(
         install_tracked_detour(
             module_base,
             locators.rva(key)?,
+            target as usize,
+            id,
+            key,
+            boot_state,
+            |tramp| set_orig(tramp as *mut c_void),
+        )
+    };
+    hooks.into_iter().filter_map(install).collect()
+}
+
+fn install_expression_menu_hooks(
+    module_base: usize,
+    locators: &LocatorTable,
+    quarantined: &[String],
+    boot_state: Option<&Arc<BootStateHandle>>,
+) -> Vec<InlineDetour> {
+    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 4] = [
+        (
+            RVA_MESSAGE_MENU_ITEMS,
+            110,
+            message_menu_items_hook_target(),
+            install_message_menu_items_orig_ptr,
+        ),
+        (
+            RVA_PICKER_EMOJI_CHOSEN,
+            112,
+            picker_emoji_chosen_hook_target(),
+            install_picker_emoji_chosen_orig_ptr,
+        ),
+        (
+            RVA_PICKER_STICKER_CHOSEN,
+            113,
+            picker_sticker_chosen_hook_target(),
+            install_picker_sticker_chosen_orig_ptr,
+        ),
+        (RVA_PICKER_MENU, 111, picker_menu_hook_target(), install_picker_menu_orig_ptr),
+    ];
+    let install = |(key, id, target, set_orig): (&str, u32, *const c_void, fn(*mut c_void))| {
+        install_tracked_detour(
+            module_base,
+            locators.rva(key).filter(|_| !is_hook_quarantined(quarantined, key))?,
             target as usize,
             id,
             key,

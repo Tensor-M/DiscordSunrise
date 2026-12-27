@@ -1084,6 +1084,8 @@ pub fn resolve_binary_with_report(
     account_actions::add_account_locators(&pe, &xref_index, &mut table);
     read_all::add_read_all_locators(&pe, &xref_index, &mut table);
     add_menu_translate_locators(&pe, &xref_index, &mut table);
+    crate::expressions::add_expression_locators(&pe, &xref_index, &mut table);
+    crate::scale_fade::add_locators(&pe, &xref_index, &mut table);
     voice_volume::add_volume_locators(&pe, &xref_index, &mut table);
     crate::zoom::add_locators(&pe, &mut table);
     crate::sidebar::add_locators(&pe, &xref_index, &mut table);

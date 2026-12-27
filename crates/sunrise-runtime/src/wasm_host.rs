@@ -2351,6 +2351,7 @@ mod tests {
         fn move_reply(&self, _r: sunrise_abi::ReplyMove) -> Result<(), BridgeError> { Ok(()) }
     }
     impl sunrise_abi::AccountActions for RecordingBridge {}
+    impl sunrise_abi::Expressions for RecordingBridge {}
     impl sunrise_abi::RowDecorator for RecordingBridge {}
     impl sunrise_abi::LoadedMessages for RecordingBridge {}
     impl sunrise_abi::MediaControl for RecordingBridge {}

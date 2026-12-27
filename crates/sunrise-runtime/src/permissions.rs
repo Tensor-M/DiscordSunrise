@@ -168,6 +168,10 @@ impl PermissionBroker {
                     permissions |= PluginPermission::VOICE_VOLUME;
                     declared_scopes.insert("voice:volume".to_owned());
                 }
+                "expressions:add" => {
+                    permissions |= PluginPermission::ADD_EXPRESSIONS;
+                    declared_scopes.insert("expressions:add".to_owned());
+                }
                 other => {
                     return Err(RuntimeError::PermissionDenied(format!(
                         "{plugin_id}: unknown capability scope '{other}'"
@@ -437,6 +441,9 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::VOICE_VOLUME) {
             out.insert("voice:volume".to_owned());
+        }
+        if perms.contains(PluginPermission::ADD_EXPRESSIONS) {
+            out.insert("expressions:add".to_owned());
         }
     }
 }

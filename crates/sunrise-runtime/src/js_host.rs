@@ -1,5 +1,6 @@
 mod account;
 mod decorate;
+mod expressions;
 mod exact_json;
 mod fetch;
 mod loaded;
@@ -145,6 +146,7 @@ struct PendingHostMutations {
     gui_rules: Vec<GuiMutationRule>,
     removed_gui_rules: Vec<String>,
     decorators: decorate::Pending,
+    expression_menu_item: Option<sunrise_abi::ExpressionMenuItem>,
     presence_handlers: Vec<sunrise_abi::HandlerId>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
@@ -177,6 +179,7 @@ impl Default for PendingHostMutations {
             gui_rules: Vec::new(),
             removed_gui_rules: Vec::new(),
             decorators: decorate::Pending::default(),
+            expression_menu_item: None,
             presence_handlers: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
@@ -412,6 +415,9 @@ impl PluginHostState {
             self.bridge.upsert_gui_mutation(rule)?;
         }
         mutations.decorators.commit(&*self.bridge, &self.plugin_id)?;
+        if let Some(item) = mutations.expression_menu_item {
+            self.bridge.show_expression_menu_item(item)?;
+        }
         for handler_id in mutations.presence_handlers {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
         }
@@ -1737,6 +1743,7 @@ globalThis.__sunrise_start_plugin = function() {
         keybinds: __sunrise_host.keybinds,
         chat: __sunrise_host.chat,
         account: __sunrise_host.account,
+        expressions: __sunrise_host.expressions,
         media: __sunrise_host.media,
         messages: __sunrise_host.messages,
         timers: __sunrise_host.timers,
@@ -2106,6 +2113,7 @@ fn install_host_globals<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Res
     loaded::add_to(ctx, &messages, state.clone())?;
     for (name, part) in [
         ("account", account::build(ctx, state.clone())?),
+        ("expressions", expressions::build(ctx, state.clone())?),
         ("media", media::build(ctx, state.clone())?),
         ("messages", messages),
         ("timers", timers::build(ctx, state.clone())?),
@@ -3826,6 +3834,7 @@ mod dispatch_tests {
         fn move_reply(&self, _: ReplyMove) -> Result<(), BridgeError> { Ok(()) }
     }
 
+    impl sunrise_abi::Expressions for DummyBridge {}
     impl sunrise_abi::AccountActions for DummyBridge {
         fn run_account_action(&self, _: sunrise_abi::AccountAction) -> Result<(), BridgeError> { Ok(()) }
         fn shows_activity(&self) -> Option<bool> { None }

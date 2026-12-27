@@ -1,4 +1,5 @@
 import { createMockAccount } from "./mock-api/account.ts";
+import { createMockExpressions } from "./mock-api/expressions.ts";
 import { createMockDecorate } from "./mock-api/decorate.ts";
 import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
@@ -130,6 +131,7 @@ const ALL_PERMISSIONS = [
   "MEDIA_CONTROL",
   "ACCOUNT_ACTIONS",
   "VOICE_VOLUME",
+  "ADD_EXPRESSIONS",
 ];
 
 /** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
@@ -153,6 +155,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   keybinds: "KEYBINDS",
   chat: "MESSAGE_BOX",
   account: "ACCOUNT_ACTIONS",
+  expressions: "ADD_EXPRESSIONS",
   media: "MEDIA_CONTROL",
   messages: "STORE_READ",
   "messages.onSend": "MESSAGE_SEND",
@@ -180,6 +183,7 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
 export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMISSIONS) {
   let nextSubId = 1;
   const account = createMockAccount();
+  const expressions = createMockExpressions((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const loaded = createMockLoaded();
   const media = createMockMedia();
@@ -566,6 +570,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     account: account.raw,
+    expressions: expressions.raw,
     media: media.raw,
     messages: { ...outgoing.raw, ...loaded.raw },
     timers: timers.raw,
@@ -593,6 +598,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     state,
     raw,
     account,
+    expressions,
     decorate,
     loaded,
     media,

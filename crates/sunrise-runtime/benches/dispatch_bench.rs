@@ -113,6 +113,7 @@ impl sunrise_abi::MessageBox for BenchBridge {
     fn move_reply(&self, _: sunrise_abi::ReplyMove) -> Result<(), BridgeError> { Ok(()) }
 }
 
+impl sunrise_abi::Expressions for BenchBridge {}
 impl sunrise_abi::AccountActions for BenchBridge {
     fn run_account_action(&self, _: sunrise_abi::AccountAction) -> Result<(), BridgeError> { Ok(()) }
     fn shows_activity(&self) -> Option<bool> { None }

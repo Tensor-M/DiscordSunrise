@@ -47,6 +47,7 @@ impl ShadowStore {
         let mut record = login::unknown_server(id);
         login::update_server(&mut record, &row);
         record.roles = login::roles_of(&row, id);
+        self.take_sticker_names(&row);
         if server_field(&row, "name").is_some() {
             record.hydration = HydrationLevel::Full;
         }

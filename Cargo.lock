@@ -6035,7 +6035,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sunrise-abi"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "serde",
@@ -6046,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-app"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "clap",
@@ -6061,8 +6061,9 @@ dependencies = [
 
 [[package]]
 name = "sunrise-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
+ "base64",
  "bytes",
  "dashmap",
  "directories",
@@ -6071,6 +6072,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "md-5",
  "memmap2",
  "parking_lot",
  "regex",
@@ -6099,7 +6101,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-css"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "brotli",
  "crossbeam-channel",
@@ -6119,7 +6121,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-data"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "dashmap",
@@ -6130,6 +6132,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "memchr",
  "parking_lot",
  "rcgen",
  "redb",
@@ -6154,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-gpui"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "bitflags",
@@ -6183,7 +6186,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-hooks"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "blake3",
@@ -6208,7 +6211,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-launcher"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "clap",
@@ -6230,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "crossbeam-channel",

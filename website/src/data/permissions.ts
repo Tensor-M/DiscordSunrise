@@ -17,5 +17,6 @@ export const PERMISSION_MEANINGS: Record<string, string> = {
   MEDIA_CONTROL: "See what Spotify plays on your PC and control it",
   ACCOUNT_ACTIONS: "Change your activity sharing and mark messages as read when you click",
   VOICE_VOLUME: "Change how loud people and streams are for you",
+  ADD_EXPRESSIONS: "Add an emoji or sticker to one of your servers when you click",
   EXTERNAL_FETCH: "Contact a website other than Discord",
 };

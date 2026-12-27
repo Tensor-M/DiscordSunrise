@@ -79,6 +79,8 @@ struct TestBridge {
     media_commands: Mutex<Vec<MediaCommand>>,
     media_heard: Mutex<Vec<u32>>,
     read_requests: Mutex<Vec<sunrise_abi::MarkAllRead>>,
+    expression_menu: Mutex<Option<sunrise_abi::ExpressionMenuItem>>,
+    added_expressions: Mutex<Vec<sunrise_abi::AddExpression>>,
     volume_calls: Mutex<Vec<String>>,
     notices: Mutex<Vec<NoticeRequest>>,
     logs: Mutex<Vec<(String, String, String)>>,
@@ -123,6 +125,8 @@ impl Default for TestBridge {
             media_commands: Mutex::new(Vec::new()),
             media_heard: Mutex::new(Vec::new()),
             read_requests: Mutex::new(Vec::new()),
+            expression_menu: Mutex::new(None),
+            added_expressions: Mutex::new(Vec::new()),
             volume_calls: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
@@ -558,6 +562,33 @@ impl sunrise_abi::MessageBox for TestBridge {
     }
 }
 
+impl sunrise_abi::Expressions for TestBridge {
+    fn show_expression_menu_item(
+        &self,
+        item: sunrise_abi::ExpressionMenuItem,
+    ) -> Result<(), BridgeError> {
+        *self.expression_menu.lock() = Some(item);
+        Ok(())
+    }
+
+    fn hide_expression_menu_item(&self, plugin_id: &str) {
+        self.expression_menu.lock().take_if(|item| item.plugin_id == plugin_id);
+    }
+
+    fn expression_servers(&self) -> Vec<sunrise_abi::ExpressionServer> {
+        vec![sunrise_abi::ExpressionServer {
+            id: 1_300_000_000_000_000_001,
+            name: "Cats".to_owned(),
+            icon: None,
+        }]
+    }
+
+    fn add_expression(&self, request: sunrise_abi::AddExpression) -> Result<(), BridgeError> {
+        self.added_expressions.lock().push(request);
+        Ok(())
+    }
+}
+
 impl sunrise_abi::AccountActions for TestBridge {
     fn run_account_action(&self, action: sunrise_abi::AccountAction) -> Result<(), BridgeError> {
         self.account_actions.lock().push(action);
@@ -866,6 +897,72 @@ fn load_account_source(scopes: &[&str], source: &str) -> (SunriseRuntime, Arc<Te
         .load_js_plugin_with_broker(manifest, broker, source, "account.js")
         .expect("load account plugin");
     (runtime, bridge)
+}
+
+const EXPRESSIONS_PLUGIN: &str = r#"
+export default {
+    start(ctx) {
+        const { expressions } = ctx.host;
+        expressions.showMenuItem("Clone Emoji", "Clone Sticker", 3);
+        const [server] = JSON.parse(expressions.servers());
+        const emoji = JSON.stringify({ kind: "emoji", id: "1300000000000000300", animated: true });
+        const add = (key) => {
+            try {
+                expressions.add(server.id, emoji, "wave", 9);
+                ctx.storage.set(key, "done");
+            } catch (error) {
+                ctx.storage.set(key, String(error));
+            }
+        };
+        add("start");
+        ctx.slots.onEvent(1, () => { add("first"); add("second"); });
+        ctx.slots.onEvent(2, () => expressions.hideMenuItem());
+    }
+};
+"#;
+
+#[test]
+fn an_emoji_is_only_added_after_a_click() {
+    let scopes = ["expressions:add", "storage:kv", "ui:slots"];
+    let (runtime, bridge) = load_account_source(&scopes, EXPRESSIONS_PLUGIN);
+    let result = |key: &str| {
+        let saved = bridge.kv.lock().get(&("account-js".to_owned(), key.to_owned())).cloned();
+        saved.unwrap_or_default()
+    };
+    let item = bridge.expression_menu.lock().clone().expect("the item is in the menu");
+    assert_eq!((item.emoji_label.as_str(), item.handler_id), ("Clone Emoji", 3));
+    assert!(result("start").contains("once for each click"), "{}", result("start"));
+
+    let host = runtime.js_host();
+    host.dispatch_ui_event("account-js", 1, &UiEvent::Click).expect("click");
+    assert!(result("first").contains("done"));
+    assert!(result("second").contains("once for each click"));
+    let expression = sunrise_abi::Expression {
+        kind: sunrise_abi::ExpressionKind::Emoji,
+        id: 1_300_000_000_000_000_300,
+        is_animated: true,
+    };
+    let added = sunrise_abi::AddExpression {
+        plugin_id: "account-js".to_owned(),
+        handler_id: 9,
+        server: 1_300_000_000_000_000_001,
+        expression,
+        name: "wave".to_owned(),
+    };
+    assert_eq!(std::mem::take(&mut *bridge.added_expressions.lock()), [added]);
+
+    host.dispatch_ui_event("account-js", 2, &UiEvent::Click).expect("click");
+    assert!(bridge.expression_menu.lock().is_none());
+
+    let (_, bridge) = load_account_source(
+        &["account:actions", "storage:kv", "ui:slots"],
+        r#"export default { start(ctx) {
+            try { ctx.host.expressions.servers(); }
+            catch (error) { ctx.storage.set("start", String(error)); }
+        } };"#,
+    );
+    let refused = bridge.kv.lock().values().next().cloned().unwrap_or_default();
+    assert!(refused.contains("ADD_EXPRESSIONS"), "{refused}");
 }
 
 #[test]

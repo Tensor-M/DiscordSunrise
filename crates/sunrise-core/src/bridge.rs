@@ -1,5 +1,6 @@
 mod account;
 mod decorate;
+mod expressions;
 mod loaded;
 mod removed;
 mod media;
@@ -41,6 +42,7 @@ use sunrise_gpui::dom_mutations::{
 use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
+use sunrise_gpui::expression_menu::hide_expression_menu_item;
 use sunrise_gpui::menu_translate::hide_menu_translate;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
@@ -206,6 +208,7 @@ pub struct SunriseHostBridge {
     loaded: loaded::LoadedMessageQueue,
     told_deletes: removed::ToldDeletes,
     presence_watchers: presences::PresenceWatchers,
+    expressions: expressions::ExpressionFiles,
     meta_json: DashMap<(String, Snowflake), BTreeMap<String, String>>,
     fast_meta: Arc<FastMetaStore>,
     runtime_meta: RwLock<Option<Arc<FastMetaStore>>>,
@@ -263,6 +266,7 @@ impl SunriseHostBridge {
             loaded: loaded::LoadedMessageQueue::default(),
             told_deletes: removed::ToldDeletes::default(),
             presence_watchers: presences::PresenceWatchers::default(),
+            expressions: expressions::ExpressionFiles::default(),
             meta_json: DashMap::new(),
             fast_meta,
             runtime_meta: RwLock::new(None),
@@ -486,6 +490,7 @@ impl SunriseHostBridge {
         let result = match row {
             CachedRow::Server { id, json } => self.shadow_store.ingest_cached_server(id, json),
             CachedRow::Channel { json } => self.shadow_store.ingest_cached_channel(json),
+            CachedRow::Stickers { json } => self.shadow_store.ingest_cached_stickers(json),
         };
         if let Err(err) = result {
             tracing::debug!(error = %err, "the store cannot read a row of Discord's cache");
@@ -1030,6 +1035,7 @@ impl SlotCommitSink for SunriseHostBridge {
     fn clear_plugin_gui_mutations(&self, plugin_id: &str) -> Result<(), BridgeError> {
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
+        hide_expression_menu_item(plugin_id);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();

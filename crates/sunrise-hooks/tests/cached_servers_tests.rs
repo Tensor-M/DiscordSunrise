@@ -41,6 +41,7 @@ fn rows_are_seen_after_discord_read_them_and_only_if_they_were_fine() {
         let text = match row {
             CachedRow::Server { id, json } => format!("server {id} {json}"),
             CachedRow::Channel { json } => format!("channel {json}"),
+            CachedRow::Stickers { json } => format!("stickers {json}"),
         };
         SEEN.lock().push(text);
         panic!("a mistake in Sunrise");

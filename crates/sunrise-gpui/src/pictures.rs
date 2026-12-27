@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 const PATH_PREFIX: &str = "sunrise/pictures/";
 const SIDE: u32 = 96;
-const MAX_KEPT: usize = 32;
+const MAX_KEPT: usize = 256;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_SIDE: u32 = 8192;
 
@@ -20,15 +20,54 @@ struct Picture {
 static PICTURES: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
 
 pub fn add_picture(file: &[u8]) -> Option<String> {
+    add_small(file, "", cut_out_cover)
+}
+
+fn add_small(
+    file: &[u8],
+    kind: &str,
+    cut: impl FnOnce(DynamicImage) -> DynamicImage,
+) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     hasher.write(file);
-    let path = format!("{PATH_PREFIX}{:016x}.png", hasher.finish());
+    let path = format!("{PATH_PREFIX}{:016x}{kind}.png", hasher.finish());
     if picture(&path).is_none() {
-        let bytes = small_square_png(file)?;
+        let bytes = small_square_png(file, cut)?;
         let mut pictures = PICTURES.lock();
         pictures.push_front(Picture {
             path: path.clone(),
             bytes: bytes.into(),
+        });
+        pictures.truncate(MAX_KEPT);
+    }
+    Some(path)
+}
+
+/// Small and square like a cover, but nothing is cut off.
+pub fn add_icon(file: &[u8]) -> Option<String> {
+    add_small(file, "-icon", |icon| icon)
+}
+
+/// Keeps the file as it is, so that animated ones move.
+pub fn add_moving_picture(file: &[u8]) -> Option<String> {
+    if file.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let format = image::guess_format(file).ok()?;
+    let end = format.extensions_str().first()?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(file);
+    let path = format!("{PATH_PREFIX}{:016x}-whole.{end}", hasher.finish());
+    if picture(&path).is_none() {
+        let reader = ImageReader::with_format(Cursor::new(file), format);
+        let (width, height) = reader.into_dimensions().ok()?;
+        if width == 0 || height == 0 || width.max(height) > MAX_SOURCE_SIDE {
+            return None;
+        }
+        let mut pictures = PICTURES.lock();
+        pictures.push_front(Picture {
+            path: path.clone(),
+            bytes: file.into(),
         });
         pictures.truncate(MAX_KEPT);
     }
@@ -51,7 +90,10 @@ pub(crate) fn picture(path: &str) -> Option<Arc<[u8]>> {
     Some(bytes)
 }
 
-fn small_square_png(file: &[u8]) -> Option<Vec<u8>> {
+fn small_square_png(
+    file: &[u8],
+    cut: impl FnOnce(DynamicImage) -> DynamicImage,
+) -> Option<Vec<u8>> {
     if file.len() > MAX_FILE_BYTES {
         return None;
     }
@@ -62,7 +104,7 @@ fn small_square_png(file: &[u8]) -> Option<Vec<u8>> {
     limits.max_image_width = Some(MAX_SOURCE_SIDE);
     limits.max_image_height = Some(MAX_SOURCE_SIDE);
     reader.limits(limits);
-    let picture = cut_out_cover(reader.decode().ok()?);
+    let picture = cut(reader.decode().ok()?);
     let (width, height) = picture.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -138,6 +180,16 @@ mod tests {
     }
 
     #[test]
+    fn moving_pictures_stay_whole() {
+        let _list = LIST.lock();
+        let wide = file(RgbaImage::from_pixel(20, 10, Rgba([1, 2, 3, 0])));
+        let path = add_moving_picture(&wide).unwrap();
+        assert!(path.ends_with(".png"));
+        assert_eq!(picture(&path).as_deref(), Some(&wide[..]));
+        assert_eq!(add_moving_picture(b"no picture"), None);
+    }
+
+    #[test]
     fn the_logo_below_a_cover_is_cut_off() {
         let _list = LIST.lock();
         let (cover, logo) = (Rgba([0, 90, 200, 255]), Rgba([255, 255, 255, 255]));
@@ -146,8 +198,11 @@ mod tests {
             (110..190, 250..280) => logo,
             _ => Rgba([0, 0, 0, 0]),
         });
-        let small = shown(&add_picture(&file(sheet)).unwrap());
+        let small = shown(&add_picture(&file(sheet.clone())).unwrap());
         assert!(small.pixels().all(|pixel| *pixel == cover));
+
+        let icon = shown(&add_icon(&file(sheet)).unwrap());
+        assert_eq!(icon.get_pixel(1, 1).0[3], 0, "icons stay whole");
 
         let round = RgbaImage::from_fn(300, 300, |x, y| {
             let (dx, dy) = (i64::from(x) - 150, i64::from(y) - 150);
@@ -160,15 +215,16 @@ mod tests {
     #[test]
     fn only_the_last_pictures_are_kept() {
         let _list = LIST.lock();
-        let one = |shade: u8| {
-            add_picture(&file(RgbaImage::from_pixel(10, 10, Rgba([shade, 1, 2, 255])))).unwrap()
+        let one = |shade: usize| {
+            let color = Rgba([shade as u8, (shade >> 8) as u8, 2, 255]);
+            add_picture(&file(RgbaImage::from_pixel(10, 10, color))).unwrap()
         };
-        let first = one(100);
-        for shade in 0..MAX_KEPT as u8 {
+        let first = one(MAX_KEPT);
+        for shade in 0..MAX_KEPT {
             one(shade);
         }
         assert!(picture(&first).is_none());
-        assert_eq!(one(100), first, "it can come back");
+        assert_eq!(one(MAX_KEPT), first, "it can come back");
         assert!(PICTURES.lock().len() <= MAX_KEPT);
     }
 }
