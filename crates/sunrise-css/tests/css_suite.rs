@@ -1538,3 +1538,79 @@ fn themes_can_use_a_wallpaper_from_a_local_drive() {
     }
 }
 
+#[test]
+fn merge_stylesheets_2000_tokens_and_symbols_benchmark() {
+    let layers = [
+        ("theme-base", LayerOrder::Theme),
+        ("plugin-a", LayerOrder::Plugin),
+        ("plugin-b", LayerOrder::Plugin),
+        ("user-overrides", LayerOrder::User),
+    ];
+
+    let tokens_per_sheet = 600usize;
+    let symbols_per_sheet = 600usize;
+    let mut sheets = Vec::with_capacity(layers.len());
+
+    for (sheet_idx, (id, layer)) in layers.iter().enumerate() {
+        let mut css = String::with_capacity(64 * 1024);
+        css.push_str(":root {\n");
+        for t in 0..tokens_per_sheet {
+            let global_t = sheet_idx * tokens_per_sheet + t;
+            css.push_str(&format!(
+                "  --token-{global_t}: #{:02x}{:02x}{:02x};\n",
+                (global_t * 3) % 256,
+                (global_t * 7) % 256,
+                (global_t * 11) % 256
+            ));
+        }
+        // Include alias overrides across layers
+        match sheet_idx {
+            0 => css.push_str("  --background-primary: #101010;\n"),
+            1 => css.push_str("  --bg-primary: #202020;\n"),
+            2 => css.push_str("  --text-normal: #eeeeee;\n"),
+            _ => css.push_str("  --text-primary: #ffffff;\n"),
+        }
+        css.push_str("}\n");
+
+        for s in 0..symbols_per_sheet {
+            let global_s = sheet_idx * symbols_per_sheet + s;
+            css.push_str(&format!(
+                "#node-{global_s}.cls-{global_s} {{ padding: {}px; }}\n",
+                (s % 16) + 1
+            ));
+        }
+
+        let compiled = compile_stylesheet_with_options(
+            &css,
+            &CompileOptions {
+                id,
+                default_layer: *layer,
+                load_fonts: false,
+                ..CompileOptions::default()
+            },
+        );
+        sheets.push(compiled);
+    }
+
+    let start = Instant::now();
+    let merged = merge_stylesheets(black_box(&sheets), "bench-merged");
+    let elapsed = start.elapsed();
+
+    println!(
+        "merge_stylesheets_2000_tokens_and_symbols_benchmark: tokens={}, symbols={}, rules={}, elapsed={:?}",
+        merged.tokens.len(),
+        merged.interner.symbols.len(),
+        merged.rules.len(),
+        elapsed
+    );
+
+    assert_eq!(merged.tokens.len(), layers.len() * tokens_per_sheet + 2);
+    assert_eq!(merged.tokens.get("--bg-primary").map(String::as_str), Some("#202020"));
+    assert!(!merged.tokens.contains_key("--background-primary"));
+    assert_eq!(merged.tokens.get("--text-primary").map(String::as_str), Some("#ffffff"));
+    assert!(!merged.tokens.contains_key("--text-normal"));
+    assert_eq!(merged.interner.symbols.len(), layers.len() * symbols_per_sheet * 2);
+    assert_eq!(merged.rules.len(), layers.len() * symbols_per_sheet);
+}
+
+

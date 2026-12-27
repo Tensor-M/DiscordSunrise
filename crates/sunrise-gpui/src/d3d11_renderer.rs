@@ -138,6 +138,36 @@ float4 ps_main(PsInput input) : SV_TARGET {
 }
 "#;
 
+/// Safely constructs a byte slice from a raw D3D blob pointer and length.
+///
+/// Returns `None` when `ptr` is null, `len == 0`, or `len > isize::MAX as usize`,
+/// preventing undefined behavior in `std::slice::from_raw_parts`.
+unsafe fn d3d_blob_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn d3d_error_message_from_raw(ptr: *const u8, len: usize) -> String {
+    unsafe { d3d_blob_slice(ptr, len) }
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .unwrap_or_else(|| "unknown d3dcompiler error".to_owned())
+}
+
+unsafe fn d3d_shader_bytes_from_raw(
+    ptr: *const u8,
+    len: usize,
+    stage: &str,
+) -> Result<Vec<u8>, GpuiError> {
+    unsafe { d3d_blob_slice(ptr, len) }
+        .map(|slice| slice.to_vec())
+        .ok_or_else(|| GpuiError::ShaderCompile {
+            stage: stage.to_owned(),
+            message: "empty shader blob".to_owned(),
+        })
+}
+
 pub fn compile_hlsl(source: &str, entry_point: &str, target: &str) -> Result<Vec<u8>, GpuiError> {
     let entry_c = CString::new(entry_point).map_err(|e| GpuiError::ShaderCompile {
         stage: target.to_owned(),
@@ -176,7 +206,7 @@ pub fn compile_hlsl(source: &str, entry_point: &str, target: &str) -> Result<Vec
             .map(|blob| unsafe {
                 let ptr = blob.GetBufferPointer() as *const u8;
                 let len = blob.GetBufferSize();
-                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                d3d_error_message_from_raw(ptr, len)
             })
             .unwrap_or_else(|| "unknown d3dcompiler error".to_owned());
         return Err(GpuiError::ShaderCompile {
@@ -189,12 +219,11 @@ pub fn compile_hlsl(source: &str, entry_point: &str, target: &str) -> Result<Vec
         stage: target.to_owned(),
         message: "empty shader blob".to_owned(),
     })?;
-    let bytes = unsafe {
+    unsafe {
         let ptr = blob.GetBufferPointer() as *const u8;
         let len = blob.GetBufferSize();
-        std::slice::from_raw_parts(ptr, len).to_vec()
-    };
-    Ok(bytes)
+        d3d_shader_bytes_from_raw(ptr, len, target)
+    }
 }
 
 #[repr(C)]
@@ -1185,5 +1214,69 @@ pub fn render_ui_node_tree(
                 ui.label(rich);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d3d_blob_slice_rejects_null_zero_len_and_oversized() {
+        let data = b"compiled shader bytes";
+
+        assert_eq!(unsafe { d3d_blob_slice(std::ptr::null(), 0) }, None);
+        assert_eq!(unsafe { d3d_blob_slice(std::ptr::null(), 16) }, None);
+        assert_eq!(unsafe { d3d_blob_slice(data.as_ptr(), 0) }, None);
+        assert_eq!(
+            unsafe { d3d_blob_slice(data.as_ptr(), (isize::MAX as usize) + 1) },
+            None
+        );
+        assert_eq!(
+            unsafe { d3d_blob_slice(data.as_ptr(), data.len()) },
+            Some(&data[..])
+        );
+    }
+
+    #[test]
+    fn d3d_error_and_shader_helpers_handle_null_and_empty_blobs() {
+        let err_msg = b"syntax error at line 1";
+        assert_eq!(
+            unsafe { d3d_error_message_from_raw(std::ptr::null(), 0) },
+            "unknown d3dcompiler error"
+        );
+        assert_eq!(
+            unsafe { d3d_error_message_from_raw(std::ptr::null(), 8) },
+            "unknown d3dcompiler error"
+        );
+        assert_eq!(
+            unsafe { d3d_error_message_from_raw(err_msg.as_ptr(), 0) },
+            "unknown d3dcompiler error"
+        );
+        assert_eq!(
+            unsafe { d3d_error_message_from_raw(err_msg.as_ptr(), err_msg.len()) },
+            "syntax error at line 1"
+        );
+
+        let bytecode = b"\x44\x58\x42\x43";
+        for (ptr, len) in [
+            (std::ptr::null(), 0),
+            (std::ptr::null(), 4),
+            (bytecode.as_ptr(), 0),
+        ] {
+            let err = unsafe { d3d_shader_bytes_from_raw(ptr, len, "ps_5_0") }.unwrap_err();
+            match err {
+                GpuiError::ShaderCompile { stage, message } => {
+                    assert_eq!(stage, "ps_5_0");
+                    assert_eq!(message, "empty shader blob");
+                }
+                other => panic!("expected ShaderCompile, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            unsafe { d3d_shader_bytes_from_raw(bytecode.as_ptr(), bytecode.len(), "ps_5_0") }
+                .expect("valid shader bytes"),
+            bytecode.to_vec()
+        );
     }
 }

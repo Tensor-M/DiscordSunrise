@@ -42,7 +42,7 @@ describe("what the core does not know", () => {
     cleanup();
   });
 
-  test("handles nullish, empty, and malformed JSON across API wrappers and ctx.fetch", async () => {
+  test("handles nullish, empty, and malformed JSON across API wrappers, ctx.fetch, and ctx.rest.send", async () => {
     const host = createMockHost("resilient");
     const badInputs: (string | null | undefined)[] = [undefined, null, "", "{bad"];
 
@@ -57,6 +57,10 @@ describe("what the core does not know", () => {
       setSunriseHost({
         ...host.raw,
         fetch: async () => bad as never,
+        rest: {
+          ...host.raw.rest,
+          send: async () => bad as never,
+        },
         store: {
           ...host.raw.store,
           listPresences: () => bad as never,
@@ -112,6 +116,7 @@ describe("what the core does not know", () => {
       expect(ctx.store.listPresences()).toEqual([]);
       expect(ctx.media.current("spotify")).toBeNull();
       expect(await ctx.fetch("https://example.invalid")).toEqual({ status: 0, headers: {}, body: "" });
+      expect(await ctx.rest.send("GET", "/channels/1")).toEqual({ status: 0, headers: {}, body: "" });
 
       let loadedCalls = 0;
       ctx.messages.onLoaded(() => {
@@ -187,5 +192,23 @@ describe("what the core does not know", () => {
     expect(() => settings.load("bad" as unknown as Record<string, unknown>)).not.toThrow();
     expect(settings.store.enabled).toBe(true);
     expect(settings.store.label).toBe("keep");
+  });
+
+  test("settings.load ignores inherited Object.prototype keys", () => {
+    const settings = definePluginSettings({
+      enabled: { type: OptionType.BOOLEAN, default: true },
+    });
+
+    settings.load({
+      enabled: false,
+      toString: "polluted",
+      valueOf: "polluted",
+      constructor: "polluted",
+    });
+
+    expect(settings.store.enabled).toBe(false);
+    expect(Object.hasOwn(settings.plain, "toString")).toBe(false);
+    expect(Object.hasOwn(settings.plain, "valueOf")).toBe(false);
+    expect(Object.hasOwn(settings.plain, "constructor")).toBe(false);
   });
 });

@@ -317,7 +317,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
             let at = layout as *const u64 as usize - BASE;
             locators.globals.insert(key.to_owned(), at as u64);
         }
-        install_nodes_from_locators(BASE, &locators, |va| functions[va - BASE - 1].1);
+        install_nodes_from_locators(BASE, &locators, |va| Some(functions[va - BASE - 1].1));
         install_node_render_orig_ptr(mock_render as *mut c_void);
         install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
         install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);

@@ -134,7 +134,7 @@ static TIMED_NANOS: AtomicU64 = AtomicU64::new(0);
 pub fn install_nodes_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) {
     if module_base < MIN_VALID_USER_PTR {
         return;
@@ -143,7 +143,7 @@ pub fn install_nodes_from_locators(
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base + rva as usize))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let bindings = || {
         let layout = NodeLayout {

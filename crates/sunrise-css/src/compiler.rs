@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,6 +290,7 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
 
     let mut next_rule_id = 0u32;
     let mut next_order = 0u32;
+    let mut canonical_tokens: HashMap<String, (&str, &str)> = HashMap::new();
 
     for idx in indices {
         let src = &sheets[idx];
@@ -298,10 +299,7 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
         }
         for (k, v) in &src.tokens {
             let norm = canonical_token_alias_key(k);
-            out.tokens.retain(|existing, _| {
-                existing == k || canonical_token_alias_key(existing) != norm
-            });
-            out.tokens.insert(k.clone(), v.clone());
+            canonical_tokens.insert(norm, (k.as_str(), v.as_str()));
         }
         if let Some(wp) = &src.wallpaper {
             out.wallpaper = Some(wp.clone());
@@ -334,6 +332,11 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
             next_order += 1;
         }
     }
+
+    out.tokens = canonical_tokens
+        .into_values()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
 
     out.rules
         .sort_by_key(|r| (r.layer, r.selector.specificity, r.order_index));
@@ -2287,4 +2290,114 @@ fn rfind_top_level_ws(s: &str) -> Option<usize> {
         }
     }
     last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_stylesheets_token_alias_last_write_wins_across_layers() {
+        let mut theme = CompiledStylesheet {
+            id: "theme".to_owned(),
+            layer_order: LayerOrder::Theme,
+            ..CompiledStylesheet::default()
+        };
+        theme
+            .tokens
+            .insert("--background-primary".to_owned(), "#111111".to_owned());
+        theme
+            .tokens
+            .insert("--brand-500".to_owned(), "#5865f2".to_owned());
+        theme
+            .tokens
+            .insert("--text-normal".to_owned(), "#dcddde".to_owned());
+
+        let mut plugin = CompiledStylesheet {
+            id: "plugin".to_owned(),
+            layer_order: LayerOrder::Plugin,
+            ..CompiledStylesheet::default()
+        };
+        plugin
+            .tokens
+            .insert("--bg-primary".to_owned(), "#222222".to_owned());
+        plugin
+            .tokens
+            .insert("--brand-experiment".to_owned(), "#4752c4".to_owned());
+
+        let mut user = CompiledStylesheet {
+            id: "user".to_owned(),
+            layer_order: LayerOrder::User,
+            ..CompiledStylesheet::default()
+        };
+        user.tokens
+            .insert("--brand-primary".to_owned(), "#3366ff".to_owned());
+        user.tokens
+            .insert("--text-primary".to_owned(), "#ffffff".to_owned());
+
+        // Pass sheets out of layer order to verify layer sorting + last-write-wins
+        let merged = merge_stylesheets(&[user, theme, plugin], "merged");
+
+        let expected: Vec<(&str, &str)> = vec![
+            ("--bg-primary", "#222222"),
+            ("--brand-primary", "#3366ff"),
+            ("--text-primary", "#ffffff"),
+        ];
+        let actual: Vec<(&str, &str)> = merged
+            .tokens
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn merge_stylesheets_token_alias_last_write_wins_within_single_sheet() {
+        let mut sheet = CompiledStylesheet {
+            id: "single".to_owned(),
+            layer_order: LayerOrder::User,
+            ..CompiledStylesheet::default()
+        };
+        // BTreeMap iterates in sorted key order:
+        // "--background-primary" < "--bg-primary" -> "--bg-primary" wins
+        sheet
+            .tokens
+            .insert("--background-primary".to_owned(), "#101010".to_owned());
+        sheet
+            .tokens
+            .insert("--bg-primary".to_owned(), "#202020".to_owned());
+        // "--bg-channel-textarea" < "--bg-input" < "--channeltextarea-background"
+        sheet
+            .tokens
+            .insert("--bg-channel-textarea".to_owned(), "#010101".to_owned());
+        sheet
+            .tokens
+            .insert("--bg-input".to_owned(), "#020202".to_owned());
+        sheet.tokens.insert(
+            "--channeltextarea-background".to_owned(),
+            "#030303".to_owned(),
+        );
+        // Distinct non-aliased tokens remain sorted
+        sheet
+            .tokens
+            .insert("--z-custom".to_owned(), "10px".to_owned());
+        sheet
+            .tokens
+            .insert("--a-custom".to_owned(), "4px".to_owned());
+
+        let merged = merge_stylesheets(&[sheet], "single-merged");
+
+        let expected: Vec<(&str, &str)> = vec![
+            ("--a-custom", "4px"),
+            ("--bg-primary", "#202020"),
+            ("--channeltextarea-background", "#030303"),
+            ("--z-custom", "10px"),
+        ];
+        let actual: Vec<(&str, &str)> = merged
+            .tokens
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

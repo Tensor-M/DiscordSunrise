@@ -389,3 +389,22 @@ fn failed_install_is_undone_and_leaves_discord_open() {
     assert_eq!(read_text(&pc.places.startup_key(), "Discord").unwrap(), pc.startup_command());
     assert_eq!(read_text(&pc.places.url_key(), "").unwrap(), pc.url_command());
 }
+
+#[test]
+fn find_and_close_discord_with_trailing_backslash_dir() {
+    let pc = FakePc::new();
+    let mut discord = Command::new(pc.places.discord_exe())
+        .args(["-n", "30", "127.0.0.1"])
+        .spawn()
+        .unwrap();
+    let pid = discord.id();
+    let trailing_dir = PathBuf::from(format!("{}\\", pc.places.discord_dir.display()));
+
+    let running = find_running(&trailing_dir);
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].pid, pid);
+
+    close_discord(&trailing_dir).unwrap();
+    assert!(find_running(&trailing_dir).is_empty());
+    let _ = discord.wait();
+}

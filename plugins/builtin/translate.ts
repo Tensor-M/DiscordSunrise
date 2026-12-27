@@ -200,12 +200,134 @@ function needKey(name: string): string {
   return key;
 }
 
-function postJson(ctx: SunriseClient, url: string, body: unknown, headers: Record<string, string> = {}) {
-  return ctx.fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify(body),
-  });
+const MAX_TOTAL_FETCHES = 7;
+const MAX_AUTO_FETCHES = 4;
+const MAX_AUTO_GOOGLE_FETCHES = 3;
+const MAX_AUTO_BATCH_WORKERS = 2;
+const MAX_BATCH_ITEMS = 20;
+const MAX_BATCH_CHARS = 12_000;
+
+interface FetchLimitOptions {
+  auto?: boolean;
+  autoLimit?: number;
+}
+
+interface FetchLimiter {
+  run<T>(task: () => Promise<T>, options?: FetchLimitOptions): Promise<T>;
+}
+
+function createFetchLimiter(): FetchLimiter {
+  let totalInFlight = 0;
+  let autoInFlight = 0;
+  const interactiveQueue: (() => void)[] = [];
+  const autoQueue: { autoLimit: number; start: () => void }[] = [];
+
+  const pump = () => {
+    while (totalInFlight < MAX_TOTAL_FETCHES && interactiveQueue.length > 0) {
+      const next = interactiveQueue.shift()!;
+      totalInFlight++;
+      next();
+    }
+    if (interactiveQueue.length > 0) return;
+    for (let i = 0; i < autoQueue.length && totalInFlight < MAX_TOTAL_FETCHES; ) {
+      const entry = autoQueue[i];
+      if (autoInFlight < entry.autoLimit) {
+        autoQueue.splice(i, 1);
+        totalInFlight++;
+        autoInFlight++;
+        entry.start();
+      } else {
+        i++;
+      }
+    }
+  };
+
+  return {
+    run<T>(task: () => Promise<T>, options: FetchLimitOptions = {}): Promise<T> {
+      const isAuto = options.auto === true;
+      const autoLimit = Math.min(options.autoLimit ?? MAX_AUTO_FETCHES, MAX_AUTO_FETCHES);
+      const execute = (): Promise<T> => {
+        let promise: Promise<T>;
+        try {
+          promise = task();
+        } catch (err) {
+          totalInFlight--;
+          if (isAuto) autoInFlight--;
+          pump();
+          return Promise.reject(err);
+        }
+        return promise.finally(() => {
+          totalInFlight--;
+          if (isAuto) autoInFlight--;
+          pump();
+        });
+      };
+
+      if (!isAuto) {
+        if (totalInFlight < MAX_TOTAL_FETCHES) {
+          totalInFlight++;
+          return execute();
+        }
+        return new Promise<T>((resolve, reject) => {
+          interactiveQueue.push(() => {
+            execute().then(resolve, reject);
+          });
+        });
+      }
+
+      if (totalInFlight < MAX_TOTAL_FETCHES && autoInFlight < autoLimit && interactiveQueue.length === 0) {
+        totalInFlight++;
+        autoInFlight++;
+        return execute();
+      }
+      return new Promise<T>((resolve, reject) => {
+        autoQueue.push({
+          autoLimit,
+          start: () => {
+            execute().then(resolve, reject);
+          },
+        });
+      });
+    },
+  };
+}
+
+const fetchLimiters = new WeakMap<SunriseClient, FetchLimiter>();
+function getFetchLimiter(ctx: SunriseClient): FetchLimiter {
+  let limiter = fetchLimiters.get(ctx);
+  if (!limiter) {
+    limiter = createFetchLimiter();
+    fetchLimiters.set(ctx, limiter);
+  }
+  return limiter;
+}
+
+function limitedFetch(
+  ctx: SunriseClient,
+  url: string,
+  init: Parameters<SunriseClient["fetch"]>[1],
+  limit?: FetchLimitOptions,
+): Promise<FetchResponse> {
+  return getFetchLimiter(ctx).run(() => ctx.fetch(url, init), limit);
+}
+
+function postJson(
+  ctx: SunriseClient,
+  url: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+  limit?: FetchLimitOptions,
+) {
+  return limitedFetch(
+    ctx,
+    url,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    },
+    limit,
+  );
 }
 
 const DEEPL_TARGETS: Record<string, string> = {
@@ -222,17 +344,76 @@ const LIBRE_TARGETS: Record<string, string> = {
   "zh-TW": "zt",
 };
 
-type Ask = (ctx: SunriseClient, text: string, to: string) => Promise<Translation>;
+type Ask = (ctx: SunriseClient, text: string, to: string, limit?: FetchLimitOptions) => Promise<Translation>;
+type AskBatch = (ctx: SunriseClient, texts: string[], to: string, limit?: FetchLimitOptions) => Promise<Translation[]>;
+
+const askBatchService: Partial<Record<ServiceId, AskBatch>> = {
+  async "google-cloud"(ctx, texts, to, limit) {
+    if (texts.length === 0) return [];
+    const name = SERVICES["google-cloud"];
+    const response = await postJson(
+      ctx,
+      "https://translation.googleapis.com/language/translate/v2",
+      { q: texts, target: to, format: "text" },
+      { "X-goog-api-key": needKey(name) },
+      limit,
+    );
+    if (response.status === 400 && response.body.includes("API key")) refuse(name, 403);
+    if (!isOk(response)) refuse(name, response.status);
+    type Answer = { data?: { translations?: { translatedText?: string; detectedSourceLanguage?: string }[] } };
+    const list = parse<Answer>(name, response).data?.translations;
+    if (!Array.isArray(list)) {
+      throw new Error(`${name} sent an answer that makes no sense (${response.status})`);
+    }
+    if (list.length !== texts.length) {
+      if (texts.length === 1 && list.length === 0) return [{ text: "", from: null }];
+      throw new Error(`${name} sent an answer that makes no sense (${response.status})`);
+    }
+    return list.map((found) => ({
+      text: found?.translatedText ?? "",
+      from: found?.detectedSourceLanguage ?? null,
+    }));
+  },
+
+  async deepl(ctx, texts, to, limit) {
+    if (texts.length === 0) return [];
+    const key = needKey("DeepL");
+    const response = await postJson(
+      ctx,
+      `https://${key.endsWith(":fx") ? "api-free" : "api"}.deepl.com/v2/translate`,
+      { text: texts, target_lang: DEEPL_TARGETS[to] ?? to.toUpperCase() },
+      { Authorization: `DeepL-Auth-Key ${key}` },
+      limit,
+    );
+    if (response.status === 456) throw new Error("You have used up what DeepL translates for you this month");
+    if (!isOk(response)) refuse("DeepL", response.status);
+    type Answer = { translations?: { text?: string; detected_source_language?: string }[] };
+    const list = parse<Answer>("DeepL", response).translations;
+    if (!Array.isArray(list)) {
+      throw new Error(`DeepL sent an answer that makes no sense (${response.status})`);
+    }
+    if (list.length !== texts.length) {
+      if (texts.length === 1 && list.length === 0) return [{ text: "", from: null }];
+      throw new Error(`DeepL sent an answer that makes no sense (${response.status})`);
+    }
+    return list.map((found) => ({
+      text: found?.text ?? "",
+      from: found?.detected_source_language ?? null,
+    }));
+  },
+};
 
 const askService: Record<ServiceId, Ask> = {
-  async google(ctx, text, to) {
-    const response = await ctx.fetch(
+  async google(ctx, text, to, limit) {
+    const response = await limitedFetch(
+      ctx,
       `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&sl=auto&tl=${to}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded;charset=utf-8" },
         body: `q=${encodeURIComponent(text)}`,
       },
+      limit,
     );
     if (response.status === 403 || response.status === 429) {
       throw new Error(
@@ -244,44 +425,24 @@ const askService: Record<ServiceId, Ask> = {
     return { text: (answer.sentences ?? []).map(({ trans }) => trans ?? "").join(""), from: answer.src ?? null };
   },
 
-  async "google-cloud"(ctx, text, to) {
-    const name = SERVICES["google-cloud"];
-    const response = await postJson(
-      ctx,
-      "https://translation.googleapis.com/language/translate/v2",
-      { q: [text], target: to, format: "text" },
-      { "X-goog-api-key": needKey(name) },
-    );
-    if (response.status === 400 && response.body.includes("API key")) refuse(name, 403);
-    if (!isOk(response)) refuse(name, response.status);
-    type Answer = { data?: { translations?: { translatedText?: string; detectedSourceLanguage?: string }[] } };
-    const found = parse<Answer>(name, response).data?.translations?.[0];
-    return { text: found?.translatedText ?? "", from: found?.detectedSourceLanguage ?? null };
+  async "google-cloud"(ctx, text, to, limit) {
+    const [found] = await askBatchService["google-cloud"]!(ctx, [text], to, limit);
+    return found ?? { text: "", from: null };
   },
 
-  async deepl(ctx, text, to) {
-    const key = needKey("DeepL");
-    const response = await postJson(
-      ctx,
-      `https://${key.endsWith(":fx") ? "api-free" : "api"}.deepl.com/v2/translate`,
-      { text: [text], target_lang: DEEPL_TARGETS[to] ?? to.toUpperCase() },
-      { Authorization: `DeepL-Auth-Key ${key}` },
-    );
-    if (response.status === 456) throw new Error("You have used up what DeepL translates for you this month");
-    if (!isOk(response)) refuse("DeepL", response.status);
-    type Answer = { translations?: { text?: string; detected_source_language?: string }[] };
-    const found = parse<Answer>("DeepL", response).translations?.[0];
-    return { text: found?.text ?? "", from: found?.detected_source_language ?? null };
+  async deepl(ctx, text, to, limit) {
+    const [found] = await askBatchService.deepl!(ctx, [text], to, limit);
+    return found ?? { text: "", from: null };
   },
 
-  async libretranslate(ctx, text, to) {
+  async libretranslate(ctx, text, to, limit) {
     const server = String(settings.store.server).trim().replace(/\/+$/, "").replace(/\/translate$/, "");
     if (!/^https?:\/\/\S+$/.test(server)) {
       throw new Error(`Enter the address of your LibreTranslate server ${inSettings}`);
     }
     const key = String(settings.store.key).trim();
     const body = { q: text, source: "auto", target: LIBRE_TARGETS[to] ?? to, format: "text" };
-    const response = await postJson(ctx, `${server}/translate`, key ? { ...body, api_key: key } : body);
+    const response = await postJson(ctx, `${server}/translate`, key ? { ...body, api_key: key } : body, {}, limit);
     if (!isOk(response)) refuse("LibreTranslate", response.status);
     type Answer = { translatedText?: string; detectedLanguage?: { language?: string } };
     const answer = parse<Answer>("LibreTranslate", response);
@@ -291,43 +452,254 @@ const askService: Record<ServiceId, Ask> = {
 
 const currentService = () => (settings.store.service in SERVICES ? settings.store.service : "google") as ServiceId;
 
-async function translateText(ctx: SunriseClient, text: string, to: string): Promise<Translation> {
-  const service = currentService();
+const stripSurrogates = (text: string) => text.replace(/\p{Surrogate}/gu, "");
+
+function chunkBatch<T>(items: T[], lengthOf: (item: T) => number): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let chars = 0;
+  for (const item of items) {
+    const len = lengthOf(item);
+    if (current.length > 0 && (current.length >= MAX_BATCH_ITEMS || chars + len > MAX_BATCH_CHARS)) {
+      chunks.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(item);
+    chars += len;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function runBounded<T, R>(items: T[], concurrency: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= items.length) return;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+interface PreparedText {
+  kept: string[];
+  pieces: string[];
+  payload: string;
+}
+
+function prepareText(text: string): PreparedText {
+  const kept: string[] = [];
+  const pieces: string[] = [];
+  let end = 0;
+  const masked = text.replace(KEPT, (found: string, at: number) => {
+    pieces.push(text.slice(end, at));
+    end = at + found.length;
+    return `⟦${kept.push(found) - 1}⟧`;
+  });
+  pieces.push(text.slice(end));
+  return { kept, pieces, payload: stripSurrogates(masked) };
+}
+
+async function recoverPieces(
+  ctx: SunriseClient,
+  service: ServiceId,
+  pieces: string[],
+  kept: string[],
+  from: string | null,
+  to: string,
+  limit?: FetchLimitOptions,
+): Promise<Translation> {
+  const parts = pieces.map((piece) => {
+    const [, before, words, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(piece)!;
+    return { before, words, after, hasLetters: LETTER.test(words) };
+  });
+  const wordIndices = parts.flatMap((part, i) => (part.hasLetters ? [i] : []));
+  if (wordIndices.length > MAX_PIECES) {
+    throw new Error(`${SERVICES[service]} mixed up the links and mentions in this text`);
+  }
+
+  const translatedByIndex = new Map<number, string>();
+  if (wordIndices.length > 0) {
+    const wordTexts = wordIndices.map((i) => stripSurrogates(parts[i].words));
+    const askBatch = askBatchService[service];
+    let answers: Translation[];
+    if (askBatch) {
+      answers = [];
+      for (const chunk of chunkBatch(wordTexts, (s) => s.length)) {
+        const chunkAnswers = await askBatch(ctx, chunk, to, limit);
+        for (const ans of chunkAnswers) {
+          if (!ans.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
+          answers.push(ans);
+        }
+      }
+    } else {
+      const cap = service === "google" ? MAX_AUTO_GOOGLE_FETCHES : MAX_AUTO_FETCHES;
+      answers = await runBounded(wordTexts, cap, async (words) => {
+        const ans = await askService[service](ctx, words, to, limit);
+        if (!ans.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
+        return ans;
+      });
+    }
+    wordIndices.forEach((pieceIdx, k) => {
+      translatedByIndex.set(pieceIdx, answers[k].text);
+    });
+  }
+
+  let result = "";
+  for (let i = 0; i < parts.length; i++) {
+    const { before, words, after } = parts[i];
+    result += before + (translatedByIndex.get(i) ?? words) + after + (kept[i] ?? "");
+  }
+  return { text: result, from };
+}
+
+async function translateText(
+  ctx: SunriseClient,
+  text: string,
+  to: string,
+  service: ServiceId = currentService(),
+  limit?: FetchLimitOptions,
+): Promise<Translation> {
   const ask = async (part: string) => {
-    const answer = await askService[service](ctx, part.replace(/\p{Surrogate}/gu, ""), to);
+    const answer = await askService[service](ctx, stripSurrogates(part), to, limit);
     if (!answer.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
     return answer;
   };
-  const kept = text.match(KEPT) ?? [];
+  const { kept, pieces, payload } = prepareText(text);
   if (kept.length === 0) return ask(text);
 
-  const pieces = text.split(KEPT);
-  const answer = await ask(pieces.map((piece, i) => (i < kept.length ? `${piece}⟦${i}⟧` : piece)).join(""));
+  const answer = await ask(payload);
   const whole = putBack(answer.text, kept);
   if (whole !== null) return { text: whole, from: answer.from };
 
-  if (pieces.filter((piece) => LETTER.test(piece)).length > MAX_PIECES) {
-    throw new Error(`${SERVICES[service]} mixed up the links and mentions in this text`);
-  }
-  let result = "";
-  for (const [i, piece] of pieces.entries()) {
-    const [, before, words, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(piece)!;
-    result += before + (LETTER.test(words) ? (await ask(words)).text : words) + after + (kept[i] ?? "");
-  }
-  return { text: result, from: answer.from };
+  return recoverPieces(ctx, service, pieces, kept, answer.from, to, limit);
+}
+
+interface InternalTranslator {
+  translate: (text: string, to: string, limit?: FetchLimitOptions) => Promise<Translation>;
+  translateBatch: (
+    texts: string[],
+    to: string,
+    service: ServiceId,
+    limit?: FetchLimitOptions,
+  ) => Promise<Translation>[];
+}
+
+function createInternalTranslator(ctx: SunriseClient): InternalTranslator {
+  const known = new Map<string, Promise<Translation>>();
+
+  const cacheKey = (service: ServiceId, to: string, text: string) =>
+    JSON.stringify([service, settings.store.server, to, text]);
+
+  const rememberPromise = (key: string, promise: Promise<Translation>) => {
+    known.delete(key);
+    known.set(key, promise);
+    promise.catch(() => {
+      if (known.get(key) === promise) known.delete(key);
+    });
+    if (known.size > 300) known.delete(known.keys().next().value!);
+    return promise;
+  };
+
+  const translate = (text: string, to: string, limit?: FetchLimitOptions): Promise<Translation> => {
+    const service = currentService();
+    const key = cacheKey(service, to, text);
+    const existing = known.get(key);
+    if (existing) return rememberPromise(key, existing);
+    return rememberPromise(key, translateText(ctx, text, to, service, limit));
+  };
+
+  const translateBatch = (
+    texts: string[],
+    to: string,
+    service: ServiceId,
+    limit?: FetchLimitOptions,
+  ): Promise<Translation>[] => {
+    const askBatch = askBatchService[service];
+    if (!askBatch) {
+      return texts.map((text) => {
+        const key = cacheKey(service, to, text);
+        const existing = known.get(key);
+        if (existing) return rememberPromise(key, existing);
+        return rememberPromise(key, translateText(ctx, text, to, service, limit));
+      });
+    }
+
+    const results: Promise<Translation>[] = new Array(texts.length);
+    const uncached: {
+      text: string;
+      prepared: PreparedText;
+      resolve: (value: Translation) => void;
+      reject: (err: unknown) => void;
+    }[] = [];
+
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      const key = cacheKey(service, to, text);
+      const existing = known.get(key);
+      if (existing) {
+        results[i] = rememberPromise(key, existing);
+        continue;
+      }
+      let resolve!: (value: Translation) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<Translation>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      results[i] = rememberPromise(key, promise);
+      uncached.push({ text, prepared: prepareText(text), resolve, reject });
+    }
+
+    if (uncached.length > 0) {
+      const chunks = chunkBatch(uncached, (item) => item.prepared.payload.length);
+      for (const chunk of chunks) {
+        const payloads = chunk.map((item) => item.prepared.payload);
+        askBatch(ctx, payloads, to, limit).then(
+          (answers) => {
+            for (let i = 0; i < chunk.length; i++) {
+              const item = chunk[i];
+              const answer = answers[i];
+              if (!answer || !answer.text.trim()) {
+                item.reject(new Error(`${SERVICES[service]} sent back no text`));
+                continue;
+              }
+              const { kept, pieces } = item.prepared;
+              if (kept.length === 0) {
+                item.resolve(answer);
+                continue;
+              }
+              const whole = putBack(answer.text, kept);
+              if (whole !== null) {
+                item.resolve({ text: whole, from: answer.from });
+                continue;
+              }
+              recoverPieces(ctx, service, pieces, kept, answer.from, to, limit).then(item.resolve, item.reject);
+            }
+          },
+          (err) => {
+            for (const item of chunk) item.reject(err);
+          },
+        );
+      }
+    }
+
+    return results;
+  };
+
+  return { translate, translateBatch };
 }
 
 export function createTranslator(ctx: SunriseClient) {
-  const known = new Map<string, Promise<Translation>>();
-  return (text: string, to: string): Promise<Translation> => {
-    const key = JSON.stringify([currentService(), settings.store.server, to, text]);
-    const running = known.get(key) ?? translateText(ctx, text, to);
-    known.delete(key);
-    known.set(key, running);
-    running.catch(() => known.delete(key));
-    if (known.size > 300) known.delete(known.keys().next().value!);
-    return running;
-  };
+  const { translate } = createInternalTranslator(ctx);
+  return (text: string, to: string): Promise<Translation> => translate(text, to);
 }
 
 const BUTTON_ID = "translate-writing";
@@ -375,7 +747,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.1.0",
+  version: "1.1.1",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
@@ -392,7 +764,7 @@ export default definePlugin({
   settings,
 
   start(ctx) {
-    const translate = createTranslator(ctx);
+    const { translate, translateBatch } = createInternalTranslator(ctx);
     const states = new Map<string, State>();
     const waiting: string[] = [];
     const older = new Map<string, Message>();
@@ -401,6 +773,7 @@ export default definePlugin({
     let settle = () => {};
     const settled = new Promise<void>((resolve) => (settle = resolve));
     let isBusy = false;
+    let generation = 0;
     let breakUntil = 0;
     let offBreak: (() => void) | null = null;
     const slowTimers = new Set<() => void>();
@@ -414,24 +787,46 @@ export default definePlugin({
       translations.refresh(id);
     };
 
-    const translateMessage = async (id: string, text: string, isAuto: boolean, to: string) => {
+    const applyTranslation = (
+      id: string,
+      loading: State,
+      text: string,
+      isAuto: boolean,
+      to: string,
+      service: ServiceId,
+      result: Translation,
+    ) => {
+      const isSame = isLanguage(result.from, to) || result.text.trim() === text.trim();
+      const state: State = isSame
+        ? isAuto
+          ? { kind: "hidden" }
+          : { kind: "same", from: result.from ?? to }
+        : { kind: "done", text: result.text, from: result.from, service: SERVICES[service], source: text };
+      if (isRunning && states.get(id) === loading) show(id, state);
+    };
+
+    const translateMessage = async (
+      id: string,
+      text: string,
+      isAuto: boolean,
+      to: string,
+      limit?: FetchLimitOptions,
+    ) => {
       const loading: State = { kind: "loading" };
       if (isAuto) states.set(id, loading);
       else show(id, loading);
-      let state: State;
+      const service = currentService();
       try {
-        const { text: translated, from } = await translate(text, to);
-        const isSame = isLanguage(from, to) || translated.trim() === text.trim();
-        if (isSame) state = isAuto ? { kind: "hidden" } : { kind: "same", from: from ?? to };
-        else state = { kind: "done", text: translated, from, service: SERVICES[currentService()], source: text };
+        const result = await translate(text, to, limit);
+        applyTranslation(id, loading, text, isAuto, to, service, result);
       } catch (err) {
         if (isAuto) {
-          states.delete(id);
+          if (states.get(id) === loading) states.delete(id);
           throw err;
         }
-        state = { kind: "failed", why: reason(err), to };
+        const state: State = { kind: "failed", why: reason(err), to };
+        if (isRunning && states.get(id) === loading) show(id, state);
       }
-      if (isRunning && states.get(id) === loading) show(id, state);
     };
 
     const remember = (messages: LoadedMessage[]) => {
@@ -468,18 +863,49 @@ export default definePlugin({
       else translateNow(id, language in LANGUAGES ? language : baseLanguage(language));
     };
 
+    const popNextPending = (): { id: string; content: string } | null => {
+      while (waiting.length > 0) {
+        const id = waiting.pop()!;
+        const message = states.has(id) ? null : findMessage(id);
+        if (message) return { id, content: message.content };
+      }
+      return null;
+    };
+
+    const popBatchPending = (): { id: string; content: string }[] => {
+      const batch: { id: string; content: string }[] = [];
+      let chars = 0;
+      while (waiting.length > 0 && batch.length < MAX_BATCH_ITEMS) {
+        const id = waiting[waiting.length - 1];
+        if (states.has(id)) {
+          waiting.pop();
+          continue;
+        }
+        const message = findMessage(id);
+        if (!message) {
+          waiting.pop();
+          continue;
+        }
+        const len = message.content.length;
+        if (batch.length > 0 && chars + len > MAX_BATCH_CHARS) break;
+        waiting.pop();
+        batch.push({ id, content: message.content });
+        chars += len;
+      }
+      return batch;
+    };
+
     const workOff = async () => {
       if (isBusy) return;
       isBusy = true;
-      try {
-        while (isRunning && settings.store.auto && waiting.length > 0) {
-          const id = waiting.pop()!;
-          const message = states.has(id) ? null : findMessage(id);
-          if (message) await translateMessage(id, message.content, true, settings.store.language);
-        }
-      } catch (err) {
+      const runGen = generation;
+      const shouldContinue = () => isRunning && settings.store.auto && generation === runGen;
+      const autoLimitFor = (service: ServiceId) =>
+        service === "google" ? MAX_AUTO_GOOGLE_FETCHES : MAX_AUTO_FETCHES;
+
+      const handleAutoError = (err: unknown) => {
+        if (!isRunning || generation !== runGen) return;
         waiting.length = 0;
-        if (!isRunning) return;
         breakUntil = Date.now() + SHORT_BREAK;
         ctx.notices.error(`Automatic translation stops for a minute. ${reason(err)}.`, 6000);
         offBreak?.();
@@ -487,8 +913,95 @@ export default definePlugin({
           offBreak = null;
           if (isRunning) translations.refresh();
         });
+      };
+
+      try {
+        // Cold-start single-request probe before ramping up to batching or concurrency.
+        if (shouldContinue() && waiting.length > 0) {
+          const first = popNextPending();
+          if (first) {
+            const service = currentService();
+            await translateMessage(first.id, first.content, true, settings.store.language, {
+              auto: true,
+              autoLimit: autoLimitFor(service),
+            });
+          }
+        }
+
+        while (shouldContinue() && waiting.length > 0) {
+          const service = currentService();
+          const to = settings.store.language;
+          const isBatchService = Boolean(askBatchService[service]);
+          const autoLimit = autoLimitFor(service);
+          let failed = false;
+          let firstError: unknown = null;
+
+          const recordFailure = (err: unknown) => {
+            if (!failed) {
+              failed = true;
+              firstError = err;
+            }
+            if (generation === runGen) waiting.length = 0;
+          };
+
+          if (isBatchService) {
+            const workerCount = Math.min(MAX_AUTO_BATCH_WORKERS, Math.max(1, waiting.length));
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (shouldContinue() && !failed && currentService() === service && settings.store.language === to) {
+                  const batch = popBatchPending();
+                  if (batch.length === 0) return;
+                  const loadings = batch.map(({ id }) => {
+                    const loading: State = { kind: "loading" };
+                    states.set(id, loading);
+                    return loading;
+                  });
+                  const promises = translateBatch(
+                    batch.map((item) => item.content),
+                    to,
+                    service,
+                    { auto: true, autoLimit },
+                  );
+                  await Promise.all(
+                    promises.map((promise, idx) =>
+                      promise.then(
+                        (result) => {
+                          applyTranslation(batch[idx].id, loadings[idx], batch[idx].content, true, to, service, result);
+                        },
+                        (err) => {
+                          if (states.get(batch[idx].id) === loadings[idx]) states.delete(batch[idx].id);
+                          recordFailure(err);
+                        },
+                      ),
+                    ),
+                  );
+                }
+              }),
+            );
+          } else {
+            const workerCount = Math.min(autoLimit, Math.max(1, waiting.length));
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (shouldContinue() && !failed && currentService() === service && settings.store.language === to) {
+                  const next = popNextPending();
+                  if (!next) return;
+                  try {
+                    await translateMessage(next.id, next.content, true, to, { auto: true, autoLimit });
+                  } catch (err) {
+                    recordFailure(err);
+                  }
+                }
+              }),
+            );
+          }
+
+          if (failed) throw firstError;
+        }
+      } catch (err) {
+        handleAutoError(err);
       } finally {
         isBusy = false;
+        if (generation !== runGen) void workOff();
       }
     };
 
@@ -696,6 +1209,7 @@ export default definePlugin({
       if (key === "place") showOnMessages();
       if (key === "auto" || key === "service") breakUntil = 0;
       if (key === "language" || key === "auto" || key === "service") {
+        generation++;
         waiting.length = 0;
         states.clear();
         translations.refresh();
@@ -705,6 +1219,7 @@ export default definePlugin({
 
     return () => {
       isRunning = false;
+      generation++;
       changed = () => {};
       offSettle();
       offBreak?.();
