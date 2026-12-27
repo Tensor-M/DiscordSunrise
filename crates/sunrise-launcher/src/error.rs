@@ -1,4 +1,14 @@
 use thiserror::Error;
+use windows::Win32::Foundation::WIN32_ERROR;
+
+/// Normalizes a `windows::core::Error` into a raw Win32 error code when the
+/// underlying `HRESULT` uses `FACILITY_WIN32`, falling back to the raw
+/// `HRESULT` bits for non-Win32 errors.
+pub fn win32_error_code(err: &windows::core::Error) -> u32 {
+    WIN32_ERROR::from_error(err)
+        .map(|code| code.0)
+        .unwrap_or(err.code().0 as u32)
+}
 
 #[derive(Debug, Error)]
 pub enum LauncherError {
