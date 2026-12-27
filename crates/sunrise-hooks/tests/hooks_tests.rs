@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -86,6 +85,25 @@ use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::core::GUID;
 
+static HOOKS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+struct HooksTestResetGuard;
+
+impl Drop for HooksTestResetGuard {
+    fn drop(&mut self) {
+        reset_gw_thunk_slots();
+        set_gateway_interceptor(None);
+        clear_global_allocator();
+        reset_prologue_registry();
+        configure_veh_context(std::ptr::null_mut(), 0, 0, 0, false);
+        clear_all_endpoint_rules();
+        reset_suppressed_endpoint_count();
+        clear_dropped_request_callback();
+        clear_telemetry_block_records();
+        set_telemetry_guard_enabled(true);
+    }
+}
+
 fn local_phoenix_exe() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     let candidate = std::path::PathBuf::from(base)
@@ -96,10 +114,11 @@ fn local_phoenix_exe() -> Option<std::path::PathBuf> {
 }
 
 #[test]
+#[ignore = "requires local Discord phoenix-2.0.101989 binary"]
 fn real_phoenix_binary_solver_full_verification() {
-    let Some(exe_path_buf) = local_phoenix_exe() else {
-        return;
-    };
+    let exe_path_buf = local_phoenix_exe().expect(
+        "requires local Discord phoenix-2.0.101989 binary at %LOCALAPPDATA%\\Discord\\phoenix-2.0.101989\\Discord.exe",
+    );
     let exe_path = exe_path_buf.as_path();
 
     let pe = PeImage::open_readonly(exe_path).expect("open phoenix PE read-only");
@@ -721,6 +740,8 @@ fn sandbox_shield_registry_and_known_folder_filters() {
 
 #[test]
 fn veh_boot_state_attribution_lock_free() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
     reset_prologue_registry();
     let mut state = BootState::new(9001, 123_456);
     state.set_active_hook(5, "taffy_node_style");
@@ -750,102 +771,55 @@ fn veh_boot_state_attribution_lock_free() {
     assert_eq!(parsed.fault_rva, 0x0CFA_5F45);
 }
 
-#[test]
-fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
-    assert_eq!(GW_THUNKS.len(), 512);
-    let distinct: std::collections::HashSet<usize> =
-        GW_THUNKS.iter().map(|f| *f as usize).collect();
-    assert_eq!(distinct.len(), 512);
+static GW_ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+static GW_LAST_JSON_LEN: AtomicUsize = AtomicUsize::new(0);
 
-    static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static LAST_JSON_LEN: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe extern "C" fn mock_gw_handler(
-        out_ret: *mut u8,
-        _state: *mut u8,
-        payload: *const u8,
-        _events_vec: *mut u8,
-    ) -> *mut u8 {
-        ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
-        if !payload.is_null() {
-            let env = unsafe { &*(payload as *const GwPayloadEnvelope) };
-            LAST_JSON_LEN.store(env.json_len, Ordering::Release);
-        }
-        if !out_ret.is_null() {
-            unsafe {
-                std::ptr::write_bytes(out_ret, 0xAB, 96);
-            }
-        }
-        out_ret
+unsafe extern "C-unwind" fn mock_gw_handler(
+    out_ret: *mut u8,
+    _state: *mut u8,
+    payload: *const u8,
+    _events_vec: *mut u8,
+) -> *mut u8 {
+    GW_ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+    if !payload.is_null() {
+        let env = unsafe { &*(payload as *const GwPayloadEnvelope) };
+        GW_LAST_JSON_LEN.store(env.json_len, Ordering::Release);
     }
-
-    unsafe extern "C-unwind" fn panicking_orig_handler(
-        _out_ret: *mut u8,
-        _state: *mut u8,
-        _payload: *const u8,
-        _events_vec: *mut u8,
-    ) -> *mut u8 {
-        ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
-        panic!("simulated fault inside orig");
-    }
-
-    struct TestInterceptor {
-        mode: &'static str,
-    }
-    impl GatewayInterceptor for TestInterceptor {
-        fn intercept(&self, _event: &GatewayEvent) -> GatewayInterceptOutcome {
-            match self.mode {
-                "pass" => GatewayInterceptOutcome::Pass,
-                "drop" => GatewayInterceptOutcome::Drop,
-                "mutate" => GatewayInterceptOutcome::MutateJson("{\"id\":\"mutated_999\"}".to_owned()),
-                "panic_before" => panic!("plugin panic before orig"),
-                _ => GatewayInterceptOutcome::Pass,
-            }
+    if !out_ret.is_null() {
+        unsafe {
+            std::ptr::write_bytes(out_ret, 0xAB, 96);
         }
     }
+    out_ret
+}
 
-    reset_gw_thunk_slots();
-    let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
-    let panicking_fn: GwHandler = unsafe { std::mem::transmute(panicking_orig_handler as *const ()) };
-    let slot_panic_orig = register_gw_thunk_slot("TYPING_START", 2, panicking_fn).unwrap();
+unsafe extern "C-unwind" fn panicking_orig_handler(
+    _out_ret: *mut u8,
+    _state: *mut u8,
+    _payload: *const u8,
+    _events_vec: *mut u8,
+) -> *mut u8 {
+    GW_ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+    panic!("simulated fault inside orig");
+}
 
-    let json = b"{\"id\":\"123\"}";
-    let env = GwPayloadEnvelope {
-        header: [0u8; 16],
-        json_ptr: json.as_ptr(),
-        json_len: json.len(),
-    };
+struct TestGatewayInterceptor {
+    mode: &'static str,
+}
 
-    let mut out = [0u8; 96];
-    ORIG_CALLS.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
-    let ret = unsafe {
-        GW_THUNKS[slot_normal](
-            out.as_mut_ptr(),
-            std::ptr::null_mut(),
-            (&env as *const GwPayloadEnvelope) as *const u8,
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(ret, out.as_mut_ptr());
-    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
-    assert_eq!(LAST_JSON_LEN.load(Ordering::Acquire), json.len());
-    assert!(out.iter().all(|&b| b == 0xAB));
-
-    out.fill(0xFF);
-    ORIG_CALLS.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "drop" })));
-    unsafe {
-        GW_THUNKS[slot_normal](
-            out.as_mut_ptr(),
-            std::ptr::null_mut(),
-            (&env as *const GwPayloadEnvelope) as *const u8,
-            std::ptr::null_mut(),
-        );
+impl GatewayInterceptor for TestGatewayInterceptor {
+    fn intercept(&self, _event: &GatewayEvent) -> GatewayInterceptOutcome {
+        match self.mode {
+            "pass" => GatewayInterceptOutcome::Pass,
+            "drop" => GatewayInterceptOutcome::Drop,
+            "mutate" => GatewayInterceptOutcome::MutateJson("{\"id\":\"mutated_999\"}".to_owned()),
+            "panic_before" => panic!("plugin panic before orig"),
+            _ => GatewayInterceptOutcome::Pass,
+        }
     }
-    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 0);
-    assert!(out.iter().all(|&b| b == 0));
+}
 
+fn install_mock_tracking_allocator() -> TrackingAllocatorBridge {
     static MUT_LIVE: AtomicU64 = AtomicU64::new(0);
     unsafe extern "C" fn mut_alloc(size: usize, align: usize) -> *mut u8 {
         let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
@@ -863,44 +837,95 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
         }
     }
     MUT_LIVE.store(0, Ordering::Release);
-    let mut_bridge =
+    let bridge =
         unsafe { TrackingAllocatorBridge::from_raw_fns(mut_alloc, mut_dealloc, &MUT_LIVE) }
             .unwrap();
-    register_global_allocator(mut_bridge);
+    register_global_allocator(bridge);
+    bridge
+}
 
-    out.fill(0);
-    ORIG_CALLS.store(0, Ordering::Release);
-    LAST_JSON_LEN.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "mutate" })));
+#[test]
+fn gateway_512_thunks_pass_drop_mutate_and_panic_before_orig() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
+
+    assert_eq!(GW_THUNKS.len(), 512);
+    let distinct: std::collections::HashSet<usize> =
+        GW_THUNKS.iter().map(|f| *f as usize).collect();
+    assert_eq!(distinct.len(), 512);
+
+    reset_gw_thunk_slots();
+    let slot_normal = register_gw_thunk_slot("MESSAGE_CREATE", 1, mock_gw_handler).unwrap();
+
+    let json = b"{\"id\":\"123\"}";
+    let env = GwPayloadEnvelope {
+        header: [0u8; 16],
+        json_ptr: json.as_ptr(),
+        json_len: json.len(),
+    };
+    let env_ptr = (&env as *const GwPayloadEnvelope) as *const u8;
+
+    let mut out = [0u8; 96];
+    GW_ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "pass" })));
+    let ret = unsafe {
+        GW_THUNKS[slot_normal](out.as_mut_ptr(), std::ptr::null_mut(), env_ptr, std::ptr::null_mut())
+    };
+    assert_eq!(ret, out.as_mut_ptr());
+    assert_eq!(GW_ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(GW_LAST_JSON_LEN.load(Ordering::Acquire), json.len());
+    assert!(out.iter().all(|&b| b == 0xAB));
+
+    out.fill(0xFF);
+    GW_ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "drop" })));
     unsafe {
-        GW_THUNKS[slot_normal](
-            out.as_mut_ptr(),
-            std::ptr::null_mut(),
-            (&env as *const GwPayloadEnvelope) as *const u8,
-            std::ptr::null_mut(),
-        );
+        GW_THUNKS[slot_normal](out.as_mut_ptr(), std::ptr::null_mut(), env_ptr, std::ptr::null_mut());
     }
-    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
-    assert_eq!(LAST_JSON_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
+    assert_eq!(GW_ORIG_CALLS.load(Ordering::Acquire), 0);
+    assert!(out.iter().all(|&b| b == 0));
+
+    let mut_bridge = install_mock_tracking_allocator();
+    out.fill(0);
+    GW_ORIG_CALLS.store(0, Ordering::Release);
+    GW_LAST_JSON_LEN.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "mutate" })));
+    unsafe {
+        GW_THUNKS[slot_normal](out.as_mut_ptr(), std::ptr::null_mut(), env_ptr, std::ptr::null_mut());
+    }
+    assert_eq!(GW_ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(GW_LAST_JSON_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
     assert_eq!(mut_bridge.read_live_bytes(), 0);
     assert!(out.iter().all(|&b| b == 0xAB));
 
     out.fill(0);
-    ORIG_CALLS.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "panic_before" })));
+    GW_ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "panic_before" })));
     unsafe {
-        GW_THUNKS[slot_normal](
-            out.as_mut_ptr(),
-            std::ptr::null_mut(),
-            (&env as *const GwPayloadEnvelope) as *const u8,
-            std::ptr::null_mut(),
-        );
+        GW_THUNKS[slot_normal](out.as_mut_ptr(), std::ptr::null_mut(), env_ptr, std::ptr::null_mut());
     }
-    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+    assert_eq!(GW_ORIG_CALLS.load(Ordering::Acquire), 1);
     assert!(out.iter().all(|&b| b == 0xAB));
+}
 
-    ORIG_CALLS.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
+#[test]
+fn gateway_dispatch_thunk_slot_tracks_in_orig_phase_on_unwind() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
+
+    reset_gw_thunk_slots();
+    let slot_panic_orig = register_gw_thunk_slot("TYPING_START", 2, panicking_orig_handler).unwrap();
+
+    let json = b"{\"id\":\"123\"}";
+    let env = GwPayloadEnvelope {
+        header: [0u8; 16],
+        json_ptr: json.as_ptr(),
+        json_len: json.len(),
+    };
+    let mut out = [0u8; 96];
+
+    GW_ORIG_CALLS.store(0, Ordering::Release);
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "pass" })));
     let mut phase = sunrise_abi::DispatchPhase::BeforeOrig;
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         dispatch_thunk_slot(
@@ -914,8 +939,13 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     }));
     assert!(res.is_err());
     assert_eq!(phase, sunrise_abi::DispatchPhase::InOrig);
-    assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
-    set_gateway_interceptor(None);
+    assert_eq!(GW_ORIG_CALLS.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn gateway_synthetic_replay_queue_enqueues_dispatch() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
 
     let queue = SyntheticReplayQueue::global();
     queue
@@ -926,6 +956,12 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
         })
         .expect("enqueue synthetic replay");
     assert!(queue.pending_count() >= 1);
+}
+
+#[test]
+fn gateway_hashbrown_table_validation_and_patch() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
 
     let mut raw_buf = vec![0x80u8; 16 * 32 + 32];
     let ctrl_ptr = unsafe { raw_buf.as_mut_ptr().add(16 * 32) };
@@ -951,6 +987,12 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(patched, 1);
     let patched_handler = unsafe { *((ctrl_ptr as *const usize).sub(4).add(2)) };
     assert_eq!(patched_handler, GW_THUNKS[0] as usize);
+}
+
+#[test]
+fn gateway_dispatch_single_with_fns_pass_drop_and_mutate() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
 
     static SINGLE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SINGLE_SEEN_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -973,6 +1015,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
         out_sret
     }
 
+    let mut_bridge = install_mock_tracking_allocator();
     let ev_name_bytes = b"MESSAGE_CREATE";
     let lk = GwLookup {
         name_ptr: ev_name_bytes.as_ptr(),
@@ -983,10 +1026,11 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     };
     let raw_json = b"{\"content\":\"hi\"}";
     let mut single_out = [0u8; 64];
+
     let mut single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
     SINGLE_CALLS.store(0, Ordering::Release);
     SINGLE_SEEN_LEN.store(0, Ordering::Release);
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "pass" })));
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "pass" })));
     unsafe {
         dispatch_single_with_fns(
             mock_single_dispatch,
@@ -1006,7 +1050,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     single_out.fill(0xAA);
     SINGLE_CALLS.store(0, Ordering::Release);
     single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "drop" })));
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "drop" })));
     unsafe {
         dispatch_single_with_fns(
             mock_single_dispatch,
@@ -1026,7 +1070,7 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     SINGLE_CALLS.store(0, Ordering::Release);
     SINGLE_SEEN_LEN.store(0, Ordering::Release);
     single_phase = sunrise_abi::DispatchPhase::BeforeOrig;
-    set_gateway_interceptor(Some(Arc::new(TestInterceptor { mode: "mutate" })));
+    set_gateway_interceptor(Some(Arc::new(TestGatewayInterceptor { mode: "mutate" })));
     unsafe {
         dispatch_single_with_fns(
             mock_single_dispatch,
@@ -1042,7 +1086,6 @@ fn gateway_512_thunks_sret_dispatch_phase_and_hashbrown_patch() {
     assert_eq!(SINGLE_CALLS.load(Ordering::Acquire), 1);
     assert_eq!(SINGLE_SEEN_LEN.load(Ordering::Acquire), "{\"id\":\"mutated_999\"}".len());
     assert_eq!(mut_bridge.read_live_bytes(), 0);
-    set_gateway_interceptor(None);
 }
 
 #[test]
@@ -1080,7 +1123,7 @@ fn restart_after_update_goes_through_launcher() {
 }
 
 #[test]
-fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
+fn loopback_cert_pinning_allows_only_pinned_discord_hosts() {
     let fake_ca_der = b"SUNRISE-EPHEMERAL-CA-DER-BYTES";
     let mut hasher = Sha256::new();
     hasher.update(fake_ca_der);
@@ -1111,7 +1154,10 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
         Some("sentry.discord.com"),
         &pin
     ));
+}
 
+#[test]
+fn process_launch_classification_bounces_discord_and_blocks_crash_reporter() {
     let launcher = Path::new(r"C:\Sunrise\sunrise-launcher.exe");
     match classify_process_launch(
         Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
@@ -1180,6 +1226,12 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
         }
         other => panic!("expected BounceThroughLauncher, got {other:?}"),
     }
+}
+
+#[test]
+fn telemetry_guard_filters_urls_requests_and_minidump_stubs() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
 
     assert!(is_blocked_telemetry_url("https://discord.com/api/v9/science"));
     assert!(is_blocked_telemetry_url("https://o64374.ingest.us.sentry.io/api/4512273212899328/envelope/"));
@@ -1207,7 +1259,10 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
     };
     assert_eq!(ret_ptr, dump_sret.as_mut_ptr() as *mut u8);
     assert_eq!(dump_sret[0], u64::MAX);
+}
 
+#[test]
+fn action_list_registrar_prepends_valid_actions_and_rejects_invalid() {
     static ACTION_NAME_A: &[u8] = b"sunrise::ToggleDrawer";
     static ACTION_NAME_B: &[u8] = b"sunrise::OpenPicker";
     unsafe extern "C" fn dummy_action_builder() {}
@@ -1262,12 +1317,12 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
         })
         .collect();
     assert_eq!(names, vec!["sunrise::OpenPicker", "sunrise::ToggleDrawer"]);
-
-    let _unused: BTreeMap<String, usize> = BTreeMap::new();
 }
 
 #[test]
 fn analytics_are_answered_as_sent_before_they_start() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
     const STATE_OFF: usize = 0x10;
     const NOT_STARTED: u8 = 0;
     const WAITING: u8 = 3;
@@ -1340,6 +1395,8 @@ fn analytics_are_answered_as_sent_before_they_start() {
 
 #[test]
 fn http_typing_poll_endpoint_rule_detour_zero_leak() {
+    let _lock = HOOKS_TEST_LOCK.lock();
+    let _reset = HooksTestResetGuard;
     static INNER_DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
     static DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);

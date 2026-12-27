@@ -7,8 +7,17 @@ use sunrise_abi::{
 use sunrise_hooks::{
     InlineDetour, PeImage, SharedNumber, make_cfg_call_thunk, resolve_binary_with_report,
 };
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
 use windows::core::HSTRING;
+
+struct LoadedModuleGuard(HMODULE);
+
+impl Drop for LoadedModuleGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
 
 const HOOKED: [&str; 6] = [
     RVA_VOLUME_GET_PERSON,
@@ -22,14 +31,16 @@ const HOOKED: [&str; 6] = [
 extern "C" fn detour() {}
 
 #[test]
+#[ignore = "requires local Discord phoenix-2.0.101989 binary"]
 fn discords_own_code_takes_the_hooks_and_reads_the_new_limit() {
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
+    let local = std::env::var_os("LOCALAPPDATA")
+        .expect("LOCALAPPDATA must be set to locate Discord phoenix-2.0.101989 binary");
     let exe = std::path::PathBuf::from(local).join("Discord/phoenix-2.0.101989/Discord.exe");
-    if !exe.exists() {
-        return;
-    }
+    assert!(
+        exe.exists(),
+        "requires local Discord phoenix-2.0.101989 binary at {}",
+        exe.display()
+    );
     let temp = tempfile::tempdir().expect("temp dir");
     let cache = temp.path().join("locators.json");
     let locators: LocatorTable = resolve_binary_with_report(&exe, Some(&cache), None, None)
@@ -38,8 +49,10 @@ fn discords_own_code_takes_the_hooks_and_reads_the_new_limit() {
     assert!(locators.caps().contains(SunriseCaps::VOICE_VOLUME));
 
     let name = HSTRING::from(exe.as_os_str());
-    let module = unsafe { LoadLibraryExW(&name, None, DONT_RESOLVE_DLL_REFERENCES) }.expect("map");
-    let base = module.0 as usize;
+    let module = LoadedModuleGuard(
+        unsafe { LoadLibraryExW(&name, None, DONT_RESOLVE_DLL_REFERENCES) }.expect("map"),
+    );
+    let base = module.0.0 as usize;
     let place = |key: &str| base + locators.rva(key).expect(key) as usize;
 
     for key in HOOKED {

@@ -70,7 +70,7 @@ pub type GwDispatchSingleFn = unsafe extern "C" fn(
     json_len: usize,
 ) -> *mut u8;
 
-pub type GwHandler = unsafe extern "C" fn(
+pub type GwHandler = unsafe extern "C-unwind" fn(
     out_ret: *mut u8,
     state: *mut u8,
     payload: *const u8,
@@ -635,7 +635,7 @@ pub unsafe fn dispatch_thunk_slot(
     set_phase(phase, DispatchPhase::AfterOrig);
 }
 
-unsafe extern "C" fn gw_thunk<const SLOT: usize>(
+unsafe extern "C-unwind" fn gw_thunk<const SLOT: usize>(
     out_ret: *mut u8,
     state: *mut u8,
     payload: *const u8,

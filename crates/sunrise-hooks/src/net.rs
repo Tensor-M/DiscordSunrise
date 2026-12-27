@@ -245,6 +245,10 @@ pub fn set_dropped_request_callback(callback: impl Fn(HttpMethod, &str) + Send +
     *ON_DROPPED_REQUEST.write() = Some(Arc::new(callback));
 }
 
+pub fn clear_dropped_request_callback() {
+    *ON_DROPPED_REQUEST.write() = None;
+}
+
 pub fn report_dropped_request(method: HttpMethod, path: &str) {
     let callback = ON_DROPPED_REQUEST.read().clone();
     if let Some(callback) = callback {
@@ -838,7 +842,7 @@ mod tests {
             ORIG_CERT_VERIFY_POLICY.store(0, Ordering::Release);
             FORCE_CERT_VERIFY_POST_PANIC.store(false, Ordering::Release);
             set_pinned_loopback_ca_thumbprint(None);
-            *ON_DROPPED_REQUEST.write() = None;
+            clear_dropped_request_callback();
             clear_all_endpoint_rules();
             reset_suppressed_endpoint_count();
         }

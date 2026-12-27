@@ -44,7 +44,7 @@ pub use actions::{
 };
 pub use allocator::{
     TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,
-    global_allocator, register_global_allocator,
+    clear_global_allocator, global_allocator, register_global_allocator,
 };
 pub use analytics::{AnalyticsBlock, AnalyticsSend, unblocked_analytics};
 pub use detour::{
@@ -84,7 +84,7 @@ pub use net::{
     HttpTypingPollHook, clear_all_endpoint_rules, clear_plugin_endpoint_rules,
     is_allowed_discord_host, is_typing_drop_fast_path_active, list_endpoint_rules,
     remove_endpoint_rule, report_dropped_request, reset_suppressed_endpoint_count,
-    set_dropped_request_callback, set_http_poll_observer,
+    clear_dropped_request_callback, set_dropped_request_callback, set_http_poll_observer,
     set_pinned_loopback_ca_thumbprint, should_allow_pinned_loopback_cert, should_drop_endpoint,
     suppressed_endpoint_count, try_suppress_typing_future, upsert_endpoint_rule,
 };

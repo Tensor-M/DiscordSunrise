@@ -1625,6 +1625,7 @@ mod template_context_tests {
     }
 
     #[test]
+    #[ignore = "wall-clock microbenchmark for release mode"]
     fn benchmark_overlay_template_evaluation_before_vs_after_and_scaling() {
         let bounds = BoundsTreeSnapshot::new();
 

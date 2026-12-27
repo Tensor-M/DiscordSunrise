@@ -173,30 +173,7 @@ fn build_full_session(
     session
 }
 
-#[test]
-fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
-    let _guard = FULL_SESSION_LOCK.lock();
-    sunrise_hooks::clear_all_endpoint_rules();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let transport = Arc::new(RecordingRestTransport::default());
-    let session = build_full_session(tmp.path(), Some(transport.clone()), false, None);
-
-    assert_eq!(
-        session.runtime().js_host().loaded_plugin_ids().len(),
-        12,
-        "10 built-in and 2 test plugins must load"
-    );
-    assert_eq!(
-        session.loaded_manifests().len(),
-        11,
-        "10 built-in and 1 WASM plugin manifests expected"
-    );
-    assert_eq!(
-        session.loaded_themes().len(),
-        5,
-        "all 5 themes (3 sunrise + 2 legacy) must load"
-    );
-
+fn seed_gateway_world(session: &SunriseCoreSession) -> GatewayInterceptOutcome {
     let ready_evt = GatewayEvent {
         name: "READY".to_owned(),
         domain_id: 0,
@@ -210,8 +187,6 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
         synthetic: false,
     };
     let (ready_out, _) = session.process_gateway_event(&ready_evt);
-    assert!(matches!(ready_out, GatewayInterceptOutcome::Pass));
-    assert_eq!(session.bridge().current_user_id(), Some(1001));
 
     let guild_evt = GatewayEvent {
         name: "GUILD_CREATE".to_owned(),
@@ -246,14 +221,6 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
         synthetic: false,
     };
     session.process_gateway_event(&guild_evt);
-    assert_eq!(
-        session
-            .bridge()
-            .get_guild(2001)
-            .expect("guild stored")
-            .name,
-        "Sunrise Test Guild"
-    );
 
     let channel_evt = GatewayEvent {
         name: "CHANNEL_CREATE".to_owned(),
@@ -269,6 +236,64 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
         synthetic: false,
     };
     session.process_gateway_event(&channel_evt);
+    ready_out
+}
+
+fn make_message_create_event(
+    msg_id: u64,
+    nonce: u64,
+    content: &str,
+    timestamp: &str,
+    seq: u64,
+) -> GatewayEvent {
+    GatewayEvent {
+        name: "MESSAGE_CREATE".to_owned(),
+        domain_id: 0,
+        payload_json: json!({
+            "id": msg_id.to_string(),
+            "nonce": nonce.to_string(),
+            "channel_id": "4001",
+            "guild_id": "2001",
+            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
+            "content": content,
+            "timestamp": timestamp
+        })
+        .to_string(),
+        seq: Some(seq),
+        synthetic: false,
+    }
+}
+
+#[test]
+fn e2e_loads_all_js_plugins_wasm_and_5_themes() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_full_session(tmp.path(), None, false, None);
+
+    assert_eq!(
+        session.runtime().js_host().loaded_plugin_ids().len(),
+        12,
+        "10 built-in and 2 test plugins must load"
+    );
+    assert_eq!(
+        session.loaded_manifests().len(),
+        11,
+        "10 built-in and 1 WASM plugin manifests expected"
+    );
+    assert_eq!(
+        session.loaded_themes().len(),
+        5,
+        "all 5 themes (3 sunrise + 2 legacy) must load"
+    );
+
+    let ready_out = seed_gateway_world(&session);
+    assert!(matches!(ready_out, GatewayInterceptOutcome::Pass));
+    assert_eq!(session.bridge().current_user_id(), Some(1001));
+    assert_eq!(
+        session.bridge().get_guild(2001).expect("guild stored").name,
+        "Sunrise Test Guild"
+    );
     assert_eq!(
         session
             .bridge()
@@ -277,6 +302,15 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
             .as_deref(),
         Some("announcements")
     );
+}
+
+#[test]
+fn e2e_gateway_message_mutation_and_slot_templates() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_full_session(tmp.path(), None, false, None);
+    seed_gateway_world(&session);
 
     let base_ms = 1_730_000_000_000u64;
     let slow_nonce = snowflake_for_unix_ms(base_ms, 1);
@@ -284,22 +318,13 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let fast_nonce = snowflake_for_unix_ms(base_ms + 10_000, 3);
     let fast_msg_id = snowflake_for_unix_ms(base_ms + 10_450, 4);
 
-    let slow_msg_evt = GatewayEvent {
-        name: "MESSAGE_CREATE".to_owned(),
-        domain_id: 0,
-        payload_json: json!({
-            "id": slow_msg_id.to_string(),
-            "nonce": slow_nonce.to_string(),
-            "channel_id": "4001",
-            "guild_id": "2001",
-            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
-            "content": "Check this link: https://example.com/item?utm_source=ads&fbclid=xyz&keep=42",
-            "timestamp": "2026-12-20T12:00:00.000Z"
-        })
-        .to_string(),
-        seq: Some(4),
-        synthetic: false,
-    };
+    let slow_msg_evt = make_message_create_event(
+        slow_msg_id,
+        slow_nonce,
+        "Check this link: https://example.com/item?utm_source=ads&fbclid=xyz&keep=42",
+        "2026-12-20T12:00:00.000Z",
+        4,
+    );
     let (slow_outcome, slow_effective) = session.process_gateway_event(&slow_msg_evt);
     let mutated_json = match slow_outcome {
         GatewayInterceptOutcome::MutateJson(j) => j,
@@ -327,22 +352,13 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     );
     assert!(slow_effective.is_some());
 
-    let fast_msg_evt = GatewayEvent {
-        name: "MESSAGE_CREATE".to_owned(),
-        domain_id: 0,
-        payload_json: json!({
-            "id": fast_msg_id.to_string(),
-            "nonce": fast_nonce.to_string(),
-            "channel_id": "4001",
-            "guild_id": "2001",
-            "author": { "id": "1002", "username": "friend_one", "discriminator": "0", "bot": false },
-            "content": "Fast message without trackers",
-            "timestamp": "2026-12-20T12:00:10.000Z"
-        })
-        .to_string(),
-        seq: Some(5),
-        synthetic: false,
-    };
+    let fast_msg_evt = make_message_create_event(
+        fast_msg_id,
+        fast_nonce,
+        "Fast message without trackers",
+        "2026-12-20T12:00:10.000Z",
+        5,
+    );
     let (fast_outcome, _) = session.process_gateway_event(&fast_msg_evt);
     assert!(matches!(fast_outcome, GatewayInterceptOutcome::Pass));
 
@@ -364,6 +380,26 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
         )),
         "no badge below 2.0s"
     );
+}
+
+#[test]
+fn e2e_gateway_message_edit_and_delete_history() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_full_session(tmp.path(), None, false, None);
+    seed_gateway_world(&session);
+
+    let base_ms = 1_730_000_000_000u64;
+    let fast_nonce = snowflake_for_unix_ms(base_ms + 10_000, 3);
+    let fast_msg_id = snowflake_for_unix_ms(base_ms + 10_450, 4);
+    session.process_gateway_event(&make_message_create_event(
+        fast_msg_id,
+        fast_nonce,
+        "Fast message without trackers",
+        "2026-12-20T12:00:10.000Z",
+        5,
+    ));
 
     let update_evt = GatewayEvent {
         name: "MESSAGE_UPDATE".to_owned(),
@@ -406,6 +442,15 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     assert!(session.bridge().is_message_deleted(fast_msg_id));
     let saved = session.bridge().kv_list_keys("message-logger", "").expect("kv_list_keys");
     assert_eq!(saved, Vec::<String>::new(), "messages must not be saved to the disk");
+}
+
+#[test]
+fn e2e_gateway_typing_voice_presence_and_relationship_events() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_full_session(tmp.path(), None, false, None);
+    seed_gateway_world(&session);
 
     for extra_evt in [
         GatewayEvent {
@@ -477,22 +522,24 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
 
     assert!(!session.bridge().get_typing(4001).is_empty());
     assert_eq!(
-        session
-            .bridge()
-            .get_voice_state(1001)
-            .and_then(|v| v.channel_id),
+        session.bridge().get_voice_state(1001).and_then(|v| v.channel_id),
         Some(4002)
     );
     assert!(sunrise_core::updates::is_in_call(session.bridge()));
     assert_eq!(
-        session
-            .bridge()
-            .get_presence(1002)
-            .and_then(|p| p.desktop_status)
-            .as_deref(),
+        session.bridge().get_presence(1002).and_then(|p| p.desktop_status).as_deref(),
         Some("online")
     );
     assert_eq!(session.bridge().get_relationships().len(), 1);
+}
+
+#[test]
+fn e2e_rest_hooks_slash_commands_and_auth_scrubbing() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = Arc::new(RecordingRestTransport::default());
+    let session = build_full_session(tmp.path(), Some(transport.clone()), false, None);
 
     let typing_req = RestRequest {
         method: HttpMethod::Post,
@@ -527,18 +574,12 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let body_json: Value =
         serde_json::from_str(mutated_req.body.as_deref().unwrap()).expect("parse body");
     let content = body_json["content"].as_str().unwrap();
-    assert!(
-        content.contains("<t:1700000000:R>"),
-        "timestamp missing: {content}"
-    );
+    assert!(content.contains("<t:1700000000:R>"), "timestamp missing: {content}");
     assert!(
         content.contains("¯\\_(ツ)_/¯"),
         "text outside the code block must change: {content}"
     );
-    assert!(
-        content.contains("```:shrug:```"),
-        "the code block must stay: {content}"
-    );
+    assert!(content.contains("```:shrug:```"), "the code block must stay: {content}");
     assert!(
         !content.contains("utm_medium") && content.contains("ok=1"),
         "clean-links failed on outbound message: {content}"
@@ -570,6 +611,14 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     let recorded_reqs = transport.requests.lock();
     assert_eq!(recorded_reqs.len(), 1);
     assert!(!recorded_reqs[0].headers.contains_key("Authorization"));
+}
+
+#[test]
+fn e2e_wasm_code_highlight_and_drawer_ui_tick() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    sunrise_hooks::clear_all_endpoint_rules();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_full_session(tmp.path(), None, false, None);
 
     for (lang, snippet, expected_token) in [
         ("rust", "pub fn sunrise() -> u32 { 42 }", "pub"),
@@ -856,124 +905,173 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
     );
 }
 
-#[test]
-fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
-    let _guard = FULL_SESSION_LOCK.lock();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let upstream_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("upstream tokio rt");
+struct LoopbackProxyTestHarness {
+    _tmp: tempfile::TempDir,
+    rt: tokio::runtime::Runtime,
+    upstream_handle: tokio::task::JoinHandle<()>,
+    upstream_paths: Arc<Mutex<Vec<String>>>,
+    session: Arc<SunriseCoreSession>,
+    proxy_addr: std::net::SocketAddr,
+    client_tls: Arc<rustls::ClientConfig>,
+}
 
-    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-    let upstream_paths_srv = upstream_paths.clone();
+impl LoopbackProxyTestHarness {
+    fn start() -> Self {
+        sunrise_hooks::clear_all_endpoint_rules();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("upstream tokio rt");
 
-    let (upstream_addr, upstream_handle) = upstream_rt.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let paths = upstream_paths_srv.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        let paths = paths.clone();
-                        async move {
-                            let is_ws = req
-                                .headers()
-                                .get(http::header::UPGRADE)
-                                .and_then(|v| v.to_str().ok())
-                                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                                .unwrap_or(false);
-                            if is_ws {
-                                let uri = req.uri().to_string();
-                                let key = req
+        let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let upstream_paths_srv = upstream_paths.clone();
+
+        let (upstream_addr, upstream_handle) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let paths = upstream_paths_srv.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |mut req: Request<Incoming>| {
+                            let paths = paths.clone();
+                            async move {
+                                let is_ws = req
                                     .headers()
-                                    .get("sec-websocket-key")
+                                    .get(http::header::UPGRADE)
                                     .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let accept = derive_accept_key(key.as_bytes());
-                                let use_zstd = uri.contains("zstd-stream");
-                                tokio::spawn(async move {
-                                    if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                        let mut ws = WebSocketStream::from_raw_socket(
-                                            TokioIo::new(upgraded),
-                                            Role::Server,
-                                            None,
-                                        )
-                                        .await;
-                                        let payload = json!({
-                                            "op": 0,
-                                            "t": "MESSAGE_CREATE",
-                                            "s": 1,
-                                            "d": {
-                                                "id": "1300000000000010000",
-                                                "channel_id": "9001",
-                                                "author": { "id": "88", "username": "relay_bot", "discriminator": "0", "bot": false },
-                                                "content": "https://example.org/watch?utm_source=ws&v=7"
-                                            }
-                                        })
-                                        .to_string();
-                                        let wire = if use_zstd {
-                                            let mut enc = ZstdStreamCompressor::new(3).unwrap();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        } else {
-                                            let mut enc = ZlibStreamCompressor::default();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        };
-                                        let _ = ws.send(WsMessage::Binary(Bytes::from(wire))).await;
-                                        let _ = ws.send(WsMessage::Close(None)).await;
-                                    }
-                                });
-                                return Ok::<_, std::convert::Infallible>(
+                                    .map(|v| v.eq_ignore_ascii_case("websocket"))
+                                    .unwrap_or(false);
+                                if is_ws {
+                                    let uri = req.uri().to_string();
+                                    let key = req
+                                        .headers()
+                                        .get("sec-websocket-key")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let accept = derive_accept_key(key.as_bytes());
+                                    let use_zstd = uri.contains("zstd-stream");
+                                    tokio::spawn(async move {
+                                        if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
+                                            let mut ws = WebSocketStream::from_raw_socket(
+                                                TokioIo::new(upgraded),
+                                                Role::Server,
+                                                None,
+                                            )
+                                            .await;
+                                            let payload = json!({
+                                                "op": 0,
+                                                "t": "MESSAGE_CREATE",
+                                                "s": 1,
+                                                "d": {
+                                                    "id": "1300000000000010000",
+                                                    "channel_id": "9001",
+                                                    "author": { "id": "88", "username": "relay_bot", "discriminator": "0", "bot": false },
+                                                    "content": "https://example.org/watch?utm_source=ws&v=7"
+                                                }
+                                            })
+                                            .to_string();
+                                            let wire = if use_zstd {
+                                                let mut enc = ZstdStreamCompressor::new(3).unwrap();
+                                                enc.compress_frame(payload.as_bytes()).unwrap()
+                                            } else {
+                                                let mut enc = ZlibStreamCompressor::default();
+                                                enc.compress_frame(payload.as_bytes()).unwrap()
+                                            };
+                                            let _ = ws.send(WsMessage::Binary(Bytes::from(wire))).await;
+                                            let _ = ws.send(WsMessage::Close(None)).await;
+                                        }
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                                            .header(http::header::UPGRADE, "websocket")
+                                            .header(http::header::CONNECTION, "Upgrade")
+                                            .header("sec-websocket-accept", accept)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+                                paths
+                                    .lock()
+                                    .push(format!("{} {}", req.method(), req.uri()));
+                                Ok::<_, std::convert::Infallible>(
                                     Response::builder()
-                                        .status(StatusCode::SWITCHING_PROTOCOLS)
-                                        .header(http::header::UPGRADE, "websocket")
-                                        .header(http::header::CONNECTION, "Upgrade")
-                                        .header("sec-websocket-accept", accept)
-                                        .body(Full::new(Bytes::new()))
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(br#"{"upstream":true}"#)))
                                         .unwrap(),
-                                );
+                                )
                             }
-                            paths
-                                .lock()
-                                .push(format!("{} {}", req.method(), req.uri()));
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(br#"{"upstream":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .with_upgrades()
+                            .await;
                     });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
-                });
-            }
+                }
+            });
+            (addr, task)
         });
-        (addr, task)
-    });
 
-    let session = build_full_session(
-        tmp.path(),
-        None,
-        true,
-        Some(UpstreamOverride {
-            target_addr: upstream_addr,
-            use_tls: false,
-            sni_host: None,
-        }),
-    );
+        let session = build_full_session(
+            tmp.path(),
+            None,
+            true,
+            Some(UpstreamOverride {
+                target_addr: upstream_addr,
+                use_tls: false,
+                sni_host: None,
+            }),
+        );
+        let proxy_addr = session.loopback_proxy_addr().expect("proxy started");
+        let ca = session.ephemeral_ca().expect("ephemeral ca");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .unwrap();
+        #[allow(deprecated)]
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
 
-    let proxy_addr = session.loopback_proxy_addr().expect("proxy started");
-    let ca = session.ephemeral_ca().expect("ephemeral ca");
-    let thumbprint = session.ca_thumbprint_sha256().expect("ca thumbprint");
+        Self {
+            _tmp: tmp,
+            rt,
+            upstream_handle,
+            upstream_paths,
+            session,
+            proxy_addr,
+            client_tls,
+        }
+    }
+}
+
+impl Drop for LoopbackProxyTestHarness {
+    fn drop(&mut self) {
+        self.session.shutdown();
+        self.upstream_handle.abort();
+    }
+}
+
+#[test]
+fn e2e_loopback_proxy_ca_pinning_and_sentry_connect_blocking() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let harness = LoopbackProxyTestHarness::start();
+
+    let ca = harness.session.ephemeral_ca().expect("ephemeral ca");
+    let thumbprint = harness.session.ca_thumbprint_sha256().expect("ca thumbprint");
 
     assert!(should_allow_pinned_loopback_cert(
         &[ca.ca_cert_der()],
@@ -991,23 +1089,8 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
         &[0u8; 32],
     ));
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
-        .unwrap();
-    #[allow(deprecated)]
-    let client_tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
-
-    upstream_rt.block_on(async {
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    harness.rt.block_on(async {
+        let tcp = TcpStream::connect(harness.proxy_addr).await.unwrap();
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
         tokio::spawn(async move {
@@ -1020,15 +1103,23 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    });
+}
 
-        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+#[test]
+fn e2e_loopback_proxy_https_rest_telemetry_and_typing_filtering() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let harness = LoopbackProxyTestHarness::start();
+
+    harness.rt.block_on(async {
+        let mut tcp = TcpStream::connect(harness.proxy_addr).await.unwrap();
         tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
             .await
             .unwrap();
         let mut head = [0u8; 64];
         let n = tcp.read(&mut head).await.unwrap();
         assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
-        let tls = TlsConnector::from(client_tls.clone())
+        let tls = TlsConnector::from(harness.client_tls.clone())
             .connect(ServerName::try_from("discord.com").unwrap(), tcp)
             .await
             .unwrap();
@@ -1078,12 +1169,23 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
         assert_eq!(allowed_resp.status(), StatusCode::OK);
         let body = allowed_resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), br#"{"upstream":true}"#);
+    });
 
+    let seen = harness.upstream_paths.lock().clone();
+    assert_eq!(seen, vec!["GET /api/v9/channels/9001/messages"]);
+}
+
+#[test]
+fn e2e_loopback_proxy_compressed_ws_relay_zlib_zstd_and_stream_relay() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let harness = LoopbackProxyTestHarness::start();
+
+    harness.rt.block_on(async {
         for (query, comp) in [
             ("?v=10&encoding=json&compress=zlib-stream", GatewayCompression::ZlibStream),
             ("?v=10&encoding=json&compress=zstd-stream", GatewayCompression::ZstdStream),
         ] {
-            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let mut tcp = TcpStream::connect(harness.proxy_addr).await.unwrap();
             tcp.write_all(
                 b"CONNECT gateway.discord.gg:443 HTTP/1.1\r\nHost: gateway.discord.gg:443\r\n\r\n",
             )
@@ -1093,7 +1195,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             let n = tcp.read(&mut resp_buf).await.unwrap();
             assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("200"));
 
-            let tls = TlsConnector::from(client_tls.clone())
+            let tls = TlsConnector::from(harness.client_tls.clone())
                 .connect(ServerName::try_from("gateway.discord.gg").unwrap(), tcp)
                 .await
                 .unwrap();
@@ -1118,13 +1220,13 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             let parsed: Value = serde_json::from_slice(&plain).unwrap();
             assert_eq!(parsed["s"], 1);
             let content = parsed["d"]["content"].as_str().unwrap();
-            assert!(!content.contains("utm_source"), "clean-links must change the ws message: {content}");
+            assert!(
+                !content.contains("utm_source"),
+                "clean-links must change the ws message: {content}"
+            );
             assert!(content.contains("v=7"));
         }
     });
-
-    let seen = upstream_paths.lock().clone();
-    assert_eq!(seen, vec!["GET /api/v9/channels/9001/messages"]);
 
     let mut relay = GatewayStreamRelay::new(GatewayCompression::ZlibStream).unwrap();
     let mut enc = ZlibStreamCompressor::default();
@@ -1134,13 +1236,10 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
         )
         .unwrap();
     let res = relay
-        .process_inbound_chunk(&frame, session.bridge().gateway_pipeline())
+        .process_inbound_chunk(&frame, harness.session.bridge().gateway_pipeline())
         .unwrap();
     assert!(res.wire_bytes.is_some());
     assert_eq!(relay.seq_tracker().last_upstream_seq(), Some(42));
-
-    session.shutdown();
-    upstream_handle.abort();
 }
 
 #[test]

@@ -157,6 +157,12 @@ pub fn register_global_allocator(bridge: TrackingAllocatorBridge) {
     GLOBAL_LIVE_BYTES_PTR.store(bridge.live_bytes_ptr as usize, Ordering::Release);
 }
 
+pub fn clear_global_allocator() {
+    GLOBAL_ALLOC_FN.store(0, Ordering::Release);
+    GLOBAL_DEALLOC_FN.store(0, Ordering::Release);
+    GLOBAL_LIVE_BYTES_PTR.store(0, Ordering::Release);
+}
+
 pub fn global_allocator() -> Option<TrackingAllocatorBridge> {
     let alloc = GLOBAL_ALLOC_FN.load(Ordering::Acquire);
     let dealloc = GLOBAL_DEALLOC_FN.load(Ordering::Acquire);
