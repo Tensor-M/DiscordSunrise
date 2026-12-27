@@ -849,6 +849,56 @@ describe("@sunrise/sdk", () => {
     host.cleanup();
   });
 
+  test("raw.rest.send returns a Promise and supports deferred and rejected restResponder callbacks", async () => {
+    const host = createMockHost("async-rest");
+    const ctx = createSunriseClient("async-rest");
+
+    // raw.rest.send returns a Promise resolving to a JSON string
+    const rawPromise = host.raw.rest.send("GET", "/ping");
+    expect(rawPromise).toBeInstanceOf(Promise);
+    expect(JSON.parse(await rawPromise)).toEqual({ status: 200, headers: {}, body: "{}" });
+
+    // Deferred restResponder: request is recorded before settlement, response resolves when deferred settles
+    let resolveDeferred!: (resp: { status: number; headers: Record<string, string>; body: string }) => void;
+    let settled = false;
+    host.state.restResponder = () =>
+      new Promise((resolve) => {
+        resolveDeferred = resolve;
+      });
+
+    const pending = ctx.rest.post("/deferred", { ok: true }).then((resp) => {
+      settled = true;
+      return resp;
+    });
+
+    // Request is recorded immediately before responder settlement
+    expect(host.state.sentRest).toHaveLength(2);
+    expect(host.state.sentRest[1]).toEqual({
+      method: "POST",
+      path: "/deferred",
+      headers: {},
+      body: '{"ok":true}',
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    resolveDeferred({ status: 201, headers: { "x-async": "yes" }, body: '{"created":true}' });
+    expect(await pending).toEqual({
+      status: 201,
+      headers: { "x-async": "yes" },
+      body: '{"created":true}',
+    });
+    expect(settled).toBe(true);
+
+    // Rejected restResponder propagates error through ctx.rest.send
+    host.state.restResponder = async () => {
+      throw new Error("rest boom");
+    };
+    await expect(ctx.rest.get("/fail")).rejects.toThrow("rest boom");
+
+    host.cleanup();
+  });
+
   test("forwards all guiFacade methods on ui.gui to the active host", () => {
     const host = createMockHost("facade-coverage");
 

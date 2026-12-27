@@ -42,7 +42,7 @@ describe("what the core does not know", () => {
     cleanup();
   });
 
-  test("handles nullish, empty, and malformed JSON across API wrappers and ctx.fetch", async () => {
+  test("handles nullish, empty, and malformed JSON across API wrappers, ctx.fetch, and ctx.rest.send", async () => {
     const host = createMockHost("resilient");
     const badInputs: (string | null | undefined)[] = [undefined, null, "", "{bad"];
 
@@ -57,6 +57,10 @@ describe("what the core does not know", () => {
       setSunriseHost({
         ...host.raw,
         fetch: async () => bad as never,
+        rest: {
+          ...host.raw.rest,
+          send: async () => bad as never,
+        },
         store: {
           ...host.raw.store,
           listPresences: () => bad as never,
@@ -112,6 +116,7 @@ describe("what the core does not know", () => {
       expect(ctx.store.listPresences()).toEqual([]);
       expect(ctx.media.current("spotify")).toBeNull();
       expect(await ctx.fetch("https://example.invalid")).toEqual({ status: 0, headers: {}, body: "" });
+      expect(await ctx.rest.send("GET", "/channels/1")).toEqual({ status: 0, headers: {}, body: "" });
 
       let loadedCalls = 0;
       ctx.messages.onLoaded(() => {
