@@ -504,14 +504,17 @@ impl SunriseHostBridge {
             self.store_loaded_messages();
         }
         if event.name == "MESSAGE_DELETE" {
-            let deleted = serde_json::from_str::<serde_json::Value>(event.payload_json).ok();
-            let id = deleted.and_then(|deleted| deleted["id"].as_str()?.parse().ok());
+            let id = serde_json::from_str::<MessageDeleteId>(event.payload_json)
+                .ok()
+                .and_then(|deleted| deleted.id);
             if let Some(id) = id {
-                let answer = self.told_deletes.once(id, || self.tell_plugins_ref(event));
+                let answer = self
+                    .told_deletes
+                    .once(id, || self.tell_plugins_ref(event, Some(id)));
                 return answer.unwrap_or(GatewayInterceptOutcome::Pass);
             }
         }
-        self.tell_plugins_ref(event)
+        self.tell_plugins_ref(event, None)
     }
 
     pub fn dispatch_inbound_gateway(
@@ -535,17 +538,27 @@ impl SunriseHostBridge {
         }
     }
 
-    fn tell_plugins_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+    fn tell_plugins_ref(
+        &self,
+        event: GatewayEventRef<'_>,
+        deleted_message_id: Option<Snowflake>,
+    ) -> GatewayInterceptOutcome {
         let outcome = self.gateway_pipeline.process_inbound_ref(event);
         match &outcome {
             GatewayInterceptOutcome::Pass => {
-                let _ = self.shadow_store.ingest_event(event.name, event.payload_json);
+                if let Some(id) = deleted_message_id {
+                    self.shadow_store.mark_message_deleted(id);
+                } else {
+                    let _ = self.shadow_store.ingest_event(event.name, event.payload_json);
+                }
             }
             GatewayInterceptOutcome::MutateJson(mutated) => {
                 let _ = self.shadow_store.ingest_event(event.name, mutated);
             }
             GatewayInterceptOutcome::Drop => {
-                if event.name.eq_ignore_ascii_case("MESSAGE_DELETE")
+                if let Some(id) = deleted_message_id {
+                    self.shadow_store.mark_message_deleted(id);
+                } else if event.name.eq_ignore_ascii_case("MESSAGE_DELETE")
                     || event.name.eq_ignore_ascii_case("MESSAGE_DELETE_BULK")
                 {
                     let _ = self.shadow_store.ingest_event(event.name, event.payload_json);
@@ -618,6 +631,83 @@ impl SunriseHostBridge {
     pub fn plugin_svg_assets(&self) -> BTreeMap<String, Vec<String>> {
         self.plugin_svg_assets.read().clone()
     }
+}
+
+#[derive(serde::Deserialize)]
+struct MessageDeleteId {
+    #[serde(default, deserialize_with = "deserialize_optional_snowflake")]
+    id: Option<Snowflake>,
+}
+
+fn deserialize_optional_snowflake<'de, D>(deserializer: D) -> Result<Option<Snowflake>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SnowflakeVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SnowflakeVisitor {
+        type Value = Option<Snowflake>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a snowflake string or u64")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.parse::<u64>().ok())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(SnowflakeVisitor)
 }
 
 struct FastMetaTemplateContext<'a> {
@@ -1870,6 +1960,129 @@ mod template_context_tests {
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].plugin_id, "victim-plugin");
         assert_eq!(cmds[0].description, "v2");
+    }
+
+    #[test]
+    fn dispatch_inbound_message_delete_marks_deleted_on_pass_drop_and_mutated_id() {
+        use sunrise_data::EventPredicate;
+
+        // 1. Pass outcome (string snowflake and integer snowflake)
+        {
+            let bridge = test_bridge("delete-pass");
+            for id in [4001u64, 4002u64] {
+                let payload = format!(
+                    r#"{{"id":"{id}","channel_id":"2002","author":{{"id":"3003","username":"alice"}},"content":"msg {id}","timestamp":"2026-01-01T00:00:00Z"}}"#
+                );
+                bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                    name: "MESSAGE_CREATE",
+                    domain_id: 0,
+                    payload_json: &payload,
+                    seq: None,
+                    synthetic: false,
+                });
+            }
+
+            let out_str = bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                name: "MESSAGE_DELETE",
+                domain_id: 0,
+                payload_json: r#"{"id":"4001","channel_id":"2002"}"#,
+                seq: None,
+                synthetic: false,
+            });
+            assert_eq!(out_str, GatewayInterceptOutcome::Pass);
+            assert!(bridge.shadow_store().is_message_deleted(4001));
+            assert!(bridge.shadow_store().get_message(4001).unwrap().deleted);
+
+            let out_int = bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                name: "MESSAGE_DELETE",
+                domain_id: 0,
+                payload_json: r#"{"id":4002,"channel_id":"2002"}"#,
+                seq: None,
+                synthetic: false,
+            });
+            assert_eq!(out_int, GatewayInterceptOutcome::Pass);
+            assert!(bridge.shadow_store().is_message_deleted(4002));
+            assert!(bridge.shadow_store().get_message(4002).unwrap().deleted);
+        }
+
+        // 2. Drop outcome still marks message deleted in ShadowStore
+        {
+            let bridge = test_bridge("delete-drop");
+            bridge.gateway_pipeline().register_inbound_ref_fn(
+                "drop-delete",
+                1,
+                EventPredicate::for_events(["MESSAGE_DELETE"]),
+                |_ev| GatewayInterceptOutcome::Drop,
+            );
+            bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                name: "MESSAGE_CREATE",
+                domain_id: 0,
+                payload_json: r#"{"id":"4003","channel_id":"2002","author":{"id":"3003","username":"alice"},"content":"keep me","timestamp":"2026-01-01T00:00:00Z"}"#,
+                seq: None,
+                synthetic: false,
+            });
+
+            let outcome = bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                name: "MESSAGE_DELETE",
+                domain_id: 0,
+                payload_json: r#"{"id":"4003","channel_id":"2002"}"#,
+                seq: None,
+                synthetic: false,
+            });
+            assert_eq!(outcome, GatewayInterceptOutcome::Drop);
+            assert!(bridge.shadow_store().is_message_deleted(4003));
+            assert!(bridge.shadow_store().get_message(4003).unwrap().deleted);
+        }
+
+        // 3. MutateJson outcome respects rewritten id instead of original id
+        {
+            let bridge = test_bridge("delete-mutate");
+            bridge.gateway_pipeline().register_inbound_ref_fn(
+                "rewrite-delete-id",
+                1,
+                EventPredicate::for_events(["MESSAGE_DELETE"]),
+                |_ev| {
+                    GatewayInterceptOutcome::MutateJson(
+                        r#"{"id":"4005","channel_id":"2002"}"#.to_owned(),
+                    )
+                },
+            );
+            for id in [4004u64, 4005u64] {
+                let payload = format!(
+                    r#"{{"id":"{id}","channel_id":"2002","author":{{"id":"3003","username":"alice"}},"content":"msg {id}","timestamp":"2026-01-01T00:00:00Z"}}"#
+                );
+                bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                    name: "MESSAGE_CREATE",
+                    domain_id: 0,
+                    payload_json: &payload,
+                    seq: None,
+                    synthetic: false,
+                });
+            }
+
+            let outcome = bridge.dispatch_inbound_gateway_ref(GatewayEventRef {
+                name: "MESSAGE_DELETE",
+                domain_id: 0,
+                payload_json: r#"{"id":"4004","channel_id":"2002"}"#,
+                seq: None,
+                synthetic: false,
+            });
+            assert_eq!(
+                outcome,
+                GatewayInterceptOutcome::MutateJson(
+                    r#"{"id":"4005","channel_id":"2002"}"#.to_owned()
+                )
+            );
+            assert!(
+                !bridge.shadow_store().is_message_deleted(4004),
+                "original id 4004 must not be marked deleted when plugin rewrote id to 4005"
+            );
+            assert!(
+                bridge.shadow_store().is_message_deleted(4005),
+                "rewritten id 4005 must be marked deleted"
+            );
+            assert!(bridge.shadow_store().get_message(4005).unwrap().deleted);
+        }
     }
 }
 

@@ -31,6 +31,100 @@ pub const DEFAULT_EDIT_HISTORY_CAP: usize = 4_000;
 pub const MAX_MESSAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
 const DM_TYPES: [u8; 2] = [1, 3];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowEventKind {
+    Ready,
+    ReadySupplemental,
+    GuildCreate,
+    InitialGuild,
+    PassiveUpdateV1,
+    PassiveUpdateV2,
+    CallCreate,
+    GuildUpdate,
+    GuildDelete,
+    GuildRoleCreate,
+    GuildRoleUpdate,
+    GuildRoleDelete,
+    ChannelCreate,
+    ChannelUpdate,
+    ChannelDelete,
+    GuildMemberAdd,
+    GuildMemberUpdate,
+    GuildMemberRemove,
+    MessageCreate,
+    MessageUpdate,
+    MessageDelete,
+    MessageDeleteBulk,
+    VoiceStateUpdate,
+    PresenceUpdate,
+    SessionsReplace,
+    PresencesReplace,
+    GuildMemberListUpdate,
+    GuildMembersChunk,
+    ThreadMemberListUpdate,
+    ChannelRecipientAdd,
+    ChannelRecipientRemove,
+    RelationshipAdd,
+    RelationshipRemove,
+    TypingStart,
+    MessageAck,
+    UserGuildSettingsUpdate,
+    UserUpdate,
+}
+
+impl ShadowEventKind {
+    fn from_name(name: &str) -> Option<Self> {
+        let bytes = name.as_bytes();
+        let len = bytes.len();
+        if len > 32 {
+            return None;
+        }
+        let mut buf = [0u8; 32];
+        buf[..len].copy_from_slice(bytes);
+        buf[..len].make_ascii_uppercase();
+        match &buf[..len] {
+            b"READY" => Some(Self::Ready),
+            b"READY_SUPPLEMENTAL" => Some(Self::ReadySupplemental),
+            b"GUILD_CREATE" => Some(Self::GuildCreate),
+            b"INITIAL_GUILD" => Some(Self::InitialGuild),
+            b"PASSIVE_UPDATE_V1" => Some(Self::PassiveUpdateV1),
+            b"PASSIVE_UPDATE_V2" => Some(Self::PassiveUpdateV2),
+            b"CALL_CREATE" => Some(Self::CallCreate),
+            b"GUILD_UPDATE" => Some(Self::GuildUpdate),
+            b"GUILD_DELETE" => Some(Self::GuildDelete),
+            b"GUILD_ROLE_CREATE" => Some(Self::GuildRoleCreate),
+            b"GUILD_ROLE_UPDATE" => Some(Self::GuildRoleUpdate),
+            b"GUILD_ROLE_DELETE" => Some(Self::GuildRoleDelete),
+            b"CHANNEL_CREATE" => Some(Self::ChannelCreate),
+            b"CHANNEL_UPDATE" => Some(Self::ChannelUpdate),
+            b"CHANNEL_DELETE" => Some(Self::ChannelDelete),
+            b"GUILD_MEMBER_ADD" => Some(Self::GuildMemberAdd),
+            b"GUILD_MEMBER_UPDATE" => Some(Self::GuildMemberUpdate),
+            b"GUILD_MEMBER_REMOVE" => Some(Self::GuildMemberRemove),
+            b"MESSAGE_CREATE" => Some(Self::MessageCreate),
+            b"MESSAGE_UPDATE" => Some(Self::MessageUpdate),
+            b"MESSAGE_DELETE" => Some(Self::MessageDelete),
+            b"MESSAGE_DELETE_BULK" => Some(Self::MessageDeleteBulk),
+            b"VOICE_STATE_UPDATE" => Some(Self::VoiceStateUpdate),
+            b"PRESENCE_UPDATE" => Some(Self::PresenceUpdate),
+            b"SESSIONS_REPLACE" => Some(Self::SessionsReplace),
+            b"PRESENCES_REPLACE" => Some(Self::PresencesReplace),
+            b"GUILD_MEMBER_LIST_UPDATE" => Some(Self::GuildMemberListUpdate),
+            b"GUILD_MEMBERS_CHUNK" => Some(Self::GuildMembersChunk),
+            b"THREAD_MEMBER_LIST_UPDATE" => Some(Self::ThreadMemberListUpdate),
+            b"CHANNEL_RECIPIENT_ADD" => Some(Self::ChannelRecipientAdd),
+            b"CHANNEL_RECIPIENT_REMOVE" => Some(Self::ChannelRecipientRemove),
+            b"RELATIONSHIP_ADD" => Some(Self::RelationshipAdd),
+            b"RELATIONSHIP_REMOVE" => Some(Self::RelationshipRemove),
+            b"TYPING_START" => Some(Self::TypingStart),
+            b"MESSAGE_ACK" => Some(Self::MessageAck),
+            b"USER_GUILD_SETTINGS_UPDATE" => Some(Self::UserGuildSettingsUpdate),
+            b"USER_UPDATE" => Some(Self::UserUpdate),
+            _ => None,
+        }
+    }
+}
+
 struct LruNode {
     record: MessageRecord,
     json: Arc<str>,
@@ -311,47 +405,66 @@ impl ShadowStore {
     }
 
     pub fn ingest_event(&self, event_name: &str, payload_json: &str) -> Result<(), DataError> {
-        let upper = event_name.to_ascii_uppercase();
-        let value: Value = match upper.as_str() {
-            "READY" | "READY_SUPPLEMENTAL" => login::read_login_fields(payload_json)?,
+        let Some(kind) = ShadowEventKind::from_name(event_name) else {
+            return Ok(());
+        };
+        let value: Value = match kind {
+            ShadowEventKind::Ready | ShadowEventKind::ReadySupplemental => {
+                login::read_login_fields(payload_json)?
+            }
             _ => serde_json::from_str(payload_json)?,
         };
-        let data = value.get("d").unwrap_or(&value);
-        match upper.as_str() {
-            "READY" => self.handle_ready(data),
-            "READY_SUPPLEMENTAL" => self.handle_ready_supplemental(data),
-            "GUILD_CREATE" | "INITIAL_GUILD" => self.handle_guild_create(data),
-            "PASSIVE_UPDATE_V1" | "PASSIVE_UPDATE_V2" => self.handle_passive_update(data),
-            "CALL_CREATE" => self.handle_call_create(data),
-            "GUILD_UPDATE" => self.handle_guild_update(data),
-            "GUILD_DELETE" => self.handle_guild_delete(data),
-            "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => self.handle_role_upsert(data),
-            "GUILD_ROLE_DELETE" => self.handle_role_delete(data),
-            "CHANNEL_CREATE" | "CHANNEL_UPDATE" => self.handle_channel_upsert(data),
-            "CHANNEL_DELETE" => self.handle_channel_delete(data),
-            "GUILD_MEMBER_ADD" => self.handle_member_upsert(data, true),
-            "GUILD_MEMBER_UPDATE" => self.handle_member_upsert(data, false),
-            "GUILD_MEMBER_REMOVE" => self.handle_member_remove(data),
-            "MESSAGE_CREATE" => self.handle_message_create(data),
-            "MESSAGE_UPDATE" => self.handle_message_update(data),
-            "MESSAGE_DELETE" => self.handle_message_delete(data),
-            "MESSAGE_DELETE_BULK" => self.handle_message_delete_bulk(data),
-            "VOICE_STATE_UPDATE" => self.handle_voice_state_update(data),
-            "PRESENCE_UPDATE" => self.handle_presence_update(data),
-            "SESSIONS_REPLACE" => self.handle_own_sessions(data),
-            "PRESENCES_REPLACE"
-            | "GUILD_MEMBER_LIST_UPDATE"
-            | "GUILD_MEMBERS_CHUNK"
-            | "THREAD_MEMBER_LIST_UPDATE" => self.handle_people(&upper, data),
-            "CHANNEL_RECIPIENT_ADD" => self.handle_recipient(data, true),
-            "CHANNEL_RECIPIENT_REMOVE" => self.handle_recipient(data, false),
-            "RELATIONSHIP_ADD" => self.handle_relationship_add(data),
-            "RELATIONSHIP_REMOVE" => self.handle_relationship_remove(data),
-            "TYPING_START" => self.handle_typing_start(data),
-            "MESSAGE_ACK" => self.handle_message_ack(data),
-            "USER_GUILD_SETTINGS_UPDATE" => self.server_mutes.read_update(data),
-            "USER_UPDATE" => self.handle_user_update(data),
-            _ => {}
+        let unwrapped = value.get("d");
+        let data = unwrapped.unwrap_or(&value);
+        match kind {
+            ShadowEventKind::Ready => self.handle_ready(data),
+            ShadowEventKind::ReadySupplemental => self.handle_ready_supplemental(data),
+            ShadowEventKind::GuildCreate | ShadowEventKind::InitialGuild => {
+                self.handle_guild_create(data)
+            }
+            ShadowEventKind::PassiveUpdateV1 | ShadowEventKind::PassiveUpdateV2 => {
+                self.handle_passive_update(data)
+            }
+            ShadowEventKind::CallCreate => self.handle_call_create(data),
+            ShadowEventKind::GuildUpdate => self.handle_guild_update(data),
+            ShadowEventKind::GuildDelete => self.handle_guild_delete(data),
+            ShadowEventKind::GuildRoleCreate | ShadowEventKind::GuildRoleUpdate => {
+                self.handle_role_upsert(data)
+            }
+            ShadowEventKind::GuildRoleDelete => self.handle_role_delete(data),
+            ShadowEventKind::ChannelCreate | ShadowEventKind::ChannelUpdate => {
+                self.handle_channel_upsert(data)
+            }
+            ShadowEventKind::ChannelDelete => self.handle_channel_delete(data),
+            ShadowEventKind::GuildMemberAdd => self.handle_member_upsert(data, true),
+            ShadowEventKind::GuildMemberUpdate => self.handle_member_upsert(data, false),
+            ShadowEventKind::GuildMemberRemove => self.handle_member_remove(data),
+            ShadowEventKind::MessageCreate => {
+                let raw_json = unwrapped.is_none().then_some(payload_json);
+                self.handle_message_create(data, raw_json);
+            }
+            ShadowEventKind::MessageUpdate => self.handle_message_update(data),
+            ShadowEventKind::MessageDelete => self.handle_message_delete(data),
+            ShadowEventKind::MessageDeleteBulk => self.handle_message_delete_bulk(data),
+            ShadowEventKind::VoiceStateUpdate => self.handle_voice_state_update(data),
+            ShadowEventKind::PresenceUpdate => self.handle_presence_update(data),
+            ShadowEventKind::SessionsReplace => self.handle_own_sessions(data),
+            ShadowEventKind::PresencesReplace => self.handle_people("PRESENCES_REPLACE", data),
+            ShadowEventKind::GuildMemberListUpdate => {
+                self.handle_people("GUILD_MEMBER_LIST_UPDATE", data)
+            }
+            ShadowEventKind::GuildMembersChunk => self.handle_people("GUILD_MEMBERS_CHUNK", data),
+            ShadowEventKind::ThreadMemberListUpdate => {
+                self.handle_people("THREAD_MEMBER_LIST_UPDATE", data)
+            }
+            ShadowEventKind::ChannelRecipientAdd => self.handle_recipient(data, true),
+            ShadowEventKind::ChannelRecipientRemove => self.handle_recipient(data, false),
+            ShadowEventKind::RelationshipAdd => self.handle_relationship_add(data),
+            ShadowEventKind::RelationshipRemove => self.handle_relationship_remove(data),
+            ShadowEventKind::TypingStart => self.handle_typing_start(data),
+            ShadowEventKind::MessageAck => self.handle_message_ack(data),
+            ShadowEventKind::UserGuildSettingsUpdate => self.server_mutes.read_update(data),
+            ShadowEventKind::UserUpdate => self.handle_user_update(data),
         }
         Ok(())
     }
@@ -380,6 +493,7 @@ impl ShadowStore {
                 },
             );
         }
+        let mut modified = false;
         if message.guild_id.is_none() {
             message.guild_id = self
                 .channels
@@ -387,10 +501,15 @@ impl ShadowStore {
                 .and_then(|channel| channel.guild_id);
             if let (Some(guild_id), Some(fields)) = (message.guild_id, value.as_object_mut()) {
                 fields.insert("guild_id".to_owned(), guild_id.to_string().into());
+                modified = true;
             }
         }
         self.users.entry(author.id).or_insert(author);
-        let json: Arc<str> = value.to_string().into();
+        let json: Arc<str> = if modified {
+            value.to_string().into()
+        } else {
+            Arc::from(json)
+        };
         self.messages.write().upsert(message, json.clone());
         Some(json)
     }
@@ -690,7 +809,7 @@ impl ShadowStore {
         }
     }
 
-    fn handle_message_create(&self, data: &Value) {
+    fn handle_message_create(&self, data: &Value, raw_json: Option<&str>) {
         if let Some(author) = data.get("author").and_then(parse_user) {
             let author_id = author.id;
             self.users.insert(author_id, author);
@@ -713,16 +832,20 @@ impl ShadowStore {
             if let Some(mut ch) = self.channels.get_mut(&msg.channel_id) {
                 ch.last_message_id = Some(msg.id);
             }
-            self.insert_message_record(msg, data);
+            self.insert_message_record(msg, data, raw_json);
         }
     }
 
-    fn insert_message_record(&self, mut msg: MessageRecord, data: &Value) {
+    fn insert_message_record(&self, mut msg: MessageRecord, data: &Value, raw_json: Option<&str>) {
         let is_deleted = self.deleted_messages.read().contains(&msg.id);
         if is_deleted {
             msg.deleted = true;
         }
-        self.messages.write().upsert(msg, data.to_string().into());
+        let json: Arc<str> = match raw_json {
+            Some(raw) => Arc::from(raw),
+            None => data.to_string().into(),
+        };
+        self.messages.write().upsert(msg, json);
     }
 
     fn handle_message_update(&self, data: &Value) {
@@ -787,7 +910,7 @@ impl ShadowStore {
         edits.entry(msg_id).or_default().push(edit);
     }
 
-    fn mark_message_deleted(&self, msg_id: Snowflake) {
+    pub fn mark_message_deleted(&self, msg_id: Snowflake) {
         {
             let mut deleted = self.deleted_messages.write();
             if deleted.insert(msg_id) {
