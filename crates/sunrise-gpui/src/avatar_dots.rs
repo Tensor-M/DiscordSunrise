@@ -15,6 +15,7 @@ use sunrise_abi::{
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
 use crate::dom_mutations::mutation_engine;
+use crate::ffi_guard;
 use crate::node_tree::{HostId, add_to_node, shared_text, user_of_profile};
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
 use crate::theme_tokens::MIN_VALID_USER_PTR;
@@ -409,7 +410,54 @@ fn with_styles<T>(run: impl FnOnce(&dyn PhoenixHostOps, Styles<'_>) -> T) -> Opt
     Some(run(materializer.host().as_ref(), (&patcher, &tokens)))
 }
 
-fn put_on(avatar: PhoenixAnyElement, cover: PhoenixAnyElement) -> PhoenixAnyElement {
+struct CoverGuard(Option<PhoenixAnyElement>);
+
+impl CoverGuard {
+    fn new(element: PhoenixAnyElement) -> Self {
+        Self(Some(element))
+    }
+
+    fn element(&self) -> Option<PhoenixAnyElement> {
+        self.0
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CoverGuard {
+    fn drop(&mut self) {
+        if let Some(element) = self.0.take() {
+            with_styles(|host, _| host.release_any_element(element));
+        }
+    }
+}
+
+fn is_valid_out_ptr<T>(out: *const T) -> bool {
+    if !ffi_guard::is_valid_user_ptr(out) {
+        return false;
+    }
+    let addr = out as usize;
+    if !addr.is_multiple_of(std::mem::align_of::<T>()) {
+        return false;
+    }
+    let size = std::mem::size_of::<T>();
+    if size > 0 {
+        let Some(end) = addr.checked_add(size - 1) else {
+            return false;
+        };
+        if !ffi_guard::is_valid_user_addr(end) {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_on(avatar: PhoenixAnyElement, mut cover: CoverGuard) -> PhoenixAnyElement {
+    let Some(cover_elem) = cover.element() else {
+        return avatar;
+    };
     let both = with_styles(|host, (patcher, tokens)| {
         let mut around = [0; PHOENIX_DIV_SIZE];
         host.gpui_div_new(&mut around);
@@ -424,11 +472,10 @@ fn put_on(avatar: PhoenixAnyElement, cover: PhoenixAnyElement) -> PhoenixAnyElem
         if push_child_into_phoenix_div(host, &mut around, avatar).is_err() {
             let empty = host.gpui_div_into_any(&mut around);
             host.release_any_element(empty);
-            host.release_any_element(cover);
             return avatar;
         }
-        if push_child_into_phoenix_div(host, &mut around, cover).is_err() {
-            host.release_any_element(cover);
+        if push_child_into_phoenix_div(host, &mut around, cover_elem).is_ok() {
+            cover.disarm();
         }
         host.gpui_div_into_any(&mut around)
     });
@@ -546,7 +593,7 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
         "sunrise_gpui_avatar_detour",
         {
             let orig = ORIG_GPUI.load(Ordering::Acquire);
-            if orig.is_null() {
+            if orig.is_null() || !is_valid_out_ptr(out) {
                 return out as *mut c_void;
             }
             let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
@@ -556,17 +603,21 @@ pub unsafe extern "C" fn sunrise_gpui_avatar_detour(
             let (Some(described), Some(cover)) = (described, cover) else {
                 return unsafe { orig(out, avatar, window, app) };
             };
+            let cover = CoverGuard::new(cover);
             unsafe {
                 described.hide_dot();
                 let result = orig(out, avatar, window, app);
                 done.set(Some(result));
-                out.write(put_on(out.read(), cover));
+                if is_valid_out_ptr(out) {
+                    let wrapped = put_on(out.read(), cover);
+                    out.write(wrapped);
+                }
                 result
             }
         },
         fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_GPUI.load(Ordering::Acquire);
-            if orig.is_null() {
+            if orig.is_null() || !is_valid_out_ptr(out) {
                 out as *mut c_void
             } else {
                 let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
@@ -588,7 +639,12 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
         {
             let orig = ORIG_NATIVE.load(Ordering::Acquire);
             if orig.is_null() {
-                unsafe { (out as *mut usize).write(0) };
+                if is_valid_out_ptr(out as *const usize) {
+                    unsafe { (out as *mut usize).write(0) };
+                }
+                return out as *mut c_void;
+            }
+            if !is_valid_out_ptr(out) {
                 return out as *mut c_void;
             }
             let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
@@ -599,15 +655,15 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
             let (Some(described), Some(cover)) = (described, cover) else {
                 return unsafe { orig(out, component, window, app) };
             };
+            let cover = CoverGuard::new(cover);
             unsafe {
                 let before = described.hide_dot();
                 let result = orig(out, component, window, app);
                 done.set(Some(result));
                 described.restore_dot(before);
-                if (out as *const usize).read() == 0 {
-                    with_styles(|host, _| host.release_any_element(cover));
-                } else {
-                    out.write(put_on(out.read(), cover));
+                if is_valid_out_ptr(out) && (out as *const usize).read() != 0 {
+                    let wrapped = put_on(out.read(), cover);
+                    out.write(wrapped);
                 }
                 result
             }
@@ -615,9 +671,11 @@ pub unsafe extern "C" fn sunrise_native_avatar_detour(
         fallback => done.get().unwrap_or_else(|| {
             let orig = ORIG_NATIVE.load(Ordering::Acquire);
             if orig.is_null() {
-                if !out.is_null() {
+                if is_valid_out_ptr(out as *const usize) {
                     unsafe { (out as *mut usize).write(0) };
                 }
+                out as *mut c_void
+            } else if !is_valid_out_ptr(out) {
                 out as *mut c_void
             } else {
                 let orig: FnAvatar = unsafe { std::mem::transmute(orig) };
@@ -815,5 +873,116 @@ mod tests {
         assert_eq!(DotSize::new(3).unwrap().width(), 12.0);
         assert_eq!(DotSize::new(8).unwrap().width(), 18.0);
         assert_eq!(DotSize::new(13), None);
+    }
+
+    #[test]
+    fn is_valid_out_ptr_checks_range_alignment_and_end_bounds() {
+        let elem = PhoenixAnyElement::empty();
+        let elem_ptr = &raw const elem;
+        assert!(is_valid_out_ptr(elem_ptr));
+        assert!(is_valid_out_ptr(elem_ptr as *const usize));
+
+        assert!(!is_valid_out_ptr(std::ptr::null::<PhoenixAnyElement>()));
+        assert!(!is_valid_out_ptr(std::ptr::null::<usize>()));
+
+        let misaligned = ((elem_ptr as usize) + 1) as *const PhoenixAnyElement;
+        assert!(!is_valid_out_ptr(misaligned));
+
+        let low = (ffi_guard::MIN_VALID_USER_PTR - 8) as *const PhoenixAnyElement;
+        assert!(!is_valid_out_ptr(low));
+
+        let end_overflow = ((ffi_guard::MAX_VALID_USER_PTR - std::mem::size_of::<PhoenixAnyElement>() + 8)
+            & !(std::mem::align_of::<PhoenixAnyElement>() - 1))
+            as *const PhoenixAnyElement;
+        assert!(!is_valid_out_ptr(end_overflow));
+    }
+
+    #[test]
+    fn avatar_detours_handle_null_out_pointers_safely() {
+        unsafe extern "C" fn unreachable_orig(
+            _out: *mut PhoenixAnyElement,
+            _avatar: *mut u8,
+            _window: *mut c_void,
+            _app: *mut c_void,
+        ) -> *mut c_void {
+            panic!("orig must not be called with a null out pointer");
+        }
+
+        let prev_gpui = ORIG_GPUI.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let prev_native = ORIG_NATIVE.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let null_out = std::ptr::null_mut::<PhoenixAnyElement>();
+        let null_u8 = std::ptr::null_mut::<u8>();
+        let null_void = std::ptr::null_mut::<c_void>();
+
+        // Both detours return null safely when orig is null and out is null.
+        let res_gpui = unsafe { sunrise_gpui_avatar_detour(null_out, null_u8, null_void, null_void) };
+        assert!(res_gpui.is_null());
+        let res_native =
+            unsafe { sunrise_native_avatar_detour(null_out, null_u8, null_void, null_void) };
+        assert!(res_native.is_null());
+
+        // Even with orig installed, null out returns null without calling orig or dereferencing out.
+        ORIG_GPUI.store(unreachable_orig as *mut c_void, Ordering::Release);
+        ORIG_NATIVE.store(unreachable_orig as *mut c_void, Ordering::Release);
+        let res_gpui = unsafe { sunrise_gpui_avatar_detour(null_out, null_u8, null_void, null_void) };
+        assert!(res_gpui.is_null());
+        let res_native =
+            unsafe { sunrise_native_avatar_detour(null_out, null_u8, null_void, null_void) };
+        assert!(res_native.is_null());
+
+        ORIG_GPUI.store(prev_gpui, Ordering::Release);
+        ORIG_NATIVE.store(prev_native, Ordering::Release);
+    }
+
+    #[test]
+    fn cover_guard_releases_element_on_panic_unwind_and_skips_when_disarmed() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use sunrise_abi::LocatorTable;
+
+        use crate::dom_mutations::{GuiMutationEngine, register_global_mutation_engine};
+        use crate::seams::{SeamCoordinator, register_global_seam_coordinator};
+        use crate::splicer::{
+            PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, SimulatedPhoenixHostOps, VNodeMaterializer,
+            register_global_materializer,
+        };
+
+        let host = Arc::new(SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET));
+        register_global_materializer(Arc::new(VNodeMaterializer::new(
+            host.clone(),
+            StyleRefinementPatcher::canonical(),
+        )));
+        register_global_seam_coordinator(Arc::new(SeamCoordinator::from_locators(
+            &LocatorTable::default(),
+        )));
+        register_global_mutation_engine(Arc::new(GuiMutationEngine::new()));
+
+        let materializer = global_materializer().expect("materializer registered");
+        let active_host = materializer.host();
+        let before_live = active_host.read_live_bytes();
+
+        let mut div = [0u8; PHOENIX_DIV_SIZE];
+        active_host.gpui_div_new(&mut div);
+        let cover = active_host.gpui_div_into_any(&mut div);
+        assert!(active_host.read_live_bytes() > before_live);
+
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = CoverGuard::new(cover);
+            panic!("simulated panic before cover ownership transfer");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(active_host.read_live_bytes(), before_live);
+
+        // Disarming prevents Drop from releasing the transferred element.
+        let mut div2 = [0u8; PHOENIX_DIV_SIZE];
+        active_host.gpui_div_new(&mut div2);
+        let cover2 = active_host.gpui_div_into_any(&mut div2);
+        assert!(active_host.read_live_bytes() > before_live);
+        {
+            let mut guard = CoverGuard::new(cover2);
+            guard.disarm();
+        }
+        assert!(active_host.read_live_bytes() > before_live);
+        active_host.release_any_element(cover2);
+        assert_eq!(active_host.read_live_bytes(), before_live);
     }
 }

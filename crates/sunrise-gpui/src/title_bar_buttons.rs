@@ -8,8 +8,8 @@ use sunrise_abi::{HandlerId, LocatorTable, RVA_ICON_TABLE, TitleBarButtonSpec, U
 
 use crate::chatbar::RC_PINNED_SENTINEL;
 use crate::dom_mutations::insert_child_into_phoenix_div;
+use crate::ffi_guard;
 use crate::interaction::emit_owned_ui_event;
-use crate::redraw::read_at;
 use crate::seams::global_seam_coordinator;
 use crate::settings_shell::{invalidate_phoenix_window, make_counted_shared_string_24};
 use crate::splicer::{PHOENIX_DIV_SIZE, PhoenixAnyElement, VNodeMaterializer};
@@ -34,7 +34,7 @@ static MOUSE_DOWNS: AtomicU64 = AtomicU64::new(0);
 static LISTENER_CALLS: AtomicU64 = AtomicU64::new(0);
 static SENT_CLICKS: AtomicU64 = AtomicU64::new(0);
 static ICON_TABLE: AtomicUsize = AtomicUsize::new(0);
-static ICONS: OnceLock<FxHashMap<&'static str, usize>> = OnceLock::new();
+static ICONS: OnceLock<FxHashMap<String, usize>> = OnceLock::new();
 static CLICK_TARGETS: Mutex<Vec<&'static ClickTarget>> = Mutex::new(Vec::new());
 
 static CLICK_VTABLE: ClickVtable = ClickVtable {
@@ -120,23 +120,30 @@ pub fn discord_icon(path: &str) -> Option<usize> {
     icons.get(path).copied()
 }
 
-unsafe fn read_icons(table: usize) -> FxHashMap<&'static str, usize> {
+unsafe fn read_icons(table: usize) -> FxHashMap<String, usize> {
     unsafe {
-        let list: usize = read_at(table, 0);
-        let [icons, len]: [usize; 2] = read_at(list, 0);
+        let Some(list) = ffi_guard::checked_read_at::<usize>(table, 0) else {
+            return FxHashMap::default();
+        };
+        let Some([icons, len]) = ffi_guard::checked_read_at::<[usize; 2]>(list, 0) else {
+            return FxHashMap::default();
+        };
+        if !ffi_guard::is_valid_user_addr(icons) {
+            return FxHashMap::default();
+        }
         (0..len.min(MAX_ICONS))
             .filter_map(|icon| {
-                let [variants, count]: [usize; 2] =
-                    read_at(icons + icon * ICON_SIZE, ICON_VARIANTS);
+                let entry = icons.checked_add(icon.checked_mul(ICON_SIZE)?)?;
+                let [variants, count] =
+                    ffi_guard::checked_read_at::<[usize; 2]>(entry, ICON_VARIANTS)?;
                 if count == 0 {
                     return None;
                 }
-                let [path, len]: [usize; 2] = read_at(variants, VARIANT_PATH);
-                if len > MAX_ICON_PATH {
-                    return None;
-                }
-                let path = std::slice::from_raw_parts(path as *const u8, len);
-                Some((std::str::from_utf8(path).ok()?, icon))
+                let [path, path_len] =
+                    ffi_guard::checked_read_at::<[usize; 2]>(variants, VARIANT_PATH)?;
+                let bytes =
+                    ffi_guard::bounded_raw_slice(path as *const u8, path_len, MAX_ICON_PATH)?;
+                Some((std::str::from_utf8(bytes).ok()?.to_owned(), icon))
             })
             .collect()
     }
@@ -248,6 +255,26 @@ fn click_target(plugin_id: &str, button_id: &str) -> &'static ClickTarget {
     target
 }
 
+fn is_valid_button_name_ptr(ptr: *const c_void) -> bool {
+    if !ffi_guard::is_valid_user_ptr(ptr) {
+        return false;
+    }
+    let addr = ptr as usize;
+    if !addr.is_multiple_of(align_of::<ButtonName>()) {
+        return false;
+    }
+    let size = size_of::<ButtonName>();
+    if size > 0 {
+        let Some(end) = addr.checked_add(size - 1) else {
+            return false;
+        };
+        if !ffi_guard::is_valid_user_addr(end) {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe extern "C" fn button_clicked(
     name: *mut c_void,
     _event: *mut c_void,
@@ -257,10 +284,13 @@ unsafe extern "C" fn button_clicked(
     sunrise_abi::ffi_guard!(
         "button_clicked",
         {
-        LISTENER_CALLS.fetch_add(1, Ordering::Relaxed);
-        let name = unsafe { &*name.cast::<ButtonName>() };
-        click_title_bar_button(&name.plugin_id, &name.button_id);
-    },
+            if !is_valid_button_name_ptr(name) {
+                return;
+            }
+            LISTENER_CALLS.fetch_add(1, Ordering::Relaxed);
+            let name = unsafe { &*name.cast::<ButtonName>() };
+            click_title_bar_button(&name.plugin_id, &name.button_id);
+        },
         fallback => (),
     )
 }
@@ -420,5 +450,78 @@ mod tests {
         assert_eq!(mine(), [button("own-2")]);
         remove_title_bar_button("own-2", "a");
         assert_eq!(mine(), []);
+    }
+
+    #[test]
+    fn read_icons_rejects_null_out_of_range_zero_len_and_oversized_entries() {
+        #[repr(C)]
+        struct RawVariant([usize; 3], usize, usize);
+        #[repr(C)]
+        struct Icon([usize; 2], *const RawVariant, usize, [usize; 6]);
+
+        // Null and out-of-range table addresses return empty without reading.
+        assert!(unsafe { read_icons(0) }.is_empty());
+        assert!(unsafe { read_icons(ffi_guard::MIN_VALID_USER_PTR - 1) }.is_empty());
+        assert!(unsafe { read_icons(ffi_guard::MAX_VALID_USER_PTR) }.is_empty());
+
+        // Table pointing to an invalid list pointer returns empty.
+        let invalid_list: usize = 0;
+        assert!(unsafe { read_icons(&raw const invalid_list as usize) }.is_empty());
+
+        // List pointing to an invalid icons pointer returns empty.
+        let bad_icons_list = [0usize, 4];
+        let bad_icons_table = bad_icons_list.as_ptr();
+        assert!(unsafe { read_icons(&raw const bad_icons_table as usize) }.is_empty());
+
+        // Mixed table: null path, zero-length path, oversized path, out-of-range path,
+        // out-of-range variants pointer, and one valid entry.
+        let valid_path = b"icons/Valid.svg";
+        let oversized_path = vec![b'a'; MAX_ICON_PATH + 1];
+        let v_null_path = RawVariant([0; 3], 0, 0);
+        let v_zero_len = RawVariant([0; 3], valid_path.as_ptr() as usize, 0);
+        let v_oversized =
+            RawVariant([0; 3], oversized_path.as_ptr() as usize, oversized_path.len());
+        let v_out_of_range = RawVariant([0; 3], ffi_guard::MAX_VALID_USER_PTR - 2, 8);
+        let v_valid = RawVariant([0; 3], valid_path.as_ptr() as usize, valid_path.len());
+
+        let icons = [
+            Icon([0; 2], &v_null_path, 1, [0; 6]),
+            Icon([0; 2], &v_zero_len, 1, [0; 6]),
+            Icon([0; 2], &v_oversized, 1, [0; 6]),
+            Icon([0; 2], &v_out_of_range, 1, [0; 6]),
+            Icon([0; 2], (ffi_guard::MIN_VALID_USER_PTR - 1) as *const RawVariant, 1, [0; 6]),
+            Icon([0; 2], &v_valid, 1, [0; 6]),
+        ];
+        assert_eq!(size_of::<Icon>(), ICON_SIZE);
+        let list = [icons.as_ptr() as usize, icons.len()];
+        let table = list.as_ptr();
+        let found = unsafe { read_icons(&raw const table as usize) };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.get("icons/Valid.svg"), Some(&5));
+    }
+
+    #[test]
+    fn button_clicked_ignores_null_misaligned_and_out_of_range_name_pointers() {
+        let target = click_target("guard-test", "a");
+        let valid_ptr = &raw const target.name as *const c_void;
+        assert!(is_valid_button_name_ptr(valid_ptr));
+
+        let misaligned_ptr = ((valid_ptr as usize) + 1) as *mut c_void;
+        let low_ptr = (ffi_guard::MIN_VALID_USER_PTR - 8) as *mut c_void;
+        let end_overflow_ptr =
+            ((ffi_guard::MAX_VALID_USER_PTR - size_of::<ButtonName>() + 8) & !(align_of::<ButtonName>() - 1))
+                as *mut c_void;
+
+        assert!(!is_valid_button_name_ptr(std::ptr::null()));
+        assert!(!is_valid_button_name_ptr(misaligned_ptr));
+        assert!(!is_valid_button_name_ptr(low_ptr));
+        assert!(!is_valid_button_name_ptr(end_overflow_ptr));
+
+        let calls_before = LISTENER_CALLS.load(Ordering::Relaxed);
+        let nothing = std::ptr::null_mut();
+        for bad_ptr in [std::ptr::null_mut(), misaligned_ptr, low_ptr, end_overflow_ptr] {
+            unsafe { button_clicked(bad_ptr, nothing, nothing, nothing) };
+        }
+        assert_eq!(LISTENER_CALLS.load(Ordering::Relaxed), calls_before);
     }
 }
