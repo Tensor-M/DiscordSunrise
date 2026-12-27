@@ -509,3 +509,382 @@ test("everything disappears with the plugin", async () => {
   expect(host.state.gatewayHandlers).toEqual([]);
   expect(host.state.commands.size).toBe(0);
 });
+
+describe("batching and bounded concurrency", () => {
+  async function waitForAll(cond: () => boolean, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for translations");
+      await Bun.sleep(2);
+    }
+  }
+
+  test("auto-translating 20 queued messages on Google Cloud sends multi-string q batches in 2 to 3 requests", async () => {
+    start({ auto: true, service: "google-cloud", key: "made-up" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(5);
+      const { q } = JSON.parse(body) as { q: string[] };
+      return json({
+        data: {
+          translations: q.map((text) => ({ translatedText: text.toUpperCase(), detectedSourceLanguage: "de" })),
+        },
+      });
+    };
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const id = `${500000000000000000n + BigInt(i)}`;
+      ids.push(id);
+      addMessage(id, `nachricht ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => ids.every((id) => below(id)[0]?.startsWith("NACHRICHT ")));
+
+    expect(host.state.fetchCalls.length).toBeGreaterThanOrEqual(2);
+    expect(host.state.fetchCalls.length).toBeLessThanOrEqual(3);
+    const batchSizes = host.state.fetchCalls.map(({ options }) => (JSON.parse(options.body).q as string[]).length);
+    expect(batchSizes[0]).toBe(1);
+    expect(batchSizes.some((size) => size > 1)).toBe(true);
+    expect(batchSizes.reduce((a, b) => a + b, 0)).toBe(20);
+    for (let i = 0; i < 20; i++) {
+      expect(below(ids[i])[0]).toBe(`NACHRICHT ${i}`);
+    }
+  });
+
+  test("auto-translating 20 queued messages on DeepL sends multi-string text batches in 2 to 3 requests", async () => {
+    start({ auto: true, service: "deepl", key: "made-up:fx" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(5);
+      const { text } = JSON.parse(body) as { text: string[] };
+      return json({
+        translations: text.map((entry) => ({ text: entry.toUpperCase(), detected_source_language: "DE" })),
+      });
+    };
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const id = `${510000000000000000n + BigInt(i)}`;
+      ids.push(id);
+      addMessage(id, `hallo nummer ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => ids.every((id) => below(id)[0]?.startsWith("HALLO NUMMER ")));
+
+    expect(host.state.fetchCalls.length).toBeGreaterThanOrEqual(2);
+    expect(host.state.fetchCalls.length).toBeLessThanOrEqual(3);
+    const batchSizes = host.state.fetchCalls.map(({ options }) => (JSON.parse(options.body).text as string[]).length);
+    expect(batchSizes[0]).toBe(1);
+    expect(batchSizes.some((size) => size > 1)).toBe(true);
+    expect(batchSizes.reduce((a, b) => a + b, 0)).toBe(20);
+    for (let i = 0; i < 20; i++) {
+      expect(below(ids[i])[0]).toBe(`HALLO NUMMER ${i}`);
+    }
+  });
+
+  test("batch chunking respects character budget for large messages", async () => {
+    start({ auto: true, service: "google-cloud", key: "made-up" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(2);
+      const { q } = JSON.parse(body) as { q: string[] };
+      return json({
+        data: {
+          translations: q.map((text) => ({ translatedText: text.toUpperCase(), detectedSourceLanguage: "de" })),
+        },
+      });
+    };
+    const ids: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = `${520000000000000000n + BigInt(i)}`;
+      ids.push(id);
+      addMessage(id, `${"a".repeat(5000)} ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => ids.every((id) => below(id)[0]?.startsWith("AAAA")));
+
+    for (const call of host.state.fetchCalls) {
+      const q = JSON.parse(call.options.body).q as string[];
+      const totalChars = q.reduce((sum, s) => sum + s.length, 0);
+      expect(totalChars).toBeLessThanOrEqual(12_000);
+    }
+    expect(host.state.fetchCalls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test("google auto-translation runs concurrently within cap and stays below MAX_REQUESTS = 8 with manual traffic", async () => {
+    start({ auto: true, service: "google" });
+    let inFlight = 0;
+    let maxAutoOnly = 0;
+    let maxOverall = 0;
+
+    host.state.fetchResponder = async (_url, { body }) => {
+      inFlight++;
+      if (inFlight > maxOverall) maxOverall = inFlight;
+      await Bun.sleep(15);
+      inFlight--;
+      return json({ sentences: [{ trans: sentText(body).toUpperCase() }], src: "de" });
+    };
+
+    const autoIds: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = `${530000000000000000n + BigInt(i)}`;
+      autoIds.push(id);
+      addMessage(id, `auto nachricht ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => autoIds.every((id) => below(id)[0]?.startsWith("AUTO NACHRICHT ")));
+    maxAutoOnly = maxOverall;
+
+    expect(maxAutoOnly).toBeGreaterThan(1);
+    expect(maxAutoOnly).toBeLessThanOrEqual(3);
+
+    // Now flood auto + manual clicks + /translate simultaneously and verify we never reach MAX_REQUESTS = 8.
+    maxOverall = 0;
+    const moreAutoIds: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = `${531000000000000000n + BigInt(i)}`;
+      moreAutoIds.push(id);
+      addMessage(id, `zweite welle ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    const manualIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = `${532000000000000000n + BigInt(i)}`;
+      manualIds.push(id);
+      addMessage(id, `manuell ${i}`, ME);
+      host.decorate.show(`message-content-${id}`);
+      pressBar(id);
+    }
+    host.runCommand("translate", { text: "befehl eins" });
+    host.runCommand("translate", { text: "befehl zwei" });
+
+    await waitForAll(
+      () =>
+        moreAutoIds.every((id) => below(id)[0]?.startsWith("ZWEITE WELLE ")) &&
+        manualIds.every((id) => below(id)[0]?.startsWith("MANUELL ")),
+    );
+    expect(maxOverall).toBeGreaterThan(3);
+    expect(maxOverall).toBeLessThan(8);
+  });
+
+  test("libretranslate auto-translation overlaps up to cap <= 4 and stays below MAX_REQUESTS = 8", async () => {
+    start({ auto: true, service: "libretranslate", server: "http://localhost:5000" });
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    host.state.fetchResponder = async (_url, { body }) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await Bun.sleep(15);
+      inFlight--;
+      const { q } = JSON.parse(body) as { q: string };
+      return json({ translatedText: q.toUpperCase(), detectedLanguage: { language: "de" } });
+    };
+
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = `${540000000000000000n + BigInt(i)}`;
+      ids.push(id);
+      addMessage(id, `libre nachricht ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => ids.every((id) => below(id)[0]?.startsWith("LIBRE NACHRICHT ")));
+
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+
+  test("placeholder recovery batches 6 segments in 1 request on Google Cloud and DeepL and runs concurrently on Google", async () => {
+    const input = "eins <@1> zwei <@2> drei <@3> vier <@4> funf <@5> sechs";
+    const expected = "EINS <@1> ZWEI <@2> DREI <@3> VIER <@4> FUNF <@5> SECHS";
+
+    // Google Cloud: 1 initial request + 1 batched recovery request of 6 segments = 2 fetches total.
+    start({ service: "google-cloud", key: "made-up", writeLanguage: "en" });
+    pressChatbar();
+    host.state.fetchResponder = (_url, { body }) => {
+      const { q } = JSON.parse(body) as { q: string[] };
+      return json({
+        data: {
+          translations: q.map((t) => ({
+            translatedText: t.toUpperCase().replace(/⟦\d+⟧/g, ""),
+            detectedSourceLanguage: "de",
+          })),
+        },
+      });
+    };
+    expect(await host.outgoing.send(input)).toBe(expected);
+    expect(host.state.fetchCalls.length).toBe(2);
+    expect(JSON.parse(host.state.fetchCalls[1].options.body).q).toEqual(["eins", "zwei", "drei", "vier", "funf", "sechs"]);
+    translate.stop();
+    host.cleanup();
+
+    // DeepL: 1 initial request + 1 batched recovery request of 6 segments = 2 fetches total.
+    start({ service: "deepl", key: "made-up:fx", writeLanguage: "en" });
+    pressChatbar();
+    host.state.fetchResponder = (_url, { body }) => {
+      const { text } = JSON.parse(body) as { text: string[] };
+      return json({
+        translations: text.map((t) => ({
+          text: t.toUpperCase().replace(/⟦\d+⟧/g, ""),
+          detected_source_language: "DE",
+        })),
+      });
+    };
+    expect(await host.outgoing.send(input)).toBe(expected);
+    expect(host.state.fetchCalls.length).toBe(2);
+    expect(JSON.parse(host.state.fetchCalls[1].options.body).text).toEqual(["eins", "zwei", "drei", "vier", "funf", "sechs"]);
+    translate.stop();
+    host.cleanup();
+
+    // Google: concurrent recovery bounded to <= 3 in-flight, producing identical reassembled output.
+    start({ service: "google", writeLanguage: "en" });
+    pressChatbar();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    host.state.fetchResponder = async (_url, { body }) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await Bun.sleep(10);
+      inFlight--;
+      return json({
+        sentences: [{ trans: sentText(body).toUpperCase().replace(/⟦\d+⟧/g, "") }],
+        src: "de",
+      });
+    };
+    expect(await host.outgoing.send(input)).toBe(expected);
+    expect(host.state.fetchCalls.length).toBe(7);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+  });
+
+  test("batch response with missing entries triggers error backoff without corrupting sibling messages", async () => {
+    start({ auto: true, service: "google-cloud", key: "made-up" });
+    let calls = 0;
+    host.state.fetchResponder = async (_url, { body }) => {
+      calls++;
+      await Bun.sleep(5);
+      const { q } = JSON.parse(body) as { q: string[] };
+      if (calls === 1) {
+        return json({
+          data: {
+            translations: q.map((t) => ({ translatedText: t.toUpperCase(), detectedSourceLanguage: "de" })),
+          },
+        });
+      }
+      // Return fewer translations than requested in the batch.
+      return json({
+        data: {
+          translations: q.slice(0, 1).map((t) => ({ translatedText: t.toUpperCase(), detectedSourceLanguage: "de" })),
+        },
+      });
+    };
+
+    const ids: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = `${550000000000000000n + BigInt(i)}`;
+      ids.push(id);
+      addMessage(id, `meldung ${i}`);
+      host.decorate.show(`message-content-${id}`);
+    }
+    await waitForAll(() => host.state.notices.length === 1);
+
+    // First message (cold-start probe) succeeded; remaining batch items must NOT be populated with corrupted text.
+    expect(below(ids[0])[0]).toBe("MELDUNG 0");
+    for (let i = 1; i < 6; i++) {
+      expect(below(ids[i])).toEqual([]);
+    }
+    expect(host.state.notices.length).toBe(1);
+    expect(lastNotice()).toContain("Automatic translation stops for a minute");
+  });
+
+  test("one corrupted placeholder message inside a batch recovers cleanly without corrupting sibling messages", async () => {
+    start({ auto: true, service: "deepl", key: "made-up" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(5);
+      const { text } = JSON.parse(body) as { text: string[] };
+      return json({
+        translations: text.map((t) => ({
+          // Corrupt placeholder markers only on the message containing ⟦0⟧.
+          text: t.includes("⟦0⟧") ? t.toUpperCase().replace(/⟦\d+⟧/g, "") : t.toUpperCase(),
+          detected_source_language: "DE",
+        })),
+      });
+    };
+
+    const ids = [0, 1, 2, 3, 4].map((i) => `${560000000000000000n + BigInt(i)}`);
+    addMessage(ids[0], "erste nachricht");
+    addMessage(ids[1], "zweite nachricht");
+    addMessage(ids[2], "schau https://example.com/x und <@55> bitte");
+    addMessage(ids[3], "vierte nachricht");
+    addMessage(ids[4], "funfte nachricht");
+    for (const id of ids) host.decorate.show(`message-content-${id}`);
+
+    await waitForAll(() => ids.every((id) => below(id).length > 0));
+
+    expect(below(ids[0])[0]).toBe("ERSTE NACHRICHT");
+    expect(below(ids[1])[0]).toBe("ZWEITE NACHRICHT");
+    expect(below(ids[2])[0]).toBe("SCHAU https://example.com/x UND @someone BITTE");
+    expect(below(ids[3])[0]).toBe("VIERTE NACHRICHT");
+    expect(below(ids[4])[0]).toBe("FUNFTE NACHRICHT");
+    expect(host.state.notices).toEqual([]);
+    // 1 cold-start probe + 1 batch for remaining 4 + 1 batched recovery for ids[2] = 3 requests.
+    expect(host.state.fetchCalls.length).toBe(3);
+  });
+
+  test("unrecoverable placeholder corruption (> MAX_PIECES) in a batch does not corrupt sibling messages", async () => {
+    start({ auto: true, service: "google-cloud", key: "made-up" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(5);
+      const { q } = JSON.parse(body) as { q: string[] };
+      return json({
+        data: {
+          translations: q.map((t) => ({
+            translatedText: t.includes("⟦0⟧") ? t.toUpperCase().replace(/⟦\d+⟧/g, "") : t.toUpperCase(),
+            detectedSourceLanguage: "de",
+          })),
+        },
+      });
+    };
+
+    const ids = [0, 1, 2, 3].map((i) => `${570000000000000000n + BigInt(i)}`);
+    addMessage(ids[0], "probe nachricht");
+    addMessage(ids[1], "gute nachricht eins");
+    addMessage(ids[2], "a <@1> b <@2> c <@3> d <@4> e <@5> f <@6> g");
+    addMessage(ids[3], "gute nachricht zwei");
+    for (const id of ids) host.decorate.show(`message-content-${id}`);
+
+    await waitForAll(() => host.state.notices.length === 1);
+
+    expect(below(ids[0])[0]).toBe("PROBE NACHRICHT");
+    expect(below(ids[1])[0]).toBe("GUTE NACHRICHT EINS");
+    expect(below(ids[2])).toEqual([]);
+    expect(below(ids[3])[0]).toBe("GUTE NACHRICHT ZWEI");
+    expect(host.state.notices.length).toBe(1);
+    expect(lastNotice()).toContain("mixed up the links and mentions");
+  });
+
+  test("duplicate texts in a batch share one cached translation result", async () => {
+    start({ auto: true, service: "google-cloud", key: "made-up" });
+    host.state.fetchResponder = async (_url, { body }) => {
+      await Bun.sleep(5);
+      const { q } = JSON.parse(body) as { q: string[] };
+      return json({
+        data: {
+          translations: q.map((t) => ({ translatedText: t.toUpperCase(), detectedSourceLanguage: "de" })),
+        },
+      });
+    };
+
+    const ids = [0, 1, 2, 3, 4].map((i) => `${580000000000000000n + BigInt(i)}`);
+    addMessage(ids[0], "erstes wort");
+    addMessage(ids[1], "gleicher text");
+    addMessage(ids[2], "gleicher text");
+    addMessage(ids[3], "gleicher text");
+    addMessage(ids[4], "anderer text");
+    for (const id of ids) host.decorate.show(`message-content-${id}`);
+
+    await waitForAll(() => ids.every((id) => below(id).length > 0));
+
+    expect(below(ids[1])[0]).toBe("GLEICHER TEXT");
+    expect(below(ids[2])[0]).toBe("GLEICHER TEXT");
+    expect(below(ids[3])[0]).toBe("GLEICHER TEXT");
+    const allSent = host.state.fetchCalls.flatMap(({ options }) => JSON.parse(options.body).q as string[]);
+    expect(allSent.filter((s) => s === "gleicher text").length).toBe(1);
+  });
+});
