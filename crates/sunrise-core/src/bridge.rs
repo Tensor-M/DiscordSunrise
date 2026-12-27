@@ -8,7 +8,7 @@ mod voice;
 
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +60,86 @@ use crate::error::CoreError;
 
 const MAX_RETAINED_NOTICES: usize = 256;
 const MAX_RETAINED_LOGS: usize = 1024;
+const HOST_HANDLER_TOKEN_START: HandlerId = 0x8000_0001;
+
+struct HandlerTokenTable {
+    next_token: HandlerId,
+    to_host: HashMap<(String, HandlerId), HandlerId>,
+    from_host: HashMap<HandlerId, (String, HandlerId)>,
+}
+
+impl Default for HandlerTokenTable {
+    fn default() -> Self {
+        Self {
+            next_token: HOST_HANDLER_TOKEN_START,
+            to_host: HashMap::new(),
+            from_host: HashMap::new(),
+        }
+    }
+}
+
+impl HandlerTokenTable {
+    fn alloc(&mut self, plugin_id: &str, local_handler_id: HandlerId) -> HandlerId {
+        let key = (plugin_id.to_owned(), local_handler_id);
+        if let Some(&existing) = self.to_host.get(&key) {
+            return existing;
+        }
+        let mut candidate = self.next_token;
+        while candidate < HOST_HANDLER_TOKEN_START || self.from_host.contains_key(&candidate) {
+            candidate = candidate.wrapping_add(1);
+            if candidate < HOST_HANDLER_TOKEN_START {
+                candidate = HOST_HANDLER_TOKEN_START;
+            }
+        }
+        self.next_token = candidate.wrapping_add(1);
+        if self.next_token < HOST_HANDLER_TOKEN_START {
+            self.next_token = HOST_HANDLER_TOKEN_START;
+        }
+        self.to_host.insert(key.clone(), candidate);
+        self.from_host.insert(candidate, key);
+        candidate
+    }
+
+    fn resolve_host(&self, host_handler_id: HandlerId) -> Option<(String, HandlerId)> {
+        self.from_host.get(&host_handler_id).cloned()
+    }
+
+    fn resolve_unique_local_owner(&self, local_handler_id: HandlerId) -> Option<String> {
+        let mut matches = self
+            .to_host
+            .keys()
+            .filter(|(_, lid)| *lid == local_handler_id)
+            .map(|(pid, _)| pid);
+        let first = matches.next()?.clone();
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    fn remove_one(&mut self, plugin_id: &str, local_handler_id: HandlerId) -> Option<HandlerId> {
+        let key = (plugin_id.to_owned(), local_handler_id);
+        let host = self.to_host.remove(&key)?;
+        self.from_host.remove(&host);
+        Some(host)
+    }
+
+    fn remove_plugin(&mut self, plugin_id: &str) -> Vec<HandlerId> {
+        let mut removed = Vec::new();
+        self.to_host.retain(|(pid, _), host| {
+            if pid == plugin_id {
+                removed.push(*host);
+                false
+            } else {
+                true
+            }
+        });
+        for host in &removed {
+            self.from_host.remove(host);
+        }
+        removed
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginLogEntry {
@@ -148,6 +228,7 @@ pub struct SunriseHostBridge {
     plugin_settings_sections: RwLock<Vec<PluginSettingsSectionSpec>>,
     plugin_settings_schemas: DashMap<String, Vec<PluginSettingDef>>,
     plugin_svg_assets: RwLock<BTreeMap<String, Vec<String>>>,
+    handler_tokens: RwLock<HandlerTokenTable>,
 }
 
 impl SunriseHostBridge {
@@ -204,6 +285,7 @@ impl SunriseHostBridge {
             plugin_settings_sections: RwLock::new(Vec::new()),
             plugin_settings_schemas: DashMap::new(),
             plugin_svg_assets: RwLock::new(BTreeMap::new()),
+            handler_tokens: RwLock::new(HandlerTokenTable::default()),
         })
     }
 
@@ -509,14 +591,40 @@ impl SunriseHostBridge {
             .map(|r| r.value().clone())
     }
 
-    fn register_node_owners(plugin_id: &str, nodes: &[UiNode]) {
+    pub fn alloc_host_handler(&self, plugin_id: &str, local_handler_id: HandlerId) -> HandlerId {
+        let host_handler_id = self
+            .handler_tokens
+            .write()
+            .alloc(plugin_id, local_handler_id);
+        register_handler_owner(host_handler_id, plugin_id);
+        host_handler_id
+    }
+
+    pub fn resolve_host_handler(&self, handler_id: HandlerId) -> Option<(String, HandlerId)> {
+        self.handler_tokens.read().resolve_host(handler_id)
+    }
+
+    pub fn resolve_unique_local_handler_owner(&self, local_handler_id: HandlerId) -> Option<String> {
+        self.handler_tokens
+            .read()
+            .resolve_unique_local_owner(local_handler_id)
+    }
+
+    fn rewrite_node_handlers(&self, plugin_id: &str, nodes: &mut [UiNode]) {
         for node in nodes {
             if let Some(hid) = node.on_click {
-                register_handler_owner(hid, plugin_id);
+                node.on_click = Some(self.alloc_host_handler(plugin_id, hid));
             }
             if let Some(hid) = node.on_change {
-                register_handler_owner(hid, plugin_id);
+                node.on_change = Some(self.alloc_host_handler(plugin_id, hid));
             }
+        }
+    }
+
+    fn clear_plugin_handlers(&self, plugin_id: &str) {
+        let removed = self.handler_tokens.write().remove_plugin(plugin_id);
+        for host_hid in removed {
+            unregister_handler_owner(host_hid, plugin_id);
         }
     }
 
@@ -792,14 +900,15 @@ impl MetaStore for SunriseHostBridge {
 }
 
 impl SlotCommitSink for SunriseHostBridge {
-    fn commit_slot_batch(&self, batch: SlotCommitBatch) -> Result<(), BridgeError> {
-        for op in &batch.ops {
+    fn commit_slot_batch(&self, mut batch: SlotCommitBatch) -> Result<(), BridgeError> {
+        let plugin_id = batch.plugin_id.clone();
+        for op in &mut batch.ops {
             match op {
                 UiOp::ReplaceTree { nodes, .. } => {
-                    Self::register_node_owners(&batch.plugin_id, nodes);
+                    self.rewrite_node_handlers(&plugin_id, nodes);
                 }
                 UiOp::UpsertNode(node) => {
-                    Self::register_node_owners(&batch.plugin_id, std::slice::from_ref(node));
+                    self.rewrite_node_handlers(&plugin_id, std::slice::from_mut(node));
                 }
                 UiOp::RemoveNode(_) | UiOp::PatchStyle { .. } | UiOp::SetChildren { .. } => {}
             }
@@ -807,14 +916,15 @@ impl SlotCommitSink for SunriseHostBridge {
         self.gpui.commit_slot_batch(batch)
     }
 
-    fn mount_template(&self, template: TemplateDef) -> Result<(), BridgeError> {
+    fn mount_template(&self, mut template: TemplateDef) -> Result<(), BridgeError> {
         if let Some(hid) = template.on_click {
-            register_handler_owner(hid, &template.plugin_id);
+            template.on_click = Some(self.alloc_host_handler(&template.plugin_id, hid));
         }
         self.gpui.mount_template(template)
     }
 
     fn unmount_plugin_slots(&self, plugin_id: &str) -> Result<(), BridgeError> {
+        self.clear_plugin_handlers(plugin_id);
         self.gpui.unmount_plugin_slots(plugin_id)
     }
 
@@ -828,6 +938,9 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn forget_handler(&self, plugin_id: &str, handler_id: HandlerId) {
+        if let Some(host_hid) = self.handler_tokens.write().remove_one(plugin_id, handler_id) {
+            unregister_handler_owner(host_hid, plugin_id);
+        }
         unregister_handler_owner(handler_id, plugin_id);
     }
 
@@ -846,8 +959,8 @@ impl SlotCommitSink for SunriseHostBridge {
             GuiSelector::Contains(s) => GpuiElementSelector::Contains(s),
         };
         let op = match rule.action {
-            GuiMutationAction::Prepend { root, nodes } => {
-                Self::register_node_owners(&rule.plugin_id, &nodes);
+            GuiMutationAction::Prepend { root, mut nodes } => {
+                self.rewrite_node_handlers(&rule.plugin_id, &mut nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument("prepend rule requires at least one node".to_owned())
                 })?;
@@ -856,8 +969,8 @@ impl SlotCommitSink for SunriseHostBridge {
                     nodes,
                 }
             }
-            GuiMutationAction::Append { root, nodes } => {
-                Self::register_node_owners(&rule.plugin_id, &nodes);
+            GuiMutationAction::Append { root, mut nodes } => {
+                self.rewrite_node_handlers(&rule.plugin_id, &mut nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument("append rule requires at least one node".to_owned())
                 })?;
@@ -866,8 +979,8 @@ impl SlotCommitSink for SunriseHostBridge {
                     nodes,
                 }
             }
-            GuiMutationAction::InsertBefore { name, root, nodes } => {
-                Self::register_node_owners(&rule.plugin_id, &nodes);
+            GuiMutationAction::InsertBefore { name, root, mut nodes } => {
+                self.rewrite_node_handlers(&rule.plugin_id, &mut nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument(
                         "insertBefore rule requires at least one node".to_owned(),
@@ -879,8 +992,8 @@ impl SlotCommitSink for SunriseHostBridge {
                     nodes,
                 }
             }
-            GuiMutationAction::ReplaceChildren { root, nodes } => {
-                Self::register_node_owners(&rule.plugin_id, &nodes);
+            GuiMutationAction::ReplaceChildren { root, mut nodes } => {
+                self.rewrite_node_handlers(&rule.plugin_id, &mut nodes);
                 let root_id = root.or_else(|| nodes.last().map(|n| n.id)).ok_or_else(|| {
                     BridgeError::InvalidArgument(
                         "replaceChildren rule requires at least one node".to_owned(),
@@ -908,13 +1021,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn remove_gui_mutation(&self, plugin_id: &str, rule_id: &str) -> Result<(), BridgeError> {
-        let owned = self
-            .gpui
-            .mutations
-            .list_rules()
-            .into_iter()
-            .any(|r| r.rule_id == rule_id && r.plugin_id == plugin_id);
-        if owned && self.gpui.mutations.unregister_rule(rule_id) {
+        if self.gpui.mutations.unregister_rule(plugin_id, rule_id) {
             redraw_with_new_sizes();
         }
         Ok(())
@@ -954,7 +1061,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_chatbar_button(&self, spec: ChatbarButtonSpec) -> Result<(), BridgeError> {
-        register_handler_owner(spec.handler_id, &spec.plugin_id);
+        let host_handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         let label = spec
             .tooltip
             .split(':')
@@ -974,7 +1081,7 @@ impl SlotCommitSink for SunriseHostBridge {
             svg_asset_path: spec.svg_asset_path,
             active_svg_asset_path: spec.active_svg_asset_path,
             active: spec.active,
-            handler_id: Some(spec.handler_id),
+            handler_id: Some(host_handler_id),
             priority: 10,
         });
         invalidate_phoenix_window();
@@ -982,13 +1089,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn remove_chatbar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
-        let owned = self
-            .gpui
-            .chatbar
-            .list_buttons()
-            .into_iter()
-            .any(|b| b.id == button_id && b.plugin_id == plugin_id);
-        if owned && self.gpui.chatbar.remove_button(button_id) {
+        if self.gpui.chatbar.remove_button(plugin_id, button_id) {
             invalidate_phoenix_window();
         }
         Ok(())
@@ -1001,10 +1102,10 @@ impl SlotCommitSink for SunriseHostBridge {
         Ok(())
     }
 
-    fn upsert_title_bar_button(&self, spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
-        register_handler_owner(spec.handler_id, &spec.plugin_id);
+    fn upsert_title_bar_button(&self, mut spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        spec.handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         if let Some(outside) = spec.outside_handler_id {
-            register_handler_owner(outside, &spec.plugin_id);
+            spec.outside_handler_id = Some(self.alloc_host_handler(&spec.plugin_id, outside));
         }
         title_bar_buttons::upsert_title_bar_button(spec);
         Ok(())
@@ -1021,7 +1122,7 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn add_context_menu_item(&self, spec: ContextMenuItemSpec) -> Result<(), BridgeError> {
-        register_handler_owner(spec.handler_id, &spec.plugin_id);
+        let host_handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         self.gpui
             .splicer
             .register_context_menu_item(GpuiContextMenuItem {
@@ -1029,7 +1130,7 @@ impl SlotCommitSink for SunriseHostBridge {
                 plugin_id: spec.plugin_id,
                 label: spec.label,
                 danger: spec.danger,
-                handler_id: spec.handler_id,
+                handler_id: host_handler_id,
             });
         Ok(())
     }
@@ -1039,8 +1140,9 @@ impl SlotCommitSink for SunriseHostBridge {
         Ok(())
     }
 
-    fn register_settings_section(&self, spec: PluginSettingsSectionSpec) -> Result<(), BridgeError> {
-        Self::register_node_owners(&spec.plugin_id, &spec.nodes);
+    fn register_settings_section(&self, mut spec: PluginSettingsSectionSpec) -> Result<(), BridgeError> {
+        let plugin_id = spec.plugin_id.clone();
+        self.rewrite_node_handlers(&plugin_id, &mut spec.nodes);
         let mut guard = self.plugin_settings_sections.write();
         guard.retain(|s| !(s.plugin_id == spec.plugin_id && s.section_id == spec.section_id));
         guard.push(spec);
@@ -1106,11 +1208,12 @@ impl SlotCommitSink for SunriseHostBridge {
         Ok(())
     }
 
-    fn open_modal(&self, modal: ModalSpec) -> Result<(), BridgeError> {
-        Self::register_node_owners(&modal.plugin_id, &modal.body_nodes);
-        Self::register_node_owners(&modal.plugin_id, &modal.footer_nodes);
+    fn open_modal(&self, mut modal: ModalSpec) -> Result<(), BridgeError> {
+        let plugin_id = modal.plugin_id.clone();
+        self.rewrite_node_handlers(&plugin_id, &mut modal.body_nodes);
+        self.rewrite_node_handlers(&plugin_id, &mut modal.footer_nodes);
         if let Some(hid) = modal.on_close {
-            register_handler_owner(hid, &modal.plugin_id);
+            modal.on_close = Some(self.alloc_host_handler(&plugin_id, hid));
         }
         self.gpui.open_modal(modal)
     }
@@ -1274,7 +1377,16 @@ impl ActionKeybindRegistry for SunriseHostBridge {
                 "command name must not be empty".to_owned(),
             ));
         }
-        self.commands.write().insert(key, command);
+        let mut commands = self.commands.write();
+        if let Some(existing) = commands.get(&key) {
+            if existing.plugin_id != command.plugin_id {
+                return Err(BridgeError::InvalidArgument(format!(
+                    "command '/{}' is already registered by plugin '{}'",
+                    key, existing.plugin_id
+                )));
+            }
+        }
+        commands.insert(key, command);
         Ok(())
     }
 
@@ -1805,6 +1917,49 @@ mod template_context_tests {
             after_20k_median <= scaling_ceiling,
             "expected O(1) scaling from 200 ({after_200_median}us) to 20,000 ({after_20k_median}us), ceiling {scaling_ceiling}us"
         );
+    }
+
+    #[test]
+    fn register_command_rejects_cross_plugin_overwrite_and_allows_self_update() {
+        let bridge = test_bridge("cmd-ownership");
+        let make_cmd = |plugin_id: &str, name: &str, description: &str| CommandDef {
+            plugin_id: plugin_id.to_owned(),
+            name: name.to_owned(),
+            description: description.to_owned(),
+            options: vec![],
+        };
+
+        bridge
+            .register_command(make_cmd("victim-plugin", "ping", "v1"))
+            .expect("victim register");
+
+        for variant in ["ping", "PING", "/ping", " /PING "] {
+            let err = bridge
+                .register_command(make_cmd("attacker-plugin", variant, "hijack"))
+                .expect_err("cross-plugin overwrite must fail");
+            assert!(
+                matches!(err, BridgeError::InvalidArgument(_)),
+                "expected BridgeError::InvalidArgument for {variant:?}, got {err:?}"
+            );
+        }
+
+        // Unregistering attacker must not remove victim's command.
+        bridge
+            .unregister_plugin_commands("attacker-plugin")
+            .expect("unregister attacker");
+        let cmds = bridge.list_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].plugin_id, "victim-plugin");
+        assert_eq!(cmds[0].description, "v1");
+
+        // Same plugin can update its own command.
+        bridge
+            .register_command(make_cmd("victim-plugin", "/PING", "v2"))
+            .expect("same-plugin update should succeed");
+        let cmds = bridge.list_commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].plugin_id, "victim-plugin");
+        assert_eq!(cmds[0].description, "v2");
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub enum UiJob {
     },
     DrawerCommand(DrawerCommand),
     ChatbarClick {
+        plugin_id: String,
         button_id: String,
         handler_id: Option<HandlerId>,
     },

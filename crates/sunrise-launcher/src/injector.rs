@@ -1,21 +1,25 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::Path;
-use windows::Win32::Foundation::{GetLastError, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    BOOL, ERROR_CALL_NOT_IMPLEMENTED, GetLastError, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
+use windows::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_UNKNOWN};
 use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    GetExitCodeProcess, PROCESS_INFORMATION, QueueUserAPC, ResumeThread, STARTF_USESHOWWINDOW,
-    STARTUPINFOW, WaitForSingleObject,
+    GetExitCodeProcess, IsWow64Process, PROCESS_INFORMATION, QueueUserAPC, ResumeThread,
+    STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::error::LauncherError;
+use crate::error::{LauncherError, win32_error_code};
 use crate::job::{KillOnCloseJob, OwnedHandle, terminate_and_wait};
 
 #[derive(Debug, Clone)]
@@ -74,8 +78,10 @@ impl SpawnedProcess {
         let status = unsafe { WaitForSingleObject(self.process.raw(), timeout_ms) };
         if status == WAIT_OBJECT_0 {
             let mut code: u32 = 0;
-            let _ = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
-            WaitOutcome::Exited(code)
+            match unsafe { GetExitCodeProcess(self.process.raw(), &mut code) } {
+                Ok(()) => WaitOutcome::Exited(code),
+                Err(err) => WaitOutcome::Failed(win32_error_code(&err)),
+            }
         } else if status == WAIT_TIMEOUT {
             WaitOutcome::StillRunning
         } else {
@@ -89,8 +95,13 @@ impl SpawnedProcess {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn to_wide_null(s: &str) -> Result<Vec<u16>, LauncherError> {
+    if s.contains('\0') {
+        return Err(LauncherError::InvalidArg(
+            "wide string input must not contain interior NUL".to_owned(),
+        ));
+    }
+    Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -124,9 +135,20 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-pub fn build_windows_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
-    let mut cmd = quote_win_arg(&exe.to_string_lossy());
+pub fn build_windows_command_line(exe: &Path, args: &[String]) -> Result<Vec<u16>, LauncherError> {
+    let exe_str = exe.to_string_lossy();
+    if exe_str.contains('\0') {
+        return Err(LauncherError::InvalidArg(
+            "executable path must not contain interior NUL".to_owned(),
+        ));
+    }
+    let mut cmd = quote_win_arg(&exe_str);
     for arg in args {
+        if arg.contains('\0') {
+            return Err(LauncherError::InvalidArg(
+                "command-line argument must not contain interior NUL".to_owned(),
+            ));
+        }
         cmd.push(' ');
         cmd.push_str(&quote_win_arg(arg));
     }
@@ -195,14 +217,77 @@ fn clean_dll_path(path: &Path) -> String {
     text
 }
 
+pub fn validate_wow64_machine(process_machine: IMAGE_FILE_MACHINE) -> Result<(), LauncherError> {
+    if process_machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        return Err(LauncherError::UnsafeTarget(format!(
+            "target process is running under WoW64 (machine 0x{:04x}); 64-bit APC injection is unsupported",
+            process_machine.0
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_wow64_flag(is_wow64: bool) -> Result<(), LauncherError> {
+    if is_wow64 {
+        return Err(LauncherError::UnsafeTarget(
+            "target process is running under WoW64; 64-bit APC injection is unsupported".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_not_wow64(process: HANDLE) -> Result<(), LauncherError> {
+    let k32_name = to_wide_null("kernel32.dll")?;
+    let k32 = unsafe { GetModuleHandleW(PCWSTR(k32_name.as_ptr())) }.map_err(|e| {
+        LauncherError::Win32 {
+            api: "GetModuleHandleW",
+            code: win32_error_code(&e),
+        }
+    })?;
+
+    if let Some(proc_addr) = unsafe { GetProcAddress(k32, windows::core::s!("IsWow64Process2")) } {
+        type IsWow64Process2Fn = unsafe extern "system" fn(
+            HANDLE,
+            *mut IMAGE_FILE_MACHINE,
+            *mut IMAGE_FILE_MACHINE,
+        ) -> BOOL;
+        // SAFETY: `IsWow64Process2` in `kernel32.dll` has the exact Win32 ABI
+        // `BOOL WINAPI IsWow64Process2(HANDLE, USHORT*, USHORT*)`, and
+        // `IMAGE_FILE_MACHINE` is a `#[repr(transparent)]` wrapper around `u16`.
+        let is_wow64_2: IsWow64Process2Fn = unsafe { std::mem::transmute(proc_addr) };
+        let mut process_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+        let mut native_machine = IMAGE_FILE_MACHINE_UNKNOWN;
+        let ok = unsafe { is_wow64_2(process, &mut process_machine, &mut native_machine) };
+        if ok.as_bool() {
+            return validate_wow64_machine(process_machine);
+        }
+        let code = unsafe { GetLastError().0 };
+        if code != ERROR_CALL_NOT_IMPLEMENTED.0 {
+            return Err(LauncherError::Win32 {
+                api: "IsWow64Process2",
+                code,
+            });
+        }
+    }
+
+    let mut is_wow64 = BOOL(0);
+    unsafe { IsWow64Process(process, &mut is_wow64) }.map_err(|e| LauncherError::Win32 {
+        api: "IsWow64Process",
+        code: win32_error_code(&e),
+    })?;
+    validate_wow64_flag(is_wow64.as_bool())
+}
+
 pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Result<(), LauncherError> {
+    let _ = to_wide_null(&dll_path.to_string_lossy())?;
     if !dll_path.is_file() {
         return Err(LauncherError::DllNotFound(
             dll_path.to_string_lossy().into_owned(),
         ));
     }
+    ensure_not_wow64(process)?;
     let cleaned = clean_dll_path(dll_path);
-    let wide = to_wide_null(&cleaned);
+    let wide = to_wide_null(&cleaned)?;
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     let remote_mem = unsafe {
@@ -253,14 +338,14 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
         });
     }
 
-    let k32_name = to_wide_null("kernel32.dll");
+    let k32_name = to_wide_null("kernel32.dll")?;
     let k32 = unsafe { GetModuleHandleW(PCWSTR(k32_name.as_ptr())) }.map_err(|e| {
         unsafe {
             let _ = VirtualFreeEx(process, remote_mem, 0, MEM_RELEASE);
         }
         LauncherError::Win32 {
             api: "GetModuleHandleW",
-            code: e.code().0 as u32,
+            code: win32_error_code(&e),
         }
     })?;
     let proc_addr = unsafe { GetProcAddress(k32, windows::core::s!("LoadLibraryW")) };
@@ -304,6 +389,18 @@ pub fn inject_dll_apc(process: HANDLE, thread: HANDLE, dll_path: &Path) -> Resul
 }
 
 pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError> {
+    let exe_wide = to_wide_null(&req.exe_path.to_string_lossy())?;
+    let mut cmd_wide = build_windows_command_line(&req.exe_path, &req.args)?;
+    let cwd_wide = req
+        .working_dir
+        .as_deref()
+        .or_else(|| req.exe_path.parent())
+        .map(|p| to_wide_null(&p.to_string_lossy()))
+        .transpose()?;
+    if let Some(ref dll_path) = req.dll_path {
+        let _ = to_wide_null(&dll_path.to_string_lossy())?;
+    }
+
     if !req.exe_path.is_file() {
         return Err(LauncherError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -328,13 +425,6 @@ pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError
         }
     }
     let env_block = build_unicode_env_block(&base_env, &req.env_overrides)?;
-    let exe_wide = to_wide_null(&req.exe_path.to_string_lossy());
-    let mut cmd_wide = build_windows_command_line(&req.exe_path, &req.args);
-    let cwd_wide = req
-        .working_dir
-        .as_deref()
-        .or_else(|| req.exe_path.parent())
-        .map(|p| to_wide_null(&p.to_string_lossy()));
 
     let startup = build_startup_info(req.background);
     let mut proc_info = PROCESS_INFORMATION::default();
@@ -363,7 +453,7 @@ pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError
         )
     };
     if created.is_err() && !req.use_job_object {
-        let mut retry_cmd = build_windows_command_line(&req.exe_path, &req.args);
+        let mut retry_cmd = build_windows_command_line(&req.exe_path, &req.args)?;
         created = unsafe {
             CreateProcessW(
                 PCWSTR(exe_wide.as_ptr()),
@@ -385,7 +475,7 @@ pub fn spawn_process(req: &SpawnRequest) -> Result<SpawnedProcess, LauncherError
     if let Err(err) = created {
         return Err(LauncherError::Win32 {
             api: "CreateProcessW",
-            code: err.code().0 as u32,
+            code: win32_error_code(&err),
         });
     }
 

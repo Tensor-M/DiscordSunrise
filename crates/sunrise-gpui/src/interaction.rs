@@ -245,7 +245,7 @@ const PENDING_VALUE_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct InteractionStore {
     pub targets: FxHashMap<String, InteractiveTargetSpec>,
     pub anchors: FxHashMap<String, ClipRectF>,
-    pub handler_owners: FxHashMap<HandlerId, String>,
+    pub handler_owners: FxHashSet<(String, HandlerId)>,
     pub inputs: FxHashMap<String, TextInputBuffer>,
     pub focused_input: Option<String>,
     pub active_slider: Option<ActiveSliderDrag>,
@@ -290,25 +290,45 @@ pub fn register_setting_bind_mutator(cb: impl Fn(&str, &str, &str) + Send + Sync
 }
 
 pub fn register_handler_owner(handler_id: HandlerId, plugin_id: impl Into<String>) {
-    store().write().handler_owners.insert(handler_id, plugin_id.into());
+    store()
+        .write()
+        .handler_owners
+        .insert((plugin_id.into(), handler_id));
 }
 
 pub fn unregister_handler_owner(handler_id: HandlerId, plugin_id: &str) {
-    let mut guard = store().write();
-    if guard.handler_owners.get(&handler_id).is_some_and(|owner| owner == plugin_id) {
-        guard.handler_owners.remove(&handler_id);
-    }
+    store()
+        .write()
+        .handler_owners
+        .remove(&(plugin_id.to_owned(), handler_id));
 }
 
 pub fn unregister_handler_owners_for_plugin(plugin_id: &str) {
     let mut guard = store().write();
-    guard.handler_owners.retain(|_, owner| owner != plugin_id);
+    guard.handler_owners.retain(|(owner, _)| owner != plugin_id);
     guard.targets.retain(|_, t| t.plugin_id.as_deref() != Some(plugin_id));
     guard.inputs.retain(|_, b| b.plugin_id.as_deref() != Some(plugin_id));
 }
 
+pub fn is_handler_owned_by(plugin_id: &str, handler_id: HandlerId) -> bool {
+    store()
+        .read()
+        .handler_owners
+        .contains(&(plugin_id.to_owned(), handler_id))
+}
+
 pub fn lookup_handler_owner(handler_id: HandlerId) -> Option<String> {
-    store().read().handler_owners.get(&handler_id).cloned()
+    let guard = store().read();
+    let mut matches = guard
+        .handler_owners
+        .iter()
+        .filter(|(_, hid)| *hid == handler_id)
+        .map(|(owner, _)| owner);
+    let first = matches.next()?.clone();
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
 }
 
 pub fn emit_owned_ui_event(
@@ -407,7 +427,7 @@ pub fn register_interactive_target(spec: InteractiveTargetSpec) {
     }
     let mut guard = store().write();
     if let (Some(hid), Some(pid)) = (spec.handler_id, spec.plugin_id.as_ref()) {
-        guard.handler_owners.insert(hid, pid.clone());
+        guard.handler_owners.insert((pid.clone(), hid));
     }
     if let Some(input_key) = spec.focus_input_key.as_ref() {
         let existing = guard.inputs.contains_key(input_key);

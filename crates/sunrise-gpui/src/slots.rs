@@ -1,6 +1,7 @@
 use ab_glyph::{Font, FontRef, ScaleFont};
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use slotmap::{DefaultKey, SlotMap};
 use std::collections::BTreeMap;
 use sunrise_abi::{
@@ -258,10 +259,6 @@ pub fn evaluate_template_to_node(
         }
     }
 
-    let mut children = Vec::new();
-    let child_nodes = evaluate_template_children(&tpl.children, ctx, node_id.saturating_mul(100).saturating_add(1), &mut children);
-    let _ = child_nodes;
-
     Some(UiNode {
         id: node_id,
         widget_type: WidgetType::Badge(text),
@@ -460,12 +457,125 @@ impl MountedSlotTree {
     }
 }
 
+const QUARANTINED_GLOBAL: u8 = 1 << 0;
+const QUARANTINED_MESSAGE_SLOTS: u8 = 1 << 1;
+const QUARANTINED_LEYLINE_MENU_COPY: u8 = 1 << 2;
+const QUARANTINED_SETTINGS_SIDEBAR: u8 = 1 << 3;
+const QUARANTINED_SHELL_SLOTS: u8 = 1 << 4;
+const QUARANTINED_NATIVE_DIV_SPLICE: u8 = 1 << 5;
+
+#[derive(Clone, Copy)]
+struct SlotStatusSnapshot {
+    caps: SunriseCaps,
+    quarantined_mask: u8,
+}
+
+impl SlotStatusSnapshot {
+    fn from_registry(registry: &SlotRegistry) -> Self {
+        let caps = *registry.caps.read();
+        let quarantined = registry.quarantined.read();
+        let mut quarantined_mask = 0u8;
+        for q in quarantined.iter() {
+            match q.as_str() {
+                "gpui_div_new" | "gpui_div_into_any" => quarantined_mask |= QUARANTINED_GLOBAL,
+                "message_slots" => quarantined_mask |= QUARANTINED_MESSAGE_SLOTS,
+                "leyline_menu_copy" => quarantined_mask |= QUARANTINED_LEYLINE_MENU_COPY,
+                "settings_sidebar" => quarantined_mask |= QUARANTINED_SETTINGS_SIDEBAR,
+                "shell_slots" => quarantined_mask |= QUARANTINED_SHELL_SLOTS,
+                "native_div_splice" => quarantined_mask |= QUARANTINED_NATIVE_DIV_SPLICE,
+                _ => {}
+            }
+        }
+        Self {
+            caps,
+            quarantined_mask,
+        }
+    }
+
+    fn slot_native_requirement(slot_id: &str) -> (SunriseCaps, &'static str, u8) {
+        match slot_id {
+            SLOT_MESSAGE_TIME
+            | SLOT_USERNAME_BADGES
+            | SLOT_MESSAGE_HEADER
+            | SLOT_MESSAGE_AUTHOR
+            | SLOT_MESSAGE_ACCESSORY
+            | SLOT_MESSAGE_ROW
+            | SLOT_MESSAGE_POPOVER => (
+                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
+                "message_slots",
+                QUARANTINED_MESSAGE_SLOTS,
+            ),
+            SLOT_CONTEXT_MENU => (
+                SunriseCaps::LEYLINE_MENUS,
+                "leyline_menu_copy",
+                QUARANTINED_LEYLINE_MENU_COPY,
+            ),
+            SLOT_SETTINGS_PAGE => (
+                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SETTINGS_PAGE,
+                "settings_sidebar",
+                QUARANTINED_SETTINGS_SIDEBAR,
+            ),
+            SLOT_MEMBER_LIST_DECORATOR
+            | SLOT_CHANNEL_LIST_DECORATOR
+            | SLOT_CHATBAR_BUTTON
+            | SLOT_HEADERBAR_ACTION
+            | SLOT_USER_AREA_PANEL
+            | SLOT_USER_AREA_BUTTON
+            | SLOT_SERVER_LIST_ITEM
+            | SLOT_PROFILE_BADGE => (
+                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SHELL_SLOTS,
+                "shell_slots",
+                QUARANTINED_SHELL_SLOTS,
+            ),
+            _ => (
+                SunriseCaps::NATIVE_DIV_SPLICE,
+                "native_div_splice",
+                QUARANTINED_NATIVE_DIV_SPLICE,
+            ),
+        }
+    }
+
+    fn classify(self, slot_id: &str) -> SlotStatus {
+        let (required, _, hook_bit) = Self::slot_native_requirement(slot_id);
+        let is_q = (self.quarantined_mask & (QUARANTINED_GLOBAL | hook_bit)) != 0;
+        if self.caps.contains(required) && !is_q {
+            SlotStatus::ActiveNative
+        } else if self.caps.contains(SunriseCaps::OVERLAY_DCOMP) {
+            SlotStatus::DegradedOverlay
+        } else {
+            SlotStatus::Unavailable
+        }
+    }
+
+    fn classify_with_reason(self, slot_id: &str) -> (SlotStatus, Option<String>) {
+        let (required, hook_name, hook_bit) = Self::slot_native_requirement(slot_id);
+        let is_q = (self.quarantined_mask & (QUARANTINED_GLOBAL | hook_bit)) != 0;
+        if self.caps.contains(required) && !is_q {
+            return (SlotStatus::ActiveNative, None);
+        }
+
+        if self.caps.contains(SunriseCaps::OVERLAY_DCOMP) {
+            let reason = if is_q {
+                format!("hook '{hook_name}' quarantined; degraded to OverlayLayer")
+            } else {
+                format!("missing native cap {:?}; degraded to OverlayLayer", required)
+            };
+            (SlotStatus::DegradedOverlay, Some(reason))
+        } else {
+            (
+                SlotStatus::Unavailable,
+                Some("both native splice and OVERLAY_DCOMP unavailable".to_owned()),
+            )
+        }
+    }
+}
+
 pub struct SlotRegistry {
     caps: RwLock<SunriseCaps>,
     quarantined: RwLock<Vec<String>>,
     arena: RwLock<SlotMap<DefaultKey, MountedSlotTree>>,
     index: DashMap<(String, String, u64), DefaultKey>,
-    templates: RwLock<Vec<TemplateDef>>,
+    templates: RwLock<FxHashMap<String, Vec<TemplateDef>>>,
 }
 
 impl SlotRegistry {
@@ -475,7 +585,7 @@ impl SlotRegistry {
             quarantined: RwLock::new(quarantined),
             arena: RwLock::new(SlotMap::new()),
             index: DashMap::new(),
-            templates: RwLock::new(Vec::new()),
+            templates: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -494,10 +604,9 @@ impl SlotRegistry {
     pub fn templates_for_slot(&self, slot_id: &str) -> Vec<TemplateDef> {
         self.templates
             .read()
-            .iter()
-            .filter(|t| t.slot_id == slot_id)
+            .get(slot_id)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
 
     pub fn mounted_trees_for_target(&self, slot_id: &str, target_id: u64) -> Vec<MountedSlotTree> {
@@ -509,64 +618,86 @@ impl SlotRegistry {
             .collect()
     }
 
+    pub fn has_degraded_overlay_work(&self) -> bool {
+        let status_snapshot = SlotStatusSnapshot::from_registry(self);
+        let is_degraded =
+            |slot_id: &str| status_snapshot.classify(slot_id) == SlotStatus::DegradedOverlay;
+        if self.arena.read().values().any(|tree| is_degraded(&tree.slot_id)) {
+            return true;
+        }
+        self.templates.read().keys().any(|slot_id| is_degraded(slot_id))
+    }
+
     pub fn build_overlay_fallback_batches(
         &self,
         scope_tree: &mut ScopeTree,
         bounds_tree: &BoundsTreeSnapshot,
         template_ctx_provider: &TemplateContextProvider<'_>,
     ) -> (Vec<ScissorUiBatch>, Vec<OverlayHitRect>) {
-        let mut batches = Vec::new();
-        let mut hit_rects = Vec::new();
-        let arena = self.arena.read();
-
-        for tree in arena.values() {
-            if self.slot_status(&tree.slot_id) != SlotStatus::DegradedOverlay {
-                continue;
-            }
-            let Some(root) = tree.root else {
-                continue;
-            };
-            let snowflake = if tree.target_id == 0 {
-                None
-            } else {
-                Some(tree.target_id)
-            };
-            let gutter = tree.estimated_gutter();
-            scope_tree.reserve_overlay_gutter(&tree.slot_id, tree.target_id, gutter);
-
-            let Some(anchor) = scope_tree.find_anchor_by_slot(&tree.slot_id, snowflake) else {
-                continue;
-            };
-            let widget_bounds = compute_overlay_widget_rect(anchor.geometry.bounds, &tree.slot_id, gutter);
-            let clipped = widget_bounds.intersect(anchor.content_mask);
-            if clipped.is_empty() {
-                continue;
-            }
-            let occluded = bounds_tree.is_occluded(clipped, 100);
-            if occluded {
-                continue;
-            }
-            let handler_id = tree.nodes.get(&root).and_then(|n| n.on_click);
-            hit_rects.push(OverlayHitRect {
-                slot_id: tree.slot_id.clone(),
-                target_id: tree.target_id,
-                rect: clipped,
-                z_order: 100,
-                occluded: false,
-                handler_id,
-            });
-            batches.push(ScissorUiBatch {
-                slot_id: tree.slot_id.clone(),
-                target_id: tree.target_id,
-                anchor_bounds: widget_bounds,
-                content_mask: anchor.content_mask,
-                root,
-                nodes: tree.nodes.values().cloned().collect(),
-            });
+        let status_snapshot = SlotStatusSnapshot::from_registry(self);
+        if !status_snapshot.caps.contains(SunriseCaps::OVERLAY_DCOMP) {
+            return (Vec::new(), Vec::new());
         }
 
-        let templates = self.templates.read().clone();
-        let anchors: Vec<(String, u64, ClipRectF, ClipRectF)> = scope_tree
+        let mut batches = Vec::new();
+        let mut hit_rects = Vec::new();
+        {
+            let arena = self.arena.read();
+
+            for tree in arena.values() {
+                if status_snapshot.classify(&tree.slot_id) != SlotStatus::DegradedOverlay {
+                    continue;
+                }
+                let Some(root) = tree.root else {
+                    continue;
+                };
+                let snowflake = if tree.target_id == 0 {
+                    None
+                } else {
+                    Some(tree.target_id)
+                };
+                let gutter = tree.estimated_gutter();
+                scope_tree.reserve_overlay_gutter(&tree.slot_id, tree.target_id, gutter);
+
+                let Some(anchor) = scope_tree.find_anchor_by_slot(&tree.slot_id, snowflake) else {
+                    continue;
+                };
+                let widget_bounds =
+                    compute_overlay_widget_rect(anchor.geometry.bounds, &tree.slot_id, gutter);
+                let clipped = widget_bounds.intersect(anchor.content_mask);
+                if clipped.is_empty() {
+                    continue;
+                }
+                let occluded = bounds_tree.is_occluded(clipped, 100);
+                if occluded {
+                    continue;
+                }
+                let handler_id = tree.nodes.get(&root).and_then(|n| n.on_click);
+                hit_rects.push(OverlayHitRect {
+                    slot_id: tree.slot_id.clone(),
+                    target_id: tree.target_id,
+                    rect: clipped,
+                    z_order: 100,
+                    occluded: false,
+                    handler_id,
+                });
+                batches.push(ScissorUiBatch {
+                    slot_id: tree.slot_id.clone(),
+                    target_id: tree.target_id,
+                    anchor_bounds: widget_bounds,
+                    content_mask: anchor.content_mask,
+                    root,
+                    nodes: tree.nodes.values().cloned().collect(),
+                });
+            }
+        }
+
+        let templates = self.templates.read();
+        if templates.is_empty() {
+            return (batches, hit_rects);
+        }
+
+        let anchors: Vec<(&'static str, u64, ClipRectF, ClipRectF)> = scope_tree
             .nodes()
             .values()
             .filter_map(|n| {
@@ -575,17 +706,20 @@ impl SlotRegistry {
                 if n.hitbox_suppressed {
                     return None;
                 }
-                Some((slot.to_owned(), sf, n.geometry.bounds, n.content_mask))
+                Some((slot, sf, n.geometry.bounds, n.content_mask))
             })
             .collect();
 
         for (slot_id, sf, anchor_bounds, content_mask) in anchors {
-            if self.slot_status(&slot_id) != SlotStatus::DegradedOverlay {
+            let Some(slot_templates) = templates.get(slot_id) else {
+                continue;
+            };
+            if status_snapshot.classify(slot_id) != SlotStatus::DegradedOverlay {
                 continue;
             }
-            for tpl in templates.iter().filter(|t| t.slot_id == slot_id) {
+            for tpl in slot_templates {
                 let mut evaluated = None;
-                template_ctx_provider(&tpl.plugin_id, &slot_id, sf, &mut |ctx| {
+                template_ctx_provider(&tpl.plugin_id, slot_id, sf, &mut |ctx| {
                     evaluated = evaluate_template_tree(tpl, ctx, 1);
                 });
                 if let Some(nodes) = evaluated {
@@ -609,14 +743,15 @@ impl SlotRegistry {
                         bottom: 0.0,
                         left: 0.0,
                     };
-                    scope_tree.reserve_overlay_gutter(&slot_id, sf, gutter);
-                    let widget_bounds = compute_overlay_widget_rect(anchor_bounds, &slot_id, gutter);
+                    scope_tree.reserve_overlay_gutter(slot_id, sf, gutter);
+                    let widget_bounds =
+                        compute_overlay_widget_rect(anchor_bounds, slot_id, gutter);
                     let clipped = widget_bounds.intersect(content_mask);
                     if clipped.is_empty() || bounds_tree.is_occluded(clipped, 100) {
                         continue;
                     }
                     hit_rects.push(OverlayHitRect {
-                        slot_id: slot_id.clone(),
+                        slot_id: slot_id.to_owned(),
                         target_id: sf,
                         rect: clipped,
                         z_order: 100,
@@ -624,7 +759,7 @@ impl SlotRegistry {
                         handler_id: root_node.on_click,
                     });
                     batches.push(ScissorUiBatch {
-                        slot_id: slot_id.clone(),
+                        slot_id: slot_id.to_owned(),
                         target_id: sf,
                         anchor_bounds: widget_bounds,
                         content_mask,
@@ -636,66 +771,6 @@ impl SlotRegistry {
         }
 
         (batches, hit_rects)
-    }
-
-    fn slot_native_requirement(&self, slot_id: &str) -> (SunriseCaps, &'static str) {
-        match slot_id {
-            SLOT_MESSAGE_TIME
-            | SLOT_USERNAME_BADGES
-            | SLOT_MESSAGE_HEADER
-            | SLOT_MESSAGE_AUTHOR
-            | SLOT_MESSAGE_ACCESSORY
-            | SLOT_MESSAGE_ROW
-            | SLOT_MESSAGE_POPOVER => (
-                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::MESSAGE_SLOTS,
-                "message_slots",
-            ),
-            SLOT_CONTEXT_MENU => (SunriseCaps::LEYLINE_MENUS, "leyline_menu_copy"),
-            SLOT_SETTINGS_PAGE => (
-                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SETTINGS_PAGE,
-                "settings_sidebar",
-            ),
-            SLOT_MEMBER_LIST_DECORATOR
-            | SLOT_CHANNEL_LIST_DECORATOR
-            | SLOT_CHATBAR_BUTTON
-            | SLOT_HEADERBAR_ACTION
-            | SLOT_USER_AREA_PANEL
-            | SLOT_USER_AREA_BUTTON
-            | SLOT_SERVER_LIST_ITEM
-            | SLOT_PROFILE_BADGE => (
-                SunriseCaps::NATIVE_DIV_SPLICE | SunriseCaps::SHELL_SLOTS,
-                "shell_slots",
-            ),
-            _ => (SunriseCaps::NATIVE_DIV_SPLICE, "native_div_splice"),
-        }
-    }
-
-    fn compute_slot_status(&self, slot_id: &str) -> (SlotStatus, Option<String>) {
-        let caps = *self.caps.read();
-        let quarantined = self.quarantined.read();
-        let (required, hook_name) = self.slot_native_requirement(slot_id);
-
-        let is_q = quarantined
-            .iter()
-            .any(|q| q == hook_name || q == "gpui_div_new" || q == "gpui_div_into_any");
-        if caps.contains(required) && !is_q {
-            return (SlotStatus::ActiveNative, None);
-        }
-
-        let reason = if is_q {
-            format!("hook '{hook_name}' quarantined; degraded to OverlayLayer")
-        } else {
-            format!("missing native cap {:?}; degraded to OverlayLayer", required)
-        };
-
-        if caps.contains(SunriseCaps::OVERLAY_DCOMP) {
-            (SlotStatus::DegradedOverlay, Some(reason))
-        } else {
-            (
-                SlotStatus::Unavailable,
-                Some("both native splice and OVERLAY_DCOMP unavailable".to_owned()),
-            )
-        }
     }
 }
 
@@ -742,8 +817,9 @@ impl SlotCommitSink for SlotRegistry {
             ));
         }
         let mut guard = self.templates.write();
-        guard.retain(|t| !(t.plugin_id == template.plugin_id && t.slot_id == template.slot_id));
-        guard.push(template);
+        let list = guard.entry(template.slot_id.clone()).or_default();
+        list.retain(|t| t.plugin_id != template.plugin_id);
+        list.push(template);
         Ok(())
     }
 
@@ -759,9 +835,11 @@ impl SlotCommitSink for SlotRegistry {
             self.index.remove(&k);
             arena.remove(slot_key);
         }
-        self.templates
-            .write()
-            .retain(|t| t.plugin_id != plugin_id);
+        drop(arena);
+        self.templates.write().retain(|_, list| {
+            list.retain(|t| t.plugin_id != plugin_id);
+            !list.is_empty()
+        });
         Ok(())
     }
 
@@ -783,25 +861,31 @@ impl SlotCommitSink for SlotRegistry {
             self.index.remove(&k);
             arena.remove(slot_key);
         }
+        drop(arena);
         if target_id.is_none() {
-            self.templates
-                .write()
-                .retain(|t| !(t.plugin_id == plugin_id && t.slot_id == slot_id));
+            let mut templates = self.templates.write();
+            if let Some(list) = templates.get_mut(slot_id) {
+                list.retain(|t| t.plugin_id != plugin_id);
+                if list.is_empty() {
+                    templates.remove(slot_id);
+                }
+            }
         }
         Ok(())
     }
 
     fn slot_status(&self, slot_id: &str) -> SlotStatus {
-        self.compute_slot_status(slot_id).0
+        SlotStatusSnapshot::from_registry(self).classify(slot_id)
     }
 
     fn slot_diagnostics(&self) -> Vec<SlotDiagnostics> {
+        let status_snapshot = SlotStatusSnapshot::from_registry(self);
         let arena = self.arena.read();
         let templates = self.templates.read();
         CANONICAL_SLOTS
             .iter()
             .map(|&slot_id| {
-                let (status, fallback_reason) = self.compute_slot_status(slot_id);
+                let (status, fallback_reason) = status_snapshot.classify_with_reason(slot_id);
                 let mut plugins = std::collections::BTreeSet::new();
                 let mut active_nodes = 0usize;
                 for tree in arena.values() {
@@ -810,8 +894,8 @@ impl SlotCommitSink for SlotRegistry {
                         active_nodes += tree.nodes.len();
                     }
                 }
-                for tpl in templates.iter() {
-                    if tpl.slot_id == slot_id {
+                if let Some(slot_templates) = templates.get(slot_id) {
+                    for tpl in slot_templates {
                         plugins.insert(tpl.plugin_id.as_str());
                         active_nodes += 1;
                     }

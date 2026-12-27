@@ -70,8 +70,7 @@ use sunrise_gpui::native_settings::{
 use sunrise_gpui::GpuiSubsystem;
 use sunrise_gpui::prepaint::{
     div_prepaint_hook_target, install_div_prepaint_orig_ptr, install_stateful_div_paint_orig_ptr,
-    list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
-    stateful_div_paint_hook_target,
+    stateful_div_paint_hook_target, visit_committed_bounds,
 };
 use sunrise_gpui::scope_tree::{install_seam3_orig_ptrs, is_seam3_active, seam3_hook_targets};
 use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
@@ -141,23 +140,19 @@ pub fn now_unix_ms() -> u64 {
 fn build_live_bounds_snapshot(gpui: &GpuiSubsystem) -> BoundsTreeSnapshot {
     let mut snapshot = BoundsTreeSnapshot::new();
     let mut modal_rects = Vec::new();
-    for entry in list_committed_picker_elements()
-        .into_iter()
-        .chain(list_committed_hitboxes())
-        .chain(list_committed_close_hitboxes())
-    {
-        if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
-            continue;
+    visit_committed_bounds(|element_id, rect| {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
         }
-        let is_modal = entry.element_id.contains("modal")
-            || entry.element_id.contains("popover")
-            || entry.element_id.contains("dropdown")
-            || entry.element_id.starts_with("us-");
-        snapshot.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+        let is_modal = element_id.contains("modal")
+            || element_id.contains("popover")
+            || element_id.contains("dropdown")
+            || element_id.starts_with("us-");
+        snapshot.insert_draw_rect(rect, if is_modal { 10 } else { 1 });
         if is_modal {
-            modal_rects.push(entry.rect);
+            modal_rects.push(rect);
         }
-    }
+    });
     if let Some(drawer) = gpui.drawer.try_lock() {
         if drawer.open {
             if let Some(rect) = drawer.last_panel_rect {
@@ -767,7 +762,11 @@ impl ActiveHooksBundle {
                     session_for_overlay.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
                 }
             }
-            let bounds = build_live_bounds_snapshot(&gpui);
+            let bounds = if gpui.slots.has_degraded_overlay_work() {
+                build_live_bounds_snapshot(&gpui)
+            } else {
+                BoundsTreeSnapshot::new()
+            };
             let tpl_bridge = bridge.clone();
             let res = gpui.render_live_overlay_on_ui_thread(
                 hwnd,
@@ -1047,8 +1046,15 @@ impl ActiveHooksBundle {
         if let Some(rva) = locators.rva(RVA_GPUI_APP_REFRESH_WINDOWS) {
             if rva != 0 && module_base != 0 {
                 let raw_va = module_base.wrapping_add(rva as usize);
-                let safe_va = make_cfg_call_thunk(raw_va).unwrap_or(raw_va);
-                install_gpui_app_refresh_windows_fn(safe_va as *mut c_void);
+                match make_cfg_call_thunk(raw_va) {
+                    Ok(safe_va) => install_gpui_app_refresh_windows_fn(safe_va as *mut c_void),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "skipping gpui_app_refresh_windows: CFG call thunk allocation failed"
+                        );
+                    }
+                }
             }
         }
 
@@ -1176,17 +1182,34 @@ impl ActiveHooksBundle {
                         session_for_settings.bridge().gpui().open_drawer_live();
                     }
                 });
-                let raw_grow_va = module_base.wrapping_add(grow_rva as usize);
-                let grow_va = make_cfg_call_thunk(raw_grow_va).unwrap_or(raw_grow_va) as *mut c_void;
-                self.settings_sidebar_detour = install_tracked_detour(
-                    module_base,
-                    commit_rva,
-                    settings_sidebar_hook_target() as usize,
-                    31,
-                    "settings_sidebar_sunrise",
-                    boot_state,
-                    |tramp| install_settings_sidebar_orig_ptrs(tramp as *mut c_void, grow_va),
-                );
+                if grow_rva != 0 && module_base != 0 {
+                    let raw_grow_va = module_base.wrapping_add(grow_rva as usize);
+                    match make_cfg_call_thunk(raw_grow_va) {
+                        Ok(safe_grow_va) => {
+                            let grow_va = safe_grow_va as *mut c_void;
+                            self.settings_sidebar_detour = install_tracked_detour(
+                                module_base,
+                                commit_rva,
+                                settings_sidebar_hook_target() as usize,
+                                31,
+                                "settings_sidebar_sunrise",
+                                boot_state,
+                                |tramp| {
+                                    install_settings_sidebar_orig_ptrs(
+                                        tramp as *mut c_void,
+                                        grow_va,
+                                    )
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "skipping settings_sidebar_sunrise: CFG call thunk allocation failed"
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -2122,7 +2145,17 @@ fn clear_active(boot_state: Option<&Arc<BootStateHandle>>) {
     }
 }
 
-fn resolve_fn<F: Copy>(module_base: usize, locators: &LocatorTable, key: &str) -> Option<F> {
+pub(crate) fn resolve_host_fn<F: Copy>(
+    module_base: usize,
+    locators: &LocatorTable,
+    key: &str,
+) -> Option<F> {
+    const {
+        assert!(
+            std::mem::size_of::<F>() == std::mem::size_of::<*const ()>(),
+            "resolve_host_fn requires a function-pointer-sized type",
+        );
+    }
     let rva = locators.rva(key)?;
     if rva == 0 || module_base == 0 {
         return None;
@@ -2138,10 +2171,10 @@ fn resolve_native_settings_bindings(
     locators: &LocatorTable,
 ) -> NativeSettingsBindings {
     NativeSettingsBindings {
-        us_content: resolve_fn(module_base, locators, RVA_US_CONTENT),
-        us_frame: resolve_fn(module_base, locators, RVA_US_FRAME),
-        settings_row_wrap: resolve_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
-        node_v_flex: resolve_fn(module_base, locators, RVA_NODE_V_FLEX),
+        us_content: resolve_host_fn(module_base, locators, RVA_US_CONTENT),
+        us_frame: resolve_host_fn(module_base, locators, RVA_US_FRAME),
+        settings_row_wrap: resolve_host_fn(module_base, locators, RVA_SETTINGS_ROW_WRAP),
+        node_v_flex: resolve_host_fn(module_base, locators, RVA_NODE_V_FLEX),
     }
 }
 
@@ -2240,5 +2273,89 @@ mod tests {
                 "drop:1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_host_fn_returns_none_for_missing_or_zero_rva_or_base() {
+        type DummyFn = unsafe extern "C" fn();
+
+        let empty = LocatorTable::default();
+        assert!(resolve_host_fn::<DummyFn>(0x1_4000_0000, &empty, "missing").is_none());
+
+        let mut locators = LocatorTable::default();
+        locators.rvas.insert("zero_rva".to_owned(), 0);
+        locators.rvas.insert("valid_rva".to_owned(), 0x1000);
+
+        assert!(resolve_host_fn::<DummyFn>(0x1_4000_0000, &locators, "zero_rva").is_none());
+        assert!(resolve_host_fn::<DummyFn>(0, &locators, "valid_rva").is_none());
+    }
+
+    #[test]
+    fn build_live_bounds_snapshot_includes_open_drawer_rect_and_prepaint_modals() {
+        use sunrise_gpui::dcomp::ClipRectF;
+        use sunrise_gpui::prepaint::{
+            clear_committed_hitboxes, install_div_prepaint_orig_ptr,
+            list_committed_close_hitboxes, list_committed_hitboxes,
+            list_committed_picker_elements, set_picker_active_fast,
+        };
+        use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
+
+        install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+        clear_committed_hitboxes();
+        set_picker_active_fast(true);
+
+        let mut fake_app = [0u8; 64];
+        let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
+        MockPrepaintDiv::new("user-settings-close", [900.0, 40.0, 32.0, 32.0]).prepaint(app_ptr);
+        MockPrepaintDiv::new("popover-actions", [200.0, 200.0, 120.0, 80.0]).prepaint(app_ptr);
+        MockPrepaintDiv::new("message-row-1", [40.0, 40.0, 300.0, 32.0]).prepaint(app_ptr);
+
+        let gpui = GpuiSubsystem::new(LocatorTable::default(), None);
+        {
+            let mut drawer = gpui.drawer.lock();
+            drawer.open = true;
+            drawer.last_panel_rect = Some(ClipRectF::new(500.0, 100.0, 820.0, 600.0));
+        }
+
+        let actual = build_live_bounds_snapshot(&gpui);
+
+        let mut expected = BoundsTreeSnapshot::new();
+        let mut expected_modals = Vec::new();
+        for entry in list_committed_picker_elements()
+            .into_iter()
+            .chain(list_committed_hitboxes())
+            .chain(list_committed_close_hitboxes())
+        {
+            if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
+                continue;
+            }
+            let is_modal = entry.element_id.contains("modal")
+                || entry.element_id.contains("popover")
+                || entry.element_id.contains("dropdown")
+                || entry.element_id.starts_with("us-");
+            expected.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+            if is_modal {
+                expected_modals.push(entry.rect);
+            }
+        }
+        expected_modals.push(ClipRectF::new(500.0, 100.0, 820.0, 600.0));
+        expected.set_modal_rects(expected_modals);
+
+        for query in [
+            ClipRectF::new(210.0, 210.0, 240.0, 240.0),
+            ClipRectF::new(550.0, 150.0, 600.0, 200.0),
+            ClipRectF::new(50.0, 45.0, 80.0, 60.0),
+            ClipRectF::new(10.0, 500.0, 30.0, 520.0),
+        ] {
+            for order in [0u64, 1, 10, 100] {
+                assert_eq!(
+                    actual.is_occluded(query, order),
+                    expected.is_occluded(query, order)
+                );
+            }
+        }
+
+        set_picker_active_fast(false);
+        clear_committed_hitboxes();
     }
 }

@@ -933,83 +933,103 @@ impl LivePhoenixHostOps {
         self
     }
 
-    pub fn with_fn_wrapper(mut self, wrap: impl Fn(usize) -> usize) -> Self {
+    pub fn with_fn_wrapper<E>(
+        mut self,
+        wrap: impl Fn(usize) -> Result<usize, E>,
+    ) -> Result<Self, E> {
         unsafe {
-            self.div_new = std::mem::transmute::<usize, FnGpuiDivNew>(wrap(self.div_new as usize));
+            self.div_new = std::mem::transmute::<usize, FnGpuiDivNew>(wrap(self.div_new as usize)?);
             self.div_into_any =
-                std::mem::transmute::<usize, FnGpuiDivIntoAny>(wrap(self.div_into_any as usize));
-            self.style_default =
-                std::mem::transmute::<usize, FnGpuiStyleDefault>(wrap(self.style_default as usize));
+                std::mem::transmute::<usize, FnGpuiDivIntoAny>(wrap(self.div_into_any as usize)?);
+            self.style_default = std::mem::transmute::<usize, FnGpuiStyleDefault>(wrap(
+                self.style_default as usize,
+            )?);
             self.alloc_fn =
-                std::mem::transmute::<usize, FnTrackingAlloc>(wrap(self.alloc_fn as usize));
+                std::mem::transmute::<usize, FnTrackingAlloc>(wrap(self.alloc_fn as usize)?);
             self.dealloc_fn =
-                std::mem::transmute::<usize, FnTrackingDealloc>(wrap(self.dealloc_fn as usize));
-            if let Some(f) = self.native_components.div_set_id_str {
-                self.native_components.div_set_id_str =
-                    Some(std::mem::transmute::<usize, FnDivSetIdStr>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.div_set_text {
-                self.native_components.div_set_text =
-                    Some(std::mem::transmute::<usize, FnDivSetText>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.shared_string_into_any {
-                self.native_components.shared_string_into_any =
-                    Some(std::mem::transmute::<usize, FnSharedStringIntoAny>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.mana_text {
-                self.native_components.mana_text =
-                    Some(std::mem::transmute::<usize, FnManaText>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.mana_switch {
-                self.native_components.mana_switch =
-                    Some(std::mem::transmute::<usize, FnManaSwitch>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.mana_icon_into_any {
-                self.native_components.mana_icon_into_any =
-                    Some(std::mem::transmute::<usize, FnManaIconIntoAny>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.gpui_svg_new {
-                self.native_components.gpui_svg_new =
-                    Some(std::mem::transmute::<usize, FnGpuiSvgNew>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.gpui_svg_into_any {
-                self.native_components.gpui_svg_into_any =
-                    Some(std::mem::transmute::<usize, FnGpuiSvgIntoAny>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.gpui_image_new {
-                self.native_components.gpui_image_new =
-                    Some(std::mem::transmute::<usize, FnGpuiImageNew>(wrap(f as usize)));
-            }
-            if let Some(f) = self.native_components.gpui_image_into_any {
-                self.native_components.gpui_image_into_any =
-                    Some(std::mem::transmute::<usize, FnGpuiImageIntoAny>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.div_set_label {
-                self.tier_a.div_set_label =
-                    Some(std::mem::transmute::<usize, FnDivSetLabel>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.div_set_tooltip {
-                self.tier_a.div_set_tooltip =
-                    Some(std::mem::transmute::<usize, FnDivSetTooltip>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.any_element_drop {
-                self.tier_a.any_element_drop =
-                    Some(std::mem::transmute::<usize, FnAnyElementDrop>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.mana_switch {
-                self.tier_a.mana_switch =
-                    Some(std::mem::transmute::<usize, FnManaSwitch>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.mana_checkbox {
-                self.tier_a.mana_checkbox =
-                    Some(std::mem::transmute::<usize, FnManaCheckbox>(wrap(f as usize)));
-            }
-            if let Some(f) = self.tier_a.mana_radio {
-                self.tier_a.mana_radio =
-                    Some(std::mem::transmute::<usize, FnManaRadio>(wrap(f as usize)));
-            }
+                std::mem::transmute::<usize, FnTrackingDealloc>(wrap(self.dealloc_fn as usize)?);
+            self.native_components.div_set_id_str = self
+                .native_components
+                .div_set_id_str
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnDivSetIdStr>(va));
+            self.native_components.div_set_text = self
+                .native_components
+                .div_set_text
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnDivSetText>(va));
+            self.native_components.shared_string_into_any = self
+                .native_components
+                .shared_string_into_any
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnSharedStringIntoAny>(va));
+            self.native_components.mana_text = self
+                .native_components
+                .mana_text
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaText>(va));
+            self.native_components.mana_switch = self
+                .native_components
+                .mana_switch
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaSwitch>(va));
+            self.native_components.mana_icon_into_any = self
+                .native_components
+                .mana_icon_into_any
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaIconIntoAny>(va));
+            self.native_components.gpui_svg_new = self
+                .native_components
+                .gpui_svg_new
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnGpuiSvgNew>(va));
+            self.native_components.gpui_svg_into_any = self
+                .native_components
+                .gpui_svg_into_any
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnGpuiSvgIntoAny>(va));
+            self.native_components.gpui_image_new = self
+                .native_components
+                .gpui_image_new
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnGpuiImageNew>(va));
+            self.native_components.gpui_image_into_any = self
+                .native_components
+                .gpui_image_into_any
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnGpuiImageIntoAny>(va));
+            self.tier_a.div_set_label = self
+                .tier_a
+                .div_set_label
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnDivSetLabel>(va));
+            self.tier_a.div_set_tooltip = self
+                .tier_a
+                .div_set_tooltip
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnDivSetTooltip>(va));
+            self.tier_a.any_element_drop = self
+                .tier_a
+                .any_element_drop
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnAnyElementDrop>(va));
+            self.tier_a.mana_switch = self
+                .tier_a
+                .mana_switch
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaSwitch>(va));
+            self.tier_a.mana_checkbox = self
+                .tier_a
+                .mana_checkbox
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaCheckbox>(va));
+            self.tier_a.mana_radio = self
+                .tier_a
+                .mana_radio
+                .and_then(|f| wrap(f as usize).ok())
+                .map(|va| std::mem::transmute::<usize, FnManaRadio>(va));
         }
-        self
+        Ok(self)
     }
 }
 
@@ -2046,7 +2066,7 @@ impl VNodeMaterializer {
 
     pub fn register_context_menu_item(&self, item: ContextMenuItem) {
         let mut guard = self.menu_items.write();
-        guard.retain(|existing| existing.id != item.id);
+        guard.retain(|existing| !(existing.plugin_id == item.plugin_id && existing.id == item.id));
         guard.push(item);
         LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
     }
@@ -2194,4 +2214,125 @@ pub unsafe extern "C" fn sunrise_leyline_menu_copy_detour(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod cfg_wrapper_tests {
+    use super::*;
+
+    const TEST_BASE: usize = 0x1_4000_0000;
+    const RVA_DIV_NEW_VAL: u64 = 0x1000;
+    const RVA_DIV_INTO_ANY_VAL: u64 = 0x2000;
+    const RVA_STYLE_DEF_VAL: u64 = 0x3000;
+    const RVA_ALLOC_VAL: u64 = 0x4000;
+    const RVA_DEALLOC_VAL: u64 = 0x5000;
+    const RVA_DIV_SET_LABEL_VAL: u64 = 0x6000;
+    const RVA_MANA_CHECKBOX_VAL: u64 = 0x7000;
+    const RVA_DIV_SET_TEXT_VAL: u64 = 0x8000;
+    const RVA_MANA_TEXT_VAL: u64 = 0x9000;
+
+    fn sample_live_host_ops() -> LivePhoenixHostOps {
+        let mut locators = LocatorTable::default();
+        locators
+            .struct_offsets
+            .insert(OFF_DIV_CHILDREN.to_owned(), PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+        locators.rvas.insert(RVA_GPUI_DIV_NEW.to_owned(), RVA_DIV_NEW_VAL);
+        locators
+            .rvas
+            .insert(RVA_GPUI_DIV_INTO_ANY.to_owned(), RVA_DIV_INTO_ANY_VAL);
+        locators
+            .rvas
+            .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), RVA_STYLE_DEF_VAL);
+        locators
+            .rvas
+            .insert(RVA_TRACKING_ALLOC.to_owned(), RVA_ALLOC_VAL);
+        locators
+            .rvas
+            .insert(RVA_TRACKING_DEALLOC.to_owned(), RVA_DEALLOC_VAL);
+        locators
+            .rvas
+            .insert(RVA_DIV_SET_LABEL.to_owned(), RVA_DIV_SET_LABEL_VAL);
+        locators
+            .rvas
+            .insert(RVA_MANA_CHECKBOX.to_owned(), RVA_MANA_CHECKBOX_VAL);
+
+        let native = NativeComponentFns {
+            div_set_text: Some(unsafe {
+                std::mem::transmute::<usize, FnDivSetText>(TEST_BASE + RVA_DIV_SET_TEXT_VAL as usize)
+            }),
+            mana_text: Some(unsafe {
+                std::mem::transmute::<usize, FnManaText>(TEST_BASE + RVA_MANA_TEXT_VAL as usize)
+            }),
+            ..NativeComponentFns::default()
+        };
+
+        LivePhoenixHostOps::resolve(TEST_BASE, &locators)
+            .expect("resolve sample host ops")
+            .with_native_components(native)
+    }
+
+    #[test]
+    fn with_fn_wrapper_fails_when_any_required_core_pointer_fails() {
+        for failing_rva in [
+            RVA_DIV_NEW_VAL,
+            RVA_DIV_INTO_ANY_VAL,
+            RVA_STYLE_DEF_VAL,
+            RVA_ALLOC_VAL,
+            RVA_DEALLOC_VAL,
+        ] {
+            let failing_va = TEST_BASE + failing_rva as usize;
+            let result = sample_live_host_ops().with_fn_wrapper(|va| {
+                if va == failing_va {
+                    Err("cfg thunk allocation failed")
+                } else {
+                    Ok(va + 0x10_0000)
+                }
+            });
+            assert!(
+                result.is_err(),
+                "expected Err when required core pointer {failing_va:#x} fails wrapping"
+            );
+        }
+    }
+
+    #[test]
+    fn with_fn_wrapper_clears_failed_optional_pointers_and_wraps_succeeded_ones() {
+        let fail_native = TEST_BASE + RVA_DIV_SET_TEXT_VAL as usize;
+        let fail_tier_a = TEST_BASE + RVA_MANA_CHECKBOX_VAL as usize;
+        let wrapped = sample_live_host_ops()
+            .with_fn_wrapper(|va| {
+                if va == fail_native || va == fail_tier_a {
+                    Err("optional thunk failed")
+                } else {
+                    Ok(va + 0x20_0000)
+                }
+            })
+            .expect("optional failures should not fail core host ops");
+
+        assert_eq!(wrapped.div_new as usize, TEST_BASE + RVA_DIV_NEW_VAL as usize + 0x20_0000);
+        assert_eq!(
+            wrapped.div_into_any as usize,
+            TEST_BASE + RVA_DIV_INTO_ANY_VAL as usize + 0x20_0000
+        );
+        assert_eq!(
+            wrapped.style_default as usize,
+            TEST_BASE + RVA_STYLE_DEF_VAL as usize + 0x20_0000
+        );
+        assert_eq!(wrapped.alloc_fn as usize, TEST_BASE + RVA_ALLOC_VAL as usize + 0x20_0000);
+        assert_eq!(
+            wrapped.dealloc_fn as usize,
+            TEST_BASE + RVA_DEALLOC_VAL as usize + 0x20_0000
+        );
+
+        assert!(wrapped.native_components.div_set_text.is_none());
+        assert_eq!(
+            wrapped.native_components.mana_text.map(|f| f as usize),
+            Some(TEST_BASE + RVA_MANA_TEXT_VAL as usize + 0x20_0000)
+        );
+        assert!(wrapped.tier_a.mana_checkbox.is_none());
+        assert_eq!(
+            wrapped.tier_a.div_set_label.map(|f| f as usize),
+            Some(TEST_BASE + RVA_DIV_SET_LABEL_VAL as usize + 0x20_0000)
+        );
+    }
 }

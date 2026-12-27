@@ -29,10 +29,10 @@ impl RowDecorator for SunriseHostBridge {
         &self,
         plugin_id: &str,
         handler_id: HandlerId,
-        drawn: Vec<Decoration>,
+        mut drawn: Vec<Decoration>,
     ) -> Result<(), BridgeError> {
-        for decoration in &drawn {
-            Self::register_node_owners(plugin_id, &decoration.nodes);
+        for decoration in &mut drawn {
+            self.rewrite_node_handlers(plugin_id, &mut decoration.nodes);
         }
         global_decorations().set_drawn(plugin_id, handler_id, drawn);
         Ok(())

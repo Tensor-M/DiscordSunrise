@@ -1471,7 +1471,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     assert_eq!(hovered["data"]["direct_hover"], true);
     assert_eq!(
         hovered["data"]["hovered_chatbar_button_id"],
-        "silent-typing-toggle"
+        "silent-typing::silent-typing-toggle"
     );
     assert_eq!(hovered["data"]["chatbar_anim_active"], true);
 
@@ -2607,6 +2607,48 @@ fn e2e_keys_that_people_type_in_never_reach_the_settings_file() {
     assert_eq!(in_plugin(&session), "", "nothing was read yet");
     session.sync_plugin_settings_from_js("keyed");
     assert_eq!(in_plugin(&session), "made-up-key-1234");
+}
+
+#[test]
+fn e2e_a_plugin_with_bigint_settings_starts_and_shows_them() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    let manifest = sunrise_abi::PluginManifest {
+        id: "big".to_owned(),
+        name: "Big".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Has large numbers".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: "big.js".to_owned(),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::empty(),
+        subscribed_events: Vec::new(),
+    };
+    let source = r#"
+        import { OptionType, definePlugin, definePluginSettings } from "@sunrise/sdk";
+        const settings = definePluginSettings({
+            server: { type: OptionType.BIGINT, default: 1300000000000000001n },
+            list: { type: OptionType.CUSTOM, default: { ids: [1300000000000000003n] } },
+            name: { type: OptionType.STRING, default: "a" },
+        });
+        export default definePlugin({ id: "big", name: "Big", description: "", settings });
+    "#;
+    let broker = sunrise_runtime::PermissionBroker::from_scopes("big", &[]).unwrap();
+    session
+        .runtime()
+        .load_js_plugin_with_broker(manifest, broker, source, "big.js")
+        .expect("load big");
+
+    let schema = session.bridge().plugin_settings_schemas("big").expect("a schema");
+    assert_eq!(schema[0].default_json, "1300000000000000001");
+    let (defs, values) = session.sync_plugin_settings_from_js("big");
+    assert_eq!(defs[0].default_json, "1300000000000000001");
+    assert_eq!(values["server"], json!(1_300_000_000_000_000_001_i64));
+    assert_eq!(values["list"], json!({ "ids": ["1300000000000000003"] }));
+    assert_eq!(values["name"], json!("a"));
 }
 
 #[test]

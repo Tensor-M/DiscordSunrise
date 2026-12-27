@@ -28,7 +28,7 @@ sunrise-launcher = { path = "crates/sunrise-launcher" }
 
 bitflags = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 thiserror = "2"
 tracing = "0.1"

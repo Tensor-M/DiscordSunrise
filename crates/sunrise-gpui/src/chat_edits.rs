@@ -91,13 +91,13 @@ pub fn is_chat_edits_hook_installed() -> bool {
 pub fn install_chat_edits_from_locators(
     module_base: usize,
     locators: &LocatorTable,
-    wrap: impl Fn(usize) -> usize,
+    wrap: impl Fn(usize) -> Option<usize>,
 ) -> bool {
     let function = |key: &str| {
         locators
             .rva(key)
             .filter(|rva| *rva > 0)
-            .map(|rva| wrap(module_base.saturating_add(rva as usize)))
+            .and_then(|rva| wrap(module_base.saturating_add(rva as usize)))
     };
     let find = || {
         locators.rva(RVA_EDIT_SAVE).and(locators.rva(RVA_EDIT_PLAN))?;

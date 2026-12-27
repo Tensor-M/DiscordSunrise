@@ -10,13 +10,13 @@ use std::time::Instant;
 use sunrise_abi::{DisplayValue, NodeId, StyleProps, TaffyPatch, UiNode, VisualStylePatch};
 
 use crate::decorate::{HostTree, fill_host_div, global_decorations};
+use crate::ffi_guard::{
+    MAX_PHOENIX_SHARED_STRING_LEN, bounded_typed_slice, bounded_typed_slice_mut, checked_read_at,
+    read_phoenix_shared_string, read_phoenix_shared_string_bytes,
+};
 use crate::narrow::{fill_ruler, is_too_narrow, lay_flat, needed_width};
-use crate::node_tree::{
-    HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes, shared_text,
-};
-use crate::scope_tree::{
-    PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG, PHOENIX_SHARED_STRING_STATIC_FLAG,
-};
+use crate::node_tree::{HostId, NameFilter, NodePlan, Place, StylePatch, can_style_nodes};
+use crate::scope_tree::PHOENIX_ELEMENT_ID_TAG_NAME;
 use crate::seams::{ManaThemeTokens, StyleRefinementPatcher, global_seam_coordinator};
 use crate::splicer::{
     PHOENIX_ANY_ELEMENT_SIZE, PHOENIX_DIV_CHILDREN_INLINE_CAP, PHOENIX_DIV_CHILDREN_TAG_OFFSET,
@@ -271,7 +271,7 @@ impl RuleIndex {
 struct Drawing {
     version: u64,
     index: RuleIndex,
-    hosts: FxHashMap<String, u32>,
+    hosts: FxHashMap<(String, String), u32>,
     trees: FxHashMap<u32, (Arc<GuiMutationRule>, Arc<HostTree>)>,
     next_host: u32,
     parent_names: FxHashMap<String, u32>,
@@ -281,20 +281,23 @@ struct Drawing {
 }
 
 impl Drawing {
-    fn rebuild(&mut self, rules: &FxHashMap<String, Arc<GuiMutationRule>>) {
+    fn rebuild(&mut self, rules: &FxHashMap<(String, String), Arc<GuiMutationRule>>) {
         let mut sorted: Vec<&Arc<GuiMutationRule>> =
             rules.values().filter(|rule| rule.enabled).collect();
         sorted.sort_by(|a, b| {
-            (a.priority, &a.rule_id).cmp(&(b.priority, &b.rule_id))
+            (a.priority, &a.rule_id, &a.plugin_id).cmp(&(b.priority, &b.rule_id, &b.plugin_id))
         });
         let mut index = RuleIndex::default();
         let mut old_trees = std::mem::take(&mut self.trees);
-        self.hosts.retain(|rule_id, _| rules.contains_key(rule_id));
+        self.hosts.retain(|key, _| rules.contains_key(key));
         for (at, rule) in sorted.into_iter().enumerate() {
-            let host = *self.hosts.entry(rule.rule_id.clone()).or_insert_with(|| {
-                self.next_host = self.next_host.wrapping_add(1);
-                self.next_host
-            });
+            let host = *self
+                .hosts
+                .entry((rule.plugin_id.clone(), rule.rule_id.clone()))
+                .or_insert_with(|| {
+                    self.next_host = self.next_host.wrapping_add(1);
+                    self.next_host
+                });
             if let Some((root, nodes, _)) = rule.op.addition() {
                 let old = old_trees.remove(&host).filter(|(old, _)| Arc::ptr_eq(old, rule));
                 let tree = old.unwrap_or_else(|| {
@@ -347,13 +350,13 @@ impl Drawing {
 }
 
 pub struct GuiMutationEngine {
-    rules: RwLock<FxHashMap<String, Arc<GuiMutationRule>>>,
+    rules: RwLock<FxHashMap<(String, String), Arc<GuiMutationRule>>>,
     version: AtomicU64,
     has_rules: AtomicBool,
     filter: NameFilter,
     has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
-    draws: Mutex<FxHashMap<String, Draws>>,
+    draws: Mutex<FxHashMap<(String, String), Draws>>,
 }
 
 /// How often a rule matched a node, and how its addition's drawing went.
@@ -384,7 +387,10 @@ impl GuiMutationEngine {
         }
     }
 
-    fn change<T>(&self, change: impl FnOnce(&mut FxHashMap<String, Arc<GuiMutationRule>>) -> T) -> T {
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut FxHashMap<(String, String), Arc<GuiMutationRule>>) -> T,
+    ) -> T {
         let mut rules = self.rules.write();
         let result = change(&mut rules);
         let has_rules = rules.values().any(|rule| rule.enabled);
@@ -402,16 +408,22 @@ impl GuiMutationEngine {
 
     pub fn register_rule(&self, rule: GuiMutationRule) {
         let rule = Arc::new(rule);
-        self.change(|rules| rules.insert(rule.rule_id.clone(), rule.clone()));
+        self.change(|rules| {
+            rules.insert((rule.plugin_id.clone(), rule.rule_id.clone()), rule.clone())
+        });
         crate::sidebar::rule_changed(&rule);
     }
 
-    pub fn unregister_rule(&self, rule_id: &str) -> bool {
-        let removed = self.change(|rules| rules.remove(rule_id));
-        removed.is_some_and(|rule| {
+    pub fn unregister_rule(&self, plugin_id: &str, rule_id: &str) -> bool {
+        let key = (plugin_id.to_owned(), rule_id.to_owned());
+        let removed = self.change(|rules| rules.remove(&key));
+        if let Some(rule) = removed {
+            self.draws.lock().remove(&key);
             crate::sidebar::rule_changed(&rule);
             true
-        })
+        } else {
+            false
+        }
     }
 
     pub fn unregister_plugin_rules(&self, plugin_id: &str) -> usize {
@@ -421,13 +433,15 @@ impl GuiMutationEngine {
             rules.retain(|_, rule| !is_removed(rule));
             removed
         });
+        self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
         removed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
         removed.len()
     }
 
-    pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> bool {
+    pub fn set_rule_enabled(&self, plugin_id: &str, rule_id: &str, enabled: bool) -> bool {
+        let key = (plugin_id.to_owned(), rule_id.to_owned());
         let changed = self.change(|rules| {
-            let Some(rule) = rules.get_mut(rule_id) else {
+            let Some(rule) = rules.get_mut(&key) else {
                 return None;
             };
             Arc::make_mut(rule).enabled = enabled;
@@ -451,7 +465,8 @@ impl GuiMutationEngine {
         rules
             .into_iter()
             .map(|rule| {
-                let counts = match draws.get(&rule.rule_id) {
+                let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+                let counts = match draws.get(&key) {
                     Some(Draws { matched, drawn, hidden, failed }) => {
                         format!("matched {matched}, drawn {drawn}, no room {hidden}, failed {failed}")
                     }
@@ -462,19 +477,21 @@ impl GuiMutationEngine {
             .collect()
     }
 
-    fn count_match(&self, rule_id: &str) {
+    fn count_match(&self, plugin_id: &str, rule_id: &str) {
         if let Some(mut draws) = self.draws.try_lock() {
-            if let Some(entry) = draws.get_mut(rule_id) {
+            let key = (plugin_id.to_owned(), rule_id.to_owned());
+            if let Some(entry) = draws.get_mut(&key) {
                 entry.matched = entry.matched.wrapping_add(1);
             } else {
-                draws.insert(rule_id.to_owned(), Draws { matched: 1, ..Draws::default() });
+                draws.insert(key, Draws { matched: 1, ..Draws::default() });
             }
         }
     }
 
     fn count_draw(&self, host: u32, count: impl FnOnce(&mut Draws)) {
         if let Some((rule, _)) = self.tree(host) {
-            count(self.draws.lock().entry(rule.rule_id.clone()).or_default());
+            let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+            count(self.draws.lock().entry(key).or_default());
         }
     }
 
@@ -578,7 +595,7 @@ impl GuiMutationEngine {
                         if !plan.hosts.contains(&host) {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
-                            self.count_match(&rule.rule_id);
+                            self.count_match(&rule.plugin_id, &rule.rule_id);
                             DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -586,12 +603,12 @@ impl GuiMutationEngine {
                         Some(style) => {
                             if !plan.styles.iter().any(|known| Arc::ptr_eq(known, style)) {
                                 plan.styles.push(style.clone());
-                                self.count_match(&rule.rule_id);
+                                self.count_match(&rule.plugin_id, &rule.rule_id);
                             }
                         }
                         None => {
                             plan.is_hidden = true;
-                            self.count_match(&rule.rule_id);
+                            self.count_match(&rule.plugin_id, &rule.rule_id);
                         }
                     },
                 }
@@ -676,7 +693,7 @@ fn apply_rules(
         if needed_width(rule).is_some() {
             let mut place = [0; PHOENIX_DIV_SIZE];
             host.gpui_div_new(&mut place);
-            fill_ruler(host, &mut place, patcher, tokens, &rule.rule_id, window);
+            fill_ruler(host, &mut place, patcher, tokens, rule, window);
             let place = host.gpui_div_into_any(&mut place);
             if push_child_into_phoenix_div(host, div_buf, place).is_err() {
                 host.release_any_element(place);
@@ -827,41 +844,13 @@ pub unsafe fn verify_div_request_layout_prologue(module_base: usize) -> bool {
 }
 
 pub unsafe fn read_phoenix_element_id_borrowed<'a>(elem_ptr: *const u8) -> Option<&'a str> {
-    if (elem_ptr as usize) < MIN_VALID_USER_PTR {
-        return None;
-    }
-    let tag = unsafe { *elem_ptr };
+    let base = elem_ptr as usize;
+    let tag = unsafe { checked_read_at::<u8>(base, 0) }?;
     if tag != PHOENIX_ELEMENT_ID_TAG_NAME {
         return None;
     }
-    let s_tag = unsafe { *elem_ptr.add(8) };
-    if s_tag < PHOENIX_SHARED_STRING_STATIC_FLAG {
-        let len = s_tag as usize;
-        if len == 0 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(elem_ptr.add(9), len) };
-        return std::str::from_utf8(bytes).ok();
-    }
-    if s_tag == PHOENIX_SHARED_STRING_STATIC_FLAG {
-        let str_ptr = unsafe { *(elem_ptr.add(16) as *const *const u8) };
-        let str_len = unsafe { *(elem_ptr.add(24) as *const usize) };
-        if (str_ptr as usize) < MIN_VALID_USER_PTR || str_len == 0 || str_len > 4096 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(str_ptr, str_len) };
-        return std::str::from_utf8(bytes).ok();
-    }
-    if s_tag == PHOENIX_SHARED_STRING_ARC_FLAG {
-        let arc_ptr = unsafe { *(elem_ptr.add(16) as *const *const u8) };
-        let str_len = unsafe { *(elem_ptr.add(24) as *const usize) };
-        if (arc_ptr as usize) < MIN_VALID_USER_PTR || str_len == 0 || str_len > 4096 {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(arc_ptr.add(16), str_len) };
-        return std::str::from_utf8(bytes).ok();
-    }
-    None
+    let str_addr = base.checked_add(8)?;
+    unsafe { read_phoenix_shared_string(str_addr as *const u8) }
 }
 
 pub fn div_layout_core_hook_target() -> *const c_void {
@@ -884,14 +873,18 @@ pub fn is_div_layout_core_hook_installed() -> bool {
 
 unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
     const NAME_AND_NUMBER: u8 = 5;
-    if unsafe { *elem_ptr } != NAME_AND_NUMBER {
+    let base = elem_ptr as usize;
+    if (unsafe { checked_read_at::<u8>(base, 0) }) != Some(NAME_AND_NUMBER) {
         return None;
     }
-    let name = unsafe { shared_text(elem_ptr.add(16) as usize) }?;
+    let name_addr = base.checked_add(16)?;
+    let name = unsafe {
+        read_phoenix_shared_string_bytes(name_addr as *const u8, MAX_PHOENIX_SHARED_STRING_LEN)
+    }?;
     let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(name))
         || global_decorations().filter().may_have(name);
     let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
-    let number = unsafe { (elem_ptr.add(8) as *const u64).read_unaligned() };
+    let number = unsafe { checked_read_at::<u64>(base, 8) }?;
     Some(format!("{name}-{number}"))
 }
 
@@ -939,7 +932,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
             }),
             HostId::Ruler(number) => {
                 if let Some((rule, _)) = engine.tree(number) {
-                    fill_ruler(host, div_buf, &patcher, &tokens, &rule.rule_id, window);
+                    fill_ruler(host, div_buf, &patcher, &tokens, &rule, window);
                 }
                 None
             }
@@ -1131,12 +1124,18 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
 
 const MAX_SPILLED_DIV_CHILDREN: usize = 4096;
 
+#[inline]
+fn div_children_offset_valid(off: usize) -> bool {
+    off.checked_add(PHOENIX_DIV_CHILDREN_INLINE_CAP * PHOENIX_ANY_ELEMENT_SIZE)
+        .is_some_and(|end| end <= PHOENIX_DIV_SIZE)
+}
+
 pub fn read_div_children(
     host: &dyn PhoenixHostOps,
     div_buf: &[u8; PHOENIX_DIV_SIZE],
 ) -> Vec<PhoenixAnyElement> {
     let off = host.div_children_offset();
-    if off + PHOENIX_DIV_CHILDREN_INLINE_CAP * PHOENIX_ANY_ELEMENT_SIZE > PHOENIX_DIV_SIZE {
+    if !div_children_offset_valid(off) {
         return Vec::new();
     }
     unsafe {
@@ -1155,10 +1154,13 @@ pub fn read_div_children(
         } else {
             let ptr = std::ptr::read_unaligned(base as *const *const PhoenixAnyElement);
             let len = std::ptr::read_unaligned(base.add(8) as *const usize);
-            if ptr.is_null() || len > tag || len > MAX_SPILLED_DIV_CHILDREN {
+            if len > tag {
                 return Vec::new();
             }
-            std::slice::from_raw_parts(ptr, len).to_vec()
+            let Some(slice) = bounded_typed_slice(ptr, len, MAX_SPILLED_DIV_CHILDREN) else {
+                return Vec::new();
+            };
+            slice.to_vec()
         }
     }
 }
@@ -1169,8 +1171,13 @@ pub fn insert_child_into_phoenix_div(
     index: usize,
     child: PhoenixAnyElement,
 ) -> Result<(), crate::error::GpuiError> {
-    push_child_into_phoenix_div(host, div_buf, child)?;
     let off = host.div_children_offset();
+    if !div_children_offset_valid(off) {
+        return Err(crate::error::GpuiError::Slot(format!(
+            "invalid div_children_offset {off}"
+        )));
+    }
+    push_child_into_phoenix_div(host, div_buf, child)?;
     unsafe {
         let base = div_buf.as_mut_ptr().add(off);
         let tag = std::ptr::read_unaligned(
@@ -1200,11 +1207,14 @@ pub fn insert_child_into_phoenix_div(
         } else {
             let ptr = std::ptr::read_unaligned(base as *const *mut PhoenixAnyElement);
             let len = std::ptr::read_unaligned(base.add(8) as *const usize);
-            if !ptr.is_null() && len > 1 && len <= tag {
+            if len > 1 && len <= tag {
                 let clamped = index.min(len - 1);
                 if clamped < len - 1 {
-                    let slice = std::slice::from_raw_parts_mut(ptr, len);
-                    slice[clamped..len].rotate_right(1);
+                    if let Some(slice) =
+                        bounded_typed_slice_mut(ptr, len, MAX_SPILLED_DIV_CHILDREN)
+                    {
+                        slice[clamped..len].rotate_right(1);
+                    }
                 }
             }
         }
@@ -1217,7 +1227,7 @@ pub fn clear_children_of_phoenix_div(
     div_buf: &mut [u8; PHOENIX_DIV_SIZE],
 ) {
     let off = host.div_children_offset();
-    if off + PHOENIX_DIV_CHILDREN_INLINE_CAP * PHOENIX_ANY_ELEMENT_SIZE > PHOENIX_DIV_SIZE {
+    if !div_children_offset_valid(off) {
         return;
     }
     unsafe {
@@ -1236,11 +1246,17 @@ pub fn clear_children_of_phoenix_div(
         } else {
             let ptr = std::ptr::read_unaligned(base as *const *mut PhoenixAnyElement);
             let len = std::ptr::read_unaligned(base.add(8) as *const usize);
-            if !ptr.is_null() && len <= tag && tag <= MAX_SPILLED_DIV_CHILDREN {
-                for i in 0..len {
-                    host.release_any_element(*ptr.add(i));
+            if len <= tag {
+                if let Some(slice) = bounded_typed_slice(ptr, tag, MAX_SPILLED_DIV_CHILDREN) {
+                    for &elem in &slice[..len] {
+                        host.release_any_element(elem);
+                    }
+                    host.tracking_dealloc(
+                        ptr as *mut u8,
+                        tag * PHOENIX_ANY_ELEMENT_SIZE,
+                        std::mem::align_of::<PhoenixAnyElement>(),
+                    );
                 }
-                host.tracking_dealloc(ptr as *mut u8, tag * PHOENIX_ANY_ELEMENT_SIZE, 8);
             }
             std::ptr::write_unaligned(base as *mut usize, 0);
             std::ptr::write_unaligned(base.add(8) as *mut usize, 0);
@@ -1343,5 +1359,84 @@ mod tests {
                 ("unseen".to_owned(), "never asked for".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn element_id_and_numbered_name_reject_invalid_pointers_and_unknown_tags() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, PHOENIX_SHARED_STRING_STATIC_TAG};
+
+        // Valid inline element ID.
+        let mut elem = [0u8; 40];
+        elem[0] = PHOENIX_ELEMENT_ID_TAG_NAME;
+        elem[8] = 4;
+        elem[9..13].copy_from_slice(b"chat");
+        assert_eq!(
+            unsafe { read_phoenix_element_id_borrowed(elem.as_ptr()) },
+            Some("chat")
+        );
+
+        // Unknown string tag (42) must be rejected without dereferencing.
+        elem[8] = 42;
+        elem[16..24].copy_from_slice(&0xDEAD_BEEFusize.to_le_bytes());
+        elem[24..32].copy_from_slice(&16usize.to_le_bytes());
+        assert_eq!(
+            unsafe { read_phoenix_element_id_borrowed(elem.as_ptr()) },
+            None
+        );
+
+        // Oversized static string length rejected.
+        elem[8] = PHOENIX_SHARED_STRING_STATIC_TAG;
+        elem[16..24].copy_from_slice(&(b"hello".as_ptr() as usize).to_le_bytes());
+        elem[24..32].copy_from_slice(&(MAX_PHOENIX_SHARED_STRING_LEN + 1).to_le_bytes());
+        assert_eq!(
+            unsafe { read_phoenix_element_id_borrowed(elem.as_ptr()) },
+            None
+        );
+
+        // Null, below MIN, above MAX, and overflowing pointers rejected for both readers.
+        for bad_ptr in [
+            std::ptr::null::<u8>(),
+            0x100 as *const u8,
+            (MAX_VALID_USER_PTR + 1) as *const u8,
+            usize::MAX as *const u8,
+        ] {
+            assert_eq!(unsafe { read_phoenix_element_id_borrowed(bad_ptr) }, None);
+            assert_eq!(unsafe { numbered_name(bad_ptr) }, None);
+        }
+    }
+
+    #[test]
+    fn div_children_helpers_reject_bad_offset_unaligned_and_oversized_spilled_ptrs() {
+        use crate::splicer::{PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, SimulatedPhoenixHostOps};
+
+        // Invalid host div_children_offset is rejected by all three helpers.
+        let bad_host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_SIZE);
+        let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
+        assert!(read_div_children(&bad_host, &div_buf).is_empty());
+        assert!(
+            insert_child_into_phoenix_div(&bad_host, &mut div_buf, 0, PhoenixAnyElement::empty())
+                .is_err()
+        );
+        clear_children_of_phoenix_div(&bad_host, &mut div_buf);
+
+        // Unaligned spilled pointer is rejected by read_div_children and clear_children_of_phoenix_div.
+        let host = SimulatedPhoenixHostOps::new(PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET);
+        let off = PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET;
+        let mut raw_backing = [PhoenixAnyElement::empty(); 5];
+        let unaligned_ptr = unsafe { raw_backing.as_mut_ptr().byte_add(1) as usize };
+        assert_ne!(unaligned_ptr % std::mem::align_of::<PhoenixAnyElement>(), 0);
+
+        div_buf.fill(0);
+        unsafe {
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off) as *mut usize, unaligned_ptr);
+            std::ptr::write_unaligned(div_buf.as_mut_ptr().add(off + 8) as *mut usize, 2usize);
+            std::ptr::write_unaligned(
+                div_buf.as_mut_ptr().add(PHOENIX_DIV_CHILDREN_TAG_OFFSET) as *mut usize,
+                4usize,
+            );
+        }
+        assert!(read_div_children(&host, &div_buf).is_empty());
+        clear_children_of_phoenix_div(&host, &mut div_buf);
+        assert_eq!(host.released_count(), 0);
     }
 }

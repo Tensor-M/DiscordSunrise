@@ -16,6 +16,7 @@ const RULER_PREFIX: &str = "sunrise-ruler-";
 const SLACK: f32 = 8.0;
 
 struct Room {
+    plugin_id: String,
     rule_id: String,
     window: usize,
     needed: f32,
@@ -27,8 +28,9 @@ struct Room {
 static ROOMS: Mutex<Vec<Room>> = Mutex::new(Vec::new());
 
 impl Room {
-    fn new(rule_id: &str, window: usize) -> Self {
+    fn new(plugin_id: &str, rule_id: &str, window: usize) -> Self {
         Self {
+            plugin_id: plugin_id.to_owned(),
             rule_id: rule_id.to_owned(),
             window,
             needed: 0.0,
@@ -53,23 +55,28 @@ impl Room {
 }
 
 /// What is known about the room for each rule, for the diagnostics report.
-pub fn overview() -> Vec<(String, String)> {
+pub fn overview() -> Vec<(String, String, String)> {
     let rooms = ROOMS.lock();
     let line = |room: &Room| {
-        let Room { rule_id, needed, width, is_hidden, measured, .. } = room;
+        let Room { plugin_id, rule_id, needed, width, is_hidden, measured, .. } = room;
         let known = format!("hidden {is_hidden}, width {width:?}, needs {needed}, measured {measured} times");
-        (rule_id.clone(), known)
+        (plugin_id.clone(), rule_id.clone(), known)
     };
     rooms.iter().map(line).collect()
 }
 
-fn with_room<T>(rule_id: &str, window: usize, run: impl FnOnce(&mut Room) -> T) -> T {
+fn with_room<T>(
+    plugin_id: &str,
+    rule_id: &str,
+    window: usize,
+    run: impl FnOnce(&mut Room) -> T,
+) -> T {
     let mut rooms = ROOMS.lock();
-    let known = rooms
-        .iter()
-        .position(|room| room.window == window && room.rule_id == rule_id);
+    let known = rooms.iter().position(|room| {
+        room.window == window && room.rule_id == rule_id && room.plugin_id == plugin_id
+    });
     let at = known.unwrap_or_else(|| {
-        rooms.push(Room::new(rule_id, window));
+        rooms.push(Room::new(plugin_id, rule_id, window));
         rooms.len() - 1
     });
     run(&mut rooms[at])
@@ -87,7 +94,7 @@ pub(crate) fn needed_width(rule: &GuiMutationRule) -> Option<f32> {
 
 pub(crate) fn is_too_narrow(rule: &GuiMutationRule, window: *mut c_void) -> bool {
     needed_width(rule).is_some_and(|needed| {
-        with_room(&rule.rule_id, window as usize, |room| {
+        with_room(&rule.plugin_id, &rule.rule_id, window as usize, |room| {
             let width = room.width;
             room.update(needed, width);
             room.is_hidden
@@ -100,14 +107,15 @@ pub(crate) fn fill_ruler(
     div: &mut [u8; PHOENIX_DIV_SIZE],
     patcher: &StyleRefinementPatcher,
     tokens: &ManaThemeTokens,
-    rule_id: &str,
+    rule: &GuiMutationRule,
     window: *mut c_void,
 ) {
     record_surface_view(RedrawSurface::PluginSlots, window);
     lay_flat(host, div, patcher, tokens);
     let mut ruler = [0; PHOENIX_DIV_SIZE];
     host.gpui_div_new(&mut ruler);
-    host.gpui_div_set_id_str(&mut ruler, &format!("{RULER_PREFIX}{rule_id}"));
+    let id = format!("{RULER_PREFIX}{}::{}", rule.plugin_id, rule.rule_id);
+    host.gpui_div_set_id_str(&mut ruler, &id);
     lay_flat(host, &mut ruler, patcher, tokens);
     let ruler = host.gpui_div_into_any(&mut ruler);
     if push_child_into_phoenix_div(host, div, ruler).is_err() {
@@ -132,12 +140,13 @@ pub(crate) fn lay_flat(
 }
 
 pub(crate) fn measure(element_id: &str, width: f32, window: *mut c_void) -> bool {
-    let Some(rule_id) = element_id.strip_prefix(RULER_PREFIX) else {
+    let Some(id) = element_id.strip_prefix(RULER_PREFIX) else {
         return false;
     };
+    let (plugin_id, rule_id) = id.split_once("::").unwrap_or(("", id));
     let width = unzoomed(width);
     let has_changed = width.is_finite()
-        && with_room(rule_id, window as usize, |room| {
+        && with_room(plugin_id, rule_id, window as usize, |room| {
             let needed = room.needed;
             room.measured = room.measured.saturating_add(1);
             room.update(needed, Some(width))
@@ -186,7 +195,7 @@ mod tests {
         let rule = rule(ElementSelector::parse("#account-row"), Some(300.0));
         let window = 0x1000 as *mut c_void;
         let hidden_at = |width: f32| {
-            assert!(measure("sunrise-ruler-narrow-test", width, window));
+            assert!(measure("sunrise-ruler-test::narrow-test", width, window));
             is_too_narrow(&rule, window)
         };
         assert!(!is_too_narrow(&rule, window), "hidden before it was measured");
@@ -203,12 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn rules_of_two_plugins_with_one_id_have_their_own_room() {
+        let wide = rule(ElementSelector::parse("#account-row"), Some(300.0));
+        let mut small = rule(ElementSelector::parse("#account-row"), Some(100.0));
+        small.plugin_id = "other".to_owned();
+        let window = 0x5000 as *mut c_void;
+        let are_hidden = || [&wide, &small].map(|rule| is_too_narrow(rule, window));
+        assert_eq!(are_hidden(), [false, false]);
+        for id in ["sunrise-ruler-test::narrow-test", "sunrise-ruler-other::narrow-test"] {
+            assert!(measure(id, 200.0, window));
+        }
+        assert_eq!(are_hidden(), [true, false]);
+    }
+
+    #[test]
     fn what_counts_is_the_room_at_this_zoom() {
         let rule = rule(ElementSelector::parse("#account-row"), Some(300.0));
         let window = 0x4000 as *mut c_void;
         let hidden_at = |width: f32, zoom: f32| {
             with_zoom_for_tests(zoom, || {
-                assert!(measure("sunrise-ruler-narrow-test", width, window));
+                assert!(measure("sunrise-ruler-test::narrow-test", width, window));
                 is_too_narrow(&rule, window)
             })
         };
@@ -241,7 +264,7 @@ mod tests {
         let materializer =
             VNodeMaterializer::new(host.clone(), StyleRefinementPatcher::canonical());
         let children = |width: f32| {
-            measure("sunrise-ruler-narrow-div", width, std::ptr::null_mut());
+            measure("sunrise-ruler-test::narrow-div", width, std::ptr::null_mut());
             let mut div = [0; PHOENIX_DIV_SIZE];
             host.gpui_div_new(&mut div);
             let (patcher, tokens) = (StyleRefinementPatcher::canonical(), ManaThemeTokens::default());
@@ -263,7 +286,7 @@ mod tests {
         ] {
             let rule = rule(ElementSelector::parse(selector), hide_below);
             assert_eq!(needed_width(&rule), needed, "{selector}");
-            measure("sunrise-ruler-narrow-test", 100.0, window);
+            measure("sunrise-ruler-test::narrow-test", 100.0, window);
             assert_eq!(is_too_narrow(&rule, window), needed.is_some());
         }
         assert!(!measure("account-row", 100.0, window));

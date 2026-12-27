@@ -474,6 +474,7 @@ pub struct CompiledTemplate {
     pub classes: Vec<String>,
     pub style: StyleProps,
     pub on_click: Option<u32>,
+    pub allow_store_read: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -509,6 +510,15 @@ impl CompiledTemplate {
         plugin_id_num: u32,
         interner: &mut KeyInterner,
     ) -> Self {
+        Self::compile_with_store_access(def, plugin_id_num, interner, false)
+    }
+
+    pub fn compile_with_store_access(
+        def: &TemplateDef,
+        plugin_id_num: u32,
+        interner: &mut KeyInterner,
+        allow_store_read: bool,
+    ) -> Self {
         Self {
             plugin_id: Arc::from(def.plugin_id.as_str()),
             plugin_id_num,
@@ -520,6 +530,7 @@ impl CompiledTemplate {
             classes: def.classes.clone(),
             style: def.style.clone(),
             on_click: def.on_click,
+            allow_store_read,
         }
     }
 
@@ -665,9 +676,17 @@ impl FastMetaStore {
     }
 
     pub fn compile_template(&self, def: &TemplateDef) -> CompiledTemplate {
+        self.compile_template_with_store_access(def, false)
+    }
+
+    pub fn compile_template_with_store_access(
+        &self,
+        def: &TemplateDef,
+        allow_store_read: bool,
+    ) -> CompiledTemplate {
         let plugin_id_num = self.intern_plugin(&def.plugin_id);
         let mut interner = self.interner.write();
-        CompiledTemplate::compile(def, plugin_id_num, &mut interner)
+        CompiledTemplate::compile_with_store_access(def, plugin_id_num, &mut interner, allow_store_read)
     }
 
     pub fn set_meta_value(&self, scope: &str, id: Snowflake, key: &str, value: ExprValue) {
@@ -814,7 +833,7 @@ impl FastMetaStore {
             let env = LockedTemplateEnv {
                 meta: meta_slice,
                 settings: settings_slice,
-                store,
+                store: store.filter(|_| template.allow_store_read),
                 target_id,
             };
             if let Some(rendered) = template.eval(&env) {
@@ -843,7 +862,7 @@ impl FastMetaStore {
         let env = LockedTemplateEnv {
             meta: meta_slice,
             settings: settings_slice,
-            store,
+            store: store.filter(|_| template.allow_store_read),
             target_id,
         };
         template.eval_into(&env, scratch)

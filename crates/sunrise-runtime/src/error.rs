@@ -24,6 +24,8 @@ pub enum RuntimeError {
     InvalidArgument(String),
     #[error("command error: {0}")]
     Command(String),
+    #[error("command '/{name}' is already registered by plugin '{owner}'")]
+    CommandTaken { name: String, owner: String },
     #[error("ipc error: {0}")]
     Ipc(String),
     #[error("serialization error: {0}")]

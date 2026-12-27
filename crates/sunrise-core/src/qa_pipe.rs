@@ -652,11 +652,10 @@ fn resolve_request_phys_xy(
         ));
     }
     if let Some(id) = req.id.as_deref().filter(|s| !s.is_empty()) {
-        let chatbar_prefixed = format!("sunrise-chatbar-{id}");
         if let Some(entry) = list_committed_hitboxes()
             .into_iter()
             .chain(list_committed_picker_elements())
-            .find(|h| h.element_id == id || h.element_id == chatbar_prefixed)
+            .find(|h| is_hitbox_id(&h.element_id, id))
         {
             let cx = (entry.rect.left + entry.rect.right) * 0.5;
             let cy = (entry.rect.top + entry.rect.bottom) * 0.5;
@@ -714,8 +713,17 @@ fn match_chatbar_button_id(session: &SunriseCoreSession, raw_id: &str) -> Option
         .chatbar
         .list_buttons()
         .into_iter()
-        .find(|b| b.id == stripped || b.id == raw_id)
-        .map(|b| b.id)
+        .map(|b| (b.scoped_id(), b.id))
+        .find(|(scoped, id)| scoped == stripped || id == stripped || id == raw_id)
+        .map(|(scoped, _)| scoped)
+}
+
+fn is_hitbox_id(element_id: &str, id: &str) -> bool {
+    let button = element_id.strip_prefix("sunrise-chatbar-");
+    element_id == id
+        || button.is_some_and(|button| {
+            button == id || button.split_once("::").is_some_and(|(_, own_id)| own_id == id)
+        })
 }
 
 fn handle_post_hover(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse {
@@ -827,7 +835,7 @@ fn handle_click_id(session: &SunriseCoreSession, req: &QaRequest) -> QaResponse 
         let matched_rect = list_committed_hitboxes()
             .into_iter()
             .chain(list_committed_picker_elements())
-            .find(|h| h.element_id == id || h.element_id == chatbar_prefixed);
+            .find(|h| is_hitbox_id(&h.element_id, id));
         if let Some(entry) = matched_rect {
             let (_, _, dpi_scale) = query_hwnd_metrics(hwnd);
             let cx = (entry.rect.left + entry.rect.right) * 0.5;
@@ -904,7 +912,11 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
         None => {
             let buttons = session.bridge().gpui().chatbar.list_buttons();
             if let Some(btn) = buttons.first() {
-                session.handle_chatbar_button_click(&btn.id, btn.handler_id);
+                session.handle_chatbar_button_click_for_plugin(
+                    &btn.plugin_id,
+                    &btn.id,
+                    btn.handler_id,
+                );
             }
         }
         Some(target) => {

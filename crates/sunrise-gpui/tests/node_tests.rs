@@ -317,7 +317,7 @@ fn discord() -> (MutexGuard<'static, ()>, &'static Discord) {
             let at = layout as *const u64 as usize - BASE;
             locators.globals.insert(key.to_owned(), at as u64);
         }
-        install_nodes_from_locators(BASE, &locators, |va| functions[va - BASE - 1].1);
+        install_nodes_from_locators(BASE, &locators, |va| Some(functions[va - BASE - 1].1));
         install_node_render_orig_ptr(mock_render as *mut c_void);
         install_node_render_plain_orig_ptr(mock_render_plain as *mut c_void);
         install_div_request_layout_orig_ptr(mock_div_request_layout_noop as *mut c_void);
@@ -458,7 +458,7 @@ fn rules_reach_nodes_by_any_of_their_names() {
     for named in named("account-rows") {
         assert_eq!(draw(node(named)).unwrap(), ["0", "1"]);
     }
-    discord.engine.unregister_rule("add");
+    discord.engine.unregister_rule(PLUGIN, "add");
     for named in named(ACCOUNT) {
         assert_eq!(draw(node(named)).unwrap(), ["0", "1"]);
     }
@@ -565,7 +565,7 @@ fn hidden_nodes_are_not_drawn() {
     discord.engine.register_rule(rule("hide", "#account-row", GuiMutationOp::Hide));
     let named = || Named { key: Some(ACCOUNT), ..Default::default() };
     assert_eq!(draw(node(named())), None);
-    discord.engine.unregister_rule("hide");
+    discord.engine.unregister_rule(PLUGIN, "hide");
     assert_eq!(draw(node(named())), Some(Vec::new()));
 }
 
@@ -813,7 +813,7 @@ fn a_changed_style_never_reaches_other_nodes() {
     let op = GuiMutationOp::PatchStyle { style: faded };
     discord.engine.register_rule(rule("fade", "[id^=\"message-content-\"]", op));
     assert!(unsafe { is_changed(styled(new_style(1))) });
-    discord.engine.unregister_rule("fade");
+    discord.engine.unregister_rule(PLUGIN, "fade");
     assert!(unsafe { !is_changed(styled(new_style(1))) });
 }
 
@@ -1573,7 +1573,7 @@ fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
     open_dm_list_for_tests(true);
     set_width();
     assert_eq!((*GIVEN.lock(), row()), (362.0, vec![0, 1, 3, 2]));
-    discord.engine.unregister_rule("wider");
+    discord.engine.unregister_rule(PLUGIN, "wider");
     set_width();
     assert_eq!((*GIVEN.lock(), row()), (318.0, vec![0, 1, 2, 3]));
     open_dm_list_for_tests(false);
