@@ -2,7 +2,6 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -245,8 +244,6 @@ pub struct ScopeTree {
     scope_stack: SmallVec<[ElementScopeFrame; 32]>,
     nodes: FxHashMap<u64, ShadowLayoutNode>,
     insertion_order: Vec<u64>,
-    slot_snowflake_anchors: FxHashMap<&'static str, FxHashMap<u64, SmallVec<[u64; 2]>>>,
-    static_slot_anchors: FxHashMap<Cow<'static, str>, SmallVec<[u64; 2]>>,
     a11y_cache: DashMap<String, A11yMeta>,
     gutter_reservations: FxHashMap<(String, u64), Edges>,
     static_gutter_reservations: FxHashMap<String, Edges>,
@@ -273,8 +270,6 @@ impl ScopeTree {
             scope_stack: SmallVec::new(),
             nodes: FxHashMap::default(),
             insertion_order: Vec::new(),
-            slot_snowflake_anchors: FxHashMap::default(),
-            static_slot_anchors: FxHashMap::default(),
             a11y_cache: DashMap::new(),
             gutter_reservations: FxHashMap::default(),
             static_gutter_reservations: FxHashMap::default(),
@@ -293,8 +288,6 @@ impl ScopeTree {
         self.scope_stack.clear();
         self.nodes.clear();
         self.insertion_order.clear();
-        self.slot_snowflake_anchors.clear();
-        self.static_slot_anchors.clear();
     }
 
     pub fn frame_index(&self) -> u64 {
@@ -450,15 +443,13 @@ impl ScopeTree {
             .or_else(|| self.a11y_cache.get(&frame.element_id))
             .map(|v| v.clone());
 
-        let mut indexed: Option<(Option<&'static str>, Option<u64>, String)> = None;
         if let Some(node) = self.nodes.get_mut(&owner_node_id) {
             if node.owner_element_id.is_none() {
                 let parsed = parse_snowflake_element_id(&frame.element_id);
                 let snowflake = extract_trailing_snowflake(&frame.element_id);
-                let slot_id = parsed.map(|(slot, _)| slot);
-                node.slot_id = slot_id;
+                node.slot_id = parsed.map(|(slot, _)| slot);
                 node.snowflake = snowflake;
-                node.owner_element_id = Some(frame.element_id.clone());
+                node.owner_element_id = Some(frame.element_id);
                 node.global_element_path = Some(frame.global_path);
                 if node.a11y.is_none() {
                     node.a11y = cached_a11y;
@@ -471,35 +462,6 @@ impl ScopeTree {
                         node.state_mask |= state_flags::DISABLED;
                     }
                 }
-                indexed = Some((slot_id, snowflake, frame.element_id));
-            }
-        }
-        if let Some((slot_id, snowflake, owner_element_id)) = indexed {
-            if let Some(slot) = slot_id {
-                if let Some(sf) = snowflake {
-                    push_unique_node_id(
-                        self.slot_snowflake_anchors
-                            .entry(slot)
-                            .or_default()
-                            .entry(sf)
-                            .or_default(),
-                        owner_node_id,
-                    );
-                }
-                push_unique_node_id(
-                    self.static_slot_anchors
-                        .entry(Cow::Borrowed(slot))
-                        .or_default(),
-                    owner_node_id,
-                );
-            }
-            if slot_id != Some(owner_element_id.as_str()) {
-                push_unique_node_id(
-                    self.static_slot_anchors
-                        .entry(Cow::Owned(owner_element_id))
-                        .or_default(),
-                    owner_node_id,
-                );
             }
         }
         Some(owner_node_id)
@@ -542,43 +504,12 @@ impl ScopeTree {
         data_attrs: Vec<(String, String)>,
         state_mask: u8,
     ) {
-        let mut stale_view_tag: Option<String> = None;
-        let mut added_view_tag: Option<String> = None;
         if let Some(node) = self.nodes.get_mut(&node_id) {
-            let prev_view_tag = node.view_tag.take();
-            if prev_view_tag.as_deref() != view_tag.as_deref() {
-                if let Some(prev) = prev_view_tag {
-                    let still_matches = node.slot_id == Some(prev.as_str())
-                        || node.owner_element_id.as_deref() == Some(prev.as_str());
-                    if !still_matches {
-                        stale_view_tag = Some(prev);
-                    }
-                }
-                if let Some(ref next) = view_tag {
-                    added_view_tag = Some(next.clone());
-                }
-            }
             node.view_tag = view_tag;
             node.leyline_tag = leyline_tag;
             node.classes = classes;
             node.data_attrs = data_attrs;
             node.state_mask |= state_mask;
-        }
-        if let Some(prev) = stale_view_tag {
-            if let Some(list) = self.static_slot_anchors.get_mut(prev.as_str()) {
-                list.retain(|id| *id != node_id);
-                if list.is_empty() {
-                    self.static_slot_anchors.remove(prev.as_str());
-                }
-            }
-        }
-        if let Some(next) = added_view_tag {
-            push_unique_node_id(
-                self.static_slot_anchors
-                    .entry(Cow::Owned(next))
-                    .or_default(),
-                node_id,
-            );
         }
     }
 
@@ -972,63 +903,19 @@ impl ScopeTree {
         slot_id: &str,
         snowflake: Option<u64>,
     ) -> Option<&ShadowLayoutNode> {
-        match snowflake {
-            Some(sf) => {
-                let candidates = self.slot_snowflake_anchors.get(slot_id)?.get(&sf)?;
-                for &node_id in candidates {
-                    if let Some(node) = self.nodes.get(&node_id) {
-                        if !node.hitbox_suppressed
-                            && node.slot_id == Some(slot_id)
-                            && node.snowflake == Some(sf)
-                        {
-                            return Some(node);
-                        }
-                    }
-                }
-                None
+        self.nodes.values().find(|n| {
+            if n.hitbox_suppressed {
+                return false;
             }
-            None => {
-                let candidates = self.static_slot_anchors.get(slot_id)?;
-                for &node_id in candidates {
-                    if let Some(node) = self.nodes.get(&node_id) {
-                        if !node.hitbox_suppressed
-                            && (node.slot_id == Some(slot_id)
-                                || node.owner_element_id.as_deref() == Some(slot_id)
-                                || node.view_tag.as_deref() == Some(slot_id))
-                        {
-                            return Some(node);
-                        }
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    pub(crate) fn collect_snowflake_anchors_for_slot(
-        &self,
-        slot_id: &str,
-        out: &mut Vec<(u64, ClipRectF, ClipRectF)>,
-    ) {
-        out.clear();
-        let Some(by_sf) = self.slot_snowflake_anchors.get(slot_id) else {
-            return;
-        };
-        for (&sf, node_ids) in by_sf {
-            for &node_id in node_ids {
-                if let Some(node) = self.nodes.get(&node_id) {
-                    if !node.hitbox_suppressed {
-                        out.push((sf, node.geometry.bounds, node.content_mask));
-                    }
+            match snowflake {
+                Some(sf) => n.slot_id == Some(slot_id) && n.snowflake == Some(sf),
+                None => {
+                    n.slot_id == Some(slot_id)
+                        || n.owner_element_id.as_deref() == Some(slot_id)
+                        || n.view_tag.as_deref() == Some(slot_id)
                 }
             }
-        }
-    }
-}
-
-fn push_unique_node_id(list: &mut SmallVec<[u64; 2]>, node_id: u64) {
-    if !list.contains(&node_id) {
-        list.push(node_id);
+        })
     }
 }
 

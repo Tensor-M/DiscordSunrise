@@ -687,73 +687,80 @@ impl SlotRegistry {
             return (batches, hit_rects);
         }
 
-        let mut slot_anchors = Vec::new();
-        for (slot_id, slot_templates) in templates.iter() {
+        let anchors: Vec<(&'static str, u64, ClipRectF, ClipRectF)> = scope_tree
+            .nodes()
+            .values()
+            .filter_map(|n| {
+                let slot = n.slot_id?;
+                let sf = n.snowflake?;
+                if n.hitbox_suppressed {
+                    return None;
+                }
+                Some((slot, sf, n.geometry.bounds, n.content_mask))
+            })
+            .collect();
+
+        for (slot_id, sf, anchor_bounds, content_mask) in anchors {
+            let Some(slot_templates) = templates.get(slot_id) else {
+                continue;
+            };
             if status_snapshot.classify(slot_id) != SlotStatus::DegradedOverlay {
                 continue;
             }
-            scope_tree.collect_snowflake_anchors_for_slot(slot_id, &mut slot_anchors);
-            for &(sf, anchor_bounds, content_mask) in &slot_anchors {
-                for tpl in slot_templates {
-                    let mut evaluated = None;
-                    template_ctx_provider(&tpl.plugin_id, slot_id, sf, &mut |ctx| {
-                        evaluated = evaluate_template_tree(tpl, ctx, 1);
-                    });
-                    if let Some(nodes) = evaluated {
-                        let root_node = &nodes[0];
-                        let width = tpl
-                            .intrinsic_size
-                            .and_then(|s| s.width)
-                            .unwrap_or_else(|| match &root_node.widget_type {
-                                WidgetType::Badge(text) => {
-                                    measure_text_width_px(
-                                        text,
-                                        root_node.style.font_size.unwrap_or(11.0),
-                                        None,
-                                    ) + 14.0
-                                }
-                                _ => 48.0 + (tpl.children.len() as f32) * 28.0,
-                            });
-                        let gutter = Edges {
-                            top: 0.0,
-                            right: width + 6.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        };
-                        scope_tree.reserve_overlay_gutter(slot_id, sf, gutter);
-                        let widget_bounds =
-                            compute_overlay_widget_rect(anchor_bounds, slot_id, gutter);
-                        let clipped = widget_bounds.intersect(content_mask);
-                        if clipped.is_empty() || bounds_tree.is_occluded(clipped, 100) {
-                            continue;
-                        }
-                        hit_rects.push(OverlayHitRect {
-                            slot_id: slot_id.clone(),
-                            target_id: sf,
-                            rect: clipped,
-                            z_order: 100,
-                            occluded: false,
-                            handler_id: root_node.on_click,
+            for tpl in slot_templates {
+                let mut evaluated = None;
+                template_ctx_provider(&tpl.plugin_id, slot_id, sf, &mut |ctx| {
+                    evaluated = evaluate_template_tree(tpl, ctx, 1);
+                });
+                if let Some(nodes) = evaluated {
+                    let root_node = &nodes[0];
+                    let width = tpl
+                        .intrinsic_size
+                        .and_then(|s| s.width)
+                        .unwrap_or_else(|| match &root_node.widget_type {
+                            WidgetType::Badge(text) => {
+                                measure_text_width_px(
+                                    text,
+                                    root_node.style.font_size.unwrap_or(11.0),
+                                    None,
+                                ) + 14.0
+                            }
+                            _ => 48.0 + (tpl.children.len() as f32) * 28.0,
                         });
-                        batches.push(ScissorUiBatch {
-                            slot_id: slot_id.clone(),
-                            target_id: sf,
-                            anchor_bounds: widget_bounds,
-                            content_mask,
-                            root: 1,
-                            nodes,
-                        });
+                    let gutter = Edges {
+                        top: 0.0,
+                        right: width + 6.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    };
+                    scope_tree.reserve_overlay_gutter(slot_id, sf, gutter);
+                    let widget_bounds =
+                        compute_overlay_widget_rect(anchor_bounds, slot_id, gutter);
+                    let clipped = widget_bounds.intersect(content_mask);
+                    if clipped.is_empty() || bounds_tree.is_occluded(clipped, 100) {
+                        continue;
                     }
+                    hit_rects.push(OverlayHitRect {
+                        slot_id: slot_id.to_owned(),
+                        target_id: sf,
+                        rect: clipped,
+                        z_order: 100,
+                        occluded: false,
+                        handler_id: root_node.on_click,
+                    });
+                    batches.push(ScissorUiBatch {
+                        slot_id: slot_id.to_owned(),
+                        target_id: sf,
+                        anchor_bounds: widget_bounds,
+                        content_mask,
+                        root: 1,
+                        nodes,
+                    });
                 }
             }
         }
 
         (batches, hit_rects)
-    }
-
-    #[allow(dead_code)]
-    fn compute_slot_status(&self, slot_id: &str) -> (SlotStatus, Option<String>) {
-        SlotStatusSnapshot::from_registry(self).classify_with_reason(slot_id)
     }
 }
 
