@@ -7,7 +7,7 @@ use sunrise_abi::{
     RVA_APP_ENTITY, RVA_EDIT_HAS_BLANK, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
 };
 
-use crate::redraw::read_at;
+use crate::ffi_guard::{checked_read_at, is_valid_user_addr, is_valid_user_ptr};
 use crate::slash_commands::{
     FnAppEntity, StaticStr, TypedCommand, ViewContext, hand_to_plugins, hold_text,
     is_holding_messages, wants_messages,
@@ -53,6 +53,36 @@ struct Saving {
     message_id: u64,
     content: String,
     is_done: bool,
+}
+
+struct SavingGuard {
+    outer: Option<Saving>,
+    active: bool,
+}
+
+impl SavingGuard {
+    fn enter(saving: Saving) -> Self {
+        let outer = SAVING.replace(Some(saving));
+        Self {
+            outer,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.active = false;
+        SAVING
+            .replace(self.outer.take())
+            .is_some_and(|saving| saving.is_done)
+    }
+}
+
+impl Drop for SavingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            SAVING.replace(self.outer.take());
+        }
+    }
 }
 
 thread_local! {
@@ -125,27 +155,40 @@ struct Edit<'a> {
 }
 
 unsafe fn open_edit<'a>(bindings: Bindings, chat: *mut c_void, app: usize) -> Option<Edit<'a>> {
+    if !is_valid_user_ptr(chat) || !is_valid_user_addr(app) {
+        return None;
+    }
     unsafe {
         let chat = chat as usize;
-        if read_at::<u32>(chat, 0) != CHAT_WITH_CHANNEL {
+        if checked_read_at::<u32>(chat, 0)? != CHAT_WITH_CHANNEL {
             return None;
         }
-        let state: usize = read_at(chat, bindings.state_off);
-        let box_off = bindings.edit_off + 8;
-        let [index, generation]: [u32; 2] = read_at(state, box_off);
+        let state: usize = checked_read_at(chat, bindings.state_off)?;
+        if !is_valid_user_addr(state) {
+            return None;
+        }
+        let box_off = bindings.edit_off.checked_add(8)?;
+        let [index, generation]: [u32; 2] = checked_read_at(state, box_off)?;
         if index == 0 {
             return None;
         }
-        let entities = (app + bindings.entities_off) as *mut c_void;
-        let message_box = (bindings.entity)(entities, index, generation);
-        if message_box.is_null() {
+        let entities_addr = app.checked_add(bindings.entities_off)?;
+        if !is_valid_user_addr(entities_addr) {
             return None;
         }
-        let text: StaticStr = read_at(message_box as usize, bindings.text_off);
+        let message_box = (bindings.entity)(entities_addr as *mut c_void, index, generation);
+        if !is_valid_user_ptr(message_box) {
+            return None;
+        }
+        let text: StaticStr = checked_read_at(message_box as usize, bindings.text_off)?;
+        let message_box_ref = state.checked_add(box_off)?;
+        if !is_valid_user_addr(message_box_ref) {
+            return None;
+        }
         Some(Edit {
-            channel_id: read_at(chat, 8),
-            message_id: read_at(state, bindings.edit_off),
-            message_box: (state + box_off) as *const c_void,
+            channel_id: checked_read_at(chat, 8)?,
+            message_id: checked_read_at(state, bindings.edit_off)?,
+            message_box: message_box_ref as *const c_void,
             text: text.as_str()?,
         })
     }
@@ -187,8 +230,13 @@ unsafe fn take_edit(chat: *mut c_void, window: *mut c_void, cx: *mut ViewContext
     if !is_holding && !wants_messages() {
         return false;
     }
+    if !is_valid_user_ptr(cx) {
+        return false;
+    }
     unsafe {
-        let cx = cx.read();
+        let Some(cx) = checked_read_at::<ViewContext>(cx as usize, 0) else {
+            return false;
+        };
         let Some(bindings) = bindings() else {
             return false;
         };
@@ -218,10 +266,19 @@ pub(crate) unsafe fn save(
     content: &str,
 ) -> bool {
     let orig = ORIG_SAVE.load(Ordering::Acquire);
+    if orig.is_null() {
+        return false;
+    }
+    if !is_valid_user_ptr(cx) {
+        return false;
+    }
+    let Some(cx_val) = (unsafe { checked_read_at::<ViewContext>(cx as usize, 0) }) else {
+        return false;
+    };
     let Some(bindings) = bindings() else {
         return false;
     };
-    let is_same = unsafe { open_edit(bindings, chat, (*cx).app()) }
+    let is_same = unsafe { open_edit(bindings, chat, cx_val.app()) }
         .is_some_and(|edit| edit.message_id == message_id && edit.text == text);
     if !is_same {
         return false;
@@ -230,14 +287,19 @@ pub(crate) unsafe fn save(
         hold_text(content);
         return true;
     }
-    let outer = SAVING.replace(Some(Saving {
+    let guard = SavingGuard::enter(Saving {
         message_id,
         content: content.to_owned(),
         is_done: false,
-    }));
-    let orig: FnSaveEdit = unsafe { std::mem::transmute(orig) };
+    });
+    type FnSaveEditUnwind = unsafe extern "C-unwind" fn(
+        chat: *mut c_void,
+        window: *mut c_void,
+        cx: *mut ViewContext,
+    ) -> u64;
+    let orig: FnSaveEditUnwind = unsafe { std::mem::transmute(orig) };
     unsafe { orig(chat, window, cx) };
-    SAVING.replace(outer).is_some_and(|saving| saving.is_done)
+    guard.finish()
 }
 
 pub unsafe extern "C" fn sunrise_plan_edit_detour(
@@ -504,5 +566,125 @@ mod tests {
         assert_eq!(held_messages(), ["eins"]);
         hold_messages(false);
         assert_eq!(saved(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn save_returns_false_when_orig_save_is_null() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord("hello");
+        install_save_edit_orig_ptr(std::ptr::null_mut());
+
+        let result = unsafe { save(chat(), WINDOW, &mut view_context(), MESSAGE, "hello", "world") };
+        install_save_edit_orig_ptr(discord_save as *mut c_void);
+
+        assert!(!result);
+        assert_eq!(DISCORD.with_borrow(|discord| discord.saves), 0);
+        assert_eq!(saved(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn save_and_take_edit_reject_null_and_low_address_host_pointers() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord("hello");
+        let low_cx = 0x100 as *mut ViewContext;
+        let low_chat = 0x100 as *mut c_void;
+        let mut valid_cx = view_context();
+
+        assert!(!unsafe {
+            save(chat(), WINDOW, std::ptr::null_mut(), MESSAGE, "hello", "world")
+        });
+        assert!(!unsafe { save(chat(), WINDOW, low_cx, MESSAGE, "hello", "world") });
+        assert!(!unsafe {
+            save(std::ptr::null_mut(), WINDOW, &mut valid_cx, MESSAGE, "hello", "world")
+        });
+        assert!(!unsafe { save(low_chat, WINDOW, &mut valid_cx, MESSAGE, "hello", "world") });
+
+        // Zeroed ViewContext has app == 0 (invalid user address).
+        let mut zero_app_cx: ViewContext = unsafe { std::mem::zeroed() };
+        assert!(!unsafe { save(chat(), WINDOW, &mut zero_app_cx, MESSAGE, "hello", "world") });
+
+        // Chat with null or low-address state pointer.
+        let mut bad_state_chat = Chat {
+            has_channel: CHAT_WITH_CHANNEL,
+            channel_id: CHANNEL,
+            state: std::ptr::null_mut(),
+        };
+        assert!(!unsafe {
+            save(
+                (&raw mut bad_state_chat).cast(),
+                WINDOW,
+                &mut valid_cx,
+                MESSAGE,
+                "hello",
+                "world",
+            )
+        });
+        bad_state_chat.state = 0x100 as *mut State;
+        assert!(!unsafe {
+            save(
+                (&raw mut bad_state_chat).cast(),
+                WINDOW,
+                &mut valid_cx,
+                MESSAGE,
+                "hello",
+                "world",
+            )
+        });
+
+        // take_edit must also reject null and low-address cx/chat pointers.
+        assert!(!unsafe { take_edit(chat(), WINDOW, std::ptr::null_mut()) });
+        assert!(!unsafe { take_edit(chat(), WINDOW, low_cx) });
+        assert!(!unsafe { take_edit(std::ptr::null_mut(), WINDOW, &mut valid_cx) });
+        assert!(!unsafe { take_edit(low_chat, WINDOW, &mut valid_cx) });
+        assert!(!unsafe { take_edit(chat(), WINDOW, &mut zero_app_cx) });
+
+        // Entity callback returning a low-address message_box pointer.
+        unsafe extern "C" fn low_entity(
+            _entities: *mut c_void,
+            _index: u32,
+            _generation: u32,
+        ) -> *mut c_void {
+            0x100 as *mut c_void
+        }
+        if let Some(bindings) = BINDINGS.lock().as_mut() {
+            bindings.entity = low_entity;
+        }
+        assert!(!unsafe { save(chat(), WINDOW, &mut valid_cx, MESSAGE, "hello", "world") });
+        assert!(!unsafe { take_edit(chat(), WINDOW, &mut valid_cx) });
+        assert_eq!(DISCORD.with_borrow(|discord| discord.saves), 0);
+    }
+
+    #[test]
+    fn save_restores_saving_guard_on_panic_unwind() {
+        let _lock = ONE_AT_A_TIME.lock();
+        let plugins = start_discord("hello");
+
+        unsafe extern "C-unwind" fn panicking_save(
+            _chat: *mut c_void,
+            _window: *mut c_void,
+            _cx: *mut ViewContext,
+        ) -> u64 {
+            assert!(SAVING.with_borrow(Option::is_some));
+            panic!("simulated host save unwind");
+        }
+
+        install_save_edit_orig_ptr(panicking_save as *mut c_void);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            save(chat(), WINDOW, &mut view_context(), MESSAGE, "hello", "updated")
+        }));
+        install_save_edit_orig_ptr(discord_save as *mut c_void);
+
+        assert!(unwind.is_err());
+        assert!(
+            SAVING.with_borrow(Option::is_none),
+            "SavingGuard must restore SAVING to None on panic unwind"
+        );
+
+        // Subsequent edits must still be intercepted normally.
+        press_enter();
+        let messages = plugins.messages.lock().clone();
+        assert_eq!(messages.len(), 1);
+        assert!(finish(&messages[0], "recovered"));
+        assert_eq!(saved(), ["recovered"]);
     }
 }
