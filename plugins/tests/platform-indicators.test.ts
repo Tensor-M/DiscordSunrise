@@ -146,4 +146,174 @@ describe("PlatformIndicators", () => {
     settings.store.showInChat = true;
     expect(shown()).toContain("message-header-");
   });
+
+  test("refreshes multiple slots for the same user and tracks user reassignments", () => {
+    const LEO = "200000000000000056";
+    const MSG_1 = "400000000000000010";
+    const MSG_2 = "400000000000000011";
+    const MSG_3 = "400000000000000012";
+    message(MSG_1, MAYA);
+    message(MSG_2, MAYA);
+    message(MSG_3, LEO);
+    platformIndicators.start();
+
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual([]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual([]);
+    expect(icons(`message-header-${MSG_3}`).shown).toEqual([]);
+
+    host.presences.set(MAYA, { desktop_status: "online" });
+    collect();
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual(["desktop icon-status-online"]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual(["desktop icon-status-online"]);
+    expect(icons(`message-header-${MSG_3}`).shown).toEqual([]);
+
+    // Reassign MSG_2 from MAYA to LEO, trigger redraw via MAYA presence update, then verify LEO updates MSG_2
+    message(MSG_2, LEO);
+    host.presences.set(MAYA, { mobile_status: "idle" });
+    collect();
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual(["phone icon-status-idle"]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual([]);
+
+    host.presences.set(LEO, { web_status: "dnd" });
+    collect();
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual(["browser icon-status-dnd"]);
+    expect(icons(`message-header-${MSG_3}`).shown).toEqual(["browser icon-status-dnd"]);
+  });
+
+  test("resolves unresolved message slots on onLoaded and indexes them for future presence updates", () => {
+    const MSG_1 = "400000000000000020";
+    const MSG_2 = "400000000000000021";
+    host.presences.set(MAYA, { web_status: "online" });
+    platformIndicators.start();
+
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual([]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual([]);
+
+    message(MSG_1, MAYA);
+    host.loaded.load([{ id: MSG_1, channel_id: CHANNEL } as LoadedMessage]);
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual(["browser icon-status-online"]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual([]);
+
+    host.presences.set(MAYA, { desktop_status: "dnd" });
+    collect();
+    expect(icons(`message-header-${MSG_1}`).shown).toEqual(["desktop icon-status-dnd"]);
+    expect(icons(`message-header-${MSG_2}`).shown).toEqual([]);
+  });
+
+  test("evicts oldest tracked slots past MAX_DRAWN from reverse and unresolved indexes", () => {
+    const prefixesByHandler = new Map<number, string>();
+    const refreshes: { prefix: string; ids: string[] }[] = [];
+    const origAdd = host.raw.gui.addDecorator;
+    const origRefresh = host.raw.gui.refreshDecorations;
+    host.raw.gui.addDecorator = (prefix, handlerId, beside, placeJson) => {
+      prefixesByHandler.set(handlerId, prefix);
+      origAdd(prefix, handlerId, beside, placeJson);
+    };
+    host.raw.gui.refreshDecorations = (handlerId, idsJson) => {
+      refreshes.push({
+        prefix: prefixesByHandler.get(handlerId) ?? String(handlerId),
+        ids: idsJson ? (JSON.parse(idsJson) as string[]) : [],
+      });
+      origRefresh(handlerId, idsJson);
+    };
+
+    platformIndicators.start();
+
+    // Slot 0: resolved to MAYA (will be evicted)
+    // Slot 1: unresolved message (will be evicted)
+    // Slot 2: resolved to MAYA (will remain tracked)
+    const evictedMayaMsg = "500000000000000000";
+    const evictedUnknownMsg = "500000000000000001";
+    const keptMayaMsg = "500000000000000002";
+    message(evictedMayaMsg, MAYA);
+    message(keptMayaMsg, MAYA);
+
+    host.decorate.show(`message-header-${evictedMayaMsg}`);
+    host.decorate.show(`message-header-${evictedUnknownMsg}`);
+    host.decorate.show(`message-header-${keptMayaMsg}`);
+
+    // Fill 2047 more slots (total 2050 > MAX_DRAWN = 2048), evicting the first 2 slots
+    for (let i = 3; i < 2050; i++) {
+      const id = String(500000000000000000n + BigInt(i));
+      const userId = String(600000000000000000n + BigInt(i));
+      message(id, userId);
+      host.decorate.show(`message-header-${id}`);
+    }
+
+    refreshes.length = 0;
+    host.presences.set(MAYA, { desktop_status: "online" });
+    collect();
+    expect(refreshes).toEqual([{ prefix: "message-header-", ids: [keptMayaMsg] }]);
+
+    // Loading the evicted unresolved message should not trigger a refresh
+    refreshes.length = 0;
+    message(evictedUnknownMsg, MAYA);
+    host.loaded.load([{ id: evictedUnknownMsg, channel_id: CHANNEL } as LoadedMessage]);
+    expect(refreshes).toEqual([]);
+  });
+
+  test("refreshes only affected slots and skips non-message surfaces on onLoaded", () => {
+    const LEO = "200000000000000056";
+    const MSG_UNRESOLVED = "400000000000000030";
+    const MSG_RESOLVED = "400000000000000031";
+    const prefixesByHandler = new Map<number, string>();
+    const refreshes: { prefix: string; ids: string[] }[] = [];
+    const origAdd = host.raw.gui.addDecorator;
+    const origRefresh = host.raw.gui.refreshDecorations;
+    host.raw.gui.addDecorator = (prefix, handlerId, beside, placeJson) => {
+      prefixesByHandler.set(handlerId, prefix);
+      origAdd(prefix, handlerId, beside, placeJson);
+    };
+    host.raw.gui.refreshDecorations = (handlerId, idsJson) => {
+      refreshes.push({
+        prefix: prefixesByHandler.get(handlerId) ?? String(handlerId),
+        ids: idsJson ? (JSON.parse(idsJson) as string[]) : [],
+      });
+      origRefresh(handlerId, idsJson);
+    };
+
+    message(MSG_RESOLVED, LEO);
+    channel(1, [MAYA]);
+    platformIndicators.start();
+
+    host.decorate.show(`member-row-${MAYA}`);
+    host.decorate.show(`member-row-${LEO}`);
+    host.decorate.show(`profile-card-${MAYA}`);
+    host.decorate.show(`dm-name-box-${CHANNEL}`);
+    // Unresolved DM channel whose ID collides with MSG_UNRESOLVED to verify dm-name-box- is skipped by onLoaded
+    host.decorate.show(`dm-name-box-${MSG_UNRESOLVED}`);
+    host.decorate.show(`message-header-${MSG_UNRESOLVED}`);
+    host.decorate.show(`message-header-${MSG_RESOLVED}`);
+
+    // Presence update for MAYA only refreshes MAYA's tracked slots
+    refreshes.length = 0;
+    host.presences.set(MAYA, { desktop_status: "online" });
+    collect();
+    expect(refreshes).toEqual([
+      { prefix: "member-row-", ids: [MAYA] },
+      { prefix: "dm-name-box-", ids: [CHANNEL] },
+      { prefix: "profile-card-", ids: [MAYA] },
+    ]);
+
+    // Unrelated presence update triggers zero refreshes
+    refreshes.length = 0;
+    host.presences.set("999999999999999999", { desktop_status: "online" });
+    collect();
+    expect(refreshes).toEqual([]);
+
+    // onLoaded only refreshes message-header- and skips dm-name-box-, member-row-, and profile-card-
+    refreshes.length = 0;
+    message(MSG_UNRESOLVED, MAYA);
+    host.loaded.load([
+      { id: MSG_UNRESOLVED, channel_id: CHANNEL } as LoadedMessage,
+      { id: MSG_RESOLVED, channel_id: CHANNEL } as LoadedMessage,
+    ]);
+    expect(refreshes).toEqual([{ prefix: "message-header-", ids: [MSG_UNRESOLVED] }]);
+
+    // When showInChat is disabled, onLoaded does not trigger any refreshes
+    settings.store.showInChat = false;
+    refreshes.length = 0;
+    host.loaded.load([{ id: MSG_UNRESOLVED, channel_id: CHANNEL } as LoadedMessage]);
+    expect(refreshes).toEqual([]);
+  });
 });
