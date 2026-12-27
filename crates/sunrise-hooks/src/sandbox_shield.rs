@@ -167,6 +167,8 @@ type RegSetKeyValueAFn = unsafe extern "system" fn(
     cb_data: u32,
 ) -> u32;
 
+type RegDeleteTreeWFn = unsafe extern "system" fn(hkey: HKEY, subkey: PCWSTR) -> u32;
+
 type RegCloseKeyFn = unsafe extern "system" fn(hkey: HKEY) -> u32;
 
 type ShGetKnownFolderPathFn = unsafe extern "system" fn(
@@ -189,6 +191,7 @@ static ORIG_REG_SET_VALUE_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_SET_VALUE_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_SET_KEY_VALUE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_SET_KEY_VALUE_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_REG_DELETE_TREE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_CLOSE_KEY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SH_GET_KNOWN_FOLDER_PATH: AtomicUsize = AtomicUsize::new(0);
 static KNOWN_FOLDERS_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -1042,6 +1045,28 @@ unsafe extern "system" fn hook_reg_set_key_value_a(
     )
 }
 
+unsafe extern "system" fn hook_reg_delete_tree_w(hkey: HKEY, subkey: PCWSTR) -> u32 {
+    sunrise_abi::ffi_guard!(
+        "hook_reg_delete_tree_w",
+        {
+            let hkey_raw = hkey.0 as usize;
+            let subkey_str = unsafe { read_wide_str(subkey) };
+            if should_block_hkcu_registry(hkey_raw, &subkey_str) {
+                let target = resolve_hkcu_subkey_path(hkey_raw, &subkey_str).unwrap_or(subkey_str);
+                record_event("RegDeleteTreeW", "blocked", target);
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let orig = ORIG_REG_DELETE_TREE_W.load(Ordering::Acquire);
+            if orig == 0 {
+                return ERROR_ACCESS_DENIED.0;
+            }
+            let f: RegDeleteTreeWFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(hkey, subkey) }
+        },
+        fallback => ERROR_ACCESS_DENIED.0
+    )
+}
+
 unsafe extern "system" fn hook_reg_close_key(hkey: HKEY) -> u32 {
     sunrise_abi::ffi_guard!(
         "hook_reg_close_key",
@@ -1250,7 +1275,7 @@ impl SandboxShield {
                 )?);
             }
         }
-        let reg_hooks: [(&str, usize, &AtomicUsize); 13] = [
+        let reg_hooks: [(&str, usize, &AtomicUsize); 14] = [
             (
                 "RegCreateKeyExW",
                 hook_reg_create_key_ex_w as *const () as usize,
@@ -1310,6 +1335,11 @@ impl SandboxShield {
                 "RegSetKeyValueA",
                 hook_reg_set_key_value_a as *const () as usize,
                 &ORIG_REG_SET_KEY_VALUE_A,
+            ),
+            (
+                "RegDeleteTreeW",
+                hook_reg_delete_tree_w as *const () as usize,
+                &ORIG_REG_DELETE_TREE_W,
             ),
             (
                 "RegCloseKey",
@@ -1492,6 +1522,11 @@ mod tests {
         _data: *const c_void,
         _cb_data: u32,
     ) -> u32 {
+        MOCK_ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+        ERROR_SUCCESS.0
+    }
+
+    unsafe extern "system" fn mock_reg_delete_tree_w(_hkey: HKEY, _subkey: PCWSTR) -> u32 {
         MOCK_ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
         ERROR_SUCCESS.0
     }
@@ -1679,5 +1714,36 @@ mod tests {
         assert_eq!(unsafe { hook_reg_close_key(h_software) }, ERROR_SUCCESS.0);
         assert_eq!(unsafe { hook_reg_close_key(h_allowed) }, ERROR_SUCCESS.0);
         clear_tracked_hkcu_handles();
+    }
+
+    #[test]
+    fn hook_reg_delete_tree_blocks_only_shielded_keys() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        ORIG_REG_DELETE_TREE_W.store(
+            mock_reg_delete_tree_w as *const () as usize,
+            Ordering::Release,
+        );
+        let software = 0x5000_1000usize;
+        record_hkcu_handle_open(HKEY_CURRENT_USER.0 as usize, "Software", software);
+        let delete = |key: HKEY, subkey: &str| unsafe {
+            hook_reg_delete_tree_w(key, PCWSTR(to_wide(subkey).as_ptr()))
+        };
+        let calls = MOCK_ORIG_CALLS.load(Ordering::Acquire);
+
+        let relative = HKEY(software as *mut c_void);
+        assert_eq!(delete(relative, r"Classes\Discord"), ERROR_ACCESS_DENIED.0);
+        assert_eq!(
+            delete(HKEY_CURRENT_USER, r"Software\Classes\Discord"),
+            ERROR_ACCESS_DENIED.0
+        );
+        assert_eq!(MOCK_ORIG_CALLS.load(Ordering::Acquire), calls);
+
+        assert_eq!(delete(relative, "DiscordSunrise"), ERROR_SUCCESS.0);
+        assert_eq!(
+            delete(HKEY_LOCAL_MACHINE, r"Software\Classes\Discord"),
+            ERROR_SUCCESS.0
+        );
+        assert_eq!(MOCK_ORIG_CALLS.load(Ordering::Acquire), calls + 2);
+        untrack_hkcu_handle(software);
     }
 }
