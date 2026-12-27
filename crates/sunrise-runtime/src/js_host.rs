@@ -1687,6 +1687,11 @@ globalThis.__sunrise_register = function(def) {
     globalThis.__sunrise_plugin = def;
 };
 
+globalThis.__sunrise_json = function(value) {
+    if (typeof value === "bigint") return String(value);
+    return JSON.stringify(value, function(_, v) { return typeof v === "bigint" ? String(v) : v; });
+};
+
 globalThis.__sunrise_start_plugin = function() {
     var p = globalThis.__sunrise_plugin;
     if (!p || typeof p !== "object") return;
@@ -1705,7 +1710,7 @@ globalThis.__sunrise_start_plugin = function() {
                 label: String(d.title || k),
                 description: String(d.description || ""),
                 option_type: optType,
-                default_json: JSON.stringify(d.default !== undefined ? d.default : (t === 0 ? false : (t === 2 || t === 5 ? (d.min || 0) : ""))),
+                default_json: __sunrise_json(d.default !== undefined ? d.default : (t === 0 ? false : (t === 2 || t === 5 ? (d.min || 0) : ""))),
                 choices: choices,
                 min: d.min !== undefined ? Number(d.min) : null,
                 max: d.max !== undefined ? Number(d.max) : null,
