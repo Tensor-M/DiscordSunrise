@@ -12,6 +12,7 @@ use crate::proto::GatewayPipeline;
 use crate::shadow_store::ShadowStore;
 
 pub const ZLIB_FLUSH_SUFFIX: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+const MAX_KEPT_PENDING: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayCompression {
@@ -111,6 +112,7 @@ impl ZlibStreamDecompressor {
         })();
 
         self.pending.clear();
+        self.pending.shrink_to(MAX_KEPT_PENDING);
         result
     }
 }
@@ -506,8 +508,16 @@ impl GatewayStreamRelay {
                         Ok((Some(encoded), effective))
                     }
                     GatewayInterceptOutcome::MutateJson(mutated_json) => {
+                        let Ok(rebuilt) =
+                            rebuild_dispatch_envelope(name, seq_num, &mutated_json)
+                        else {
+                            if let Some(s) = seq_num {
+                                self.seq.record_forwarded(s);
+                            }
+                            let encoded = self.encode_downstream_cow(chunk, &frame_json)?;
+                            return Ok((Some(encoded), None));
+                        };
                         self.seq.record_mutation();
-                        let rebuilt = rebuild_dispatch_envelope(name, seq_num, &mutated_json)?;
                         if let Some(s) = seq_num {
                             self.seq.record_forwarded(s);
                         }

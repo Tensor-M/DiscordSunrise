@@ -584,6 +584,48 @@ fn relay_cow_handles_escaped_event_names_shadow_store_and_op6_resume() {
 }
 
 #[test]
+fn relay_forwards_frame_when_changed_json_is_unreadable() {
+    let pipeline = GatewayPipeline::default();
+    pipeline.register_inbound_ref_fn(
+        "echo",
+        1,
+        EventPredicate::for_events(["MESSAGE_CREATE"]),
+        |ev| GatewayInterceptOutcome::MutateJson(ev.payload_json.to_owned()),
+    );
+    let mut relay = GatewayStreamRelay::new(GatewayCompression::None).unwrap();
+    let frame = br#"{"op":0,"t":"MESSAGE_CREATE","s":4,"d":{"id":"1","content":"\ud83d"}}"#;
+    let wire = relay
+        .process_inbound_chunk_with_store(frame, &pipeline, None)
+        .expect("one bad frame must not end the connection");
+    assert_eq!(wire.as_deref(), Some(frame.as_slice()));
+    assert_eq!(relay.seq_tracker().last_forwarded_seq(), Some(4));
+    assert_eq!(relay.seq_tracker().mutated_count(), 0);
+}
+
+#[test]
+fn zlib_decompressor_frees_pending_after_a_large_frame() {
+    let mut x = 1u32;
+    let large: Vec<u8> = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    })
+    .take(512 * 1024)
+    .collect();
+    let mut enc = ZlibStreamCompressor::default();
+    let mut dec = ZlibStreamDecompressor::new();
+    let wire = enc.compress_frame(&large).unwrap();
+    assert_eq!(dec.push_chunk(&wire).unwrap().unwrap(), large);
+
+    let next = enc.compress_frame(&large).unwrap();
+    let half = next.len() / 2;
+    let (_, bytes, _, _) = measure(|| {
+        assert!(dec.push_chunk(&next[..half]).unwrap().is_none());
+    });
+    assert!(bytes > 128 * 1024, "the buffer of the first frame was kept");
+    assert_eq!(dec.push_chunk(&next[half..]).unwrap().unwrap(), large);
+}
+
+#[test]
 fn benchmark_gateway_stream_relay_allocations() {
     let guild_frame = make_dispatch_frame(256 * 1024, "GUILD_CREATE", 1);
     let presence_frame = make_dispatch_frame(4 * 1024, "PRESENCE_UPDATE", 2);
