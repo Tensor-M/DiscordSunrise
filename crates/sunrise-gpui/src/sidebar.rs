@@ -9,7 +9,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crate::dom_mutations::{ElementSelector, GuiMutationOp, GuiMutationRule, mutation_engine};
-use crate::redraw::{is_plausible_ptr, refresh_windows_now};
+use crate::ffi_guard::match_inline_element_name;
+use crate::redraw::refresh_windows_now;
 use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
 
 /// Together with the servers.
@@ -222,14 +223,10 @@ pub(crate) unsafe fn bring_profile_forward<'a>(
 
 unsafe fn is_part(child: &NodeChild, name: &[u8]) -> bool {
     let element = child[1] as usize;
-    if child[0] as u32 != NAMED_ELEMENT || !is_plausible_ptr(element) {
+    if child[0] as u32 != NAMED_ELEMENT {
         return false;
     }
-    // A short text is its length and then its letters.
-    let bytes = unsafe { std::slice::from_raw_parts(element as *const u8, NAMED_ELEMENT_SIZE) };
-    bytes.chunks_exact(8).enumerate().any(|(at, word)| {
-        word[0] as usize == name.len() && bytes[at * 8 + 1..].starts_with(name)
-    })
+    unsafe { match_inline_element_name(element, NAMED_ELEMENT_SIZE, name) }
 }
 
 #[cfg(test)]
@@ -274,5 +271,78 @@ mod tests {
         assert_eq!(order([page, panel].map(child).to_vec()), [page, panel]);
         assert_eq!(order([list, panel].map(child).to_vec()), [list, panel], "no chat");
         assert_eq!(order(vec![[0, panel, 0, 0], child(page)]), [panel, page], "not an element");
+    }
+
+    #[test]
+    fn is_part_rejects_unaligned_out_of_range_and_wrong_variant_children() {
+        use crate::ffi_guard::MAX_VALID_USER_PTR;
+
+        #[repr(C, align(8))]
+        struct AlignedElem([u8; NAMED_ELEMENT_SIZE]);
+
+        let mut elem = AlignedElem([0u8; NAMED_ELEMENT_SIZE]);
+        elem.0[40] = PROFILE_PART.len() as u8;
+        elem.0[41..41 + PROFILE_PART.len()].copy_from_slice(PROFILE_PART);
+        let addr = elem.0.as_ptr() as u64;
+
+        // Valid variant-10 aligned element matches.
+        assert!(unsafe { is_part(&[u64::from(NAMED_ELEMENT), addr, 0, 0], PROFILE_PART) });
+        assert!(!unsafe { is_part(&[u64::from(NAMED_ELEMENT), addr, 0, 0], CHAT_PART) });
+
+        // Wrong variant tag rejected.
+        assert!(!unsafe { is_part(&[0, addr, 0, 0], PROFILE_PART) });
+
+        // Unaligned, null, below-MIN, and above-MAX pointers rejected.
+        for bad_addr in [0u64, 0x100, addr + 1, (MAX_VALID_USER_PTR + 8) as u64] {
+            assert!(!unsafe { is_part(&[u64::from(NAMED_ELEMENT), bad_addr, 0, 0], PROFILE_PART) });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_part_handles_short_variant10_allocation_before_guard_page() {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        const PAGE_SIZE: usize = 4096;
+        let base = unsafe {
+            VirtualAlloc(
+                None,
+                PAGE_SIZE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!base.is_null(), "VirtualAlloc failed");
+
+        let mut old_protect = PAGE_READWRITE;
+        let guard_ok = unsafe {
+            VirtualProtect(
+                base.add(PAGE_SIZE) as *const std::ffi::c_void,
+                PAGE_SIZE,
+                PAGE_NOACCESS,
+                &mut old_protect,
+            )
+        };
+        assert!(guard_ok.is_ok(), "VirtualProtect failed");
+
+        // Short 24-byte variant-10 allocation right before the PAGE_NOACCESS guard page.
+        let short_elem = unsafe { base.add(PAGE_SIZE - 24) };
+        unsafe {
+            std::ptr::write_bytes(short_elem, 0, 24);
+            *short_elem.add(8) = PROFILE_PART.len() as u8;
+            std::ptr::copy_nonoverlapping(PROFILE_PART.as_ptr(), short_elem.add(9), PROFILE_PART.len());
+        }
+
+        let short_child = [u64::from(NAMED_ELEMENT), short_elem as u64, 0, 0];
+        assert!(unsafe { is_part(&short_child, PROFILE_PART) });
+        assert!(!unsafe { is_part(&short_child, CHAT_PART) });
+
+        let unmapped_child = [u64::from(NAMED_ELEMENT), unsafe { base.add(PAGE_SIZE) } as u64, 0, 0];
+        assert!(!unsafe { is_part(&unmapped_child, PROFILE_PART) });
+
+        let _ = unsafe { VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE) };
     }
 }

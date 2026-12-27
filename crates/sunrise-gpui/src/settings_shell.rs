@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEMOVE};
 
 use crate::dcomp::global_sandwich;
-use crate::ffi_guard::{AlignedStackCopy, is_valid_user_ptr};
+use crate::ffi_guard::{AlignedStackCopy, bounded_raw_slice, checked_read_at, is_valid_user_ptr};
 use crate::seams::{ManaThemeTokens, StyleExtraPatch, StyleRefinementPatcher, global_seam_coordinator};
 use crate::settings_nav::{
     SHARED_STRING_ARC_TAG, SHARED_STRING_STATIC_TAG, SUNRISE_SETTINGS_ENTRY_ID,
@@ -830,18 +830,18 @@ pub unsafe fn populate_sunrise_native_page_div(
     unsafe { populate_sunrise_native_page_div_with_host(mat.host().as_ref(), div_buf, window, app) }
 }
 
-unsafe fn read_nav_entry_id_str(id_ptr: *const u8) -> Option<&'static str> {
-    if (id_ptr as usize) < MIN_VALID_USER_PTR {
-        return None;
-    }
-    let tag = unsafe { *id_ptr };
+unsafe fn read_nav_entry_id_str<'a>(id_ptr: *const u8) -> Option<&'a str> {
+    let base = id_ptr as usize;
+    let tag = unsafe { checked_read_at::<u8>(base, 0) }?;
     if tag == NAV_SECTION_ID_CUSTOM_TAG {
-        let s_ptr = unsafe { std::ptr::read_unaligned(id_ptr.add(8) as *const *const u8) };
-        let s_len = unsafe { std::ptr::read_unaligned(id_ptr.add(16) as *const usize) };
-        if (s_ptr as usize) >= MIN_VALID_USER_PTR && s_len > 0 && s_len <= 256 {
-            let bytes = unsafe { std::slice::from_raw_parts(s_ptr, s_len) };
-            if let Ok(s) = std::str::from_utf8(bytes) {
-                return Some(s);
+        if let (Some(s_ptr), Some(s_len)) = (
+            unsafe { checked_read_at::<usize>(base, 8) },
+            unsafe { checked_read_at::<usize>(base, 16) },
+        ) {
+            if let Some(bytes) = unsafe { bounded_raw_slice(s_ptr as *const u8, s_len, 256) } {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return Some(s);
+                }
             }
         }
     }
@@ -1172,5 +1172,47 @@ mod tests {
 
         SUNRISE_PAGE_ACTIVE.store(prev_active, Ordering::Release);
         ORIG_US_CONTENT_HDR.store(prev_orig, Ordering::Release);
+    }
+
+    #[test]
+    fn read_nav_entry_id_str_validates_custom_and_shared_string_variants() {
+        use crate::ffi_guard::MAX_VALID_USER_PTR;
+
+        // Custom nav section ID (tag == NAV_SECTION_ID_CUSTOM_TAG == 2).
+        let custom_text = b"us-sunrise";
+        let mut custom = [0u8; 24];
+        custom[0] = NAV_SECTION_ID_CUSTOM_TAG;
+        custom[8..16].copy_from_slice(&(custom_text.as_ptr() as usize).to_le_bytes());
+        custom[16..24].copy_from_slice(&custom_text.len().to_le_bytes());
+        assert_eq!(
+            unsafe { read_nav_entry_id_str(custom.as_ptr()) },
+            Some("us-sunrise")
+        );
+
+        // Oversized custom len (> 256) with non-UTF-8 inline bytes must return None safely.
+        custom[1..3].copy_from_slice(&[0xFF, 0xFE]);
+        custom[16..24].copy_from_slice(&257usize.to_le_bytes());
+        assert_eq!(unsafe { read_nav_entry_id_str(custom.as_ptr()) }, None);
+
+        // Inline 2-byte SharedString falls back cleanly when custom pointer fields are zero.
+        let mut inline_two = [0u8; 24];
+        inline_two[0] = 2;
+        inline_two[1..3].copy_from_slice(b"ok");
+        assert_eq!(
+            unsafe { read_nav_entry_id_str(inline_two.as_ptr()) },
+            Some("ok")
+        );
+
+        // Unknown tags 26..=254 and out-of-range pointers are rejected.
+        let mut bad = [0u8; 24];
+        bad[0] = 42;
+        bad[8..16].copy_from_slice(&0xDEAD_BEEFusize.to_le_bytes());
+        bad[16..24].copy_from_slice(&16usize.to_le_bytes());
+        assert_eq!(unsafe { read_nav_entry_id_str(bad.as_ptr()) }, None);
+        assert_eq!(unsafe { read_nav_entry_id_str(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { read_nav_entry_id_str((MAX_VALID_USER_PTR + 1) as *const u8) },
+            None
+        );
     }
 }
