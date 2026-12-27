@@ -151,7 +151,7 @@ function removeSavedMessages(ctx: SunriseClient): () => void {
 export default definePlugin({
   id: "message-logger",
   name: "MessageLogger",
-  version: "1.1.1",
+  version: "1.1.2",
   description: "Keeps deleted messages in the chat and shows what edited ones said before.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "GATEWAY_MUTATE", "STORE_READ", "UI_SLOTS", "STORAGE_KV", "COMMANDS"],
