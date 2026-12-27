@@ -693,7 +693,7 @@ fn apply_rules(
         if needed_width(rule).is_some() {
             let mut place = [0; PHOENIX_DIV_SIZE];
             host.gpui_div_new(&mut place);
-            fill_ruler(host, &mut place, patcher, tokens, &rule.rule_id, window);
+            fill_ruler(host, &mut place, patcher, tokens, rule, window);
             let place = host.gpui_div_into_any(&mut place);
             if push_child_into_phoenix_div(host, div_buf, place).is_err() {
                 host.release_any_element(place);
@@ -956,7 +956,7 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
             }),
             HostId::Ruler(number) => {
                 if let Some((rule, _)) = engine.tree(number) {
-                    fill_ruler(host, div_buf, &patcher, &tokens, &rule.rule_id, window);
+                    fill_ruler(host, div_buf, &patcher, &tokens, &rule, window);
                 }
                 None
             }
