@@ -70,8 +70,7 @@ use sunrise_gpui::native_settings::{
 use sunrise_gpui::GpuiSubsystem;
 use sunrise_gpui::prepaint::{
     div_prepaint_hook_target, install_div_prepaint_orig_ptr, install_stateful_div_paint_orig_ptr,
-    list_committed_close_hitboxes, list_committed_hitboxes, list_committed_picker_elements,
-    stateful_div_paint_hook_target,
+    stateful_div_paint_hook_target, visit_committed_bounds,
 };
 use sunrise_gpui::scope_tree::{install_seam3_orig_ptrs, is_seam3_active, seam3_hook_targets};
 use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
@@ -141,23 +140,19 @@ pub fn now_unix_ms() -> u64 {
 fn build_live_bounds_snapshot(gpui: &GpuiSubsystem) -> BoundsTreeSnapshot {
     let mut snapshot = BoundsTreeSnapshot::new();
     let mut modal_rects = Vec::new();
-    for entry in list_committed_picker_elements()
-        .into_iter()
-        .chain(list_committed_hitboxes())
-        .chain(list_committed_close_hitboxes())
-    {
-        if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
-            continue;
+    visit_committed_bounds(|element_id, rect| {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
         }
-        let is_modal = entry.element_id.contains("modal")
-            || entry.element_id.contains("popover")
-            || entry.element_id.contains("dropdown")
-            || entry.element_id.starts_with("us-");
-        snapshot.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+        let is_modal = element_id.contains("modal")
+            || element_id.contains("popover")
+            || element_id.contains("dropdown")
+            || element_id.starts_with("us-");
+        snapshot.insert_draw_rect(rect, if is_modal { 10 } else { 1 });
         if is_modal {
-            modal_rects.push(entry.rect);
+            modal_rects.push(rect);
         }
-    }
+    });
     if let Some(drawer) = gpui.drawer.try_lock() {
         if drawer.open {
             if let Some(rect) = drawer.last_panel_rect {
@@ -767,7 +762,11 @@ impl ActiveHooksBundle {
                     session_for_overlay.refresh_drawer_diagnostics(BootPhase::Healthy, live_bytes);
                 }
             }
-            let bounds = build_live_bounds_snapshot(&gpui);
+            let bounds = if gpui.slots.has_degraded_overlay_work() {
+                build_live_bounds_snapshot(&gpui)
+            } else {
+                BoundsTreeSnapshot::new()
+            };
             let tpl_bridge = bridge.clone();
             let res = gpui.render_live_overlay_on_ui_thread(
                 hwnd,
@@ -2240,5 +2239,74 @@ mod tests {
                 "drop:1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn build_live_bounds_snapshot_includes_open_drawer_rect_and_prepaint_modals() {
+        use sunrise_gpui::dcomp::ClipRectF;
+        use sunrise_gpui::prepaint::{
+            clear_committed_hitboxes, install_div_prepaint_orig_ptr,
+            list_committed_close_hitboxes, list_committed_hitboxes,
+            list_committed_picker_elements, set_picker_active_fast,
+        };
+        use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
+
+        install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
+        clear_committed_hitboxes();
+        set_picker_active_fast(true);
+
+        let mut fake_app = [0u8; 64];
+        let app_ptr = fake_app.as_mut_ptr() as *mut c_void;
+        MockPrepaintDiv::new("user-settings-close", [900.0, 40.0, 32.0, 32.0]).prepaint(app_ptr);
+        MockPrepaintDiv::new("popover-actions", [200.0, 200.0, 120.0, 80.0]).prepaint(app_ptr);
+        MockPrepaintDiv::new("message-row-1", [40.0, 40.0, 300.0, 32.0]).prepaint(app_ptr);
+
+        let gpui = GpuiSubsystem::new(LocatorTable::default(), None);
+        {
+            let mut drawer = gpui.drawer.lock();
+            drawer.open = true;
+            drawer.last_panel_rect = Some(ClipRectF::new(500.0, 100.0, 820.0, 600.0));
+        }
+
+        let actual = build_live_bounds_snapshot(&gpui);
+
+        let mut expected = BoundsTreeSnapshot::new();
+        let mut expected_modals = Vec::new();
+        for entry in list_committed_picker_elements()
+            .into_iter()
+            .chain(list_committed_hitboxes())
+            .chain(list_committed_close_hitboxes())
+        {
+            if entry.rect.width() <= 0.0 || entry.rect.height() <= 0.0 {
+                continue;
+            }
+            let is_modal = entry.element_id.contains("modal")
+                || entry.element_id.contains("popover")
+                || entry.element_id.contains("dropdown")
+                || entry.element_id.starts_with("us-");
+            expected.insert_draw_rect(entry.rect, if is_modal { 10 } else { 1 });
+            if is_modal {
+                expected_modals.push(entry.rect);
+            }
+        }
+        expected_modals.push(ClipRectF::new(500.0, 100.0, 820.0, 600.0));
+        expected.set_modal_rects(expected_modals);
+
+        for query in [
+            ClipRectF::new(210.0, 210.0, 240.0, 240.0),
+            ClipRectF::new(550.0, 150.0, 600.0, 200.0),
+            ClipRectF::new(50.0, 45.0, 80.0, 60.0),
+            ClipRectF::new(10.0, 500.0, 30.0, 520.0),
+        ] {
+            for order in [0u64, 1, 10, 100] {
+                assert_eq!(
+                    actual.is_occluded(query, order),
+                    expected.is_occluded(query, order)
+                );
+            }
+        }
+
+        set_picker_active_fast(false);
+        clear_committed_hitboxes();
     }
 }

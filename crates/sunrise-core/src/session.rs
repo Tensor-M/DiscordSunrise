@@ -1568,7 +1568,10 @@ impl SunriseCoreSession {
     }
 
     pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
-        let locators = self.bridge.gpui().locators.read().clone();
+        let (caps, quarantined_hooks) = {
+            let locators = self.bridge.gpui().locators.read();
+            (locators.caps(), locators.quarantined_hooks.clone())
+        };
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let crash_reports = tel_stats.crash_reports + tel_stats.sentry;
         let analytics_blocks = blocked_analytics_count();
@@ -1576,10 +1579,10 @@ impl SunriseCoreSession {
         let slots = self.bridge.gpui().slots.slot_diagnostics();
         let mut drawer = self.bridge.gpui().drawer.lock();
         drawer.diagnostics = DiagnosticsSnapshot {
-            caps: locators.caps(),
+            caps,
             boot_stage: self.boot_stage,
             boot_phase,
-            quarantined_hooks: locators.quarantined_hooks,
+            quarantined_hooks,
             slots,
             allocator_live_bytes: live_bytes,
             build_version: self.build_version.clone(),
@@ -2835,5 +2838,40 @@ mod tests {
         assert!(!is_installed());
         session.finish_marketplace_install("quick-reply", newer, &package);
         assert!(is_installed());
+    }
+
+    #[test]
+    fn refresh_drawer_diagnostics_reads_caps_and_quarantined_hooks_from_190_rva_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = SunriseSessionConfig::headless(tmp.path());
+        let session = SunriseCoreSession::new(config).unwrap();
+
+        let expected_caps = sunrise_abi::SunriseCaps::OVERLAY_DCOMP
+            | sunrise_abi::SunriseCaps::NATIVE_DIV_SPLICE
+            | sunrise_abi::SunriseCaps::MESSAGE_SLOTS;
+        let expected_quarantined = vec![
+            "message_slots".to_owned(),
+            "settings_sidebar".to_owned(),
+        ];
+
+        {
+            let mut locators = session.bridge().gpui().locators.write();
+            locators.set_caps(expected_caps);
+            locators.quarantined_hooks = expected_quarantined.clone();
+            for i in 0..190usize {
+                locators
+                    .rvas
+                    .insert(format!("rva_entry_{i:03}"), 0x1000 + (i as u64) * 0x10);
+            }
+            assert_eq!(locators.rvas.len(), 190);
+        }
+
+        session.refresh_drawer_diagnostics(BootPhase::Healthy, 42_000);
+
+        let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
+        assert_eq!(diag.caps, expected_caps);
+        assert_eq!(diag.quarantined_hooks, expected_quarantined);
+        assert_eq!(diag.boot_phase, BootPhase::Healthy);
+        assert_eq!(diag.allocator_live_bytes, 42_000);
     }
 }

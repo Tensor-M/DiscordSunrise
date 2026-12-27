@@ -509,6 +509,22 @@ impl SlotRegistry {
             .collect()
     }
 
+    pub fn has_degraded_overlay_work(&self) -> bool {
+        {
+            let arena = self.arena.read();
+            if arena
+                .values()
+                .any(|tree| self.slot_status(&tree.slot_id) == SlotStatus::DegradedOverlay)
+            {
+                return true;
+            }
+        }
+        let templates = self.templates.read();
+        templates
+            .iter()
+            .any(|tpl| self.slot_status(&tpl.slot_id) == SlotStatus::DegradedOverlay)
+    }
+
     pub fn build_overlay_fallback_batches(
         &self,
         scope_tree: &mut ScopeTree,

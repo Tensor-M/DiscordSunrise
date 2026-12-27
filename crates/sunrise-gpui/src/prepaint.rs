@@ -636,6 +636,19 @@ pub fn list_committed_picker_elements() -> Vec<NativeHitboxEntry> {
     out
 }
 
+pub fn visit_committed_bounds(mut f: impl FnMut(&str, ClipRectF)) {
+    let guard = store().read();
+    for (id, &(rect, _)) in &guard.picker_elements {
+        f(id.as_str(), rect);
+    }
+    for (id, hitbox) in &guard.hitboxes {
+        f(id.as_str(), hitbox.rect);
+    }
+    for (id, &(rect, _)) in &guard.close_hitboxes {
+        f(id.as_str(), rect);
+    }
+}
+
 pub fn hit_test_chatbar_button(logical_x: f32, logical_y: f32) -> Option<String> {
     if !are_chatbar_buttons_active() {
         return None;
