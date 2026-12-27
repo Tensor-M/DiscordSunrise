@@ -227,7 +227,7 @@ function follow(
 export default definePlugin({
   id: "platform-indicators",
   name: "PlatformIndicators",
-  version: "2.2.0",
+  version: "2.2.1",
   description: "Shows whether people are on their computer, phone, browser, console or VR headset.",
   authors: ["Sunrise"],
   permissions: ["STORE_READ", "UI_SLOTS"],
