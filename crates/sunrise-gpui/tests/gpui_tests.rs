@@ -2549,6 +2549,7 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
     chatbar_reg.upsert_button(demo_btn);
     assert_eq!(chatbar_reg.list_buttons()[0].icon_id, ICON_EYE_SLASH);
     assert!(chatbar_reg.update_button_state(
+        "demo-plugin",
         "demo-chat-toggle",
         false,
         ICON_EYE,
@@ -2560,7 +2561,7 @@ fn us_content_hdr_theme_unwrap_div_request_layout_and_chatbar_rc_vtable() {
     let clicked_ids: Arc<parking_lot::Mutex<Vec<(String, Option<u32>)>>> =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
     let clicked_clone = clicked_ids.clone();
-    register_chatbar_click_callback(move |id, handler| {
+    register_chatbar_click_callback(move |_plugin_id, id, handler| {
         clicked_clone.lock().push((id.to_owned(), handler));
     });
     let (rc_data, rc_vt) = chatbar_rc_fat_ptr(0).expect("rc slot 0");
@@ -2944,11 +2945,12 @@ fn chatbar_detours_splice_multi_anchor_buttons_and_live_toggle() {
     let toggled = Arc::new(AtomicBool::new(false));
     let toggled_cb = toggled.clone();
     let reg_cb = chatbar_reg.clone();
-    register_chatbar_click_callback(move |id, _handler| {
+    register_chatbar_click_callback(move |plugin_id, id, _handler| {
         if id == "sample-chat-toggle" {
             let next = !toggled_cb.load(Ordering::Acquire);
             toggled_cb.store(next, Ordering::Release);
             reg_cb.update_button_state(
+                plugin_id,
                 id,
                 next,
                 if next { ICON_EYE_SLASH } else { ICON_EYE },
@@ -3419,10 +3421,11 @@ fn chatbar_handles_ten_rapid_click_and_dblclk_toggles_without_debounce() {
     let toggled_state = Arc::new(AtomicBool::new(false));
     let toggled_cb = toggled_state.clone();
     let reg_cb = chatbar_reg.clone();
-    register_chatbar_click_callback(move |id, _| {
+    register_chatbar_click_callback(move |plugin_id, id, _| {
         let next = !toggled_cb.load(Ordering::Acquire);
         toggled_cb.store(next, Ordering::Release);
         reg_cb.update_button_state(
+            plugin_id,
             id,
             next,
             if next { ICON_EYE_SLASH } else { ICON_EYE },
@@ -7609,4 +7612,162 @@ fn batch_upsert_stylesheets_rebuilds_index_and_side_effects_once_preserving_casc
         ]
     );
 }
+
+#[test]
+fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::chatbar::{
+        ChatbarButtonRegistry, ChatbarButtonSpec, global_chatbar_registry,
+        register_chatbar_click_callback, register_global_chatbar_registry,
+        trigger_chatbar_button_click, trigger_chatbar_button_click_for_plugin,
+    };
+    use sunrise_gpui::dom_mutations::{
+        ElementSelector, GuiMutationEngine, GuiMutationOp, GuiMutationRule,
+    };
+    use sunrise_gpui::interaction::{
+        is_handler_owned_by, lookup_handler_owner, register_handler_owner,
+        unregister_handler_owner, unregister_handler_owners_for_plugin,
+    };
+    use sunrise_gpui::splicer::{ContextMenuItem, SimulatedPhoenixHostOps, VNodeMaterializer};
+
+    // 1. ChatbarButtonRegistry scoped by (plugin_id, button_id)
+    let chatbar = global_chatbar_registry().unwrap_or_else(|| {
+        let reg = Arc::new(ChatbarButtonRegistry::new());
+        register_global_chatbar_registry(reg.clone());
+        reg
+    });
+    chatbar.unregister_plugin_buttons("plugin-a");
+    chatbar.unregister_plugin_buttons("plugin-b");
+    let baseline_chatbar_len = chatbar.len();
+    chatbar.upsert_button(ChatbarButtonSpec::custom_svg(
+        "shared-btn",
+        "plugin-a",
+        "Plugin A Button",
+        "sunrise/plugins/plugin-a/icon.svg",
+        None,
+        false,
+        Some(1),
+    ));
+    chatbar.upsert_button(ChatbarButtonSpec::custom_svg(
+        "shared-btn",
+        "plugin-b",
+        "Plugin B Button",
+        "sunrise/plugins/plugin-b/icon.svg",
+        None,
+        false,
+        Some(1),
+    ));
+    assert_eq!(chatbar.len(), baseline_chatbar_len + 2);
+    assert!(chatbar.update_button_state("plugin-b", "shared-btn", true, 0, Some("B Active"), None));
+    let buttons = chatbar.list_buttons();
+    let btn_a = buttons.iter().find(|b| b.plugin_id == "plugin-a").expect("plugin-a button");
+    let btn_b = buttons.iter().find(|b| b.plugin_id == "plugin-b").expect("plugin-b button");
+    assert!(!btn_a.active, "updating plugin-b must not mutate plugin-a");
+    assert!(btn_b.active);
+    assert_eq!(btn_b.label, "B Active");
+
+    let clicks: Arc<Mutex<Vec<(String, String, Option<u32>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let clicks_cb = clicks.clone();
+    register_chatbar_click_callback(move |plugin_id, button_id, handler_id| {
+        clicks_cb
+            .lock()
+            .push((plugin_id.to_owned(), button_id.to_owned(), handler_id));
+    });
+    assert!(trigger_chatbar_button_click_for_plugin("plugin-a", "shared-btn"));
+    assert!(trigger_chatbar_button_click("plugin-b::shared-btn"));
+    assert!(
+        !trigger_chatbar_button_click("shared-btn"),
+        "ambiguous unscoped raw button_id must not guess a plugin"
+    );
+    assert_eq!(
+        *clicks.lock(),
+        vec![
+            ("plugin-a".to_owned(), "shared-btn".to_owned(), Some(1)),
+            ("plugin-b".to_owned(), "shared-btn".to_owned(), Some(1)),
+        ]
+    );
+
+    assert!(chatbar.remove_button("plugin-b", "shared-btn"));
+    assert_eq!(chatbar.len(), baseline_chatbar_len + 1);
+    assert!(chatbar
+        .list_buttons()
+        .iter()
+        .any(|b| b.plugin_id == "plugin-a" && b.id == "shared-btn"));
+    chatbar.unregister_plugin_buttons("plugin-a");
+    assert_eq!(chatbar.len(), baseline_chatbar_len);
+
+    // 2. GuiMutationEngine scoped by (plugin_id, rule_id)
+    let engine = GuiMutationEngine::new();
+    engine.register_rule(GuiMutationRule {
+        rule_id: "shared-rule".to_owned(),
+        plugin_id: "plugin-a".to_owned(),
+        selector: ElementSelector::exact("target-a"),
+        op: GuiMutationOp::Hide,
+        priority: 0,
+        enabled: true,
+    });
+    engine.register_rule(GuiMutationRule {
+        rule_id: "shared-rule".to_owned(),
+        plugin_id: "plugin-b".to_owned(),
+        selector: ElementSelector::exact("target-b"),
+        op: GuiMutationOp::Hide,
+        priority: 0,
+        enabled: true,
+    });
+    assert_eq!(engine.rule_count(), 2);
+    assert!(engine.set_rule_enabled("plugin-b", "shared-rule", false));
+    assert_eq!(engine.match_element_id("target-a").len(), 1);
+    assert!(engine.match_element_id("target-b").is_empty());
+    assert!(engine.unregister_rule("plugin-b", "shared-rule"));
+    assert_eq!(engine.rule_count(), 1);
+    assert_eq!(engine.list_rules()[0].plugin_id, "plugin-a");
+    assert_eq!(engine.unregister_plugin_rules("plugin-a"), 1);
+    assert_eq!(engine.rule_count(), 0);
+
+    // 3. VNodeMaterializer context menu items scoped by (plugin_id, item_id)
+    let host = Arc::new(SimulatedPhoenixHostOps::default());
+    let materializer = VNodeMaterializer::new(host, StyleRefinementPatcher::canonical());
+    materializer.register_context_menu_item(ContextMenuItem {
+        id: "shared-item".to_owned(),
+        plugin_id: "plugin-a".to_owned(),
+        label: "A Action".to_owned(),
+        danger: false,
+        handler_id: 1,
+    });
+    materializer.register_context_menu_item(ContextMenuItem {
+        id: "shared-item".to_owned(),
+        plugin_id: "plugin-b".to_owned(),
+        label: "B Action".to_owned(),
+        danger: true,
+        handler_id: 1,
+    });
+    assert_eq!(materializer.context_menu_items().len(), 2);
+    materializer.unregister_plugin_menu_items("plugin-b");
+    let remaining_items = materializer.context_menu_items();
+    assert_eq!(remaining_items.len(), 1);
+    assert_eq!(remaining_items[0].plugin_id, "plugin-a");
+    assert_eq!(remaining_items[0].label, "A Action");
+
+    // 4. Interaction handler ownership scoped by (plugin_id, handler_id)
+    let shared_hid = 77_701;
+    unregister_handler_owners_for_plugin("plugin-a");
+    unregister_handler_owners_for_plugin("plugin-b");
+    register_handler_owner(shared_hid, "plugin-a");
+    register_handler_owner(shared_hid, "plugin-b");
+    assert!(is_handler_owned_by("plugin-a", shared_hid));
+    assert!(is_handler_owned_by("plugin-b", shared_hid));
+    assert_eq!(
+        lookup_handler_owner(shared_hid),
+        None,
+        "ambiguous handler_id owned by two plugins must not resolve to one"
+    );
+    unregister_handler_owner(shared_hid, "plugin-b");
+    assert!(is_handler_owned_by("plugin-a", shared_hid));
+    assert!(!is_handler_owned_by("plugin-b", shared_hid));
+    assert_eq!(lookup_handler_owner(shared_hid).as_deref(), Some("plugin-a"));
+    unregister_handler_owners_for_plugin("plugin-a");
+    assert_eq!(lookup_handler_owner(shared_hid), None);
+}
+
 

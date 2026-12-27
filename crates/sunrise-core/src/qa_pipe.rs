@@ -904,7 +904,11 @@ fn handle_toggle_silent_typing(session: &SunriseCoreSession, enabled: Option<boo
         None => {
             let buttons = session.bridge().gpui().chatbar.list_buttons();
             if let Some(btn) = buttons.first() {
-                session.handle_chatbar_button_click(&btn.id, btn.handler_id);
+                session.handle_chatbar_button_click_for_plugin(
+                    &btn.plugin_id,
+                    &btn.id,
+                    btn.handler_id,
+                );
             }
         }
         Some(target) => {

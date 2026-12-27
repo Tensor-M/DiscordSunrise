@@ -2046,7 +2046,7 @@ impl VNodeMaterializer {
 
     pub fn register_context_menu_item(&self, item: ContextMenuItem) {
         let mut guard = self.menu_items.write();
-        guard.retain(|existing| existing.id != item.id);
+        guard.retain(|existing| !(existing.plugin_id == item.plugin_id && existing.id == item.id));
         guard.push(item);
         LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
     }

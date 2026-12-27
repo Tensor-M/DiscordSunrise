@@ -271,7 +271,7 @@ impl RuleIndex {
 struct Drawing {
     version: u64,
     index: RuleIndex,
-    hosts: FxHashMap<String, u32>,
+    hosts: FxHashMap<(String, String), u32>,
     trees: FxHashMap<u32, (Arc<GuiMutationRule>, Arc<HostTree>)>,
     next_host: u32,
     parent_names: FxHashMap<String, u32>,
@@ -281,20 +281,23 @@ struct Drawing {
 }
 
 impl Drawing {
-    fn rebuild(&mut self, rules: &FxHashMap<String, Arc<GuiMutationRule>>) {
+    fn rebuild(&mut self, rules: &FxHashMap<(String, String), Arc<GuiMutationRule>>) {
         let mut sorted: Vec<&Arc<GuiMutationRule>> =
             rules.values().filter(|rule| rule.enabled).collect();
         sorted.sort_by(|a, b| {
-            (a.priority, &a.rule_id).cmp(&(b.priority, &b.rule_id))
+            (a.priority, &a.plugin_id, &a.rule_id).cmp(&(b.priority, &b.plugin_id, &b.rule_id))
         });
         let mut index = RuleIndex::default();
         let mut old_trees = std::mem::take(&mut self.trees);
-        self.hosts.retain(|rule_id, _| rules.contains_key(rule_id));
+        self.hosts.retain(|key, _| rules.contains_key(key));
         for (at, rule) in sorted.into_iter().enumerate() {
-            let host = *self.hosts.entry(rule.rule_id.clone()).or_insert_with(|| {
-                self.next_host = self.next_host.wrapping_add(1);
-                self.next_host
-            });
+            let host = *self
+                .hosts
+                .entry((rule.plugin_id.clone(), rule.rule_id.clone()))
+                .or_insert_with(|| {
+                    self.next_host = self.next_host.wrapping_add(1);
+                    self.next_host
+                });
             if let Some((root, nodes, _)) = rule.op.addition() {
                 let old = old_trees.remove(&host).filter(|(old, _)| Arc::ptr_eq(old, rule));
                 let tree = old.unwrap_or_else(|| {
@@ -347,13 +350,13 @@ impl Drawing {
 }
 
 pub struct GuiMutationEngine {
-    rules: RwLock<FxHashMap<String, Arc<GuiMutationRule>>>,
+    rules: RwLock<FxHashMap<(String, String), Arc<GuiMutationRule>>>,
     version: AtomicU64,
     has_rules: AtomicBool,
     filter: NameFilter,
     has_colors: AtomicBool,
     drawing: Mutex<Drawing>,
-    draws: Mutex<FxHashMap<String, Draws>>,
+    draws: Mutex<FxHashMap<(String, String), Draws>>,
 }
 
 /// How often a rule matched a node, and how its addition's drawing went.
@@ -384,7 +387,10 @@ impl GuiMutationEngine {
         }
     }
 
-    fn change<T>(&self, change: impl FnOnce(&mut FxHashMap<String, Arc<GuiMutationRule>>) -> T) -> T {
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut FxHashMap<(String, String), Arc<GuiMutationRule>>) -> T,
+    ) -> T {
         let mut rules = self.rules.write();
         let result = change(&mut rules);
         let has_rules = rules.values().any(|rule| rule.enabled);
@@ -402,16 +408,22 @@ impl GuiMutationEngine {
 
     pub fn register_rule(&self, rule: GuiMutationRule) {
         let rule = Arc::new(rule);
-        self.change(|rules| rules.insert(rule.rule_id.clone(), rule.clone()));
+        self.change(|rules| {
+            rules.insert((rule.plugin_id.clone(), rule.rule_id.clone()), rule.clone())
+        });
         crate::sidebar::rule_changed(&rule);
     }
 
-    pub fn unregister_rule(&self, rule_id: &str) -> bool {
-        let removed = self.change(|rules| rules.remove(rule_id));
-        removed.is_some_and(|rule| {
+    pub fn unregister_rule(&self, plugin_id: &str, rule_id: &str) -> bool {
+        let key = (plugin_id.to_owned(), rule_id.to_owned());
+        let removed = self.change(|rules| rules.remove(&key));
+        if let Some(rule) = removed {
+            self.draws.lock().remove(&key);
             crate::sidebar::rule_changed(&rule);
             true
-        })
+        } else {
+            false
+        }
     }
 
     pub fn unregister_plugin_rules(&self, plugin_id: &str) -> usize {
@@ -421,13 +433,15 @@ impl GuiMutationEngine {
             rules.retain(|_, rule| !is_removed(rule));
             removed
         });
+        self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
         removed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
         removed.len()
     }
 
-    pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> bool {
+    pub fn set_rule_enabled(&self, plugin_id: &str, rule_id: &str, enabled: bool) -> bool {
+        let key = (plugin_id.to_owned(), rule_id.to_owned());
         let changed = self.change(|rules| {
-            let Some(rule) = rules.get_mut(rule_id) else {
+            let Some(rule) = rules.get_mut(&key) else {
                 return None;
             };
             Arc::make_mut(rule).enabled = enabled;
@@ -451,7 +465,8 @@ impl GuiMutationEngine {
         rules
             .into_iter()
             .map(|rule| {
-                let counts = match draws.get(&rule.rule_id) {
+                let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+                let counts = match draws.get(&key) {
                     Some(Draws { matched, drawn, hidden, failed }) => {
                         format!("matched {matched}, drawn {drawn}, no room {hidden}, failed {failed}")
                     }
@@ -462,19 +477,21 @@ impl GuiMutationEngine {
             .collect()
     }
 
-    fn count_match(&self, rule_id: &str) {
+    fn count_match(&self, plugin_id: &str, rule_id: &str) {
         if let Some(mut draws) = self.draws.try_lock() {
-            if let Some(entry) = draws.get_mut(rule_id) {
+            let key = (plugin_id.to_owned(), rule_id.to_owned());
+            if let Some(entry) = draws.get_mut(&key) {
                 entry.matched = entry.matched.wrapping_add(1);
             } else {
-                draws.insert(rule_id.to_owned(), Draws { matched: 1, ..Draws::default() });
+                draws.insert(key, Draws { matched: 1, ..Draws::default() });
             }
         }
     }
 
     fn count_draw(&self, host: u32, count: impl FnOnce(&mut Draws)) {
         if let Some((rule, _)) = self.tree(host) {
-            count(self.draws.lock().entry(rule.rule_id.clone()).or_default());
+            let key = (rule.plugin_id.clone(), rule.rule_id.clone());
+            count(self.draws.lock().entry(key).or_default());
         }
     }
 
@@ -578,7 +595,7 @@ impl GuiMutationEngine {
                         if !plan.hosts.contains(&host) {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
-                            self.count_match(&rule.rule_id);
+                            self.count_match(&rule.plugin_id, &rule.rule_id);
                             DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -586,12 +603,12 @@ impl GuiMutationEngine {
                         Some(style) => {
                             if !plan.styles.iter().any(|known| Arc::ptr_eq(known, style)) {
                                 plan.styles.push(style.clone());
-                                self.count_match(&rule.rule_id);
+                                self.count_match(&rule.plugin_id, &rule.rule_id);
                             }
                         }
                         None => {
                             plan.is_hidden = true;
-                            self.count_match(&rule.rule_id);
+                            self.count_match(&rule.plugin_id, &rule.rule_id);
                         }
                     },
                 }
