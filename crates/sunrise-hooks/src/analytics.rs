@@ -285,15 +285,12 @@ impl AnalyticsBlock {
         blocked: &'static Blocked,
         detour_va: usize,
     ) -> Result<InlineDetour, HooksError> {
+        let mut orig_guard = crate::detour::StaticResetGuard::disarmed(&blocked.original);
         let detour = unsafe { InlineDetour::new(target_va, detour_va)? };
         blocked.state_off.store(state_off, Ordering::Release);
-        blocked
-            .original
-            .store(detour.trampoline_va(), Ordering::Release);
-        if let Err(err) = detour.install() {
-            blocked.original.store(0, Ordering::Release);
-            return Err(err);
-        }
+        orig_guard.store(detour.trampoline_va());
+        detour.install()?;
+        orig_guard.disarm();
         let _ = register_patched_prologue(target_va, detour.stolen_len(), HOOK_ID, HOOK_NAME);
         Ok(detour)
     }

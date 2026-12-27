@@ -49,9 +49,9 @@ pub use allocator::{
 pub use analytics::{AnalyticsBlock, AnalyticsSend, unblocked_analytics};
 pub use detour::{
     ABS_JMP_LEN, CfgCallThunkTable, EntryCallbackFn, EntryPointDetour, ExecutableSlab,
-    InlineDetour, RelocatedPrologue, build_entrypoint_trampoline_thunk, encode_abs_jmp_x64,
-    make_cfg_call_thunk, prewarm_cfg_call_thunks, register_cfg_valid_target, relocate_prologue,
-    restore_entrypoint_prologue, write_protected_code,
+    InlineDetour, RelocatedPrologue, StaticResetGuard, build_entrypoint_trampoline_thunk,
+    encode_abs_jmp_x64, make_cfg_call_thunk, prewarm_cfg_call_thunks, register_cfg_valid_target,
+    relocate_prologue, restore_entrypoint_prologue, write_protected_code,
 };
 pub use error::HooksError;
 pub use gateway::{

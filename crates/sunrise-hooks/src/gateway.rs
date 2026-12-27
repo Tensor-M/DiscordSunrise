@@ -9,7 +9,7 @@ use sunrise_abi::{
 };
 
 use crate::allocator::global_allocator;
-use crate::detour::{InlineDetour, make_cfg_call_thunk};
+use crate::detour::{InlineDetour, StaticResetGuard, make_cfg_call_thunk};
 use crate::error::HooksError;
 use crate::gateway_login::read_login_event;
 use sunrise_abi::is_login_event;
@@ -169,15 +169,21 @@ impl GatewaySingleHook {
         dispatch_single_rva: u64,
         lookup_rva: u64,
     ) -> Result<Self, HooksError> {
+        let mut orig_guard = StaticResetGuard::disarmed(&ORIG_DISPATCH_SINGLE);
+        let mut lookup_guard = StaticResetGuard::disarmed(&RESOLVED_GW_LOOKUP);
+
         let dispatch_va = module_base.wrapping_add(dispatch_single_rva as usize);
         let lookup_va = make_cfg_call_thunk(module_base.wrapping_add(lookup_rva as usize))?;
         let detour = unsafe {
             InlineDetour::new(dispatch_va, gateway_dispatch_single_detour as *const () as usize)?
         };
-        ORIG_DISPATCH_SINGLE.store(detour.trampoline_va(), Ordering::Release);
-        RESOLVED_GW_LOOKUP.store(lookup_va, Ordering::Release);
+        orig_guard.store(detour.trampoline_va());
+        lookup_guard.store(lookup_va);
         let _ = ensure_synthetic_channel();
         detour.install()?;
+
+        lookup_guard.disarm();
+        orig_guard.disarm();
         Ok(Self { detour })
     }
 
@@ -496,12 +502,16 @@ pub struct GatewayFallbackRegistryHook {
 
 impl GatewayFallbackRegistryHook {
     pub unsafe fn install(module_base: usize, builder_rva: u64) -> Result<Self, HooksError> {
+        let mut orig_guard = StaticResetGuard::disarmed(&ORIG_REGISTRY_BUILDER);
+
         let va = module_base.wrapping_add(builder_rva as usize);
         let detour = unsafe {
             InlineDetour::new(va, gateway_registry_builder_detour as *const () as usize)?
         };
-        ORIG_REGISTRY_BUILDER.store(detour.trampoline_va(), Ordering::Release);
+        orig_guard.store(detour.trampoline_va());
         detour.install()?;
+
+        orig_guard.disarm();
         Ok(Self { detour })
     }
 }
@@ -708,3 +718,33 @@ macro_rules! emit_gw_thunks_512 {
 }
 
 emit_gw_thunks_512!();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_single_hook_install_resets_statics_on_failure() {
+        let _detour_lock = crate::detour::DETOUR_INSTALL_TEST_LOCK.lock();
+        let page = crate::detour::TestTargetPage::new_nops();
+        let _fail = crate::detour::DetourInstallFailureGuard::fail_after(0);
+
+        let res = unsafe {
+            GatewaySingleHook::install(0, page.va(0) as u64, page.va(128) as u64)
+        };
+        assert!(res.is_err());
+        assert_eq!(ORIG_DISPATCH_SINGLE.load(Ordering::Acquire), 0);
+        assert_eq!(RESOLVED_GW_LOOKUP.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn gateway_fallback_registry_hook_install_resets_static_on_failure() {
+        let _detour_lock = crate::detour::DETOUR_INSTALL_TEST_LOCK.lock();
+        let page = crate::detour::TestTargetPage::new_nops();
+        let _fail = crate::detour::DetourInstallFailureGuard::fail_after(0);
+
+        let res = unsafe { GatewayFallbackRegistryHook::install(0, page.va(0) as u64) };
+        assert!(res.is_err());
+        assert_eq!(ORIG_REGISTRY_BUILDER.load(Ordering::Acquire), 0);
+    }
+}

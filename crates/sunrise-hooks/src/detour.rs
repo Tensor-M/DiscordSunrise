@@ -20,6 +20,68 @@ use crate::error::HooksError;
 pub const ABS_JMP_LEN: usize = 14;
 const CFG_CALL_TARGET_VALID: usize = 0x0000_0001;
 
+/// Zero-allocation, lock-free RAII guard that resets a `&'static AtomicUsize`
+/// to `0` (`Ordering::Release`) on drop unless explicitly disarmed.
+///
+/// Declare guards before local [`InlineDetour`] values so Rust drops detours
+/// (unpatching target code) before clearing published trampoline or helper statics.
+pub struct StaticResetGuard {
+    slot: &'static AtomicUsize,
+    armed: bool,
+}
+
+impl StaticResetGuard {
+    /// Creates a disarmed guard bound to `slot`. Call [`Self::store`] to publish
+    /// a value and arm automatic rollback to `0` on drop.
+    pub const fn disarmed(slot: &'static AtomicUsize) -> Self {
+        Self { slot, armed: false }
+    }
+
+    /// Publishes `value` into the guarded static with `Ordering::Release` and
+    /// arms the guard to reset it to `0` on drop.
+    pub fn store(&mut self, value: usize) {
+        self.slot.store(value, Ordering::Release);
+        self.armed = true;
+    }
+
+    /// Disarms the guard so dropping it leaves the guarded static unchanged.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StaticResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+static FAIL_DETOUR_INSTALL_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+pub(crate) static DETOUR_INSTALL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct DetourInstallFailureGuard;
+
+#[cfg(test)]
+impl DetourInstallFailureGuard {
+    pub(crate) fn fail_after(succeed_count: usize) -> Self {
+        FAIL_DETOUR_INSTALL_AFTER.store(succeed_count, Ordering::Release);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for DetourInstallFailureGuard {
+    fn drop(&mut self) {
+        FAIL_DETOUR_INSTALL_AFTER.store(usize::MAX, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RelocatedPrologue {
     pub stolen_bytes: Vec<u8>,
@@ -325,6 +387,19 @@ impl InlineDetour {
     pub fn install(&self) -> Result<(), HooksError> {
         if self.installed.swap(true, Ordering::AcqRel) {
             return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let remaining = FAIL_DETOUR_INSTALL_AFTER.load(Ordering::Acquire);
+            if remaining != usize::MAX {
+                if remaining == 0 {
+                    self.installed.store(false, Ordering::Release);
+                    return Err(HooksError::Detour(
+                        "simulated detour install failure".to_owned(),
+                    ));
+                }
+                FAIL_DETOUR_INSTALL_AFTER.store(remaining - 1, Ordering::Release);
+            }
         }
         let mut patch = vec![0x90u8; self.original_bytes.len()];
         let jmp = encode_abs_jmp_x64(self.detour_va as u64);
@@ -706,4 +781,85 @@ unsafe fn read_module_entry_rva(module_base: usize) -> Result<u32, HooksError> {
         return Err(HooksError::InvalidPe("module has zero AddressOfEntryPoint".to_owned()));
     }
     Ok(entry_rva)
+}
+
+#[cfg(test)]
+pub(crate) struct TestTargetPage {
+    base: *mut u8,
+}
+
+#[cfg(test)]
+impl TestTargetPage {
+    pub(crate) fn new_nops() -> Self {
+        let ptr = unsafe {
+            VirtualAlloc(
+                None,
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        assert!(!ptr.is_null(), "VirtualAlloc failed for TestTargetPage");
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0x90, 4096);
+            *((ptr as *mut u8).add(4095)) = 0xC3;
+        }
+        Self {
+            base: ptr as *mut u8,
+        }
+    }
+
+    pub(crate) fn va(&self, offset: usize) -> usize {
+        (self.base as usize) + offset
+    }
+
+    pub(crate) fn bytes(&self, offset: usize, len: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base.add(offset), len) }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTargetPage {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            unsafe {
+                let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+            }
+            self.base = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_reset_guard_resets_on_drop_and_preserves_when_disarmed() {
+        static TEST_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+        // Disarmed guard does not touch an existing value when dropped.
+        TEST_SLOT.store(0x1111, Ordering::Release);
+        {
+            let _guard = StaticResetGuard::disarmed(&TEST_SLOT);
+        }
+        assert_eq!(TEST_SLOT.load(Ordering::Acquire), 0x1111);
+
+        // Armed guard resets the static to 0 on drop.
+        {
+            let mut guard = StaticResetGuard::disarmed(&TEST_SLOT);
+            guard.store(0x2222);
+            assert_eq!(TEST_SLOT.load(Ordering::Acquire), 0x2222);
+        }
+        assert_eq!(TEST_SLOT.load(Ordering::Acquire), 0);
+
+        // Disarming after store preserves the stored value on drop.
+        {
+            let mut guard = StaticResetGuard::disarmed(&TEST_SLOT);
+            guard.store(0x3333);
+            guard.disarm();
+        }
+        assert_eq!(TEST_SLOT.load(Ordering::Acquire), 0x3333);
+        TEST_SLOT.store(0, Ordering::Release);
+    }
 }

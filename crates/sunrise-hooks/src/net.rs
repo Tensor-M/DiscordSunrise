@@ -17,7 +17,7 @@ use windows::Win32::Security::Cryptography::{
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::allocator::global_allocator;
-use crate::detour::{InlineDetour, make_cfg_call_thunk};
+use crate::detour::{InlineDetour, StaticResetGuard, make_cfg_call_thunk};
 use crate::error::HooksError;
 use crate::iat::{IatHook, IatHookTable, find_iat_slots_any_dll};
 use crate::telemetry_guard::is_blocked_telemetry_url;
@@ -418,8 +418,14 @@ unsafe fn extract_ssl_server_name(policy_para: *const CERT_CHAIN_POLICY_PARA) ->
     if policy_para.is_null() {
         return None;
     }
+    if (unsafe { (*policy_para).cbSize } as usize) < std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() {
+        return None;
+    }
     let extra = unsafe { (*policy_para).pvExtraPolicyPara as *const SslExtraCertChainPolicyPara };
     if extra.is_null() {
+        return None;
+    }
+    if (unsafe { (*extra).cb_size } as usize) < std::mem::size_of::<SslExtraCertChainPolicyPara>() {
         return None;
     }
     let wide = unsafe { (*extra).pwsz_server_name };
@@ -530,10 +536,13 @@ impl HttpPollHooks {
         http_client_poll_rva: Option<u64>,
         http_response_poll_rva: Option<u64>,
     ) -> Result<Self, HooksError> {
+        let mut client_guard = StaticResetGuard::disarmed(&ORIG_HTTP_CLIENT_POLL);
+        let mut response_guard = StaticResetGuard::disarmed(&ORIG_HTTP_RESPONSE_POLL);
+
         let client_detour = if let Some(rva) = http_client_poll_rva {
             let va = module_base.wrapping_add(rva as usize);
             let d = unsafe { InlineDetour::new(va, http_client_poll_detour as *const () as usize)? };
-            ORIG_HTTP_CLIENT_POLL.store(d.trampoline_va(), Ordering::Release);
+            client_guard.store(d.trampoline_va());
             d.install()?;
             Some(d)
         } else {
@@ -543,12 +552,15 @@ impl HttpPollHooks {
         let response_detour = if let Some(rva) = http_response_poll_rva {
             let va = module_base.wrapping_add(rva as usize);
             let d = unsafe { InlineDetour::new(va, http_response_poll_detour as *const () as usize)? };
-            ORIG_HTTP_RESPONSE_POLL.store(d.trampoline_va(), Ordering::Release);
+            response_guard.store(d.trampoline_va());
             d.install()?;
             Some(d)
         } else {
             None
         };
+
+        client_guard.disarm();
+        response_guard.disarm();
 
         Ok(Self {
             client_detour,
@@ -705,7 +717,8 @@ unsafe fn try_suppress_typing_future_with_phase(
     let alloc_align = unsafe { *inner_vtbl.add(2) };
     set_phase(phase, DispatchPhase::InOrig);
     if drop_fn_addr != 0 && !inner_ptr.is_null() {
-        let drop_fn: unsafe extern "C" fn(*mut u8) = unsafe { std::mem::transmute(drop_fn_addr) };
+        let drop_fn: unsafe extern "C-unwind" fn(*mut u8) =
+            unsafe { std::mem::transmute(drop_fn_addr) };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             drop_fn(inner_ptr);
         }));
@@ -794,14 +807,20 @@ impl HttpTypingPollHook {
         target_va: usize,
         dealloc_va: Option<usize>,
     ) -> Result<Self, HooksError> {
+        let mut dealloc_guard = StaticResetGuard::disarmed(&TYPING_DEALLOC_FN);
+        let mut orig_guard = StaticResetGuard::disarmed(&ORIG_HTTP_TYPING_POLL);
+
         let detour = unsafe { InlineDetour::new(target_va, http_typing_poll_detour as *const () as usize)? };
         let safe_dealloc = match dealloc_va {
             Some(va) if va != 0 => make_cfg_call_thunk(va).unwrap_or(va),
             _ => 0,
         };
-        TYPING_DEALLOC_FN.store(safe_dealloc, Ordering::Release);
-        ORIG_HTTP_TYPING_POLL.store(detour.trampoline_va(), Ordering::Release);
+        dealloc_guard.store(safe_dealloc);
+        orig_guard.store(detour.trampoline_va());
         detour.install()?;
+
+        orig_guard.disarm();
+        dealloc_guard.disarm();
         Ok(Self {
             detour: Some(detour),
         })
@@ -833,6 +852,8 @@ mod tests {
 
     impl Drop for NetTestResetGuard {
         fn drop(&mut self) {
+            ORIG_HTTP_CLIENT_POLL.store(0, Ordering::Release);
+            ORIG_HTTP_RESPONSE_POLL.store(0, Ordering::Release);
             ORIG_HTTP_TYPING_POLL.store(0, Ordering::Release);
             TYPING_DEALLOC_FN.store(0, Ordering::Release);
             ORIG_CERT_VERIFY_POLICY.store(0, Ordering::Release);
@@ -1118,5 +1139,149 @@ mod tests {
         assert_eq!(ret, TRUE);
         assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
         assert_eq!(status.dwError, CERT_E_UNTRUSTEDROOT);
+    }
+
+    #[test]
+    fn typing_detour_catches_unwinding_drop_fn_without_aborting() {
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        static ORIG_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_orig(_fut_ptr: *mut u8, _waker_ctx: *mut u8) -> u8 {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            1
+        }
+
+        unsafe extern "C-unwind" fn panicking_drop(_ptr: *mut u8) {
+            DROP_CALLS.fetch_add(1, Ordering::AcqRel);
+            panic!("simulated foreign drop unwind");
+        }
+
+        unsafe extern "C" fn mock_dealloc(ptr: *mut u8, size: usize, align: usize) {
+            DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+
+        ORIG_CALLS.store(0, Ordering::Release);
+        DROP_CALLS.store(0, Ordering::Release);
+        DEALLOC_CALLS.store(0, Ordering::Release);
+        ORIG_HTTP_TYPING_POLL.store(mock_orig as *const () as usize, Ordering::Release);
+        TYPING_DEALLOC_FN.store(mock_dealloc as *const () as usize, Ordering::Release);
+        install_typing_drop_rule();
+
+        let vtable: [usize; 3] = [panicking_drop as *const () as usize, 64, 8];
+        let layout = std::alloc::Layout::from_size_align(64, 8).unwrap();
+        let inner = unsafe { std::alloc::alloc_zeroed(layout) };
+        let mut fut = [0u64; 8];
+        fut[0] = inner as u64;
+        fut[1] = vtable.as_ptr() as u64;
+        fut[2] = 54321;
+        fut[4] = TYPING_FUTURE_STATE_UNPOLLED as u64;
+
+        let poll_res =
+            unsafe { http_typing_poll_detour(fut.as_mut_ptr() as *mut u8, std::ptr::null_mut()) };
+
+        assert_eq!(poll_res, POLL_READY_U8);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 0);
+        assert_eq!(DROP_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(fut[4] as u8, TYPING_FUTURE_STATE_COMPLETED);
+        assert_eq!(suppressed_endpoint_count(), 1);
+    }
+
+    #[test]
+    fn extract_ssl_server_name_rejects_undersized_structs_and_accepts_valid_structs() {
+        let mut wide_host: Vec<u16> = "discord.com".encode_utf16().collect();
+        wide_host.push(0);
+
+        let mut extra = SslExtraCertChainPolicyPara {
+            cb_size: std::mem::size_of::<SslExtraCertChainPolicyPara>() as u32,
+            dw_auth_type: 2,
+            fdw_checks: 0,
+            pwsz_server_name: PCWSTR(wide_host.as_ptr()),
+        };
+
+        let mut para = CERT_CHAIN_POLICY_PARA {
+            cbSize: std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32,
+            dwFlags: Default::default(),
+            pvExtraPolicyPara: (&mut extra as *mut SslExtraCertChainPolicyPara) as *mut c_void,
+        };
+
+        // Valid structs extract the server name.
+        assert_eq!(
+            unsafe { extract_ssl_server_name(&para) }.as_deref(),
+            Some("discord.com")
+        );
+
+        // Undersized CERT_CHAIN_POLICY_PARA.cbSize returns None.
+        para.cbSize = (std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() - 1) as u32;
+        assert_eq!(unsafe { extract_ssl_server_name(&para) }, None);
+
+        para.cbSize = 0;
+        assert_eq!(unsafe { extract_ssl_server_name(&para) }, None);
+
+        // Restore valid outer cbSize; undersized SslExtraCertChainPolicyPara.cb_size returns None.
+        para.cbSize = std::mem::size_of::<CERT_CHAIN_POLICY_PARA>() as u32;
+        extra.cb_size = (std::mem::size_of::<SslExtraCertChainPolicyPara>() - 1) as u32;
+        para.pvExtraPolicyPara = (&mut extra as *mut SslExtraCertChainPolicyPara) as *mut c_void;
+        assert_eq!(unsafe { extract_ssl_server_name(&para) }, None);
+
+        extra.cb_size = 0;
+        para.pvExtraPolicyPara = (&mut extra as *mut SslExtraCertChainPolicyPara) as *mut c_void;
+        assert_eq!(unsafe { extract_ssl_server_name(&para) }, None);
+    }
+
+    #[test]
+    fn http_poll_hooks_install_resets_statics_on_failure() {
+        let _detour_lock = crate::detour::DETOUR_INSTALL_TEST_LOCK.lock();
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        let page = crate::detour::TestTargetPage::new_nops();
+
+        // Failure on the first (client) detour resets ORIG_HTTP_CLIENT_POLL.
+        {
+            let _fail = crate::detour::DetourInstallFailureGuard::fail_after(0);
+            let res = unsafe {
+                HttpPollHooks::install(0, Some(page.va(0) as u64), Some(page.va(64) as u64))
+            };
+            assert!(res.is_err());
+            assert_eq!(ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire), 0);
+            assert_eq!(ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire), 0);
+        }
+
+        // Partial failure on the second (response) detour unpatches client_detour and resets both statics.
+        {
+            let _fail = crate::detour::DetourInstallFailureGuard::fail_after(1);
+            let res = unsafe {
+                HttpPollHooks::install(0, Some(page.va(0) as u64), Some(page.va(64) as u64))
+            };
+            assert!(res.is_err());
+            assert_eq!(ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire), 0);
+            assert_eq!(ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire), 0);
+            assert_eq!(
+                page.bytes(0, crate::detour::ABS_JMP_LEN),
+                &[0x90u8; crate::detour::ABS_JMP_LEN]
+            );
+        }
+    }
+
+    #[test]
+    fn http_typing_poll_hook_install_at_va_resets_statics_on_failure() {
+        let _detour_lock = crate::detour::DETOUR_INSTALL_TEST_LOCK.lock();
+        let _lock = NET_TEST_LOCK.lock();
+        let _reset = NetTestResetGuard;
+
+        let page = crate::detour::TestTargetPage::new_nops();
+        let _fail = crate::detour::DetourInstallFailureGuard::fail_after(0);
+
+        let res = unsafe { HttpTypingPollHook::install_at_va(page.va(0), Some(page.va(128))) };
+        assert!(res.is_err());
+        assert_eq!(ORIG_HTTP_TYPING_POLL.load(Ordering::Acquire), 0);
+        assert_eq!(TYPING_DEALLOC_FN.load(Ordering::Acquire), 0);
     }
 }
