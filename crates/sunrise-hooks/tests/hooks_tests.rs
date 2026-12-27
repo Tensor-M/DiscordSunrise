@@ -760,6 +760,7 @@ fn sandbox_shield_hkcu_handle_tracking_and_relative_resolution() {
     assert!(is_write_capable_reg_sam(0x0001_0000)); // DELETE
     assert!(is_write_capable_reg_sam(0x0004_0000)); // WRITE_DAC
     assert!(is_write_capable_reg_sam(0x0008_0000)); // WRITE_OWNER
+    assert!(is_write_capable_reg_sam(0x0200_0000));
 
     // 2. Open HKCU\Software and track handle.
     assert_eq!(
