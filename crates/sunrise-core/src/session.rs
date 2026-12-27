@@ -2030,9 +2030,10 @@ impl SunriseCoreSession {
             } => self.finish_marketplace_install(plugin_id, *request, package),
             UiJob::DrawerCommand(command) => self.apply_drawer_command(command),
             UiJob::ChatbarClick {
+                plugin_id,
                 button_id,
                 handler_id,
-            } => self.handle_chatbar_button_click(button_id, *handler_id),
+            } => self.handle_chatbar_button_click_for_plugin(plugin_id, button_id, *handler_id),
             UiJob::PluginClick(handler_id) => self.handle_plugin_click(*handler_id),
             UiJob::RunCommand(command) => self.run_typed_command(command),
             UiJob::PluginEvent(event) => self.dispatch_plugin_event(event),
@@ -2137,19 +2138,60 @@ impl SunriseCoreSession {
         let Some(hid) = handler_id else {
             return;
         };
-        let plugin_id = self
+        if let Some((owner, local_hid)) = self.bridge.resolve_host_handler(hid) {
+            if self
+                .bridge
+                .gpui()
+                .chatbar
+                .list_buttons()
+                .iter()
+                .any(|b| b.plugin_id == owner && b.id == button_id)
+            {
+                self.send_event_to_plugin(&owner, local_hid, UiEvent::Click);
+                self.refresh_plugin_settings_shown(&owner);
+                return;
+            }
+        }
+        let mut matches = self
             .bridge
             .gpui()
             .chatbar
             .list_buttons()
             .into_iter()
-            .find(|b| b.id == button_id)
-            .map(|b| b.plugin_id);
-        let Some(plugin_id) = plugin_id else {
+            .filter(|b| b.id == button_id);
+        let Some(btn) = matches.next() else {
             return;
         };
-        self.send_event_to_plugin(&plugin_id, hid, UiEvent::Click);
-        self.refresh_plugin_settings_shown(&plugin_id);
+        if matches.next().is_some() {
+            return;
+        }
+        self.handle_chatbar_button_click_for_plugin(&btn.plugin_id, button_id, Some(hid));
+    }
+
+    pub fn handle_chatbar_button_click_for_plugin(
+        &self,
+        plugin_id: &str,
+        button_id: &str,
+        handler_id: Option<HandlerId>,
+    ) {
+        let Some(hid) = handler_id else {
+            return;
+        };
+        let Some((owner, local_hid)) = self.resolve_handler(Some(plugin_id), hid) else {
+            return;
+        };
+        let owned = self
+            .bridge
+            .gpui()
+            .chatbar
+            .list_buttons()
+            .into_iter()
+            .any(|b| b.plugin_id == owner && b.id == button_id);
+        if !owned {
+            return;
+        }
+        self.send_event_to_plugin(&owner, local_hid, UiEvent::Click);
+        self.refresh_plugin_settings_shown(&owner);
     }
 
     fn run_typed_command(&self, typed: &TypedCommand) {
@@ -2214,30 +2256,68 @@ impl SunriseCoreSession {
     }
 
     pub fn resolve_handler_owner(&self, handler_id: HandlerId) -> Option<String> {
+        if let Some((owner, _)) = self.bridge.resolve_host_handler(handler_id) {
+            return Some(owner);
+        }
+        if let Some(owner) = self.bridge.resolve_unique_local_handler_owner(handler_id) {
+            return Some(owner);
+        }
         if let Some(owner) = lookup_handler_owner(handler_id) {
             return Some(owner);
         }
-        if let Some(owner) = self
+        let mut chatbar_matches = self
             .bridge
             .gpui()
             .chatbar
             .list_buttons()
             .into_iter()
-            .find(|b| b.handler_id == Some(handler_id))
-            .map(|b| b.plugin_id)
-        {
-            return Some(owner);
-        }
-        for section in self.bridge.plugin_settings_sections() {
-            if section
-                .nodes
-                .iter()
-                .any(|n| n.on_click == Some(handler_id) || n.on_change == Some(handler_id))
-            {
-                return Some(section.plugin_id);
+            .filter(|b| b.handler_id == Some(handler_id))
+            .map(|b| b.plugin_id);
+        if let Some(first) = chatbar_matches.next() {
+            if chatbar_matches.next().is_none() {
+                return Some(first);
             }
+            return None;
+        }
+        let mut section_matches = self
+            .bridge
+            .plugin_settings_sections()
+            .into_iter()
+            .filter(|section| {
+                section
+                    .nodes
+                    .iter()
+                    .any(|n| n.on_click == Some(handler_id) || n.on_change == Some(handler_id))
+            })
+            .map(|section| section.plugin_id);
+        if let Some(first) = section_matches.next() {
+            if section_matches.next().is_none() {
+                return Some(first);
+            }
+            return None;
         }
         None
+    }
+
+    fn resolve_handler(
+        &self,
+        plugin_id: Option<&str>,
+        handler_id: HandlerId,
+    ) -> Option<(String, HandlerId)> {
+        let explicit_plugin = plugin_id.filter(|p| !p.is_empty());
+        if let Some((owner, local_hid)) = self.bridge.resolve_host_handler(handler_id) {
+            if let Some(expected) = explicit_plugin {
+                if expected != owner {
+                    return None;
+                }
+            }
+            return Some((owner, local_hid));
+        }
+        if let Some(owner) = explicit_plugin {
+            return Some((owner.to_owned(), handler_id));
+        }
+        self.resolve_handler_owner(handler_id)
+            .map(|owner| (owner, handler_id))
     }
 
     fn dispatch_plugin_event(&self, event: &OwnedUiEvent) {
@@ -2245,45 +2325,40 @@ impl SunriseCoreSession {
     }
 
     fn run_plugin_handler(&self, plugin_id: &str, handler_id: HandlerId, event: UiEvent) {
-        let owner = if plugin_id.is_empty() {
-            self.resolve_handler_owner(handler_id)
-        } else {
-            Some(plugin_id.to_owned())
-        };
-        let Some(owner) = owner else {
+        let Some((owner, local_hid)) = self.resolve_handler(Some(plugin_id), handler_id) else {
             return;
         };
-        if self.send_event_to_plugin(&owner, handler_id, event) {
+        if self.send_event_to_plugin(&owner, local_hid, event) {
             self.refresh_plugin_settings_shown(&owner);
         }
     }
 
     pub fn drain_and_dispatch_ui_events(&self) {
         for (handler_id, event) in self.bridge.gpui().drain_ui_events() {
-            if let Some(owner) = self.resolve_handler_owner(handler_id) {
-                let _ = self.runtime.dispatch_ui_event(&owner, handler_id, event);
+            if let Some((owner, local_hid)) = self.resolve_handler(None, handler_id) {
+                let _ = self.runtime.dispatch_ui_event(&owner, local_hid, event);
             }
         }
     }
 
     pub fn handle_plugin_click(&self, handler_id: HandlerId) {
         let mut changed_owners = BTreeSet::new();
-        if let Some(owner) = self.resolve_handler_owner(handler_id) {
+        if let Some((owner, local_hid)) = self.resolve_handler(None, handler_id) {
             let (_, has_changed) = self.saving_plugin_settings(&owner, || {
                 let _ = self
                     .runtime
-                    .dispatch_ui_event(&owner, handler_id, UiEvent::Click);
+                    .dispatch_ui_event(&owner, local_hid, UiEvent::Click);
             });
             if has_changed {
                 changed_owners.insert(owner);
             }
         }
         for (drained_handler_id, event) in self.bridge.gpui().drain_ui_events() {
-            if let Some(owner) = self.resolve_handler_owner(drained_handler_id) {
+            if let Some((owner, local_hid)) = self.resolve_handler(None, drained_handler_id) {
                 let (_, has_changed) = self.saving_plugin_settings(&owner, || {
                     let _ = self
                         .runtime
-                        .dispatch_ui_event(&owner, drained_handler_id, event);
+                        .dispatch_ui_event(&owner, local_hid, event);
                 });
                 if has_changed {
                     changed_owners.insert(owner);
@@ -2319,9 +2394,10 @@ impl SunriseCoreSession {
             }
         });
         let weak = Arc::downgrade(self);
-        register_chatbar_click_callback(move |button_id, handler_id| {
+        register_chatbar_click_callback(move |plugin_id, button_id, handler_id| {
             if let Some(session) = weak.upgrade() {
                 session.queue_ui_job(UiJob::ChatbarClick {
+                    plugin_id: plugin_id.to_owned(),
                     button_id: button_id.to_owned(),
                     handler_id,
                 });

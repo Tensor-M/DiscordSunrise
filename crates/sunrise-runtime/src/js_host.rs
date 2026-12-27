@@ -2756,7 +2756,9 @@ fn build_slots_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, handler_id: u32| -> rquickjs::Result<()> {
                 let map: Object = ctx.globals().get("__sunrise_ui_handlers")?;
                 map.remove(handler_id.to_string())?;
-                st.bridge.forget_handler(&st.plugin_id, handler_id);
+                if !st.is_staging() {
+                    st.bridge.forget_handler(&st.plugin_id, handler_id);
+                }
                 Ok(())
             })
             .map_err(make_err)?,

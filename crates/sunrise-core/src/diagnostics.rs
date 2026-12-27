@@ -139,9 +139,11 @@ fn report(session: &SunriseCoreSession, log: Option<&str>) -> String {
         format!("  {}: {counts}", names.describe(&rule.plugin_id, &place))
     }));
     drawing.push("room:".to_owned());
-    drawing.extend(narrow::overview().into_iter().filter_map(|(rule_id, room)| {
-        let (rule, _) = additions.iter().find(|(rule, _)| rule.rule_id == rule_id)?;
-        Some(format!("  {}: {room}", names.describe(&rule.plugin_id, &rule_id)))
+    drawing.extend(narrow::overview().into_iter().filter_map(|(plugin, rule_id, room)| {
+        additions
+            .iter()
+            .find(|(rule, _)| rule.plugin_id == plugin && rule.rule_id == rule_id)?;
+        Some(format!("  {}: {room}", names.describe(&plugin, &rule_id)))
     }));
     drawing.push("rows:".to_owned());
     drawing.extend(decorate::global_decorations().overview().into_iter().map(

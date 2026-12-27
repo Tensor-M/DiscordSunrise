@@ -471,10 +471,10 @@ pub unsafe extern "C" fn sunrise_chatbar_button_on_click(
 
 fn run_chatbar_button(btn: &ChatbarButtonSpec) {
     CHATBAR_CLICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    trigger_chatbar_click_animation(&btn.id);
+    trigger_chatbar_click_animation(&btn.scoped_id());
     let callback = CHATBAR_CLICK_CALLBACK.lock().clone();
     if let Some(cb) = callback {
-        cb(&btn.id, btn.handler_id);
+        cb(&btn.plugin_id, &btn.id, btn.handler_id);
     }
     redraw_chatbar();
 }
@@ -568,12 +568,16 @@ impl ChatbarButtonSpec {
             priority: 10,
         }
     }
+
+    pub fn scoped_id(&self) -> String {
+        format!("{}::{}", self.plugin_id, self.id)
+    }
 }
 
 static GLOBAL_CHATBAR_REGISTRY: OnceLock<Arc<ChatbarButtonRegistry>> = OnceLock::new();
 static CHATBAR_BUTTONS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHATBAR_CLICK_COUNT: AtomicU64 = AtomicU64::new(0);
-type ChatbarClickCallback = Arc<dyn Fn(&str, Option<HandlerId>) + Send + Sync>;
+type ChatbarClickCallback = Arc<dyn Fn(&str, &str, Option<HandlerId>) + Send + Sync>;
 static CHATBAR_CLICK_CALLBACK: Mutex<Option<ChatbarClickCallback>> = Mutex::new(None);
 
 pub struct ChatbarButtonRegistry {
@@ -595,9 +599,14 @@ impl ChatbarButtonRegistry {
 
     pub fn upsert_button(&self, spec: ChatbarButtonSpec) {
         let mut guard = self.buttons.write();
-        guard.retain(|b| b.id != spec.id);
+        guard.retain(|b| !(b.plugin_id == spec.plugin_id && b.id == spec.id));
         guard.push(spec);
-        guard.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        guard.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+        });
         CHATBAR_BUTTONS_ACTIVE.store(!guard.is_empty(), Ordering::Release);
         drop(guard);
         invalidate_phoenix_window();
@@ -605,6 +614,7 @@ impl ChatbarButtonRegistry {
 
     pub fn update_button_state(
         &self,
+        plugin_id: &str,
         id: &str,
         active: bool,
         icon_id: u16,
@@ -612,7 +622,10 @@ impl ChatbarButtonRegistry {
         tooltip: Option<&str>,
     ) -> bool {
         let mut guard = self.buttons.write();
-        if let Some(btn) = guard.iter_mut().find(|b| b.id == id) {
+        if let Some(btn) = guard
+            .iter_mut()
+            .find(|b| b.plugin_id == plugin_id && b.id == id)
+        {
             btn.active = active;
             if icon_id != 0 {
                 btn.icon_id = icon_id;
@@ -630,16 +643,17 @@ impl ChatbarButtonRegistry {
         false
     }
 
-    pub fn remove_button(&self, id: &str) -> bool {
+    pub fn remove_button(&self, plugin_id: &str, id: &str) -> bool {
         let mut guard = self.buttons.write();
         let before = guard.len();
-        guard.retain(|b| b.id != id);
+        guard.retain(|b| !(b.plugin_id == plugin_id && b.id == id));
         let removed = guard.len() != before;
         CHATBAR_BUTTONS_ACTIVE.store(!guard.is_empty(), Ordering::Release);
         drop(guard);
         if removed {
-            clear_anim_state_for_button(id);
-            crate::prepaint::remove_chatbar_hitbox(id);
+            let id = format!("{plugin_id}::{id}");
+            clear_anim_state_for_button(&id);
+            crate::prepaint::remove_chatbar_hitbox(&id);
             invalidate_phoenix_window();
         }
         removed
@@ -650,7 +664,7 @@ impl ChatbarButtonRegistry {
         let removed_ids: Vec<String> = guard
             .iter()
             .filter(|b| b.plugin_id == plugin_id)
-            .map(|b| b.id.clone())
+            .map(ChatbarButtonSpec::scoped_id)
             .collect();
         guard.retain(|b| b.plugin_id != plugin_id);
         let removed = removed_ids.len();
@@ -709,7 +723,7 @@ pub fn chatbar_click_count() -> u64 {
 }
 
 pub fn register_chatbar_click_callback(
-    cb: impl Fn(&str, Option<HandlerId>) + Send + Sync + 'static,
+    cb: impl Fn(&str, &str, Option<HandlerId>) + Send + Sync + 'static,
 ) {
     *CHATBAR_CLICK_CALLBACK.lock() = Some(Arc::new(cb));
 }
@@ -766,11 +780,30 @@ pub fn chatbar_splice_count() -> u64 {
     CHATBAR_SPLICE_COUNT.load(Ordering::Relaxed)
 }
 
-pub fn trigger_chatbar_button_click(button_id: &str) -> bool {
+pub fn trigger_chatbar_button_click_for_plugin(plugin_id: &str, button_id: &str) -> bool {
     let found = global_chatbar_registry().and_then(|reg| {
         reg.list_buttons()
             .into_iter()
-            .find(|b| b.id == button_id)
+            .find(|b| b.plugin_id == plugin_id && b.id == button_id)
+    });
+    let Some(btn) = found else {
+        return false;
+    };
+    run_chatbar_button(&btn);
+    true
+}
+
+pub fn trigger_chatbar_button_click(button_id: &str) -> bool {
+    if let Some((plugin_id, id)) = button_id.split_once("::") {
+        return trigger_chatbar_button_click_for_plugin(plugin_id, id);
+    }
+    let found = global_chatbar_registry().and_then(|reg| {
+        let mut matches = reg.list_buttons().into_iter().filter(|b| b.id == button_id);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
     });
     let Some(btn) = found else {
         return false;
@@ -867,10 +900,11 @@ unsafe fn build_native_icon_chatbar_button(
 ) -> Option<PhoenixAnyElement> {
     let icon_id = resolve_chatbar_icon_id(btn);
     let base_asset_path = resolve_chatbar_icon_asset_path(btn);
-    let visual = chatbar_button_visual_snapshot(&btn.id, btn.active);
+    let id = btn.scoped_id();
+    let visual = chatbar_button_visual_snapshot(&id, btn.active);
     let asset_path = resolve_rotated_svg_asset(&base_asset_path, visual.angle_deg_quantized);
-    let elem_id = format!("sunrise-chatbar-{}", btn.id);
-    let icon_inner_id = format!("sunrise-chatbar-icon-{}", btn.id);
+    let elem_id = format!("sunrise-chatbar-{id}");
+    let icon_inner_id = format!("sunrise-chatbar-icon-{id}");
     let icon_elem = host
         .gpui_svg_into_any(
             &asset_path,

@@ -1471,7 +1471,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     assert_eq!(hovered["data"]["direct_hover"], true);
     assert_eq!(
         hovered["data"]["hovered_chatbar_button_id"],
-        "silent-typing-toggle"
+        "silent-typing::silent-typing-toggle"
     );
     assert_eq!(hovered["data"]["chatbar_anim_active"], true);
 
