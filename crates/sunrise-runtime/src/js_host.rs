@@ -20,6 +20,8 @@ use rquickjs::{
     CaughtError, Context, Ctx, Error as QjsError, Exception, Function, Object, Runtime, Value,
 };
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
@@ -215,6 +217,7 @@ struct PluginHostState {
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    gateway_index: Arc<RwLock<GatewaySubscriptionIndex>>,
 }
 
 impl PluginHostState {
@@ -232,6 +235,7 @@ impl PluginHostState {
         outgoing: outgoing::MessageListeners,
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+        gateway_index: Arc<RwLock<GatewaySubscriptionIndex>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -253,6 +257,7 @@ impl PluginHostState {
             outgoing,
             plugin_ref_slot,
             svg_quotas,
+            gateway_index,
         }
     }
 
@@ -311,24 +316,42 @@ impl PluginHostState {
 
     fn record_gateway_listener(&self, event_name: String) -> u32 {
         let id = self.alloc_listener_id();
-        self.gateway_listeners.lock().push((id, event_name));
+        self.gateway_listeners.lock().push((id, event_name.clone()));
+        if !self.is_staging()
+            && self.broker.has(PluginPermission::GATEWAY_LISTEN)
+            && let Some(handle) = self
+                .plugin_ref_slot
+                .upgrade()
+                .and_then(|slot| slot.lock().clone())
+        {
+            self.gateway_index.write().add_listener(
+                &self.plugin_id,
+                handle,
+                &self.broker,
+                &event_name,
+                id,
+            );
+        }
         id
     }
 
     fn remove_gateway_listener(&self, id: u32) -> bool {
-        let mut list = self.gateway_listeners.lock();
-        let before = list.len();
-        list.retain(|(existing, _)| *existing != id);
-        list.len() != before
-    }
-
-    fn list_gateway_listeners(&self, event_name: &str) -> Vec<u32> {
-        self.gateway_listeners
-            .lock()
-            .iter()
-            .filter(|(_, name)| name == "*" || name.eq_ignore_ascii_case(event_name))
-            .map(|(id, _)| *id)
-            .collect()
+        let removed_event = {
+            let mut list = self.gateway_listeners.lock();
+            list.iter()
+                .position(|(existing, _)| *existing == id)
+                .map(|pos| list.remove(pos).1)
+        };
+        if let Some(event_name) = removed_event {
+            if !self.is_staging() {
+                self.gateway_index
+                    .write()
+                    .remove_listener(&self.plugin_id, &event_name, id);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn register_command(&self, cmd: CommandDef) -> Result<(), RuntimeError> {
@@ -652,6 +675,10 @@ impl LoadedJsPlugin {
     fn retire(self) {
         self.invoke_stop();
         *self.plugin_ref_slot.lock() = None;
+        self.host_state
+            .gateway_index
+            .write()
+            .remove_plugin(&self.host_state.plugin_id);
         self.host_state.outgoing.clear();
         self.host_state.cleanup_bridge_registrations();
     }
@@ -675,8 +702,290 @@ pub struct PluginRuntimeStatus {
     pub last_error: Option<String>,
 }
 
-/// Never run a plugin's code while `plugins` is locked: the code can send a request, and the
-/// request goes back through `plugins` to the hooks of all plugins.
+#[derive(Clone)]
+struct GatewaySubscriptionTarget {
+    plugin_id: Arc<str>,
+    handle: JsPluginRef,
+    broker: Arc<PermissionBroker>,
+    listener_ids: SmallVec<[u32; 4]>,
+    has_gateway_hook: bool,
+}
+
+#[derive(Default)]
+struct GatewaySubscriptionIndex {
+    by_event: FxHashMap<String, Vec<GatewaySubscriptionTarget>>,
+    wildcards: Vec<GatewaySubscriptionTarget>,
+}
+
+fn normalize_event_key(event_name: &str) -> Cow<'_, str> {
+    if event_name.bytes().any(|b| b.is_ascii_lowercase()) {
+        Cow::Owned(event_name.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(event_name)
+    }
+}
+
+fn insert_listener_id(listener_ids: &mut SmallVec<[u32; 4]>, id: u32) {
+    if listener_ids.last().is_none_or(|&last| last < id) {
+        listener_ids.push(id);
+    } else if let Err(pos) = listener_ids.binary_search(&id) {
+        listener_ids.insert(pos, id);
+    }
+}
+
+fn merge_listener_ids(a: &[u32], b: &[u32]) -> SmallVec<[u32; 4]> {
+    let mut merged = SmallVec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                merged.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                merged.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                merged.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    merged.extend_from_slice(&a[i..]);
+    merged.extend_from_slice(&b[j..]);
+    merged
+}
+
+impl GatewaySubscriptionIndex {
+    fn upsert_target_in_list(
+        list: &mut Vec<GatewaySubscriptionTarget>,
+        plugin_id: &Arc<str>,
+        handle: &JsPluginRef,
+        broker: &Arc<PermissionBroker>,
+        listener_id: Option<u32>,
+        set_hook: bool,
+    ) {
+        match list.binary_search_by(|entry| entry.plugin_id.as_ref().cmp(plugin_id.as_ref())) {
+            Ok(idx) => {
+                let entry = &mut list[idx];
+                entry.handle = handle.clone();
+                entry.broker = Arc::clone(broker);
+                if let Some(id) = listener_id {
+                    insert_listener_id(&mut entry.listener_ids, id);
+                }
+                if set_hook {
+                    entry.has_gateway_hook = true;
+                }
+            }
+            Err(idx) => {
+                let mut listener_ids = SmallVec::new();
+                if let Some(id) = listener_id {
+                    listener_ids.push(id);
+                }
+                list.insert(
+                    idx,
+                    GatewaySubscriptionTarget {
+                        plugin_id: Arc::clone(plugin_id),
+                        handle: handle.clone(),
+                        broker: Arc::clone(broker),
+                        listener_ids,
+                        has_gateway_hook: set_hook,
+                    },
+                );
+            }
+        }
+    }
+
+    fn remove_listener_from_list(
+        list: &mut Vec<GatewaySubscriptionTarget>,
+        plugin_id: &str,
+        id: u32,
+    ) {
+        if let Ok(idx) = list.binary_search_by(|entry| entry.plugin_id.as_ref().cmp(plugin_id)) {
+            let entry = &mut list[idx];
+            if let Ok(pos) = entry.listener_ids.binary_search(&id) {
+                entry.listener_ids.remove(pos);
+            }
+            if entry.listener_ids.is_empty() && !entry.has_gateway_hook {
+                list.remove(idx);
+            }
+        }
+    }
+
+    fn upsert_plugin(
+        &mut self,
+        plugin_id: &str,
+        handle: JsPluginRef,
+        broker: &PermissionBroker,
+        has_gateway_hook: bool,
+        subscribed_events: &[String],
+        listeners: &[(u32, String)],
+    ) {
+        self.remove_plugin(plugin_id);
+        if !broker.has(PluginPermission::GATEWAY_LISTEN) {
+            return;
+        }
+        let plugin_id: Arc<str> = Arc::from(plugin_id);
+        let broker = Arc::new(broker.clone());
+
+        if has_gateway_hook {
+            if subscribed_events.is_empty() || subscribed_events.iter().any(|e| e == "*") {
+                Self::upsert_target_in_list(
+                    &mut self.wildcards,
+                    &plugin_id,
+                    &handle,
+                    &broker,
+                    None,
+                    true,
+                );
+            } else {
+                for event_name in subscribed_events {
+                    let key = normalize_event_key(event_name).into_owned();
+                    let list = self.by_event.entry(key).or_default();
+                    Self::upsert_target_in_list(list, &plugin_id, &handle, &broker, None, true);
+                }
+            }
+        }
+
+        for (id, event_name) in listeners {
+            if event_name == "*" {
+                Self::upsert_target_in_list(
+                    &mut self.wildcards,
+                    &plugin_id,
+                    &handle,
+                    &broker,
+                    Some(*id),
+                    false,
+                );
+            } else {
+                let key = normalize_event_key(event_name).into_owned();
+                let list = self.by_event.entry(key).or_default();
+                Self::upsert_target_in_list(list, &plugin_id, &handle, &broker, Some(*id), false);
+            }
+        }
+    }
+
+    fn add_listener(
+        &mut self,
+        plugin_id: &str,
+        handle: JsPluginRef,
+        broker: &PermissionBroker,
+        event_name: &str,
+        id: u32,
+    ) {
+        if !broker.has(PluginPermission::GATEWAY_LISTEN) {
+            return;
+        }
+        let plugin_id: Arc<str> = Arc::from(plugin_id);
+        let broker = Arc::new(broker.clone());
+        if event_name == "*" {
+            Self::upsert_target_in_list(
+                &mut self.wildcards,
+                &plugin_id,
+                &handle,
+                &broker,
+                Some(id),
+                false,
+            );
+        } else {
+            let key = normalize_event_key(event_name).into_owned();
+            let list = self.by_event.entry(key).or_default();
+            Self::upsert_target_in_list(list, &plugin_id, &handle, &broker, Some(id), false);
+        }
+    }
+
+    fn remove_listener(&mut self, plugin_id: &str, event_name: &str, id: u32) {
+        if event_name == "*" {
+            Self::remove_listener_from_list(&mut self.wildcards, plugin_id, id);
+        } else {
+            let key = normalize_event_key(event_name);
+            let remove_bucket = if let Some(list) = self.by_event.get_mut(key.as_ref()) {
+                Self::remove_listener_from_list(list, plugin_id, id);
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.by_event.remove(key.as_ref());
+            }
+        }
+    }
+
+    fn remove_plugin(&mut self, plugin_id: &str) {
+        if let Ok(idx) = self
+            .wildcards
+            .binary_search_by(|entry| entry.plugin_id.as_ref().cmp(plugin_id))
+        {
+            self.wildcards.remove(idx);
+        }
+        self.by_event.retain(|_, list| {
+            if let Ok(idx) = list.binary_search_by(|entry| entry.plugin_id.as_ref().cmp(plugin_id)) {
+                list.remove(idx);
+            }
+            !list.is_empty()
+        });
+    }
+
+    fn clear(&mut self) {
+        self.by_event.clear();
+        self.wildcards.clear();
+    }
+
+    fn resolve(&self, event_name: &str) -> SmallVec<[GatewaySubscriptionTarget; 8]> {
+        if self.by_event.is_empty() && self.wildcards.is_empty() {
+            return SmallVec::new();
+        }
+        let exact = if self.by_event.is_empty() {
+            None
+        } else {
+            let key = normalize_event_key(event_name);
+            self.by_event.get(key.as_ref()).map(Vec::as_slice)
+        };
+
+        match (exact, self.wildcards.as_slice()) {
+            (None, []) => SmallVec::new(),
+            (Some(exact), []) => exact.iter().cloned().collect(),
+            (None, wildcards) => wildcards.iter().cloned().collect(),
+            (Some(exact), wildcards) => {
+                let mut out = SmallVec::with_capacity(exact.len() + wildcards.len());
+                let (mut i, mut j) = (0, 0);
+                while i < exact.len() && j < wildcards.len() {
+                    match exact[i].plugin_id.as_ref().cmp(wildcards[j].plugin_id.as_ref()) {
+                        std::cmp::Ordering::Less => {
+                            out.push(exact[i].clone());
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            out.push(wildcards[j].clone());
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let e = &exact[i];
+                            let w = &wildcards[j];
+                            out.push(GatewaySubscriptionTarget {
+                                plugin_id: Arc::clone(&e.plugin_id),
+                                handle: e.handle.clone(),
+                                broker: Arc::clone(&e.broker),
+                                listener_ids: merge_listener_ids(&e.listener_ids, &w.listener_ids),
+                                has_gateway_hook: e.has_gateway_hook || w.has_gateway_hook,
+                            });
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                out.extend(exact[i..].iter().cloned());
+                out.extend(wildcards[j..].iter().cloned());
+                out
+            }
+        }
+    }
+}
+
+/// Never run a plugin's code while `plugins` or `gateway_index` is locked: the code can send a
+/// request or register/remove listeners, and the call goes back through `plugins` / `gateway_index`.
 pub struct JsHost {
     config: JsHostConfig,
     bridge: Arc<dyn HostBridge>,
@@ -686,6 +995,7 @@ pub struct JsHost {
     external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     virtual_modules: VirtualModuleStore,
     plugins: Mutex<FxHashMap<String, LoadedJsPlugin>>,
+    gateway_index: Arc<RwLock<GatewaySubscriptionIndex>>,
     timer_alarm: Arc<timers::TimerAlarm>,
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
@@ -720,6 +1030,7 @@ fn opt_null_u8(val: rquickjs::function::Opt<Value<'_>>) -> Option<u8> {
 
 impl Drop for JsHost {
     fn drop(&mut self) {
+        self.gateway_index.write().clear();
         let loaded: Vec<LoadedJsPlugin> = self.plugins.lock().drain().map(|(_, p)| p).collect();
         for plugin in loaded {
             *plugin.plugin_ref_slot.lock() = None;
@@ -849,6 +1160,7 @@ impl JsHost {
             external_fetch,
             virtual_modules,
             plugins: Mutex::new(FxHashMap::default()),
+            gateway_index: Arc::new(RwLock::new(GatewaySubscriptionIndex::default())),
             timer_alarm: Arc::default(),
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
@@ -862,6 +1174,18 @@ impl JsHost {
             .insert(specifier.into(), VirtualModule::Source(source.into()));
     }
 
+    fn register_plugin_in_gateway_index(&self, loaded: &LoadedJsPlugin) {
+        let listeners = loaded.host_state.gateway_listeners.lock().clone();
+        self.gateway_index.write().upsert_plugin(
+            &loaded.manifest.id,
+            loaded.as_ref_handle(),
+            &loaded.broker,
+            loaded.has_gateway_hook,
+            &loaded.manifest.subscribed_events,
+            &listeners,
+        );
+    }
+
     pub fn load_plugin(
         &self,
         manifest: PluginManifest,
@@ -872,6 +1196,7 @@ impl JsHost {
         let loaded = self.build_staging_plugin(&manifest, &broker, source, filename)?;
         let old = self.plugins.lock().remove(&manifest.id);
         if let Some(old) = old {
+            self.gateway_index.write().remove_plugin(&manifest.id);
             old.retire();
         }
         let handle = loaded.as_ref_handle();
@@ -881,6 +1206,7 @@ impl JsHost {
             loaded.retire();
             return Err(err);
         }
+        self.register_plugin_in_gateway_index(&loaded);
         self.plugins.lock().insert(manifest.id.clone(), loaded);
         self.ring_timer_alarm();
         Ok(())
@@ -914,6 +1240,7 @@ impl JsHost {
         let old = self.plugins.lock().remove(plugin_id);
         let prev_reloads = old.as_ref().map_or(0, |old| old.reload_count);
         if let Some(old) = old {
+            self.gateway_index.write().remove_plugin(plugin_id);
             old.retire();
         }
         staging.reload_count = prev_reloads + 1;
@@ -925,6 +1252,7 @@ impl JsHost {
             staging.retire();
             return Err(err);
         }
+        self.register_plugin_in_gateway_index(&staging);
         self.plugins.lock().insert(plugin_id.to_owned(), staging);
         self.ring_timer_alarm();
         Ok(started.elapsed())
@@ -936,6 +1264,7 @@ impl JsHost {
             .lock()
             .remove(plugin_id)
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
+        self.gateway_index.write().remove_plugin(plugin_id);
         old.retire();
         Ok(())
     }
@@ -991,36 +1320,23 @@ impl JsHost {
         &self,
         event: GatewayEventRef<'_>,
     ) -> Result<GatewayInterceptOutcome, RuntimeError> {
-        let mut targets: Vec<(String, JsPluginRef, Vec<u32>, PermissionBroker)> = {
-            let plugins = self.plugins.lock();
-            plugins
-                .iter()
-                .filter(|(_, p)| p.broker.has(PluginPermission::GATEWAY_LISTEN))
-                .filter_map(|(id, p)| {
-                    let listeners = p.host_state.list_gateway_listeners(event.name);
-                    let has_matching_hook = p.has_gateway_hook
-                        && (p.manifest.subscribed_events.is_empty()
-                            || p.manifest
-                                .subscribed_events
-                                .iter()
-                                .any(|e| e == "*" || e.eq_ignore_ascii_case(event.name)));
-                    if listeners.is_empty() && !has_matching_hook {
-                        return None;
-                    }
-                    Some((id.clone(), p.as_ref_handle(), listeners, p.broker.clone()))
-                })
-                .collect()
-        };
+        let targets = self.gateway_index.read().resolve(event.name);
         if targets.is_empty() {
             return Ok(GatewayInterceptOutcome::Pass);
         }
-        targets.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut mutated_payload: Option<String> = None;
         let mut cached_event_json: Option<String> = None;
-        for (plugin_id, handle, listeners, broker) in targets {
-            if !listeners.is_empty() {
-                for id in listeners {
+        for target in targets {
+            let GatewaySubscriptionTarget {
+                plugin_id,
+                handle,
+                broker,
+                listener_ids,
+                has_gateway_hook,
+            } = target;
+            if !listener_ids.is_empty() {
+                for id in listener_ids {
                     let id_str = id.to_string();
                     let event_json = match cached_event_json.as_deref() {
                         Some(json) => json,
@@ -1041,7 +1357,7 @@ impl JsHost {
                             Err(err) => {
                                 let msg = err.to_string();
                                 self.bridge.log_plugin(&plugin_id, "error", &msg);
-                                if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                                if let Some(p) = self.plugins.lock().get_mut(plugin_id.as_ref()) {
                                     p.last_error = Some(msg);
                                 }
                                 continue;
@@ -1064,7 +1380,7 @@ impl JsHost {
                         }
                     }
                 }
-            } else {
+            } else if has_gateway_hook {
                 let event_json = match cached_event_json.as_deref() {
                     Some(json) => json,
                     None => {
@@ -1082,7 +1398,7 @@ impl JsHost {
                     Err(err) => {
                         let msg = err.to_string();
                         self.bridge.log_plugin(&plugin_id, "error", &msg);
-                        if let Some(p) = self.plugins.lock().get_mut(&plugin_id) {
+                        if let Some(p) = self.plugins.lock().get_mut(plugin_id.as_ref()) {
                             p.last_error = Some(msg);
                         }
                         continue;
@@ -1434,6 +1750,7 @@ impl JsHost {
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
+            self.gateway_index.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -4150,5 +4467,469 @@ mod dispatch_tests {
         drop(old_state);
         assert!(context.upgrade().is_none(), "the context is still there");
         assert!(state.upgrade().is_none(), "the state is still there");
+    }
+
+    fn gw_event(name: &str, payload_json: &str) -> GatewayEvent {
+        GatewayEvent {
+            name: name.to_owned(),
+            domain_id: 0,
+            payload_json: payload_json.to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        }
+    }
+
+    #[test]
+    fn gateway_index_exact_dispatch_order_and_case_insensitive_matching() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+
+        // Load out of alphabetical order with mixed-case event names.
+        for (id, ev_name, tag) in [
+            ("z-plugin", "message_create", "z"),
+            ("a-plugin", "MESSAGE_CREATE", "a"),
+            ("m-plugin", "Message_Create", "m"),
+        ] {
+            let m = make_manifest(id, perms);
+            let broker = PermissionBroker::from_manifest(&m);
+            let src = format!(
+                r#"
+                export default {{
+                    start(ctx) {{
+                        ctx.gateway.on("{ev_name}", (raw) => {{
+                            const ev = JSON.parse(raw);
+                            const p = JSON.parse(ev.payload_json);
+                            p.order.push("{tag}");
+                            return {{ MutateJson: JSON.stringify(p) }};
+                        }});
+                    }}
+                }};
+                "#
+            );
+            host.load_plugin(m, broker, &src, "index.js").expect("load");
+        }
+
+        // Plugin without GATEWAY_LISTEN must never be indexed or invoked.
+        let no_listen_manifest = make_manifest("b-no-listen", PluginPermission::GATEWAY_MUTATE);
+        let no_listen_broker = PermissionBroker::from_manifest(&no_listen_manifest);
+        host.load_plugin(
+            no_listen_manifest,
+            no_listen_broker,
+            r#"
+            export default {
+                onGatewayEvent() { return "Drop"; }
+            };
+            "#,
+            "index.js",
+        )
+        .expect("load no-listen");
+
+        // Uppercase event name.
+        let out = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"order":[]}"#))
+            .expect("dispatch upper");
+        assert_eq!(
+            out,
+            GatewayInterceptOutcome::MutateJson(r#"{"order":["a","m","z"]}"#.to_owned())
+        );
+
+        // Lowercase event name must match the same uppercase-indexed listeners.
+        let out_lower = host
+            .dispatch_gateway_event(&gw_event("message_create", r#"{"order":[]}"#))
+            .expect("dispatch lower");
+        assert_eq!(
+            out_lower,
+            GatewayInterceptOutcome::MutateJson(r#"{"order":["a","m","z"]}"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn gateway_index_wildcard_listeners_and_registration_order() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+        let m = make_manifest("wild-plugin", perms);
+        let broker = PermissionBroker::from_manifest(&m);
+
+        // Register wildcard, then exact, then wildcard — must run in registration order 1 -> 2 -> 3.
+        let src = r#"
+            export default {
+                start(ctx) {
+                    const push = (label) => (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.seq.push(label);
+                        return { MutateJson: JSON.stringify(p) };
+                    };
+                    ctx.gateway.on("*", push("w1"));
+                    ctx.gateway.on("MESSAGE_CREATE", push("e2"));
+                    ctx.gateway.on("*", push("w3"));
+                }
+            };
+        "#;
+        host.load_plugin(m, broker, src, "index.js").expect("load");
+
+        let out_msg = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"seq":[]}"#))
+            .expect("dispatch msg");
+        assert_eq!(
+            out_msg,
+            GatewayInterceptOutcome::MutateJson(r#"{"seq":["w1","e2","w3"]}"#.to_owned())
+        );
+
+        let out_other = host
+            .dispatch_gateway_event(&gw_event("GUILD_CREATE", r#"{"seq":[]}"#))
+            .expect("dispatch guild");
+        assert_eq!(
+            out_other,
+            GatewayInterceptOutcome::MutateJson(r#"{"seq":["w1","w3"]}"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn gateway_index_fallback_hooks_and_listener_precedence() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+
+        // 1. Empty subscribed_events -> wildcard hook.
+        let mut m_empty = make_manifest("a-empty-hook", perms);
+        m_empty.subscribed_events = Vec::new();
+        let b_empty = PermissionBroker::from_manifest(&m_empty);
+        host.load_plugin(
+            m_empty,
+            b_empty,
+            r#"
+            export default {
+                onGatewayEvent(ev) {
+                    const p = JSON.parse(ev.payload_json);
+                    p.hits.push("empty-hook");
+                    return { MutateJson: JSON.stringify(p) };
+                }
+            };
+            "#,
+            "index.js",
+        )
+        .expect("load empty-hook");
+
+        // 2. Specific subscribed_events (lowercase) + dynamic listener precedence over hook.
+        let mut m_prec = make_manifest("b-prec", perms);
+        m_prec.subscribed_events = vec!["message_create".to_owned()];
+        let b_prec = PermissionBroker::from_manifest(&m_prec);
+        host.load_plugin(
+            m_prec,
+            b_prec,
+            r#"
+            export default {
+                start(ctx) {
+                    globalThis.__ctx = ctx;
+                    globalThis.__lid = ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.hits.push("listener");
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                },
+                onGatewayEvent(ev) {
+                    const p = JSON.parse(ev.payload_json);
+                    p.hits.push("fallback-hook");
+                    return { MutateJson: JSON.stringify(p) };
+                }
+            };
+            "#,
+            "index.js",
+        )
+        .expect("load prec");
+
+        // Listener takes precedence over onGatewayEvent.
+        let out = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"hits":[]}"#))
+            .expect("dispatch with listener");
+        assert_eq!(
+            out,
+            GatewayInterceptOutcome::MutateJson(r#"{"hits":["empty-hook","listener"]}"#.to_owned())
+        );
+
+        // Unrelated event only hits the wildcard empty-subscribed_events hook.
+        let out_other = host
+            .dispatch_gateway_event(&gw_event("TYPING_START", r#"{"hits":[]}"#))
+            .expect("dispatch other");
+        assert_eq!(
+            out_other,
+            GatewayInterceptOutcome::MutateJson(r#"{"hits":["empty-hook"]}"#.to_owned())
+        );
+
+        // Removing the listener via ctx.gateway.off restores onGatewayEvent fallback.
+        host.eval_plugin_script("b-prec", "__ctx.gateway.off(__lid)")
+            .expect("off listener");
+        let out_after_off = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"hits":[]}"#))
+            .expect("dispatch after off");
+        assert_eq!(
+            out_after_off,
+            GatewayInterceptOutcome::MutateJson(
+                r#"{"hits":["empty-hook","fallback-hook"]}"#.to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn gateway_index_dynamic_on_off_and_reentrant_mutation() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+        let m = make_manifest("reentrant-plugin", perms);
+        let broker = PermissionBroker::from_manifest(&m);
+
+        let src = r#"
+            export default {
+                start(ctx) {
+                    globalThis.__ctx = ctx;
+                    globalThis.__firstId = ctx.gateway.on("MESSAGE_CREATE", (raw) => {
+                        const ev = JSON.parse(raw);
+                        const p = JSON.parse(ev.payload_json);
+                        p.steps.push("first");
+                        // Re-entrantly remove self and register a new listener during dispatch.
+                        ctx.gateway.off(globalThis.__firstId);
+                        ctx.gateway.on("MESSAGE_CREATE", (raw2) => {
+                            const ev2 = JSON.parse(raw2);
+                            const p2 = JSON.parse(ev2.payload_json);
+                            p2.steps.push("second");
+                            return { MutateJson: JSON.stringify(p2) };
+                        });
+                        return { MutateJson: JSON.stringify(p) };
+                    });
+                }
+            };
+        "#;
+        host.load_plugin(m, broker, src, "index.js").expect("load");
+
+        // First dispatch fires "first" and swaps listeners without deadlocking.
+        let out1 = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"steps":[]}"#))
+            .expect("dispatch 1");
+        assert_eq!(
+            out1,
+            GatewayInterceptOutcome::MutateJson(r#"{"steps":["first"]}"#.to_owned())
+        );
+
+        // Second dispatch fires "second" only.
+        let out2 = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", r#"{"steps":[]}"#))
+            .expect("dispatch 2");
+        assert_eq!(
+            out2,
+            GatewayInterceptOutcome::MutateJson(r#"{"steps":["second"]}"#.to_owned())
+        );
+
+        // Dynamic registration on a brand new event after startup.
+        host.eval_plugin_script(
+            "reentrant-plugin",
+            r#"
+            globalThis.__dynId = __ctx.gateway.on("REACTION_ADD", (raw) => {
+                const ev = JSON.parse(raw);
+                const p = JSON.parse(ev.payload_json);
+                p.steps.push("dynamic");
+                return { MutateJson: JSON.stringify(p) };
+            });
+            "#,
+        )
+        .expect("dynamic on");
+
+        let out3 = host
+            .dispatch_gateway_event(&gw_event("REACTION_ADD", r#"{"steps":[]}"#))
+            .expect("dispatch dynamic");
+        assert_eq!(
+            out3,
+            GatewayInterceptOutcome::MutateJson(r#"{"steps":["dynamic"]}"#.to_owned())
+        );
+
+        // Dynamic removal cleans up the bucket.
+        host.eval_plugin_script("reentrant-plugin", "__ctx.gateway.off(__dynId)")
+            .expect("dynamic off");
+        dispatch_metrics::reset();
+        let out4 = host
+            .dispatch_gateway_event(&gw_event("REACTION_ADD", r#"{"steps":[]}"#))
+            .expect("dispatch after dynamic off");
+        assert_eq!(out4, GatewayInterceptOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn gateway_index_failed_staging_cleanup_reload_and_unload() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+
+        // 1. Failed load must not leak into gateway_index.
+        let m_fail = make_manifest("fail-plugin", perms);
+        let b_fail = PermissionBroker::from_manifest(&m_fail);
+        let err = host.load_plugin(
+            m_fail,
+            b_fail,
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("MESSAGE_CREATE", () => "Drop");
+                    throw new Error("boom during staging");
+                }
+            };
+            "#,
+            "index.js",
+        );
+        assert!(err.is_err());
+        dispatch_metrics::reset();
+        let out = host
+            .dispatch_gateway_event(&gw_event("MESSAGE_CREATE", "{}"))
+            .expect("dispatch after failed load");
+        assert_eq!(out, GatewayInterceptOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+
+        // 2. Load valid plugin v1 listening on MESSAGE_CREATE.
+        let m = make_manifest("lifecycle-plugin", perms);
+        let b = PermissionBroker::from_manifest(&m);
+        host.load_plugin(
+            m,
+            b,
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("MESSAGE_CREATE", () => ({ MutateJson: '{"v":1}' }));
+                }
+            };
+            "#,
+            "index.js",
+        )
+        .expect("load v1");
+
+        // 3. Failed reload must keep v1 intact and not leak failed staging listeners.
+        let reload_err = host.reload_plugin(
+            "lifecycle-plugin",
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("TYPING_START", () => "Drop");
+                    throw new Error("reload failed");
+                }
+            };
+            "#,
+            "index.js",
+        );
+        assert!(reload_err.is_err());
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("MESSAGE_CREATE", "{}"))
+                .expect("v1 still active"),
+            GatewayInterceptOutcome::MutateJson(r#"{"v":1}"#.to_owned())
+        );
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("TYPING_START", "{}"))
+                .expect("failed staging not indexed"),
+            GatewayInterceptOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+
+        // 4. Successful reload replaces MESSAGE_CREATE with GUILD_CREATE.
+        host.reload_plugin(
+            "lifecycle-plugin",
+            r#"
+            export default {
+                start(ctx) {
+                    ctx.gateway.on("GUILD_CREATE", () => ({ MutateJson: '{"v":2}' }));
+                }
+            };
+            "#,
+            "index.js",
+        )
+        .expect("reload v2");
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("MESSAGE_CREATE", "{}"))
+                .expect("old event removed"),
+            GatewayInterceptOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("GUILD_CREATE", "{}"))
+                .expect("new event active"),
+            GatewayInterceptOutcome::MutateJson(r#"{"v":2}"#.to_owned())
+        );
+
+        // 5. Unload removes from index and releases Context / PluginHostState (no Arc cycle).
+        let (weak_ctx, weak_state) = {
+            let plugins = host.plugins.lock();
+            let p = plugins.get("lifecycle-plugin").expect("loaded");
+            (Arc::downgrade(&p.context), Arc::downgrade(&p.host_state))
+        };
+        host.unload_plugin("lifecycle-plugin").expect("unload");
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("GUILD_CREATE", "{}"))
+                .expect("dispatch after unload"),
+            GatewayInterceptOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+        assert!(weak_ctx.upgrade().is_none(), "context leaked after unload");
+        assert!(weak_state.upgrade().is_none(), "host_state leaked after unload");
+    }
+
+    #[test]
+    fn gateway_index_unmatched_scales_with_many_plugins_without_locking_plugins_or_listeners() {
+        let host = make_host();
+        let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE;
+
+        for i in 0..25 {
+            let id = format!("many-plugin-{i:02}");
+            let m = make_manifest(&id, perms);
+            let b = PermissionBroker::from_manifest(&m);
+            let src = format!(
+                r#"
+                export default {{
+                    start(ctx) {{
+                        ctx.gateway.on("CUSTOM_EVENT_{i}", () => null);
+                    }}
+                }};
+                "#
+            );
+            host.load_plugin(m, b, &src, "index.js").expect("load");
+        }
+        // Unload 5 plugins to verify unloaded plugins are never touched.
+        for i in 0..5 {
+            host.unload_plugin(&format!("many-plugin-{i:02}"))
+                .expect("unload");
+        }
+
+        // Hold `host.plugins` AND every loaded plugin's `gateway_listeners` mutex on this thread
+        // while dispatching an unmatched event. Because parking_lot::Mutex is non-reentrant, this
+        // proves unmatched dispatch acquires zero locks on `JsHost::plugins` or `gateway_listeners`.
+        let plugins_guard = host.plugins.lock();
+        let listener_guards: Vec<_> = plugins_guard
+            .values()
+            .map(|p| p.host_state.gateway_listeners.lock())
+            .collect();
+        assert_eq!(listener_guards.len(), 20);
+
+        dispatch_metrics::reset();
+        let outcome = host
+            .dispatch_gateway_event(&gw_event("PRESENCE_UPDATE", r#"{"status":"online"}"#))
+            .expect("unmatched dispatch");
+        assert_eq!(outcome, GatewayInterceptOutcome::Pass);
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+
+        drop(listener_guards);
+        drop(plugins_guard);
+
+        // Matched event for an active plugin still works, while unloaded plugin's event is ignored.
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("CUSTOM_EVENT_0", "{}"))
+                .expect("unloaded event"),
+            GatewayInterceptOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (0, 0));
+
+        dispatch_metrics::reset();
+        assert_eq!(
+            host.dispatch_gateway_event(&gw_event("CUSTOM_EVENT_10", "{}"))
+                .expect("active event"),
+            GatewayInterceptOutcome::Pass
+        );
+        assert_eq!(dispatch_metrics::snapshot(), (1, 1));
     }
 }
