@@ -170,6 +170,25 @@ pub fn fill_wide_profile_buffer(
     }
 }
 
+unsafe fn fill_wide_profile_buffer_unaligned(
+    path: &Path,
+    out_buf: *mut u16,
+    in_out_size: &mut u32,
+) -> Result<(), u32> {
+    let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    let needed = wide.len() as u32;
+    let cap = *in_out_size;
+    if !out_buf.is_null() && cap >= needed {
+        unsafe { crate::win32_ffi::write_wide_slice_unaligned(out_buf, &wide) };
+        *in_out_size = needed;
+        Ok(())
+    } else {
+        *in_out_size = needed;
+        Err(ERROR_INSUFFICIENT_BUFFER.0)
+    }
+}
+
 unsafe extern "system" fn hook_cred_read_w(
     target_name: PCWSTR,
     _cred_type: u32,
@@ -433,7 +452,7 @@ unsafe extern "system" fn hook_sh_get_known_folder_path(
         {
             let root = KNOWN_FOLDERS_ROOT.lock().clone();
             if let (Some(root_dir), false, false) = (root, rfid.is_null(), out_path.is_null()) {
-                let guid = unsafe { *rfid };
+                let guid = unsafe { crate::win32_ffi::read_guid_unaligned(rfid) };
                 if is_readonly_system_known_folder(&guid) {
                     record_event(
                         "SHGetKnownFolderPath",
@@ -445,6 +464,7 @@ unsafe extern "system" fn hook_sh_get_known_folder_path(
                         let f: ShGetKnownFolderPathFn = unsafe { std::mem::transmute(orig) };
                         return unsafe { f(rfid, flags, token, out_path) };
                     }
+                    return HRESULT(-2147467259);
                 }
                 let redirected = resolve_sandbox_known_folder(&root_dir, &guid);
                 let _ = std::fs::create_dir_all(&redirected);
@@ -458,8 +478,8 @@ unsafe extern "system" fn hook_sh_get_known_folder_path(
                 let buf = unsafe { CoTaskMemAlloc(byte_len) as *mut u16 };
                 if !buf.is_null() {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
-                        *out_path = PWSTR(buf);
+                        crate::win32_ffi::write_wide_slice_unaligned(buf, &wide);
+                        crate::win32_ffi::write_unaligned(out_path, PWSTR(buf));
                     }
                     record_event(
                         "SHGetKnownFolderPath",
@@ -499,15 +519,10 @@ unsafe extern "system" fn hook_get_user_profile_directory_w(
             let target_dir = sandbox_profile_dir(&root);
             let _ = std::fs::create_dir_all(&target_dir);
 
-            let mut cur_size = unsafe { *size };
-            let buf_opt = if profile_dir.is_null() || cur_size == 0 {
-                None
-            } else {
-                Some(unsafe { std::slice::from_raw_parts_mut(profile_dir.0, cur_size as usize) })
-            };
-            match fill_wide_profile_buffer(&target_dir, buf_opt, &mut cur_size) {
+            let mut cur_size = unsafe { crate::win32_ffi::read_unaligned(size) };
+            match unsafe { fill_wide_profile_buffer_unaligned(&target_dir, profile_dir.0, &mut cur_size) } {
                 Ok(()) => {
-                    unsafe { *size = cur_size };
+                    unsafe { crate::win32_ffi::write_unaligned(size, cur_size) };
                     record_event(
                         "GetUserProfileDirectoryW",
                         "redirected",
@@ -517,7 +532,7 @@ unsafe extern "system" fn hook_get_user_profile_directory_w(
                 }
                 Err(err_code) => {
                     unsafe {
-                        *size = cur_size;
+                        crate::win32_ffi::write_unaligned(size, cur_size);
                         SetLastError(windows::Win32::Foundation::WIN32_ERROR(err_code));
                     }
                     FALSE
@@ -694,16 +709,131 @@ impl Drop for SandboxShield {
 }
 
 unsafe fn read_wide_str(ptr: PCWSTR) -> String {
-    if ptr.is_null() {
-        return String::new();
+    unsafe { crate::win32_ffi::read_wide_string(ptr, 512) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::GetLastError;
+
+    static SANDBOX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn sh_get_known_folder_path_fails_closed_for_unaligned_system_guid_when_orig_is_zero() {
+        let _guard = SANDBOX_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prev_root = KNOWN_FOLDERS_ROOT.lock().replace(tmp.path().to_path_buf());
+        let prev_orig = ORIG_SH_GET_KNOWN_FOLDER_PATH.swap(0, Ordering::AcqRel);
+
+        let system32 = GUID::from_u128(0x1AC14E77_02E7_4E5D_B744_2EB1AE5198B7);
+        assert!(is_readonly_system_known_folder(&system32));
+
+        let guid_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&system32 as *const GUID).cast::<u8>(),
+                std::mem::size_of::<GUID>(),
+            )
+        };
+        let mut raw_guid = vec![0xCCu8; 1 + std::mem::size_of::<GUID>()];
+        raw_guid[1..].copy_from_slice(guid_bytes);
+        let unaligned_rfid = unsafe { raw_guid.as_ptr().add(1).cast::<GUID>() };
+        assert_eq!(unaligned_rfid as usize % std::mem::align_of::<GUID>(), 1);
+
+        let mut out_path = PWSTR::null();
+        let hr = unsafe {
+            hook_sh_get_known_folder_path(unaligned_rfid, 0, HANDLE::default(), &mut out_path)
+        };
+
+        ORIG_SH_GET_KNOWN_FOLDER_PATH.store(prev_orig, Ordering::Release);
+        *KNOWN_FOLDERS_ROOT.lock() = prev_root;
+
+        assert_eq!(hr, HRESULT(-2147467259));
+        assert!(out_path.is_null());
+        assert!(!resolve_sandbox_known_folder(tmp.path(), &system32).exists());
     }
-    let mut len = 0usize;
-    while len < 512 {
-        if unsafe { *ptr.0.add(len) } == 0 {
-            break;
+
+    #[test]
+    fn get_user_profile_directory_w_handles_odd_byte_unaligned_pwstr_and_size() {
+        let _guard = SANDBOX_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let prev_root = KNOWN_FOLDERS_ROOT.lock().replace(tmp.path().to_path_buf());
+
+        let expected_path = sandbox_profile_dir(tmp.path());
+        let expected_str = expected_path.to_string_lossy().into_owned();
+        let expected_units = expected_str.encode_utf16().count() as u32 + 1;
+
+        // Place `size` at an odd-byte offset to verify unaligned u32 reads/writes.
+        #[repr(align(16))]
+        struct Aligned16([u8; 16]);
+        let mut size_buf = Aligned16([0xAAu8; 16]);
+        let unaligned_size = unsafe { size_buf.0.as_mut_ptr().add(1).cast::<u32>() };
+        assert_eq!(unaligned_size as usize % std::mem::align_of::<u32>(), 1);
+        unsafe { crate::win32_ffi::write_unaligned(unaligned_size, 0u32) };
+
+        // 1. Null buffer -> FALSE + ERROR_INSUFFICIENT_BUFFER + required size written.
+        let ok_null = unsafe {
+            hook_get_user_profile_directory_w(HANDLE::default(), PWSTR::null(), unaligned_size)
+        };
+        assert_eq!(ok_null, FALSE);
+        assert_eq!(unsafe { GetLastError() }, ERROR_INSUFFICIENT_BUFFER);
+        let needed = unsafe { crate::win32_ffi::read_unaligned(unaligned_size) };
+        assert_eq!(needed, expected_units);
+
+        // 2. Odd-byte unaligned buffer that is too small -> FALSE + ERROR_INSUFFICIENT_BUFFER.
+        let mut small_raw = vec![0xBBu8; 1 + (needed as usize - 1) * 2 + 1];
+        let small_ptr = unsafe { small_raw.as_mut_ptr().add(1).cast::<u16>() };
+        assert_eq!(small_ptr as usize % std::mem::align_of::<u16>(), 1);
+        unsafe { crate::win32_ffi::write_unaligned(unaligned_size, needed - 1) };
+
+        let ok_small = unsafe {
+            hook_get_user_profile_directory_w(HANDLE::default(), PWSTR(small_ptr), unaligned_size)
+        };
+        assert_eq!(ok_small, FALSE);
+        assert_eq!(unsafe { GetLastError() }, ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(
+            unsafe { crate::win32_ffi::read_unaligned(unaligned_size) },
+            needed
+        );
+
+        // 3. Odd-byte unaligned buffer with exact capacity -> TRUE + NUL-terminated path.
+        let mut exact_raw = vec![0xDDu8; 1 + (needed as usize) * 2 + 1];
+        let exact_ptr = unsafe { exact_raw.as_mut_ptr().add(1).cast::<u16>() };
+        assert_eq!(exact_ptr as usize % std::mem::align_of::<u16>(), 1);
+        unsafe { crate::win32_ffi::write_unaligned(unaligned_size, needed) };
+
+        let ok_exact = unsafe {
+            hook_get_user_profile_directory_w(HANDLE::default(), PWSTR(exact_ptr), unaligned_size)
+        };
+
+        *KNOWN_FOLDERS_ROOT.lock() = prev_root;
+
+        assert_eq!(ok_exact, TRUE);
+        assert_eq!(
+            unsafe { crate::win32_ffi::read_unaligned(unaligned_size) },
+            needed
+        );
+        assert_eq!(exact_raw[0], 0xDD);
+        assert_eq!(*exact_raw.last().unwrap(), 0xDD);
+        assert_eq!(unsafe { read_wide_str(PCWSTR(exact_ptr)) }, expected_str);
+        assert_eq!(
+            unsafe { crate::win32_ffi::read_u16_unaligned(exact_ptr.add(needed as usize - 1)) },
+            0
+        );
+    }
+
+    #[test]
+    fn read_wide_str_handles_odd_byte_unaligned_pointer() {
+        let mut raw = vec![0x42u8];
+        for u in "Software\\Discord\0".encode_utf16() {
+            raw.extend_from_slice(&u.to_ne_bytes());
         }
-        len += 1;
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1).cast::<u16>() };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        assert_eq!(
+            unsafe { read_wide_str(PCWSTR(unaligned_ptr)) },
+            "Software\\Discord"
+        );
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
-    String::from_utf16_lossy(slice)
 }

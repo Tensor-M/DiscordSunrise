@@ -34,6 +34,7 @@ pub mod telemetry_guard;
 mod timeline;
 pub mod veh;
 mod voice_volume;
+mod win32_ffi;
 mod zoom;
 
 pub use actions::{

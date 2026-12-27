@@ -278,7 +278,7 @@ pub unsafe extern "C" fn suppress_live_minidump_stub(
             record_telemetry_block("live_minidump_writer", "suppressed");
             if !out_sret.is_null() {
                 unsafe {
-                    *(out_sret as *mut u64) = u64::MAX;
+                    crate::win32_ffi::write_u64_unaligned(out_sret, u64::MAX);
                 }
             }
             out_sret
@@ -286,7 +286,7 @@ pub unsafe extern "C" fn suppress_live_minidump_stub(
         fallback => {
             if !out_sret.is_null() {
                 unsafe {
-                    *(out_sret as *mut u64) = u64::MAX;
+                    crate::win32_ffi::write_u64_unaligned(out_sret, u64::MAX);
                 }
             }
             out_sret
@@ -392,16 +392,45 @@ impl Drop for TelemetryGuard {
 }
 
 unsafe fn read_wide(ptr: PCWSTR) -> String {
-    if ptr.is_null() {
-        return String::new();
+    unsafe { crate::win32_ffi::read_wide_string(ptr, 512) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppress_live_minidump_stub_writes_unaligned_out_sret() {
+        #[repr(align(16))]
+        struct Aligned16([u8; 16]);
+
+        let mut raw = Aligned16([0x11u8; 16]);
+        let unaligned_sret = unsafe { raw.0.as_mut_ptr().add(1) };
+        assert_eq!(unaligned_sret as usize % std::mem::align_of::<u64>(), 1);
+
+        let ret = unsafe { suppress_live_minidump_stub(unaligned_sret, std::ptr::null(), 0) };
+        assert_eq!(ret, unaligned_sret);
+        assert_eq!(raw.0[0], 0x11);
+        assert_eq!(&raw.0[1..9], &u64::MAX.to_ne_bytes());
+        assert_eq!(raw.0[9], 0x11);
+
+        // Null pointer is a safe no-op.
+        let ret_null = unsafe { suppress_live_minidump_stub(std::ptr::null_mut(), std::ptr::null(), 0) };
+        assert!(ret_null.is_null());
     }
-    let mut len = 0usize;
-    while len < 512 {
-        if unsafe { *ptr.0.add(len) } == 0 {
-            break;
+
+    #[test]
+    fn read_wide_handles_odd_byte_unaligned_pointer() {
+        let mut raw = vec![0x66u8];
+        for u in "discord_wer.dll\0".encode_utf16() {
+            raw.extend_from_slice(&u.to_ne_bytes());
         }
-        len += 1;
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1).cast::<u16>() };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        assert_eq!(
+            unsafe { read_wide(PCWSTR(unaligned_ptr)) },
+            "discord_wer.dll"
+        );
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
-    String::from_utf16_lossy(slice)
 }

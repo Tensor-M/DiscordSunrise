@@ -76,6 +76,8 @@ const CRASH_REPORTER_ENV_PREFIXES: &[&str] = &[
 ];
 
 const MAX_ENV_ENTRY_LEN: usize = 32_767;
+const MAX_ENV_BLOCK_UNITS: usize = 65_536;
+const MAX_ENV_ENTRIES: usize = 512;
 const RESTART_EXE_VAR: &str = "GPUI_RESTART_EXECUTABLE";
 const RESTART_ARGS_VAR: &str = "GPUI_RESTART_ARGUMENTS";
 const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
@@ -96,43 +98,63 @@ pub unsafe fn parse_windows_env_block(env: *const c_void, is_unicode: bool) -> V
         return entries;
     }
     if is_unicode {
-        let mut cursor = env as *const u16;
+        let base = env as *const u16;
         let mut total = 0usize;
-        while total < 65_536 && entries.len() < 512 {
-            let first = unsafe { *cursor };
-            if first == 0 {
-                break;
-            }
-            let mut len = 0usize;
-            while len < MAX_ENV_ENTRY_LEN && total + len < 65_536 {
-                if unsafe { *cursor.add(len) } == 0 {
+        while total < MAX_ENV_BLOCK_UNITS && entries.len() < MAX_ENV_ENTRIES {
+            let mut units = Vec::new();
+            let mut found_nul = false;
+            while units.len() < MAX_ENV_ENTRY_LEN && total + units.len() < MAX_ENV_BLOCK_UNITS {
+                let unit =
+                    unsafe { crate::win32_ffi::read_u16_unaligned(base.add(total + units.len())) };
+                if unit == 0 {
+                    found_nul = true;
                     break;
                 }
-                len += 1;
+                units.push(unit);
             }
-            let slice = unsafe { std::slice::from_raw_parts(cursor, len) };
-            entries.push(String::from_utf16_lossy(slice));
-            cursor = unsafe { cursor.add(len + 1) };
+            if !found_nul && total + units.len() < MAX_ENV_BLOCK_UNITS {
+                let next =
+                    unsafe { crate::win32_ffi::read_u16_unaligned(base.add(total + units.len())) };
+                if next == 0 {
+                    found_nul = true;
+                }
+            }
+            if units.is_empty() {
+                break;
+            }
+            let len = units.len();
+            entries.push(String::from_utf16_lossy(&units));
+            if !found_nul {
+                break;
+            }
             total += len + 1;
         }
     } else {
-        let mut cursor = env as *const u8;
+        let base = env as *const u8;
         let mut total = 0usize;
-        while total < 65_536 && entries.len() < 512 {
-            let first = unsafe { *cursor };
-            if first == 0 {
-                break;
-            }
+        while total < MAX_ENV_BLOCK_UNITS && entries.len() < MAX_ENV_ENTRIES {
             let mut len = 0usize;
-            while len < MAX_ENV_ENTRY_LEN && total + len < 65_536 {
-                if unsafe { *cursor.add(len) } == 0 {
+            let mut found_nul = false;
+            while len < MAX_ENV_ENTRY_LEN && total + len < MAX_ENV_BLOCK_UNITS {
+                if unsafe { *base.add(total + len) } == 0 {
+                    found_nul = true;
                     break;
                 }
                 len += 1;
             }
-            let slice = unsafe { std::slice::from_raw_parts(cursor, len) };
+            if !found_nul && total + len < MAX_ENV_BLOCK_UNITS {
+                if unsafe { *base.add(total + len) } == 0 {
+                    found_nul = true;
+                }
+            }
+            if len == 0 {
+                break;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(base.add(total), len) };
             entries.push(String::from_utf8_lossy(slice).into_owned());
-            cursor = unsafe { cursor.add(len + 1) };
+            if !found_nul {
+                break;
+            }
             total += len + 1;
         }
     }
@@ -640,16 +662,128 @@ impl ActionListRegistrar {
 }
 
 unsafe fn read_wide_opt(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    while len < 2048 {
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
+    unsafe { crate::win32_ffi::read_wide_opt(ptr, 2048) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_unicode_env_unaligned(entries: &[&str]) -> Vec<u8> {
+        let mut bytes = vec![0xA5u8]; // odd-byte prefix
+        for entry in entries {
+            for unit in entry.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_ne_bytes());
+            }
+            bytes.extend_from_slice(&0u16.to_ne_bytes());
         }
-        len += 1;
+        bytes.extend_from_slice(&0u16.to_ne_bytes());
+        bytes
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Some(String::from_utf16_lossy(slice))
+
+    #[test]
+    fn parse_windows_env_block_decodes_odd_byte_unaligned_unicode() {
+        let raw = encode_unicode_env_unaligned(&["FOO=bar", "CRASH_REPORTER=1", "PATH=C:\\Windows"]);
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1) };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        let parsed = unsafe { parse_windows_env_block(unaligned_ptr.cast(), true) };
+        assert_eq!(
+            parsed,
+            vec!["FOO=bar", "CRASH_REPORTER=1", "PATH=C:\\Windows"]
+        );
+    }
+
+    #[test]
+    fn parse_windows_env_block_stops_at_max_entry_len_when_unterminated() {
+        // Unicode: MAX_ENV_ENTRY_LEN + 10 non-NUL units at odd-byte offset.
+        let mut raw = vec![0x5Au8];
+        for _ in 0..(MAX_ENV_ENTRY_LEN + 10) {
+            raw.extend_from_slice(&(b'A' as u16).to_ne_bytes());
+        }
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1) };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        let parsed_wide = unsafe { parse_windows_env_block(unaligned_ptr.cast(), true) };
+        assert_eq!(parsed_wide.len(), 1);
+        assert_eq!(parsed_wide[0].len(), MAX_ENV_ENTRY_LEN);
+
+        // ANSI: MAX_ENV_ENTRY_LEN + 10 non-NUL bytes.
+        let ansi = vec![b'B'; MAX_ENV_ENTRY_LEN + 10];
+        let parsed_ansi = unsafe { parse_windows_env_block(ansi.as_ptr().cast(), false) };
+        assert_eq!(parsed_ansi.len(), 1);
+        assert_eq!(parsed_ansi[0].len(), MAX_ENV_ENTRY_LEN);
+    }
+
+    #[test]
+    fn parse_windows_env_block_handles_exact_max_entry_len_with_nul() {
+        let exact_entry = "X".repeat(MAX_ENV_ENTRY_LEN);
+        let raw = encode_unicode_env_unaligned(&[&exact_entry, "NEXT=ok"]);
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1) };
+        let parsed = unsafe { parse_windows_env_block(unaligned_ptr.cast(), true) };
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].len(), MAX_ENV_ENTRY_LEN);
+        assert_eq!(parsed[1], "NEXT=ok");
+    }
+
+    #[test]
+    fn parse_windows_env_block_never_reads_past_65536_unit_cap_on_unterminated_blocks() {
+        // Build an exact 65,536-unit block:
+        // Entry 1: 30,000 'A's + NUL (30,001)
+        // Entry 2: 30,000 'B's + NUL (30,001 -> total 60,002)
+        // Entry 3: 5,534 'C's with NO NUL (total 65,536)
+        let mut wide = Vec::with_capacity(MAX_ENV_BLOCK_UNITS);
+        wide.extend(std::iter::repeat_n(b'A' as u16, 30_000));
+        wide.push(0);
+        wide.extend(std::iter::repeat_n(b'B' as u16, 30_000));
+        wide.push(0);
+        wide.extend(std::iter::repeat_n(b'C' as u16, 5_534));
+        assert_eq!(wide.len(), MAX_ENV_BLOCK_UNITS);
+
+        // Copy to odd-byte unaligned buffer with exact size (1 prefix + 65,536 * 2 bytes).
+        let mut wide_bytes = Vec::with_capacity(1 + MAX_ENV_BLOCK_UNITS * 2);
+        wide_bytes.push(0xEE);
+        for u in &wide {
+            wide_bytes.extend_from_slice(&u.to_ne_bytes());
+        }
+        let unaligned_ptr = unsafe { wide_bytes.as_ptr().add(1) };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        let parsed_wide = unsafe { parse_windows_env_block(unaligned_ptr.cast(), true) };
+        assert_eq!(parsed_wide.len(), 3);
+        assert_eq!(parsed_wide[0].len(), 30_000);
+        assert_eq!(parsed_wide[1].len(), 30_000);
+        assert_eq!(parsed_wide[2].len(), 5_534);
+
+        // Exact 65,536-byte unterminated ANSI block.
+        let mut ansi = Vec::with_capacity(MAX_ENV_BLOCK_UNITS);
+        ansi.extend(std::iter::repeat_n(b'A', 30_000));
+        ansi.push(0);
+        ansi.extend(std::iter::repeat_n(b'B', 30_000));
+        ansi.push(0);
+        ansi.extend(std::iter::repeat_n(b'C', 5_534));
+        assert_eq!(ansi.len(), MAX_ENV_BLOCK_UNITS);
+
+        let parsed_ansi = unsafe { parse_windows_env_block(ansi.as_ptr().cast(), false) };
+        assert_eq!(parsed_ansi.len(), 3);
+        assert_eq!(parsed_ansi[0].len(), 30_000);
+        assert_eq!(parsed_ansi[1].len(), 30_000);
+        assert_eq!(parsed_ansi[2].len(), 5_534);
+    }
+
+    #[test]
+    fn read_wide_opt_reads_odd_byte_unaligned_pointer() {
+        let mut raw = vec![0x99u8];
+        for u in "Discord.exe\0".encode_utf16() {
+            raw.extend_from_slice(&u.to_ne_bytes());
+        }
+        let unaligned_ptr = unsafe { raw.as_ptr().add(1) as *const u16 };
+        assert_eq!(unaligned_ptr as usize % std::mem::align_of::<u16>(), 1);
+
+        assert_eq!(
+            unsafe { read_wide_opt(unaligned_ptr) }.as_deref(),
+            Some("Discord.exe")
+        );
+        assert_eq!(unsafe { read_wide_opt(std::ptr::null()) }, None);
+    }
 }
