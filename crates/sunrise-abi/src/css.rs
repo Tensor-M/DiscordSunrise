@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::ui::{ColorValue, Edges, FlexDir};
@@ -237,26 +237,51 @@ pub struct CompiledRule {
     pub effect: EffectPatch,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Eq, Serialize, Deserialize)]
 pub struct SymbolInterner {
     pub symbols: Vec<String>,
+    #[serde(skip)]
+    index: HashMap<String, SymbolId>,
+}
+
+impl PartialEq for SymbolInterner {
+    fn eq(&self, other: &Self) -> bool {
+        self.symbols == other.symbols
+    }
 }
 
 impl SymbolInterner {
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.symbols.len());
+        for (id, sym) in self.symbols.iter().enumerate() {
+            self.index.entry(sym.clone()).or_insert(id as SymbolId);
+        }
+    }
+
     pub fn intern(&mut self, value: &str) -> SymbolId {
-        if let Some(pos) = self.symbols.iter().position(|s| s == value) {
-            return pos as SymbolId;
+        if self.index.len() != self.symbols.len() {
+            self.rebuild_index();
+        }
+        if let Some(&id) = self.index.get(value) {
+            return id;
         }
         let id = self.symbols.len() as SymbolId;
-        self.symbols.push(value.to_owned());
+        let owned = value.to_owned();
+        self.index.insert(owned.clone(), id);
+        self.symbols.push(owned);
         id
     }
 
     pub fn lookup(&self, value: &str) -> Option<SymbolId> {
-        self.symbols
-            .iter()
-            .position(|s| s == value)
-            .map(|pos| pos as SymbolId)
+        if self.index.len() == self.symbols.len() {
+            self.index.get(value).copied()
+        } else {
+            self.symbols
+                .iter()
+                .position(|s| s == value)
+                .map(|pos| pos as SymbolId)
+        }
     }
 
     pub fn resolve(&self, id: SymbolId) -> Option<&str> {
@@ -317,4 +342,63 @@ pub struct A11yMeta {
     pub label: Option<String>,
     pub checked: Option<bool>,
     pub disabled: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SymbolInterner;
+
+    #[test]
+    fn symbol_interner_serde_roundtrip_equality_and_wire_format() {
+        let mut original = SymbolInterner::default();
+        let a = original.intern("header");
+        let b = original.intern("sidebar");
+        let a_again = original.intern("header");
+        assert_eq!(a, 0);
+        assert_eq!(b, 1);
+        assert_eq!(a_again, a);
+
+        let json = serde_json::to_string(&original).expect("serialize SymbolInterner");
+        assert_eq!(json, r#"{"symbols":["header","sidebar"]}"#);
+
+        let deserialized: SymbolInterner =
+            serde_json::from_str(&json).expect("deserialize SymbolInterner");
+        assert!(deserialized.index.is_empty());
+        assert_eq!(original, deserialized);
+
+        // Fallback lookup works before lazy index rebuild
+        assert_eq!(deserialized.lookup("header"), Some(0));
+        assert_eq!(deserialized.lookup("sidebar"), Some(1));
+        assert_eq!(deserialized.lookup("missing"), None);
+    }
+
+    #[test]
+    fn symbol_interner_lazy_rebuild_after_deserialization_preserves_ids() {
+        let mut original = SymbolInterner::default();
+        let id_foo = original.intern("foo");
+        let id_bar = original.intern("bar");
+        let id_baz = original.intern("baz");
+        assert_eq!((id_foo, id_bar, id_baz), (0, 1, 2));
+
+        let json = serde_json::to_string(&original).expect("serialize");
+        let mut restored: SymbolInterner = serde_json::from_str(&json).expect("deserialize");
+        assert!(restored.index.is_empty());
+
+        // Interning an existing symbol triggers lazy rebuild and returns identical ID
+        assert_eq!(restored.intern("bar"), id_bar);
+        assert_eq!(restored.index.len(), restored.symbols.len());
+        assert_eq!(restored.intern("foo"), id_foo);
+        assert_eq!(restored.intern("baz"), id_baz);
+
+        // Interning a new symbol assigns the next sequential ID
+        let id_qux = restored.intern("qux");
+        assert_eq!(id_qux, 3);
+        assert_eq!(restored.lookup("qux"), Some(3));
+        assert_eq!(restored.resolve(3), Some("qux"));
+
+        // Freshly built interner with the same sequence matches restored
+        let id_qux_orig = original.intern("qux");
+        assert_eq!(id_qux_orig, id_qux);
+        assert_eq!(original, restored);
+    }
 }
