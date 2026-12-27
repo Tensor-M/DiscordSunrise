@@ -5786,8 +5786,8 @@ fn command_registry_rejects_cross_plugin_overwrite_and_allows_self_update() {
             )
             .expect_err("cross-plugin command overwrite must fail");
         assert!(
-            matches!(err, RuntimeError::Command(_)),
-            "expected RuntimeError::Command for {variant:?}, got {err:?}"
+            matches!(err, RuntimeError::CommandTaken { .. }),
+            "expected RuntimeError::CommandTaken for {variant:?}, got {err:?}"
         );
         assert!(
             err.to_string().contains("victim-plugin"),
@@ -5826,9 +5826,15 @@ fn command_registry_rejects_cross_plugin_overwrite_and_allows_self_update() {
     assert_eq!(res.reply_text.as_deref(), Some("victim-v2"));
 }
 
+fn was_refused_ping(bridge: &TestBridge) -> bool {
+    let refused = "command '/ping' is already registered by plugin 'victim-plugin'";
+    let logs = bridge.logs.lock();
+    logs.iter().any(|(id, _, message)| id == "attacker-plugin" && message == refused)
+}
+
 #[test]
 fn runtime_rejects_cross_plugin_command_overwrite_on_load_and_preserves_victim() {
-    let (runtime, _bridge, _frames) = make_runtime();
+    let (runtime, bridge, _frames) = make_runtime();
     let perms = PluginPermission::COMMANDS;
 
     let victim_js = r#"
@@ -5872,19 +5878,14 @@ fn runtime_rejects_cross_plugin_command_overwrite_on_load_and_preserves_victim()
     runtime
         .load_js_plugin(manifest("victim-plugin", true, perms), victim_js, "victim.js")
         .expect("victim load");
-    let attacker_load = runtime.load_js_plugin(
-        manifest("attacker-plugin", false, perms),
-        attacker_js,
-        "attacker.js",
-    );
-    assert!(
-        attacker_load.is_err(),
-        "attacker plugin registering an existing command must fail to load"
-    );
+    runtime
+        .load_js_plugin(manifest("attacker-plugin", false, perms), attacker_js, "attacker.js")
+        .expect("attacker load");
+    assert!(was_refused_ping(&bridge));
 
-    // Attacker's staged decoy command must be rolled back, and victim's /ping must stay intact.
     let commands = runtime.list_commands();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(command_names(&runtime), ["attacker-only", "ping"]);
+    assert_eq!(bridge.commands.lock().len(), 2);
     let owner = commands
         .iter()
         .find(|c| c.name == "ping")
@@ -5900,7 +5901,7 @@ fn runtime_rejects_cross_plugin_command_overwrite_on_load_and_preserves_victim()
 
 #[test]
 fn runtime_rejects_post_load_cross_plugin_command_overwrite_and_preserves_on_unload() {
-    let (runtime, _bridge, _frames) = make_runtime();
+    let (runtime, bridge, _frames) = make_runtime();
     let perms = PluginPermission::COMMANDS | PluginPermission::UI_SLOTS;
 
     let victim_js = late_command_plugin(r#"add("ping", "victim-pong");"#);
@@ -5918,13 +5919,11 @@ fn runtime_rejects_post_load_cross_plugin_command_overwrite_and_preserves_on_unl
         .load_js_plugin(manifest("attacker-plugin", false, perms), &attacker_js, "attacker.js")
         .expect("attacker load");
 
-    let err = runtime
+    assert!(!was_refused_ping(&bridge));
+    runtime
         .dispatch_ui_event("attacker-plugin", 1, UiEvent::Click)
-        .expect_err("post-load cross-plugin command overwrite must fail");
-    assert!(
-        err.to_string().contains("victim-plugin"),
-        "expected ownership error, got: {err}"
-    );
+        .expect("click");
+    assert!(was_refused_ping(&bridge));
 
     assert_eq!(reply(&runtime, "/ping").as_deref(), Some("victim-pong in 7"));
     assert_eq!(reply(&runtime, "/safe").as_deref(), Some("attacker-safe in 7"));

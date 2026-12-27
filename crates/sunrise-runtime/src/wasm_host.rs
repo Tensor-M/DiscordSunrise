@@ -1119,9 +1119,7 @@ fn add_command(
             .ok_or_else(not_found)?
             .run_command(invocation)
     });
-    commands.register(def.clone(), handler)?;
-    bridge.register_command(def)?;
-    Ok(())
+    commands.register_on(bridge, def, handler)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use sunrise_abi::{
     CommandChoiceValue, CommandDef, CommandInvocation, CommandOption, CommandOptionType,
-    CommandResult, Snowflake,
+    CommandResult, HostBridge, Snowflake,
 };
 
 use crate::error::RuntimeError;
@@ -50,10 +50,8 @@ impl CommandRegistry {
         let mut commands = self.commands.write();
         if let Some(existing) = commands.get(&name) {
             if existing.def.plugin_id != normalized.plugin_id {
-                return Err(RuntimeError::Command(format!(
-                    "command '/{}' is already registered by plugin '{}'",
-                    name, existing.def.plugin_id
-                )));
+                let owner = existing.def.plugin_id.clone();
+                return Err(RuntimeError::CommandTaken { name, owner });
             }
         }
         commands.insert(
@@ -64,6 +62,24 @@ impl CommandRegistry {
             },
         );
         Ok(())
+    }
+
+    pub fn register_on(
+        &self,
+        bridge: &dyn HostBridge,
+        def: CommandDef,
+        handler: CommandHandler,
+    ) -> Result<(), RuntimeError> {
+        match self.register(def.clone(), handler) {
+            Err(err @ RuntimeError::CommandTaken { .. }) => {
+                bridge.log_plugin(&def.plugin_id, "warn", &err.to_string());
+                Ok(())
+            }
+            result => {
+                result?;
+                Ok(bridge.register_command(def)?)
+            }
+        }
     }
 
     pub fn unregister_plugin(&self, plugin_id: &str) {
