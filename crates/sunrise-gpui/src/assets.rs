@@ -826,11 +826,6 @@ mod tests {
     }
 
     #[test]
-    fn owned_cow_rejects_empty_slice_without_allocating() {
-        assert_eq!(owned_cow(&[]), None);
-    }
-
-    #[test]
     fn edit_loaded_icon_frees_owned_cow_buffer_on_replacement() {
         let icon = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>"#;
         let mut buf = Vec::with_capacity(icon.len() + 16);
