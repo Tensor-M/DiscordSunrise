@@ -1,11 +1,27 @@
 use crate::error::RuntimeError;
 use rquickjs::Ctx;
 use rquickjs::allocator::{Allocator, RustAllocator};
+use std::cell::Cell;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SMALL_SIZE: usize = 4096;
+
+thread_local! {
+    static UNLIMITED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn unlimited<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNLIMITED.set(self.0);
+        }
+    }
+    let _reset = Reset(UNLIMITED.replace(true));
+    run()
+}
 
 #[derive(Clone)]
 pub(super) struct PluginMemory {
@@ -52,7 +68,10 @@ impl PluginMemory {
 
     fn has_room(&self, before: usize, now: usize) -> bool {
         let others = self.used.load(Ordering::Relaxed) - before;
-        now < SMALL_SIZE || now <= before || others.saturating_add(now) <= self.limit
+        now < SMALL_SIZE
+            || now <= before
+            || others.saturating_add(now) <= self.limit
+            || UNLIMITED.get()
     }
 
     fn count(&self, before: usize, now: usize) {
