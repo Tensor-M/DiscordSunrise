@@ -807,7 +807,11 @@ pub fn can_open_custom_modal_without_gesture(plugin_id: &str, modal_id: &str) ->
 pub fn open_custom_modal(spec: ModalSpec) -> Result<(), BridgeError> {
     ensure_shell_callbacks();
     let (is_update, replaced) = update_state(|st| {
-        if st.active_plugin_modal_id.is_some() {
+        if st
+            .active_plugin_modal_id
+            .as_deref()
+            .is_some_and(|id| id != spec.plugin_id)
+        {
             return Err(BridgeError::PermissionDenied(
                 "cannot open modal while Sunrise settings dialog is open".to_owned(),
             ));

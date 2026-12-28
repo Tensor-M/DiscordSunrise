@@ -3190,18 +3190,18 @@ fn e2e_modal_ownership_blocks_cross_plugin_hijack_and_clears_on_disable() {
     );
     assert_eq!(active_custom_modal_id().as_deref(), Some("modal-b"));
 
-    // While Sunrise's plugin settings dialog is open, Plugin B cannot hijack it.
+    // While Plugin A's settings dialog is open, Plugin B cannot hijack it.
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
         plugins: vec![NativePluginRow {
-            id: "plugin-b".to_owned(),
-            name: "Plugin B".to_owned(),
+            id: "plugin-a".to_owned(),
+            name: "Plugin A".to_owned(),
             enabled: true,
             ..Default::default()
         }],
         ..Default::default()
     });
-    assert!(open_plugin_settings_modal("plugin-b"));
-    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-b"));
+    assert!(open_plugin_settings_modal("plugin-a"));
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-a"));
 
     click("plugin-b", 202);
     let b_settings_err = session.bridge().kv_get("plugin-b", "open_b").unwrap().unwrap();
@@ -3209,7 +3209,7 @@ fn e2e_modal_ownership_blocks_cross_plugin_hijack_and_clears_on_disable() {
         b_settings_err.contains("Sunrise settings dialog"),
         "expected Sunrise settings dialog denial, got: {b_settings_err}"
     );
-    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-b"));
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-a"));
     assert_eq!(active_custom_modal_id(), None);
 
     reset_settings_ui_state_for_tests();

@@ -5245,7 +5245,7 @@ fn sdk_custom_modal_renders_widgets_and_emits_on_close_when_cleared() {
 fn custom_modal_enforces_ownership_and_renders_plugin_attribution() {
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use parking_lot::Mutex;
-    use sunrise_abi::{BridgeError, ModalSize, ModalSpec, SlotCommitSink};
+    use sunrise_abi::{ModalSize, ModalSpec, SlotCommitSink};
     use sunrise_gpui::native_settings::{
         NativePluginRow, NativeSettingsAction, NativeSettingsPageSnapshot, active_custom_modal_id,
         active_plugin_settings_modal_id, deactivate_sunrise_settings_page,
@@ -5335,7 +5335,7 @@ fn custom_modal_enforces_ownership_and_renders_plugin_attribution() {
         "expected plugin_id fallback attribution, got {fallback_texts:?}"
     );
 
-    // While Sunrise's own plugin settings modal is open, no plugin can replace it.
+    // While Sunrise's own plugin settings modal is open, no other plugin can replace it.
     assert!(open_plugin_settings_modal("plugin-alpha"));
     assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-alpha"));
     let err = subsystem
@@ -5344,6 +5344,11 @@ fn custom_modal_enforces_ownership_and_renders_plugin_attribution() {
     assert!(matches!(err, sunrise_abi::BridgeError::PermissionDenied(_)));
     assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-alpha"));
     assert_eq!(active_custom_modal_id(), None);
+    subsystem
+        .open_modal(make_modal("plugin-alpha", "alpha-run", "Run", None))
+        .expect("plugin-alpha open_modal over its own settings dialog");
+    assert_eq!(active_custom_modal_id().as_deref(), Some("alpha-run"));
+    assert_eq!(active_plugin_settings_modal_id(), None);
 
     let cleanup = sim_host.gpui_div_into_any(&mut page_div);
     sim_host.release_any_element(cleanup);
