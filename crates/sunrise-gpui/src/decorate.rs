@@ -236,7 +236,7 @@ fn id_in(rest: &str) -> Option<Snowflake> {
 
 impl Decorations {
     pub fn is_active(&self) -> bool {
-        self.is_active.load(Ordering::Relaxed)
+        self.is_active.load(Ordering::Acquire)
     }
 
     pub(crate) fn filter(&self) -> &NameFilter {
@@ -430,7 +430,7 @@ impl Decorations {
         window: *mut c_void,
     ) -> SmallVec<[(HostId, Look); 2]> {
         let mut found = SmallVec::new();
-        if !self.is_active() {
+        if !self.is_active() || !self.filter.may_have(name.as_bytes()) {
             return found;
         }
         let Some(mut state) = self.state.try_lock() else {
@@ -463,6 +463,16 @@ impl Decorations {
             self.post_flush();
         }
         found
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plan_div_for_tests(
+        &self,
+        name: &str,
+        div_addr: usize,
+        window: *mut c_void,
+    ) -> usize {
+        self.plan_div(name, div_addr, window).len()
     }
 
     pub(crate) fn plan_dot(
@@ -831,5 +841,91 @@ mod tests {
         for not_an_id in ["", "-", "55-", "content-55", "+5", "99999999999999999999999"] {
             assert_eq!(id_in(not_an_id), None, "{not_an_id}");
         }
+    }
+
+    #[test]
+    fn non_matching_plan_div_skips_state_lock_and_leaves_has_changes_true() {
+        let decorations = Decorations::default();
+        decorations.add(DecoratorSpec {
+            plugin_id: "test".to_owned(),
+            handler_id: 1,
+            prefix: "message-username-".to_owned(),
+            place: DecorationPlace::End,
+        });
+
+        let non_matching = "unrelated-sidebar-item";
+        assert!(
+            !decorations.filter().may_have(non_matching.as_bytes()),
+            "test fixture must not collide with NameFilter slot"
+        );
+        assert!(decorations.has_changes.load(Ordering::Acquire));
+
+        let found = decorations.plan_div(non_matching, 0x1000, std::ptr::null_mut());
+        assert!(found.is_empty());
+        assert!(
+            decorations.has_changes.load(Ordering::Acquire),
+            "non-matching plan_div must return before locking state and calling apply_changes"
+        );
+
+        // Matching div passes NameFilter, applies pending changes, and registers the entry.
+        let matching = "message-username-123456789012345";
+        let _ = decorations.plan_div(matching, 0x2000, std::ptr::null_mut());
+        assert!(!decorations.has_changes.load(Ordering::Acquire));
+
+        // Once drawn, plan_div returns the decoration for matching names while still skipping misses.
+        decorations.set_drawn(
+            "test",
+            1,
+            vec![Decoration {
+                id: 123_456_789_012_345,
+                style: Some(sunrise_abi::StyleProps::default()),
+                ..Default::default()
+            }],
+        );
+        assert!(decorations.has_changes.load(Ordering::Acquire));
+        assert!(decorations.plan_div(non_matching, 0x1001, std::ptr::null_mut()).is_empty());
+        assert!(decorations.has_changes.load(Ordering::Acquire));
+
+        let found = decorations.plan_div(matching, 0x2001, std::ptr::null_mut());
+        assert_eq!(found.len(), 1);
+        assert!(!decorations.has_changes.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn short_prefix_decorator_falls_back_safely_in_plan_div() {
+        let decorations = Decorations::default();
+        decorations.add(DecoratorSpec {
+            plugin_id: "test".to_owned(),
+            handler_id: 2,
+            prefix: "dm-".to_owned(),
+            place: DecorationPlace::End,
+        });
+
+        assert!(decorations.filter().may_have(b"dm-123456789012345"));
+        assert!(decorations.filter().may_have(b"unrelated-sidebar-item"));
+
+        let _ = decorations.plan_div("dm-123456789012345", 0x3000, std::ptr::null_mut());
+        assert!(!decorations.has_changes.load(Ordering::Acquire));
+
+        decorations.set_drawn(
+            "test",
+            2,
+            vec![Decoration {
+                id: 123_456_789_012_345,
+                style: Some(sunrise_abi::StyleProps::default()),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            decorations
+                .plan_div("dm-123456789012345", 0x3001, std::ptr::null_mut())
+                .len(),
+            1
+        );
+        assert!(
+            decorations
+                .plan_div("unrelated-sidebar-item", 0x3002, std::ptr::null_mut())
+                .is_empty()
+        );
     }
 }
