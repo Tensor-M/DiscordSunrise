@@ -131,4 +131,86 @@ describe("emoji-cloner", () => {
     expect(whyNot({ ok: false, message: "Invalid Asset" })).toBe("Discord says: Invalid Asset");
     expect(whyNot({ ok: false })).toBe("Discord could not add it. Try again.");
   });
+
+  test("icons of servers that the search hides do not draw the dialog again", () => {
+    const servers = Array.from({ length: 100 }, (_, i) => ({
+      id: `130000000000000${String(i).padStart(4, "0")}`,
+      name: `Server ${String(i).padStart(3, "0")}`,
+      icon: null as string | null,
+    }));
+    host.expressions.state.servers = servers;
+
+    let openModalCalls = 0;
+    const origOpenModal = host.raw.gui.openModal;
+    host.raw.gui.openModal = (modalJson) => {
+      openModalCalls += 1;
+      origOpenModal(modalJson);
+    };
+    const shows = (picture: string) => nodes().some((it) => JSON.stringify(it.widget_type).includes(picture));
+
+    host.expressions.click(EMOJI);
+    type("search", "Server 099");
+    const callsAfterSearch = openModalCalls;
+
+    servers[0].icon = "sunrise/pictures/hidden-0.png";
+    servers[1].icon = "sunrise/pictures/hidden-1.png";
+    host.expressions.finishIcons(false);
+    expect(openModalCalls).toBe(callsAfterSearch);
+
+    servers[99].icon = "sunrise/pictures/visible-99.png";
+    host.expressions.finishIcons(false);
+    expect(openModalCalls).toBe(callsAfterSearch + 1);
+    expect(shows("visible-99.png")).toBe(true);
+
+    host.expressions.finishIcons();
+    expect(openModalCalls).toBe(callsAfterSearch + 1);
+
+    type("search", "");
+    expect(shows("hidden-0.png")).toBe(true);
+    expect(shows("hidden-1.png")).toBe(true);
+  });
+
+  test("the name field keeps every typed letter", () => {
+    host.expressions.click(EMOJI);
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "wave" });
+    click(`server-${CATS.id}`);
+    const typed = "party_cats";
+    for (let length = 0; length <= typed.length; length += 1) {
+      const name = typed.slice(0, length);
+      type("name", name);
+      expect(node("name").widget_type).toMatchObject({ Input: { value: name } });
+    }
+    click("add");
+    expect(host.expressions.state.adds).toMatchObject([{ serverId: CATS.id, expression: EMOJI, name: typed }]);
+  });
+
+  test("typing a 10-character search query filters accurately and preserves valid selection", () => {
+    const servers = Array.from({ length: 100 }, (_, i) => ({
+      id: `130000000000000${String(i).padStart(4, "0")}`,
+      name: i === 42 ? "Sunrise Guild" : `Server ${String(i).padStart(3, "0")}`,
+      icon: null as string | null,
+    }));
+    host.expressions.state.servers = servers;
+
+    let openModalCalls = 0;
+    const origOpenModal = host.raw.gui.openModal;
+    host.raw.gui.openModal = (modalJson) => {
+      openModalCalls += 1;
+      origOpenModal(modalJson);
+    };
+
+    host.expressions.click(EMOJI);
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "wave" });
+    click(`server-${servers[42].id}`);
+    expect(addButton().disabled).toBe(false);
+
+    const callsBeforeSearch = openModalCalls;
+    const query = "sunrise gu"; // 10 characters
+    for (let len = 1; len <= query.length; len += 1) {
+      type("search", query.slice(0, len));
+    }
+    expect(openModalCalls - callsBeforeSearch).toBe(query.length);
+    expect(texts()).toContain("Sunrise Guild");
+    expect(addButton().disabled).toBe(false);
+  });
 });

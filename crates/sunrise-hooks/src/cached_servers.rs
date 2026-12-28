@@ -3,18 +3,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use memchr::memmem;
 use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{LocatorTable, RVA_CACHED_CHANNEL, RVA_CACHED_SERVER, RVA_CACHED_STICKERS};
 
 use crate::chat_commands::{decode, rdata_lea, single};
-use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
+use crate::pe::{PeImage, RdataRelocIndex};
+use crate::solver::{SectionIndex, find_direct_callers_batch, lea_sites};
 
 const SERVER_FIELDS: &[u8] = b"struct GuildRecord with ";
 const CHANNEL_FIELDS: &[u8] = b"struct WireChannel with ";
 const STICKER_FIELDS: &[u8] = b"struct Sticker with ";
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[SERVER_FIELDS, CHANNEL_FIELDS, STICKER_FIELDS];
 const MAX_CALLS_TO_STICKER: usize = 5;
 const CLOSURE_CALL_OFF: u32 = 32;
 const MAX_ROW_LEN: usize = 32 * 1024 * 1024;
@@ -40,11 +41,11 @@ pub fn set_cached_row_callback(callback: impl Fn(CachedRow<'_>) + Send + Sync + 
 
 pub(crate) fn add_cached_server_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    if let Some((server, channel, rows)) = solve(pe, xref_index) {
-        if let Some(stickers) = solve_stickers(pe, xref_index, server, &rows) {
+    if let Some((server, channel, rows)) = solve(pe, index) {
+        if let Some(stickers) = solve_stickers(pe, index, server, &rows) {
             table.rvas.insert(RVA_CACHED_STICKERS.to_owned(), stickers.into());
         }
         table.rvas.insert(RVA_CACHED_SERVER.to_owned(), server.into());
@@ -52,18 +53,18 @@ pub(crate) fn add_cached_server_locators(
     }
 }
 
-fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32, FxHashSet<u32>)> {
-    let [server, channel] = functions_with_strs(pe, xref_index, [SERVER_FIELDS, CHANNEL_FIELDS])?;
-    let callers = find_direct_callers_batch(pe, xref_index, &[server, channel]);
+fn solve(pe: &PeImage, index: &SectionIndex<'_>) -> Option<(u32, u32, FxHashSet<u32>)> {
+    let [server, channel] = functions_with_strs(pe, index, [SERVER_FIELDS, CHANNEL_FIELDS])?;
+    let callers = find_direct_callers_batch(pe, index.text, &[server, channel]);
     let only_caller = |rva: u32| single(callers.get(&rva)?.iter().copied());
     let (server_from_json, channel_fast_path) = (only_caller(server)?, only_caller(channel)?);
 
-    let callers = find_direct_callers_batch(pe, xref_index, &[server_from_json, channel_fast_path]);
-    let places = pointers_to(pe, callers.get(&server_from_json)?);
+    let callers = find_direct_callers_batch(pe, index.text, &[server_from_json, channel_fast_path]);
+    let places = pointers_to(pe, index.relocs, callers.get(&server_from_json)?);
     let (closure, server_row) = single(places.into_iter())?;
     let closure = closure.checked_sub(CLOSURE_CALL_OFF)?;
     let loads = single(
-        lea_sites(xref_index, [closure])
+        lea_sites(index.text, [closure])
             .into_iter()
             .filter_map(|(site, _)| Some(pe.find_function(site)?.begin_rva)),
     )?;
@@ -73,7 +74,7 @@ fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32, FxHashSe
         .collect();
 
     let readers = callers.get(&channel_fast_path)?;
-    let callers = find_direct_callers_batch(pe, xref_index, readers);
+    let callers = find_direct_callers_batch(pe, index.text, readers);
     let reads_rows = |reader: &&u32| {
         callers.get(*reader).is_some_and(|callers| callers.iter().any(|rva| rows.contains(rva)))
     };
@@ -84,15 +85,15 @@ fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, u32, FxHashSe
 /// A server's own row holds stickers too, but fewer calls lead there from the row with only them.
 fn solve_stickers(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     server: u32,
     rows: &FxHashSet<u32>,
 ) -> Option<u32> {
-    let [sticker] = functions_with_strs(pe, xref_index, [STICKER_FIELDS])?;
+    let [sticker] = functions_with_strs(pe, index, [STICKER_FIELDS])?;
     let mut seen = FxHashSet::from_iter([sticker]);
     let mut readers = vec![sticker];
     for _ in 0..MAX_CALLS_TO_STICKER {
-        let callers = find_direct_callers_batch(pe, xref_index, &readers);
+        let callers = find_direct_callers_batch(pe, index.text, &readers);
         readers = callers.into_values().flatten().filter(|rva| seen.insert(*rva)).collect();
         let mut found = readers.iter().copied().filter(|rva| rows.contains(rva)).peekable();
         if found.peek().is_some() {
@@ -104,24 +105,27 @@ fn solve_stickers(
 
 fn functions_with_strs<const N: usize>(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     texts: [&[u8]; N],
 ) -> Option<[u32; N]> {
-    let rdata_rva = pe.rdata.virtual_address;
     let places: Vec<(usize, u32)> = texts
         .iter()
         .enumerate()
         .flat_map(|(which, text)| {
-            memmem::find_iter(pe.rdata_bytes(), text).map(move |at| (which, rdata_rva + at as u32))
+            index.rdata.rvas(text).iter().map(move |&rva| (which, rva))
         })
         .collect();
-    let strs = pointers_to(pe, &places.iter().map(|(_, rva)| *rva).collect::<Vec<_>>());
+    let strs = pointers_to(
+        pe,
+        index.relocs,
+        &places.iter().map(|(_, rva)| *rva).collect::<Vec<_>>(),
+    );
     let which = |str_rva: u32| {
         let (_, text) = strs.iter().find(|(place, _)| *place == str_rva)?;
         places.iter().find(|(_, rva)| rva == text).map(|(which, _)| *which)
     };
     let mut functions = [(); N].map(|_| FxHashSet::default());
-    for (site, target) in lea_sites(xref_index, strs.iter().map(|&(place, _)| place)) {
+    for (site, target) in lea_sites(index.text, strs.iter().map(|&(place, _)| place)) {
         if let (Some(which), Some(f)) = (which(target), pe.find_function(site)) {
             functions[which].insert(f.begin_rva);
         }
@@ -133,17 +137,17 @@ fn functions_with_strs<const N: usize>(
     Some(found)
 }
 
-fn pointers_to(pe: &PeImage, targets: &[u32]) -> Vec<(u32, u32)> {
-    let target = |bytes: &[u8]| {
-        let rva = pe.va_to_rva(u64::from_le_bytes(bytes.try_into().unwrap()))?;
-        targets.contains(&rva).then_some(rva)
-    };
-    let places = pe.rdata_bytes().chunks_exact(8).enumerate();
-    places
-        .filter_map(|(index, bytes)| {
-            Some((pe.rdata.virtual_address + index as u32 * 8, target(bytes)?))
-        })
-        .collect()
+fn pointers_to(pe: &PeImage, relocs: &RdataRelocIndex, targets: &[u32]) -> Vec<(u32, u32)> {
+    let rdata_va = pe.rdata.virtual_address;
+    let mut out = Vec::new();
+    for &target in targets {
+        for &loc_rva in relocs.pointers_to(pe, target) {
+            if (loc_rva.wrapping_sub(rdata_va)) % 8 == 0 {
+                out.push((loc_rva, target));
+            }
+        }
+    }
+    out
 }
 
 type FnServerRow = unsafe extern "C" fn(

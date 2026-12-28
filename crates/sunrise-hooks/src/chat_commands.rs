@@ -1,11 +1,10 @@
 //! Finds how Discord sends what was typed, and where it lists its own slash commands.
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
 use rustc_hash::FxHashSet;
 
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{TextXrefIndex, find_direct_callers_batch, rdata_lea_sites};
+use crate::solver::{SectionIndex, TextXrefIndex, find_direct_callers_batch, rdata_lea_sites};
 
 /// One of Discord's commands: when it is available, its name, the key and the text of its
 /// description, its options, and two bytes.
@@ -26,6 +25,8 @@ const MAX_LOOKUP_DEPTH: usize = 4;
 const SELECTED_EVENT: &[u8] = b"application_command_selected";
 /// In the table of an event's functions: the one that says its name.
 const EVENT_NAME_OFF: u32 = 0x20;
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[COMMAND_ANCHOR.0, SELECTED_EVENT];
 
 /// What `read` in `ChatOptions` writes.
 const CHAT_OPTIONS_SIZE: u64 = 0xA8;
@@ -130,20 +131,28 @@ fn command_name(pe: &PeImage, command: u32) -> Option<&str> {
     is_command.then_some(name)
 }
 
-pub(crate) fn find_command_table(pe: &PeImage) -> Option<CommandTable> {
+pub(crate) fn find_command_table(pe: &PeImage, index: &SectionIndex<'_>) -> Option<CommandTable> {
     let (key, name) = COMMAND_ANCHOR;
-    let rdata = pe.rdata_bytes();
-    let rdata_rva = pe.rdata.virtual_address;
-    let anchor = single(memmem::find_iter(rdata, key).flat_map(|at| {
-        let mut slice = [0; 16];
-        let text = pe.image_base + u64::from(rdata_rva) + at as u64;
-        slice[..8].copy_from_slice(&text.to_le_bytes());
-        slice[8..].copy_from_slice(&(key.len() as u64).to_le_bytes());
-        memmem::find_iter(rdata, &slice)
-            .filter_map(|at| (rdata_rva + at as u32).checked_sub(COMMAND_KEY_OFF))
-            .filter(|&command| command_name(pe, command) == Some(name))
-            .collect::<Vec<_>>()
-    }))?;
+    let key_len = key.len() as u64;
+    let anchor = single(
+        index
+            .rdata
+            .rvas(key)
+            .iter()
+            .copied()
+            .flat_map(|text_rva| {
+                index
+                    .relocs
+                    .rdata_ptr_relocs
+                    .get(&text_rva)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter(|&&loc_rva| pe.read_u64_rva(loc_rva + 8) == Some(key_len))
+                    .filter_map(|&loc_rva| loc_rva.checked_sub(COMMAND_KEY_OFF))
+                    .filter(|&command| command_name(pe, command) == Some(name))
+                    .collect::<Vec<_>>()
+            }),
+    )?;
     let count_from = |step: fn(u32) -> Option<u32>| {
         std::iter::successors(step(anchor), |&command| step(command))
             .take(MAX_COMMANDS as usize)
@@ -239,20 +248,28 @@ pub(crate) fn solve_command_lookup(
 /// that.
 pub(crate) fn solve_command_selected_event(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
 ) -> Option<u32> {
-    let rdata = pe.rdata_bytes();
-    let rdata_rva = pe.rdata.virtual_address;
-    let events = memmem::find_iter(rdata, SELECTED_EVENT)
-        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
+    let events = index
+        .rdata
+        .rvas(SELECTED_EVENT)
+        .iter()
+        .copied()
+        .flat_map(|text_rva| rdata_lea_sites(index.text, text_rva))
         .flat_map(|name| {
-            let name = (pe.image_base + u64::from(name)).to_le_bytes();
-            memmem::find_iter(rdata, &name).map(|at| at as u32).collect::<Vec<_>>()
+            index
+                .relocs
+                .text_ptr_relocs
+                .get(&name)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
         })
-        .filter_map(|at| (rdata_rva + at).checked_sub(EVENT_NAME_OFF));
+        .filter_map(|loc_rva| loc_rva.checked_sub(EVENT_NAME_OFF));
     single(
         events
-            .flat_map(|event| rdata_lea_sites(xref_index, event))
+            .flat_map(|event| rdata_lea_sites(index.text, event))
             .filter_map(|site| Some(pe.find_function(site)?.begin_rva)),
     )
 }
@@ -321,16 +338,16 @@ fn passes_typed_text(pe: &PeImage, caller: u32, callee: u32) -> bool {
 /// for Discord's own commands, so both are among the callers of whatever reads their table.
 pub(crate) fn solve_chat_submit(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: CommandTable,
 ) -> Option<ChatSubmit> {
-    let mut level: Vec<u32> = rdata_lea_sites(xref_index, table.anchor)
+    let mut level: Vec<u32> = rdata_lea_sites(index.text, table.anchor)
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     let mut known: FxHashSet<u32> = level.iter().copied().collect();
     for _ in 0..MAX_CALLER_DEPTH {
-        level = find_direct_callers_batch(pe, xref_index, &level)
+        level = find_direct_callers_batch(pe, index.text, &level)
             .into_values()
             .flatten()
             .filter(|&caller| known.insert(caller))
@@ -340,7 +357,7 @@ pub(crate) fn solve_chat_submit(
         }
         let found: Vec<ChatSubmit> = known
             .iter()
-            .filter_map(|&rva| match_chat_submit(pe, pe.find_function(rva)?))
+            .filter_map(|&rva| match_chat_submit(pe, index, pe.find_function(rva)?))
             .filter(|submit| known.contains(&submit.plan))
             .collect();
         match found[..] {
@@ -362,7 +379,11 @@ pub(crate) fn solve_chat_submit(
 /// }
 /// if answer.tag != 9 { drop(answer) }
 /// ```
-fn match_chat_submit(pe: &PeImage, f: RuntimeFunction) -> Option<ChatSubmit> {
+fn match_chat_submit(
+    pe: &PeImage,
+    index: &SectionIndex<'_>,
+    f: RuntimeFunction,
+) -> Option<ChatSubmit> {
     if !(0x400..0x4000).contains(&f.len()) {
         return None;
     }
@@ -418,7 +439,7 @@ fn match_chat_submit(pe: &PeImage, f: RuntimeFunction) -> Option<ChatSubmit> {
     )?;
     let (entity, entities_off, box_off, text_off) =
         single((0..switch).filter_map(|at| entity_lookup(&code[at..])))?;
-    let enter = solve_chat_enter(pe, list_state(&code)?)?;
+    let enter = solve_chat_enter(pe, index, list_state(&code)?)?;
     Some(ChatSubmit {
         submit: f.begin_rva,
         plan,
@@ -561,13 +582,17 @@ fn has_list_check(code: &[Instruction]) -> Option<usize> {
 /// cmp  byte [chat+PICKS], 1
 /// jne  close_list_and_submit
 /// ```
-fn solve_chat_enter(pe: &PeImage, (list_off, picks_off): (u64, u64)) -> Option<ChatEnter> {
-    let mut wanted = u32::try_from(picks_off).ok()?.to_le_bytes().to_vec();
-    wanted.push(1);
-    let text = pe.text_bytes();
-    let functions: FxHashSet<u32> = memmem::find_iter(text, &wanted)
-        .filter(|&at| at >= 2 && text[at - 2] == 0x80 && (0xB8..=0xBF).contains(&text[at - 1]))
-        .filter_map(|at| pe.find_function(pe.text.virtual_address + at as u32))
+fn solve_chat_enter(
+    pe: &PeImage,
+    index: &SectionIndex<'_>,
+    (list_off, picks_off): (u64, u64),
+) -> Option<ChatEnter> {
+    let picks_u32 = u32::try_from(picks_off).ok()?;
+    let functions: FxHashSet<u32> = index
+        .text
+        .cmp_byte_disp32_1_sites(picks_u32)
+        .into_iter()
+        .filter_map(|site| pe.find_function(site))
         .map(|f| f.begin_rva)
         .collect();
     single(functions.into_iter().filter_map(|rva| {

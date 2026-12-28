@@ -1337,6 +1337,20 @@ pub fn modal_shell(
     body: Vec<RetainedNode>,
     footer: Vec<RetainedNode>,
 ) -> RetainedNode {
+    modal_shell_with_eyebrow(id, None, title, subtitle, width_px, stage, body, footer)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn modal_shell_with_eyebrow(
+    id: impl Into<String>,
+    eyebrow: Option<&str>,
+    title: impl Into<String>,
+    subtitle: Option<&str>,
+    width_px: f32,
+    stage: ModalStage,
+    body: Vec<RetainedNode>,
+    footer: Vec<RetainedNode>,
+) -> RetainedNode {
     let header = row()
         .with_style(|s| {
             s.w_full()
@@ -1354,6 +1368,11 @@ pub fn modal_shell(
         .child(
             fill_col()
                 .with_style(|s| s.gap(4.0))
+                .child_opt(eyebrow.map(|label| {
+                    wrapped_text(label)
+                        .with_id("sunrise-modal-plugin-attribution")
+                        .with_style(|s| s.text_sm().font_weight(600).fg(mana("text_subtle")))
+                }))
                 .child(wrapped_text(title).with_style(|s| {
                     s.font_size(20.0)
                         .line_height(24.0)

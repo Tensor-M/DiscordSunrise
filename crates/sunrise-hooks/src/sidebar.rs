@@ -4,7 +4,7 @@ use sunrise_abi::{LocatorTable, RVA_PROFILE_WIDTH, RVA_SIDEBAR_WIDTH};
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, lea_sites};
+use crate::solver::{SectionIndex, lea_sites};
 
 /// Only the workspace has the handle that resizes the sidebar.
 const HANDLE_TEXT: &[u8] = b"DESKTOP_RESIZE_SIDEBAR";
@@ -13,11 +13,12 @@ const MAX_TYPE_LEN: usize = 96;
 const MAX_GETTER_LEN: u32 = 0xC0;
 const NEAR: usize = 48;
 
-pub(crate) fn add_locators(pe: &PeImage, xref_index: &TextXrefIndex, table: &mut LocatorTable) {
-    let texts = memmem::find_iter(pe.rdata_bytes(), HANDLE_TEXT)
-        .map(|at| pe.rdata.virtual_address + at as u32);
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[HANDLE_TEXT];
+
+pub(crate) fn add_locators(pe: &PeImage, index: &SectionIndex<'_>, table: &mut LocatorTable) {
+    let texts = index.rdata.rvas(HANDLE_TEXT).iter().copied();
     let found = single(
-        lea_sites(xref_index, texts)
+        lea_sites(index.text, texts)
             .into_iter()
             .filter_map(|(site, _)| pe.find_function(site))
             .filter_map(|workspace| find_widths(pe, &decode(pe, workspace))),

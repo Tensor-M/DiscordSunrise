@@ -4,7 +4,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use sunrise_abi::{HandlerId, LocatorTable, RVA_ICON_TABLE, TitleBarButtonSpec, UiEvent};
+use sunrise_abi::{
+    BridgeError, HandlerId, LocatorTable, MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN,
+    PluginTitleBarButtonQuotaTracker, RVA_ICON_TABLE, TitleBarButtonSpec, UiEvent,
+    validate_title_bar_button_id, validate_title_bar_button_spec,
+};
 
 use crate::chatbar::RC_PINNED_SENTINEL;
 use crate::dom_mutations::insert_child_into_phoenix_div;
@@ -35,7 +39,17 @@ static LISTENER_CALLS: AtomicU64 = AtomicU64::new(0);
 static SENT_CLICKS: AtomicU64 = AtomicU64::new(0);
 static ICON_TABLE: AtomicUsize = AtomicUsize::new(0);
 static ICONS: OnceLock<FxHashMap<&'static str, usize>> = OnceLock::new();
-static CLICK_TARGETS: Mutex<Vec<&'static ClickTarget>> = Mutex::new(Vec::new());
+static BUTTON_QUOTAS: OnceLock<Mutex<PluginTitleBarButtonQuotaTracker>> = OnceLock::new();
+static CLICK_TARGETS: OnceLock<Mutex<FxHashMap<String, FxHashMap<String, &'static ClickTarget>>>> =
+    OnceLock::new();
+
+fn button_quotas() -> &'static Mutex<PluginTitleBarButtonQuotaTracker> {
+    BUTTON_QUOTAS.get_or_init(|| Mutex::new(PluginTitleBarButtonQuotaTracker::new()))
+}
+
+fn click_targets() -> &'static Mutex<FxHashMap<String, FxHashMap<String, &'static ClickTarget>>> {
+    CLICK_TARGETS.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
 
 static CLICK_VTABLE: ClickVtable = ClickVtable {
     drop_in_place: drop_nothing,
@@ -71,38 +85,63 @@ pub fn title_bar_buttons() -> Vec<TitleBarButtonSpec> {
     BUTTONS.read().clone()
 }
 
-pub fn upsert_title_bar_button(button: TitleBarButtonSpec) {
-    change_buttons(|buttons| {
-        let same = buttons.iter().position(|old| {
-            old.plugin_id == button.plugin_id && old.button_id == button.button_id
+pub fn upsert_title_bar_button(button: TitleBarButtonSpec) -> Result<(), BridgeError> {
+    validate_title_bar_button_spec(&button)?;
+    let has_changed = {
+        let mut quotas = button_quotas().lock();
+        quotas.check_can_upsert(&button)?;
+        let plugin_id = button.plugin_id.clone();
+        let button_id = button.button_id.clone();
+        let changed = mutate_buttons(|buttons| {
+            let same = buttons.iter().position(|old| {
+                old.plugin_id == button.plugin_id && old.button_id == button.button_id
+            });
+            match same {
+                Some(at) => buttons[at] = button,
+                None => buttons.push(button),
+            }
         });
-        match same {
-            Some(at) => buttons[at] = button,
-            None => buttons.push(button),
-        }
-    });
+        quotas.record_upserted(&plugin_id, button_id);
+        changed
+    };
+    if has_changed {
+        invalidate_phoenix_window();
+    }
+    Ok(())
 }
 
 pub fn remove_title_bar_button(plugin_id: &str, button_id: &str) {
-    change_buttons(|buttons| {
-        buttons.retain(|old| old.plugin_id != plugin_id || old.button_id != button_id);
-    });
+    let has_changed = {
+        let mut quotas = button_quotas().lock();
+        let changed = mutate_buttons(|buttons| {
+            buttons.retain(|old| old.plugin_id != plugin_id || old.button_id != button_id);
+        });
+        quotas.record_removed(plugin_id, button_id);
+        changed
+    };
+    if has_changed {
+        invalidate_phoenix_window();
+    }
 }
 
 pub fn clear_title_bar_buttons(plugin_id: &str) {
-    change_buttons(|buttons| buttons.retain(|old| old.plugin_id != plugin_id));
+    let has_changed = {
+        let mut quotas = button_quotas().lock();
+        let changed = mutate_buttons(|buttons| buttons.retain(|old| old.plugin_id != plugin_id));
+        quotas.clear_active(plugin_id);
+        changed
+    };
+    if has_changed {
+        invalidate_phoenix_window();
+    }
 }
 
-fn change_buttons(change: impl FnOnce(&mut Vec<TitleBarButtonSpec>)) {
+fn mutate_buttons(change: impl FnOnce(&mut Vec<TitleBarButtonSpec>)) -> bool {
     let mut buttons = BUTTONS.write();
     let before = buttons.clone();
     change(&mut buttons);
     HAS_BUTTONS.store(!buttons.is_empty(), Ordering::Relaxed);
-    let has_changed = *buttons != before;
-    drop(buttons);
-    if has_changed {
-        invalidate_phoenix_window();
-    }
+    *buttons != before
 }
 
 pub fn install_icon_table_from_locators(module_base: usize, locators: &LocatorTable) {
@@ -192,7 +231,7 @@ unsafe fn build_plugin_button(
     button: &TitleBarButtonSpec,
     app: *mut c_void,
 ) -> Option<PhoenixAnyElement> {
-    let target = click_target(&button.plugin_id, &button.button_id);
+    let target = click_target(&button.plugin_id, &button.button_id)?;
     let seams = global_seam_coordinator()?;
     let (danger, normal, selected) = {
         let tokens = seams.theme_tokens.read();
@@ -225,13 +264,24 @@ unsafe fn build_plugin_button(
     Some(unsafe { build_button(bindings, build, look, on_click, app) })
 }
 
-fn click_target(plugin_id: &str, button_id: &str) -> &'static ClickTarget {
-    let mut targets = CLICK_TARGETS.lock();
-    let known = targets
-        .iter()
-        .find(|target| target.name.plugin_id == plugin_id && target.name.button_id == button_id);
-    if let Some(target) = known {
-        return target;
+fn click_target(plugin_id: &str, button_id: &str) -> Option<&'static ClickTarget> {
+    if plugin_id.trim().is_empty()
+        || plugin_id.chars().any(char::is_control)
+        || validate_title_bar_button_id(button_id).is_err()
+    {
+        return None;
+    }
+    let mut targets = click_targets().lock();
+    if let Some(target) = targets
+        .get(plugin_id)
+        .and_then(|plugin_targets| plugin_targets.get(button_id))
+        .copied()
+    {
+        return Some(target);
+    }
+    let plugin_targets = targets.entry(plugin_id.to_owned()).or_default();
+    if plugin_targets.len() >= MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN {
+        return None;
     }
     let target = Box::leak(Box::new(ClickTarget {
         counters: ClickCounters {
@@ -244,8 +294,8 @@ fn click_target(plugin_id: &str, button_id: &str) -> &'static ClickTarget {
             element_id: format!("sunrise-title-bar-{plugin_id}-{button_id}"),
         },
     }));
-    targets.push(target);
-    target
+    plugin_targets.insert(button_id.to_owned(), target);
+    Some(target)
 }
 
 unsafe extern "C" fn button_clicked(
@@ -266,8 +316,6 @@ unsafe extern "C" fn button_clicked(
 }
 
 pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {
-    let target = click_target(plugin_id, button_id);
-    CLICKED.store(std::ptr::from_ref(target).cast_mut(), Ordering::Release);
     let handler = BUTTONS
         .read()
         .iter()
@@ -276,6 +324,9 @@ pub fn click_title_bar_button(plugin_id: &str, button_id: &str) -> bool {
     let Some(handler) = handler else {
         return false;
     };
+    if let Some(target) = click_target(plugin_id, button_id) {
+        CLICKED.store(std::ptr::from_ref(target).cast_mut(), Ordering::Release);
+    }
     SENT_CLICKS.fetch_add(1, Ordering::Relaxed);
     emit_owned_ui_event(Some(plugin_id), handler, None, None, UiEvent::Click);
     true
@@ -372,14 +423,17 @@ mod tests {
 
     #[test]
     fn discord_can_call_the_listener_it_was_given() {
-        let target = click_target("listener", "a");
-        assert!(std::ptr::eq(target, click_target("listener", "a")));
+        let target = click_target("listener", "a").expect("click target");
+        assert!(std::ptr::eq(
+            target,
+            click_target("listener", "a").expect("reused click target")
+        ));
         let start = &raw const target.counters as usize;
         let header = (CLICK_VTABLE.align - 1) & !0xF;
         assert_eq!(start + header + 0x10, &raw const target.name as usize);
         assert_eq!(target.name.element_id, "sunrise-title-bar-listener-a");
 
-        upsert_title_bar_button(button("listener"));
+        upsert_title_bar_button(button("listener")).expect("upsert");
         let calls = title_bar_clicks()[1];
         let (nothing, data) = (std::ptr::null_mut(), start + header + 0x10);
         unsafe { (CLICK_VTABLE.call)(data as *mut c_void, nothing, nothing, nothing) };
@@ -395,11 +449,11 @@ mod tests {
             outside_handler_id: Some(handler),
             ..button(plugin_id)
         };
-        upsert_title_bar_button(waiting("outside-1", 71));
-        upsert_title_bar_button(waiting("outside-2", 72));
+        upsert_title_bar_button(waiting("outside-1", 71)).expect("upsert outside-1");
+        upsert_title_bar_button(waiting("outside-2", 72)).expect("upsert outside-2");
         let (first, second) = (("outside-1".to_owned(), 71), ("outside-2".to_owned(), 72));
         assert_eq!(handlers_outside(None), [first, second.clone()]);
-        let clicked = click_target("outside-1", "a");
+        let clicked = click_target("outside-1", "a").expect("click target");
         assert_eq!(handlers_outside(Some(&clicked.name)), [second]);
         clear_title_bar_buttons("outside-1");
         clear_title_bar_buttons("outside-2");
@@ -411,14 +465,66 @@ mod tests {
             let is_mine = |button: &TitleBarButtonSpec| button.plugin_id.starts_with("own-");
             title_bar_buttons().into_iter().filter(is_mine).collect::<Vec<_>>()
         };
-        upsert_title_bar_button(button("own-1"));
-        upsert_title_bar_button(button("own-2"));
-        upsert_title_bar_button(TitleBarButtonSpec { danger: true, ..button("own-1") });
+        upsert_title_bar_button(button("own-1")).expect("upsert own-1");
+        upsert_title_bar_button(button("own-2")).expect("upsert own-2");
+        upsert_title_bar_button(TitleBarButtonSpec { danger: true, ..button("own-1") })
+            .expect("update own-1");
         assert_eq!(mine().iter().map(|b| b.danger).collect::<Vec<_>>(), [true, false]);
         remove_title_bar_button("own-2", "other");
         clear_title_bar_buttons("own-1");
         assert_eq!(mine(), [button("own-2")]);
         remove_title_bar_button("own-2", "a");
         assert_eq!(mine(), []);
+    }
+
+    #[test]
+    fn click_targets_and_button_quotas_stay_bounded() {
+        let plugin_id = "bounded-click-targets";
+        let target_count = || {
+            click_targets()
+                .lock()
+                .get(plugin_id)
+                .map_or(0, FxHashMap::len)
+        };
+
+        // Unknown clicks must never allocate leaked ClickTarget entries.
+        assert!(!click_title_bar_button(plugin_id, "unknown-button"));
+        assert_eq!(target_count(), 0);
+
+        // Upsert and click distinct buttons up to the lifetime cap.
+        for i in 0..MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN {
+            let id = format!("btn-{i}");
+            let spec = TitleBarButtonSpec {
+                button_id: id.clone(),
+                ..button(plugin_id)
+            };
+            upsert_title_bar_button(spec).expect("within quota");
+            assert!(click_title_bar_button(plugin_id, &id));
+            remove_title_bar_button(plugin_id, &id);
+        }
+        assert_eq!(target_count(), MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN);
+
+        // Further distinct IDs must be rejected by both upsert and click_target.
+        let overflow = TitleBarButtonSpec {
+            button_id: "btn-overflow".to_owned(),
+            ..button(plugin_id)
+        };
+        assert!(matches!(
+            upsert_title_bar_button(overflow),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+        assert!(click_target(plugin_id, "btn-overflow").is_none());
+        assert_eq!(target_count(), MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN);
+
+        // Re-registering a previously seen ID reuses its ClickTarget without growing the map.
+        let reused = TitleBarButtonSpec {
+            button_id: "btn-0".to_owned(),
+            ..button(plugin_id)
+        };
+        upsert_title_bar_button(reused).expect("reused id succeeds");
+        assert!(click_target(plugin_id, "btn-0").is_some());
+        assert_eq!(target_count(), MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN);
+
+        clear_title_bar_buttons(plugin_id);
     }
 }

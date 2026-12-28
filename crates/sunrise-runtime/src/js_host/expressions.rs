@@ -49,6 +49,7 @@ pub(super) fn build<'js>(
                 sticker_label,
                 handler_id,
             };
+            *st.expression_menu_handler.lock() = Some(handler_id);
             if st.is_staging() {
                 st.pending.lock().expression_menu_item = Some(item);
                 return Ok(());
@@ -63,6 +64,7 @@ pub(super) fn build<'js>(
     let st = state.clone();
     let hide = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
         require(&ctx, &st, "expressions.hideMenuItem")?;
+        *st.expression_menu_handler.lock() = None;
         st.pending.lock().expression_menu_item = None;
         st.bridge.hide_expression_menu_item(&st.plugin_id);
         rquickjs::Result::Ok(())

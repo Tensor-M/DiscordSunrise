@@ -2944,3 +2944,64 @@ async fn loopback_proxy_skips_rest_hooks_for_sensitive_auth_routes() {
     proxy.shutdown().await;
     upstream_task.abort();
 }
+
+#[test]
+fn shadow_store_targeted_and_batch_lookups() {
+    let store = ShadowStore::new();
+    store
+        .ingest_event(
+            "READY",
+            &json!({
+                "user": { "id": "10", "username": "self", "discriminator": "0" },
+                "users": [
+                    { "id": "11", "username": "alice", "discriminator": "0" },
+                    { "id": "12", "username": "bob", "discriminator": "0" }
+                ],
+                "guilds": [
+                    { "id": "100", "name": "Alpha", "owner_id": "10", "member_count": 5, "roles": [], "channels": [
+                        { "id": "200", "type": 0, "guild_id": "100", "name": "general", "recipients": [{ "id": "11" }] }
+                    ] },
+                    { "id": "101", "name": "Beta", "owner_id": "11", "member_count": 3, "roles": [], "channels": [] }
+                ],
+                "private_channels": [
+                    { "id": "201", "type": 3, "name": "Squad", "recipients": [{ "id": "11" }, { "id": "12" }] },
+                    { "id": "202", "type": 1, "recipients": [{ "id": "11" }] }
+                ],
+                "relationships": [
+                    { "id": "11", "type": 1, "user_id": "11", "nickname": "Al" },
+                    { "id": "999", "type": 2, "user_id": "12", "nickname": null }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // Direct DashMap key hit (id == user_id)
+    let rel_direct = store.get_relationship(11).expect("direct relationship");
+    assert_eq!(rel_direct.relationship_type, 1);
+    assert_eq!(rel_direct.user_id, 11);
+
+    // Fallback scan when DashMap key (id = 999) differs from user_id (12)
+    let rel_fallback = store.get_relationship(12).expect("fallback relationship");
+    assert_eq!(rel_fallback.relationship_type, 2);
+    assert_eq!(rel_fallback.user_id, 12);
+
+    assert!(store.get_relationship(404).is_none());
+
+    // Batch users lookup
+    let users = store.get_users(&[10, 404, 12]);
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].id, 10);
+    assert_eq!(users[1].id, 12);
+
+    // Batch guilds lookup
+    let guilds = store.get_guilds(&[101, 999, 100]);
+    assert_eq!(guilds.len(), 2);
+    assert_eq!(guilds[0].id, 101);
+    assert_eq!(guilds[1].id, 100);
+
+    // DM channel lookup matches only 1:1 DM (channel_type == 1, guild_id == None)
+    let dm = store.find_dm_channel(11).expect("1:1 DM for user 11");
+    assert_eq!(dm.id, 202);
+    assert!(store.find_dm_channel(12).is_none());
+}

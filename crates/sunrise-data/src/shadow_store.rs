@@ -24,6 +24,7 @@ mod cached;
 mod expressions;
 mod login;
 
+pub use expressions::AllowedServer;
 use login::update_server;
 
 pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;
@@ -1142,6 +1143,50 @@ impl ShadowStoreReader for ShadowStore {
             .iter()
             .map(|entry| entry.value().clone())
             .collect()
+    }
+
+    fn get_relationship(&self, user_id: Snowflake) -> Option<RelationshipRecord> {
+        if let Some(entry) = self.relationships.get(&user_id) {
+            if entry.user_id == user_id {
+                return Some(entry.clone());
+            }
+        }
+        self.relationships
+            .iter()
+            .find(|entry| entry.value().user_id == user_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    fn get_users(&self, ids: &[Snowflake]) -> Vec<UserRecord> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(user) = self.users.get(&id) {
+                out.push(user.clone());
+            }
+        }
+        out
+    }
+
+    fn get_guilds(&self, ids: &[Snowflake]) -> Vec<GuildRecord> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(guild) = self.guilds.get(&id) {
+                out.push(guild.clone());
+            }
+        }
+        out
+    }
+
+    fn find_dm_channel(&self, user_id: Snowflake) -> Option<ChannelRecord> {
+        self.channels
+            .iter()
+            .find(|entry| {
+                let ch = entry.value();
+                ch.channel_type == 1
+                    && ch.guild_id.is_none()
+                    && ch.recipient_ids.contains(&user_id)
+            })
+            .map(|entry| entry.value().clone())
     }
 
     fn is_message_deleted(&self, message_id: Snowflake) -> bool {
