@@ -2393,6 +2393,51 @@ fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
 }
 
 #[test]
+fn e2e_plugins_are_updated_when_discord_starts() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::NativeSettingsAction;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = build_default_session(tmp.path(), None, false, None);
+    let index_path = tmp.path().join("marketplace/index.json");
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut index: Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let plugins = index["plugins"].as_array_mut().unwrap();
+        change(plugins.iter_mut().find(|p| p["id"] == "quick-reply").unwrap());
+        std::fs::write(&index_path, index.to_string()).unwrap();
+        session.refresh_marketplace().unwrap();
+    };
+    let version_after_start = || {
+        session.update_plugins();
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        let installed = session.marketplace().list_installed().unwrap();
+        installed.iter().find(|p| p.id == "quick-reply").unwrap().version.clone()
+    };
+    let set_auto_update = |is_on| {
+        let action = NativeSettingsAction::SetPluginAutoUpdate { is_on };
+        session.handle_native_settings_action(&action);
+    };
+
+    session.refresh_marketplace().unwrap();
+    session.install_marketplace_plugin("quick-reply").unwrap();
+    edit(&|plugin| plugin["version"] = "97.0.0".into());
+    assert_eq!(version_after_start(), "97.0.0");
+    edit(&|plugin| plugin["version"] = "98.0.0".into());
+    set_auto_update(false);
+    assert_eq!(version_after_start(), "97.0.0");
+    set_auto_update(true);
+    assert_eq!(version_after_start(), "98.0.0");
+
+    edit(&|plugin| {
+        plugin["version"] = "99.0.0".into();
+        plugin["permissions"].as_array_mut().unwrap().push("EXTERNAL_FETCH".into());
+    });
+    assert_eq!(version_after_start(), "98.0.0", "the user has to allow more");
+}
+
+#[test]
 fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog() {
     let _guard = FULL_SESSION_LOCK.lock();
     use std::time::Duration;

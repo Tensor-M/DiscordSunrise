@@ -593,3 +593,31 @@ fn installed_registry_is_cached_and_kept_consistent_on_mutations_and_failures() 
     assert_eq!(after_failed_save[0].id, "cache-b");
 }
 
+/// Gives each request the next answer, and returns how many came.
+fn answer_in_order(statuses: &'static [u16]) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file.js", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for status in statuses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 2048]).unwrap();
+            write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: 4\r\n\r\nfile").unwrap();
+        }
+        listener.set_nonblocking(true).unwrap();
+        statuses.len() + usize::from(listener.accept().is_ok())
+    });
+    (url, server)
+}
+
+#[test]
+fn a_busy_server_is_asked_again() {
+    let get = |url: &str| sunrise_data::marketplace::download(url, 1024, Duration::from_secs(5));
+    let (url, server) = answer_in_order(&[503, 200]);
+    assert_eq!(get(&url).unwrap(), b"file");
+    assert_eq!(server.join().unwrap(), 2);
+
+    let (url, server) = answer_in_order(&[404]);
+    assert!(get(&url).unwrap_err().to_string().contains("HTTP 404"));
+    assert_eq!(server.join().unwrap(), 1);
+}

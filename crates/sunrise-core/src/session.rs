@@ -20,7 +20,7 @@ use sunrise_css::{
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
-    MarketplaceConfig, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
+    MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
     RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
     validate_plugin_id, version_satisfies,
 };
@@ -196,6 +196,7 @@ impl SunriseSessionConfig {
 const CONFIG_DISABLED_PLUGINS: &str = "_sunrise_disabled_plugins";
 const CONFIG_ALLOWED_PERMISSIONS: &str = "_sunrise_allowed_permissions";
 const CONFIG_ENABLED_THEMES: &str = "_sunrise_enabled_themes";
+const CONFIG_UPDATE_PLUGINS: &str = "_sunrise_update_plugins";
 const LOADING_CATALOG: &str = "Loading the list of plugins.";
 /// Opening the Marketplace looks for new plugins if the last look is longer ago.
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -495,6 +496,69 @@ impl SunriseCoreSession {
         if let Err(err) = self.refresh_marketplace() {
             tracing::warn!(error = %err, "could not look for new plugins");
         }
+    }
+
+    fn is_outdated(&self, installed: &InstalledPluginRecord, entry: &MarketplaceEntry) -> bool {
+        // Whoever writes a plugin does not raise its version each time.
+        let is_changed = self.marketplace.registry_url().is_none()
+            && !installed.sha256.eq_ignore_ascii_case(entry.sha256.trim());
+        is_changed || !version_satisfies(&installed.version, &entry.version)
+    }
+
+    fn updates_plugins(&self) -> bool {
+        let saved = self.bridge.storage().configs.get(CONFIG_UPDATE_PLUGINS);
+        saved.ok().flatten().as_deref() != Some("false")
+    }
+
+    /// Runs on each start, so also after an update of Sunrise.
+    pub fn update_plugins(&self) {
+        if !self.updates_plugins() {
+            return;
+        }
+        // The Marketplace can be asking for the catalog already.
+        drop(self.catalog_checked_at.lock());
+        let is_old = self.marketplace.registry_url().is_some()
+            && self.marketplace.last_source() != Some(MarketplaceSource::Remote);
+        if is_old {
+            return;
+        }
+        let Some(index) = self.marketplace.cached_index_arc() else {
+            return;
+        };
+        for installed in self.marketplace.list_installed().unwrap_or_default() {
+            let entry = index.plugins.iter().find(|entry| entry.id == installed.id);
+            let Some(entry) = entry.filter(|entry| self.is_outdated(&installed, entry)) else {
+                continue;
+            };
+            if self.wants_more_permissions(entry) {
+                tracing::info!(plugin = %entry.id, "a new version wants more permissions, so the user has to update it");
+                continue;
+            }
+            let request = self.begin_marketplace_install(&entry.id);
+            match self.fetch_marketplace_package(&entry.id) {
+                Ok(package) => {
+                    tracing::info!(plugin = %entry.id, version = %entry.version, "updating a plugin");
+                    self.queue_ui_job(UiJob::InstallPackage {
+                        plugin_id: entry.id.clone(),
+                        request,
+                        package: Ok(package),
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(plugin = %entry.id, error = %err, "could not update a plugin");
+                }
+            }
+        }
+    }
+
+    fn wants_more_permissions(&self, entry: &MarketplaceEntry) -> bool {
+        let manifest = self.marketplace.installed_root().join(&entry.id).join("manifest.json");
+        let known = std::fs::read_to_string(manifest)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DistManifestEntry>(&raw).ok())
+            .map(|manifest| manifest.permissions)
+            .unwrap_or_default();
+        !entry.permissions.iter().all(|permission| known.contains(permission))
     }
 
     pub fn load_installed_marketplace_plugins(&self) -> Result<Vec<String>, CoreError> {
@@ -1738,12 +1802,7 @@ impl SunriseCoreSession {
                             record.is_some() || installed_ids.iter().any(|id| id == &e.id);
                         let new_version = record
                             .as_ref()
-                            .filter(|r| {
-                                // Whoever writes a plugin does not raise its version each time.
-                                let is_changed = self.marketplace.registry_url().is_none()
-                                    && !r.sha256.eq_ignore_ascii_case(e.sha256.trim());
-                                is_changed || !version_satisfies(&r.version, &e.version)
-                            })
+                            .filter(|r| self.is_outdated(r, e))
                             .map(|_| e.version.clone());
                         let authors = e
                             .display_authors()
@@ -1796,6 +1855,7 @@ impl SunriseCoreSession {
         let marketplace_status = self.marketplace_status.read().clone();
         update_native_settings_snapshot(NativeSettingsPageSnapshot {
             build_version: self.build_version.clone(),
+            updates_plugins: self.updates_plugins(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
             blocked_telemetry_count: tel_stats.total + guard_blocks,
             quarantined_count,
@@ -1937,6 +1997,13 @@ impl SunriseCoreSession {
                 });
             }
             NativeSettingsAction::ToggleTelemetryShield { .. } => {}
+            NativeSettingsAction::SetPluginAutoUpdate { is_on } => {
+                let value = if *is_on { "true" } else { "false" };
+                if let Err(err) = self.bridge.storage().configs.set(CONFIG_UPDATE_PLUGINS, value) {
+                    tracing::warn!(error = %err, "could not save whether plugins update");
+                }
+                self.sync_native_settings_snapshot();
+            }
             NativeSettingsAction::InstallMarketplacePlugin { plugin_id } => {
                 let request = self.begin_marketplace_install(plugin_id);
                 let package = self.fetch_marketplace_package(plugin_id);

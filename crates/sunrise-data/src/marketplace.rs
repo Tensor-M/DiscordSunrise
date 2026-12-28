@@ -25,6 +25,10 @@ pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
 pub const INSTALLED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADDRESSES: usize = 5;
+const WAIT_BEFORE_TRIES: [Duration; 3] =
+    [Duration::ZERO, Duration::from_secs(1), Duration::from_secs(3)];
+const RAW_FILES: &str = "https://raw.githubusercontent.com/";
+const API_HOST: &str = "api.github.com";
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_SUNRISE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The catalog that GitHub Actions builds from the plugins on the main branch.
@@ -273,6 +277,7 @@ struct Catalog {
 enum Reply {
     Body(Vec<u8>),
     Moved(String),
+    Busy(DataError),
 }
 
 struct ParsedUrl {
@@ -281,6 +286,14 @@ struct ParsedUrl {
     port: u16,
     path_and_query: String,
     is_https: bool,
+}
+
+/// GitHub's API has the same files on other servers.
+fn api_address(url: &str) -> Option<String> {
+    let mut parts = url.strip_prefix(RAW_FILES)?.splitn(4, '/');
+    let (owner, repo, branch, path) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let is_plain = !path.is_empty() && !path.contains(['?', '#']);
+    is_plain.then(|| format!("https://{API_HOST}/repos/{owner}/{repo}/contents/{path}?ref={branch}"))
 }
 
 pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
@@ -747,20 +760,49 @@ impl MarketplaceClient {
     }
 
     async fn http_get_bytes(
-        mut url: String,
+        url: String,
         tls_config: Arc<rustls::ClientConfig>,
         max_bytes: usize,
         timeout_dur: Duration,
         allow_loopback_http: bool,
     ) -> Result<Vec<u8>, DataError> {
+        let other = api_address(&url);
+        let get = |url: String| {
+            let tls = tls_config.clone();
+            Self::http_get_moved(url, tls, max_bytes, timeout_dur, allow_loopback_http)
+        };
+        let mut busy = None;
+        for wait in WAIT_BEFORE_TRIES {
+            tokio::time::sleep(wait).await;
+            match get(url.clone()).await? {
+                Reply::Body(bytes) => return Ok(bytes),
+                Reply::Busy(err) => busy = Some(err),
+                Reply::Moved(_) => break,
+            }
+            if let Some(other) = &other
+                && let Ok(Reply::Body(bytes)) = get(other.clone()).await
+            {
+                return Ok(bytes);
+            }
+        }
+        Err(busy.unwrap_or_else(|| DataError::Proxy(format!("too many redirects from {url}"))))
+    }
+
+    async fn http_get_moved(
+        mut url: String,
+        tls_config: Arc<rustls::ClientConfig>,
+        max_bytes: usize,
+        timeout_dur: Duration,
+        allow_loopback_http: bool,
+    ) -> Result<Reply, DataError> {
         for _ in 0..MAX_ADDRESSES {
             let tls = tls_config.clone();
             match Self::http_get_once(url, tls, max_bytes, timeout_dur, allow_loopback_http).await? {
-                Reply::Body(bytes) => return Ok(bytes),
                 Reply::Moved(next) => url = next,
+                reply => return Ok(reply),
             }
         }
-        Err(DataError::Proxy(format!("too many redirects, last to {url}")))
+        Ok(Reply::Moved(url))
     }
 
     async fn http_get_once(
@@ -808,14 +850,17 @@ impl MarketplaceClient {
                 format!("{}:{}", parsed.host, parsed.port)
             };
 
+            let accept = if parsed.host == API_HOST {
+                "application/vnd.github.raw+json"
+            } else {
+                "application/json, application/octet-stream, */*"
+            };
             let req = hyper::Request::builder()
                 .method(http::Method::GET)
                 .uri(&parsed.path_and_query)
+                .header(http::header::USER_AGENT, "Sunrise")
                 .header(http::header::HOST, host_header)
-                .header(
-                    http::header::ACCEPT,
-                    "application/json, application/octet-stream, */*",
-                )
+                .header(http::header::ACCEPT, accept)
                 .body(Empty::<Bytes>::new())
                 .map_err(|err| DataError::Proxy(err.to_string()))?;
 
@@ -842,12 +887,15 @@ impl MarketplaceClient {
             }
             if !status.is_success() {
                 conn_handle.abort();
-                return Err(DataError::Proxy(format!(
+                let err = DataError::Proxy(format!(
                     "marketplace fetch failed: HTTP {} for {}://{}",
                     status.as_u16(),
                     parsed.scheme,
                     parsed.host
-                )));
+                ));
+                let is_busy =
+                    status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS;
+                return if is_busy { Ok(Reply::Busy(err)) } else { Err(err) };
             }
 
             if let Some(len) = resp
@@ -1313,5 +1361,21 @@ impl MarketplaceClient {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_on_github_have_a_second_address() {
+        assert_eq!(
+            api_address(CATALOG_URL).unwrap(),
+            "https://api.github.com/repos/Tensor-M/DiscordSunrise/contents/index.json?ref=catalog"
+        );
+        assert_eq!(api_address("https://example.com/a/b/c/d.js"), None);
+        assert_eq!(api_address("https://raw.githubusercontent.com/a/b/c"), None);
+        assert_eq!(api_address("https://raw.githubusercontent.com/a/b/c/d?e=f"), None);
     }
 }

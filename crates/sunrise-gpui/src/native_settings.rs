@@ -198,6 +198,7 @@ pub enum NativeSettingsAction {
     StartElementPicker,
     OpenRuntimeConsole,
     ProduceDiagnostics { with_log: bool },
+    SetPluginAutoUpdate { is_on: bool },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -268,6 +269,7 @@ pub struct NativeThemeRow {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativeSettingsPageSnapshot {
     pub build_version: String,
+    pub updates_plugins: bool,
     pub telemetry_shield_enabled: bool,
     pub blocked_telemetry_count: u64,
     pub quarantined_count: usize,
@@ -1084,6 +1086,12 @@ fn dispatch_view_control(element_id: &str) -> bool {
         "sunrise-diagnostics" | "sunrise-diagnostics-with-log" => {
             emit_native_settings_action(NativeSettingsAction::ProduceDiagnostics {
                 with_log: element_id == "sunrise-diagnostics-with-log",
+            });
+        }
+        "sunrise-auto-update" => {
+            let reported = snapshot_store().read().updates_plugins;
+            return toggle(element_id, Some(reported), |is_on| {
+                NativeSettingsAction::SetPluginAutoUpdate { is_on }
             });
         }
         "sunrise-element-picker" => {

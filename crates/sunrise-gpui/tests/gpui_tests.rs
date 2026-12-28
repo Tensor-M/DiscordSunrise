@@ -2215,6 +2215,7 @@ fn native_settings_page_reuses_discord_builders_highlights_tab_and_dispatches_ac
     );
 
     update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        updates_plugins: true,
         build_version: "2.0.101989".to_owned(),
         telemetry_shield_enabled: true,
         blocked_telemetry_count: 14,
@@ -3912,6 +3913,7 @@ fn sample_native_settings_snapshot() -> sunrise_gpui::native_settings::NativeSet
     };
 
     NativeSettingsPageSnapshot {
+        updates_plugins: true,
         build_version: "2.0.101989".to_owned(),
         telemetry_shield_enabled: true,
         blocked_telemetry_count: 99,
@@ -5820,6 +5822,7 @@ fn native_settings_page_controls_take_the_pointer() {
     reachable("themes", &["sunrise-theme-toggle-dusk"]);
     press("sunrise-tab-settings");
     reachable("tools", &[
+        "sunrise-auto-update",
         "sunrise-quickcss-drawer",
         "sunrise-element-picker",
         "sunrise-runtime-console",

@@ -642,6 +642,7 @@ fn boot_plugins_and_themes_background(
     }
     // Last, because GitHub can take a while to answer.
     session.refresh_old_marketplace();
+    session.update_plugins();
 }
 
 fn store_live_runtime(live: LiveCoreRuntime) {

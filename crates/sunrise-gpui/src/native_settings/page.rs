@@ -863,14 +863,6 @@ fn package_controls(
             false,
         ))];
     }
-    let update = entry.new_version.is_some().then(|| {
-        on_card(button(
-            format!("sunrise-market-install-{}", entry.id),
-            "Update",
-            "primary",
-            false,
-        ))
-    });
     let gear = on_card(icon_button(
         format!("sunrise-market-gear-{}", entry.id),
         ICON_SETTINGS,
@@ -878,10 +870,23 @@ fn package_controls(
         Some("Plugin settings"),
     ));
     let is_enabled = snap.is_plugin_enabled(&entry.id).unwrap_or(false);
-    update
-        .into_iter()
-        .chain([gear, plugin_switch(&entry.id, is_enabled)])
-        .collect()
+    vec![gear, plugin_switch(&entry.id, is_enabled)]
+}
+
+fn update_button(entry: &NativeMarketplaceEntry, size: ControlSize) -> Option<RetainedNode> {
+    let can_update = entry.installed
+        && entry.new_version.is_some()
+        && marketplace_install_progress(&entry.id).is_none();
+    can_update.then(|| {
+        on_card(sized_button(
+            format!("sunrise-market-install-{}", entry.id),
+            "Update",
+            "primary",
+            size,
+            None,
+            false,
+        ))
+    })
 }
 
 fn more_button(entry: &NativeMarketplaceEntry) -> RetainedNode {
@@ -908,7 +913,12 @@ fn package_card(
                         .with_style(UiStyle::truncate),
                 ),
         )
-        .child(more_button(entry));
+        .child(
+            row()
+                .with_style(|s| s.flex_shrink(0.0).align(AlignValue::Center).gap(4.0))
+                .child_opt(update_button(entry, ControlSize::Small))
+                .child(more_button(entry)),
+        );
     let footer = row()
         .with_style(|s| {
             s.w_full()
@@ -961,7 +971,8 @@ fn package_view(
         // Lines the label up with the page, not the button's edge.
         .with_style(|s| s.margin(Edges { left: -12.0, ..Default::default() })),
     );
-    let mut controls = package_controls(snap, entry);
+    let mut controls: Vec<_> = update_button(entry, ControlSize::Medium).into_iter().collect();
+    controls.extend(package_controls(snap, entry));
     controls.push(more_button(entry));
     let version = match &entry.new_version {
         Some(new) if *new != entry.version => format!("v{} (v{new} is available)", entry.version),
@@ -1034,8 +1045,15 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
     } else {
         &snap.build_version
     };
+    let updates_plugins = shown_bool("sunrise-auto-update", snap.updates_plugins);
     col()
         .with_style(|s| s.w_full().gap(8.0))
+        .child(setting_row(
+            "sunrise-tool-auto-update",
+            "Automatic Updates",
+            Some("Automatically updates plugins."),
+            switch("sunrise-auto-update", updates_plugins, false, SwitchStyleMode::Drawn),
+        ))
         .child(setting_row(
             "sunrise-tool-quickcss",
             "QuickCSS & Live Diagnostics",
