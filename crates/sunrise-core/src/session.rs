@@ -2,13 +2,15 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayEventRef,
+    BootPhase, BootStage, CommandDef, CommandResult, EARLY_CRASH_WINDOW_MS, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome,
     HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
@@ -56,10 +58,12 @@ use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
     RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 mod outgoing;
 mod web_requests;
 
+use crate::bootstrap::resolve_launcher_exe;
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
@@ -207,6 +211,7 @@ const PLUGIN_UPDATE_CONCURRENCY: usize = 4;
 const LOADED_MESSAGES_PER_CALL: usize = 50;
 const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+const LAUNCHER_SAVES_WITHIN: Duration = Duration::from_millis(EARLY_CRASH_WINDOW_MS + 1000);
 
 #[derive(Default)]
 struct CatalogRefreshState {
@@ -274,6 +279,7 @@ pub struct SunriseCoreSession {
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
     boot_stage: BootStage,
+    started_at: Instant,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
     typed_servers: TypedServers,
@@ -475,6 +481,7 @@ impl SunriseCoreSession {
             loaded_themes: RwLock::new(Vec::new()),
             plugin_sources: RwLock::new(BTreeMap::new()),
             boot_stage: config.boot_stage,
+            started_at: Instant::now(),
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
             typed_servers,
@@ -2234,6 +2241,35 @@ impl SunriseCoreSession {
         });
     }
 
+    fn reset_quarantine(&self) {
+        let wait = LAUNCHER_SAVES_WITHIN.saturating_sub(self.started_at.elapsed());
+        let data_dir = self.data_dir.clone();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let is_reset = resolve_launcher_exe().is_some_and(|launcher| {
+                Command::new(launcher)
+                    .arg("reset-quarantine")
+                    .arg("--data-dir")
+                    .arg(data_dir)
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+            let (level, message) = if is_reset {
+                (NoticeLevel::Info, "The features that were turned off come back at the next start")
+            } else {
+                (NoticeLevel::Error, "Could not turn the features on again")
+            };
+            bridge.show_notice(NoticeRequest {
+                plugin_id: "sunrise".to_owned(),
+                level,
+                message: message.to_owned(),
+                duration_ms: 0,
+            });
+        });
+    }
+
     pub(crate) fn boot_stage(&self) -> BootStage {
         self.boot_stage
     }
@@ -2989,7 +3025,7 @@ impl SunriseCoreSession {
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);
             }
-            DrawerCommand::UnquarantineHook { .. } => {}
+            DrawerCommand::ResetQuarantine => self.reset_quarantine(),
         }
         self.sync_input_router_flags();
         self.sync_native_settings_snapshot();

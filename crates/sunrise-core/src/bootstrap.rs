@@ -713,7 +713,7 @@ pub fn resolve_sunrise_data_dir() -> PathBuf {
     std::env::temp_dir().join("DiscordSunrise")
 }
 
-fn resolve_launcher_exe() -> Option<PathBuf> {
+pub(crate) fn resolve_launcher_exe() -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os("SUNRISE_LAUNCHER_EXE").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(env_path);
         if p.is_file() {

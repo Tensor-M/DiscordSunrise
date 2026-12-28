@@ -62,9 +62,7 @@ pub enum DrawerCommand {
         css: String,
     },
     StartElementPicker,
-    UnquarantineHook {
-        hook_id: String,
-    },
+    ResetQuarantine,
     CloseDrawer,
 }
 
@@ -477,14 +475,10 @@ impl SafeModeDrawer {
                     ui.label(RichText::new("None").small().color(positive));
                 } else {
                     for hook in &self.diagnostics.quarantined_hooks {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(hook).color(danger));
-                            if ui.small_button("Unquarantine").clicked() {
-                                commands.push(DrawerCommand::UnquarantineHook {
-                                    hook_id: hook.clone(),
-                                });
-                            }
-                        });
+                        ui.label(RichText::new(hook).color(danger));
+                    }
+                    if ui.small_button("Turn on at next start").clicked() {
+                        commands.push(DrawerCommand::ResetQuarantine);
                     }
                 }
             });
