@@ -4,6 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -901,10 +902,15 @@ unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
     let name = unsafe {
         read_phoenix_shared_string_bytes(name_addr as *const u8, MAX_PHOENIX_SHARED_STRING_LEN)
     }?;
-    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(name))
-        || global_decorations().filter().may_have(name);
-    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
     let number = unsafe { checked_read_at::<u64>(base, 8) }?;
+    let mut start = [0; 4];
+    let mut rest = &mut start[..];
+    let _ = rest.write_all(name).and_then(|()| write!(rest, "-{number}"));
+    let len = 4 - rest.len();
+    let start = &start[..len];
+    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(start))
+        || global_decorations().filter().may_have(start);
+    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
     Some(format!("{name}-{number}"))
 }
 
@@ -1458,6 +1464,20 @@ mod tests {
             assert_eq!(unsafe { read_phoenix_element_id_borrowed(bad_ptr) }, None);
             assert_eq!(unsafe { numbered_name(bad_ptr) }, None);
         }
+    }
+
+    #[test]
+    fn a_short_name_with_a_number_is_found_by_the_start_of_both() {
+        let mut elem = [0u8; 40];
+        elem[0] = 5;
+        elem[8..16].copy_from_slice(&1_300_000_000_000_000_007u64.to_le_bytes());
+        elem[16] = 3;
+        elem[17..20].copy_from_slice(b"msg");
+        global_decorations().filter().add("msg-", false);
+        assert_eq!(
+            unsafe { numbered_name(elem.as_ptr()) }.as_deref(),
+            Some("msg-1300000000000000007")
+        );
     }
 
     #[test]
