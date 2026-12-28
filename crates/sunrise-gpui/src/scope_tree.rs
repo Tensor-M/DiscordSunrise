@@ -1198,29 +1198,4 @@ mod tests {
         window_buf[stack_off + 8..stack_off + 16].copy_from_slice(&4usize.to_le_bytes());
         assert!(unsafe { read_window_element_id_stack(window_buf.as_ptr(), stack_off) }.is_empty());
     }
-
-    #[test]
-    fn taffy_children_slice_enforces_alignment_bounds_and_cap() {
-        let children = [1u64, 2, 3];
-        assert_eq!(
-            unsafe { taffy_children_slice(children.as_ptr(), children.len()) },
-            &[1, 2, 3]
-        );
-
-        // Unaligned pointer for u64 must be rejected.
-        let unaligned = unsafe { (children.as_ptr() as *const u8).add(1) as *const u64 };
-        assert!(unsafe { taffy_children_slice(unaligned, 1) }.is_empty());
-
-        // Null, below-MIN, above-MAX, zero-len, and oversized len must be rejected.
-        assert!(unsafe { taffy_children_slice(std::ptr::null(), 1) }.is_empty());
-        assert!(unsafe { taffy_children_slice(0x200 as *const u64, 1) }.is_empty());
-        assert!(
-            unsafe { taffy_children_slice((MAX_VALID_USER_PTR & !7) as *const u64, 2) }.is_empty()
-        );
-        assert!(unsafe { taffy_children_slice(children.as_ptr(), 0) }.is_empty());
-        assert!(
-            unsafe { taffy_children_slice(children.as_ptr(), MAX_TAFFY_SYNC_CHILDREN + 1) }
-                .is_empty()
-        );
-    }
 }

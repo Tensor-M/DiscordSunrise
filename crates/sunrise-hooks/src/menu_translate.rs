@@ -5,9 +5,8 @@ use sunrise_abi::{
 };
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
-use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
-use crate::solver::TextXrefIndex;
+use crate::solver::SectionIndex;
 
 const REVERT_ID: &[u8] = b"revert-translation";
 const REVERT_KEY: &[u8] = b"AI_TRANSLATE_REVERT";
@@ -15,12 +14,14 @@ const CLICK_SIZE: u64 = 0x20;
 const CLOSURE_CALL: u32 = 0x28;
 const LANGUAGE_CODE_AND_NAME: [u64; 3] = [0, 0x10, 0x18];
 
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[REVERT_ID, REVERT_KEY];
+
 pub(crate) fn add_menu_translate_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    let Some(found) = solve(pe, xref_index) else {
+    let Some(found) = solve(pe, index) else {
         return;
     };
     for (key, rva) in [
@@ -44,8 +45,10 @@ struct MenuTranslate {
     message_off: usize,
 }
 
-fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<MenuTranslate> {
-    let [with_id, with_key] = functions_with_texts(pe, xref_index, [REVERT_ID, REVERT_KEY]);
+fn solve(pe: &PeImage, index: &SectionIndex<'_>) -> Option<MenuTranslate> {
+    let [with_id, with_key] = index
+        .rdata
+        .functions_with_texts(pe, index.text, [REVERT_ID, REVERT_KEY]);
     let item = single(with_id.intersection(&with_key).copied())?;
     let code = decode(pe, pe.find_function(item)?);
     let mut calls = (0..code.len()).filter(|&at| call_target(&code[at]).is_some());

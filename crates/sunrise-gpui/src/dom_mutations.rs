@@ -4,6 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -503,7 +504,7 @@ impl GuiMutationEngine {
     }
 
     pub(crate) fn has_rules(&self) -> bool {
-        self.has_rules.load(Ordering::Relaxed)
+        self.has_rules.load(Ordering::Acquire)
     }
 
     pub(crate) fn filter(&self) -> &NameFilter {
@@ -540,7 +541,10 @@ impl GuiMutationEngine {
     }
 
     pub fn match_element_id(&self, element_id: &str) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
-        if !self.has_rules() || element_id.is_empty() {
+        if !self.has_rules()
+            || element_id.is_empty()
+            || !self.filter.may_have(element_id.as_bytes())
+        {
             return SmallVec::new();
         }
         let Some(drawing) = self.drawing() else {
@@ -554,6 +558,9 @@ impl GuiMutationEngine {
         name: &str,
         div_addr: usize,
     ) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
+        if !self.has_rules() || !self.filter.may_have(name.as_bytes()) {
+            return SmallVec::new();
+        }
         let Some(mut drawing) = self.drawing() else {
             return SmallVec::new();
         };
@@ -567,6 +574,15 @@ impl GuiMutationEngine {
             rules.retain(|rule| matches!(rule.op, GuiMutationOp::Hide | GuiMutationOp::PatchStyle { .. }));
         }
         rules
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_rules_for_div_for_tests(
+        &self,
+        name: &str,
+        div_addr: usize,
+    ) -> SmallVec<[Arc<GuiMutationRule>; 4]> {
+        self.take_rules_for_div(name, div_addr)
     }
 
     pub(crate) fn plan_node(&self, names: &[(&str, bool)], plan: &mut NodePlan) -> bool {
@@ -886,10 +902,15 @@ unsafe fn numbered_name(elem_ptr: *const u8) -> Option<String> {
     let name = unsafe {
         read_phoenix_shared_string_bytes(name_addr as *const u8, MAX_PHOENIX_SHARED_STRING_LEN)
     }?;
-    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(name))
-        || global_decorations().filter().may_have(name);
-    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
     let number = unsafe { checked_read_at::<u64>(base, 8) }?;
+    let mut start = [0; 4];
+    let mut rest = &mut start[..];
+    let _ = rest.write_all(name).and_then(|()| write!(rest, "-{number}"));
+    let len = 4 - rest.len();
+    let start = &start[..len];
+    let is_wanted = mutation_engine().is_some_and(|engine| engine.filter().may_have(start))
+        || global_decorations().filter().may_have(start);
+    let name = std::str::from_utf8(name).ok().filter(|_| is_wanted)?;
     Some(format!("{name}-{number}"))
 }
 
@@ -907,21 +928,35 @@ unsafe fn draw_on_div(div_ptr: *mut u8, name: &str, window: *mut c_void, app: *m
     }
 }
 
+fn may_have_div_additions(
+    name: &str,
+    engine: Option<&GuiMutationEngine>,
+    decorations: &crate::decorate::Decorations,
+) -> bool {
+    let name_bytes = name.as_bytes();
+    engine.is_some_and(|engine| engine.has_rules() && engine.filter().may_have(name_bytes))
+        || (decorations.is_active() && decorations.filter().may_have(name_bytes))
+}
+
 unsafe fn draw_additions_on_div(
     div_ptr: *mut u8,
     name: &str,
     window: *mut c_void,
     app: *mut c_void,
 ) {
+    let added = HostId::parse(name);
+    let decorations = global_decorations();
+    let engine = mutation_engine();
+    if added.is_none() && !may_have_div_additions(name, engine, decorations) {
+        return;
+    }
     let (Some(engine), Some(materializer), Some(seams)) = (
-        mutation_engine(),
+        engine,
         global_materializer(),
         global_seam_coordinator(),
     ) else {
         return;
     };
-    let decorations = global_decorations();
-    let added = HostId::parse(name);
     let (rules, decorated) = match added {
         Some(_) => Default::default(),
         None => (
@@ -1088,7 +1123,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                 };
                 let out = unsafe { orig(window, elem_id_opt, ctx) };
                 done.set(Some(out));
-                if (div_ptr as usize) >= MIN_VALID_USER_PTR {
+                if crate::smooth_scroll::has_boxes() && (div_ptr as usize) >= MIN_VALID_USER_PTR {
                     unsafe {
                         let inter_ptr = *(div_ptr.add(8) as *const *const u8);
                         crate::smooth_scroll::place_box(inter_ptr, window);
@@ -1432,6 +1467,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_name_with_a_number_is_found_by_the_start_of_both() {
+        let mut elem = [0u8; 40];
+        elem[0] = 5;
+        elem[8..16].copy_from_slice(&1_300_000_000_000_000_007u64.to_le_bytes());
+        elem[16] = 3;
+        elem[17..20].copy_from_slice(b"msg");
+        global_decorations().filter().add("msg-", false);
+        assert_eq!(
+            unsafe { numbered_name(elem.as_ptr()) }.as_deref(),
+            Some("msg-1300000000000000007")
+        );
+    }
+
+    #[test]
     fn div_children_helpers_reject_bad_offset_unaligned_and_oversized_spilled_ptrs() {
         use crate::splicer::{PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, SimulatedPhoenixHostOps};
 
@@ -1464,5 +1513,124 @@ mod tests {
         assert!(read_div_children(&host, &div_buf).is_empty());
         clear_children_of_phoenix_div(&host, &mut div_buf);
         assert_eq!(host.released_count(), 0);
+    }
+
+    fn rule_for(rule_id: &str, selector: &str) -> GuiMutationRule {
+        GuiMutationRule {
+            rule_id: rule_id.to_owned(),
+            plugin_id: "test".to_owned(),
+            selector: ElementSelector::parse(selector),
+            op: GuiMutationOp::Hide,
+            priority: 0,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn non_matching_div_skips_drawing_lock_and_rebuild_in_take_rules_and_match_element_id() {
+        let engine = GuiMutationEngine::new();
+        engine.register_rule(rule_for("exact", "#channel-header-bar"));
+
+        let non_matching = "unrelated-sidebar-item";
+        assert!(
+            !engine.filter().may_have(non_matching.as_bytes()),
+            "test fixture must not collide with NameFilter slot"
+        );
+        assert_eq!(engine.drawing.lock().version, 0);
+
+        assert!(engine.take_rules_for_div(non_matching, 0x1000).is_empty());
+        assert_eq!(
+            engine.drawing.lock().version,
+            0,
+            "non-matching take_rules_for_div must return before locking/rebuilding drawing"
+        );
+
+        assert!(engine.match_element_id(non_matching).is_empty());
+        assert_eq!(
+            engine.drawing.lock().version,
+            0,
+            "non-matching match_element_id must return before locking/rebuilding drawing"
+        );
+
+        // Matching name passes NameFilter and rebuilds drawing.
+        assert_eq!(engine.take_rules_for_div("channel-header-bar", 0x2000).len(), 1);
+        assert_eq!(engine.drawing.lock().version, 1);
+        assert_eq!(engine.match_element_id("channel-header-bar").len(), 1);
+    }
+
+    #[test]
+    fn name_filter_handles_all_selector_kinds_with_no_false_negatives() {
+        // Long prefix (>= 4 bytes): filters out non-matching names before locking.
+        let engine = GuiMutationEngine::new();
+        engine.register_rule(rule_for("prefix", r#"[id^="message-item-"]"#));
+        let miss = "guild-sidebar-row";
+        assert!(!engine.filter().may_have(miss.as_bytes()));
+        assert!(engine.take_rules_for_div(miss, 0x1000).is_empty());
+        assert_eq!(engine.drawing.lock().version, 0);
+        assert_eq!(engine.take_rules_for_div("message-item-42", 0x1001).len(), 1);
+        assert_eq!(engine.match_element_id("message-item-99").len(), 1);
+
+        // Short prefix (< 4 bytes), suffix, contains, and regex set all filter bits
+        // and fall back safely to full matching.
+        let cases = [
+            ("short-prefix", r#"[id^="dm-"]"#, "dm-12345", "channel-12345"),
+            ("suffix", r#"[id$="-actions"]"#, "msg-actions", "msg-body"),
+            ("contains", r#"[id*="avatar"]"#, "user-avatar-1", "user-banner-1"),
+            ("regex", r"regex:^voice-\d+$", "voice-42", "voice-abc"),
+        ];
+        for (id, selector, matching, non_matching) in cases {
+            let engine = GuiMutationEngine::new();
+            engine.register_rule(rule_for(id, selector));
+            assert!(
+                engine.filter().may_have(matching.as_bytes()),
+                "{id}: matching name must pass NameFilter"
+            );
+            assert_eq!(
+                engine.take_rules_for_div(matching, 0x2000).len(),
+                1,
+                "{id}: take_rules_for_div must match {matching}"
+            );
+            assert_eq!(
+                engine.match_element_id(matching).len(),
+                1,
+                "{id}: match_element_id must match {matching}"
+            );
+            assert!(
+                engine.take_rules_for_div(non_matching, 0x2001).is_empty(),
+                "{id}: take_rules_for_div must not match {non_matching}"
+            );
+            assert!(
+                engine.match_element_id(non_matching).is_empty(),
+                "{id}: match_element_id must not match {non_matching}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_additions_prefilter_short_circuits_non_matching_names() {
+        use sunrise_abi::{DecorationPlace, DecoratorSpec};
+
+        let engine = GuiMutationEngine::new();
+        let decorations = crate::decorate::Decorations::default();
+
+        assert!(!may_have_div_additions("anything", Some(&engine), &decorations));
+
+        engine.register_rule(rule_for("exact", "#channel-header-bar"));
+        assert!(may_have_div_additions("channel-header-bar", Some(&engine), &decorations));
+        assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
+
+        decorations.add(DecoratorSpec {
+            plugin_id: "test".to_owned(),
+            handler_id: 1,
+            prefix: "message-username-".to_owned(),
+            place: DecorationPlace::End,
+        });
+        assert!(may_have_div_additions(
+            "message-username-123456789012345",
+            Some(&engine),
+            &decorations
+        ));
+        assert!(!may_have_div_additions("unrelated-sidebar-item", Some(&engine), &decorations));
+        assert!(HostId::parse("snr-r1").is_some());
     }
 }

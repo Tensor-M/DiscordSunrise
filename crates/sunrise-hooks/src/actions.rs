@@ -551,6 +551,11 @@ pub unsafe fn prepend_action_node(
             "action list head or node is null".to_owned(),
         ));
     }
+    if !head_slot.is_aligned() || !node.is_aligned() {
+        return Err(HooksError::Gateway(
+            "action list head or node is misaligned".to_owned(),
+        ));
+    }
     let head_atomic = unsafe { &*(head_slot as *const AtomicPtr<ActionListNode>) };
     loop {
         let current = head_atomic.load(Ordering::Acquire);
@@ -568,17 +573,19 @@ pub unsafe fn prepend_action_node(
 
 pub unsafe fn walk_action_list(head_slot: *const *mut ActionListNode) -> Vec<ActionDescriptor> {
     let mut out = Vec::new();
-    if head_slot.is_null() {
+    if head_slot.is_null() || !head_slot.is_aligned() {
         return out;
     }
     let mut cur = unsafe { (&*(head_slot as *const AtomicPtr<ActionListNode>)).load(Ordering::Acquire) };
     let mut guard = 0usize;
-    while !cur.is_null() && guard < 16_384 {
+    while !cur.is_null() && cur.is_aligned() && guard < 16_384 {
         let ctor_slot = unsafe { (*cur).ctor_slot };
-        if !ctor_slot.is_null() {
-            let ctor = unsafe { *ctor_slot };
-            let desc = unsafe { ctor() };
-            out.push(desc);
+        if !ctor_slot.is_null() && ctor_slot.is_aligned() {
+            let ctor = unsafe { *(ctor_slot as *const Option<ActionCtorFn>) };
+            if let Some(ctor) = ctor {
+                let desc = unsafe { ctor() };
+                out.push(desc);
+            }
         }
         cur = unsafe { (*cur).next.load(Ordering::Acquire) };
         guard += 1;
@@ -601,16 +608,26 @@ impl ActionListRegistrar {
                 "invalid action_list_head address".to_owned(),
             ));
         }
-        let head_slot = module_base.wrapping_add(action_list_head_rva as usize) as *mut *mut ActionListNode;
-        Ok(Self {
-            head_slot,
-            pinned_nodes: Mutex::new(Vec::new()),
-        })
+        let head_addr = usize::try_from(action_list_head_rva)
+            .ok()
+            .and_then(|rva| module_base.checked_add(rva))
+            .ok_or_else(|| {
+                HooksError::Gateway("action_list_head_rva address overflow".to_owned())
+            })?;
+        let head_slot = head_addr as *mut *mut ActionListNode;
+        unsafe { Self::from_raw_head(head_slot) }
     }
 
     pub unsafe fn from_raw_head(head_slot: *mut *mut ActionListNode) -> Result<Self, HooksError> {
         if head_slot.is_null() {
             return Err(HooksError::Gateway("head_slot is null".to_owned()));
+        }
+        if !head_slot.is_aligned() {
+            return Err(HooksError::Gateway(format!(
+                "head_slot is not aligned to {} bytes: {:p}",
+                std::mem::align_of::<*mut ActionListNode>(),
+                head_slot
+            )));
         }
         Ok(Self {
             head_slot,

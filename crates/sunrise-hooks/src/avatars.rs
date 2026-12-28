@@ -118,19 +118,43 @@ fn solve_native(pe: &PeImage, texts: &TextUsers) -> Option<u32> {
     }))
 }
 
-pub(crate) fn picture_tables(pe: &PeImage) -> Vec<u32> {
+pub(crate) fn picture_tables_in_rdata_range(
+    pe: &PeImage,
+    rdata: &[u8],
+    start: usize,
+    valid_end: usize,
+    out: &mut Vec<u32>,
+) {
     const SIZE: u64 = (PERSON_PICTURE_SIZE - RC_HEADER) as u64;
     const ALIGN: u64 = 8;
-    let words: Vec<u64> = pe
-        .rdata_bytes()
-        .chunks_exact(8)
-        .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
-        .collect();
-    let is_table = |table: &[u64]| {
-        table[1] == SIZE && table[2] == ALIGN && table[4] == table[5] && pe.va_to_rva(table[4]).is_some()
-    };
-    let tables = words.windows(6).enumerate().filter(|(_, table)| is_table(table));
-    tables.map(|(at, _)| pe.rdata.virtual_address + 8 * at as u32).collect()
+    let mut header = [0u8; 16];
+    header[..8].copy_from_slice(&SIZE.to_le_bytes());
+    header[8..].copy_from_slice(&ALIGN.to_le_bytes());
+    let search_start = start.saturating_add(8);
+    let search_end = valid_end.saturating_add(24).min(rdata.len());
+    if search_start >= search_end {
+        return;
+    }
+    let rdata_va = pe.rdata.virtual_address;
+    for rel in memchr::memmem::find_iter(&rdata[search_start..search_end], &header) {
+        let table_start = search_start + rel - 8;
+        if table_start >= valid_end || table_start % 8 != 0 || table_start + 48 > rdata.len() {
+            continue;
+        }
+        let w4 = u64::from_le_bytes(rdata[table_start + 32..table_start + 40].try_into().unwrap());
+        let w5 = u64::from_le_bytes(rdata[table_start + 40..table_start + 48].try_into().unwrap());
+        if w4 == w5 && pe.va_to_rva(w4).is_some() {
+            out.push(rdata_va + table_start as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn picture_tables(pe: &PeImage) -> Vec<u32> {
+    let rdata = pe.rdata_bytes();
+    let mut out = Vec::new();
+    picture_tables_in_rdata_range(pe, rdata, 0, rdata.len(), &mut out);
+    out
 }
 
 fn functions_calling(

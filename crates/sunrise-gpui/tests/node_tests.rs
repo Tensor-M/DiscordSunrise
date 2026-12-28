@@ -1536,7 +1536,8 @@ fn cost() {
 #[test]
 fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
     use sunrise_gpui::sidebar::{
-        install_profile_width_orig_ptr, open_dm_list_for_tests, sunrise_profile_width_detour,
+        install_profile_width_orig_ptr, open_dm_list_for_tests, reset_name_offset_for_tests,
+        sunrise_profile_width_detour,
     };
     const ELEMENT: u64 = 10;
     static GIVEN: Mutex<f32> = Mutex::new(0.0);
@@ -1545,6 +1546,7 @@ fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
         0
     }
     let (_guard, discord) = discord();
+    reset_name_offset_for_tests();
     let part = |name: &str| {
         let element = Box::leak(Box::new([0u64; 0x168 / 8]));
         unsafe { write_text(element.as_mut_ptr().add(6) as *mut u8, name) };
@@ -1573,6 +1575,22 @@ fn the_profile_is_drawn_over_the_chat_while_it_is_wider_than_the_sidebar() {
     open_dm_list_for_tests(true);
     set_width();
     assert_eq!((*GIVEN.lock(), row()), (362.0, vec![0, 1, 3, 2]));
+    // Re-running with the cached offset locked at word 6 must keep reordering unnamed containers.
+    assert_eq!(row(), vec![0, 1, 3, 2], "cached offset pass");
+    // Containers with more than MAX_PARTS (16) children are skipped before slicing.
+    let oversized = new_node();
+    unsafe {
+        for _ in 0..15 {
+            mock_push_child(inner(oversized), &list);
+        }
+        mock_push_child(inner(oversized), &panel);
+        mock_push_child(inner(oversized), &page);
+        draw(oversized);
+        let after = children_of(inner(oversized));
+        assert_eq!(after.len(), 17);
+        assert_eq!(after[15], panel, "oversized container should not rotate");
+        assert_eq!(after[16], page, "oversized container should not rotate");
+    }
     discord.engine.unregister_rule(PLUGIN, "wider");
     set_width();
     assert_eq!((*GIVEN.lock(), row()), (318.0, vec![0, 1, 2, 3]));

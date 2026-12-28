@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use sunrise_abi::{
-    Decoration, DecorationPlace, DecoratorSpec, HandlerId, NodeId, StyleProps,
+    Decoration, DecorationPlace, DecoratorSpec, HandlerId, MessageMenuItem, NodeId, StyleProps,
 };
 
 use super::*;
@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct Pending {
     decorators: Vec<DecoratorSpec>,
     menu_translate: Option<HandlerId>,
+    message_menu_items: Vec<MessageMenuItem>,
+    message_menu_shown: Vec<(HandlerId, Option<Vec<Snowflake>>, bool)>,
 }
 
 impl Pending {
@@ -22,6 +24,12 @@ impl Pending {
         }
         if let Some(handler_id) = self.menu_translate {
             bridge.show_menu_translate(plugin_id, handler_id)?;
+        }
+        for item in self.message_menu_items {
+            bridge.add_message_menu_item(item)?;
+        }
+        for (handler_id, ids, is_shown) in self.message_menu_shown {
+            bridge.show_message_menu_item(plugin_id, handler_id, ids, is_shown)?;
         }
         Ok(())
     }
@@ -41,6 +49,11 @@ struct Drawn {
 fn parse_id(id: &str) -> Result<Snowflake, RuntimeError> {
     id.parse()
         .map_err(|_| RuntimeError::InvalidArgument(format!("not an ID: {id}")))
+}
+
+fn parse_ids(ids: Option<&str>) -> Result<Option<Vec<Snowflake>>, RuntimeError> {
+    let ids: Option<Vec<String>> = ids.map(serde_json::from_str).transpose()?;
+    ids.map(|ids| ids.iter().map(|id| parse_id(id)).collect()).transpose()
 }
 
 pub(super) fn add_to<'js>(
@@ -141,11 +154,7 @@ pub(super) fn add_to<'js>(
                     return Ok(());
                 }
                 let refresh = || -> Result<(), RuntimeError> {
-                    let ids: Option<Vec<String>> =
-                        ids.as_deref().map(serde_json::from_str).transpose()?;
-                    let ids = ids
-                        .map(|ids| ids.iter().map(|id| parse_id(id)).collect::<Result<_, _>>())
-                        .transpose()?;
+                    let ids = parse_ids(ids.as_deref())?;
                     Ok(st.bridge.refresh_decorations(&st.plugin_id, handler_id, ids)?)
                 };
                 refresh().map_err(|e| throw_js(&ctx, e))
@@ -200,6 +209,92 @@ pub(super) fn add_to<'js>(
                 }
                 st.bridge
                     .hide_menu_translate(&st.plugin_id, handler_id)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "canAddMessageMenuItem",
+        Function::new(ctx.clone(), move || st.bridge.can_add_message_menu_item()).map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "addMessageMenuItem",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  label: String,
+                  icon: Option<String>,
+                  handler_id: HandlerId|
+                  -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.addMessageMenuItem")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let item = MessageMenuItem { plugin_id: st.plugin_id.clone(), handler_id, label, icon };
+                if st.is_staging() {
+                    st.pending.lock().decorators.message_menu_items.push(item);
+                    return Ok(());
+                }
+                st.bridge
+                    .add_message_menu_item(item)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "showMessageMenuItem",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  handler_id: HandlerId,
+                  ids: Option<String>,
+                  is_shown: bool|
+                  -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.showMessageMenuItem")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let ids = parse_ids(ids.as_deref()).map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    let shown = &mut st.pending.lock().decorators.message_menu_shown;
+                    shown.push((handler_id, ids, is_shown));
+                    return Ok(());
+                }
+                st.bridge
+                    .show_message_menu_item(&st.plugin_id, handler_id, ids, is_shown)
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            },
+        )
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
+
+    let st = state.clone();
+    gui.set(
+        "removeMessageMenuItem",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, handler_id: HandlerId| -> rquickjs::Result<()> {
+                st.broker
+                    .require(PluginPermission::UI_SLOTS, "gui.removeMessageMenuItem")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                if st.is_staging() {
+                    let pending = &mut st.pending.lock().decorators;
+                    pending.message_menu_items.retain(|item| item.handler_id != handler_id);
+                    pending.message_menu_shown.retain(|(shown, ..)| *shown != handler_id);
+                    return Ok(());
+                }
+                st.bridge
+                    .remove_message_menu_item(&st.plugin_id, handler_id)
                     .map_err(|e| throw_js(&ctx, e.into()))
             },
         )

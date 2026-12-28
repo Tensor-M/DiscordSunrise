@@ -34,7 +34,8 @@ use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
     NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, ReplyMove, RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch,
+    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest, RestResponse,
+    ScrollPolicy, SlotCommitBatch,
     Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
     normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
@@ -127,7 +128,9 @@ impl Loader for VirtualModuleStore {
             // SAFETY: Bytecode was produced in-process by `Module::write(false)` from the
             // compile-time embedded module source and lives in a `'static` `OnceLock` buffer,
             // satisfying QuickJS's `JS_READ_OBJ_ROM_DATA` lifetime requirement.
-            VirtualModule::Bytecode(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
+            VirtualModule::Bytecode(bytes) => {
+                memory::unlimited(|| unsafe { Module::load(ctx.clone(), bytes) })
+            }
         }
     }
 }
@@ -218,6 +221,7 @@ struct PluginHostState {
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
     expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
@@ -236,6 +240,7 @@ impl PluginHostState {
         outgoing: outgoing::MessageListeners,
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+        title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -257,6 +262,7 @@ impl PluginHostState {
             outgoing,
             plugin_ref_slot,
             svg_quotas,
+            title_bar_quotas,
             expression_menu_handler: Mutex::new(None),
         }
     }
@@ -405,6 +411,7 @@ impl PluginHostState {
         if mutations.clear_gui {
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+            self.title_bar_quotas.lock().clear_active(&self.plugin_id);
             let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
             let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
@@ -444,7 +451,7 @@ impl PluginHostState {
             self.bridge.upsert_chatbar_button(button)?;
         }
         for change in mutations.title_bar_changes {
-            change.apply(&*self.bridge, &self.plugin_id)?;
+            change.apply(&*self.bridge, &self.plugin_id, &self.title_bar_quotas)?;
         }
         for item in mutations.context_menu_items {
             self.bridge.add_context_menu_item(item)?;
@@ -480,6 +487,7 @@ impl PluginHostState {
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+        self.title_bar_quotas.lock().clear_active(&self.plugin_id);
         let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
@@ -698,6 +706,7 @@ pub struct JsHost {
     timer_alarm: Arc<timers::TimerAlarm>,
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -861,6 +870,7 @@ impl JsHost {
             timer_alarm: Arc::default(),
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            title_bar_quotas: Arc::new(Mutex::new(PluginTitleBarButtonQuotaTracker::new())),
         })
     }
 
@@ -1445,6 +1455,7 @@ impl JsHost {
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
+            self.title_bar_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -3625,6 +3636,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
+                st.title_bar_quotas.lock().clear_active(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_title_bar_buttons(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);
@@ -3863,7 +3875,7 @@ mod dispatch_tests {
     impl sunrise_abi::MediaControl for DummyBridge {
         fn watch_media(&self, _: sunrise_abi::MediaApp, _: &str, _: u32) -> Result<(), BridgeError> { Ok(()) }
         fn unwatch_media(&self, _: u32) {}
-        fn media_heard(&self, _: u32) {}
+        fn media_heard(&self, _: &str, _: u32) {}
         fn media_state(&self, _: sunrise_abi::MediaApp) -> Option<sunrise_abi::MediaState> { None }
         fn control_media(&self, _: sunrise_abi::MediaApp, _: sunrise_abi::MediaCommand) -> Result<(), BridgeError> { Ok(()) }
     }

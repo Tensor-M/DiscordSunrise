@@ -628,6 +628,28 @@ impl sunrise_abi::RowDecorator for TestBridge {
         self.decorator_calls.lock().push(format!("no-menu:{plugin_id}:{handler_id}"));
         Ok(())
     }
+    fn can_add_message_menu_item(&self) -> bool {
+        true
+    }
+    fn add_message_menu_item(&self, item: sunrise_abi::MessageMenuItem) -> Result<(), BridgeError> {
+        let sunrise_abi::MessageMenuItem { plugin_id, handler_id, label, icon } = item;
+        self.decorator_calls.lock().push(format!("item:{plugin_id}:{handler_id}:{label}:{icon:?}"));
+        Ok(())
+    }
+    fn show_message_menu_item(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        ids: Option<Vec<u64>>,
+        is_shown: bool,
+    ) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("shown:{plugin_id}:{handler_id}:{ids:?}:{is_shown}"));
+        Ok(())
+    }
+    fn remove_message_menu_item(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("no-item:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
     fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
         self.decorator_places.lock().push(spec.place.clone());
         self.decorator_calls
@@ -700,7 +722,7 @@ impl sunrise_abi::MediaControl for TestBridge {
         self.media_watches.lock().retain(|known| *known != watch);
     }
 
-    fn media_heard(&self, watch: u32) {
+    fn media_heard(&self, _plugin_id: &str, watch: u32) {
         self.media_heard.lock().push(watch);
     }
 
@@ -1129,6 +1151,130 @@ fn plugins_follow_and_control_a_known_player() {
     assert!(!after_reload.contains(&watches[0]));
     runtime.unload_plugin("media-js").expect("unload");
     assert!(bridge.media_watches.lock().is_empty());
+}
+
+#[test]
+fn media_heard_requires_permission_and_watch_ownership() {
+    let (runtime, bridge, _) = make_runtime();
+
+    let owner_src = r#"
+export default {
+    id: "owner-plugin",
+    name: "OwnerPlugin",
+    start(ctx) {
+        const id = ctx.media.watch("spotify", () => {});
+        ctx.storage.set("watch_id", String(id));
+        ctx.slots.onEvent(1, () => ctx.media.heard(id));
+        ctx.slots.onEvent(2, () => {
+            ctx.media.unwatch(id);
+            ctx.media.heard(id);
+        });
+    }
+};
+"#;
+    let owner_broker =
+        PermissionBroker::from_scopes("owner-plugin", &["storage:kv", "ui:slots", "media:control"])
+            .expect("owner broker");
+    let owner_manifest = manifest("owner-plugin", true, owner_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(owner_manifest, owner_broker, owner_src, "owner.js")
+        .expect("load owner plugin");
+
+    let watch_id: u32 = bridge
+        .kv
+        .lock()
+        .get(&("owner-plugin".to_owned(), "watch_id".to_owned()))
+        .expect("owner saved watch_id")
+        .parse()
+        .expect("numeric watch_id");
+
+    // 1. An unprivileged plugin without media:control is rejected and cannot trigger bridge.media_heard.
+    let unpriv_src = format!(
+        r#"
+export default {{
+    id: "unprivileged-plugin",
+    name: "UnprivilegedPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let unpriv_broker =
+        PermissionBroker::from_scopes("unprivileged-plugin", &["storage:kv"]).expect("unpriv broker");
+    let unpriv_manifest = manifest("unprivileged-plugin", true, unpriv_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(unpriv_manifest, unpriv_broker, &unpriv_src, "unpriv.js")
+        .expect("load unprivileged plugin");
+
+    let unpriv_result = bridge
+        .kv
+        .lock()
+        .get(&("unprivileged-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        unpriv_result.contains("permission denied"),
+        "expected permission denied, got: {unpriv_result}"
+    );
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "unprivileged plugin must not trigger bridge.media_heard"
+    );
+
+    // 2. A second plugin with media:control cannot acknowledge owner-plugin's watch.
+    let other_src = format!(
+        r#"
+export default {{
+    id: "other-media-plugin",
+    name: "OtherMediaPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let other_broker =
+        PermissionBroker::from_scopes("other-media-plugin", &["storage:kv", "media:control"])
+            .expect("other broker");
+    let other_manifest = manifest("other-media-plugin", true, other_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(other_manifest, other_broker, &other_src, "other.js")
+        .expect("load other media plugin");
+
+    let other_result = bridge
+        .kv
+        .lock()
+        .get(&("other-media-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(other_result, "ok", "non-owned watch should be a silent no-op");
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "other plugin with media:control must not trigger bridge.media_heard for another plugin's watch"
+    );
+
+    // 3. The owning plugin can still acknowledge its own watch.
+    runtime
+        .dispatch_ui_event("owner-plugin", 1, UiEvent::Click)
+        .expect("owner heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
+
+    // 4. Calling media.heard after media.unwatch is a silent no-op (in-flight teardown edge case).
+    runtime
+        .dispatch_ui_event("owner-plugin", 2, UiEvent::Click)
+        .expect("owner unwatch then heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
 }
 
 const VOLUME_PLUGIN: &str = r#"
@@ -3309,6 +3455,134 @@ globalThis.__sunrise_register({
 }
 
 #[test]
+fn title_bar_button_validation_rejects_invalid_ids_and_oversized_tooltips() {
+    let (runtime, _bridge, _frames) = make_runtime();
+
+    let cases = [
+        ("empty-id", r#"{ button_id: "", tooltip: "ok" }"#),
+        ("ws-id", r#"{ button_id: "   ", tooltip: "ok" }"#),
+        ("ctrl-id", r#"{ button_id: "bad\nid", tooltip: "ok" }"#),
+        ("long-id", r#"{ button_id: "a".repeat(65), tooltip: "ok" }"#),
+        ("long-tip", r#"{ button_id: "ok", tooltip: "t".repeat(257) }"#),
+    ];
+
+    for (plugin_id, expr) in cases {
+        let script = format!(
+            r#"globalThis.__sunrise_register({{
+                start(ctx) {{
+                    ctx.gui.addTitleBarButton(JSON.stringify({expr}));
+                }}
+            }});"#
+        );
+        let err = runtime
+            .load_js_plugin(
+                manifest(plugin_id, true, PluginPermission::UI_SLOTS),
+                &script,
+                "index.js",
+            )
+            .expect_err(&format!("expected validation failure for {plugin_id}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid argument") || msg.contains("title bar button"),
+            "unexpected error for {plugin_id}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn title_bar_button_quotas_bound_active_and_lifetime_slots_across_reloads() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Exceeding the 8-button active limit during staging must fail.
+    let overflow_active_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 9; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `btn-${i}`, tooltip: "t" }));
+            }
+        }
+    });"#;
+    let err = runtime
+        .load_js_plugin(
+            manifest("active-overflow", true, PluginPermission::UI_SLOTS),
+            overflow_active_script,
+            "index.js",
+        )
+        .expect_err("9 active title bar buttons should fail");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error, got: {err}"
+    );
+    assert!(bridge.title_bar_buttons.lock().is_empty());
+
+    // Updating an existing button must not consume a new active or lifetime slot, and
+    // repeated add-remove cycles must cap out at 32 lifetime unique IDs.
+    let lifecycle_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 8; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "v1", handler_id: 10 }));
+            }
+            // Updating an existing button must succeed.
+            ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-0", tooltip: "v2", handler_id: 10 }));
+            ctx.slots.onEvent(10, () => {
+                // Remove & add 24 more distinct IDs (total lifetime = 8 + 24 = 32).
+                for (let i = 8; i < 32; i++) {
+                    ctx.gui.removeTitleBarButton("b-0");
+                    ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "ok", handler_id: 10 }));
+                    ctx.gui.removeTitleBarButton(`b-${i}`);
+                }
+                // Re-registering a previously seen ID must still succeed.
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-0", tooltip: "reused", handler_id: 10 }));
+                // A 33rd brand-new ID must fail with quota exceeded.
+                ctx.gui.removeTitleBarButton("b-0");
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-32", tooltip: "boom", handler_id: 10 }));
+            });
+        }
+    });"#;
+    runtime
+        .load_js_plugin(
+            manifest("lifetime-plug", true, PluginPermission::UI_SLOTS),
+            lifecycle_script,
+            "index.js",
+        )
+        .expect("load 8 buttons + update");
+    assert_eq!(bridge.title_bar_buttons.lock().len(), 8);
+
+    let err = runtime
+        .dispatch_ui_event("lifetime-plug", 10, UiEvent::Click)
+        .expect_err("33rd unique button_id should fail");
+    assert!(
+        err.to_string().contains("lifetime title bar button id quota"),
+        "expected lifetime quota error, got: {err}"
+    );
+
+    // Hot-reloading the plugin with the same previously seen IDs must succeed.
+    let reload_reuse_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 8; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "reloaded", handler_id: 10 }));
+            }
+        }
+    });"#;
+    runtime
+        .reload_js_plugin("lifetime-plug", reload_reuse_script, "index.js")
+        .expect("reloading with previously seen IDs should succeed");
+
+    // Hot-reloading with a brand-new ID past the lifetime cap must still fail.
+    let reload_new_id_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "brand-new-after-reload", tooltip: "nope" }));
+        }
+    });"#;
+    let err = runtime
+        .reload_js_plugin("lifetime-plug", reload_new_id_script, "index.js")
+        .expect_err("brand-new ID after reload should fail lifetime quota");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error after reload, got: {err}"
+    );
+}
+
+#[test]
 fn plugins_keep_deleted_messages_until_they_stop() {
     let (runtime, bridge, _) = make_runtime();
     let src = r#"({
@@ -3691,6 +3965,42 @@ fn a_plugin_can_draw_before_a_button_and_take_translate_in_the_menu() {
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["menu:menu:6"]);
     runtime.dispatch_ui_event("menu", 6, UiEvent::Submit("55".to_owned())).unwrap();
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["no-menu:menu:6"]);
+}
+
+#[test]
+fn a_plugin_puts_an_item_in_the_menu_of_some_messages() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, slots } = ctx.host;
+                if (!gui.canAddMessageMenuItem()) throw new Error("no menu");
+                gui.addMessageMenuItem("Clear history", "icons/ChatX.svg", 7);
+                gui.showMessageMenuItem(7, '["1300000000000000005"]', true);
+                gui.addMessageMenuItem("Gone soon", null, 8);
+                gui.showMessageMenuItem(8, '["1300000000000000006"]', true);
+                gui.removeMessageMenuItem(8);
+                slots.onEvent(7, () => {
+                    gui.showMessageMenuItem(7, '["1300000000000000005"]', false);
+                    gui.showMessageMenuItem(7, null, false);
+                    gui.removeMessageMenuItem(7);
+                });
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("logger", false, PluginPermission::UI_SLOTS), source, "index.js")
+        .unwrap();
+    assert_eq!(*bridge.decorator_calls.lock(), [
+        r#"item:logger:7:Clear history:Some("icons/ChatX.svg")"#,
+        "shown:logger:7:Some([1300000000000000005]):true",
+    ]);
+    runtime.dispatch_ui_event("logger", 7, UiEvent::Submit("1300000000000000005".to_owned())).unwrap();
+    assert_eq!(bridge.decorator_calls.lock().split_off(2), [
+        "shown:logger:7:Some([1300000000000000005]):false",
+        "shown:logger:7:None:false",
+        "no-item:logger:7",
+    ]);
 }
 
 #[test]
