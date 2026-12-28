@@ -21,6 +21,7 @@ const guiFacade: GuiClient = {
   replaceStatusDots: (draw) => guiClient().replaceStatusDots(draw),
   canReplaceStatusDots: () => guiClient().canReplaceStatusDots(),
   showMenuTranslate: (onClick) => guiClient().showMenuTranslate(onClick),
+  addMessageMenuItem: (options) => guiClient().addMessageMenuItem(options),
   prepend: (selector, tree, ruleId) => guiClient().prepend(selector, tree, ruleId),
   append: (selector, tree, ruleId) => guiClient().append(selector, tree, ruleId),
   insertBefore: (selector, name, tree, ruleId) => guiClient().insertBefore(selector, name, tree, ruleId),

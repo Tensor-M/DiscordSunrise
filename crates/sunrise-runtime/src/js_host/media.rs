@@ -31,7 +31,8 @@ impl Watches {
             Some(run) => run,
             None => {
                 let bridge = self.state.bridge.clone();
-                Function::new(ctx.clone(), move || bridge.media_heard(watch))?
+                let plugin_id = self.state.plugin_id.clone();
+                Function::new(ctx.clone(), move || bridge.media_heard(&plugin_id, watch))?
             }
         };
         let handlers: Object = ctx.globals().get("__sunrise_ui_handlers")?;
@@ -123,8 +124,16 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
     media.set("unwatch", unwatch).map_err(make_err)?;
 
     let all = watches.clone();
-    let heard = Function::new(ctx.clone(), move |watch: u32| {
-        all.state.bridge.media_heard(watch);
+    let heard = Function::new(ctx.clone(), move |ctx: Ctx<'js>, watch: u32| {
+        all.state
+            .broker
+            .require(PluginPermission::MEDIA_CONTROL, "media.heard")
+            .map_err(|e| throw_js(&ctx, e))?;
+        let is_own = all.started.lock().iter().any(|(_, known)| *known == watch);
+        if is_own {
+            all.state.bridge.media_heard(&all.state.plugin_id, watch);
+        }
+        Ok::<(), QjsError>(())
     })
     .map_err(make_err)?;
     media.set("heard", heard).map_err(make_err)?;

@@ -11,8 +11,11 @@ use sunrise_abi::{
     RVA_RUNTIME_LEAVE,
 };
 
-use crate::account_actions::{AccountBindings, account_bindings, with_account};
-use crate::ffi_guard::{bounded_raw_slice, checked_read_at};
+use crate::account_actions::{Account, AccountBindings, account_bindings, with_account};
+use crate::ffi_guard::{
+    bounded_raw_slice, checked_aligned_user_ptr, checked_atomic_usize, checked_read_at,
+    checked_user_add, is_valid_user_addr, is_valid_user_ptr,
+};
 use crate::splicer::{PhoenixHostOps, global_materializer};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -21,7 +24,9 @@ const MAX_RETRIES: u32 = 10;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const RESULT_WORDS: usize = 128;
 const MAX_FUTURE_SIZE: usize = 0x4000;
+const MAX_FUTURE_ALIGN: usize = 4096;
 const MAX_MESSAGE_LEN: usize = 1000;
+const MAX_ERROR_ALLOC_CAPACITY: usize = 64 * 1024;
 
 const EMOJI_RESULT: ResultTags = ResultTags { pending: -2i64 as u64, failed: -1i64 as u64 };
 const STICKER_RESULT: ResultTags = ResultTags { pending: -1i64 as u64, failed: 2 };
@@ -207,6 +212,81 @@ impl DiscordString {
             len: bytes.len(),
         })
     }
+
+    /// Releases a host-allocated `DiscordString` buffer if its pointer and
+    /// capacity describe a valid non-empty user-mode span.
+    ///
+    /// # Safety
+    /// Caller must own the allocation at `self.text` with capacity `self.capacity`
+    /// and alignment `1` allocated from `host`.
+    unsafe fn dealloc_owned(self, host: &dyn PhoenixHostOps) {
+        if self.capacity > 0
+            && is_valid_user_ptr(self.text)
+            && checked_user_add(self.text as usize, self.capacity - 1).is_some()
+        {
+            host.tracking_dealloc(self.text as *mut u8, self.capacity, 1);
+        }
+    }
+}
+
+/// Stack-allocated RAII guard that always calls `bindings.leave` when exiting
+/// `inside()`, including during a panic unwind.
+struct EnteredRuntimeGuard {
+    leave: FnRuntimeLeave,
+    guard: RuntimeGuard,
+}
+
+impl Drop for EnteredRuntimeGuard {
+    fn drop(&mut self) {
+        unsafe { (self.leave)(&mut self.guard) };
+    }
+}
+
+/// Rollback guard for `StickerForm`'s up to seven `DiscordString::owned`
+/// host allocations. Releases all earlier buffers on drop if a subsequent
+/// allocation fails, and is disarmed once ownership transfers to Discord.
+struct StickerFormRollback<'a> {
+    host: &'a dyn PhoenixHostOps,
+    allocated: [Option<DiscordString>; 7],
+    count: usize,
+    disarmed: bool,
+}
+
+impl<'a> StickerFormRollback<'a> {
+    fn new(host: &'a dyn PhoenixHostOps) -> Self {
+        Self {
+            host,
+            allocated: [None; 7],
+            count: 0,
+            disarmed: false,
+        }
+    }
+
+    fn alloc(&mut self, bytes: &[u8]) -> Option<DiscordString> {
+        let string = DiscordString::owned(self.host, bytes)?;
+        if string.capacity > 0 {
+            self.allocated[self.count] = Some(string);
+            self.count += 1;
+        }
+        Some(string)
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StickerFormRollback<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        for slot in &mut self.allocated[..self.count] {
+            if let Some(string) = slot.take() {
+                unsafe { string.dealloc_owned(self.host) };
+            }
+        }
+    }
 }
 
 pub fn install_expression_upload_from_locators(
@@ -261,25 +341,38 @@ pub fn upload_expression(
     post_ui_thread_task(hwnd, move |_| start_or_retry(bindings, account, job, MAX_RETRIES))
 }
 
+enum AccountLookup {
+    Retry,
+    Unavailable,
+    Ready(usize, Runtime),
+}
+
+unsafe fn acquire_account_handles(account: Account) -> Option<(usize, Runtime)> {
+    let runtime = unsafe { read_runtime(account.record) }?;
+    let client_counter = unsafe { checked_atomic_usize(account.client) }?;
+    let runtime_counter = unsafe { checked_atomic_usize(runtime.counters) }?;
+    client_counter.fetch_add(1, Ordering::Relaxed);
+    runtime_counter.fetch_add(1, Ordering::Relaxed);
+    Some((account.client, runtime))
+}
+
 fn start_or_retry(bindings: Bindings, account: AccountBindings, job: Job, retries: u32) {
-    let mut found = None;
+    let mut lookup = AccountLookup::Retry;
     let was_free = with_account(account, |account, _window, _app| {
-        found = account.map(|account| {
-            let runtime = unsafe { read_runtime(account.record) };
-            for counters in std::iter::once(account.client).chain(runtime.map(|it| it.counters)) {
-                unsafe { &*(counters as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
-            }
-            (account.client, runtime)
-        });
+        if let Some(account) = account {
+            lookup = match unsafe { acquire_account_handles(account) } {
+                Some((client, runtime)) => AccountLookup::Ready(client, runtime),
+                None => AccountLookup::Unavailable,
+            };
+        }
     });
-    match found {
-        Some((client, Some(runtime))) => return start(bindings, client, runtime, job),
-        Some((client, None)) => {
+    match lookup {
+        AccountLookup::Ready(client, runtime) => return start(bindings, client, runtime, job),
+        AccountLookup::Unavailable => {
             tracing::warn!("Discord keeps its accounts in another way than expected");
-            release(client);
             return (job.done)(Err(UploadError::Unavailable));
         }
-        None => {}
+        AccountLookup::Retry => {}
     }
     match subclassed_hwnd().filter(|_| !was_free && retries > 0) {
         Some(hwnd) => {
@@ -294,6 +387,7 @@ fn start_or_retry(bindings: Bindings, account: AccountBindings, job: Job, retrie
 unsafe fn read_runtime(account: usize) -> Option<Runtime> {
     unsafe {
         let runtime = checked_read_at::<Runtime>(account, 0)?;
+        checked_aligned_user_ptr::<AtomicUsize>(runtime.counters)?;
         let users = checked_read_at::<[usize; 2]>(runtime.counters, 0)?;
         let is_counted = users.iter().all(|count| (1..MAX_RUNTIME_USERS).contains(count));
         (runtime.kind <= MAX_RUNTIME_KIND && is_counted).then_some(runtime)
@@ -306,13 +400,26 @@ fn inside<T>(bindings: Bindings, runtime: &Runtime, run: impl FnOnce() -> T) -> 
     if guard[0] == NOT_ENTERED {
         return None;
     }
-    let result = run();
-    unsafe { (bindings.leave)(&mut guard) };
-    Some(result)
+    let _entered = EnteredRuntimeGuard {
+        leave: bindings.leave,
+        guard,
+    };
+    Some(run())
+}
+
+fn resolve_http_addr(client: usize, http_off: usize) -> Option<usize> {
+    checked_aligned_user_ptr::<AtomicUsize>(client)?;
+    checked_user_add(client, http_off)
 }
 
 fn start(bindings: Bindings, client: usize, runtime: Runtime, job: Job) {
-    let http = client + bindings.http_off;
+    let Some(http) = checked_aligned_user_ptr::<AtomicUsize>(runtime.counters)
+        .and_then(|_| resolve_http_addr(client, bindings.http_off))
+    else {
+        release(client);
+        release(runtime.counters);
+        return (job.done)(Err(UploadError::Unavailable));
+    };
     let created = global_materializer().and_then(|materializer| {
         let host = materializer.host().as_ref();
         inside(bindings, &runtime, || unsafe {
@@ -351,6 +458,46 @@ fn start(bindings: Bindings, client: usize, runtime: Runtime, job: Job) {
 
 type Created = (BoxedFuture, ResultTags, Option<Box<(EmojiBody, NewExpression)>>);
 
+/// Validates a host-returned `(future, vtable)` fat pointer before any
+/// dereference, poll, drop, or deallocation.
+///
+/// Reads the four raw `usize` words of `FutureVtable` first so a corrupted null
+/// `poll` slot never produces an invalid Rust `fn` pointer.
+unsafe fn validate_boxed_future((future, vtable): BoxedFuture) -> Option<FutureVtable> {
+    checked_aligned_user_ptr::<FutureVtable>(vtable)?;
+    let [drop_addr, size, align, poll_addr] = unsafe { checked_read_at::<[usize; 4]>(vtable, 0) }?;
+    if align == 0 || !align.is_power_of_two() || align > MAX_FUTURE_ALIGN {
+        return None;
+    }
+    if size > MAX_FUTURE_SIZE || size % align != 0 {
+        return None;
+    }
+    if !is_valid_user_addr(poll_addr) {
+        return None;
+    }
+    if drop_addr != 0 && !is_valid_user_addr(drop_addr) {
+        return None;
+    }
+    if future == 0 || future % align != 0 {
+        return None;
+    }
+    if size > 0 {
+        checked_user_add(future, size - 1)?;
+    }
+    let drop = if drop_addr == 0 {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<usize, FnDrop>(drop_addr) })
+    };
+    let poll = unsafe { std::mem::transmute::<usize, FnPoll>(poll_addr) };
+    Some(FutureVtable {
+        drop,
+        size,
+        align,
+        poll,
+    })
+}
+
 unsafe fn create(
     host: &dyn PhoenixHostOps,
     bindings: Bindings,
@@ -369,20 +516,25 @@ unsafe fn create(
             // Discord reads the body later, so its texts stay with it.
             let body = Box::new((body, expression));
             let future = unsafe { (bindings.create_emoji)(http, server, &body.0) };
+            unsafe { validate_boxed_future(future) }?;
             Some((future, EMOJI_RESULT, Some(body)))
         }
         NewExpression::Sticker { name, tags, description, file_name, mime, file, hash } => {
-            let own = |bytes: &[u8]| DiscordString::owned(host, bytes);
+            let mut rollback = StickerFormRollback::new(host);
             let mut form = StickerForm {
-                name: own(name.as_bytes())?,
-                tags: own(tags.as_bytes())?,
-                description: own(description.as_bytes())?,
-                file_name: own(file_name.as_bytes())?,
-                mime: own(mime.as_bytes())?,
-                file: own(file)?,
-                hash: own(hash.as_bytes())?,
+                name: rollback.alloc(name.as_bytes())?,
+                tags: rollback.alloc(tags.as_bytes())?,
+                description: rollback.alloc(description.as_bytes())?,
+                file_name: rollback.alloc(file_name.as_bytes())?,
+                mime: rollback.alloc(mime.as_bytes())?,
+                file: rollback.alloc(file)?,
+                hash: rollback.alloc(hash.as_bytes())?,
             };
+            // Ownership of all allocated buffers transfers to Discord when
+            // `bindings.create_sticker` is invoked.
+            rollback.disarm();
             let future = unsafe { (bindings.create_sticker)(http, server, &mut form) };
+            unsafe { validate_boxed_future(future) }?;
             Some((future, STICKER_RESULT, None))
         }
     }
@@ -406,36 +558,81 @@ fn go_on(id: u64) {
     }
 }
 
+/// Isolated Rust-ABI boundary for polling a Discord `Pin<Box<dyn Future>>`.
+///
+/// # ABI Assumption
+/// `std::task::Context<'_>` is not `#[repr(C)]`. Passing `&mut Context<'_>` to
+/// Discord's `FnPoll` relies on Sunrise and the host Discord binary agreeing on
+/// the Rust stdlib layout of `Context<'_>` (and `Waker`). Compile-time layout
+/// assertions below guard the pointer-width alignment and minimum size
+/// invariants; replacing this Rust-ABI poll contract with a host-side task
+/// spawner is intentionally out of scope here.
+///
+/// # Safety
+/// `vtable` and `future` must have been validated by [`validate_boxed_future`],
+/// `out` must be writable for `RESULT_WORDS` `u64` words, and the caller must
+/// be inside Discord's Tokio runtime context.
+#[inline]
+unsafe fn poll_raw_future(
+    vtable: FutureVtable,
+    future: usize,
+    out: &mut [u64; RESULT_WORDS],
+    cx: &mut Context<'_>,
+) {
+    unsafe { (vtable.poll)(out.as_mut_ptr(), future as *mut c_void, cx) };
+}
+
 unsafe fn poll(upload: &Upload) -> Option<Result<(), UploadError>> {
+    let materializer = global_materializer();
+    let host = materializer.as_deref().map(|m| m.host().as_ref());
+    unsafe { poll_with_host(upload, host) }
+}
+
+unsafe fn poll_with_host(
+    upload: &Upload,
+    host: Option<&dyn PhoenixHostOps>,
+) -> Option<Result<(), UploadError>> {
+    let Some(vtable) = (unsafe { validate_boxed_future(upload.future) }) else {
+        tracing::warn!("expression upload future or vtable failed validation during poll");
+        return Some(Err(UploadError::Failed));
+    };
     let waker = Waker::from(upload.waker.clone());
     let mut cx = Context::from_waker(&waker);
     let mut out = [0u64; RESULT_WORDS];
-    let (future, vtable) = upload.future;
+    let (future, _) = upload.future;
     unsafe {
-        let vtable = &*(vtable as *const FutureVtable);
-        (vtable.poll)(out.as_mut_ptr(), future as *mut c_void, &mut cx);
+        poll_raw_future(vtable, future, &mut out, &mut cx);
         match out[0] {
             tag if tag == upload.tags.pending => None,
-            tag if tag == upload.tags.failed => Some(Err(read_error(&out[ERROR_AT..]))),
+            tag if tag == upload.tags.failed => Some(Err(read_error(&out[ERROR_AT..], host))),
             _ => Some(Ok(())),
         }
     }
 }
 
-unsafe fn read_error(error: &[u64]) -> UploadError {
-    if error[0] > MAX_CODE_TAG {
-        tracing::warn!(kind = error[0], "Discord could not send an upload");
+unsafe fn read_error(error: &[u64], host: Option<&dyn PhoenixHostOps>) -> UploadError {
+    if error.is_empty() || error[0] > MAX_CODE_TAG {
+        tracing::warn!(kind = error.first().copied(), "Discord could not send an upload");
         return UploadError::Failed;
     }
-    let at = error[ERROR_MESSAGE_AT..].as_ptr() as usize;
-    let message = unsafe {
-        checked_read_at::<DiscordString>(at, 0)
-            .and_then(|message| bounded_raw_slice(message.text, message.len, MAX_MESSAGE_LEN))
-            .and_then(|message| std::str::from_utf8(message).ok())
-    };
+    let discord_string = error
+        .get(ERROR_MESSAGE_AT..)
+        .and_then(|slice| unsafe { checked_read_at::<DiscordString>(slice.as_ptr() as usize, 0) });
+    let message = discord_string
+        .and_then(|message| unsafe { bounded_raw_slice(message.text, message.len, MAX_MESSAGE_LEN) })
+        .and_then(|message| std::str::from_utf8(message).ok())
+        .unwrap_or_default()
+        .to_owned();
+    if let (Some(host), Some(message_buf)) = (host, discord_string)
+        && message_buf.capacity > 0
+        && message_buf.len <= message_buf.capacity
+        && message_buf.capacity <= MAX_ERROR_ALLOC_CAPACITY
+    {
+        unsafe { message_buf.dealloc_owned(host) };
+    }
     UploadError::Discord {
         code: (error[0] == MAX_CODE_TAG).then_some(error[1]),
-        message: message.unwrap_or_default().to_owned(),
+        message,
     }
 }
 
@@ -447,32 +644,50 @@ fn finish(upload: Upload, result: Result<(), UploadError>) {
     (upload.done)(result);
 }
 
-unsafe fn drop_future((future, vtable): BoxedFuture) {
+unsafe fn drop_future(boxed: BoxedFuture) {
     let Some(materializer) = global_materializer() else {
         return;
     };
-    unsafe {
-        let vtable = &*(vtable as *const FutureVtable);
-        if let Some(drop) = vtable.drop {
-            drop(future as *mut c_void);
-        }
-        if (1..=MAX_FUTURE_SIZE).contains(&vtable.size) {
-            let host = materializer.host();
-            host.tracking_dealloc(future as *mut u8, vtable.size, vtable.align);
-        }
+    unsafe { drop_future_with_host(materializer.host().as_ref(), boxed) };
+}
+
+unsafe fn drop_future_with_host(host: &dyn PhoenixHostOps, boxed: BoxedFuture) {
+    let Some(vtable) = (unsafe { validate_boxed_future(boxed) }) else {
+        tracing::warn!("expression upload future or vtable failed validation during drop");
+        return;
+    };
+    let (future, _) = boxed;
+    if let Some(drop_fn) = vtable.drop {
+        unsafe { drop_fn(future as *mut c_void) };
+    }
+    if (1..=MAX_FUTURE_SIZE).contains(&vtable.size)
+        && vtable.align.is_power_of_two()
+        && vtable.align <= MAX_FUTURE_ALIGN
+    {
+        host.tracking_dealloc(future as *mut u8, vtable.size, vtable.align);
     }
 }
 
 fn release(counters: usize) {
-    let strong = unsafe { &*(counters as *const AtomicUsize) };
+    let Some(strong) = (unsafe { checked_atomic_usize(counters) }) else {
+        return;
+    };
     // The last one would have to free it, so that one is kept.
     let _ = strong.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
         (count > 1).then(|| count - 1)
     });
 }
 
+const _: () = assert!(std::mem::size_of::<Runtime>() == 2 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<FutureVtable>() == 4 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<FutureVtable>() == std::mem::align_of::<usize>());
+const _: () = assert!(std::mem::size_of::<DiscordString>() == 3 * std::mem::size_of::<usize>());
 const _: () = assert!(std::mem::size_of::<EmojiBody>() == 0x60);
 const _: () = assert!(std::mem::size_of::<StickerForm>() == 0xA8);
+// Explicit layout assertions for the Rust-ABI `FnPoll` `Context<'_>` boundary.
+const _: () = assert!(std::mem::align_of::<Context<'_>>() == std::mem::align_of::<*const ()>());
+const _: () = assert!(std::mem::size_of::<Context<'_>>() >= std::mem::size_of::<*const Waker>());
+const _: () = assert!(std::mem::size_of::<*mut Context<'_>>() == std::mem::size_of::<usize>());
 
 #[cfg(test)]
 mod tests {
@@ -645,5 +860,294 @@ mod tests {
         let locators = LocatorTable::default();
         assert!(!install_expression_upload_from_locators(0x1000, &locators, Some));
         assert!(!upload_expression(SERVER, emoji(), |_| panic!("nothing ran")));
+    }
+
+    #[test]
+    fn inside_runs_leave_on_panic_unwind() {
+        let bindings = Bindings { create_emoji, create_sticker, enter, leave, http_off: HTTP_OFF };
+        let runtime = Runtime { kind: 1, counters: 0 };
+        IS_INSIDE.set(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = inside(bindings, &runtime, || -> () {
+                assert!(IS_INSIDE.get());
+                panic!("simulated callback panic");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert!(!IS_INSIDE.get(), "bindings.leave must run during panic unwind");
+    }
+
+    #[test]
+    fn sticker_form_mid_allocation_failure_releases_all_earlier_buffers() {
+        struct FailingHostOps<'a> {
+            inner: &'a SimulatedPhoenixHostOps,
+            fail_on: usize,
+            allocs: AtomicUsize,
+        }
+
+        impl PhoenixHostOps for FailingHostOps<'_> {
+            fn tracking_alloc(&self, size: usize, align: usize) -> *mut u8 {
+                let n = self.allocs.fetch_add(1, Ordering::AcqRel);
+                if n == self.fail_on {
+                    return std::ptr::null_mut();
+                }
+                self.inner.tracking_alloc(size, align)
+            }
+
+            fn tracking_dealloc(&self, ptr: *mut u8, size: usize, align: usize) {
+                self.inner.tracking_dealloc(ptr, size, align);
+            }
+
+            fn read_live_bytes(&self) -> i64 {
+                self.inner.read_live_bytes()
+            }
+
+            fn gpui_div_new(&self, out_div: &mut [u8; crate::splicer::PHOENIX_DIV_SIZE]) {
+                self.inner.gpui_div_new(out_div);
+            }
+
+            fn gpui_div_into_any(
+                &self,
+                div_buf: &mut [u8; crate::splicer::PHOENIX_DIV_SIZE],
+            ) -> crate::splicer::PhoenixAnyElement {
+                self.inner.gpui_div_into_any(div_buf)
+            }
+
+            fn gpui_style_default(&self, out_style: &mut [u8; crate::seams::STYLE_REFINEMENT_SIZE]) {
+                self.inner.gpui_style_default(out_style);
+            }
+
+            fn div_children_offset(&self) -> usize {
+                self.inner.div_children_offset()
+            }
+
+            fn interactivity_style_ptr_offset(&self) -> usize {
+                self.inner.interactivity_style_ptr_offset()
+            }
+
+            fn release_any_element(&self, elem: crate::splicer::PhoenixAnyElement) {
+                self.inner.release_any_element(elem);
+            }
+        }
+
+        let sticker = NewExpression::Sticker {
+            name: "Wave".to_owned(),
+            tags: "wave".to_owned(),
+            description: "friendly wave".to_owned(),
+            file_name: "wave.png".to_owned(),
+            mime: "image/png".to_owned(),
+            file: b"file-bytes".to_vec(),
+            hash: "8c7dd922ad47494fc02c388e12c00eac".to_owned(),
+        };
+        let bindings = Bindings { create_emoji, create_sticker, enter, leave, http_off: HTTP_OFF };
+
+        // Simulate failure on every allocation index 0..7 and confirm zero leaked bytes.
+        for fail_on in 0..7 {
+            let sim = SimulatedPhoenixHostOps::new(64);
+            let failing = FailingHostOps {
+                inner: &sim,
+                fail_on,
+                allocs: AtomicUsize::new(0),
+            };
+            let created = unsafe { create(&failing, bindings, 4096 + HTTP_OFF, SERVER, sticker.clone()) };
+            assert!(created.is_none(), "allocation failure at index {fail_on} should fail create");
+            assert_eq!(
+                sim.read_live_bytes(),
+                0,
+                "SimulatedPhoenixHostOps must report zero leaked bytes when allocation {fail_on} fails"
+            );
+        }
+    }
+
+    #[test]
+    fn poll_reclaims_owned_host_error_message_buffer() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        let bindings = Bindings { create_emoji, create_sticker, enter, leave, http_off: HTTP_OFF };
+        let runtime = Runtime { kind: 1, counters: 0 };
+        let text = b"Maximum number of stickers reached";
+        let owned = DiscordString::owned(&host, text).expect("host alloc should succeed");
+        assert_eq!(host.read_live_bytes(), text.len() as i64);
+
+        ANSWER.set([
+            EMOJI_RESULT.failed,
+            1,
+            30039,
+            owned.capacity as u64,
+            owned.text as u64,
+            owned.len as u64,
+        ]);
+        let upload = Upload {
+            bindings,
+            runtime,
+            future: future(),
+            tags: EMOJI_RESULT,
+            client: 0,
+            waker: Arc::new(UploadWaker { id: 0, is_queued: AtomicBool::new(false) }),
+            done: Box::new(|_| ()),
+            _body: None,
+        };
+        let polled = inside(bindings, &runtime, || unsafe { poll_with_host(&upload, Some(&host)) });
+        assert_eq!(
+            polled,
+            Some(Some(Err(UploadError::Discord {
+                code: Some(30039),
+                message: "Maximum number of stickers reached".to_owned(),
+            })))
+        );
+        assert_eq!(host.read_live_bytes(), 0, "owned error message buffer must be reclaimed");
+    }
+
+    #[test]
+    fn pointer_guards_reject_invalid_client_counters_and_http_addresses() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        // `release` ignores null, below-min, above-max, and misaligned pointers without crashing.
+        let valid_counter = AtomicUsize::new(2);
+        let valid_addr = &raw const valid_counter as usize;
+        for bad in [
+            0,
+            MIN_VALID_USER_PTR - 8,
+            MAX_VALID_USER_PTR + 1,
+            (MAX_VALID_USER_PTR & !7) + 8,
+            valid_addr + 1,
+        ] {
+            release(bad);
+        }
+        assert_eq!(valid_counter.load(Ordering::Acquire), 2);
+
+        // `acquire_account_handles` rejects invalid client or runtime.counters without dereferencing.
+        let rt_counters = [AtomicUsize::new(2), AtomicUsize::new(1)];
+        let good_record = [1usize, rt_counters.as_ptr() as usize];
+        let bad_client_account = Account {
+            record: good_record.as_ptr() as usize,
+            client: valid_addr + 1,
+            id: [1, 2],
+        };
+        assert!(unsafe { acquire_account_handles(bad_client_account) }.is_none());
+        assert_eq!(rt_counters[0].load(Ordering::Acquire), 2);
+
+        let misaligned_rt_record = [1usize, rt_counters.as_ptr() as usize + 1];
+        let bad_rt_account = Account {
+            record: misaligned_rt_record.as_ptr() as usize,
+            client: valid_addr,
+            id: [1, 2],
+        };
+        assert!(unsafe { acquire_account_handles(bad_rt_account) }.is_none());
+        assert_eq!(valid_counter.load(Ordering::Acquire), 2);
+
+        // `start` rejects null, misaligned, or overflowing client/http/counters addresses.
+        let bindings = Bindings {
+            create_emoji,
+            create_sticker,
+            enter,
+            leave,
+            http_off: usize::MAX,
+        };
+        let done_result: Arc<Mutex<Option<Result<(), UploadError>>>> = Arc::new(Mutex::new(None));
+        let done_clone = done_result.clone();
+        let job = Job {
+            server: SERVER,
+            expression: emoji(),
+            done: Box::new(move |res| {
+                *done_clone.lock() = Some(res);
+            }),
+        };
+        let runtime = Runtime {
+            kind: 1,
+            counters: rt_counters.as_ptr() as usize,
+        };
+        start(bindings, valid_addr, runtime, job);
+        assert_eq!(*done_result.lock(), Some(Err(UploadError::Unavailable)));
+        // `release` decremented both counters from 2 -> 1 (preserving the floor of 1).
+        assert_eq!(valid_counter.load(Ordering::Acquire), 1);
+        assert_eq!(rt_counters[0].load(Ordering::Acquire), 1);
+
+        // `resolve_http_addr` rejects null, misaligned, and overflowing addresses.
+        assert_eq!(resolve_http_addr(0, 8), None);
+        assert_eq!(resolve_http_addr(valid_addr + 1, 8), None);
+        assert_eq!(resolve_http_addr(valid_addr, usize::MAX), None);
+        assert_eq!(resolve_http_addr(valid_addr, 8), Some(valid_addr + 8));
+    }
+
+    #[test]
+    fn poll_and_drop_future_validate_future_and_vtable_invariants() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        let host = SimulatedPhoenixHostOps::new(64);
+        let bindings = Bindings { create_emoji, create_sticker, enter, leave, http_off: HTTP_OFF };
+        let runtime = Runtime { kind: 1, counters: 0 };
+
+        // Valid non-ZST future allocated via host is dropped and deallocated cleanly.
+        DROPS.set(0);
+        let valid_vtable = FutureVtable {
+            drop: Some(count_drop),
+            size: 32,
+            align: 8,
+            poll: poll_answer,
+        };
+        let buf = host.tracking_alloc(32, 8);
+        assert_eq!(host.read_live_bytes(), 32);
+        unsafe { drop_future_with_host(&host, (buf as usize, &raw const valid_vtable as usize)) };
+        assert_eq!(DROPS.get(), 1);
+        assert_eq!(host.read_live_bytes(), 0);
+
+        // Invalid vtable pointers (null, low, high, misaligned) rejected in poll and drop_future.
+        let vtable_addr = &raw const valid_vtable as usize;
+        for bad_vtable in [
+            0,
+            MIN_VALID_USER_PTR - 8,
+            MAX_VALID_USER_PTR + 1,
+            vtable_addr + 1,
+        ] {
+            let boxed = (MIN_VALID_USER_PTR, bad_vtable);
+            assert!(unsafe { validate_boxed_future(boxed) }.is_none());
+            unsafe { drop_future_with_host(&host, boxed) };
+            let upload = Upload {
+                bindings,
+                runtime,
+                future: boxed,
+                tags: EMOJI_RESULT,
+                client: 0,
+                waker: Arc::new(UploadWaker { id: 0, is_queued: AtomicBool::new(false) }),
+                done: Box::new(|_| ()),
+                _body: None,
+            };
+            assert_eq!(
+                unsafe { poll_with_host(&upload, Some(&host)) },
+                Some(Err(UploadError::Failed))
+            );
+        }
+
+        // Invalid vtable fields: align == 0, non-power-of-two align, oversized align,
+        // oversized size, size not a multiple of align, null poll, bad drop, misaligned future.
+        let dummy_buf = [0u64; 8];
+        let dummy_future = dummy_buf.as_ptr() as usize;
+        let poll_addr = poll_answer as *const () as usize;
+        let drop_addr = count_drop as *const () as usize;
+
+        let bad_vtables: [[usize; 4]; 8] = [
+            [drop_addr, 16, 0, poll_addr],                    // align == 0
+            [drop_addr, 12, 3, poll_addr],                    // non-power-of-two align
+            [drop_addr, MAX_FUTURE_ALIGN * 2, MAX_FUTURE_ALIGN * 2, poll_addr], // align > MAX_FUTURE_ALIGN
+            [drop_addr, MAX_FUTURE_SIZE + 8, 8, poll_addr],   // size > MAX_FUTURE_SIZE
+            [drop_addr, 12, 8, poll_addr],                    // size % align != 0
+            [drop_addr, 16, 8, 0],                            // null poll fn
+            [0x1234, 16, 8, poll_addr],                       // invalid drop fn
+            [drop_addr, 16, 8, 0x1234],                       // invalid poll fn
+        ];
+        DROPS.set(0);
+        for raw_vt in &bad_vtables {
+            let boxed = (dummy_future, raw_vt.as_ptr() as usize);
+            assert!(unsafe { validate_boxed_future(boxed) }.is_none());
+            unsafe { drop_future_with_host(&host, boxed) };
+        }
+        // Misaligned future and null future for valid vtable.
+        for bad_future in [0, dummy_future + 1, MIN_VALID_USER_PTR - 8, MAX_VALID_USER_PTR & !7] {
+            let boxed = (bad_future, vtable_addr);
+            assert!(unsafe { validate_boxed_future(boxed) }.is_none());
+            unsafe { drop_future_with_host(&host, boxed) };
+        }
+        assert_eq!(DROPS.get(), 0, "invalid futures/vtables must never invoke drop");
+        assert_eq!(host.read_live_bytes(), 0);
     }
 }

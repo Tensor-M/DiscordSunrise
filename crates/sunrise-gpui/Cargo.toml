@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "slot_fallback_bench"
 harness = false
+
+[[bench]]
+name = "div_prefilter_bench"
+harness = false
