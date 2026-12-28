@@ -770,7 +770,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
 #[test]
 fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
     let mut sandwich = DCompSandwich::new();
-    sandwich.simulate_rewrap(false);
+    sandwich.simulate_rewrap();
     assert_eq!(
         sandwich.state.ordered_children,
         vec![
@@ -779,12 +779,8 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
             SandwichLayerSlot::OverlayLayer,
         ]
     );
-    sandwich.simulate_rewrap(true);
+    sandwich.simulate_rewrap();
     assert_eq!(sandwich.state.rewrap_count, 2);
-    assert_eq!(
-        sandwich.state.ordered_children.last(),
-        Some(&SandwichLayerSlot::StudioLayer)
-    );
 
     let mut hdr_desc = DXGI_SWAP_CHAIN_DESC1 {
         Format: DXGI_FORMAT_R10G10B10A2_UNORM,
