@@ -1,8 +1,8 @@
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-use memmap2::Mmap;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use sunrise_abi::{BuildFingerprint, LOCATOR_SCHEMA_VERSION};
@@ -94,7 +94,7 @@ pub struct RustLocation {
 }
 
 pub struct PeImage {
-    mmap: Mmap,
+    bytes: Vec<u8>,
     pub file_size: u64,
     pub image_base: u64,
     pub size_of_image: u32,
@@ -115,50 +115,64 @@ pub struct PeImage {
 
 impl PeImage {
     pub fn open_readonly(path: &Path) -> Result<Self, HooksError> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_ALL)
             .open(path)?;
-        let file_size = file.metadata()?.len();
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(mmap, file_size)
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let file_size = bytes.len() as u64;
+        Self::parse(bytes, file_size)
     }
 
-    fn parse(mmap: Mmap, file_size: u64) -> Result<Self, HooksError> {
-        let bytes: &[u8] = &mmap;
+    fn parse(bytes: Vec<u8>, file_size: u64) -> Result<Self, HooksError> {
         if bytes.len() < 0x100 {
             return Err(HooksError::InvalidPe("file too small".to_owned()));
         }
-        if read_u16(bytes, 0)? != IMAGE_DOS_SIGNATURE {
+        if read_u16(&bytes, 0)? != IMAGE_DOS_SIGNATURE {
             return Err(HooksError::InvalidPe("missing MZ signature".to_owned()));
         }
-        let e_lfanew = read_u32(bytes, 0x3C)? as usize;
-        if read_u32(bytes, e_lfanew)? != IMAGE_NT_SIGNATURE {
+        let e_lfanew = read_u32(&bytes, 0x3C)? as usize;
+        if read_u32(&bytes, e_lfanew)? != IMAGE_NT_SIGNATURE {
             return Err(HooksError::InvalidPe("missing PE signature".to_owned()));
         }
-        let coff_off = e_lfanew + 4;
-        let num_sections = read_u16(bytes, coff_off + 2)? as usize;
-        let opt_size = read_u16(bytes, coff_off + 16)? as usize;
-        let opt_off = coff_off + 20;
-        if read_u16(bytes, opt_off)? != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        let coff_off = e_lfanew
+            .checked_add(4)
+            .ok_or_else(|| HooksError::InvalidPe("coff header offset overflow".to_owned()))?;
+        let opt_off = coff_off
+            .checked_add(20)
+            .ok_or_else(|| HooksError::InvalidPe("optional header offset overflow".to_owned()))?;
+        let num_sections = read_u16(&bytes, coff_off + 2)? as usize;
+        let opt_size = read_u16(&bytes, coff_off + 16)? as usize;
+        if opt_size < 112 {
+            return Err(HooksError::InvalidPe(
+                "optional header too small for PE32+".to_owned(),
+            ));
+        }
+        let opt_end = opt_off
+            .checked_add(opt_size)
+            .ok_or_else(|| HooksError::InvalidPe("optional header offset overflow".to_owned()))?;
+        let opt_bytes = bytes
+            .get(opt_off..opt_end)
+            .ok_or_else(|| HooksError::InvalidPe("truncated optional header".to_owned()))?;
+        if read_u16(opt_bytes, 0)? != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
             return Err(HooksError::InvalidPe("expected PE32+ image".to_owned()));
         }
-        let entry_rva = read_u32(bytes, opt_off + 16)?;
-        let image_base = read_u64(bytes, opt_off + 24)?;
-        let size_of_image = read_u32(bytes, opt_off + 56)?;
-        let dll_characteristics = read_u16(bytes, opt_off + 70)?;
-        let num_rvas = read_u32(bytes, opt_off + 108)? as usize;
+        let entry_rva = read_u32(opt_bytes, 16)?;
+        let image_base = read_u64(opt_bytes, 24)?;
+        let size_of_image = read_u32(opt_bytes, 56)?;
+        let dll_characteristics = read_u16(opt_bytes, 70)?;
+        let num_rvas = read_u32(opt_bytes, 108)? as usize;
 
+        let max_dirs = ((opt_size - 112) / 8).min(16);
         let mut data_dirs = [DataDirectory { rva: 0, size: 0 }; 16];
-        for (i, dir) in data_dirs.iter_mut().enumerate().take(num_rvas.min(16)) {
-            let off = opt_off + 112 + i * 8;
-            dir.rva = read_u32(bytes, off)?;
-            dir.size = read_u32(bytes, off + 4)?;
+        for (i, dir) in data_dirs.iter_mut().enumerate().take(num_rvas.min(max_dirs)) {
+            let off = 112 + i * 8;
+            dir.rva = read_u32(opt_bytes, off)?;
+            dir.size = read_u32(opt_bytes, off + 4)?;
         }
 
-        let sec_table_off = opt_off
-            .checked_add(opt_size)
-            .ok_or_else(|| HooksError::InvalidPe("section table offset overflow".to_owned()))?;
+        let sec_table_off = opt_end;
         let mut sections = Vec::with_capacity(num_sections);
         for i in 0..num_sections {
             let off = i
@@ -170,7 +184,7 @@ impl PeImage {
             }
             let mut name = [0u8; 8];
             name.copy_from_slice(&bytes[off..off + 8]);
-            let raw_offset = read_u32(bytes, off + 20)?;
+            let raw_offset = read_u32(&bytes, off + 20)?;
             if (raw_offset as usize) > bytes.len() {
                 return Err(HooksError::InvalidPe(
                     "section raw offset exceeds file size".to_owned(),
@@ -178,11 +192,11 @@ impl PeImage {
             }
             sections.push(PeSection {
                 name,
-                virtual_size: read_u32(bytes, off + 8)?,
-                virtual_address: read_u32(bytes, off + 12)?,
-                raw_size: read_u32(bytes, off + 16)?,
+                virtual_size: read_u32(&bytes, off + 8)?,
+                virtual_address: read_u32(&bytes, off + 12)?,
+                raw_size: read_u32(&bytes, off + 16)?,
                 raw_offset,
-                characteristics: read_u32(bytes, off + 36)?,
+                characteristics: read_u32(&bytes, off + 36)?,
             });
         }
 
@@ -214,7 +228,7 @@ impl PeImage {
         };
 
         let mut pe = Self {
-            mmap,
+            bytes,
             file_size,
             image_base,
             size_of_image,
@@ -237,16 +251,16 @@ impl PeImage {
     }
 
     pub fn raw_bytes(&self) -> &[u8] {
-        &self.mmap
+        &self.bytes
     }
 
     pub fn section_bytes(&self, sec: &PeSection) -> &[u8] {
         let start = sec.raw_offset as usize;
-        if start >= self.mmap.len() {
+        if start >= self.bytes.len() {
             return &[];
         }
-        let len = (sec.raw_size as usize).min(self.mmap.len() - start);
-        &self.mmap[start..start + len]
+        let len = (sec.raw_size as usize).min(self.bytes.len() - start);
+        &self.bytes[start..start + len]
     }
 
     pub fn text_bytes(&self) -> &[u8] {
@@ -257,22 +271,33 @@ impl PeImage {
         self.section_bytes(&self.rdata)
     }
 
-    pub fn rva_to_raw(&self, rva: u32) -> Option<usize> {
+    fn section_for_rva(&self, rva: u32) -> Option<&PeSection> {
         if self.text.contains_rva(rva) {
-            return self.text.rva_to_raw(rva);
+            return Some(&self.text);
         }
         if self.rdata.contains_rva(rva) {
-            return self.rdata.rva_to_raw(rva);
+            return Some(&self.rdata);
         }
         if self.data.contains_rva(rva) {
-            return self.data.rva_to_raw(rva);
+            return Some(&self.data);
         }
-        for sec in &self.sections {
-            if sec.contains_rva(rva) {
-                return sec.rva_to_raw(rva);
-            }
+        self.sections.iter().find(|sec| sec.contains_rva(rva))
+    }
+
+    fn rva_section_tail(&self, rva: u32) -> Option<&[u8]> {
+        let sec = self.section_for_rva(rva)?;
+        let raw = sec.rva_to_raw(rva)?;
+        let sec_end = (sec.raw_offset as usize)
+            .checked_add(sec.raw_size as usize)?
+            .min(self.bytes.len());
+        if raw > sec_end {
+            return None;
         }
-        None
+        self.bytes.get(raw..sec_end)
+    }
+
+    pub fn rva_to_raw(&self, rva: u32) -> Option<usize> {
+        self.section_for_rva(rva)?.rva_to_raw(rva)
     }
 
     pub fn va_to_rva(&self, va: u64) -> Option<u32> {
@@ -285,9 +310,7 @@ impl PeImage {
     }
 
     pub fn slice_rva(&self, rva: u32, len: usize) -> Option<&[u8]> {
-        let raw = self.rva_to_raw(rva)?;
-        let end = raw.checked_add(len)?;
-        self.mmap.get(raw..end)
+        self.rva_section_tail(rva)?.get(..len)
     }
 
     pub fn read_u32_rva(&self, rva: u32) -> Option<u32> {
@@ -311,7 +334,7 @@ impl PeImage {
             return None;
         }
         let off = self.pdata_raw_offset + index * 12;
-        let bytes = self.mmap.get(off..off + 12)?;
+        let bytes = self.bytes.get(off..off + 12)?;
         Some(RuntimeFunction {
             begin_rva: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             end_rva: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
@@ -393,11 +416,10 @@ impl PeImage {
         let Some(cfg) = self.guard_cf else {
             return false;
         };
-        let Some(table_raw) = self.rva_to_raw(cfg.table_rva) else {
+        let Some(total) = cfg.count.checked_mul(cfg.entry_stride) else {
             return false;
         };
-        let total = cfg.count.saturating_mul(cfg.entry_stride);
-        let Some(table) = self.mmap.get(table_raw..table_raw.saturating_add(total)) else {
+        let Some(table) = self.slice_rva(cfg.table_rva, total) else {
             return false;
         };
         let mut lo = 0usize;
@@ -428,9 +450,13 @@ impl PeImage {
         };
         let bytes = self.raw_bytes();
         while pos.checked_add(20).is_some_and(|end| end <= bytes.len()) {
-            let ilt_rva = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let name_rva = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap());
-            let iat_rva = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
+            let (Ok(ilt_rva), Ok(name_rva), Ok(iat_rva)) = (
+                read_u32(bytes, pos),
+                read_u32(bytes, pos + 12),
+                read_u32(bytes, pos + 16),
+            ) else {
+                break;
+            };
             if name_rva == 0 {
                 break;
             }
@@ -438,8 +464,7 @@ impl PeImage {
                 let thunk_rva = if ilt_rva != 0 { ilt_rva } else { iat_rva };
                 if let Some(mut tpos) = self.rva_to_raw(thunk_rva) {
                     let mut idx = 0u32;
-                    while tpos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
-                        let thunk = u64::from_le_bytes(bytes[tpos..tpos + 8].try_into().unwrap());
+                    while let Ok(thunk) = read_u64(bytes, tpos) {
                         if thunk == 0 {
                             break;
                         }
@@ -457,7 +482,10 @@ impl PeImage {
                                 });
                             }
                         }
-                        tpos += 8;
+                        let Some(next_tpos) = tpos.checked_add(8) else {
+                            break;
+                        };
+                        tpos = next_tpos;
                         let Some(next_idx) = idx.checked_add(1) else {
                             break;
                         };
@@ -479,8 +507,7 @@ impl PeImage {
     }
 
     pub fn read_cstr_rva(&self, rva: u32) -> Option<String> {
-        let raw = self.rva_to_raw(rva)?;
-        let tail = self.mmap.get(raw..)?;
+        let tail = self.rva_section_tail(rva)?;
         let end = memchr::memchr(0, tail).unwrap_or(tail.len().min(256));
         Some(String::from_utf8_lossy(&tail[..end]).into_owned())
     }
@@ -521,8 +548,11 @@ impl PeImage {
 
         let mut pos = reloc_start;
         while pos.checked_add(8).is_some_and(|end| end <= reloc_end) {
-            let page_rva = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let block_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let (Ok(page_rva), Ok(block_size)) = (read_u32(bytes, pos), read_u32(bytes, pos + 4))
+            else {
+                break;
+            };
+            let block_size = block_size as usize;
             let Some(next_pos) = pos.checked_add(block_size) else {
                 break;
             };
@@ -549,7 +579,9 @@ impl PeImage {
                 if raw.checked_add(8).is_none_or(|end| end > rdata_raw_end) {
                     continue;
                 }
-                let target_va = u64::from_le_bytes(bytes[raw..raw + 8].try_into().unwrap());
+                let Ok(target_va) = read_u64(bytes, raw) else {
+                    continue;
+                };
                 if target_va < img_base || target_va >= img_end {
                     continue;
                 }
@@ -564,7 +596,9 @@ impl PeImage {
                 if raw.checked_add(24).is_none_or(|end| end > rdata_raw_end) {
                     continue;
                 }
-                let path_len = u64::from_le_bytes(bytes[raw + 8..raw + 16].try_into().unwrap());
+                let Ok(path_len) = read_u64(bytes, raw + 8) else {
+                    continue;
+                };
                 if !(8..=320).contains(&path_len) {
                     continue;
                 }
@@ -580,8 +614,11 @@ impl PeImage {
                 }
                 let path_bytes = &bytes[path_raw..path_end];
                 if path_bytes.len() >= 3 && &path_bytes[path_bytes.len() - 3..] == b".rs" {
-                    let line = u32::from_le_bytes(bytes[raw + 16..raw + 20].try_into().unwrap());
-                    let col = u32::from_le_bytes(bytes[raw + 20..raw + 24].try_into().unwrap());
+                    let (Ok(line), Ok(col)) =
+                        (read_u32(bytes, raw + 16), read_u32(bytes, raw + 20))
+                    else {
+                        continue;
+                    };
                     if line == 0 || line > 200_000 || col > 4_000 {
                         continue;
                     }
@@ -610,19 +647,18 @@ impl PeImage {
                 return v;
             }
             let sig = VS_FIXEDFILEINFO_SIGNATURE.to_le_bytes();
-            if let Some(pos) = memchr::memmem::find(bytes, &sig) {
-                if pos + 16 <= bytes.len() {
-                    let ms = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
-                    let ls = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap());
-                    let major = ms >> 16;
-                    let minor = ms & 0xFFFF;
-                    let build = ls >> 16;
-                    let rev = ls & 0xFFFF;
-                    if rev == 0 {
-                        return format!("{major}.{minor}.{build}");
-                    }
-                    return format!("{major}.{minor}.{build}.{rev}");
+            if let Some(pos) = memchr::memmem::find(bytes, &sig)
+                && let (Some(ms_off), Some(ls_off)) = (pos.checked_add(8), pos.checked_add(12))
+                && let (Ok(ms), Ok(ls)) = (read_u32(bytes, ms_off), read_u32(bytes, ls_off))
+            {
+                let major = ms >> 16;
+                let minor = ms & 0xFFFF;
+                let build = ls >> 16;
+                let rev = ls & 0xFFFF;
+                if rev == 0 {
+                    return format!("{major}.{minor}.{build}");
                 }
+                return format!("{major}.{minor}.{build}.{rev}");
             }
         }
         "0.0.0".to_owned()
@@ -715,22 +751,31 @@ fn path_ends_with_normalized(path: &[u8], normalized_suffix: &[u8]) -> bool {
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Result<u16, HooksError> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32, HooksError> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_u64(bytes: &[u8], off: usize) -> Result<u64, HooksError> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     let slice = bytes
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| HooksError::InvalidPe("unexpected eof".to_owned()))?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -1020,5 +1065,230 @@ mod tests {
         let (ptrs, locs) = pe.scan_rdata_relocs_and_locations(&["src/main.rs"]);
         assert_eq!(ptrs.get(&0x1040).map(Vec::as_slice), Some(&[0x2010][..]));
         assert!(locs.is_empty());
+    }
+
+    #[test]
+    fn slice_rva_rejects_cross_section_reads_and_bss() {
+        let mut buf = build_minimal_pe(
+            0x1000,
+            &[
+                SectionSpec {
+                    name: b".text",
+                    virtual_size: 0x200,
+                    virtual_address: 0x1000,
+                    raw_size: 0x200,
+                    raw_offset: 0x400,
+                },
+                SectionSpec {
+                    name: b".rdata",
+                    virtual_size: 0x200,
+                    virtual_address: 0x2000,
+                    raw_size: 0x200,
+                    raw_offset: 0x600,
+                },
+                SectionSpec {
+                    name: b".data",
+                    virtual_size: 0x200,
+                    virtual_address: 0x3000,
+                    raw_size: 0x200,
+                    raw_offset: 0x800,
+                },
+                SectionSpec {
+                    name: b".bss",
+                    virtual_size: 0x200,
+                    virtual_address: 0x4000,
+                    raw_size: 0,
+                    raw_offset: 0,
+                },
+            ],
+        );
+        buf[0x5F0..0x600].fill(0xAA);
+        buf[0x600..0x610].fill(0xBB);
+
+        let pe = open_pe_from_bytes(&buf).expect("parse valid PE");
+        // Reading strictly within .text succeeds.
+        assert_eq!(pe.slice_rva(0x11F0, 0x10), Some(&[0xAA; 0x10][..]));
+        // Reading past .text raw_size into adjacent .rdata raw bytes is rejected.
+        assert_eq!(pe.slice_rva(0x11F0, 0x11), None);
+        assert_eq!(pe.slice_rva(0x11F0, 0x20), None);
+        // .bss has raw_size == 0 and must return None from slice_rva.
+        assert_eq!(pe.slice_rva(0x4000, 0), None);
+        assert_eq!(pe.slice_rva(0x4000, 4), None);
+    }
+
+    #[test]
+    fn read_cstr_rva_and_guard_cf_respect_section_bounds() {
+        let mut buf = build_minimal_pe(
+            0x1000,
+            &[
+                SectionSpec {
+                    name: b".text",
+                    virtual_size: 0x200,
+                    virtual_address: 0x1000,
+                    raw_size: 0x200,
+                    raw_offset: 0x400,
+                },
+                SectionSpec {
+                    name: b".rdata",
+                    virtual_size: 0x200,
+                    virtual_address: 0x2000,
+                    raw_size: 0x200,
+                    raw_offset: 0x600,
+                },
+                SectionSpec {
+                    name: b".data",
+                    virtual_size: 0x200,
+                    virtual_address: 0x3000,
+                    raw_size: 0x200,
+                    raw_offset: 0x800,
+                },
+            ],
+        );
+
+        // Place unterminated ASCII at end of .rdata and continuation bytes at start of .data.
+        buf[0x7FC..0x800].copy_from_slice(b"ABCD");
+        buf[0x800..0x805].copy_from_slice(b"EFGH\0");
+
+        // Configure Load Config directory (index 10) at RVA 0x2000 (raw 0x600).
+        write_u32(&mut buf, OPT_OFF + 112 + 10 * 8, 0x2000);
+        write_u32(&mut buf, OPT_OFF + 112 + 10 * 8 + 4, 0xA0);
+        let image_base: u64 = 0x0000_0001_4000_0000;
+        // Guard CF table starts at RVA 0x21F8 (8 bytes left in .rdata), but claims 3 entries (12 bytes),
+        // spilling 4 bytes into .data.
+        write_u64(&mut buf, 0x600 + 0x80, image_base + 0x21F8);
+        write_u64(&mut buf, 0x600 + 0x88, 3);
+        write_u32(&mut buf, 0x600 + 0x90, 0);
+        write_u32(&mut buf, 0x7F8, 0x1010);
+        write_u32(&mut buf, 0x7FC, 0x1020);
+        write_u32(&mut buf, 0x800, 0x1030);
+
+        let pe = open_pe_from_bytes(&buf).expect("parse PE");
+        // Overwrite .rdata end for cstr check via a second image so bytes aren't shared.
+        assert!(!pe.is_guard_cf_target(0x1010));
+        assert!(!pe.is_guard_cf_target(0x1030));
+
+        // Now verify read_cstr_rva stops at .rdata boundary.
+        buf[0x7FC..0x800].copy_from_slice(b"ABCD");
+        buf[0x800..0x805].copy_from_slice(b"EFGH\0");
+        let pe2 = open_pe_from_bytes(&buf).expect("parse PE for cstr");
+        assert_eq!(pe2.read_cstr_rva(0x21FC).as_deref(), Some("ABCD"));
+    }
+
+    #[test]
+    fn parse_rejects_truncated_opt_size() {
+        let mut buf = build_minimal_pe(
+            0x1000,
+            &[
+                SectionSpec {
+                    name: b".text",
+                    virtual_size: 0x200,
+                    virtual_address: 0x1000,
+                    raw_size: 0x200,
+                    raw_offset: 0x400,
+                },
+                SectionSpec {
+                    name: b".rdata",
+                    virtual_size: 0x200,
+                    virtual_address: 0x2000,
+                    raw_size: 0x200,
+                    raw_offset: 0x600,
+                },
+                SectionSpec {
+                    name: b".data",
+                    virtual_size: 0x200,
+                    virtual_address: 0x3000,
+                    raw_size: 0x200,
+                    raw_offset: 0x800,
+                },
+            ],
+        );
+
+        // opt_size < 112 must be rejected.
+        write_u16(&mut buf, E_LFANEW + 20, 104);
+        let err = open_pe_from_bytes(&buf)
+            .err()
+            .expect("opt_size < 112 should fail");
+        assert!(matches!(err, HooksError::InvalidPe(_)));
+
+        // opt_off + opt_size exceeding file length must be rejected.
+        write_u16(&mut buf, E_LFANEW + 20, 0x2000);
+        let err = open_pe_from_bytes(&buf)
+            .err()
+            .expect("opt_size past EOF should fail");
+        assert!(matches!(err, HooksError::InvalidPe(_)));
+    }
+
+    #[test]
+    fn parse_clamps_data_directories_to_opt_size() {
+        let short_opt_size: usize = 112 + 2 * 8; // 2 data directories (128 bytes)
+        let sec_table_off = OPT_OFF + short_opt_size;
+        let sections = [
+            SectionSpec {
+                name: b".text",
+                virtual_size: 0x200,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_offset: 0x400,
+            },
+            SectionSpec {
+                name: b".rdata",
+                virtual_size: 0x200,
+                virtual_address: 0x2000,
+                raw_size: 0x200,
+                raw_offset: 0x600,
+            },
+            SectionSpec {
+                name: b".data",
+                virtual_size: 0x200,
+                virtual_address: 0x3000,
+                raw_size: 0x200,
+                raw_offset: 0x800,
+            },
+        ];
+
+        let mut buf = vec![0u8; 0x1000];
+        write_u16(&mut buf, 0, IMAGE_DOS_SIGNATURE);
+        write_u32(&mut buf, 0x3C, E_LFANEW as u32);
+        write_u32(&mut buf, E_LFANEW, IMAGE_NT_SIGNATURE);
+        write_u16(&mut buf, E_LFANEW + 6, sections.len() as u16);
+        write_u16(&mut buf, E_LFANEW + 20, short_opt_size as u16);
+        write_u16(&mut buf, OPT_OFF, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        write_u32(&mut buf, OPT_OFF + 16, 0x1000);
+        write_u64(&mut buf, OPT_OFF + 24, 0x0000_0001_4000_0000);
+        write_u32(&mut buf, OPT_OFF + 56, 0x8000);
+        // Claim 16 RVAs even though opt_size only holds 2 data directories.
+        write_u32(&mut buf, OPT_OFF + 108, 16);
+        write_u32(&mut buf, OPT_OFF + 112, 0x1111);
+        write_u32(&mut buf, OPT_OFF + 116, 0x22);
+        write_u32(&mut buf, OPT_OFF + 120, 0x2222);
+        write_u32(&mut buf, OPT_OFF + 124, 0x33);
+
+        for (idx, sec) in sections.iter().enumerate() {
+            let off = sec_table_off + idx * 40;
+            let copy_len = sec.name.len().min(8);
+            buf[off..off + copy_len].copy_from_slice(&sec.name[..copy_len]);
+            write_u32(&mut buf, off + 8, sec.virtual_size);
+            write_u32(&mut buf, off + 12, sec.virtual_address);
+            write_u32(&mut buf, off + 16, sec.raw_size);
+            write_u32(&mut buf, off + 20, sec.raw_offset);
+        }
+
+        let pe = open_pe_from_bytes(&buf).expect("valid PE32+ with fewer than 16 dirs should parse");
+        assert_eq!(pe.data_dirs[0], DataDirectory { rva: 0x1111, size: 0x22 });
+        assert_eq!(pe.data_dirs[1], DataDirectory { rva: 0x2222, size: 0x33 });
+        for dir in &pe.data_dirs[2..] {
+            assert_eq!(*dir, DataDirectory { rva: 0, size: 0 });
+        }
+    }
+
+    #[test]
+    fn read_helpers_reject_overflowing_offsets() {
+        let buf = [0u8; 16];
+        assert!(matches!(read_u16(&buf, usize::MAX), Err(HooksError::InvalidPe(_))));
+        assert!(matches!(read_u16(&buf, usize::MAX - 1), Err(HooksError::InvalidPe(_))));
+        assert!(matches!(read_u32(&buf, usize::MAX), Err(HooksError::InvalidPe(_))));
+        assert!(matches!(read_u32(&buf, usize::MAX - 3), Err(HooksError::InvalidPe(_))));
+        assert!(matches!(read_u64(&buf, usize::MAX), Err(HooksError::InvalidPe(_))));
+        assert!(matches!(read_u64(&buf, usize::MAX - 7), Err(HooksError::InvalidPe(_))));
     }
 }

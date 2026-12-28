@@ -6195,7 +6195,6 @@ dependencies = [
  "hex",
  "iced-x86",
  "memchr",
- "memmap2",
  "parking_lot",
  "rayon",
  "rustc-hash 2.1.5",
