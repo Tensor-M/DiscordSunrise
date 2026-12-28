@@ -52,10 +52,10 @@
         "UI_SLOTS"
       ],
       "subscribed_events": [],
-      "sha256": "d9e2941146c3fa153e2e5f1b126d00ffca986b3203a46cc5359e5f5ad882bbae",
+      "sha256": "209d1bb64114479e0990ec732fcf7463df8f1bf87b2030615d697ee47bdfd449",
       "source_path": "plugins/builtin/emoji-cloner.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/emoji-cloner/d9e2941146c3fa15.js",
+      "bundle_path_or_url": "packages/emoji-cloner/209d1bb64114479e.js",
       "assets": [],
       "min_sunrise_version": "0.4.0",
       "released_at": "2026-12-27T23:27:08Z"
