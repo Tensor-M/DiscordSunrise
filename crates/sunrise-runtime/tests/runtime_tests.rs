@@ -689,7 +689,7 @@ impl sunrise_abi::MediaControl for TestBridge {
         self.media_watches.lock().retain(|known| *known != watch);
     }
 
-    fn media_heard(&self, watch: u32) {
+    fn media_heard(&self, _plugin_id: &str, watch: u32) {
         self.media_heard.lock().push(watch);
     }
 
@@ -1118,6 +1118,130 @@ fn plugins_follow_and_control_a_known_player() {
     assert!(!after_reload.contains(&watches[0]));
     runtime.unload_plugin("media-js").expect("unload");
     assert!(bridge.media_watches.lock().is_empty());
+}
+
+#[test]
+fn media_heard_requires_permission_and_watch_ownership() {
+    let (runtime, bridge, _) = make_runtime();
+
+    let owner_src = r#"
+export default {
+    id: "owner-plugin",
+    name: "OwnerPlugin",
+    start(ctx) {
+        const id = ctx.media.watch("spotify", () => {});
+        ctx.storage.set("watch_id", String(id));
+        ctx.slots.onEvent(1, () => ctx.media.heard(id));
+        ctx.slots.onEvent(2, () => {
+            ctx.media.unwatch(id);
+            ctx.media.heard(id);
+        });
+    }
+};
+"#;
+    let owner_broker =
+        PermissionBroker::from_scopes("owner-plugin", &["storage:kv", "ui:slots", "media:control"])
+            .expect("owner broker");
+    let owner_manifest = manifest("owner-plugin", true, owner_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(owner_manifest, owner_broker, owner_src, "owner.js")
+        .expect("load owner plugin");
+
+    let watch_id: u32 = bridge
+        .kv
+        .lock()
+        .get(&("owner-plugin".to_owned(), "watch_id".to_owned()))
+        .expect("owner saved watch_id")
+        .parse()
+        .expect("numeric watch_id");
+
+    // 1. An unprivileged plugin without media:control is rejected and cannot trigger bridge.media_heard.
+    let unpriv_src = format!(
+        r#"
+export default {{
+    id: "unprivileged-plugin",
+    name: "UnprivilegedPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let unpriv_broker =
+        PermissionBroker::from_scopes("unprivileged-plugin", &["storage:kv"]).expect("unpriv broker");
+    let unpriv_manifest = manifest("unprivileged-plugin", true, unpriv_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(unpriv_manifest, unpriv_broker, &unpriv_src, "unpriv.js")
+        .expect("load unprivileged plugin");
+
+    let unpriv_result = bridge
+        .kv
+        .lock()
+        .get(&("unprivileged-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        unpriv_result.contains("permission denied"),
+        "expected permission denied, got: {unpriv_result}"
+    );
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "unprivileged plugin must not trigger bridge.media_heard"
+    );
+
+    // 2. A second plugin with media:control cannot acknowledge owner-plugin's watch.
+    let other_src = format!(
+        r#"
+export default {{
+    id: "other-media-plugin",
+    name: "OtherMediaPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let other_broker =
+        PermissionBroker::from_scopes("other-media-plugin", &["storage:kv", "media:control"])
+            .expect("other broker");
+    let other_manifest = manifest("other-media-plugin", true, other_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(other_manifest, other_broker, &other_src, "other.js")
+        .expect("load other media plugin");
+
+    let other_result = bridge
+        .kv
+        .lock()
+        .get(&("other-media-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(other_result, "ok", "non-owned watch should be a silent no-op");
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "other plugin with media:control must not trigger bridge.media_heard for another plugin's watch"
+    );
+
+    // 3. The owning plugin can still acknowledge its own watch.
+    runtime
+        .dispatch_ui_event("owner-plugin", 1, UiEvent::Click)
+        .expect("owner heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
+
+    // 4. Calling media.heard after media.unwatch is a silent no-op (in-flight teardown edge case).
+    runtime
+        .dispatch_ui_event("owner-plugin", 2, UiEvent::Click)
+        .expect("owner unwatch then heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
 }
 
 const VOLUME_PLUGIN: &str = r#"
