@@ -1591,6 +1591,16 @@ pub(crate) struct TextXrefIndex {
 }
 
 impl TextXrefIndex {
+    #[cfg(test)]
+    pub(crate) fn from_calls(mut calls: Vec<(u32, u32)>) -> Self {
+        calls.sort_unstable();
+        calls.dedup();
+        Self {
+            leas: Vec::new(),
+            calls,
+        }
+    }
+
     #[inline]
     fn range_for(entries: &[(u32, u32)], target_rva: u32) -> &[(u32, u32)] {
         let start = entries.partition_point(|&(t, _)| t < target_rva);

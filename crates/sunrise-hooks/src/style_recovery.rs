@@ -4,6 +4,7 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use rustc_hash::FxHashMap;
 use sunrise_abi::StyleOffsetMap;
 
+use crate::decode_helpers::{checked_rva_add, immediate_operand};
 use crate::error::HooksError;
 use crate::pe::PeImage;
 
@@ -125,6 +126,100 @@ fn reg_slot(reg: Register) -> Option<usize> {
     }
 }
 
+fn apply_reg_state_instr(state: &mut [RegState; 16], instr: &iced_x86::Instruction) {
+    match instr.mnemonic() {
+        Mnemonic::Lea => {
+            if let Some(dst) = reg_slot(instr.op0_register()) {
+                if instr.op1_kind() == OpKind::Memory {
+                    if instr.memory_base() == Register::RIP {
+                        let target = instr.ip_rel_memory_address() as u32;
+                        state[dst] = RegState {
+                            is_self_ptr: false,
+                            self_offset: 0,
+                            rdata_rva: Some(target),
+                            imm_u64: None,
+                        };
+                    } else if let Some(base) = reg_slot(instr.memory_base()) {
+                        if state[base].is_self_ptr && instr.memory_index() == Register::None {
+                            let disp = instr.memory_displacement64() as i64;
+                            state[dst] = state[base]
+                                .self_offset
+                                .checked_add(disp)
+                                .map_or(RegState::unknown(), RegState::self_at);
+                        } else {
+                            state[dst] = RegState::unknown();
+                        }
+                    } else {
+                        state[dst] = RegState::unknown();
+                    }
+                }
+            }
+        }
+        Mnemonic::Mov => {
+            if instr.op0_kind() == OpKind::Register {
+                if let Some(dst) = reg_slot(instr.op0_register()) {
+                    match instr.op1_kind() {
+                        OpKind::Register => {
+                            if let Some(src) = reg_slot(instr.op1_register()) {
+                                state[dst] = state[src];
+                            } else {
+                                state[dst] = RegState::unknown();
+                            }
+                        }
+                        OpKind::Immediate8
+                        | OpKind::Immediate16
+                        | OpKind::Immediate32
+                        | OpKind::Immediate32to64
+                        | OpKind::Immediate64 => {
+                            state[dst] = RegState {
+                                is_self_ptr: false,
+                                self_offset: 0,
+                                rdata_rva: None,
+                                imm_u64: immediate_operand(instr, 1),
+                            };
+                        }
+                        _ => {
+                            state[dst] = RegState::unknown();
+                        }
+                    }
+                }
+            }
+        }
+        Mnemonic::Add => {
+            if instr.op0_kind() == OpKind::Register {
+                if let Some(dst) = reg_slot(instr.op0_register()) {
+                    if state[dst].is_self_ptr
+                        && matches!(
+                            instr.op1_kind(),
+                            OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate32
+                        )
+                    {
+                        state[dst] = immediate_operand(instr, 1)
+                            .and_then(|delta| state[dst].self_offset.checked_add(delta as i64))
+                            .map_or(RegState::unknown(), RegState::self_at);
+                    }
+                }
+            }
+        }
+        Mnemonic::Xor => {
+            if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op0_register() == instr.op1_register()
+            {
+                if let Some(dst) = reg_slot(instr.op0_register()) {
+                    state[dst] = RegState {
+                        is_self_ptr: false,
+                        self_offset: 0,
+                        rdata_rva: None,
+                        imm_u64: Some(0),
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_debug_struct_fields(
     pe: &PeImage,
     debug_fmt_rva: u32,
@@ -218,91 +313,7 @@ fn extract_debug_struct_fields(
                 }
                 state[self_reg_slot] = RegState::self_at(0);
             }
-            Mnemonic::Lea => {
-                if let Some(dst) = reg_slot(instr.op0_register()) {
-                    if instr.op1_kind() == OpKind::Memory {
-                        if instr.memory_base() == Register::RIP {
-                            let target = instr.ip_rel_memory_address() as u32;
-                            state[dst] = RegState {
-                                is_self_ptr: false,
-                                self_offset: 0,
-                                rdata_rva: Some(target),
-                                imm_u64: None,
-                            };
-                        } else if let Some(base) = reg_slot(instr.memory_base()) {
-                            if state[base].is_self_ptr && instr.memory_index() == Register::None {
-                                let disp = instr.memory_displacement64() as i64;
-                                state[dst] = RegState::self_at(state[base].self_offset + disp);
-                            } else {
-                                state[dst] = RegState::unknown();
-                            }
-                        } else {
-                            state[dst] = RegState::unknown();
-                        }
-                    }
-                }
-            }
-            Mnemonic::Mov => {
-                if instr.op0_kind() == OpKind::Register {
-                    if let Some(dst) = reg_slot(instr.op0_register()) {
-                        match instr.op1_kind() {
-                            OpKind::Register => {
-                                if let Some(src) = reg_slot(instr.op1_register()) {
-                                    state[dst] = state[src];
-                                } else {
-                                    state[dst] = RegState::unknown();
-                                }
-                            }
-                            OpKind::Immediate8
-                            | OpKind::Immediate16
-                            | OpKind::Immediate32
-                            | OpKind::Immediate32to64
-                            | OpKind::Immediate64 => {
-                                state[dst] = RegState {
-                                    is_self_ptr: false,
-                                    self_offset: 0,
-                                    rdata_rva: None,
-                                    imm_u64: Some(instr.immediate(1)),
-                                };
-                            }
-                            _ => {
-                                state[dst] = RegState::unknown();
-                            }
-                        }
-                    }
-                }
-            }
-            Mnemonic::Add => {
-                if instr.op0_kind() == OpKind::Register {
-                    if let Some(dst) = reg_slot(instr.op0_register()) {
-                        if state[dst].is_self_ptr
-                            && matches!(
-                                instr.op1_kind(),
-                                OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate32
-                            )
-                        {
-                            let delta = instr.immediate(1) as i64;
-                            state[dst].self_offset += delta;
-                        }
-                    }
-                }
-            }
-            Mnemonic::Xor => {
-                if instr.op0_kind() == OpKind::Register
-                    && instr.op1_kind() == OpKind::Register
-                    && instr.op0_register() == instr.op1_register()
-                {
-                    if let Some(dst) = reg_slot(instr.op0_register()) {
-                        state[dst] = RegState {
-                            is_self_ptr: false,
-                            self_offset: 0,
-                            rdata_rva: None,
-                            imm_u64: Some(0),
-                        };
-                    }
-                }
-            }
-            _ => {}
+            _ => apply_reg_state_instr(&mut state, instr),
         }
     }
 
@@ -451,8 +462,12 @@ pub fn recover_div_layout(
                 } else if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
                     let vt = instr.ip_rel_memory_address() as u32;
                     if vt >= rdata_start && vt < rdata_end {
-                        let sz = pe.read_u64_rva(vt + 0x08).unwrap_or(0);
-                        let align = pe.read_u64_rva(vt + 0x10).unwrap_or(0);
+                        let sz = checked_rva_add(vt, 0x08)
+                            .and_then(|rva| pe.read_u64_rva(rva))
+                            .unwrap_or(0);
+                        let align = checked_rva_add(vt, 0x10)
+                            .and_then(|rva| pe.read_u64_rva(rva))
+                            .unwrap_or(0);
                         if (192..=512).contains(&sz) && align == 8 {
                             drawable_div_size = Some(sz as usize);
                         }
@@ -660,10 +675,12 @@ pub(crate) fn inspect_div_drop_callee(
                 }
             }
             Mnemonic::Movups | Mnemonic::Movdqu => {
-                if tag_off.is_some() && data_off.is_none() && instr.op1_kind() == OpKind::Memory {
-                    let disp = instr.memory_displacement64() as usize;
-                    if disp >= 0x10 && disp < tag_off.unwrap() {
-                        data_off = Some(disp);
+                if let Some(tag) = tag_off {
+                    if data_off.is_none() && instr.op1_kind() == OpKind::Memory {
+                        let disp = instr.memory_displacement64() as usize;
+                        if disp >= 0x10 && disp < tag {
+                            data_off = Some(disp);
+                        }
                     }
                 }
             }
@@ -710,4 +727,202 @@ pub fn extract_interactivity_style_offset(pe: &PeImage, fn_rva: u32) -> Option<u
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const E_LFANEW: usize = 0x80;
+    const OPT_OFF: usize = E_LFANEW + 24;
+    const OPT_SIZE: usize = 0xF0;
+    const SEC_TABLE_OFF: usize = OPT_OFF + OPT_SIZE;
+
+    struct SectionSpec<'a> {
+        name: &'a [u8],
+        virtual_size: u32,
+        virtual_address: u32,
+        raw_size: u32,
+        raw_offset: u32,
+    }
+
+    fn write_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn build_pe(
+        text_va: u32,
+        text_bytes: &[u8],
+        rdata_va: u32,
+        rdata_bytes: &[u8],
+        pdata_entries: &[(u32, u32)],
+    ) -> PeImage {
+        let text_raw = 0x400usize;
+        let text_size = text_bytes.len().max(0x200);
+        let rdata_raw = text_raw + text_size;
+        let rdata_size = rdata_bytes.len().max(0x200);
+        let data_raw = rdata_raw + rdata_size;
+        let data_size = 0x200usize;
+        let pdata_raw = data_raw + data_size;
+        let pdata_size = (pdata_entries.len() * 12).max(0x200);
+        let file_len = pdata_raw + pdata_size;
+
+        let sections = [
+            SectionSpec {
+                name: b".text",
+                virtual_size: text_size as u32,
+                virtual_address: text_va,
+                raw_size: text_size as u32,
+                raw_offset: text_raw as u32,
+            },
+            SectionSpec {
+                name: b".rdata",
+                virtual_size: rdata_size as u32,
+                virtual_address: rdata_va,
+                raw_size: rdata_size as u32,
+                raw_offset: rdata_raw as u32,
+            },
+            SectionSpec {
+                name: b".data",
+                virtual_size: data_size as u32,
+                virtual_address: 0x5000,
+                raw_size: data_size as u32,
+                raw_offset: data_raw as u32,
+            },
+            SectionSpec {
+                name: b".pdata",
+                virtual_size: (pdata_entries.len() * 12) as u32,
+                virtual_address: 0x6000,
+                raw_size: pdata_size as u32,
+                raw_offset: pdata_raw as u32,
+            },
+        ];
+
+        let mut buf = vec![0u8; file_len];
+        write_u16(&mut buf, 0, 0x5A4D);
+        write_u32(&mut buf, 0x3C, E_LFANEW as u32);
+        write_u32(&mut buf, E_LFANEW, 0x0000_4550);
+        write_u16(&mut buf, E_LFANEW + 6, sections.len() as u16);
+        write_u16(&mut buf, E_LFANEW + 20, OPT_SIZE as u16);
+        write_u16(&mut buf, OPT_OFF, 0x020B);
+        write_u32(&mut buf, OPT_OFF + 16, text_va);
+        write_u64(&mut buf, OPT_OFF + 24, 0x0000_0001_4000_0000);
+        write_u32(&mut buf, OPT_OFF + 56, 0xFFFF_FFFF);
+        write_u32(&mut buf, OPT_OFF + 108, 16);
+
+        for (idx, sec) in sections.iter().enumerate() {
+            let off = SEC_TABLE_OFF + idx * 40;
+            let copy_len = sec.name.len().min(8);
+            buf[off..off + copy_len].copy_from_slice(&sec.name[..copy_len]);
+            write_u32(&mut buf, off + 8, sec.virtual_size);
+            write_u32(&mut buf, off + 12, sec.virtual_address);
+            write_u32(&mut buf, off + 16, sec.raw_size);
+            write_u32(&mut buf, off + 20, sec.raw_offset);
+        }
+
+        buf[text_raw..text_raw + text_bytes.len()].copy_from_slice(text_bytes);
+        buf[rdata_raw..rdata_raw + rdata_bytes.len()].copy_from_slice(rdata_bytes);
+        for (idx, &(begin, end)) in pdata_entries.iter().enumerate() {
+            let off = pdata_raw + idx * 12;
+            write_u32(&mut buf, off, begin);
+            write_u32(&mut buf, off + 4, end);
+            write_u32(&mut buf, off + 8, 0);
+        }
+
+        let file = tempfile::NamedTempFile::new().expect("create temp PE");
+        std::fs::write(file.path(), &buf).expect("write temp PE");
+        PeImage::open_readonly(file.path()).expect("parse synthetic PE")
+    }
+
+    fn decode_one(bytes: &[u8]) -> iced_x86::Instruction {
+        let mut dec = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE);
+        dec.decode()
+    }
+
+    #[test]
+    fn reg_state_lea_and_add_overflow_reset_to_unknown() {
+        // lea r9, [rbx + 0x10]
+        let lea_pos = decode_one(&[0x4C, 0x8D, 0x4B, 0x10]);
+        // lea r9, [rbx - 0x10]
+        let lea_neg = decode_one(&[0x4C, 0x8D, 0x4B, 0xF0]);
+        // add r9, 0x10
+        let add_pos = decode_one(&[0x49, 0x83, 0xC1, 0x10]);
+        // add r9, -0x10
+        let add_neg = decode_one(&[0x49, 0x83, 0xC1, 0xF0]);
+
+        let mut state = [RegState::unknown(); 16];
+        state[3] = RegState::self_at(i64::MAX - 4);
+        apply_reg_state_instr(&mut state, &lea_pos);
+        assert_eq!(state[9], RegState::unknown());
+
+        state[3] = RegState::self_at(i64::MIN + 4);
+        apply_reg_state_instr(&mut state, &lea_neg);
+        assert_eq!(state[9], RegState::unknown());
+
+        state[9] = RegState::self_at(i64::MAX - 4);
+        apply_reg_state_instr(&mut state, &add_pos);
+        assert_eq!(state[9], RegState::unknown());
+
+        state[9] = RegState::self_at(i64::MIN + 4);
+        apply_reg_state_instr(&mut state, &add_neg);
+        assert_eq!(state[9], RegState::unknown());
+
+        // Non-overflowing lea and add still track self_offset accurately.
+        state[3] = RegState::self_at(0x20);
+        apply_reg_state_instr(&mut state, &lea_pos);
+        assert_eq!(state[9], RegState::self_at(0x30));
+        apply_reg_state_instr(&mut state, &add_pos);
+        assert_eq!(state[9], RegState::self_at(0x40));
+    }
+
+    #[test]
+    fn recover_div_layout_skips_overflowing_vtable_rvas() {
+        let mut text = vec![0x90u8; 0x200];
+        let alloc_rva = 0x1180u32;
+
+        // div_new at 0x1000: mov ecx, 0x400; call alloc_rva; ret
+        text[0x00..0x05].copy_from_slice(&[0xB9, 0x00, 0x04, 0x00, 0x00]);
+        let call_rel = (alloc_rva as i64 - 0x100Ai64) as i32;
+        text[0x05] = 0xE8;
+        text[0x06..0x0A].copy_from_slice(&call_rel.to_le_bytes());
+        text[0x0A] = 0xC3;
+
+        // div_into_any at 0x1040: lea rax, [rip + disp] targeting vt = u32::MAX - 4; ret
+        // Next RIP = 0x1047, target = u32::MAX - 4 -> disp = (u32::MAX - 4) - 0x1047 = -0x104C
+        let lea_disp = ((u32::MAX - 4) as i64 - 0x1047i64) as i32;
+        text[0x40..0x43].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        text[0x43..0x47].copy_from_slice(&lea_disp.to_le_bytes());
+        text[0x47] = 0xC3;
+
+        let pe = build_pe(
+            0x1000,
+            &text,
+            u32::MAX - 4,
+            &[0u8; 0x20],
+            &[(0x1000, 0x1020), (0x1040, 0x1060)],
+        );
+
+        let res = recover_div_layout(&pe, 0x1000, 0x1040, alloc_rva, 0x1190, None);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn inspect_div_drop_callee_handles_missing_tag_off_without_panicking() {
+        // Function of length 0x90 (144 bytes, within 120..=2048):
+        // movups xmm0, [rcx + 0x20] before any tag_off load, followed by ret.
+        let mut text = vec![0x90u8; 0x100];
+        text[0x00..0x04].copy_from_slice(&[0x0F, 0x10, 0x41, 0x20]);
+        text[0x04] = 0xC3;
+
+        let pe = build_pe(0x1000, &text, 0x3000, &[], &[(0x1000, 0x1090)]);
+        assert_eq!(inspect_div_drop_callee(&pe, 0x1000, 0x1200), None);
+    }
 }

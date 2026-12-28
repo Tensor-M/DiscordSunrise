@@ -12,6 +12,9 @@ use sunrise_abi::{
 use crate::account_actions::code_at;
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::chat_reply::functions_with_texts;
+use crate::decode_helpers::{
+    checked_rva_add, checked_rva_add_usize, checked_rva_sub, immediate_operand,
+};
 use crate::pe::PeImage;
 use crate::solver::{TextXrefIndex, find_direct_callers_batch};
 
@@ -131,7 +134,7 @@ fn solve_menu(pe: &PeImage, items: u32) -> Option<Menu> {
     let is_item_list = code[at..].iter().take(40).any(|instr| {
         instr.mnemonic() == Mnemonic::Imul
             && instr.op_count() == 3
-            && instr.immediate(2) == ITEM_SIZE
+            && immediate_operand(instr, 2) == Some(ITEM_SIZE)
     });
     let item = code_at(pe, build).iter().rev().find_map(call_target)?;
     let item_new = solve_item_new(pe, &code_at(pe, item))?;
@@ -177,8 +180,7 @@ fn solve_expression(code: &[Instruction]) -> Option<usize> {
         let is_test = test.mnemonic() == Mnemonic::Cmp
             && test.op0_kind() == OpKind::Memory
             && test.memory_size().size() == 8
-            && test.op1_kind() != OpKind::Register
-            && test.immediate(1) == NO_EXPRESSION;
+            && immediate_operand(test, 1) == Some(NO_EXPRESSION);
         let is_kept = load.mnemonic() == Mnemonic::Lea
             && load.memory_base() == test.memory_base()
             && load.memory_displacement64() == test.memory_displacement64();
@@ -244,7 +246,7 @@ fn solve_picker_menu(code: &[Instruction], pe: &PeImage) -> Option<u32> {
     let is_item_list = code[at..].iter().any(|instr| {
         instr.mnemonic() == Mnemonic::Imul
             && instr.op_count() == 3
-            && instr.immediate(2) == PICKER_ITEM_SIZE
+            && immediate_operand(instr, 2) == Some(PICKER_ITEM_SIZE)
     });
     let is_known =
         sets_icon && is_item_list && reads(PICKER_IS_STICKER_OFF, 1) && reads(PICKER_ID_OFF, 8);
@@ -256,10 +258,10 @@ fn missing_text_offs(code: &[Instruction]) -> Vec<u64> {
         .iter()
         .filter(|instr| {
             instr.mnemonic() == Mnemonic::Cmp
+                && instr.op0_kind() == OpKind::Memory
                 && instr.memory_base() == Register::RDI
                 && instr.memory_size().size() == 8
-                && instr.op1_kind() != OpKind::Register
-                && instr.immediate(1) == u64::MAX
+                && immediate_operand(instr, 1) == Some(u64::MAX)
         })
         .map(Instruction::memory_displacement64)
         .collect();
@@ -268,14 +270,24 @@ fn missing_text_offs(code: &[Instruction]) -> Vec<u64> {
 }
 
 fn find_in_text(pe: &PeImage, bytes: &[u8]) -> Vec<u32> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
     let text = pe.text_bytes();
     (0..text.len().div_ceil(CHUNK))
         .into_par_iter()
         .flat_map_iter(|chunk| {
             let start = chunk * CHUNK;
-            let end = (start + CHUNK + bytes.len() - 1).min(text.len());
+            let end = start
+                .saturating_add(CHUNK)
+                .saturating_add(bytes.len().saturating_sub(1))
+                .min(text.len());
             memmem::find_iter(&text[start..end], bytes)
-                .map(move |at| pe.text.virtual_address + (start + at) as u32)
+                .filter_map(move |at| {
+                    start
+                        .checked_add(at)
+                        .and_then(|off| checked_rva_add_usize(pe.text.virtual_address, off))
+                })
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -304,8 +316,7 @@ fn solve_runtime(
             instr.mnemonic() == Mnemonic::Cmp
                 && instr.op0_kind() == OpKind::Memory
                 && instr.memory_displacement64() == 0
-                && instr.op1_kind() != OpKind::Register
-                && instr.immediate(1) == NO_RUNTIME
+                && immediate_operand(instr, 1) == Some(NO_RUNTIME)
         })
     })?;
     Some((enter, leave))
@@ -351,18 +362,24 @@ fn solve_create_emoji(
 ) -> Option<u32> {
     let text = pe.text_bytes();
     single(find_in_text(pe, &BOX_EMOJI_START).into_iter().filter_map(|site| {
-        let at = (site - pe.text.virtual_address) as usize;
-        let state_end = at + BOX_EMOJI_START.len() + 4;
-        let call_end = state_end + BOX_EMOJI_CALL.len();
+        let at = checked_rva_sub(site, pe.text.virtual_address)?;
+        let state_end = at.checked_add(BOX_EMOJI_START.len())?.checked_add(4)?;
+        let call_end = state_end.checked_add(BOX_EMOJI_CALL.len())?;
         if text.get(state_end..call_end)? != BOX_EMOJI_CALL {
             return None;
         }
-        let next = pe.text.virtual_address + call_end as u32 + 4;
-        let call = i32::from_le_bytes(text.get(call_end..call_end + 4)?.try_into().ok()?);
-        let run = code_at(pe, next.wrapping_add_signed(call))
+        let call_disp_end = call_end.checked_add(4)?;
+        let next = checked_rva_add_usize(pe.text.virtual_address, call_disp_end)?;
+        let call = i32::from_le_bytes(text.get(call_end..call_disp_end)?.try_into().ok()?);
+        let target = next.checked_add_signed(call)?;
+        let run = code_at(pe, target)
             .iter()
             .filter_map(|instr| rdata_lea(pe, instr))
-            .find_map(|vtable| pe.va_to_rva(pe.read_u64_rva(vtable + 24)?))?;
+            .find_map(|vtable| {
+                checked_rva_add(vtable, 24)
+                    .and_then(|slot| pe.read_u64_rva(slot))
+                    .and_then(|va| pe.va_to_rva(va))
+            })?;
         (emojis.contains(&run) && sends_emoji(pe, run, body))
             .then(|| pe.find_function(site).map(|f| f.begin_rva))
             .flatten()
@@ -375,8 +392,7 @@ fn sends_emoji(pe: &PeImage, run: u32, body: &FxHashSet<u32>) -> bool {
         instr.mnemonic() == Mnemonic::Cmp
             && instr.op0_kind() == OpKind::Memory
             && instr.memory_displacement64() == EMOJI_HASH_OFF
-            && instr.op1_kind() != OpKind::Register
-            && instr.immediate(1) == u64::MAX
+            && immediate_operand(instr, 1) == Some(u64::MAX)
     });
     let writes_body = code.iter().filter_map(call_target).any(|rva| {
         body.contains(&rva) && {
@@ -414,4 +430,230 @@ fn client_field(pair: &[Instruction]) -> Option<usize> {
         && add.op0_register() == Register::RCX
         && add.op1_kind() == OpKind::Memory;
     is_field.then(|| off.immediate32() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use iced_x86::{Decoder, DecoderOptions};
+
+    use super::*;
+
+    const E_LFANEW: usize = 0x80;
+    const OPT_OFF: usize = E_LFANEW + 24;
+    const OPT_SIZE: usize = 0xF0;
+    const SEC_TABLE_OFF: usize = OPT_OFF + OPT_SIZE;
+
+    struct SectionSpec<'a> {
+        name: &'a [u8],
+        virtual_size: u32,
+        virtual_address: u32,
+        raw_size: u32,
+        raw_offset: u32,
+    }
+
+    fn write_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn build_pe(
+        text_va: u32,
+        text_bytes: &[u8],
+        rdata_va: u32,
+        rdata_bytes: &[u8],
+        pdata_entries: &[(u32, u32)],
+    ) -> PeImage {
+        let text_raw = 0x400usize;
+        let text_size = text_bytes.len().max(0x200);
+        let rdata_raw = text_raw + text_size;
+        let rdata_size = rdata_bytes.len().max(0x200);
+        let data_raw = rdata_raw + rdata_size;
+        let data_size = 0x200usize;
+        let pdata_raw = data_raw + data_size;
+        let pdata_size = (pdata_entries.len() * 12).max(0x200);
+        let file_len = pdata_raw + pdata_size;
+
+        let sections = [
+            SectionSpec {
+                name: b".text",
+                virtual_size: text_size as u32,
+                virtual_address: text_va,
+                raw_size: text_size as u32,
+                raw_offset: text_raw as u32,
+            },
+            SectionSpec {
+                name: b".rdata",
+                virtual_size: rdata_size as u32,
+                virtual_address: rdata_va,
+                raw_size: rdata_size as u32,
+                raw_offset: rdata_raw as u32,
+            },
+            SectionSpec {
+                name: b".data",
+                virtual_size: data_size as u32,
+                virtual_address: 0x5000,
+                raw_size: data_size as u32,
+                raw_offset: data_raw as u32,
+            },
+            SectionSpec {
+                name: b".pdata",
+                virtual_size: (pdata_entries.len() * 12) as u32,
+                virtual_address: 0x6000,
+                raw_size: pdata_size as u32,
+                raw_offset: pdata_raw as u32,
+            },
+        ];
+
+        let mut buf = vec![0u8; file_len];
+        write_u16(&mut buf, 0, 0x5A4D);
+        write_u32(&mut buf, 0x3C, E_LFANEW as u32);
+        write_u32(&mut buf, E_LFANEW, 0x0000_4550);
+        write_u16(&mut buf, E_LFANEW + 6, sections.len() as u16);
+        write_u16(&mut buf, E_LFANEW + 20, OPT_SIZE as u16);
+        write_u16(&mut buf, OPT_OFF, 0x020B);
+        write_u32(&mut buf, OPT_OFF + 16, text_va);
+        write_u64(&mut buf, OPT_OFF + 24, 0x0000_0001_4000_0000);
+        write_u32(&mut buf, OPT_OFF + 56, 0xFFFF_FFFF);
+        write_u32(&mut buf, OPT_OFF + 108, 16);
+
+        for (idx, sec) in sections.iter().enumerate() {
+            let off = SEC_TABLE_OFF + idx * 40;
+            let copy_len = sec.name.len().min(8);
+            buf[off..off + copy_len].copy_from_slice(&sec.name[..copy_len]);
+            write_u32(&mut buf, off + 8, sec.virtual_size);
+            write_u32(&mut buf, off + 12, sec.virtual_address);
+            write_u32(&mut buf, off + 16, sec.raw_size);
+            write_u32(&mut buf, off + 20, sec.raw_offset);
+        }
+
+        buf[text_raw..text_raw + text_bytes.len()].copy_from_slice(text_bytes);
+        buf[rdata_raw..rdata_raw + rdata_bytes.len()].copy_from_slice(rdata_bytes);
+        for (idx, &(begin, end)) in pdata_entries.iter().enumerate() {
+            let off = pdata_raw + idx * 12;
+            write_u32(&mut buf, off, begin);
+            write_u32(&mut buf, off + 4, end);
+            write_u32(&mut buf, off + 8, 0);
+        }
+
+        let file = tempfile::NamedTempFile::new().expect("create temp PE");
+        std::fs::write(file.path(), &buf).expect("write temp PE");
+        PeImage::open_readonly(file.path()).expect("parse synthetic PE")
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> Vec<Instruction> {
+        Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn missing_text_offs_ignores_cmp_reg_mem_without_panicking() {
+        // cmp rax, qword ptr [rdi + 0x18]
+        let adversarial = decode_bytes(&[0x48, 0x3B, 0x47, 0x18]);
+        assert!(missing_text_offs(&adversarial).is_empty());
+
+        // cmp rax, qword ptr [rdi + 0x18]; cmp qword ptr [rdi + 0x30], -1
+        let mixed = decode_bytes(&[0x48, 0x3B, 0x47, 0x18, 0x48, 0x83, 0x7F, 0x30, 0xFF]);
+        assert_eq!(missing_text_offs(&mixed), vec![0x30]);
+    }
+
+    #[test]
+    fn solve_expression_ignores_cmp_reg_mem_without_panicking() {
+        // cmp rax, qword ptr [rdi + 0x18]; lea rcx, [rdi + 0x18]
+        let adversarial = decode_bytes(&[0x48, 0x3B, 0x47, 0x18, 0x48, 0x8D, 0x4F, 0x18]);
+        assert_eq!(solve_expression(&adversarial), None);
+
+        // cmp qword ptr [rdi + 0x18], -2; lea rcx, [rdi + 0x18]
+        let valid = decode_bytes(&[0x48, 0x83, 0x7F, 0x18, 0xFE, 0x48, 0x8D, 0x4F, 0x18]);
+        assert_eq!(solve_expression(&valid), Some(0x18));
+    }
+
+    #[test]
+    fn solve_runtime_and_sends_emoji_ignore_cmp_reg_mem_without_panicking() {
+        // Function 0x1000 (enter caller): mov rax, qword ptr gs:[0x58]; ret
+        // Function 0x1020 (leave caller): cmp rax, qword ptr [rdi + 0x18]; cmp rax, qword ptr [rdi + 0x48]; ret
+        let mut text = vec![0xCCu8; 0x80];
+        let enter_fn = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0xC3];
+        text[0x00..enter_fn.len()].copy_from_slice(&enter_fn);
+        let adv_fn = [0x48, 0x3B, 0x47, 0x18, 0x48, 0x3B, 0x47, 0x48, 0xC3];
+        text[0x20..0x20 + adv_fn.len()].copy_from_slice(&adv_fn);
+
+        let pe = build_pe(
+            0x1000,
+            &text,
+            0x3000,
+            &[],
+            &[(0x1000, 0x1010), (0x1020, 0x1030)],
+        );
+
+        let set_rva = 0x1040;
+        let put_back_rva = 0x1050;
+        let xref = TextXrefIndex::from_calls(vec![(set_rva, 0x1000), (put_back_rva, 0x1020)]);
+        let max_depth = FxHashSet::from_iter([set_rva]);
+        let wrong_order = FxHashSet::from_iter([put_back_rva]);
+        assert_eq!(solve_runtime(&pe, &xref, &max_depth, &wrong_order), None);
+
+        let body = FxHashSet::default();
+        assert!(!sends_emoji(&pe, 0x1020, &body));
+    }
+
+    #[test]
+    fn find_in_text_and_solve_create_emoji_skip_overflowing_rvas() {
+        // Place pattern at offsets 0, 4, and 8 with .text VA = u32::MAX - 4.
+        // Offsets 0 (u32::MAX - 4) and 4 (u32::MAX) fit; offset 8 overflows u32 and must be skipped.
+        let mut text = vec![0u8; 0x40];
+        let pat = b"AB";
+        text[0..2].copy_from_slice(pat);
+        text[4..6].copy_from_slice(pat);
+        text[8..10].copy_from_slice(pat);
+        let pe = build_pe(u32::MAX - 4, &text, 0x3000, &[], &[]);
+        assert_eq!(find_in_text(&pe, pat), vec![u32::MAX - 4, u32::MAX]);
+
+        // Craft BOX_EMOJI_START + 4 bytes + BOX_EMOJI_CALL + rel32 at .text VA = u32::MAX - 0x10
+        // so `next = pe.text.virtual_address + call_end + 4` overflows u32 and is skipped.
+        let mut emoji_text = vec![0u8; 0x40];
+        emoji_text[0..BOX_EMOJI_START.len()].copy_from_slice(&BOX_EMOJI_START);
+        let call_start = BOX_EMOJI_START.len() + 4;
+        emoji_text[call_start..call_start + BOX_EMOJI_CALL.len()].copy_from_slice(&BOX_EMOJI_CALL);
+        let pe_high = build_pe(u32::MAX - 0x10, &emoji_text, 0x3000, &[], &[]);
+        assert_eq!(
+            solve_create_emoji(&pe_high, &FxHashSet::default(), &FxHashSet::default()),
+            None
+        );
+
+        // Craft a valid BOX_EMOJI_START/CALL that targets a function with `lea rax, [rip + disp]`
+        // pointing at a vtable at u32::MAX - 8 in .rdata so `vtable + 24` overflows u32.
+        let mut vt_text = vec![0u8; 0x80];
+        vt_text[0..BOX_EMOJI_START.len()].copy_from_slice(&BOX_EMOJI_START);
+        vt_text[call_start..call_start + BOX_EMOJI_CALL.len()].copy_from_slice(&BOX_EMOJI_CALL);
+        let call_disp_off = call_start + BOX_EMOJI_CALL.len();
+        let next_rva = 0x1000u32 + (call_disp_off as u32) + 4;
+        let callee_rva = 0x1040u32;
+        let rel = (callee_rva as i64 - next_rva as i64) as i32;
+        vt_text[call_disp_off..call_disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+        // At 0x1040: lea rax, [rip + disp32] -> target = u32::MAX - 8
+        // Instruction is 7 bytes (next RIP = 0x1047), disp = (u32::MAX - 8) - 0x1047 = -0x1050
+        let lea_disp = ((u32::MAX - 8) as i64 - 0x1047i64) as i32;
+        vt_text[0x40..0x43].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        vt_text[0x43..0x47].copy_from_slice(&lea_disp.to_le_bytes());
+        vt_text[0x47] = 0xC3;
+        let pe_vt = build_pe(
+            0x1000,
+            &vt_text,
+            u32::MAX - 8,
+            &[0u8; 0x20],
+            &[(0x1000, 0x1030), (0x1040, 0x1048)],
+        );
+        assert_eq!(
+            solve_create_emoji(&pe_vt, &FxHashSet::default(), &FxHashSet::default()),
+            None
+        );
+    }
 }
