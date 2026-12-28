@@ -6,7 +6,8 @@ use sunrise_abi::{
     RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_FIRST_ACCOUNT,
 };
 
-use crate::redraw::{AppUpdateBindings, read_at, with_app_update};
+use crate::ffi_guard::{checked_aligned_user_ptr, checked_read_at, checked_user_add};
+use crate::redraw::{AppUpdateBindings, with_app_update};
 use crate::share_activity::{ShareActivity, refresh_shows_activity};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -160,21 +161,21 @@ pub(crate) fn with_account(
 unsafe fn only_account(bindings: AccountBindings, app: *mut c_void) -> Option<Account> {
     unsafe {
         let accounts = (bindings.accounts)(app);
-        if accounts == 0 || read_at::<usize>(accounts, bindings.count_off) != 1 {
+        checked_aligned_user_ptr::<usize>(accounts)?;
+        if checked_read_at::<usize>(accounts, bindings.count_off) != Some(1) {
             return None;
         }
         let account = (bindings.first_account)(accounts);
-        if account == 0 {
-            return None;
-        }
-        let client = account + bindings.client_off;
+        checked_aligned_user_ptr::<usize>(account)?;
+        let client_slot = checked_user_add(account, bindings.client_off)?;
+        checked_aligned_user_ptr::<usize>(client_slot)?;
+        let client = checked_read_at::<usize>(client_slot, 0)?;
+        checked_aligned_user_ptr::<usize>(client)?;
+        let id = checked_read_at::<u64>(account, bindings.id_off)?;
         Some(Account {
             record: account,
-            client: read_at(client, 0),
-            id: [
-                read_at(account, bindings.id_off),
-                (bindings.generation)(client),
-            ],
+            client,
+            id: [id, (bindings.generation)(client_slot)],
         })
     }
 }
@@ -182,6 +183,8 @@ unsafe fn only_account(bindings: AccountBindings, app: *mut c_void) -> Option<Ac
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+    use crate::redraw::read_at;
     use crate::test_support::{
         mock_accounts_identity, mock_app_update_bindings, mock_first_account_identity,
         mock_first_account_null,
@@ -190,6 +193,7 @@ mod tests {
     const COUNT_AT: usize = 1;
     const CLIENT_AT: usize = 2;
     const ID_AT: usize = 3;
+    const VALID_CLIENT_ADDR: usize = MIN_VALID_USER_PTR + 0x5000;
 
     unsafe extern "C" fn generation(client: usize) -> u64 {
         unsafe { read_at::<u64>(client, 0) + 1 }
@@ -208,7 +212,7 @@ mod tests {
     }
 
     fn find(count: u64, bindings: AccountBindings) -> Option<(usize, [u64; 2])> {
-        let mut memory = [0, count, 0x5000, 42];
+        let mut memory = [0, count, VALID_CLIENT_ADDR as u64, 42];
         let account = unsafe { only_account(bindings, memory.as_mut_ptr().cast()) }?;
         assert_eq!(account.record, memory.as_ptr() as usize);
         Some((account.client, account.id))
@@ -216,7 +220,10 @@ mod tests {
 
     #[test]
     fn an_account_is_only_used_if_it_is_the_only_one() {
-        assert_eq!(find(1, bindings()), Some((0x5000, [42, 0x5001])));
+        assert_eq!(
+            find(1, bindings()),
+            Some((VALID_CLIENT_ADDR, [42, (VALID_CLIENT_ADDR + 1) as u64]))
+        );
         assert_eq!(find(0, bindings()), None);
         assert_eq!(find(2, bindings()), None);
         let nobody = AccountBindings {
@@ -228,6 +235,60 @@ mod tests {
             unsafe { only_account(bindings(), std::ptr::null_mut()) },
             None
         );
+    }
+
+    #[test]
+    fn only_account_rejects_null_out_of_range_overflowing_and_misaligned_addresses() {
+        // Out-of-range and misaligned `accounts` pointers.
+        assert_eq!(
+            unsafe { only_account(bindings(), (MIN_VALID_USER_PTR - 8) as *mut c_void) },
+            None
+        );
+        assert_eq!(
+            unsafe { only_account(bindings(), (MAX_VALID_USER_PTR + 1) as *mut c_void) },
+            None
+        );
+        let mut memory = [0u64, 1, VALID_CLIENT_ADDR as u64, 42];
+        let misaligned = unsafe { (memory.as_mut_ptr() as *mut u8).add(1) }.cast::<c_void>();
+        assert_eq!(unsafe { only_account(bindings(), misaligned) }, None);
+
+        // Out-of-range and misaligned `first_account` pointers.
+        unsafe extern "C" fn low_account(_: usize) -> usize {
+            MIN_VALID_USER_PTR - 8
+        }
+        unsafe extern "C" fn high_account(_: usize) -> usize {
+            MAX_VALID_USER_PTR + 1
+        }
+        unsafe extern "C" fn misaligned_account(accounts: usize) -> usize {
+            accounts + 1
+        }
+        for first_account in [low_account, high_account, misaligned_account] {
+            let b = AccountBindings { first_account, ..bindings() };
+            assert_eq!(find(1, b), None);
+        }
+
+        // Overflowing offsets for count_off, client_off, and id_off.
+        assert_eq!(find(1, AccountBindings { count_off: usize::MAX, ..bindings() }), None);
+        assert_eq!(find(1, AccountBindings { client_off: usize::MAX, ..bindings() }), None);
+        assert_eq!(find(1, AccountBindings { id_off: usize::MAX, ..bindings() }), None);
+
+        // Misaligned client_off.
+        assert_eq!(find(1, AccountBindings { client_off: CLIENT_AT * 8 + 1, ..bindings() }), None);
+
+        // Null, below-min, above-max, and misaligned `account.client` values.
+        for bad_client in [
+            0u64,
+            0x5000,
+            (MIN_VALID_USER_PTR - 8) as u64,
+            (MAX_VALID_USER_PTR + 1) as u64,
+            (VALID_CLIENT_ADDR + 1) as u64,
+        ] {
+            let mut bad_mem = [0u64, 1, bad_client, 42];
+            assert_eq!(
+                unsafe { only_account(bindings(), bad_mem.as_mut_ptr().cast()) },
+                None
+            );
+        }
     }
 
     #[test]
