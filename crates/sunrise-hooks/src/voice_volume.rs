@@ -1,6 +1,4 @@
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
     GLOBAL_VOLUME_SLIDERS, LocatorTable, RVA_ACCOUNT_BY_ID, RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS,
@@ -14,7 +12,7 @@ use sunrise_abi::{
 use crate::account_actions::{calls, code_at, has_account};
 use crate::chat_commands::{call_target, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
+use crate::solver::{SectionIndex, find_direct_callers_batch};
 
 const PERSON_ITEM: &[u8] = b"user-volume";
 const STREAM_ITEM: &[u8] = b"stream-volume";
@@ -26,11 +24,17 @@ const STREAM_NAME: &[u8] = b"stream";
 const DISCORD_MAX: f32 = 200.0;
 const PERSON_DEFAULT: f32 = 100.0;
 const STREAM_DEFAULT: f32 = 18.0;
-const CURVE: f64 = 2.8;
+pub(crate) const CURVE: f64 = 2.8;
 const KEPT_SLIDERS: u32 = 32;
-const MAX_REQUESTS: u64 = 1024;
-const ENUM_NICHE: u64 = 1 << 63;
-const CHUNK: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_REQUESTS: u64 = 1024;
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[
+    PERSON_ITEM,
+    STREAM_ITEM,
+    HOVER_SLIDER,
+    SEND_VOLUME,
+    SEND_GAIN,
+];
 
 const RVA_KEYS: [&str; 18] = [
     RVA_ACCOUNT_BY_ID,
@@ -55,10 +59,10 @@ const RVA_KEYS: [&str; 18] = [
 
 pub(crate) fn add_volume_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    let Some((sliders, rvas)) = solve(pe, xref_index, table) else {
+    let Some((sliders, rvas)) = solve(pe, index, table) else {
         return;
     };
     table
@@ -82,12 +86,14 @@ pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseC
 
 fn solve(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &LocatorTable,
 ) -> Option<(u32, [u32; RVA_KEYS.len()])> {
     let accounts = table.rva(RVA_ACCOUNTS)? as u32;
     let generation = table.rva(RVA_ACCOUNT_GENERATION)? as u32;
-    let texts = functions_with(pe, xref_index, [PERSON_ITEM, STREAM_ITEM, HOVER_SLIDER]);
+    let texts = index
+        .rdata
+        .functions_with_texts(pe, index.text, [PERSON_ITEM, STREAM_ITEM, HOVER_SLIDER]);
     let menu = solve_menu(pe, &texts)?;
     let account_by_id = single(menu.calls.iter().filter_map(|&call| {
         let signed_in = calls(&code_at(pe, call)).next()?;
@@ -96,9 +102,9 @@ fn solve(
             _ => None,
         }
     }))?;
-    let [person, stream] = solve_setters(pe)?;
-    let hover = solve_hover(pe, xref_index, &texts[2], &menu)?;
-    let (send, send_gain) = solve_requests(pe)?;
+    let [person, stream] = solve_setters(pe, index)?;
+    let hover = solve_hover(pe, index, &texts[2], &menu)?;
+    let (send, send_gain) = solve_requests(pe, index)?;
     let rvas = [
         account_by_id,
         menu.get_person,
@@ -124,27 +130,6 @@ fn solve(
 
 fn next_call(code: &[Instruction]) -> Option<u32> {
     calls(code).next()
-}
-
-fn functions_with<const N: usize>(
-    pe: &PeImage,
-    xref_index: &TextXrefIndex,
-    texts: [&[u8]; N],
-) -> [FxHashSet<u32>; N] {
-    let rdata_rva = pe.rdata.virtual_address;
-    let places = texts.map(|text| {
-        memmem::find_iter(pe.rdata_bytes(), text)
-            .map(|at| rdata_rva + at as u32)
-            .collect::<FxHashSet<u32>>()
-    });
-    let sites = lea_sites(xref_index, places.iter().flatten().copied());
-    places.map(|places| {
-        sites
-            .iter()
-            .filter(|(_, target)| places.contains(target))
-            .filter_map(|(site, _)| Some(pe.find_function(*site)?.begin_rva))
-            .collect()
-    })
 }
 
 fn reads(pe: &PeImage, instr: &Instruction, mnemonic: Mnemonic, number: &[u8]) -> Option<u32> {
@@ -251,8 +236,14 @@ struct Setter {
     apply: u32,
 }
 
-fn solve_setters(pe: &PeImage) -> Option<[Setter; 2]> {
-    let candidates = functions_reading(pe, 1.0 / CURVE);
+fn solve_setters(pe: &PeImage, index: &SectionIndex<'_>) -> Option<[Setter; 2]> {
+    let candidates: FxHashSet<u32> = index
+        .text
+        .movsd_inv_curve_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     let find = |name: &[u8]| {
         let (set, apply, recorder) = single(candidates.iter().filter_map(|&rva| {
             let code = code_at(pe, rva);
@@ -274,37 +265,6 @@ fn solve_setters(pe: &PeImage) -> Option<[Setter; 2]> {
     (person_recorder == stream_recorder).then_some([person, stream])
 }
 
-fn functions_reading(pe: &PeImage, number: f64) -> FxHashSet<u32> {
-    const MOVSD_XMM1: [u8; 4] = [0xF2, 0x0F, 0x10, 0x0D];
-    let wanted = number.to_le_bytes();
-    let finder = memmem::Finder::new(&MOVSD_XMM1);
-    text_places(pe, MOVSD_XMM1.len(), |code| finder.find_iter(code).collect())
-        .into_iter()
-        .filter(|&site| {
-            pe.read_u32_rva(site + 4).is_some_and(|distance| {
-                let target = (site + 8).wrapping_add(distance);
-                pe.rdata.contains_rva(target) && pe.slice_rva(target, 8) == Some(&wanted)
-            })
-        })
-        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
-        .collect()
-}
-
-fn text_places(pe: &PeImage, len: usize, find: impl Fn(&[u8]) -> Vec<usize> + Sync) -> Vec<u32> {
-    let text = pe.text_bytes();
-    let text_rva = pe.text.virtual_address;
-    (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + len - 1).min(text.len());
-            find(&text[start..end])
-                .into_iter()
-                .map(move |at| text_rva + (start + at) as u32)
-        })
-        .collect()
-}
-
 struct Hover {
     queue: u32,
     drag_max: u32,
@@ -314,7 +274,7 @@ struct Hover {
 
 fn solve_hover(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     renders: &FxHashSet<u32>,
     menu: &Menu,
 ) -> Option<Hover> {
@@ -326,8 +286,16 @@ fn solve_hover(
             .all(|&getter| calls(&code).any(|call| call == getter));
         only_read(pe, &code, Mnemonic::Divss, &max).filter(|_| shows_volume)
     }))?;
-    let curves: Vec<u32> = functions_reading(pe, CURVE).into_iter().collect();
-    let callers = find_direct_callers_batch(pe, xref_index, &curves);
+    let curves: Vec<u32> = index
+        .text
+        .movsd_curve_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect::<FxHashSet<u32>>()
+        .into_iter()
+        .collect();
+    let callers = find_direct_callers_batch(pe, index.text, &curves);
     single(callers.into_iter().filter_map(|(curve, callers)| {
         let ends_at_max = |mnemonic| {
             single(callers.iter().filter_map(|&rva| {
@@ -349,17 +317,24 @@ fn solve_hover(
     })
 }
 
-fn solve_requests(pe: &PeImage) -> Option<(u32, u32)> {
-    let (volume, gain) = (request_number(pe, SEND_VOLUME)?, request_number(pe, SEND_GAIN)?);
+fn solve_requests(pe: &PeImage, index: &SectionIndex<'_>) -> Option<(u32, u32)> {
+    let (volume, gain) = (
+        request_number(pe, index, SEND_VOLUME)?,
+        request_number(pe, index, SEND_GAIN)?,
+    );
     let methods_apart = gain.checked_sub(volume)? as u32;
-    let senders = functions_sending(pe, volume);
-    let gain_senders = functions_sending(pe, gain);
-    let rdata_rva = pe.rdata.virtual_address;
+    let senders = functions_sending(pe, index, volume);
+    let gain_senders = functions_sending(pe, index, gain);
+    let gain_senders = &gain_senders;
     single(senders.into_iter().flat_map(|sender| {
-        let method = (pe.image_base + u64::from(sender)).to_le_bytes();
-        memmem::find_iter(pe.rdata_bytes(), &method)
-            .filter_map(|at| {
-                let other = pe.read_u64_rva(rdata_rva + at as u32 + methods_apart * 8)?;
+        index
+            .relocs
+            .text_ptr_relocs
+            .get(&sender)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(move |&loc_rva| {
+                let other = pe.read_u64_rva(loc_rva + methods_apart * 8)?;
                 let other = pe.va_to_rva(other)?;
                 gain_senders.contains(&other).then_some((sender, other))
             })
@@ -367,25 +342,36 @@ fn solve_requests(pe: &PeImage) -> Option<(u32, u32)> {
     }))
 }
 
-fn request_number(pe: &PeImage, name: &[u8]) -> Option<u64> {
-    let rdata = pe.rdata_bytes();
-    let rdata_rva = pe.rdata.virtual_address;
-    single(memmem::find_iter(rdata, name).flat_map(|at| {
-        let name_va = pe.image_base + u64::from(rdata_rva) + at as u64;
-        let mut entry = [0; 16];
-        entry[..8].copy_from_slice(&name_va.to_le_bytes());
-        entry[8..].copy_from_slice(&(name.len() as u64).to_le_bytes());
-        memmem::find_iter(rdata, &entry)
-            .filter_map(|at| pe.read_u64_rva(rdata_rva + at as u32 + 16))
-            .collect::<Vec<_>>()
-    }))
+fn request_number(pe: &PeImage, index: &SectionIndex<'_>, name: &[u8]) -> Option<u64> {
+    let name_len = name.len() as u64;
+    single(
+        index
+            .rdata
+            .rvas(name)
+            .iter()
+            .copied()
+            .flat_map(|name_rva| {
+                index
+                    .relocs
+                    .rdata_ptr_relocs
+                    .get(&name_rva)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .filter_map(move |&loc_rva| {
+                        (pe.read_u64_rva(loc_rva + 8)? == name_len)
+                            .then(|| pe.read_u64_rva(loc_rva + 16))
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+            }),
+    )
     .filter(|&number| number < MAX_REQUESTS)
 }
 
-fn functions_sending(pe: &PeImage, number: u64) -> FxHashSet<u32> {
-    let tag = (ENUM_NICHE | number).to_le_bytes();
-    let finder = memmem::Finder::new(&tag);
-    text_places(pe, tag.len(), |code| finder.find_iter(code).collect())
+fn functions_sending(pe: &PeImage, index: &SectionIndex<'_>, number: u64) -> FxHashSet<u32> {
+    index
+        .text
+        .voice_enum_sites(number)
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .filter(|&rva| {

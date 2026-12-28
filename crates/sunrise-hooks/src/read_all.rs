@@ -7,9 +7,8 @@ use sunrise_abi::{
 
 use crate::account_actions::has_account;
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
-use crate::chat_reply::{PCMPEQB, functions_with_texts, type_sites};
 use crate::pe::PeImage;
-use crate::solver::TextXrefIndex;
+use crate::solver::SectionIndex;
 
 const FOLDER_ITEM: &[u8; 16] = b"mark-folder-read";
 const CHANNEL_TASKS: [&[u8]; 2] = [
@@ -18,20 +17,22 @@ const CHANNEL_TASKS: [&[u8]; 2] = [
 ];
 const MAX_TASK_SIZE: u64 = 0x1000;
 
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[FOLDER_ITEM, CHANNEL_TASKS[0], CHANNEL_TASKS[1]];
+
 pub(crate) fn add_read_all_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
     for (key, rva) in [
-        (RVA_MARK_SERVERS_READ, solve_mark_servers(pe)),
-        (RVA_SERVERS_UNREAD, solve_servers_unread(pe, xref_index)),
+        (RVA_MARK_SERVERS_READ, solve_mark_servers(pe, index)),
+        (RVA_SERVERS_UNREAD, solve_servers_unread(pe, index)),
     ] {
         if let Some(rva) = rva {
             table.rvas.insert(key.to_owned(), rva.into());
         }
     }
-    if let Some((rva, state_off)) = solve_mark_channels(pe, xref_index) {
+    if let Some((rva, state_off)) = solve_mark_channels(pe, index) {
         table.rvas.insert(RVA_MARK_CHANNELS_READ.to_owned(), rva.into());
         table.struct_offsets.insert(OFF_MARK_CHANNELS_STATE.to_owned(), state_off);
     }
@@ -54,29 +55,37 @@ fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
     function.map(|f| decode(pe, f)).unwrap_or_default()
 }
 
-fn solve_mark_servers(pe: &PeImage) -> Option<u32> {
-    single(type_sites(pe, &PCMPEQB, FOLDER_ITEM).into_iter().filter_map(|site| {
-        let code = decode(pe, pe.find_function(site)?);
-        let picked = &code[code.iter().position(|instr| instr.ip() as u32 == site)?..];
-        let call = picked.iter().position(|instr| call_target(instr).is_some())?;
-        let mut on_stack: Vec<u64> = picked[..call]
-            .iter()
-            .filter(|instr| {
-                instr.mnemonic() == Mnemonic::Mov
-                    && instr.op0_kind() == OpKind::Memory
-                    && instr.memory_base() == Register::RSP
-            })
-            .map(Instruction::memory_displacement64)
-            .collect();
-        on_stack.sort_unstable();
-        (on_stack == [0x20, 0x28])
-            .then(|| call_target(&picked[call]))
-            .flatten()
-    }))
+fn solve_mark_servers(pe: &PeImage, index: &SectionIndex<'_>) -> Option<u32> {
+    single(
+        index
+            .text
+            .pcmpeqb_sites_matching(pe, FOLDER_ITEM)
+            .into_iter()
+            .filter_map(|site| {
+                let code = decode(pe, pe.find_function(site)?);
+                let picked = &code[code.iter().position(|instr| instr.ip() as u32 == site)?..];
+                let call = picked.iter().position(|instr| call_target(instr).is_some())?;
+                let mut on_stack: Vec<u64> = picked[..call]
+                    .iter()
+                    .filter(|instr| {
+                        instr.mnemonic() == Mnemonic::Mov
+                            && instr.op0_kind() == OpKind::Memory
+                            && instr.memory_base() == Register::RSP
+                    })
+                    .map(Instruction::memory_displacement64)
+                    .collect();
+                on_stack.sort_unstable();
+                (on_stack == [0x20, 0x28])
+                    .then(|| call_target(&picked[call]))
+                    .flatten()
+            }),
+    )
 }
 
-fn solve_servers_unread(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32> {
-    let [functions] = functions_with_texts(pe, xref_index, [FOLDER_ITEM]);
+fn solve_servers_unread(pe: &PeImage, index: &SectionIndex<'_>) -> Option<u32> {
+    let [functions] = index
+        .rdata
+        .functions_with_texts(pe, index.text, [FOLDER_ITEM]);
     single(functions.into_iter().filter_map(|rva| {
         let code = code_at(pe, rva);
         let entry = code.iter().position(|instr| {
@@ -93,8 +102,8 @@ fn solve_servers_unread(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32>
     }))
 }
 
-fn solve_mark_channels(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, usize)> {
-    let [category, favorites] = CHANNEL_TASKS.map(|name| task_calls(pe, xref_index, name));
+fn solve_mark_channels(pe: &PeImage, index: &SectionIndex<'_>) -> Option<(u32, usize)> {
+    let [category, favorites] = CHANNEL_TASKS.map(|name| task_calls(pe, index, name));
     single(
         category?
             .intersection(&favorites?)
@@ -102,8 +111,8 @@ fn solve_mark_channels(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32,
     )
 }
 
-fn task_calls(pe: &PeImage, xref_index: &TextXrefIndex, name: &[u8]) -> Option<FxHashSet<u32>> {
-    let [functions] = functions_with_texts(pe, xref_index, [name]);
+fn task_calls(pe: &PeImage, index: &SectionIndex<'_>, name: &[u8]) -> Option<FxHashSet<u32>> {
+    let [functions] = index.rdata.functions_with_texts(pe, index.text, [name]);
     let start = single(functions.into_iter())?;
     let run = single(code_at(pe, start).iter().filter_map(|instr| {
         let vtable = rdata_lea(pe, instr).filter(|rva| rva % 8 == 0)?;

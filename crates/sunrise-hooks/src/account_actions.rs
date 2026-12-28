@@ -1,7 +1,4 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
-use rayon::prelude::*;
-use rustc_hash::FxHashSet;
 use sunrise_abi::{
     LocatorTable, OFF_ACCOUNT_CLIENT, OFF_ACCOUNT_COUNT, OFF_ACCOUNT_ID, OFF_APP_PENDING_UPDATES,
     RVA_ACCOUNT_GENERATION, RVA_ACCOUNTS, RVA_APP_BORROW_DROP, RVA_APP_FINISH_UPDATE,
@@ -11,10 +8,11 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
 use crate::share_activity;
-use crate::solver::{TextXrefIndex, rdata_lea_sites};
+use crate::solver::SectionIndex;
 
 const NO_WINDOW_WARNING: &[u8] = b"call isn't bound to an account window; using the first account";
-const CHUNK: usize = 4 * 1024 * 1024;
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[NO_WINDOW_WARNING];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Accounts {
@@ -28,10 +26,10 @@ struct Accounts {
 
 pub(crate) fn add_account_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    if let Some(accounts) = solve_accounts(pe, xref_index) {
+    if let Some(accounts) = solve_accounts(pe, index) {
         for (key, rva) in [
             (RVA_ACCOUNTS, accounts.list),
             (RVA_FIRST_ACCOUNT, accounts.first),
@@ -47,7 +45,7 @@ pub(crate) fn add_account_locators(
             table.struct_offsets.insert(key.to_owned(), off);
         }
     }
-    share_activity::add_locators(pe, xref_index, table);
+    share_activity::add_locators(pe, index, table);
 }
 
 pub(crate) fn has_account(table: &LocatorTable, caps: SunriseCaps) -> bool {
@@ -79,18 +77,6 @@ pub(crate) fn resolved_caps(table: &LocatorTable, caps: SunriseCaps) -> SunriseC
     }
 }
 
-pub(crate) fn functions_with(
-    pe: &PeImage,
-    xref_index: &TextXrefIndex,
-    text: &[u8],
-) -> FxHashSet<u32> {
-    let rdata_rva = pe.rdata.virtual_address;
-    memmem::find_iter(pe.rdata_bytes(), text)
-        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
-        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
-        .collect()
-}
-
 pub(crate) fn code_at(pe: &PeImage, rva: u32) -> Vec<Instruction> {
     pe.find_function(rva)
         .filter(|f| f.begin_rva == rva)
@@ -111,8 +97,13 @@ fn zero_check(instr: &Instruction) -> Option<(Register, u64)> {
         .then(|| (instr.memory_base(), instr.memory_displacement64()))
 }
 
-fn solve_accounts(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<Accounts> {
-    let fallback = single(functions_with(pe, xref_index, NO_WINDOW_WARNING).into_iter())?;
+fn solve_accounts(pe: &PeImage, index: &SectionIndex<'_>) -> Option<Accounts> {
+    let fallback = single(
+        index
+            .rdata
+            .functions_with(pe, index.text, NO_WINDOW_WARNING)
+            .into_iter(),
+    )?;
     let code = code_at(pe, fallback);
     let start = code.iter().position(|instr| call_target(instr).is_some())?;
     let list = call_target(&code[start])?;
@@ -130,7 +121,7 @@ fn solve_accounts(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<Accounts> 
                 .take(20)
                 .any(|instr| zero_check(instr) == Some((Register::RCX, count_off)))
     }))?;
-    let (generation, client_off, id_off) = solve_account_id(pe)?;
+    let (generation, client_off, id_off) = solve_account_id(pe, index)?;
     Some(Accounts {
         list,
         first,
@@ -141,37 +132,31 @@ fn solve_accounts(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<Accounts> 
     })
 }
 
-fn solve_account_id(pe: &PeImage) -> Option<(u32, usize, usize)> {
-    const START: [u8; 8] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x71];
+fn solve_account_id(pe: &PeImage, index: &SectionIndex<'_>) -> Option<(u32, usize, usize)> {
+    const START_LEN: usize = 8;
     const END: [u8; 12] = [
         0x48, 0x89, 0xC2, 0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3,
     ];
     const CALL_END: usize = 18;
     const LEN: usize = CALL_END + END.len();
-    let text = pe.text_bytes();
-    let found: Vec<(u32, usize, usize)> = (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + LEN - 1).min(text.len());
-            memmem::find_iter(&text[start..end], &START)
-                .filter_map(|at| {
-                    let code = text[start..end].get(at..at + LEN)?;
-                    let [id, 0x48, 0x83, 0xC1, client, 0xE8, call @ ..] =
-                        &code[START.len()..CALL_END]
-                    else {
-                        return None;
-                    };
-                    let next = pe.text.virtual_address + (start + at + CALL_END) as u32;
-                    let call = i32::from_le_bytes(call.try_into().ok()?);
-                    (code[CALL_END..] == END).then_some((
-                        next.wrapping_add_signed(call),
-                        usize::from(*client),
-                        usize::from(*id),
-                    ))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    single(found.into_iter())
+    let found = index
+        .text
+        .account_id_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| {
+            let code = pe.slice_rva(site, LEN)?;
+            let [id, 0x48, 0x83, 0xC1, client, 0xE8, call @ ..] = &code[START_LEN..CALL_END]
+            else {
+                return None;
+            };
+            let next = site.wrapping_add(CALL_END as u32);
+            let call = i32::from_le_bytes(call.try_into().ok()?);
+            (code[CALL_END..] == END).then_some((
+                next.wrapping_add_signed(call),
+                usize::from(*client),
+                usize::from(*id),
+            ))
+        });
+    single(found)
 }

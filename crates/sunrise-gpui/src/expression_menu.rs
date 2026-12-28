@@ -224,8 +224,18 @@ pub fn is_expression_menu_installed() -> bool {
     BINDINGS.get().is_some() && !ORIG_ITEMS.load(Ordering::Acquire).is_null()
 }
 
-pub fn show_expression_menu_item(item: ExpressionMenuItem) {
-    *OWNER.lock() = Some(item);
+pub fn show_expression_menu_item(item: ExpressionMenuItem) -> Result<(), String> {
+    let mut owner = OWNER.lock();
+    if let Some(existing) = owner.as_ref()
+        && existing.plugin_id != item.plugin_id
+    {
+        return Err(format!(
+            "expression menu item is already owned by plugin '{}'",
+            existing.plugin_id
+        ));
+    }
+    *owner = Some(item);
+    Ok(())
 }
 
 pub fn hide_expression_menu_item(plugin_id: &str) {
@@ -809,6 +819,7 @@ mod tests {
     const LABEL_AT: usize = 144 / 8;
     const ID_AT: usize = 60;
     const PLUGIN: &str = "expression-menu-test";
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" fn item_new(
         props: *mut u64,
@@ -958,6 +969,8 @@ mod tests {
 
     #[test]
     fn the_item_goes_to_the_end_and_a_click_reaches_the_plugin() {
+        let _guard = TEST_LOCK.lock();
+        *OWNER.lock() = None;
         static SENT: Mutex<Vec<(u32, UiEvent)>> = Mutex::new(Vec::new());
         register_owned_ui_event_sink(|event| {
             if event.plugin_id == PLUGIN {
@@ -985,7 +998,7 @@ mod tests {
         assert_eq!(unsafe { read_phoenix_shared_string_24(label) }, Some("Clone Sticker"));
         assert_eq!(shown[1][ID_AT + 1], ITEM_ID.len() as u64);
 
-        show_expression_menu_item(owner());
+        assert!(show_expression_menu_item(owner()).is_ok());
         let data = shown[1][2] as usize + std::mem::size_of::<ClickCounters>();
         let nothing = std::ptr::null_mut();
         let click = || unsafe {
@@ -998,6 +1011,78 @@ mod tests {
         click();
         let sent = UiEvent::Submit(clicked_json(clicked, None));
         assert_eq!(std::mem::take(&mut *SENT.lock()), [(9, sent.clone()), (9, sent)]);
+    }
+
+    #[test]
+    fn another_plugin_cannot_hijack_the_expression_menu_slot() {
+        let _guard = TEST_LOCK.lock();
+        *OWNER.lock() = None;
+        const PLUGIN_A: &str = "expression-menu-owner-a";
+        const PLUGIN_B: &str = "expression-menu-owner-b";
+        static SENT: Mutex<Vec<(String, u32, UiEvent)>> = Mutex::new(Vec::new());
+        register_owned_ui_event_sink(|event| {
+            if event.plugin_id == PLUGIN_A || event.plugin_id == PLUGIN_B {
+                SENT.lock().push((event.plugin_id, event.handler_id, event.event));
+            }
+        });
+
+        let item_a = ExpressionMenuItem {
+            plugin_id: PLUGIN_A.to_owned(),
+            emoji_label: "Clone Emoji A".to_owned(),
+            sticker_label: "Clone Sticker A".to_owned(),
+            handler_id: 11,
+        };
+        let item_a_updated = ExpressionMenuItem {
+            plugin_id: PLUGIN_A.to_owned(),
+            emoji_label: "Copy Emoji A".to_owned(),
+            sticker_label: "Copy Sticker A".to_owned(),
+            handler_id: 12,
+        };
+        let item_b = ExpressionMenuItem {
+            plugin_id: PLUGIN_B.to_owned(),
+            emoji_label: "Steal Emoji B".to_owned(),
+            sticker_label: "Steal Sticker B".to_owned(),
+            handler_id: 22,
+        };
+        let clicked = Clicked {
+            kind: ExpressionKind::Emoji,
+            id: 42,
+            is_animated: false,
+            format: Format::Png,
+        };
+        let expected_event = UiEvent::Submit(clicked_json(clicked, None));
+
+        assert!(show_expression_menu_item(item_a).is_ok());
+        // Same owning plugin can update its own registration idempotently.
+        assert!(show_expression_menu_item(item_a_updated.clone()).is_ok());
+        assert_eq!(OWNER.lock().as_ref(), Some(&item_a_updated));
+
+        // Another plugin must be rejected and cannot overwrite OWNER or intercept clicks.
+        let err = show_expression_menu_item(item_b.clone()).unwrap_err();
+        assert!(err.contains(PLUGIN_A), "unexpected error: {err}");
+        assert_eq!(OWNER.lock().as_ref(), Some(&item_a_updated));
+
+        send_clicked(clicked, None);
+        assert_eq!(
+            std::mem::take(&mut *SENT.lock()),
+            [(PLUGIN_A.to_owned(), 12, expected_event.clone())]
+        );
+
+        // Non-owner hide must not release the slot.
+        hide_expression_menu_item(PLUGIN_B);
+        assert_eq!(OWNER.lock().as_ref(), Some(&item_a_updated));
+
+        // Owner hide releases the slot so Plugin B can claim it afterward.
+        hide_expression_menu_item(PLUGIN_A);
+        assert!(OWNER.lock().is_none());
+        assert!(show_expression_menu_item(item_b.clone()).is_ok());
+        assert_eq!(OWNER.lock().as_ref(), Some(&item_b));
+
+        send_clicked(clicked, None);
+        assert_eq!(std::mem::take(&mut *SENT.lock()), [(PLUGIN_B.to_owned(), 22, expected_event)]);
+
+        hide_expression_menu_item(PLUGIN_B);
+        assert!(OWNER.lock().is_none());
     }
 
     #[test]

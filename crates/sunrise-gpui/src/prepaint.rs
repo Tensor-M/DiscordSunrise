@@ -1008,7 +1008,8 @@ unsafe fn record_drawable_div_hitbox(
 }
 
 unsafe fn measure_scroll_box(drawable_div: *const u8) {
-    if (drawable_div as usize) < MIN_VALID_USER_PTR
+    if !crate::smooth_scroll::has_boxes()
+        || (drawable_div as usize) < MIN_VALID_USER_PTR
         || unsafe { *drawable_div } != DRAWABLE_DIV_STATE_READY
     {
         return;

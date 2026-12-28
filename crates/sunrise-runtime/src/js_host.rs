@@ -34,7 +34,8 @@ use sunrise_abi::{
     CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
     NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
-    PluginSvgQuotaTracker, ReplyMove, RestRequest, RestResponse, ScrollPolicy, SlotCommitBatch,
+    PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest, RestResponse,
+    ScrollPolicy, SlotCommitBatch,
     Snowflake, StyleProps, TemplateDef, UiEvent, UiNode, UiOp,
     normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
 };
@@ -220,6 +221,8 @@ struct PluginHostState {
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
+    expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
 impl PluginHostState {
@@ -237,6 +240,7 @@ impl PluginHostState {
         outgoing: outgoing::MessageListeners,
         plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
         svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+        title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
     ) -> Self {
         Self {
             plugin_id,
@@ -258,6 +262,8 @@ impl PluginHostState {
             outgoing,
             plugin_ref_slot,
             svg_quotas,
+            title_bar_quotas,
+            expression_menu_handler: Mutex::new(None),
         }
     }
 
@@ -348,9 +354,12 @@ impl PluginHostState {
             return Err(unloaded());
         }
         let slot = self.plugin_ref_slot.clone();
+        let plugin_id = self.plugin_id.clone();
         let handler = Arc::new(move |inv: &CommandInvocation| -> Result<CommandResult, RuntimeError> {
             let plugin_ref = slot.upgrade().and_then(|slot| slot.lock().clone());
-            plugin_ref.ok_or_else(&unloaded)?.call_command(inv)
+            let plugin_ref = plugin_ref.ok_or_else(&unloaded)?;
+            let _click = account::ClickPass::for_command(&plugin_id);
+            plugin_ref.call_command(inv)
         });
         self.commands.register_on(self.bridge.as_ref(), cmd, handler)
     }
@@ -405,6 +414,7 @@ impl PluginHostState {
         if mutations.clear_gui {
             let _ = self.bridge.clear_plugin_gui_mutations(&self.plugin_id);
             let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+            self.title_bar_quotas.lock().clear_active(&self.plugin_id);
             let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
             let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
             let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
@@ -444,7 +454,7 @@ impl PluginHostState {
             self.bridge.upsert_chatbar_button(button)?;
         }
         for change in mutations.title_bar_changes {
-            change.apply(&*self.bridge, &self.plugin_id)?;
+            change.apply(&*self.bridge, &self.plugin_id, &self.title_bar_quotas)?;
         }
         for item in mutations.context_menu_items {
             self.bridge.add_context_menu_item(item)?;
@@ -459,7 +469,10 @@ impl PluginHostState {
             let _ = self.bridge.close_modal(&self.plugin_id, modal_id.as_deref());
         }
         for modal in mutations.opened_modals {
-            self.bridge.open_modal(modal)?;
+            if let Err(err) = self.bridge.open_modal(modal) {
+                self.bridge
+                    .log_plugin(&self.plugin_id, "warn", &err.to_string());
+            }
         }
         if mutations.clear_endpoint_rules {
             let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
@@ -480,11 +493,13 @@ impl PluginHostState {
         self.svg_quotas.lock().clear_active_paths(&self.plugin_id);
         let _ = self.bridge.unregister_plugin_svg_assets(&self.plugin_id);
         let _ = self.bridge.clear_plugin_chatbar_buttons(&self.plugin_id);
+        self.title_bar_quotas.lock().clear_active(&self.plugin_id);
         let _ = self.bridge.clear_plugin_title_bar_buttons(&self.plugin_id);
         let _ = self.bridge.clear_plugin_context_menu_items(&self.plugin_id);
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
+        *self.expression_menu_handler.lock() = None;
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
         self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
@@ -697,6 +712,7 @@ pub struct JsHost {
     timer_alarm: Arc<timers::TimerAlarm>,
     messages_out_of_reach: Arc<AtomicBool>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    title_bar_quotas: Arc<Mutex<PluginTitleBarButtonQuotaTracker>>,
 }
 
 fn opt_null_string(val: rquickjs::function::Opt<Value<'_>>) -> rquickjs::Result<Option<String>> {
@@ -860,6 +876,7 @@ impl JsHost {
             timer_alarm: Arc::default(),
             messages_out_of_reach: Arc::default(),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
+            title_bar_quotas: Arc::new(Mutex::new(PluginTitleBarButtonQuotaTracker::new())),
         })
     }
 
@@ -1334,16 +1351,18 @@ impl JsHost {
         handler_id: u32,
         event: &UiEvent,
     ) -> Result<(), RuntimeError> {
-        let handle = {
+        let (handle, is_expression_menu_click) = {
             let plugins = self.plugins.lock();
             let plugin = plugins
                 .get(plugin_id)
                 .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
-            plugin.as_ref_handle()
+            let is_expr_menu =
+                *plugin.host_state.expression_menu_handler.lock() == Some(handler_id);
+            (plugin.as_ref_handle(), is_expr_menu)
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
-        let _click = account::ClickPass::new(plugin_id, event);
+        let _click = account::ClickPass::for_ui_event(plugin_id, event, is_expression_menu_click);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
@@ -1442,6 +1461,7 @@ impl JsHost {
             outgoing::MessageListeners::new(self.messages_out_of_reach.clone()),
             Arc::downgrade(&plugin_ref_slot),
             self.svg_quotas.clone(),
+            self.title_bar_quotas.clone(),
         ));
         let timeout_ms = self.config.load_timeout_ms;
 
@@ -2375,6 +2395,120 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
                     .require(PluginPermission::STORE_READ, "store.getRelationships")
                     .map_err(|e| throw_js(&ctx, e))?;
                 to_exact_json(&st.bridge.get_relationships())
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getRelationship",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getRelationship")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_relationship(sf)
+                    .map(|v| to_exact_json(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    // Bounded by MAX_KNOWN_USERS (1000) + currentUserId (1) and MAX_KNOWN_GUILDS (500).
+    const MAX_BATCH_USERS: usize = 1001;
+    const MAX_BATCH_GUILDS: usize = 500;
+
+    let st = state.clone();
+    store
+        .set(
+            "getUsers",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, ids_json: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getUsers")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let raw_ids: Vec<String> = serde_json::from_str(&ids_json).map_err(|e| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid user ids json: {e}")),
+                    )
+                })?;
+                if raw_ids.len() > MAX_BATCH_USERS {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "store.getUsers accepts at most {MAX_BATCH_USERS} ids"
+                        )),
+                    ));
+                }
+                if raw_ids.is_empty() {
+                    return Ok("[]".to_owned());
+                }
+                let mut ids = Vec::with_capacity(raw_ids.len());
+                for raw_id in &raw_ids {
+                    ids.push(parse_snowflake(raw_id).map_err(|e| throw_js(&ctx, e))?);
+                }
+                to_exact_json(&st.bridge.get_users(&ids))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getGuilds",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, ids_json: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getGuilds")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let raw_ids: Vec<String> = serde_json::from_str(&ids_json).map_err(|e| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid guild ids json: {e}")),
+                    )
+                })?;
+                if raw_ids.len() > MAX_BATCH_GUILDS {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "store.getGuilds accepts at most {MAX_BATCH_GUILDS} ids"
+                        )),
+                    ));
+                }
+                if raw_ids.is_empty() {
+                    return Ok("[]".to_owned());
+                }
+                let mut ids = Vec::with_capacity(raw_ids.len());
+                for raw_id in &raw_ids {
+                    ids.push(parse_snowflake(raw_id).map_err(|e| throw_js(&ctx, e))?);
+                }
+                to_exact_json(&st.bridge.get_guilds(&ids))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "findDmChannel",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.findDmChannel")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .find_dm_channel(sf)
+                    .map(|v| to_exact_json(&v))
+                    .transpose()
                     .map_err(|e| throw_js(&ctx, e.into()))
             })
             .map_err(make_err)?,
@@ -3564,6 +3698,12 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             let mut spec: ModalSpec = serde_json::from_str(&modal_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
+            if !st
+                .bridge
+                .can_open_modal_without_gesture(&st.plugin_id, &spec.modal_id)
+            {
+                account::take_modal_gesture(&ctx, &st, "gui.openModal")?;
+            }
             sanitize_ui_nodes(&mut spec.body_nodes, &st.plugin_id);
             sanitize_ui_nodes(&mut spec.footer_nodes, &st.plugin_id);
             if st.is_staging() {
@@ -3616,6 +3756,7 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             } else {
                 let _ = st.bridge.clear_plugin_gui_mutations(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_chatbar_buttons(&st.plugin_id);
+                st.title_bar_quotas.lock().clear_active(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_title_bar_buttons(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_context_menu_items(&st.plugin_id);
                 let _ = st.bridge.clear_plugin_settings_sections(&st.plugin_id);

@@ -5,14 +5,28 @@ const ACTIVITY_LISTENERS: &str = "__sunrise_activity_listeners";
 
 thread_local! {
     static CLICKED: RefCell<Option<String>> = const { RefCell::new(None) };
+    static MODAL_GESTURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub(super) struct ClickPass(());
 
 impl ClickPass {
-    pub(super) fn new(plugin_id: &str, event: &UiEvent) -> Self {
+    pub(super) fn for_ui_event(
+        plugin_id: &str,
+        event: &UiEvent,
+        is_expression_menu_click: bool,
+    ) -> Self {
         let is_click = matches!(event, UiEvent::Click | UiEvent::Toggle(_));
         CLICKED.set(is_click.then(|| plugin_id.to_owned()));
+        let is_modal_gesture =
+            is_click || (is_expression_menu_click && matches!(event, UiEvent::Submit(_)));
+        MODAL_GESTURE.set(is_modal_gesture.then(|| plugin_id.to_owned()));
+        Self(())
+    }
+
+    pub(super) fn for_command(plugin_id: &str) -> Self {
+        CLICKED.set(None);
+        MODAL_GESTURE.set(Some(plugin_id.to_owned()));
         Self(())
     }
 }
@@ -20,11 +34,16 @@ impl ClickPass {
 impl Drop for ClickPass {
     fn drop(&mut self) {
         CLICKED.set(None);
+        MODAL_GESTURE.set(None);
     }
 }
 
 fn use_click(plugin_id: &str) -> bool {
     CLICKED.with_borrow_mut(|clicked| clicked.take_if(|id| id == plugin_id).is_some())
+}
+
+fn use_modal_gesture(plugin_id: &str) -> bool {
+    MODAL_GESTURE.with_borrow_mut(|gesture| gesture.take_if(|id| id == plugin_id).is_some())
 }
 
 fn require(ctx: &Ctx<'_>, state: &PluginHostState, name: &str) -> rquickjs::Result<()> {
@@ -67,6 +86,20 @@ pub(super) fn take_click<'js>(
 ) -> rquickjs::Result<()> {
     if !use_click(&state.plugin_id) {
         let message = format!("{name} only works once for each click, while the click is handled");
+        return Err(throw_js(ctx, RuntimeError::PermissionDenied(message)));
+    }
+    Ok(())
+}
+
+pub(super) fn take_modal_gesture<'js>(
+    ctx: &Ctx<'js>,
+    state: &PluginHostState,
+    name: &str,
+) -> rquickjs::Result<()> {
+    if !use_modal_gesture(&state.plugin_id) {
+        let message = format!(
+            "{name} requires a user click gesture when opening a new modal outside Sunrise settings"
+        );
         return Err(throw_js(ctx, RuntimeError::PermissionDenied(message)));
     }
     Ok(())

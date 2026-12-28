@@ -1,13 +1,14 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
 use rustc_hash::FxHashSet;
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, lea_sites};
+use crate::solver::{SectionIndex, lea_sites};
 
 const IMAGE_COMPONENT: &[u8] = b"Image failed to load.";
 const IMAGE_LOADER: &[u8] = b"\x1dEmbedded resource not found: ";
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[IMAGE_COMPONENT, IMAGE_LOADER];
 
 const INTERACTIVITY_SIZE: u64 = 0x4F8;
 const IMAGE_SIZE: u64 = 0x568;
@@ -23,15 +24,11 @@ pub(crate) struct ImageElement {
 
 pub(crate) fn solve_image_element(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
 ) -> Option<ImageElement> {
-    let texts = |text: &[u8]| -> FxHashSet<u32> {
-        memmem::find_iter(pe.rdata_bytes(), text)
-            .map(|at| pe.rdata.virtual_address + at as u32)
-            .collect()
-    };
-    let (component, loader) = (texts(IMAGE_COMPONENT), texts(IMAGE_LOADER));
-    let sites = lea_sites(xref_index, component.iter().chain(loader.iter()).copied());
+    let component: FxHashSet<u32> = index.rdata.rvas(IMAGE_COMPONENT).iter().copied().collect();
+    let loader: FxHashSet<u32> = index.rdata.rvas(IMAGE_LOADER).iter().copied().collect();
+    let sites = lea_sites(index.text, component.iter().chain(loader.iter()).copied());
     let users = |texts: &FxHashSet<u32>| -> Vec<Vec<Instruction>> {
         let starts: FxHashSet<u32> = sites
             .iter()
