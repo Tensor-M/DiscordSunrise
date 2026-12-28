@@ -30,7 +30,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/call-timer/a09e48a3c4bd2920.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "emoji-cloner",
@@ -56,7 +57,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/emoji-cloner/d9e2941146c3fa15.js",
       "assets": [],
-      "min_sunrise_version": "0.4.0"
+      "min_sunrise_version": "0.4.0",
+      "released_at": "2026-12-27T23:27:08Z"
     },
     {
       "id": "game-activity",
@@ -82,7 +84,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/game-activity/f69cc7d8368db2db.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "message-logger",
@@ -119,7 +122,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/message-logger/7610c68de18704c8.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "platform-indicators",
@@ -145,7 +149,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/platform-indicators/a6218e014f2ef8fb.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "quick-reply",
@@ -171,7 +176,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/quick-reply/c8064f1d65bfa8b1.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "read-all-notifications",
@@ -197,7 +203,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/read-all-notifications/648b1518655019d3.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "silent-typing",
@@ -224,7 +231,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/silent-typing/5902b66494313b5b.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T02:28:16Z"
     },
     {
       "id": "spotify-controls",
@@ -250,7 +258,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/spotify-controls/f5c16909a30a2288.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "translate",
@@ -283,7 +292,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/translate/f61df006d4bc2eae.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     },
     {
       "id": "volume-booster",
@@ -309,7 +319,8 @@
       "discord_server": null,
       "bundle_path_or_url": "packages/volume-booster/257fff5a732d6139.js",
       "assets": [],
-      "min_sunrise_version": "0.3.0"
+      "min_sunrise_version": "0.3.0",
+      "released_at": "2026-12-23T21:27:38Z"
     }
   ]
 }
