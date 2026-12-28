@@ -16,7 +16,7 @@ use sunrise_abi::{
 use super::{
     NativeAuthorBadge, NativeMarketplaceEntry,
     NativePluginRow, NativePluginSettingItem, NativeSettingsPageSnapshot, NativeThemeRow,
-    PluginCategoryFilter, PluginFilterMode, SettingsUiState, SunriseSettingsTab,
+    PluginCategoryFilter, PluginFilterMode, PluginSort, SettingsUiState, SunriseSettingsTab,
     current_settings_grid_columns, emit_setting_value, format_number_json,
     marketplace_install_progress, plugin_source_url, snapshot_store, ui_state, validate_discord_invite_url,
 };
@@ -525,9 +525,16 @@ fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) 
     );
     let mut children = vec![
         toolbar(state, "Search the Marketplace", vec![submit]),
-        category_chips(state.category_filter),
+        row()
+            .with_style(|s| s.w_full().align(AlignValue::Center).gap(8.0))
+            .child(fill_col().child(category_chips(state.category_filter)))
+            .child(
+                sort_select(state)
+                    .field()
+                    .with_style(|s| s.w(160.0).flex_shrink(0.0)),
+            ),
     ];
-    let cards: Vec<RetainedNode> = snap
+    let mut found: Vec<&NativeMarketplaceEntry> = snap
         .marketplace
         .iter()
         .filter(|m| matches_mode(state, m.installed))
@@ -537,7 +544,14 @@ fn marketplace_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) 
                 .matches_category(&m.category, m.installed)
         })
         .filter(|m| matches_search(state, [&m.name, &m.description, &m.id]))
-        .map(|m| package_card(snap, m))
+        .collect();
+    let by_newest = state.sort == PluginSort::Newest;
+    if by_newest {
+        found.sort_by(|a, b| b.released_at.cmp(&a.released_at));
+    }
+    let cards: Vec<RetainedNode> = found
+        .into_iter()
+        .map(|m| package_card(snap, m, by_newest))
         .collect();
     if !cards.is_empty() {
         children.push(card_grid(cards, current_settings_grid_columns().min(2)));
@@ -646,6 +660,24 @@ fn filter_select(state: &SettingsUiState) -> Select {
             .into_iter()
             .position(|mode| mode == state.filter_mode),
         is_open: state.filter_dropdown_open,
+    }
+}
+
+fn sort_select(state: &SettingsUiState) -> Select {
+    Select {
+        id: "sunrise-sort-dropdown-trigger".to_owned(),
+        label: state.sort.label().to_owned(),
+        options: PluginSort::ALL
+            .into_iter()
+            .map(|sort| SelectOption {
+                id: format!("sunrise-dropdown-item-sort-{}", sort.as_str()),
+                label: sort.label().to_owned(),
+            })
+            .collect(),
+        selected: PluginSort::ALL
+            .into_iter()
+            .position(|sort| sort == state.sort),
+        is_open: state.sort_dropdown_open,
     }
 }
 
@@ -841,6 +873,16 @@ fn authors_line(authors: &[NativeAuthorBadge]) -> Option<String> {
     Some(format!("By {}", names.join(", ")))
 }
 
+fn release_day(released_at: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = released_at.get(..10)?.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+    Some(format!("{month} {}, {year}", day.trim_start_matches('0')))
+}
+
 /// Install button, install progress, or what there is to do with an installed package.
 fn package_controls(
     snap: &NativeSettingsPageSnapshot,
@@ -901,7 +943,9 @@ fn more_button(entry: &NativeMarketplaceEntry) -> RetainedNode {
 fn package_card(
     snap: &NativeSettingsPageSnapshot,
     entry: &NativeMarketplaceEntry,
+    shows_day: bool,
 ) -> RetainedNode {
+    let day = release_day(&entry.released_at).filter(|_| shows_day);
     let header = row()
         .with_style(|s| s.w_full().align(AlignValue::Start).gap(8.0))
         .child(
@@ -930,7 +974,8 @@ fn package_card(
         .child(
             row()
                 .with_style(|s| s.align(AlignValue::Center).gap(8.0))
-                .child(badge(&entry.category, None, None)),
+                .child(badge(&entry.category, None, None))
+                .child_opt(day.map(muted)),
         )
         .child(
             row()
@@ -1318,6 +1363,9 @@ fn open_select(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Op
     if let Some(compound) = &state.modal_open_select_key {
         let (_, item) = snap.setting(compound)?;
         return Some(setting_select(item, compound, true));
+    }
+    if state.sort_dropdown_open {
+        return Some(sort_select(state));
     }
     state.filter_dropdown_open.then(|| filter_select(state))
 }

@@ -1829,6 +1829,7 @@ impl SunriseCoreSession {
                             permissions: e.permissions.clone(),
                             sha256,
                             source_path: e.source_path.clone(),
+                            released_at: e.released_at.clone(),
                             installed,
                         }
                     })

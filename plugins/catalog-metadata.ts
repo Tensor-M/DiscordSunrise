@@ -11,6 +11,7 @@ export interface PluginCatalogMeta {
   discord_server: string | null;
   readme_markdown: string;
   min_sunrise_version?: string;
+  released_at?: string;
 }
 
 export const TESTED_IDS = new Set([
@@ -31,6 +32,7 @@ export const SILENT_TYPING_META: PluginCatalogMeta = {
   category: "Privacy",
   authors: [{ name: "Sunrise Team", role: "Maintainer" }],
   discord_server: null,
+  released_at: "2026-12-23T02:28:16Z",
   readme_markdown: [
     "# SilentTyping",
     "",
@@ -57,6 +59,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# CallTimer",
       "",
@@ -79,6 +82,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Privacy",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# MessageLogger",
       "",
@@ -104,6 +108,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Appearance",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# PlatformIndicators",
       "",
@@ -126,6 +131,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Privacy",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# GameActivityToggle",
       "",
@@ -148,6 +154,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Chat",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# QuickReply",
       "",
@@ -170,6 +177,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# ReadAllNotificationsButton",
       "",
@@ -192,6 +200,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# SpotifyControls",
       "",
@@ -217,6 +226,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# Translate",
       "",
@@ -242,6 +252,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-27T23:27:08Z",
     min_sunrise_version: "0.4.0",
     readme_markdown: [
       "# EmojiCloner",
@@ -265,6 +276,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
     category: "Utility",
     authors: [{ name: "Sunrise Team", role: "Maintainer" }],
     discord_server: null,
+    released_at: "2026-12-23T21:27:38Z",
     readme_markdown: [
       "# VolumeBooster",
       "",

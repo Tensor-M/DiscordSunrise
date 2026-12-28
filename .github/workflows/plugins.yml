@@ -77,7 +77,13 @@ jobs:
           for dir in packages/*/; do
             [ -d "../built/$dir" ] || rm -rf "$dir"
           done
-          cp -r ../built/index.json ../built/packages .
+          [ -f index.json ] || echo '{}' > index.json
+          jq --slurpfile old index.json '
+            INDEX($old[0].plugins[]?; .id) as $listed
+            | .plugins[] |= (.released_at //= ($listed[.id].released_at // (now | todate)))
+          ' ../built/index.json > ../built/dated.json
+          mv ../built/dated.json index.json
+          cp -r ../built/packages .
           git add --all
           git diff --cached --quiet && exit 0
           git config user.name "github-actions[bot]"
