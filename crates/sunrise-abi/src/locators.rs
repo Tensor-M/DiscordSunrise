@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 35;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 36;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -276,6 +276,7 @@ pub const OFF_MARK_CHANNELS_STATE: &str = "mark_channels_state";
 pub const OFF_MENU_TRANSLATE_MESSAGE: &str = "menu_translate_message";
 pub const OFF_MESSAGE_TEXT_LEN: &str = "message_text_len";
 pub const OFF_MENU_EXPRESSION: &str = "menu_expression";
+pub const OFF_MENU_MESSAGE: &str = "menu_message";
 pub const OFF_HTTP_CLIENT: &str = "http_client";
 pub const OFF_NODE_CHILDREN: &str = "node_children";
 pub const OFF_NODE_LABELS: &str = "node_labels";
@@ -569,6 +570,7 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MENU_TRANSLATE_MESSAGE,
     OFF_MESSAGE_TEXT_LEN,
     OFF_MENU_EXPRESSION,
+    OFF_MENU_MESSAGE,
     OFF_HTTP_CLIENT,
     OFF_NODE_CHILDREN,
     OFF_NODE_LABELS,

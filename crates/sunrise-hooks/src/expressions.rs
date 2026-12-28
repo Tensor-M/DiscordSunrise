@@ -3,7 +3,7 @@ use memchr::memmem;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
-    LocatorTable, OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, RVA_CREATE_EMOJI, RVA_CREATE_STICKER,
+    LocatorTable, OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, OFF_MENU_MESSAGE, RVA_CREATE_EMOJI, RVA_CREATE_STICKER,
     RVA_MENU_ITEM_NEW, RVA_MENU_ITEM_WITH_ICON, RVA_MENU_ITEM_WITH_ID, RVA_MESSAGE_MENU_ITEMS,
     RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_ITEM_NEW, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN,
     RVA_RUNTIME_ENTER, RVA_RUNTIME_LEAVE,
@@ -99,6 +99,9 @@ pub(crate) fn add_expression_locators(
             table.rvas.insert(key.to_owned(), rva.into());
         }
         table.struct_offsets.insert(OFF_MENU_EXPRESSION.to_owned(), menu.expression_off);
+        if let Some(message_off) = menu.message_off {
+            table.struct_offsets.insert(OFF_MENU_MESSAGE.to_owned(), message_off);
+        }
     }
     if let Some(create) = solve_create(pe, xref_index, &emojis, &stickers, &body) {
         table.rvas.insert(RVA_CREATE_EMOJI.to_owned(), create.emoji.into());
@@ -117,6 +120,7 @@ struct Menu {
     with_id: u32,
     with_icon: u32,
     expression_off: usize,
+    message_off: Option<usize>,
 }
 
 fn solve_menu(pe: &PeImage, items: u32) -> Option<Menu> {
@@ -146,6 +150,7 @@ fn solve_menu(pe: &PeImage, items: u32) -> Option<Menu> {
         with_id,
         with_icon,
         expression_off: solve_expression(&code)?,
+        message_off: solve_message(&code),
     })
 }
 
@@ -184,6 +189,54 @@ fn solve_expression(code: &[Instruction]) -> Option<usize> {
             && load.memory_displacement64() == test.memory_displacement64();
         (is_test && is_kept).then(|| test.memory_displacement64())
     }))?;
+    (off > 0 && off < MAX_MENU_PROPS).then_some(off as usize)
+}
+
+fn solve_message(code: &[Instruction]) -> Option<usize> {
+    let is_load = |instr: &Instruction| {
+        instr.mnemonic() == Mnemonic::Mov
+            && instr.op0_kind() == OpKind::Register
+            && instr.op1_kind() == OpKind::Memory
+            && instr.memory_size().size() == 8
+    };
+    let props_slots: FxHashSet<u64> = code
+        .iter()
+        .filter(|instr| {
+            instr.mnemonic() == Mnemonic::Mov
+                && instr.op0_kind() == OpKind::Memory
+                && instr.memory_base() == Register::RBP
+                && instr.op1_kind() == OpKind::Register
+                && instr.op1_register() == Register::RDX
+        })
+        .map(Instruction::memory_displacement64)
+        .collect();
+    let props: FxHashSet<Register> = code
+        .iter()
+        .filter(|instr| {
+            is_load(instr)
+                && instr.memory_base() == Register::RBP
+                && props_slots.contains(&instr.memory_displacement64())
+        })
+        .map(Instruction::op0_register)
+        .collect();
+    let off = code.windows(4).find_map(|four| {
+        let [message, kept, channel, also_kept] = four else {
+            return None;
+        };
+        let is_pair = is_load(message)
+            && is_load(channel)
+            && props.contains(&message.memory_base())
+            && channel.memory_base() == message.memory_base()
+            && channel.memory_displacement64().checked_add(8) == Some(message.memory_displacement64())
+            && [(kept, message), (also_kept, channel)].iter().all(|(store, load)| {
+                store.mnemonic() == Mnemonic::Mov
+                    && store.op0_kind() == OpKind::Memory
+                    && store.memory_base() == Register::RBP
+                    && store.op1_kind() == OpKind::Register
+                    && store.op1_register() == load.op0_register()
+            });
+        is_pair.then(|| message.memory_displacement64())
+    })?;
     (off > 0 && off < MAX_MENU_PROPS).then_some(off as usize)
 }
 
