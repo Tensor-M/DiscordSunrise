@@ -263,10 +263,6 @@ impl ExpressionFiles {
     fn find(&self, plugin_id: &str, expression: Expression) -> Option<Arc<LoadedFile>> {
         self.files.lock().find(plugin_id, expression)
     }
-
-    fn icon(&self, server: Snowflake, hash: Option<&String>) -> Option<String> {
-        self.icons.lock().known.get(&(server, hash?.clone())).cloned()
-    }
 }
 
 fn unavailable() -> BridgeError {
@@ -292,16 +288,18 @@ impl Expressions for SunriseHostBridge {
     }
 
     fn expression_servers(&self) -> Vec<ExpressionServer> {
-        let store = self.shadow_store();
-        let mut servers: Vec<ExpressionServer> = store
-            .servers_where_allowed(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
+        let allowed =
+            self.shadow_store().allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS);
+        let icons = self.expressions.icons.lock();
+        let mut servers: Vec<ExpressionServer> = allowed
             .into_iter()
             .map(|server| ExpressionServer {
-                icon: self.expressions.icon(server.id, server.icon.as_ref()),
+                icon: server.icon.and_then(|hash| icons.known.get(&(server.id, hash)).cloned()),
                 id: server.id,
                 name: server.name,
             })
             .collect();
+        drop(icons);
         servers.sort_by_cached_key(|server| (server.name.to_lowercase(), server.id));
         servers
     }
@@ -309,7 +307,7 @@ impl Expressions for SunriseHostBridge {
     fn load_server_icons(&self, plugin_id: &str, handler_id: HandlerId) {
         let icons = self
             .shadow_store()
-            .servers_where_allowed(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
+            .allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
             .into_iter()
             .filter_map(|server| Some((server.id, server.icon?)));
         let new_icons = self.expressions.icons.lock().plan_loads(plugin_id, handler_id, icons);
@@ -632,7 +630,7 @@ mod tests {
         assert_eq!(cache.icons.lock().waiters.len(), 2);
 
         drop(load(&icons[0], Some("icon1.png")));
-        assert_eq!(cache.icon(1, Some(&icons[0].1)).as_deref(), Some("icon1.png"));
+        assert_eq!(cache.icons.lock().known[&icons[0]], "icon1.png");
         assert_eq!(cache.icons.lock().in_flight.len(), 1);
         assert_eq!(cache.icons.lock().waiters.len(), 2);
 

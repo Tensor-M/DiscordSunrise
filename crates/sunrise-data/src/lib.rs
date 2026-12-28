@@ -48,8 +48,8 @@ pub use rest::{
     scrub_request_for_plugin, scrub_response_for_plugin,
 };
 pub use shadow_store::{
-    DEFAULT_DELETED_TOMBSTONE_CAP, DEFAULT_EDIT_HISTORY_CAP, DEFAULT_MESSAGE_LRU_CAPACITY,
-    ShadowStore,
+    AllowedServer, DEFAULT_DELETED_TOMBSTONE_CAP, DEFAULT_EDIT_HISTORY_CAP,
+    DEFAULT_MESSAGE_LRU_CAPACITY, ShadowStore,
 };
 pub use storage::{
     DEFAULT_MAX_CONFIG_BYTES, DEFAULT_PLUGIN_QUOTA_BYTES, JsonConfigStore, MAX_SEGMENT_BYTES,

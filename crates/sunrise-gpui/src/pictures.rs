@@ -20,19 +20,20 @@ struct Picture {
 static PICTURES: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
 
 pub fn add_picture(file: &[u8]) -> Option<String> {
-    add_small(file, "", cut_out_cover)
+    add_small(file, "", true, cut_out_cover)
 }
 
 fn add_small(
     file: &[u8],
     kind: &str,
+    upscale: bool,
     cut: impl FnOnce(DynamicImage) -> DynamicImage,
 ) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     hasher.write(file);
     let path = format!("{PATH_PREFIX}{:016x}{kind}.png", hasher.finish());
     if picture(&path).is_none() {
-        let bytes = small_square_png(file, cut)?;
+        let bytes = small_square_png(file, upscale, cut)?;
         let mut pictures = PICTURES.lock();
         pictures.push_front(Picture {
             path: path.clone(),
@@ -43,9 +44,9 @@ fn add_small(
     Some(path)
 }
 
-/// Small and square like a cover, but nothing is cut off.
+/// Small and square like a cover, but nothing is cut off and small square icons are not upscaled.
 pub fn add_icon(file: &[u8]) -> Option<String> {
-    add_small(file, "-icon", |icon| icon)
+    add_small(file, "-icon", false, |icon| icon)
 }
 
 /// Keeps the file as it is, so that animated ones move.
@@ -92,6 +93,7 @@ pub(crate) fn picture(path: &str) -> Option<Arc<[u8]>> {
 
 fn small_square_png(
     file: &[u8],
+    upscale: bool,
     cut: impl FnOnce(DynamicImage) -> DynamicImage,
 ) -> Option<Vec<u8>> {
     if file.len() > MAX_FILE_BYTES {
@@ -100,6 +102,15 @@ fn small_square_png(
     let mut reader = ImageReader::new(Cursor::new(file))
         .with_guessed_format()
         .ok()?;
+    let format = reader.format();
+    if !upscale && format == Some(ImageFormat::Png) {
+        let dim_reader = ImageReader::with_format(Cursor::new(file), ImageFormat::Png);
+        if let Ok((width, height)) = dim_reader.into_dimensions() {
+            if width > 0 && width == height && width <= SIDE {
+                return Some(file.to_vec());
+            }
+        }
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_SIDE);
     limits.max_image_height = Some(MAX_SOURCE_SIDE);
@@ -109,7 +120,11 @@ fn small_square_png(
     if width == 0 || height == 0 {
         return None;
     }
-    let small = picture.resize_to_fill(SIDE, SIDE, FilterType::Triangle);
+    let small = if !upscale && width == height && width <= SIDE {
+        picture
+    } else {
+        picture.resize_to_fill(SIDE, SIDE, FilterType::Triangle)
+    };
     let mut png = Vec::new();
     DynamicImage::ImageRgba8(small.into_rgba8())
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
@@ -226,5 +241,18 @@ mod tests {
         assert!(picture(&first).is_none());
         assert_eq!(one(MAX_KEPT), first, "it can come back");
         assert!(PICTURES.lock().len() <= MAX_KEPT);
+    }
+
+    #[test]
+    fn small_square_icons_are_not_upscaled() {
+        let _list = LIST.lock();
+        let raw_64 = file(RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 255])));
+        let path_64 = add_icon(&raw_64).unwrap();
+        assert_eq!(shown(&path_64).dimensions(), (64, 64));
+        assert_eq!(picture(&path_64).as_deref(), Some(&raw_64[..]));
+
+        let raw_128 = file(RgbaImage::from_pixel(128, 128, Rgba([40, 50, 60, 255])));
+        let path_128 = add_icon(&raw_128).unwrap();
+        assert_eq!(shown(&path_128).dimensions(), (SIDE, SIDE));
     }
 }
