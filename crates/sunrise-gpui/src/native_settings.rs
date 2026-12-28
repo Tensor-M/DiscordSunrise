@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
-use sunrise_abi::{HandlerId, ModalSpec};
+use sunrise_abi::{BridgeError, HandlerId, ModalSpec};
 
 use crate::animations::global_motion_engine;
 use crate::dom_mutations::read_div_children;
@@ -793,17 +793,41 @@ pub fn active_modal_id() -> Option<String> {
         .map(|spec| spec.modal_id.clone())
 }
 
-pub fn open_custom_modal(spec: ModalSpec) {
+pub fn can_open_custom_modal_without_gesture(plugin_id: &str, modal_id: &str) -> bool {
+    if crate::settings_shell::is_sunrise_settings_page_active() {
+        return true;
+    }
+    ui_state()
+        .lock()
+        .active_custom_modal
+        .as_ref()
+        .is_some_and(|cur| cur.plugin_id == plugin_id && cur.modal_id == modal_id)
+}
+
+pub fn open_custom_modal(spec: ModalSpec) -> Result<(), BridgeError> {
     ensure_shell_callbacks();
     let (is_update, replaced) = update_state(|st| {
+        if st.active_plugin_modal_id.is_some() {
+            return Err(BridgeError::PermissionDenied(
+                "cannot open modal while Sunrise settings dialog is open".to_owned(),
+            ));
+        }
+        if let Some(cur) = st.active_custom_modal.as_ref() {
+            if cur.plugin_id != spec.plugin_id {
+                return Err(BridgeError::PermissionDenied(format!(
+                    "cannot replace active modal owned by plugin '{}'",
+                    cur.plugin_id
+                )));
+            }
+        }
         st.reset_overlays();
         let is_update = st
             .active_custom_modal
             .as_ref()
             .is_some_and(|cur| cur.plugin_id == spec.plugin_id && cur.modal_id == spec.modal_id);
         let replaced = st.active_custom_modal.replace(spec).filter(|_| !is_update);
-        (is_update, replaced)
-    });
+        Ok((is_update, replaced))
+    })?;
     if !is_update {
         // Typing must not go on into a field that the dialog now covers.
         set_focused_input_key(None);
@@ -813,6 +837,7 @@ pub fn open_custom_modal(spec: ModalSpec) {
     }
     notify_custom_modal_closed(replaced);
     invalidate_phoenix_window();
+    Ok(())
 }
 
 pub fn close_custom_modal(plugin_id: Option<&str>, modal_id: Option<&str>) -> bool {

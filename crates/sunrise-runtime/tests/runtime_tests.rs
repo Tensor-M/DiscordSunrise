@@ -96,6 +96,7 @@ struct TestBridge {
     settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
     settings_schemas: Mutex<BTreeMap<String, Vec<PluginSettingDef>>>,
     opened_modals: Mutex<Vec<ModalSpec>>,
+    settings_page_active: std::sync::atomic::AtomicBool,
     unmounted_targets: Mutex<Vec<(String, String, Option<Snowflake>)>>,
     endpoint_rules: Mutex<Vec<EndpointRuleSpec>>,
     decorator_calls: Mutex<Vec<String>>,
@@ -142,6 +143,7 @@ impl Default for TestBridge {
             settings_sections: Mutex::new(Vec::new()),
             settings_schemas: Mutex::new(BTreeMap::new()),
             opened_modals: Mutex::new(Vec::new()),
+            settings_page_active: std::sync::atomic::AtomicBool::new(false),
             unmounted_targets: Mutex::new(Vec::new()),
             endpoint_rules: Mutex::new(Vec::new()),
             decorator_calls: Mutex::new(Vec::new()),
@@ -398,6 +400,15 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
         g.retain(|m| !(m.plugin_id == modal.plugin_id && m.modal_id == modal.modal_id));
         g.push(modal);
         Ok(())
+    }
+    fn can_open_modal_without_gesture(&self, plugin_id: &str, modal_id: &str) -> bool {
+        if self.settings_page_active.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        self.opened_modals
+            .lock()
+            .last()
+            .is_some_and(|m| m.plugin_id == plugin_id && m.modal_id == modal_id)
     }
     fn close_modal(&self, plugin_id: &str, modal_id: Option<&str>) -> Result<(), BridgeError> {
         let mut g = self.opened_modals.lock();
@@ -4967,33 +4978,35 @@ globalThis.__sunrise_register({
                 bind: { Setting: { plugin_id: "plugin-b", key: "k_sec" } }
             }]
         }));
-        ctx.gui.openModal(JSON.stringify({
-            modal_id: "spoof-modal",
-            plugin_id: "plugin-b",
-            title: "Spoof Modal",
-            body_root: 1,
-            body_nodes: [{
-                id: 1,
-                widget_type: { Toggle: true },
-                style: {},
-                classes: [],
-                on_click: null,
-                on_change: null,
-                children: [],
-                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_body" } }
-            }],
-            footer_root: 2,
-            footer_nodes: [{
-                id: 2,
-                widget_type: { Toggle: false },
-                style: {},
-                classes: [],
-                on_click: null,
-                on_change: null,
-                children: [],
-                bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_footer" } }
-            }]
-        }));
+        ctx.slots.onEvent(99, () => {
+            ctx.gui.openModal(JSON.stringify({
+                modal_id: "spoof-modal",
+                plugin_id: "plugin-b",
+                title: "Spoof Modal",
+                body_root: 1,
+                body_nodes: [{
+                    id: 1,
+                    widget_type: { Toggle: true },
+                    style: {},
+                    classes: [],
+                    on_click: null,
+                    on_change: null,
+                    children: [],
+                    bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_body" } }
+                }],
+                footer_root: 2,
+                footer_nodes: [{
+                    id: 2,
+                    widget_type: { Toggle: false },
+                    style: {},
+                    classes: [],
+                    on_click: null,
+                    on_change: null,
+                    children: [],
+                    bind: { Setting: { plugin_id: "plugin-b", key: "k_modal_footer" } }
+                }]
+            }));
+        });
         ctx.net.setEndpointRule(JSON.stringify({
             rule_id: "spoof-rule",
             plugin_id: "plugin-b",
@@ -5032,6 +5045,9 @@ globalThis.__sunrise_register({
     runtime
         .load_js_plugin(manifest("plugin-a-reg", false, perms), script, "spoof.js")
         .expect("load plugin-a-reg");
+    runtime
+        .dispatch_ui_event("plugin-a-reg", 99, UiEvent::Click)
+        .expect("click to open spoof-modal");
 
     // Every single registration must be owned by "plugin-a-reg", never "plugin-b".
     assert_eq!(bridge.templates.lock().len(), 1);
@@ -6357,5 +6373,125 @@ fn runtime_allows_same_plugin_command_reload() {
         .reload_js_plugin("owner-plugin", &v2, "owner.js")
         .expect("reload v2 should succeed without self-conflict");
     assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v2 in 7"));
+}
+
+#[test]
+fn js_open_modal_enforces_user_gesture_allows_settings_refresh_and_expression_menu_click() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let perms = PluginPermission::UI_SLOTS
+        | PluginPermission::STORAGE_KV
+        | PluginPermission::ADD_EXPRESSIONS;
+
+    let script = r#"
+globalThis.__sunrise_register({
+    start(ctx) {
+        const modalJson = (id, title) => JSON.stringify({
+            modal_id: id,
+            plugin_id: "modal-guard",
+            title,
+            body_root: null,
+            body_nodes: [],
+            footer_root: null,
+            footer_nodes: []
+        });
+        try {
+            ctx.gui.openModal(modalJson("start-popup", "Unprompted"));
+            ctx.storage.set("start", "allowed");
+        } catch (err) {
+            ctx.storage.set("start", String(err));
+        }
+
+        ctx.host.expressions.showMenuItem("Clone Emoji", "Clone Sticker", 50);
+
+        ctx.slots.onEvent(10, () => {
+            ctx.gui.openModal(modalJson("clicked-modal", "First"));
+            try {
+                ctx.gui.openModal(modalJson("second-modal", "Second"));
+                ctx.storage.set("second", "allowed");
+            } catch (err) {
+                ctx.storage.set("second", String(err));
+            }
+        });
+        ctx.slots.onEvent(20, () => {
+            ctx.gui.openModal(modalJson("clicked-modal", "Refreshed"));
+            ctx.storage.set("refresh", "ok");
+        });
+        ctx.slots.onEvent(30, () => {
+            try {
+                ctx.gui.openModal(modalJson("other-submit-modal", "Denied"));
+                ctx.storage.set("other_submit", "allowed");
+            } catch (err) {
+                ctx.storage.set("other_submit", String(err));
+            }
+        });
+        ctx.slots.onEvent(50, () => {
+            ctx.gui.openModal(modalJson("expr-modal", "From Expr Menu"));
+            ctx.storage.set("expr", "ok");
+        });
+        ctx.slots.onEvent(60, () => {
+            ctx.gui.openModal(modalJson("settings-modal", "In Settings"));
+            ctx.storage.set("settings", "ok");
+        });
+    }
+});
+"#;
+
+    runtime
+        .load_js_plugin(manifest("modal-guard", false, perms), script, "modal-guard.js")
+        .expect("load modal-guard");
+
+    // Unprompted modal in start(ctx) outside settings must be rejected.
+    let start_res = bridge.kv_get("modal-guard", "start").unwrap().unwrap();
+    assert!(
+        start_res.contains("requires a user click gesture"),
+        "expected gesture denial during start, got: {start_res}"
+    );
+    assert!(bridge.opened_modals.lock().is_empty());
+
+    // A non-expression-menu Submit (e.g. row decorator) must NOT arm a modal gesture.
+    runtime
+        .dispatch_ui_event("modal-guard", 30, UiEvent::Submit("[]".to_owned()))
+        .expect("dispatch non-menu submit");
+    let other_submit = bridge.kv_get("modal-guard", "other_submit").unwrap().unwrap();
+    assert!(
+        other_submit.contains("requires a user click gesture"),
+        "expected gesture denial on unrelated Submit, got: {other_submit}"
+    );
+
+    // A real Click arms a one-shot gesture: first modal opens, second new modal is rejected.
+    runtime
+        .dispatch_ui_event("modal-guard", 10, UiEvent::Click)
+        .expect("dispatch click");
+    assert_eq!(bridge.opened_modals.lock().len(), 1);
+    assert_eq!(bridge.opened_modals.lock()[0].modal_id, "clicked-modal");
+    let second_res = bridge.kv_get("modal-guard", "second").unwrap().unwrap();
+    assert!(
+        second_res.contains("requires a user click gesture"),
+        "expected second modal in same click to be rejected, got: {second_res}"
+    );
+
+    // Async refresh of the SAME open modal (non-click Input event) succeeds without a gesture.
+    runtime
+        .dispatch_ui_event("modal-guard", 20, UiEvent::Input("typing".to_owned()))
+        .expect("dispatch async refresh");
+    assert_eq!(bridge.kv_get("modal-guard", "refresh").unwrap().as_deref(), Some("ok"));
+    assert_eq!(bridge.opened_modals.lock().last().unwrap().title, "Refreshed");
+
+    // Clicking the registered expression menu item (Submit on handler 50) opens a new modal.
+    runtime
+        .dispatch_ui_event("modal-guard", 50, UiEvent::Submit("{}".to_owned()))
+        .expect("dispatch expression menu click");
+    assert_eq!(bridge.kv_get("modal-guard", "expr").unwrap().as_deref(), Some("ok"));
+    assert_eq!(bridge.opened_modals.lock().last().unwrap().modal_id, "expr-modal");
+
+    // When Sunrise settings page is active, opening a new modal works without a click gesture.
+    bridge
+        .settings_page_active
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .dispatch_ui_event("modal-guard", 60, UiEvent::Input(String::new()))
+        .expect("dispatch in settings");
+    assert_eq!(bridge.kv_get("modal-guard", "settings").unwrap().as_deref(), Some("ok"));
+    assert_eq!(bridge.opened_modals.lock().last().unwrap().modal_id, "settings-modal");
 }
 

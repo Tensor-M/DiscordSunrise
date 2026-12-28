@@ -1224,6 +1224,10 @@ impl SlotCommitSink for SunriseHostBridge {
         self.gpui.open_modal(modal)
     }
 
+    fn can_open_modal_without_gesture(&self, plugin_id: &str, modal_id: &str) -> bool {
+        self.gpui.can_open_modal_without_gesture(plugin_id, modal_id)
+    }
+
     fn close_modal(&self, plugin_id: &str, modal_id: Option<&str>) -> Result<(), BridgeError> {
         self.gpui.close_modal(plugin_id, modal_id)
     }

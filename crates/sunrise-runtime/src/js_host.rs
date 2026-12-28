@@ -218,6 +218,7 @@ struct PluginHostState {
     outgoing: outgoing::MessageListeners,
     plugin_ref_slot: Weak<Mutex<Option<JsPluginRef>>>,
     svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
+    expression_menu_handler: Mutex<Option<sunrise_abi::HandlerId>>,
 }
 
 impl PluginHostState {
@@ -256,6 +257,7 @@ impl PluginHostState {
             outgoing,
             plugin_ref_slot,
             svg_quotas,
+            expression_menu_handler: Mutex::new(None),
         }
     }
 
@@ -483,6 +485,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_plugin_settings_sections(&self.plugin_id);
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
+        *self.expression_menu_handler.lock() = None;
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
         self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
@@ -1332,16 +1335,18 @@ impl JsHost {
         handler_id: u32,
         event: &UiEvent,
     ) -> Result<(), RuntimeError> {
-        let handle = {
+        let (handle, is_expression_menu_click) = {
             let plugins = self.plugins.lock();
             let plugin = plugins
                 .get(plugin_id)
                 .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
-            plugin.as_ref_handle()
+            let is_expr_menu =
+                *plugin.host_state.expression_menu_handler.lock() == Some(handler_id);
+            (plugin.as_ref_handle(), is_expr_menu)
         };
         let h = handler_id.to_string();
         let ev_json = serde_json::to_string(event)?;
-        let _click = account::ClickPass::new(plugin_id, event);
+        let _click = account::ClickPass::for_ui_event(plugin_id, event, is_expression_menu_click);
         let _ = handle.call_dispatcher("ui_event", &h, Some(&ev_json))?;
         Ok(())
     }
@@ -3562,6 +3567,12 @@ fn build_gui_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<
             let mut spec: ModalSpec = serde_json::from_str(&modal_json)
                 .map_err(|e| throw_js(&ctx, e.into()))?;
             spec.plugin_id = st.plugin_id.clone();
+            if !st
+                .bridge
+                .can_open_modal_without_gesture(&st.plugin_id, &spec.modal_id)
+            {
+                account::take_modal_gesture(&ctx, &st, "gui.openModal")?;
+            }
             sanitize_ui_nodes(&mut spec.body_nodes, &st.plugin_id);
             sanitize_ui_nodes(&mut spec.footer_nodes, &st.plugin_id);
             if st.is_staging() {

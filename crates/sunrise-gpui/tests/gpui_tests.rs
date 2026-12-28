@@ -5242,6 +5242,116 @@ fn sdk_custom_modal_renders_widgets_and_emits_on_close_when_cleared() {
 }
 
 #[test]
+fn custom_modal_enforces_ownership_and_renders_plugin_attribution() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_abi::{BridgeError, ModalSize, ModalSpec, SlotCommitSink};
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativeSettingsAction, NativeSettingsPageSnapshot, active_custom_modal_id,
+        active_plugin_settings_modal_id, deactivate_sunrise_settings_page,
+        open_plugin_settings_modal, register_native_settings_action_callback,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "plugin-alpha".to_owned(),
+            name: "Alpha Plugin".to_owned(),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let actions: Arc<Mutex<Vec<NativeSettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let actions_cb = actions.clone();
+    register_native_settings_action_callback(move |act| {
+        actions_cb.lock().push(act);
+    });
+
+    let sim_host = Arc::new(SimulatedPhoenixHostOps::default());
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
+    let subsystem = GpuiSubsystem::new(LocatorTable::default(), Some(sim_host.clone()));
+
+    let make_modal = |plugin_id: &str, modal_id: &str, title: &str, on_close: Option<u32>| ModalSpec {
+        plugin_id: plugin_id.to_owned(),
+        modal_id: modal_id.to_owned(),
+        title: title.to_owned(),
+        subtitle: None,
+        size: ModalSize::Medium,
+        body_nodes: Vec::new(),
+        body_root: None,
+        footer_nodes: Vec::new(),
+        footer_root: None,
+        on_close,
+    };
+
+    // Plugin A opens its modal and receives host-controlled display-name attribution.
+    subsystem
+        .open_modal(make_modal("plugin-alpha", "alpha-modal", "Discord Security Alert", Some(101)))
+        .expect("plugin-alpha open_modal");
+    assert_eq!(active_custom_modal_id().as_deref(), Some("alpha-modal"));
+    let (texts, ids) = render_native_settings_page(&sim_host, &mut page_div);
+    assert!(
+        ids.iter().any(|id| id == "sunrise-modal-plugin-attribution"),
+        "expected attribution element id, got {ids:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Plugin: Alpha Plugin"),
+        "expected display-name attribution, got {texts:?}"
+    );
+
+    // Plugin B cannot replace Plugin A's modal and must not trigger Plugin A's on_close.
+    let err = subsystem
+        .open_modal(make_modal("plugin-beta", "beta-modal", "Hijack", Some(202)))
+        .expect_err("plugin-beta must be rejected while plugin-alpha owns the modal");
+    assert!(matches!(err, sunrise_abi::BridgeError::PermissionDenied(_)));
+    assert_eq!(active_custom_modal_id().as_deref(), Some("alpha-modal"));
+    assert!(
+        !actions.lock().iter().any(|a| matches!(a, NativeSettingsAction::CloseCustomModal { .. })),
+        "rejected open_modal must not notify plugin-alpha closed"
+    );
+
+    // Plugin A can still refresh its own modal in place without firing on_close.
+    subsystem
+        .open_modal(make_modal("plugin-alpha", "alpha-modal", "Updated Title", Some(101)))
+        .expect("same-plugin modal refresh should succeed");
+    assert_eq!(active_custom_modal_id().as_deref(), Some("alpha-modal"));
+    assert!(!actions.lock().iter().any(|a| matches!(a, NativeSettingsAction::CloseCustomModal { .. })));
+
+    // Clearing Plugin A frees the slot; an unknown plugin falls back to spec.plugin_id attribution.
+    subsystem.clear_plugin_modals("plugin-alpha").expect("clear plugin-alpha");
+    assert_eq!(active_custom_modal_id(), None);
+    subsystem
+        .open_modal(make_modal("unlisted-plugin", "u-modal", "Custom", None))
+        .expect("unlisted-plugin open_modal");
+    let (fallback_texts, _) = render_native_settings_page(&sim_host, &mut page_div);
+    assert!(
+        fallback_texts.iter().any(|t| t == "Plugin: unlisted-plugin"),
+        "expected plugin_id fallback attribution, got {fallback_texts:?}"
+    );
+
+    // While Sunrise's own plugin settings modal is open, no plugin can replace it.
+    assert!(open_plugin_settings_modal("plugin-alpha"));
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-alpha"));
+    let err = subsystem
+        .open_modal(make_modal("plugin-beta", "beta-modal", "Hijack Settings", None))
+        .expect_err("plugin must be rejected while Sunrise settings dialog is open");
+    assert!(matches!(err, sunrise_abi::BridgeError::PermissionDenied(_)));
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-alpha"));
+    assert_eq!(active_custom_modal_id(), None);
+
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
 fn tier_a_native_components_and_div_fallback_zero_leak() {
     use std::ffi::c_void;
     use sunrise_gpui::splicer::{PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET, SimulatedPhoenixHostOps};
