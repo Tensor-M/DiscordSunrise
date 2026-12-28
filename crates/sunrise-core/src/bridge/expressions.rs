@@ -393,6 +393,7 @@ fn result_json(result: Result<(), UploadError>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sunrise_gpui::interaction::register_owned_ui_event_sink;
 
     fn file(kind: ExpressionKind, bytes: &[u8]) -> LoadedFile {
         LoadedFile {
@@ -450,6 +451,19 @@ mod tests {
             0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
             0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ]
+    }
+
+    fn collect_answers(plugin_id: &'static str) -> Arc<Mutex<Vec<(HandlerId, Value)>>> {
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&answers);
+        register_owned_ui_event_sink(move |event| {
+            if event.plugin_id == plugin_id
+                && let UiEvent::Input(text) = event.event
+            {
+                heard.lock().push((event.handler_id, serde_json::from_str(&text).unwrap()));
+            }
+        });
+        answers
     }
 
     #[test]
@@ -556,18 +570,18 @@ mod tests {
         }
 
         let handler_id: HandlerId = 9001;
-        bridge.load_server_icons("emoji-cloner", handler_id);
+        let answers = collect_answers("icons-test");
+        bridge.load_server_icons("icons-test", handler_id);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut payloads: Vec<Value> = Vec::new();
         while std::time::Instant::now() < deadline {
-            for (hid, ev) in bridge.gpui().drain_ui_events() {
-                if hid == handler_id {
-                    if let UiEvent::Input(text) = ev {
-                        payloads.push(serde_json::from_str(&text).unwrap());
-                    }
-                }
-            }
+            payloads = answers
+                .lock()
+                .iter()
+                .filter(|(id, _)| *id == handler_id)
+                .map(|(_, answer)| answer.clone())
+                .collect();
             if payloads.iter().any(|v| v.get("done") == Some(&Value::Bool(true))) {
                 break;
             }
@@ -604,7 +618,7 @@ mod tests {
 
         // Calling load_server_icons again should issue 0 additional requests (all 18 cached).
         let reqs_before = requests.load(Ordering::Relaxed);
-        bridge.load_server_icons("emoji-cloner", handler_id);
+        bridge.load_server_icons("icons-test", handler_id);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(requests.load(Ordering::Relaxed), reqs_before);
         assert!(
@@ -685,26 +699,25 @@ mod tests {
             format!("http://{addr}"),
         );
 
+        let answers = collect_answers("expression-test");
         // Load 5 expressions (first one exercises primary->fallback) to verify KEPT_FILES = 4 eviction.
-        for idx in 0..5u64 {
-            let id = 501 + idx;
+        for idx in 0..5 {
+            let id = 501 + Snowflake::from(idx);
             let handler_id: HandlerId = 9100 + idx;
             let expr = Expression {
                 kind: ExpressionKind::Emoji,
                 id,
                 is_animated: idx == 0,
             };
-            bridge.load_expression("emoji-cloner", handler_id, expr).unwrap();
+            bridge.load_expression("expression-test", handler_id, expr).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut reply = None;
             while std::time::Instant::now() < deadline {
-                for (hid, ev) in bridge.gpui().drain_ui_events() {
-                    if hid == handler_id {
-                        if let UiEvent::Input(text) = ev {
-                            reply = Some(serde_json::from_str::<Value>(&text).unwrap());
-                        }
-                    }
-                }
+                reply = answers
+                    .lock()
+                    .iter()
+                    .find(|(id, _)| *id == handler_id)
+                    .map(|(_, answer)| answer.clone());
                 if reply.is_some() {
                     break;
                 }
