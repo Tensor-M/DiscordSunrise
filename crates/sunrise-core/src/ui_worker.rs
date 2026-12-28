@@ -21,6 +21,13 @@ use sunrise_runtime::MessageVerdict;
 use crate::session::SunriseCoreSession;
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PendingPackageInstall {
+    pub plugin_id: String,
+    pub request: u64,
+    pub package: Result<MarketplacePackage, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiJob {
     SettingsAction(NativeSettingsAction),
     /// What came of fetching a plugin.
@@ -29,6 +36,8 @@ pub enum UiJob {
         request: u64,
         package: Result<MarketplacePackage, String>,
     },
+    /// A batch of fetched plugins to install with one settings snapshot sync.
+    InstallPackages(Vec<PendingPackageInstall>),
     DrawerCommand(DrawerCommand),
     ChatbarClick {
         plugin_id: String,
@@ -66,6 +75,7 @@ impl UiJob {
         match self {
             Self::SettingsAction(_) => "settings action",
             Self::InstallPackage { .. } => "install",
+            Self::InstallPackages(_) => "install batch",
             Self::DrawerCommand(_) => "drawer command",
             Self::ChatbarClick { .. } => "chat bar click",
             Self::PluginClick(_) => "plugin click",
