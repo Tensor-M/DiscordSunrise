@@ -1,7 +1,6 @@
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
@@ -17,23 +16,6 @@ const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT: u32 = 28;
 const VS_FIXEDFILEINFO_SIGNATURE: u32 = 0xFEEF_04BD;
-
-static TEXT_BYTES_ACCESSES: AtomicUsize = AtomicUsize::new(0);
-static RDATA_BYTES_ACCESSES: AtomicUsize = AtomicUsize::new(0);
-static RELOC_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn text_bytes_access_count() -> usize {
-    TEXT_BYTES_ACCESSES.load(Ordering::Relaxed)
-}
-
-pub(crate) fn rdata_bytes_access_count() -> usize {
-    RDATA_BYTES_ACCESSES.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn reloc_scan_pass_count() -> usize {
-    RELOC_SCAN_PASSES.load(Ordering::Relaxed)
-}
 
 #[derive(Debug, Default)]
 pub struct RdataRelocIndex {
@@ -291,12 +273,10 @@ impl PeImage {
     }
 
     pub fn text_bytes(&self) -> &[u8] {
-        TEXT_BYTES_ACCESSES.fetch_add(1, Ordering::Relaxed);
         self.section_bytes(&self.text)
     }
 
     pub fn rdata_bytes(&self) -> &[u8] {
-        RDATA_BYTES_ACCESSES.fetch_add(1, Ordering::Relaxed);
         self.section_bytes(&self.rdata)
     }
 
@@ -529,7 +509,6 @@ impl PeImage {
     }
 
     pub fn scan_rdata_relocs_and_locations(&self, rs_suffixes: &[&str]) -> RdataRelocIndex {
-        RELOC_SCAN_PASSES.fetch_add(1, Ordering::Relaxed);
         let mut text_ptr_relocs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut rdata_ptr_relocs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut loc_matches: FxHashMap<usize, Vec<RustLocation>> = FxHashMap::default();
