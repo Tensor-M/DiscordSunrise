@@ -3522,6 +3522,7 @@ fn title_bar_button_quotas_bound_active_and_lifetime_slots_across_reloads() {
                 // Re-registering a previously seen ID must still succeed.
                 ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-0", tooltip: "reused", handler_id: 10 }));
                 // A 33rd brand-new ID must fail with quota exceeded.
+                ctx.gui.removeTitleBarButton("b-0");
                 ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-32", tooltip: "boom", handler_id: 10 }));
             });
         }
@@ -3539,8 +3540,8 @@ fn title_bar_button_quotas_bound_active_and_lifetime_slots_across_reloads() {
         .dispatch_ui_event("lifetime-plug", 10, UiEvent::Click)
         .expect_err("33rd unique button_id should fail");
     assert!(
-        err.to_string().contains("quota exceeded"),
-        "expected quota exceeded error, got: {err}"
+        err.to_string().contains("lifetime title bar button id quota"),
+        "expected lifetime quota error, got: {err}"
     );
 
     // Hot-reloading the plugin with the same previously seen IDs must succeed.
