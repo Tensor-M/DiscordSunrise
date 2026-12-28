@@ -8,7 +8,8 @@ use sunrise_abi::Snowflake;
 
 use crate::chat_commands::{call_target, decode, single};
 use crate::pe::PeImage;
-use crate::timeline::functions_with_bytes;
+use crate::solver::SectionIndex;
+use rustc_hash::FxHashSet;
 
 const MAX_LEN: u32 = 0x100;
 const STEPS: usize = 4;
@@ -64,10 +65,14 @@ unsafe extern "C" fn remove_message_detour(
     )
 }
 
-pub(crate) fn solve_remove_message(pe: &PeImage) -> Option<u32> {
-    let functions = functions_with_bytes(pe, &[0, 0, 0, 0, 0, 0, 0x80], |text, at| {
-        at >= 3 && text[at - 3] & 0xFE == 0x48 && text[at - 2] & 0xF8 == 0xB8
-    });
+pub(crate) fn solve_remove_message(pe: &PeImage, index: &SectionIndex<'_>) -> Option<u32> {
+    let functions: FxHashSet<u32> = index
+        .text
+        .remove_message_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     single(functions.into_iter().filter(|&rva| {
         pe.find_function(rva)
             .is_some_and(|f| f.len() <= MAX_LEN && removes_message(&decode(pe, f)))
