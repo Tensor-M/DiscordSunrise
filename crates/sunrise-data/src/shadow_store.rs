@@ -73,6 +73,7 @@ enum ShadowEventKind {
     UserGuildSettingsUpdate,
     UserUpdate,
     GuildStickersUpdate,
+    GuildEmojisUpdate,
 }
 
 impl ShadowEventKind {
@@ -124,6 +125,7 @@ impl ShadowEventKind {
             b"USER_GUILD_SETTINGS_UPDATE" => Some(Self::UserGuildSettingsUpdate),
             b"USER_UPDATE" => Some(Self::UserUpdate),
             b"GUILD_STICKERS_UPDATE" => Some(Self::GuildStickersUpdate),
+            b"GUILD_EMOJIS_UPDATE" => Some(Self::GuildEmojisUpdate),
             _ => None,
         }
     }
@@ -291,7 +293,8 @@ pub struct ShadowStore {
     relationships: DashMap<Snowflake, RelationshipRecord>,
     read_states: DashMap<Snowflake, ReadStateRecord>,
     server_mutes: ServerMutes,
-    sticker_names: DashMap<Snowflake, Box<str>>,
+    guild_expression_names: DashMap<Snowflake, Box<str>>,
+    message_expression_names: RwLock<expressions::BoundedExpressionNames>,
     cached: cached::CachedRows,
     typing: DashMap<(Snowflake, Snowflake), TypingRecord>,
     deleted_messages: RwLock<HashSet<Snowflake>>,
@@ -330,7 +333,8 @@ impl ShadowStore {
             relationships: DashMap::new(),
             read_states: DashMap::new(),
             server_mutes: ServerMutes::default(),
-            sticker_names: DashMap::new(),
+            guild_expression_names: DashMap::new(),
+            message_expression_names: RwLock::new(expressions::BoundedExpressionNames::new(cap)),
             cached: cached::CachedRows::default(),
             typing: DashMap::new(),
             deleted_messages: RwLock::new(HashSet::new()),
@@ -472,6 +476,7 @@ impl ShadowStore {
             ShadowEventKind::UserGuildSettingsUpdate => self.server_mutes.read_update(data),
             ShadowEventKind::UserUpdate => self.handle_user_update(data),
             ShadowEventKind::GuildStickersUpdate => self.take_sticker_names(data),
+            ShadowEventKind::GuildEmojisUpdate => self.take_emoji_names(data),
         }
         Ok(())
     }
@@ -512,6 +517,7 @@ impl ShadowStore {
             }
         }
         self.users.entry(author.id).or_insert(author);
+        self.index_message_expressions(&value);
         let json: Arc<str> = if modified {
             value.to_string().into()
         } else {
@@ -839,6 +845,7 @@ impl ShadowStore {
             if let Some(mut ch) = self.channels.get_mut(&msg.channel_id) {
                 ch.last_message_id = Some(msg.id);
             }
+            self.index_message_expressions(data);
             self.insert_message_record(msg, data, raw_json);
         }
     }
@@ -859,6 +866,7 @@ impl ShadowStore {
         let Some(msg_id) = data.get("id").and_then(parse_snowflake_value) else {
             return;
         };
+        self.index_message_expressions(data);
         let mut edit_to_record: Option<MessageEdit> = None;
         {
             let mut lru = self.messages.write();
