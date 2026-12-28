@@ -2393,6 +2393,120 @@ fn build_store_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Resul
     let st = state.clone();
     store
         .set(
+            "getRelationship",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getRelationship")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .get_relationship(sf)
+                    .map(|v| to_exact_json(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    // Bounded by MAX_KNOWN_USERS (1000) + currentUserId (1) and MAX_KNOWN_GUILDS (500).
+    const MAX_BATCH_USERS: usize = 1001;
+    const MAX_BATCH_GUILDS: usize = 500;
+
+    let st = state.clone();
+    store
+        .set(
+            "getUsers",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, ids_json: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getUsers")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let raw_ids: Vec<String> = serde_json::from_str(&ids_json).map_err(|e| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid user ids json: {e}")),
+                    )
+                })?;
+                if raw_ids.len() > MAX_BATCH_USERS {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "store.getUsers accepts at most {MAX_BATCH_USERS} ids"
+                        )),
+                    ));
+                }
+                if raw_ids.is_empty() {
+                    return Ok("[]".to_owned());
+                }
+                let mut ids = Vec::with_capacity(raw_ids.len());
+                for raw_id in &raw_ids {
+                    ids.push(parse_snowflake(raw_id).map_err(|e| throw_js(&ctx, e))?);
+                }
+                to_exact_json(&st.bridge.get_users(&ids))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "getGuilds",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, ids_json: String| -> rquickjs::Result<String> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.getGuilds")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let raw_ids: Vec<String> = serde_json::from_str(&ids_json).map_err(|e| {
+                    throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!("invalid guild ids json: {e}")),
+                    )
+                })?;
+                if raw_ids.len() > MAX_BATCH_GUILDS {
+                    return Err(throw_js(
+                        &ctx,
+                        RuntimeError::InvalidArgument(format!(
+                            "store.getGuilds accepts at most {MAX_BATCH_GUILDS} ids"
+                        )),
+                    ));
+                }
+                if raw_ids.is_empty() {
+                    return Ok("[]".to_owned());
+                }
+                let mut ids = Vec::with_capacity(raw_ids.len());
+                for raw_id in &raw_ids {
+                    ids.push(parse_snowflake(raw_id).map_err(|e| throw_js(&ctx, e))?);
+                }
+                to_exact_json(&st.bridge.get_guilds(&ids))
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
+            "findDmChannel",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: String| -> rquickjs::Result<Option<String>> {
+                st.broker
+                    .require(PluginPermission::STORE_READ, "store.findDmChannel")
+                    .map_err(|e| throw_js(&ctx, e))?;
+                let sf = parse_snowflake(&user_id).map_err(|e| throw_js(&ctx, e))?;
+                st.bridge
+                    .find_dm_channel(sf)
+                    .map(|v| to_exact_json(&v))
+                    .transpose()
+                    .map_err(|e| throw_js(&ctx, e.into()))
+            })
+            .map_err(make_err)?,
+        )
+        .map_err(make_err)?;
+
+    let st = state.clone();
+    store
+        .set(
             "isMessageDeleted",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<bool> {
                 st.broker
