@@ -26,6 +26,7 @@ use sunrise_abi::{
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    validate_title_bar_button_spec,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -42,7 +43,7 @@ use sunrise_gpui::dom_mutations::{
 use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::expression_menu::hide_expression_menu_item;
+use sunrise_gpui::expression_menu::{hide_expression_menu_item, remove_message_menu_items};
 use sunrise_gpui::menu_translate::hide_menu_translate;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
@@ -837,6 +838,22 @@ impl ShadowStoreReader for SunriseHostBridge {
         self.shadow_store.get_relationships()
     }
 
+    fn get_relationship(&self, user_id: Snowflake) -> Option<RelationshipRecord> {
+        self.shadow_store.get_relationship(user_id)
+    }
+
+    fn get_users(&self, ids: &[Snowflake]) -> Vec<UserRecord> {
+        self.shadow_store.get_users(ids)
+    }
+
+    fn get_guilds(&self, ids: &[Snowflake]) -> Vec<GuildRecord> {
+        self.shadow_store.get_guilds(ids)
+    }
+
+    fn find_dm_channel(&self, user_id: Snowflake) -> Option<ChannelRecord> {
+        self.shadow_store.find_dm_channel(user_id)
+    }
+
     fn is_message_deleted(&self, message_id: Snowflake) -> bool {
         self.shadow_store.is_message_deleted(message_id)
     }
@@ -1038,6 +1055,7 @@ impl SlotCommitSink for SunriseHostBridge {
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
+        remove_message_menu_items(plugin_id, None);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();
@@ -1111,12 +1129,12 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_title_bar_button(&self, mut spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        validate_title_bar_button_spec(&spec)?;
         spec.handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         if let Some(outside) = spec.outside_handler_id {
             spec.outside_handler_id = Some(self.alloc_host_handler(&spec.plugin_id, outside));
         }
-        title_bar_buttons::upsert_title_bar_button(spec);
-        Ok(())
+        title_bar_buttons::upsert_title_bar_button(spec)
     }
 
     fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
@@ -1224,6 +1242,10 @@ impl SlotCommitSink for SunriseHostBridge {
             modal.on_close = Some(self.alloc_host_handler(&plugin_id, hid));
         }
         self.gpui.open_modal(modal)
+    }
+
+    fn can_open_modal_without_gesture(&self, plugin_id: &str, modal_id: &str) -> bool {
+        self.gpui.can_open_modal_without_gesture(plugin_id, modal_id)
     }
 
     fn close_modal(&self, plugin_id: &str, modal_id: Option<&str>) -> Result<(), BridgeError> {

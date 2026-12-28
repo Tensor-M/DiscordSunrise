@@ -155,6 +155,271 @@ describe("Built-in plugin teardown lifecycle", () => {
     });
   });
 
+  test("translate: stopping cancels queued limiter fetches so settling in-flight work dispatches zero post-stop requests", async () => {
+    const host = track(createMockHost("translate", translate.permissions));
+    const inFlight: ReturnType<typeof deferred<FetchResponse>>[] = [];
+    host.state.fetchResponder = () => {
+      const next = deferred<FetchResponse>();
+      inFlight.push(next);
+      return next.promise;
+    };
+
+    translate.start();
+    // Fill all 7 MAX_TOTAL_FETCHES slots and queue 3 more interactive requests.
+    for (let i = 0; i < 10; i++) {
+      host.runCommand("translate", { text: `queued-stop-${i}` });
+    }
+    expect(host.state.fetchCalls).toHaveLength(7);
+    expect(inFlight).toHaveLength(7);
+
+    await verifyPluginLifecycle({
+      plugin: translate,
+      host,
+      afterStop: async () => {
+        for (const pending of inFlight) {
+          pending.resolve({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ sentences: [{ trans: "ok" }], src: "de" }),
+          });
+        }
+        await Bun.sleep(5);
+      },
+    });
+  });
+
+  test("translate: stop() to start() remount drops stale mount-1 queued work while preserving in-flight slot accounting", async () => {
+    const host = track(createMockHost("translate", translate.permissions));
+    const inFlight: ReturnType<typeof deferred<FetchResponse>>[] = [];
+    const requestedBodies: string[] = [];
+    host.state.fetchResponder = (_url, options) => {
+      requestedBodies.push(String(options?.body ?? ""));
+      const next = deferred<FetchResponse>();
+      inFlight.push(next);
+      return next.promise;
+    };
+
+    // Mount 1 fills all 7 in-flight slots + 3 stale queued entries.
+    translate.start();
+    for (let i = 0; i < 10; i++) {
+      host.runCommand("translate", { text: `mount1-stale-${i}` });
+    }
+    expect(host.state.fetchCalls).toHaveLength(7);
+
+    // Stop mount 1 and immediately remount mount 2 while mount 1's 7 host fetches are still open.
+    translate.stop();
+    translate.start();
+
+    host.runCommand("translate", { text: "mount2-fresh-0" });
+    // Slot accounting from mount 1 is preserved, so mount 2 waits instead of exceeding MAX_TOTAL_FETCHES (7).
+    expect(host.state.fetchCalls).toHaveLength(7);
+
+    // Settling one mount-1 in-flight fetch immediately dispatches mount 2's request without running stale mount-1 entries.
+    inFlight[0]!.resolve({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ sentences: [{ trans: "done-0" }], src: "de" }),
+    });
+    await Bun.sleep(5);
+
+    expect(host.state.fetchCalls).toHaveLength(8);
+    expect(requestedBodies[7]).toContain("mount2-fresh-0");
+    expect(requestedBodies.some((body) => body.includes("mount1-stale-7"))).toBe(false);
+    expect(requestedBodies.some((body) => body.includes("mount1-stale-8"))).toBe(false);
+    expect(requestedBodies.some((body) => body.includes("mount1-stale-9"))).toBe(false);
+
+    await verifyPluginLifecycle({
+      plugin: translate,
+      host,
+      afterStop: async () => {
+        for (const pending of inFlight.slice(1)) {
+          pending.resolve({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ sentences: [{ trans: "done" }], src: "de" }),
+          });
+        }
+        await Bun.sleep(5);
+      },
+    });
+  });
+
+  test("translate: stopping while a placeholder translation is in flight suppresses recoverPieces() fetches", async () => {
+    const host = track(createMockHost("translate", translate.permissions));
+    const pendingInitial = deferred<FetchResponse>();
+    host.state.fetchResponder = () => pendingInitial.promise;
+
+    translate.start();
+    host.runCommand("translate", { text: "bonjour https://example.com monde" });
+    expect(host.state.fetchCalls).toHaveLength(1);
+
+    await verifyPluginLifecycle({
+      plugin: translate,
+      host,
+      afterStop: async () => {
+        // Resolve with corrupted/missing ⟦0⟧ placeholder, which would normally trigger recoverPieces().
+        pendingInitial.resolve({
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ sentences: [{ trans: "hello example world" }], src: "fr" }),
+        });
+        await Bun.sleep(5);
+      },
+    });
+  });
+
+  test("translate: switching language or service mid-batch suppresses stale recoverPieces() fetches", async () => {
+    const host = track(createMockHost("translate", translate.permissions));
+    host.state.currentUserId = ME;
+    host.state.messages.set("300000000000000050", {
+      id: "300000000000000050",
+      channel_id: "200",
+      guild_id: "300",
+      author_id: FRIEND,
+      content: "probe message",
+      timestamp: "2026-12-20T00:00:00Z",
+      edited_timestamp: null,
+      message_type: 0,
+      referenced_message_id: null,
+      attachments_json: "[]",
+      embeds_json: "[]",
+      deleted: false,
+      received_at_ms: 1,
+    });
+    host.state.messages.set("300000000000000051", {
+      id: "300000000000000051",
+      channel_id: "200",
+      guild_id: "300",
+      author_id: FRIEND,
+      content: "hola https://example.com mundo",
+      timestamp: "2026-12-20T00:00:00Z",
+      edited_timestamp: null,
+      message_type: 0,
+      referenced_message_id: null,
+      attachments_json: "[]",
+      embeds_json: "[]",
+      deleted: false,
+      received_at_ms: 2,
+    });
+
+    translateSettings.store.service = "google-cloud";
+    translateSettings.store.key = "test-api-key";
+    translateSettings.store.language = "en";
+    translateSettings.store.auto = true;
+
+    const pendingBatchEn = deferred<FetchResponse>();
+    const pendingBatchFr = deferred<FetchResponse>();
+    const targets: string[] = [];
+
+    host.state.fetchResponder = (url, options) => {
+      const body = JSON.parse(String(options?.body ?? "{}"));
+      const target = String(body.target ?? body.target_lang ?? "");
+      targets.push(`${url.includes("deepl") ? "deepl" : "gcloud"}:${target}`);
+      if (body.q?.[0] === "probe message" && target === "en") {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ data: { translations: [{ translatedText: "probe translated", detectedSourceLanguage: "es" }] } }),
+        };
+      }
+      if (target === "en") return pendingBatchEn.promise;
+      if (target === "fr") return pendingBatchFr.promise;
+      return {
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ translations: (body.text ?? []).map((t: string) => ({ text: `deepl:${t}`, detected_source_language: "ES" })) }),
+      };
+    };
+
+    translate.start();
+    host.timers.advance(500);
+
+    // The second message waits behind the cold-start probe and then goes out through translateBatch().
+    host.decorate.show("message-content-300000000000000050");
+    host.decorate.show("message-content-300000000000000051");
+    await Bun.sleep(5);
+    expect(targets).toEqual(["gcloud:en", "gcloud:en"]);
+
+    // Switch language to fr while the en batch request is still in flight.
+    translateSettings.store.language = "fr";
+    translate.onSettingChange?.("language", "fr");
+    host.decorate.show("message-content-300000000000000051");
+    await Bun.sleep(5);
+
+    // Resolve stale en batch with missing placeholder; recovery for en must be suppressed.
+    pendingBatchEn.resolve({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({
+        data: { translations: [{ translatedText: "hello example world", detectedSourceLanguage: "es" }] },
+      }),
+    });
+    await Bun.sleep(5);
+
+    expect(targets.filter((t) => t === "gcloud:en")).toHaveLength(2);
+
+    // Switch service to deepl while fr batch is in flight; resolving stale fr batch with missing placeholder must suppress gcloud:fr recovery while deepl:FR proceeds.
+    translateSettings.store.service = "deepl";
+    translate.onSettingChange?.("service", "deepl");
+    const countBeforeFrResolve = targets.length;
+    pendingBatchFr.resolve({
+      status: 200,
+      headers: {},
+      body: JSON.stringify({
+        data: { translations: [{ translatedText: "bonjour exemple monde", detectedSourceLanguage: "es" }] },
+      }),
+    });
+    await Bun.sleep(5);
+
+    const afterServiceSwitch = targets.slice(countBeforeFrResolve);
+    expect(afterServiceSwitch.filter((t) => t.startsWith("gcloud:"))).toEqual([]);
+    expect(afterServiceSwitch.some((t) => t === "deepl:FR")).toBe(true);
+
+    await verifyPluginLifecycle({
+      plugin: translate,
+      host,
+    });
+  });
+
+  test("translate: stopping while outgoing message translation is queued cancels it and does not send the message", async () => {
+    const host = track(createMockHost("translate", translate.permissions));
+    const inFlight: ReturnType<typeof deferred<FetchResponse>>[] = [];
+    host.state.fetchResponder = () => {
+      const next = deferred<FetchResponse>();
+      inFlight.push(next);
+      return next.promise;
+    };
+
+    host.state.storage.set("writing", JSON.stringify(true));
+    translate.start();
+    host.timers.advance(500);
+
+    // Fill all 7 limiter slots so translateOwn() queues behind them.
+    for (let i = 0; i < 7; i++) {
+      host.runCommand("translate", { text: `busy-${i}` });
+    }
+    expect(host.state.fetchCalls).toHaveLength(7);
+
+    const sentPromise = host.outgoing.send("hello outgoing");
+    await Bun.sleep(2);
+
+    await verifyPluginLifecycle({
+      plugin: translate,
+      host,
+      afterStop: async () => {
+        expect(await sentPromise).toBeNull();
+        for (const pending of inFlight) {
+          pending.resolve({
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ sentences: [{ trans: "ok" }], src: "en" }),
+          });
+        }
+        await Bun.sleep(5);
+      },
+    });
+  });
+
   test("call-timer: stopping immediately after VOICE_STATE_UPDATE cancels 50ms and 1000ms timers", async () => {
     const host = track(createMockHost("call-timer", callTimer.permissions));
     host.state.currentUserId = ME;

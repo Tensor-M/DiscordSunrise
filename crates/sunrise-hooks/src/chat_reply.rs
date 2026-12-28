@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
 use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{TextXrefIndex, find_direct_callers_batch, lea_sites};
+use crate::solver::{SectionIndex, TextXrefIndex, find_direct_callers_batch, lea_sites};
 
 const EDIT_LAST: &str = "chat::EditLastMessage";
 const ESCAPE_CHANNELS: &str = "chat::EscapeChannels";
@@ -20,16 +20,24 @@ const WORKSPACE_CHATS: &[u8] = b"the app makes the workspace with chat's pane vi
 const CHAT_IN_SLOT: &[u8] = b"a workspace pane slot holds a ChatPaneView";
 const NO_REPLY: u64 = u64::MAX;
 const PRIVATE_CHANNELS: u64 = 0x4000A;
-const SEND_IN_THREADS: u64 = 0x40_0000_0800;
 const ACTION_TYPE_OFF: u32 = 0x18;
 const ACTION_NAME_OFF: u32 = 0x30;
 const ARC_HEADER: usize = 0x10;
-pub(crate) const PCMPEQB: [u8; 4] = [0x66, 0x0F, 0x74, 0x05];
-const MOVUPS: [u8; 3] = [0x0F, 0x10, 0x05];
 const MAX_DEPTH: usize = 14;
 const MAX_KNOWN: usize = 4000;
 const MAX_STEP_LEN: u32 = 0x1000;
-const CHUNK: usize = 4 * 1024 * 1024;
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[
+    EDIT_LAST.as_bytes(),
+    ESCAPE_CHANNELS.as_bytes(),
+    DISPATCHED[0].as_bytes(),
+    DISPATCHED[1].as_bytes(),
+    DISPATCHED[2].as_bytes(),
+    MESSAGE_ACTIONS,
+    REPLY_BAR,
+    WORKSPACE_CHATS,
+    CHAT_IN_SLOT,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChatReply {
@@ -63,36 +71,38 @@ pub(crate) struct ChatItems {
 
 pub(crate) fn solve_chat_reply(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     entity: u32,
 ) -> Option<ChatReply> {
     let names: Vec<&str> = [EDIT_LAST, ESCAPE_CHANNELS]
         .into_iter()
         .chain(DISPATCHED)
         .collect();
-    let actions = find_actions(pe, xref_index, &names);
+    let actions = find_actions(pe, index, &names);
     let action = |name: &str| actions.get(name)?.iter().min().copied();
     let edit_last_action = action(EDIT_LAST)?;
     let escape_action = action(ESCAPE_CHANNELS)?;
-    let [message_actions, reply_bar, workspace_chats, chat_in_slot] = functions_with_texts(
-        pe,
-        xref_index,
-        [MESSAGE_ACTIONS, REPLY_BAR, WORKSPACE_CHATS, CHAT_IN_SLOT],
-    );
+    let [message_actions, reply_bar, workspace_chats, chat_in_slot] = index
+        .rdata
+        .functions_with_texts(
+            pe,
+            index.text,
+            [MESSAGE_ACTIONS, REPLY_BAR, WORKSPACE_CHATS, CHAT_IN_SLOT],
+        );
     let workspace_chats = workspace_chats.into_iter().min()?;
     let chat_in_slot = single(chat_in_slot.into_iter())?;
-    let handler = solve_workspace_handler(pe, xref_index, escape_action)?;
+    let handler = solve_workspace_handler(pe, index, escape_action)?;
     let (jump, cancel) = solve_reply_bar(pe, single(reply_bar.into_iter())?)?;
     let (message_action, lookup) = solve_message_action(pe, message_actions)?;
-    let (state_off, reply_off) = solve_reply_state(pe, xref_index, lookup)?;
-    let (type_off, flags_off) = solve_message_fields(pe)?;
-    let chat_functions = functions_with_offset(pe, state_off)?;
-    let (scroll, focus_off) = solve_scroll(pe, &chat_functions)?;
-    let layer_open = solve_layer_open(pe, &chat_functions, focus_off)?;
+    let (state_off, reply_off) = solve_reply_state(pe, index.text, lookup)?;
+    let (type_off, flags_off) = solve_message_fields(pe, index)?;
+    let state_bytes = u32::try_from(state_off).ok()?.to_le_bytes();
+    let (scroll, focus_off) = solve_scroll(pe, index, &state_bytes)?;
+    let layer_open = solve_layer_open(pe, index, &state_bytes, focus_off)?;
     Some(ChatReply {
-        dispatch_action: solve_dispatch(pe, xref_index, &actions)?,
+        dispatch_action: solve_dispatch(pe, index.text, &actions)?,
         edit_last_action,
-        edit_last: solve_listener(pe, edit_last_action)?,
+        edit_last: solve_listener(pe, index, edit_last_action)?,
         message_action,
         cancel,
         jump,
@@ -118,18 +128,21 @@ fn is_action(pe: &PeImage, action: u32) -> bool {
 
 fn find_actions<'a>(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     names: &[&'a str],
 ) -> FxHashMap<&'a str, Vec<u32>> {
-    let rdata = pe.rdata_bytes();
     let rdata_rva = pe.rdata.virtual_address;
     let texts: FxHashMap<u32, &'a str> = names
-        .par_iter()
-        .flat_map_iter(|&name| {
-            memmem::find_iter(rdata, name.as_bytes()).map(move |at| (rdata_rva + at as u32, name))
+        .iter()
+        .flat_map(|&name| {
+            index
+                .rdata
+                .rvas(name.as_bytes())
+                .iter()
+                .map(move |&rva| (rva, name))
         })
         .collect();
-    let getters: FxHashMap<u64, &'a str> = lea_sites(xref_index, texts.keys().copied())
+    let getters: FxHashMap<u32, &'a str> = lea_sites(index.text, texts.keys().copied())
         .into_iter()
         .filter_map(|(site, target)| {
             let name = texts[&target];
@@ -138,21 +151,23 @@ fn find_actions<'a>(
                 return None;
             };
             let len = u32::from_le_bytes(len.try_into().ok()?);
-            (len as usize == name.len()).then_some((pe.image_base + u64::from(site), name))
-        })
-        .collect();
-    let found: Vec<(&'a str, u32)> = rdata
-        .par_chunks_exact(8)
-        .enumerate()
-        .filter_map(|(at, word)| {
-            let name = getters.get(&u64::from_le_bytes(word.try_into().ok()?))?;
-            let action = (rdata_rva + at as u32 * 8).checked_sub(ACTION_NAME_OFF)?;
-            is_action(pe, action).then_some((*name, action))
+            (len as usize == name.len()).then_some((site, name))
         })
         .collect();
     let mut actions: FxHashMap<&'a str, Vec<u32>> = FxHashMap::default();
-    for (name, action) in found {
-        actions.entry(name).or_default().push(action);
+    for (getter_rva, name) in getters {
+        if let Some(locs) = index.relocs.text_ptr_relocs.get(&getter_rva) {
+            for &loc_rva in locs {
+                if loc_rva.wrapping_sub(rdata_rva) % 8 != 0 {
+                    continue;
+                }
+                if let Some(action) = loc_rva.checked_sub(ACTION_NAME_OFF) {
+                    if is_action(pe, action) {
+                        actions.entry(name).or_default().push(action);
+                    }
+                }
+            }
+        }
     }
     actions
 }
@@ -196,9 +211,11 @@ fn action_type(pe: &PeImage, action: u32) -> Option<&[u8]> {
     pe.slice_rva(load.ip_rel_memory_address() as u32, 16)
 }
 
-fn solve_listener(pe: &PeImage, action: u32) -> Option<u32> {
+fn solve_listener(pe: &PeImage, index: &SectionIndex<'_>, action: u32) -> Option<u32> {
     let action_type = action_type(pe, action)?;
-    let listeners: FxHashSet<u32> = type_sites(pe, &PCMPEQB, action_type)
+    let listeners: FxHashSet<u32> = index
+        .text
+        .pcmpeqb_sites_matching(pe, action_type)
         .into_iter()
         .filter_map(|site| pe.find_function(site))
         .flat_map(|f| decode(pe, f))
@@ -211,43 +228,23 @@ fn solve_listener(pe: &PeImage, action: u32) -> Option<u32> {
     })
 }
 
-pub(crate) fn type_sites(pe: &PeImage, load: &[u8], wanted: &[u8]) -> Vec<u32> {
-    let text = pe.text_bytes();
-    let text_rva = pe.text.virtual_address;
-    (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + load.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], load)
-                .filter_map(|at| {
-                    let site = text_rva + (start + at) as u32;
-                    let disp = site + load.len() as u32;
-                    let target = (disp + 4).wrapping_add(pe.read_u32_rva(disp)?);
-                    let is_wanted = pe.rdata.contains_rva(target)
-                        && pe.slice_rva(target, wanted.len()) == Some(wanted);
-                    is_wanted.then_some(site)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 fn solve_workspace_handler(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     action: u32,
 ) -> Option<u32> {
-    let installers: FxHashSet<u32> = type_sites(pe, &MOVUPS, action_type(pe, action)?)
+    let installers: FxHashSet<u32> = index
+        .text
+        .movups_sites_matching(pe, action_type(pe, action)?)
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     let text_rva = pe.text.virtual_address;
-    let adders: Vec<u32> = text_lea_sites(xref_index, installers.iter().copied())
+    let adders: Vec<u32> = text_lea_sites(index.text, installers.iter().copied())
         .into_iter()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
-    let registers: FxHashSet<u32> = find_direct_callers_batch(pe, xref_index, &adders)
+    let registers: FxHashSet<u32> = find_direct_callers_batch(pe, index.text, &adders)
         .into_values()
         .flatten()
         .collect();
@@ -345,28 +342,6 @@ fn closure_call(pe: &PeImage, closure: u32) -> Option<u32> {
         && matches!(pe.read_u64_rva(closure + 16)?, 1 | 8 | 16);
     let call = pe.va_to_rva(pe.read_u64_rva(closure + 24)?)?;
     (is_closure && pe.text.contains_rva(call)).then_some(call)
-}
-
-pub(crate) fn functions_with_texts<const N: usize>(
-    pe: &PeImage,
-    xref_index: &TextXrefIndex,
-    texts: [&[u8]; N],
-) -> [FxHashSet<u32>; N] {
-    let rdata_rva = pe.rdata.virtual_address;
-    let places: FxHashMap<u32, usize> = texts
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(which, text)| {
-            memmem::find_iter(pe.rdata_bytes(), text).map(move |at| (rdata_rva + at as u32, which))
-        })
-        .collect();
-    let mut functions = [(); N].map(|_| FxHashSet::default());
-    for (site, target) in lea_sites(xref_index, places.keys().copied()) {
-        if let Some(f) = pe.find_function(site) {
-            functions[places[&target]].insert(f.begin_rva);
-        }
-    }
-    functions
 }
 
 fn solve_message_action(pe: &PeImage, functions: FxHashSet<u32>) -> Option<(u32, u32)> {
@@ -538,25 +513,24 @@ fn sets_to_one(instr: &Instruction) -> bool {
         && instr.immediate(1) == 1
 }
 
-fn functions_with_offset(pe: &PeImage, off: usize) -> Option<FxHashSet<u32>> {
-    let text = pe.text_bytes();
-    let text_rva = pe.text.virtual_address;
-    let wanted = u32::try_from(off).ok()?.to_le_bytes();
-    let functions = (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + wanted.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], &wanted)
-                .filter_map(|at| Some(pe.find_function(text_rva + (start + at) as u32)?.begin_rva))
-                .collect::<Vec<_>>()
+fn solve_scroll(
+    pe: &PeImage,
+    index: &SectionIndex<'_>,
+    state_bytes: &[u8; 4],
+) -> Option<(u32, usize)> {
+    let functions: FxHashSet<u32> = index
+        .text
+        .chat_scroll_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| pe.find_function(site))
+        .filter(|&f| {
+            pe.function_bytes(f)
+                .is_some_and(|code| memmem::find(code, state_bytes).is_some())
         })
+        .map(|f| f.begin_rva)
         .collect();
-    Some(functions)
-}
-
-fn solve_scroll(pe: &PeImage, functions: &FxHashSet<u32>) -> Option<(u32, usize)> {
-    single(functions.iter().filter_map(|&rva| {
+    single(functions.into_iter().filter_map(|rva| {
         let code = decode(pe, pe.find_function(rva)?);
         let check = code.windows(6).position(|run| {
             let (chat, target) = (run[0].memory_base(), run[0].memory_displacement64());
@@ -584,8 +558,25 @@ fn solve_scroll(pe: &PeImage, functions: &FxHashSet<u32>) -> Option<(u32, usize)
     }))
 }
 
-fn solve_layer_open(pe: &PeImage, functions: &FxHashSet<u32>, focus_off: usize) -> Option<u32> {
-    single(functions.iter().filter_map(|&rva| {
+fn solve_layer_open(
+    pe: &PeImage,
+    index: &SectionIndex<'_>,
+    state_bytes: &[u8; 4],
+    focus_off: usize,
+) -> Option<u32> {
+    let functions: FxHashSet<u32> = index
+        .text
+        .layer_open_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| pe.find_function(site))
+        .filter(|&f| {
+            pe.function_bytes(f)
+                .is_some_and(|code| memmem::find(code, state_bytes).is_some())
+        })
+        .map(|f| f.begin_rva)
+        .collect();
+    single(functions.into_iter().filter_map(|rva| {
         let mut code = decode(pe, pe.find_function(rva)?);
         code.retain(|instr| instr.mnemonic() != Mnemonic::Nop);
         let clears = code.iter().position(|instr| {
@@ -613,12 +604,14 @@ fn solve_layer_open(pe: &PeImage, functions: &FxHashSet<u32>, focus_off: usize) 
     }))
 }
 
-fn solve_message_fields(pe: &PeImage) -> Option<(usize, usize)> {
-    let text_rva = pe.text.virtual_address;
-    let functions: FxHashSet<u32> =
-        memmem::find_iter(pe.text_bytes(), &SEND_IN_THREADS.to_le_bytes())
-            .filter_map(|at| Some(pe.find_function(text_rva + at as u32)?.begin_rva))
-            .collect();
+fn solve_message_fields(pe: &PeImage, index: &SectionIndex<'_>) -> Option<(usize, usize)> {
+    let functions: FxHashSet<u32> = index
+        .text
+        .send_in_threads_sites()
+        .iter()
+        .copied()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     single(functions.into_iter().filter_map(|rva| {
         let code = decode(pe, pe.find_function(rva)?);
         let message_type = code.windows(3).find(|run| {

@@ -46,7 +46,7 @@ pub use locators::{
     RVA_SHARE_ACTIVITY, RVA_SHARES_ACTIVITY, RVA_USER_SETTINGS_DROP, RVA_USER_SETTINGS_READ,
 };
 pub use locators::{
-    OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, RVA_CREATE_EMOJI, RVA_CREATE_STICKER, RVA_RUNTIME_ENTER, RVA_RUNTIME_LEAVE, RVA_MANA_SCALE_FADE,
+    OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, OFF_MENU_MESSAGE, RVA_CREATE_EMOJI, RVA_CREATE_STICKER, RVA_RUNTIME_ENTER, RVA_RUNTIME_LEAVE, RVA_MANA_SCALE_FADE,
     RVA_MENU_ITEM_NEW,
     RVA_MENU_ITEM_WITH_ICON, RVA_MENU_ITEM_WITH_ID, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN,
     RVA_PICKER_ITEM_NEW, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN,
@@ -151,14 +151,18 @@ pub use store::{
 pub use ui::{
     BindTarget, CANONICAL_SLOTS, ChatbarAnchor, ChatbarButtonSpec, ClockSpec, ColorValue,
     ContextMenuItemSpec, Edges, ExprValue, FlexDir, GuiMutationAction, GuiMutationRule,
-    GuiSelector, HandlerId, HoverMotion, IntrinsicSize, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
-    PluginSettingsSectionSpec, SLOT_CHANNEL_LIST_DECORATOR, SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU,
-    SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR, SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR,
-    SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER, SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME,
-    SLOT_PROFILE_BADGE, SLOT_SERVER_LIST_ITEM, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
-    SLOT_USER_AREA_PANEL, SLOT_USERNAME_BADGES, ScrollPolicy, SlotCommitBatch, SlotDiagnostics,
-    SlotStatus, StyleProps, TabItemSpec, TemplateChildSpec, TemplateDef, TemplateExpr,
-    TitleBarButtonSpec, UiEvent, UiNode, UiOp, WidgetType, parse_snowflake_element_id,
+    GuiSelector, HandlerId, HoverMotion, IntrinsicSize, MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN,
+    MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN, MAX_TITLE_BAR_BUTTON_ID_LEN,
+    MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN, ModalSize, ModalSpec, MotionPreset, NodeId, OwnedUiEvent,
+    PluginSettingsSectionSpec, PluginTitleBarButtonQuotaTracker, SLOT_CHANNEL_LIST_DECORATOR,
+    SLOT_CHATBAR_BUTTON, SLOT_CONTEXT_MENU, SLOT_HEADERBAR_ACTION, SLOT_MEMBER_LIST_DECORATOR,
+    SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_AUTHOR, SLOT_MESSAGE_HEADER, SLOT_MESSAGE_POPOVER,
+    SLOT_MESSAGE_ROW, SLOT_MESSAGE_TIME, SLOT_PROFILE_BADGE, SLOT_SERVER_LIST_ITEM,
+    SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON, SLOT_USER_AREA_PANEL, SLOT_USERNAME_BADGES,
+    ScrollPolicy, SlotCommitBatch, SlotDiagnostics, SlotStatus, StyleProps, TabItemSpec,
+    TemplateChildSpec, TemplateDef, TemplateExpr, TitleBarButtonQuotaOp, TitleBarButtonSpec,
+    UiEvent, UiNode, UiOp, WidgetType, parse_snowflake_element_id, validate_title_bar_button_id,
+    validate_title_bar_button_spec,
 };
 pub use watchdog::{
     BOOT_STATE_MAGIC, BOOT_STATE_SIZE, BOOT_STATE_VERSION, BootPhase, BootStage, BootState,

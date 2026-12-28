@@ -323,6 +323,47 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         return r ? JSON.stringify(r) : null;
       },
       getRelationships: () => JSON.stringify(state.relationships),
+      getRelationship: (userId) => {
+        const r = state.relationships.find((rel) => String(rel.user_id) === userId);
+        return r ? JSON.stringify(r) : null;
+      },
+      getUsers: (idsJson) => {
+        const ids = JSON.parse(idsJson) as string[];
+        if (ids.length > 1001) {
+          throw new Error("store.getUsers accepts at most 1001 ids");
+        }
+        const out: UserRecord[] = [];
+        for (const id of ids) {
+          const r = state.users.get(id);
+          if (r) out.push(r);
+        }
+        return JSON.stringify(out);
+      },
+      getGuilds: (idsJson) => {
+        const ids = JSON.parse(idsJson) as string[];
+        if (ids.length > 500) {
+          throw new Error("store.getGuilds accepts at most 500 ids");
+        }
+        const out: GuildRecord[] = [];
+        for (const id of ids) {
+          const r = state.guilds.get(id);
+          if (r) out.push(r);
+        }
+        return JSON.stringify(out);
+      },
+      findDmChannel: (userId) => {
+        for (const ch of state.channels.values()) {
+          if (
+            ch.channel_type === 1 &&
+            ch.guild_id === null &&
+            Array.isArray(ch.recipient_ids) &&
+            ch.recipient_ids.some((recipientId) => String(recipientId) === userId)
+          ) {
+            return JSON.stringify(ch);
+          }
+        }
+        return null;
+      },
       isMessageDeleted: (id) => state.deletedMessages.has(id),
       getMessageEdits: (id) => JSON.stringify(state.messageEdits.get(id) ?? []),
       getReadState: (channelId) => {
