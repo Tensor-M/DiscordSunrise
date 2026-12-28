@@ -10,7 +10,7 @@ use sunrise_abi::{
     RVA_MENU_ITEM_WITH_ID, RVA_PICKER_ITEM_NEW, Snowflake, UiEvent,
 };
 
-use crate::ffi_guard::{bounded_raw_slice, checked_read_at};
+use crate::ffi_guard::{bounded_raw_slice, checked_read_at, validate_typed_slice_bounds};
 use crate::interaction::emit_owned_ui_event;
 use crate::settings_nav::read_phoenix_shared_string_24;
 use crate::settings_shell::{PhoenixSharedString24, make_phoenix_shared_string_24};
@@ -436,7 +436,7 @@ unsafe fn add_message_items(
     items: &mut MessageItems,
     message: Snowflake,
 ) {
-    if items.len > MAX_ITEMS || items.len > items.capacity {
+    if !is_usable(items) {
         return;
     }
     let shown: Vec<(u64, String, Option<String>)> = MESSAGE_ITEMS
@@ -569,12 +569,20 @@ fn build_picker_item(
     item
 }
 
+fn is_usable<const WORDS: usize>(list: &ItemList<WORDS>) -> bool {
+    let (at, capacity) = (list.items as usize, list.capacity);
+    list.len <= MAX_ITEMS
+        && list.len <= capacity
+        && (capacity == 0
+            || validate_typed_slice_bounds::<[u64; WORDS]>(at, capacity, usize::MAX))
+}
+
 unsafe fn push<const WORDS: usize>(
     host: &dyn PhoenixHostOps,
     list: &mut ItemList<WORDS>,
     build: impl FnOnce() -> Option<[u64; WORDS]>,
 ) {
-    if list.len > MAX_ITEMS || list.len > list.capacity {
+    if !is_usable(list) {
         return;
     }
     if list.len == list.capacity && !unsafe { grow(host, list) } {
@@ -729,6 +737,7 @@ fn clicked_json(clicked: Clicked, name: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
     use crate::interaction::register_owned_ui_event_sink;
     use crate::splicer::SimulatedPhoenixHostOps;
 
@@ -999,6 +1008,29 @@ mod tests {
 
         hide_expression_menu_item(PLUGIN_B);
         assert!(OWNER.lock().is_none());
+    }
+
+    #[test]
+    fn a_list_with_a_bad_pointer_is_left_alone() {
+        let host = SimulatedPhoenixHostOps::new(64);
+        for at in [0, 8, MIN_VALID_USER_PTR + 1, MAX_VALID_USER_PTR & !7] {
+            let mut list = ItemList { capacity: 2, items: at as *mut [u64; ITEM_WORDS], len: 1 };
+            let mut is_built = false;
+            unsafe {
+                push(&host, &mut list, || {
+                    is_built = true;
+                    Some([ACTION; ITEM_WORDS])
+                });
+                add_message_items(&host, &bindings(), &mut list, 5);
+            }
+            assert!(!is_built);
+            assert_eq!((list.capacity, list.items as usize, list.len), (2, at, 1));
+        }
+
+        let mut list = ItemList { capacity: 0, items: std::ptr::dangling_mut(), len: 0 };
+        unsafe { push(&host, &mut list, || Some([ACTION; ITEM_WORDS])) };
+        assert_eq!((list.capacity, list.len), (4, 1));
+        assert_eq!(unsafe { *list.items }, [ACTION; ITEM_WORDS]);
     }
 
     #[test]
