@@ -92,6 +92,7 @@ export const CATALOG_METADATA: Record<string, PluginCatalogMeta> = {
       "- Works for messages that were deleted one by one or many at once.",
       "- Finds edits that were made while Discord was not connected.",
       "- Leaves out your own messages, bots, and servers or channels you choose.",
+      "- Right-click a deleted or edited message and choose Clear History to remove what was kept of it.",
       "- `/ml-ignore` in a channel ignores it, or its whole server.",
       "- `/ml-clear` removes everything that was kept.",
       "",

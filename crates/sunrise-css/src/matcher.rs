@@ -885,22 +885,32 @@ impl SelectorIndex {
             }
             return false;
         }
-        let mut stack: SmallVec<[u32; 32]> = SmallVec::new();
-        let mut parents: SmallVec<[(u32, u32); 32]> = SmallVec::new();
-        for &child_idx in anchor.children {
-            stack.push(child_idx);
-            parents.push((child_idx, u32::MAX));
+        if anchor.children.is_empty() {
+            return false;
         }
-        while let Some(cur_idx) = stack.pop() {
-            let cur = &tree[cur_idx as usize];
-            if self.eval_compound(sel.head_start, sel.head_len, cur, Some(tree), &[]) {
-                if sel.steps_len == 0 || self.match_has_chain(sel, cur_idx, &parents, tree) {
-                    return true;
+        let mut stack: SmallVec<[(&[u32], usize); 32]> = SmallVec::new();
+        let mut ancestors: SmallVec<[u32; 32]> = SmallVec::new();
+        stack.push((anchor.children, 0));
+
+        while let Some((children, next)) = stack.last_mut() {
+            if *next >= children.len() {
+                stack.pop();
+                if !stack.is_empty() {
+                    ancestors.pop();
                 }
+                continue;
             }
-            for &c in cur.children {
-                stack.push(c);
-                parents.push((c, cur_idx));
+            let cur_idx = children[*next];
+            *next += 1;
+            let cur = &tree[cur_idx as usize];
+            if self.eval_compound(sel.head_start, sel.head_len, cur, Some(tree), &ancestors)
+                && (sel.steps_len == 0 || self.match_has_chain(sel, &ancestors, tree))
+            {
+                return true;
+            }
+            if !cur.children.is_empty() {
+                ancestors.push(cur_idx);
+                stack.push((cur.children, 0));
             }
         }
         false
@@ -909,46 +919,44 @@ impl SelectorIndex {
     fn match_has_chain(
         &self,
         sel: &FlatSelector,
-        start_idx: u32,
-        parents: &[(u32, u32)],
+        ancestors: &[u32],
         tree: &[MatchNode<'_>],
     ) -> bool {
-        let mut cur_idx = start_idx;
+        let mut anc_cursor = ancestors.len();
         let ss = sel.steps_start as usize;
         for step in &self.step_pool[ss..ss + sel.steps_len as usize] {
             match step.combinator {
                 Combinator::Child => {
-                    let parent = parents
-                        .iter()
-                        .find(|&&(c, _)| c == cur_idx)
-                        .map(|&(_, p)| p)
-                        .unwrap_or(u32::MAX);
-                    if parent == u32::MAX {
+                    if anc_cursor == 0 {
                         return false;
                     }
-                    if !self.eval_compound(step.compound_start, step.compound_len, &tree[parent as usize], Some(tree), &[]) {
+                    anc_cursor -= 1;
+                    let anc = &tree[ancestors[anc_cursor] as usize];
+                    if !self.eval_compound(
+                        step.compound_start,
+                        step.compound_len,
+                        anc,
+                        Some(tree),
+                        &ancestors[..anc_cursor],
+                    ) {
                         return false;
                     }
-                    cur_idx = parent;
                 }
                 Combinator::Descendant => {
                     let mut found = false;
-                    let mut probe = cur_idx;
-                    loop {
-                        let parent = parents
-                            .iter()
-                            .find(|&&(c, _)| c == probe)
-                            .map(|&(_, p)| p)
-                            .unwrap_or(u32::MAX);
-                        if parent == u32::MAX {
-                            break;
-                        }
-                        if self.eval_compound(step.compound_start, step.compound_len, &tree[parent as usize], Some(tree), &[]) {
-                            cur_idx = parent;
+                    while anc_cursor > 0 {
+                        anc_cursor -= 1;
+                        let anc = &tree[ancestors[anc_cursor] as usize];
+                        if self.eval_compound(
+                            step.compound_start,
+                            step.compound_len,
+                            anc,
+                            Some(tree),
+                            &ancestors[..anc_cursor],
+                        ) {
                             found = true;
                             break;
                         }
-                        probe = parent;
                     }
                     if !found {
                         return false;
