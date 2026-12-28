@@ -678,10 +678,7 @@ impl SunriseCoreSession {
             }
             Err(err) => {
                 tracing::warn!(plugin = %plugin_id, error = %err, "could not update a plugin");
-                let mut wanted = self.wanted_installs.lock();
-                if wanted.get(plugin_id) == Some(&request) {
-                    wanted.remove(plugin_id);
-                }
+                self.cancel_marketplace_install(plugin_id, request);
             }
         }
     }
@@ -952,6 +949,20 @@ impl SunriseCoreSession {
         request
     }
 
+    /// Removes `plugin_id` from `wanted_installs` only if `request` is still the latest request.
+    pub(crate) fn cancel_marketplace_install(&self, plugin_id: &str, request: u64) -> bool {
+        let mut wanted = self.wanted_installs.lock();
+        if wanted.get(plugin_id) != Some(&request) {
+            return false;
+        }
+        wanted.remove(plugin_id);
+        true
+    }
+
+    pub fn has_pending_marketplace_install(&self, plugin_id: &str) -> bool {
+        self.wanted_installs.lock().contains_key(plugin_id)
+    }
+
     /// Returns true if the install request was still active and processed.
     fn apply_marketplace_install(
         &self,
@@ -959,12 +970,8 @@ impl SunriseCoreSession {
         request: u64,
         package: &Result<MarketplacePackage, String>,
     ) -> bool {
-        {
-            let mut wanted = self.wanted_installs.lock();
-            if wanted.get(plugin_id) != Some(&request) {
-                return false;
-            }
-            wanted.remove(plugin_id);
+        if !self.cancel_marketplace_install(plugin_id, request) {
+            return false;
         }
         let installed = package.as_ref().map_err(Clone::clone).and_then(|package| {
             self.install_marketplace_package_inner(package)
@@ -3166,6 +3173,25 @@ mod tests {
         assert!(!is_installed());
         session.finish_marketplace_install("quick-reply", newer, &package);
         assert!(is_installed());
+    }
+
+    #[test]
+    fn cancel_marketplace_install_only_clears_matching_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = SunriseSessionConfig::headless(tmp.path());
+        let session = SunriseCoreSession::new(config).unwrap();
+
+        let first = session.begin_marketplace_install("quick-reply");
+        assert!(session.has_pending_marketplace_install("quick-reply"));
+        assert!(session.cancel_marketplace_install("quick-reply", first));
+        assert!(!session.has_pending_marketplace_install("quick-reply"));
+
+        let older = session.begin_marketplace_install("quick-reply");
+        let newer = session.begin_marketplace_install("quick-reply");
+        assert!(!session.cancel_marketplace_install("quick-reply", older));
+        assert!(session.has_pending_marketplace_install("quick-reply"));
+        assert!(session.cancel_marketplace_install("quick-reply", newer));
+        assert!(!session.has_pending_marketplace_install("quick-reply"));
     }
 
     #[test]

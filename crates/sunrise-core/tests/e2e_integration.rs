@@ -2435,6 +2435,24 @@ fn e2e_plugins_are_updated_when_discord_starts() {
         plugin["permissions"].as_array_mut().unwrap().push("EXTERNAL_FETCH".into());
     });
     assert_eq!(version_after_start(), "98.0.0", "the user has to allow more");
+
+    edit(&|plugin| {
+        plugin["version"] = "100.0.0".into();
+        plugin["permissions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p != "EXTERNAL_FETCH");
+        plugin["bundle_path_or_url"] = "packages/missing-quick-reply.js".into();
+    });
+    assert_eq!(
+        version_after_start(),
+        "98.0.0",
+        "a failed download keeps the previous version"
+    );
+    assert!(
+        !session.has_pending_marketplace_install("quick-reply"),
+        "a failed startup update must not leave the plugin in wanted_installs"
+    );
 }
 
 #[test]
