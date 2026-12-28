@@ -90,7 +90,7 @@
     {
       "id": "message-logger",
       "name": "MessageLogger",
-      "version": "1.1.2",
+      "version": "1.2.0",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -99,7 +99,7 @@
         }
       ],
       "description": "Keeps deleted messages in the chat and shows what edited ones said before.",
-      "readme_markdown": "# MessageLogger\n\nDeleted messages stay in the chat with a red background. Edited messages show what they said before.\n\n## Features\n- Works for messages that were deleted one by one or many at once.\n- Finds edits that were made while Discord was not connected.\n- Leaves out your own messages, bots, and servers or channels you choose.\n- `/ml-ignore` in a channel ignores it, or its whole server.\n- `/ml-clear` removes everything that was kept.\n\n> Everything is only in memory. It is gone when you close Discord or turn the plugin off.\n\n```text\n/ml-ignore\n/ml-ignore what:server\n/ml-clear\n```",
+      "readme_markdown": "# MessageLogger\n\nDeleted messages stay in the chat with a red background. Edited messages show what they said before.\n\n## Features\n- Works for messages that were deleted one by one or many at once.\n- Finds edits that were made while Discord was not connected.\n- Leaves out your own messages, bots, and servers or channels you choose.\n- Right-click a deleted or edited message and choose Clear History to remove what was kept of it.\n- `/ml-ignore` in a channel ignores it, or its whole server.\n- `/ml-clear` removes everything that was kept.\n\n> Everything is only in memory. It is gone when you close Discord or turn the plugin off.\n\n```text\n/ml-ignore\n/ml-ignore what:server\n/ml-clear\n```",
       "category": "Privacy",
       "permissions": [
         "GATEWAY_LISTEN",
@@ -117,10 +117,10 @@
         "MESSAGE_DELETE",
         "MESSAGE_DELETE_BULK"
       ],
-      "sha256": "7610c68de18704c809b6ac5dd8b2ecc4daf7daa8a3776aa3e649b6397b7ac813",
+      "sha256": "81554d9b64d8a8841069975e12f03125661e2249064524e8d6caa4a0987643b4",
       "source_path": "plugins/builtin/message-logger.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/message-logger/7610c68de18704c8.js",
+      "bundle_path_or_url": "packages/message-logger/81554d9b64d8a884.js",
       "assets": [],
       "min_sunrise_version": "0.3.0",
       "released_at": "2026-12-23T21:27:38Z"
