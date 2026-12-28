@@ -334,10 +334,8 @@ describe("Built-in plugin teardown lifecycle", () => {
     translate.start();
     host.timers.advance(500);
 
-    // Complete cold-start probe so the next message runs through translateBatch().
+    // The second message waits behind the cold-start probe and then goes out through translateBatch().
     host.decorate.show("message-content-300000000000000050");
-    await Bun.sleep(5);
-
     host.decorate.show("message-content-300000000000000051");
     await Bun.sleep(5);
     expect(targets).toEqual(["gcloud:en", "gcloud:en"]);
@@ -383,7 +381,7 @@ describe("Built-in plugin teardown lifecycle", () => {
     });
   });
 
-  test("translate: stopping while outgoing message translation is queued cancels it and lets the message send normally", async () => {
+  test("translate: stopping while outgoing message translation is queued cancels it and does not send the message", async () => {
     const host = track(createMockHost("translate", translate.permissions));
     const inFlight: ReturnType<typeof deferred<FetchResponse>>[] = [];
     host.state.fetchResponder = () => {
@@ -409,7 +407,7 @@ describe("Built-in plugin teardown lifecycle", () => {
       plugin: translate,
       host,
       afterStop: async () => {
-        expect(await sentPromise).toBe("hello outgoing");
+        expect(await sentPromise).toBeNull();
         for (const pending of inFlight) {
           pending.resolve({
             status: 200,

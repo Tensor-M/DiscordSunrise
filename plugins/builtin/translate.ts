@@ -216,27 +216,18 @@ class TranslationCancelledError extends Error {
 
 const isCancelled = (err: unknown) => err instanceof TranslationCancelledError;
 
-function assertActive(limit?: FetchLimitOptions): void {
-  if (limit?.isActive && !limit.isActive()) {
-    throw new TranslationCancelledError();
-  }
-}
-
 interface FetchLimitOptions {
   auto?: boolean;
   autoLimit?: number;
-  mount?: symbol;
   isActive?: () => boolean;
 }
 
 interface FetchLimiter {
   run<T>(task: () => Promise<T>, options?: FetchLimitOptions): Promise<T>;
-  cancelMount(mount: symbol): void;
   pruneInactive(): void;
 }
 
 interface QueuedFetch {
-  mount?: symbol;
   isActive?: () => boolean;
   start: () => void;
   cancel: () => void;
@@ -325,7 +316,6 @@ function createFetchLimiter(): FetchLimiter {
         }
         return new Promise<T>((resolve, reject) => {
           interactiveQueue.push({
-            mount: options.mount,
             isActive: options.isActive,
             start: () => {
               execute().then(resolve, reject);
@@ -345,7 +335,6 @@ function createFetchLimiter(): FetchLimiter {
       return new Promise<T>((resolve, reject) => {
         autoQueue.push({
           autoLimit,
-          mount: options.mount,
           isActive: options.isActive,
           start: () => {
             execute().then(resolve, reject);
@@ -355,12 +344,6 @@ function createFetchLimiter(): FetchLimiter {
           },
         });
       });
-    },
-
-    cancelMount(mount: symbol): void {
-      dropFrom(interactiveQueue, (entry) => entry.mount === mount);
-      dropFrom(autoQueue, (entry) => entry.mount === mount);
-      pump();
     },
 
     pruneInactive(): void {
@@ -595,7 +578,6 @@ async function recoverPieces(
   to: string,
   limit?: FetchLimitOptions,
 ): Promise<Translation> {
-  assertActive(limit);
   const parts = pieces.map((piece) => {
     const [, before, words, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(piece)!;
     return { before, words, after, hasLetters: LETTER.test(words) };
@@ -613,7 +595,6 @@ async function recoverPieces(
     if (askBatch) {
       answers = [];
       for (const chunk of chunkBatch(wordTexts, (s) => s.length)) {
-        assertActive(limit);
         const chunkAnswers = await askBatch(ctx, chunk, to, limit);
         for (const ans of chunkAnswers) {
           if (!ans.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
@@ -623,7 +604,6 @@ async function recoverPieces(
     } else {
       const cap = service === "google" ? MAX_AUTO_GOOGLE_FETCHES : MAX_AUTO_FETCHES;
       answers = await runBounded(wordTexts, cap, async (words) => {
-        assertActive(limit);
         const ans = await askService[service](ctx, words, to, limit);
         if (!ans.text.trim()) throw new Error(`${SERVICES[service]} sent back no text`);
         return ans;
@@ -661,7 +641,6 @@ async function translateText(
   const whole = putBack(answer.text, kept);
   if (whole !== null) return { text: whole, from: answer.from };
 
-  assertActive(limit);
   return recoverPieces(ctx, service, pieces, kept, answer.from, to, limit);
 }
 
@@ -691,11 +670,20 @@ function createInternalTranslator(ctx: SunriseClient): InternalTranslator {
     return promise;
   };
 
-  const translate = (text: string, to: string, limit?: FetchLimitOptions): Promise<Translation> => {
-    const service = currentService();
+  const translate = (
+    text: string,
+    to: string,
+    limit?: FetchLimitOptions,
+    service: ServiceId = currentService(),
+  ): Promise<Translation> => {
     const key = cacheKey(service, to, text);
     const existing = known.get(key);
-    if (existing) return rememberPromise(key, existing);
+    if (existing) {
+      return rememberPromise(key, existing).catch((err) => {
+        if (isCancelled(err) && (!limit?.isActive || limit.isActive())) return translate(text, to, limit, service);
+        throw err;
+      });
+    }
     return rememberPromise(key, translateText(ctx, text, to, service, limit));
   };
 
@@ -764,10 +752,6 @@ function createInternalTranslator(ctx: SunriseClient): InternalTranslator {
                 item.resolve({ text: whole, from: answer.from });
                 continue;
               }
-              if (limit?.isActive && !limit.isActive()) {
-                item.reject(new TranslationCancelledError());
-                continue;
-              }
               recoverPieces(ctx, service, pieces, kept, answer.from, to, limit).then(item.resolve, item.reject);
             }
           },
@@ -834,7 +818,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.1.1",
+  version: "1.1.2",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
@@ -851,13 +835,12 @@ export default definePlugin({
   settings,
 
   start(ctx) {
-    const mount = Symbol("translate-mount");
     const { translate, translateBatch } = createInternalTranslator(ctx);
     const states = new Map<string, State>();
     const waiting: string[] = [];
     const older = new Map<string, Message>();
     let isRunning = true;
-    const interactiveLimit: FetchLimitOptions = { mount, isActive: () => isRunning };
+    const interactiveLimit: FetchLimitOptions = { isActive: () => isRunning };
     let isReady = false;
     let settle = () => {};
     const settled = new Promise<void>((resolve) => (settle = resolve));
@@ -994,7 +977,6 @@ export default definePlugin({
       const autoLimitOptions = (autoLimit: number): FetchLimitOptions => ({
         auto: true,
         autoLimit,
-        mount,
         isActive: () => isRunning && generation === runGen,
       });
 
@@ -1203,11 +1185,7 @@ export default definePlugin({
       slowTimers.add(offSlow);
       try {
         const { text, from } = await translate(message.content, to, interactiveLimit);
-        if (!isRunning) return;
         if (!isLanguage(from, to)) return { ...message, content: text };
-      } catch (err) {
-        if (isCancelled(err)) return;
-        throw err;
       } finally {
         slowTimers.delete(offSlow);
         offSlow();
@@ -1324,7 +1302,7 @@ export default definePlugin({
       isRunning = false;
       generation++;
       changed = () => {};
-      getFetchLimiter(ctx).cancelMount(mount);
+      getFetchLimiter(ctx).pruneInactive();
       offSettle();
       offBreak?.();
       offBreak = null;

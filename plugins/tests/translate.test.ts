@@ -306,6 +306,25 @@ describe("reading automatically", () => {
     expect(host.state.notices.length).toBe(1);
     expect(lastNotice()).toContain("cannot be reached");
   });
+
+  test("a click still translates a message whose automatic translation was cancelled", async () => {
+    start({ auto: true });
+    addMessage(HELLO, "schau https://example.com an");
+    const first = Promise.withResolvers<ReturnType<typeof json>>();
+    host.state.fetchResponder = () => first.promise;
+    host.decorate.show(`message-content-${HELLO}`);
+    expect(host.state.fetchCalls.length).toBe(1);
+
+    change("auto", false);
+    pressBar(HELLO);
+    expect(host.state.fetchCalls.length).toBe(1);
+    answerLikeGoogle();
+    first.resolve(json({ sentences: [{ trans: "LOOK AT" }], src: "de" }));
+    await settle();
+    expect(below(HELLO)).toEqual(["SCHAU https://example.com AN", "Translated from German by Google", "Hide"]);
+    expect(host.state.fetchCalls.length).toBe(2);
+    expect(host.state.notices).toEqual([]);
+  });
 });
 
 describe("writing", () => {
