@@ -42,7 +42,8 @@ use crate::ui_kit::{
     ControlSize, InputView, ModalStage, RetainedNode, Select, SelectOption, SwitchStyleMode,
     UiStyle, VnodeContext, badge, banner, button, card, col, divider, field_label, fill_col,
     format_slider_value, heading, icon_button, input_field, materialize_retained_node, menu_panel,
-    menu_row, modal_shell, muted, progress_bar, row, select, setting_row, sized_button,
+    menu_row, modal_shell, modal_shell_with_eyebrow, muted, progress_bar, row, select,
+    setting_row, sized_button,
     slider, switch, tabs, text, text_input, vnode_to_retained, wrapped_text,
 };
 
@@ -143,7 +144,10 @@ pub(super) fn render_window_dialog(
     record_surface_view(RedrawSurface::SettingsPage, window);
     crate::prepaint::await_render();
     let pass = MotionPass::begin(WINDOW_MOTION_SURFACE, window);
-    let dialog = open.map(|spec| custom_dialog(&spec, window_stage()));
+    let dialog = open.map(|spec| {
+        let snap = snapshot_store().read();
+        custom_dialog(&spec, &snap, window_stage())
+    });
     let dialog = WINDOW_DIALOG.present(dialog, pop_dialog);
     if let Some(dialog) = &dialog {
         let patcher = global_seam_coordinator()
@@ -1167,7 +1171,7 @@ fn active_dialog(
     state
         .active_custom_modal
         .as_ref()
-        .map(|spec| custom_dialog(spec, stage))
+        .map(|spec| custom_dialog(spec, snap, stage))
 }
 
 fn plugin_dialog(
@@ -1308,8 +1312,22 @@ fn text_setting(plugin_id: &str, item: &NativePluginSettingItem, compound: &str)
     })
 }
 
+fn plugin_display_name<'a>(snap: &'a NativeSettingsPageSnapshot, plugin_id: &'a str) -> &'a str {
+    snap.plugins
+        .iter()
+        .find(|p| p.id == plugin_id)
+        .map(|p| p.name.as_str())
+        .or_else(|| snap.package(plugin_id).map(|m| m.name.as_str()))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(plugin_id)
+}
+
 /// A dialog a plugin opened.
-fn custom_dialog(spec: &ModalSpec, stage: ModalStage) -> RetainedNode {
+fn custom_dialog(
+    spec: &ModalSpec,
+    snap: &NativeSettingsPageSnapshot,
+    stage: ModalStage,
+) -> RetainedNode {
     let ctx = VnodeContext {
         id_prefix: Some(format!("sunrise-sdk-modal-{}", spec.modal_id)),
         plugin_id: Some(spec.plugin_id.clone()),
@@ -1334,8 +1352,10 @@ fn custom_dialog(spec: &ModalSpec, stage: ModalStage) -> RetainedNode {
         ModalSize::Medium => 540.0,
         ModalSize::Large => 680.0,
     };
-    modal_shell(
+    let attribution = format!("Plugin: {}", plugin_display_name(snap, &spec.plugin_id));
+    modal_shell_with_eyebrow(
         "sunrise-modal-card",
+        Some(attribution.as_str()),
         &spec.title,
         spec.subtitle.as_deref(),
         width,
