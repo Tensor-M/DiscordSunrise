@@ -84,6 +84,7 @@ pub struct WasmPluginState {
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     pub limits: StoreLimits,
     describe_only: bool,
+    modal_gesture_armed: bool,
     plugins: Weak<LoadedPlugins>,
     time_limit: Duration,
     max_wait: Duration,
@@ -613,6 +614,18 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         self.broker
             .require(PluginPermission::UI_SLOTS, "open-modal")
             .map_err(|e| e.to_string())?;
+        if !self
+            .bridge
+            .can_open_modal_without_gesture(&self.plugin_id, &modal.modal_id)
+        {
+            if !self.modal_gesture_armed {
+                return Err(
+                    "open-modal requires a user click gesture when opening a new modal outside Sunrise settings"
+                        .to_owned(),
+                );
+            }
+            self.modal_gesture_armed = false;
+        }
         let spec = ModalSpec {
             modal_id: modal.modal_id,
             plugin_id: self.plugin_id.clone(),
@@ -1057,10 +1070,12 @@ impl LoadedWasmPlugin {
                     guild_id: invocation.guild_id,
                     args_json: invocation.args_json.clone(),
                 };
+                store.data_mut().modal_gesture_armed = true;
                 let result = bindings
                     .sunrise_plugin_events()
-                    .call_on_command(store, &invocation)
-                    .map_err(explain_trap)?;
+                    .call_on_command(&mut *store, &invocation);
+                store.data_mut().modal_gesture_armed = false;
+                let result = result.map_err(explain_trap)?;
                 Ok(CommandResult {
                     ok: result.ok,
                     reply_text: result.reply_text,
@@ -1482,6 +1497,7 @@ impl WasmHost {
             svg_quotas: self.svg_quotas.clone(),
             limits,
             describe_only: true,
+            modal_gesture_armed: false,
             plugins: Arc::downgrade(&self.plugins),
             time_limit: Duration::from_millis(tick_ms * self.config.epoch_deadline_ticks),
             max_wait: Duration::from_millis(self.config.max_request_wait_ms),
@@ -1739,6 +1755,8 @@ impl WasmHost {
                 epoch_deadline_ticks,
             } => {
                 start_time_limit(store, *epoch_deadline_ticks);
+                store.data_mut().modal_gesture_armed =
+                    matches!(event, UiEvent::Click | UiEvent::Toggle(_));
                 let wit_event = match event {
                     UiEvent::Click => sunrise::plugin::types::UiEvent::Click,
                     UiEvent::Toggle(b) => sunrise::plugin::types::UiEvent::Toggle(*b),
@@ -1750,9 +1768,11 @@ impl WasmHost {
                     UiEvent::Radio(s) => sunrise::plugin::types::UiEvent::Radio(s.clone()),
                     UiEvent::Dismiss => sunrise::plugin::types::UiEvent::Dismiss,
                 };
-                bindings
+                let result = bindings
                     .sunrise_plugin_events()
-                    .call_on_ui_event(store, handler_id, &wit_event)
+                    .call_on_ui_event(&mut *store, handler_id, &wit_event);
+                store.data_mut().modal_gesture_armed = false;
+                result
                     .map_err(|e| RuntimeError::Wasm(e.to_string()))?
                     .map_err(|msg| RuntimeError::Plugin {
                         plugin_id: plugin_id.to_owned(),
@@ -2230,6 +2250,7 @@ mod tests {
         batches: Mutex<Vec<SlotCommitBatch>>,
         settings_sections: Mutex<Vec<PluginSettingsSectionSpec>>,
         modals: Mutex<Vec<ModalSpec>>,
+        settings_page_active: std::sync::atomic::AtomicBool,
         gui_rules: Mutex<Vec<GuiMutationRule>>,
     }
 
@@ -2315,6 +2336,15 @@ mod tests {
             self.modals.lock().push(modal);
             Ok(())
         }
+        fn can_open_modal_without_gesture(&self, plugin_id: &str, modal_id: &str) -> bool {
+            if self.settings_page_active.load(std::sync::atomic::Ordering::Acquire) {
+                return true;
+            }
+            self.modals
+                .lock()
+                .last()
+                .is_some_and(|m| m.plugin_id == plugin_id && m.modal_id == modal_id)
+        }
     }
 
     impl sunrise_abi::StylesheetRegistry for RecordingBridge {
@@ -2387,6 +2417,7 @@ mod tests {
             wait_left: Duration::from_secs(1),
             limits: StoreLimitsBuilder::new().build(),
             describe_only: false,
+            modal_gesture_armed: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),
         }
@@ -2572,6 +2603,7 @@ mod tests {
             })
             .expect("register_settings_section");
 
+        state.modal_gesture_armed = true;
         state
             .open_modal(sunrise::plugin::types::ModalSpec {
                 modal_id: "m1".into(),
@@ -2801,5 +2833,62 @@ mod tests {
             .mount_template(store_tpl)
             .expect("StoreField template should mount with ui:slots + store:read");
         assert_eq!(bridge.templates.lock().len(), 2);
+    }
+
+    #[test]
+    fn wasm_open_modal_enforces_user_gesture_and_allows_settings_or_same_modal_refresh() {
+        let bridge = Arc::new(RecordingBridge::default());
+        let slots = Arc::new(SlotEvaluator::new(Arc::new(FastMetaStore::new())));
+        let mut state = make_wasm_state("wasm-modal", &["ui:slots"], bridge.clone(), slots);
+
+        let make_spec = |id: &str, title: &str| sunrise::plugin::types::ModalSpec {
+            modal_id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: None,
+            size: sunrise::plugin::types::ModalSize::Medium,
+            body_root: None,
+            body_nodes: Vec::new(),
+            footer_root: None,
+            footer_nodes: Vec::new(),
+            on_close: None,
+        };
+
+        // Unprompted open_modal outside settings is rejected.
+        let err = state
+            .open_modal(make_spec("m1", "Unprompted"))
+            .expect_err("open_modal without gesture should fail");
+        assert!(
+            err.contains("requires a user click gesture"),
+            "unexpected error: {err}"
+        );
+        assert!(bridge.modals.lock().is_empty());
+
+        // Arming the click gesture allows opening one modal and consumes the gesture.
+        state.modal_gesture_armed = true;
+        state
+            .open_modal(make_spec("m1", "Opened"))
+            .expect("open_modal with click gesture should succeed");
+        assert!(!state.modal_gesture_armed, "gesture must be consumed");
+
+        // Opening a different modal without a fresh gesture is rejected.
+        let err = state
+            .open_modal(make_spec("m2", "Second"))
+            .expect_err("second modal without fresh gesture should fail");
+        assert!(err.contains("requires a user click gesture"));
+
+        // Refreshing the same open modal succeeds asynchronously without a gesture.
+        state
+            .open_modal(make_spec("m1", "Refreshed"))
+            .expect("refreshing open modal should succeed without gesture");
+        assert_eq!(bridge.modals.lock().last().unwrap().title, "Refreshed");
+
+        // Opening a new modal while Sunrise settings page is active succeeds without a gesture.
+        bridge
+            .settings_page_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .open_modal(make_spec("m3", "In Settings"))
+            .expect("open_modal in settings page should succeed");
+        assert_eq!(bridge.modals.lock().last().unwrap().modal_id, "m3");
     }
 }

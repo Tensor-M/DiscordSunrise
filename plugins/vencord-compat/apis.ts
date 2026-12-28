@@ -1,5 +1,4 @@
 import {
-  createSunriseClient,
   ui,
   type ButtonProps,
   type CheckboxProps,
@@ -26,6 +25,7 @@ import {
   type VNode,
   type VNodeChild,
 } from "@sunrise/sdk";
+import { getCompatClient } from "./client.ts";
 
 export type PreSendListener = (
   channelId: Snowflake,
@@ -60,31 +60,33 @@ function slotRegistry(slotId: SlotId) {
       entries.set(id, { id, render, ...opts });
       if (opts?.targetId !== undefined) {
         const node = render({ id, targetId: opts.targetId });
-        createSunriseClient().slots.mount(slotId, opts.targetId, node, {
+        getCompatClient().slots.mount(slotId, opts.targetId, node, {
           intrinsicSize: opts.intrinsicSize,
           scrollPolicy: opts.scrollPolicy,
         });
       }
       return () => {
         entries.delete(id);
-        createSunriseClient().slots.unmount(slotId, opts?.targetId);
+        getCompatClient().slots.unmount(slotId, opts?.targetId);
       };
     },
     remove(id: string) {
       const prev = entries.get(id);
       entries.delete(id);
-      createSunriseClient().slots.unmount(slotId, prev?.targetId);
+      getCompatClient().slots.unmount(slotId, prev?.targetId);
     },
     list() {
       return Array.from(entries.values());
     },
     renderAll(targetId: Snowflake, props: Record<string, any> = {}) {
       const results: VNode[] = [];
+      let client: ReturnType<typeof getCompatClient> | null = null;
       for (const entry of entries.values()) {
         const node = entry.render({ ...props, targetId });
         if (node) {
           results.push(node);
-          createSunriseClient().slots.mount(slotId, targetId, node, {
+          client ??= getCompatClient();
+          client.slots.mount(slotId, targetId, node, {
             intrinsicSize: entry.intrinsicSize,
             scrollPolicy: entry.scrollPolicy,
           });
@@ -129,15 +131,15 @@ export const MessageEvents = {
 };
 
 export const Gui = {
-  prepend: (selector: string, tree: VNode, ruleId?: string) => createSunriseClient().gui.prepend(selector, tree, ruleId),
-  append: (selector: string, tree: VNode, ruleId?: string) => createSunriseClient().gui.append(selector, tree, ruleId),
+  prepend: (selector: string, tree: VNode, ruleId?: string) => getCompatClient().gui.prepend(selector, tree, ruleId),
+  append: (selector: string, tree: VNode, ruleId?: string) => getCompatClient().gui.append(selector, tree, ruleId),
   replaceChildren: (selector: string, tree: VNode, ruleId?: string) =>
-    createSunriseClient().gui.replaceChildren(selector, tree, ruleId),
-  removeChildren: (selector: string, ruleId?: string) => createSunriseClient().gui.removeChildren(selector, ruleId),
-  hide: (selector: string, ruleId?: string) => createSunriseClient().gui.hide(selector, ruleId),
-  removeRule: (ruleId: string) => createSunriseClient().gui.removeRule(ruleId),
+    getCompatClient().gui.replaceChildren(selector, tree, ruleId),
+  removeChildren: (selector: string, ruleId?: string) => getCompatClient().gui.removeChildren(selector, ruleId),
+  hide: (selector: string, ruleId?: string) => getCompatClient().gui.hide(selector, ruleId),
+  removeRule: (ruleId: string) => getCompatClient().gui.removeRule(ruleId),
   registerSvgAsset: (assetPath: string, svgSource: string) =>
-    createSunriseClient().gui.registerSvgAsset(assetPath, svgSource),
+    getCompatClient().gui.registerSvgAsset(assetPath, svgSource),
   addChatbarButton: (opts: {
     id: string;
     tooltip: string;
@@ -146,25 +148,25 @@ export const Gui = {
     svgAssetPath?: string | null;
     active?: boolean;
     onClick?: () => void;
-  }) => createSunriseClient().gui.addChatbarButton(opts),
+  }) => getCompatClient().gui.addChatbarButton(opts),
   addContextMenuItem: (opts: { id: string; label: string; danger?: boolean; onClick?: () => void }) =>
-    createSunriseClient().gui.addContextMenuItem(opts),
+    getCompatClient().gui.addContextMenuItem(opts),
   registerSettingsSection: (opts: { id: string; title: string; description?: string; tree: VNode | null }) =>
-    createSunriseClient().gui.registerSettingsSection(opts),
-  openModal: (opts: OpenModalOptions) => createSunriseClient().gui.openModal(opts),
-  closeModal: (modalId?: string) => createSunriseClient().gui.closeModal(modalId),
+    getCompatClient().gui.registerSettingsSection(opts),
+  openModal: (opts: OpenModalOptions) => getCompatClient().gui.openModal(opts),
+  closeModal: (modalId?: string) => getCompatClient().gui.closeModal(modalId),
 };
 
 export function openModal(opts: OpenModalOptions): () => void {
-  return createSunriseClient().gui.openModal(opts);
+  return getCompatClient().gui.openModal(opts);
 }
 
 export function closeModal(modalId?: string): void {
-  createSunriseClient().gui.closeModal(modalId);
+  getCompatClient().gui.closeModal(modalId);
 }
 
 export function closeAllModals(): void {
-  createSunriseClient().gui.closeModal();
+  getCompatClient().gui.closeModal();
 }
 
 export const Forms = {
@@ -283,7 +285,7 @@ export const Commands = {
         value: choice.value,
       })),
     }));
-    return createSunriseClient(pluginId).commands.register(
+    return getCompatClient(pluginId).commands.register(
       {
         plugin_id: pluginId,
         name: cmd.name,
@@ -304,40 +306,40 @@ export const Commands = {
     );
   },
   unregisterAll(pluginId?: string) {
-    createSunriseClient(pluginId).commands.unregisterAll();
+    getCompatClient(pluginId).commands.unregisterAll();
   },
 };
 
 export const Styles = {
   enableStyle(id: string, css: string, layer: StyleLayer = 1) {
-    return createSunriseClient().styles.add(id, css, layer);
+    return getCompatClient().styles.add(id, css, layer);
   },
   disableStyle(id: string) {
-    createSunriseClient().styles.remove(id);
+    getCompatClient().styles.remove(id);
   },
   toggleStyle(id: string, enabled: boolean) {
-    createSunriseClient().styles.setEnabled(id, enabled);
+    getCompatClient().styles.setEnabled(id, enabled);
   },
 };
 
 export const DataStore = {
   async get<T = unknown>(key: string): Promise<T | null> {
-    return createSunriseClient().storage.get<T>(key);
+    return getCompatClient().storage.get<T>(key);
   },
   async set(key: string, value: unknown, ttlSecs?: number): Promise<void> {
-    createSunriseClient().storage.set(key, value, ttlSecs);
+    getCompatClient().storage.set(key, value, ttlSecs);
   },
   async del(key: string): Promise<void> {
-    createSunriseClient().storage.delete(key);
+    getCompatClient().storage.delete(key);
   },
   async keys(prefix?: string): Promise<string[]> {
-    return createSunriseClient().storage.listKeys(prefix);
+    return getCompatClient().storage.listKeys(prefix);
   },
 };
 
 export const Notices = {
   showNotice(message: string, level: NoticeLevel = "Info", durationMs = 4000) {
-    createSunriseClient().notices.show(level, message, durationMs);
+    getCompatClient().notices.show(level, message, durationMs);
   },
   popNotice() {
     return;
@@ -346,9 +348,10 @@ export const Notices = {
 
 export const MessageUpdater = {
   updateMessage(channelId: Snowflake, messageId: Snowflake) {
-    const msg = createSunriseClient().store.getMessage(messageId);
+    const client = getCompatClient();
+    const msg = client.store.getMessage(messageId);
     if (!msg) return;
-    createSunriseClient().gateway.replay("MESSAGE_UPDATE", {
+    client.gateway.replay("MESSAGE_UPDATE", {
       ...msg,
       id: String(msg.id),
       channel_id: String(channelId),

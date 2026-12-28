@@ -1,17 +1,13 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use crate::chat_commands::{call_target, decode, single};
-use crate::pe::{PeImage, RuntimeFunction};
-use crate::solver::{TextXrefIndex, find_direct_callers_batch};
+use crate::pe::{PeImage, RdataRelocIndex, RuntimeFunction};
+use crate::solver::{SectionIndex, TextXrefIndex, find_direct_callers_batch};
 
-const HIDDEN_TYPE: u8 = 66;
 const ARC_HEADER: usize = 0x10;
 const MAX_ITER_LEN: u32 = 0xA0;
 const MAX_MESSAGE_SIZE: u64 = 0x4000;
-const CHUNK: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Timeline {
@@ -24,49 +20,21 @@ pub(crate) struct Timeline {
 
 pub(crate) fn solve_timeline(
     pe: &PeImage,
+    index: &SectionIndex<'_>,
     type_off: usize,
     item_id_off: usize,
 ) -> Option<Timeline> {
-    let functions = functions_that_check_type(pe, (type_off + ARC_HEADER) as u32);
+    let functions: FxHashSet<u32> = index
+        .text
+        .cmp_byte_disp32_66_sites((type_off + ARC_HEADER) as u32)
+        .into_iter()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     single(
         functions
             .into_iter()
             .filter_map(|rva| match_rows(pe, pe.find_function(rva)?, item_id_off)),
     )
-}
-
-fn functions_that_check_type(pe: &PeImage, type_off: u32) -> FxHashSet<u32> {
-    let mut check = type_off.to_le_bytes().to_vec();
-    check.push(HIDDEN_TYPE);
-    functions_with_bytes(pe, &check, |text, at| {
-        at >= 2 && text[at - 2] == 0x80 && text[at - 1] & 0xF8 == 0xB8
-    })
-}
-
-pub(crate) fn functions_with_bytes(
-    pe: &PeImage,
-    bytes: &[u8],
-    is_match: impl Fn(&[u8], usize) -> bool + Sync,
-) -> FxHashSet<u32> {
-    let text = pe.text_bytes();
-    let text_rva = pe.text.virtual_address;
-    let is_match = &is_match;
-    let sites: Vec<u32> = (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + bytes.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], bytes)
-                .map(move |at| start + at)
-                .filter(move |&at| is_match(text, at))
-                .map(|at| text_rva + at as u32)
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    sites
-        .into_iter()
-        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
-        .collect()
 }
 
 fn match_rows(pe: &PeImage, f: RuntimeFunction, item_id_off: usize) -> Option<Timeline> {
@@ -186,15 +154,15 @@ pub(crate) fn solve_timeline_clock(pe: &PeImage, update: u32) -> Option<Timeline
 
 pub(crate) fn solve_timeline_update(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     rows: u32,
 ) -> Option<u32> {
-    let rebuild = single(find_callers(pe, xref_index, &[rows]).into_iter())?;
-    let refresh: Vec<u32> = find_callers(pe, xref_index, &[rebuild]).into_iter().collect();
+    let rebuild = single(find_callers(pe, index.text, &[rows]).into_iter())?;
+    let refresh: Vec<u32> = find_callers(pe, index.text, &[rebuild]).into_iter().collect();
     single(
-        find_callers(pe, xref_index, &refresh)
+        find_callers(pe, index.text, &refresh)
             .into_iter()
-            .filter(|&rva| takes_flag(pe, rva) && is_method(pe, rva)),
+            .filter(|&rva| takes_flag(pe, rva) && is_method(pe, index.relocs, rva)),
     )
 }
 
@@ -219,11 +187,12 @@ fn takes_flag(pe: &PeImage, rva: u32) -> bool {
         })
 }
 
-fn is_method(pe: &PeImage, rva: u32) -> bool {
-    let method = (pe.image_base + u64::from(rva)).to_le_bytes();
-    pe.rdata_bytes()
-        .par_chunks_exact(8)
-        .any(|word| word == method)
+fn is_method(pe: &PeImage, relocs: &RdataRelocIndex, rva: u32) -> bool {
+    let rdata_va = pe.rdata.virtual_address;
+    relocs
+        .text_ptr_relocs
+        .get(&rva)
+        .is_some_and(|locs| locs.iter().any(|&loc| (loc.wrapping_sub(rdata_va)) % 8 == 0))
 }
 
 fn find_callers(pe: &PeImage, xref_index: &TextXrefIndex, targets: &[u32]) -> FxHashSet<u32> {

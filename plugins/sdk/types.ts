@@ -659,6 +659,10 @@ export interface RawSunriseHost {
     currentCall(): string | null;
     getPresence(userId: string): string | null;
     getRelationships(): string;
+    getRelationship?(userId: string): string | null;
+    getUsers?(idsJson: string): string;
+    getGuilds?(idsJson: string): string;
+    findDmChannel?(userId: string): string | null;
     isMessageDeleted(id: string): boolean;
     getMessageEdits(id: string): string;
     getReadState(channelId: string): string | null;
