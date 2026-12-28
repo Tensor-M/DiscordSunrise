@@ -402,6 +402,8 @@ export interface ReplyMove {
   ping: boolean;
 }
 
+export type DeleteKey = "backspace" | "delete";
+
 export interface UserRecord {
   id: number | string;
   username: string;
@@ -743,6 +745,7 @@ export interface RawSunriseHost {
     unregisterAll(): void;
   };
   chat: {
+    deleteOnClick(key: DeleteKey | null): void;
     moveReply(replyJson: string): void;
   };
   account: RawAccount;

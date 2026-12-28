@@ -76,6 +76,7 @@ struct TestBridge {
     commands: Mutex<Vec<CommandDef>>,
     keybinds: Mutex<Vec<KeybindDef>>,
     reply_moves: Mutex<Vec<sunrise_abi::ReplyMove>>,
+    delete_key: Mutex<Option<sunrise_abi::DeleteKey>>,
     account_actions: Mutex<Vec<sunrise_abi::AccountAction>>,
     shows_activity: Mutex<Option<bool>>,
     media_watches: Mutex<Vec<u32>>,
@@ -126,6 +127,7 @@ impl Default for TestBridge {
             commands: Mutex::new(Vec::new()),
             keybinds: Mutex::new(Vec::new()),
             reply_moves: Mutex::new(Vec::new()),
+            delete_key: Mutex::new(None),
             account_actions: Mutex::new(Vec::new()),
             shows_activity: Mutex::new(None),
             media_watches: Mutex::new(Vec::new()),
@@ -590,6 +592,19 @@ impl sunrise_abi::ActionKeybindRegistry for TestBridge {
 impl sunrise_abi::MessageBox for TestBridge {
     fn move_reply(&self, reply: sunrise_abi::ReplyMove) -> Result<(), BridgeError> {
         self.reply_moves.lock().push(reply);
+        Ok(())
+    }
+
+    fn can_delete_on_click(&self) -> bool {
+        true
+    }
+
+    fn delete_on_click(
+        &self,
+        _plugin_id: &str,
+        key: Option<sunrise_abi::DeleteKey>,
+    ) -> Result<(), BridgeError> {
+        *self.delete_key.lock() = key;
         Ok(())
     }
 }
@@ -1094,6 +1109,31 @@ fn an_account_action_needs_the_permission() {
     }
     assert!(!errors.contains("once for each click"), "{errors}");
     assert!(bridge.account_actions.lock().is_empty());
+}
+
+#[test]
+fn deleting_on_click_needs_the_permission_and_ends_with_the_plugin() {
+    let source = "export default { start(ctx) {
+        ctx.slots.onEvent(1, () => ctx.chat.deleteOnClick('delete'));
+        try { ctx.chat.deleteOnClick('space'); } catch (error) { ctx.storage.set('space', String(error)); }
+        try { ctx.chat.deleteOnClick('backspace'); } catch (error) { ctx.storage.set('error', String(error)); }
+    } };";
+    let saved = |bridge: &TestBridge, key: &str| {
+        bridge.kv.lock().get(&("account-js".to_owned(), key.to_owned())).cloned()
+    };
+    let (_runtime, bridge) = load_account_source(&["storage:kv", "ui:slots"], source);
+    assert!(saved(&bridge, "error").is_some_and(|error| error.contains("chat.deleteOnClick")));
+    assert_eq!(*bridge.delete_key.lock(), None);
+
+    let (runtime, bridge) =
+        load_account_source(&["storage:kv", "ui:slots", "message:delete"], source);
+    assert_eq!(saved(&bridge, "error"), None);
+    assert!(saved(&bridge, "space").is_some());
+    assert_eq!(*bridge.delete_key.lock(), Some(sunrise_abi::DeleteKey::Backspace));
+    runtime.dispatch_ui_event("account-js", 1, UiEvent::Click).expect("click");
+    assert_eq!(*bridge.delete_key.lock(), Some(sunrise_abi::DeleteKey::Delete));
+    runtime.unload_plugin("account-js").expect("unload");
+    assert_eq!(*bridge.delete_key.lock(), None);
 }
 
 const MEDIA_PLUGIN: &str = r#"

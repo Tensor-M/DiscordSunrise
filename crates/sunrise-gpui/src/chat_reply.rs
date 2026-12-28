@@ -45,8 +45,8 @@ type FnAppEntity =
     unsafe extern "C" fn(entities: *mut c_void, index: u32, generation: u32) -> *mut c_void;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct ChatHandle {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct ChatHandle {
     index: u32,
     generation: u32,
     counts: usize,
@@ -54,17 +54,17 @@ struct ChatHandle {
 }
 
 #[repr(C)]
-struct ChatContext {
-    app: *mut c_void,
-    chat: ChatHandle,
+pub(crate) struct ChatContext {
+    pub app: *mut c_void,
+    pub chat: ChatHandle,
 }
 
 #[derive(Clone, Copy)]
-struct Bindings {
-    app: AppUpdateBindings,
+pub(crate) struct Bindings {
+    pub app: AppUpdateBindings,
     entity: FnAppEntity,
     dispatch_action: FnDispatchAction,
-    message_action: FnMessageAction,
+    pub message_action: FnMessageAction,
     layer_open: FnLayerOpen,
     cancel_reply: FnReplyBar,
     jump_to_reply: FnReplyBar,
@@ -77,7 +77,7 @@ struct Bindings {
     list_off: usize,
     id_off: usize,
     message_off: usize,
-    state_off: usize,
+    pub state_off: usize,
     reply_off: usize,
     type_off: usize,
     flags_off: usize,
@@ -100,7 +100,7 @@ pub fn skip_messages(is_skipped: fn(u64) -> bool) {
     *IS_SKIPPED.lock() = Some(is_skipped);
 }
 
-fn is_skipped(id: u64) -> bool {
+pub(crate) fn is_skipped(id: u64) -> bool {
     let is_skipped = *IS_SKIPPED.lock();
     is_skipped.is_some_and(|is_skipped| is_skipped(id))
 }
@@ -190,6 +190,17 @@ fn find_bindings(
         flags_off: locators.offset(OFF_MESSAGE_FLAGS)?,
         focus_off: locators.offset(OFF_CHAT_FOCUS_MESSAGE)?,
     })
+}
+
+pub(crate) fn bindings() -> Option<Bindings> {
+    *BINDINGS.lock()
+}
+
+impl Bindings {
+    pub unsafe fn view(&self, app: *mut c_void, chat: ChatHandle) -> *mut c_void {
+        let entities = (app as usize + self.entities_off) as *mut c_void;
+        unsafe { (self.entity)(entities, chat.index, chat.generation) }
+    }
 }
 
 pub fn move_reply(reply: ReplyMove) -> bool {
@@ -294,6 +305,7 @@ pub unsafe extern "C" fn sunrise_scroll_detour(
             }
             let orig: FnScroll = unsafe { std::mem::transmute(orig) };
             unsafe { orig(chat, window, cx, extra) };
+            crate::chat_delete::note_chat(window as usize, unsafe { (*cx.cast::<ChatContext>()).chat });
             let bindings = *BINDINGS.lock();
             if let Some(bindings) = bindings.filter(|_| SCROLLING_CHAT.get() == chat as usize) {
                 let takes_focus = (chat as usize + bindings.focus_off) as *mut u64;
@@ -321,8 +333,7 @@ unsafe fn move_reply_in_main_chat(
         }
         let main_slot = (bindings.workspace_chats)(workspace);
         let chat = *(bindings.chat_in_slot)(main_slot);
-        let entities = (app as usize + bindings.entities_off) as *mut c_void;
-        let view = (bindings.entity)(entities, chat.index, chat.generation);
+        let view = bindings.view(app, chat);
         if !view.is_null() {
             let mut cx = ChatContext { app, chat };
             move_reply_in(bindings, reply, view, window, (&raw mut cx).cast());
@@ -359,6 +370,22 @@ unsafe fn move_reply_in(
 }
 
 unsafe fn replyable_messages(bindings: Bindings, chat: usize, app: usize) -> Vec<u64> {
+    let mut messages = unsafe { messages_in(bindings, chat, app) };
+    messages.retain(|&(id, message)| {
+        let message_type: u8 = unsafe { read_at(message, bindings.type_off) };
+        let flags: u8 = unsafe { read_at(message, bindings.flags_off) };
+        REPLYABLE_TYPES.contains(&message_type)
+            && flags & ONLY_YOU_CAN_SEE_THIS == 0
+            && !is_skipped(id)
+    });
+    messages.into_iter().map(|(id, _)| id).collect()
+}
+
+pub(crate) unsafe fn messages_in(
+    bindings: Bindings,
+    chat: usize,
+    app: usize,
+) -> Vec<(u64, usize)> {
     unsafe {
         let [index, generation]: [u32; 2] = read_at(chat, bindings.items_off);
         if index == 0 {
@@ -375,14 +402,10 @@ unsafe fn replyable_messages(bindings: Bindings, chat: usize, app: usize) -> Vec
             return Vec::new();
         }
         (0..len)
-            .filter_map(|at| {
+            .map(|at| {
                 let item: usize = read_at(items, at * 8);
                 let message: usize = read_at(item, bindings.message_off);
-                let message_type: u8 = read_at(message + ARC_HEADER, bindings.type_off);
-                let flags: u8 = read_at(message + ARC_HEADER, bindings.flags_off);
-                (REPLYABLE_TYPES.contains(&message_type) && flags & ONLY_YOU_CAN_SEE_THIS == 0)
-                    .then(|| read_at(item, bindings.id_off))
-                    .filter(|id| !is_skipped(*id))
+                (read_at(item, bindings.id_off), message + ARC_HEADER)
             })
             .collect()
     }

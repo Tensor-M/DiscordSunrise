@@ -1087,6 +1087,7 @@ pub fn resolve_binary_with_report(
     insert_messages(&pe, &section_index, &mut table);
 
     account_actions::add_account_locators(&pe, &section_index, &mut table);
+    crate::chat_delete::add_locators(&pe, &section_index, &mut table);
     read_all::add_read_all_locators(&pe, &section_index, &mut table);
     add_menu_translate_locators(&pe, &section_index, &mut table);
     crate::expressions::add_expression_locators(&pe, &section_index, &mut table);
@@ -1788,6 +1789,7 @@ struct TextPatternIndex {
     session_check_sites: Vec<(u32, u32)>,
     chat_scroll_sites: Vec<u32>,
     layer_open_sites: Vec<u32>,
+    message_hover_sites: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -1940,6 +1942,10 @@ impl TextXrefIndex {
         &self.patterns.layer_open_sites
     }
 
+    pub(crate) fn message_hover_sites(&self) -> &[u32] {
+        &self.patterns.message_hover_sites
+    }
+
     pub(crate) fn lea_sites_for_target(&self, target_rva: u32) -> Vec<u32> {
         Self::range_for(&self.leas, target_rva)
             .iter()
@@ -2049,6 +2055,15 @@ fn match_session_check_at(text: &[u8], text_va: u32, abs_pos: usize) -> Option<u
     } else {
         None
     }
+}
+
+fn match_message_hover_at(text: &[u8], abs_pos: usize) -> bool {
+    matches!(
+        text.get(abs_pos + 1..abs_pos + 22),
+        Some([
+            0xB9, _, _, 0, 0, 0, 0x74, _, 0x45, 0x84, 0xC0, 0x74, _, 0x48, 0xC7, 0x41, _, 1, 0, 0, 0,
+        ])
+    )
 }
 
 fn match_layer_open_call_at(text: &[u8], text_va: u32, abs_pos: usize) -> bool {
@@ -2299,6 +2314,9 @@ fn harvest_text_xrefs(
                                     pat.cmp_byte_disp32_66.push((disp, site));
                                 }
                             }
+                            if match_message_hover_at(text, abs_pos) {
+                                pat.message_hover_sites.push(text_va + abs_pos as u32);
+                            }
                         }
                     }
                     _ => {}
@@ -2505,6 +2523,9 @@ fn harvest_text_xrefs(
         patterns
             .layer_open_sites
             .extend_from_slice(&chunk_pat.layer_open_sites);
+        patterns
+            .message_hover_sites
+            .extend_from_slice(&chunk_pat.message_hover_sites);
     }
 
     rayon::join(

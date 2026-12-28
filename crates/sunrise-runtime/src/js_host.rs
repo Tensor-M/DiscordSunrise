@@ -31,7 +31,7 @@ use sunrise_abi::ui::{
     ModalSpec, PluginSettingsSectionSpec,
 };
 use sunrise_abi::{
-    CommandDef, CommandInvocation, CommandResult, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
+    CommandDef, CommandInvocation, CommandResult, DeleteKey, EndpointRuleSpec, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome, HostBridge, HttpMethod, IntrinsicSize, KeybindDef, LayerOrder,
     NoticeLevel, NoticeRequest, PluginManifest, PluginPermission, PluginSettingDef,
     PluginSvgQuotaTracker, PluginTitleBarButtonQuotaTracker, ReplyMove, RestRequest, RestResponse,
@@ -150,6 +150,7 @@ struct PendingHostMutations {
     removed_gui_rules: Vec<String>,
     decorators: decorate::Pending,
     expression_menu_item: Option<sunrise_abi::ExpressionMenuItem>,
+    delete_key: Option<DeleteKey>,
     presence_handlers: Vec<sunrise_abi::HandlerId>,
     svg_assets: Vec<(String, Vec<u8>)>,
     chatbar_buttons: Vec<ChatbarButtonSpec>,
@@ -183,6 +184,7 @@ impl Default for PendingHostMutations {
             removed_gui_rules: Vec::new(),
             decorators: decorate::Pending::default(),
             expression_menu_item: None,
+            delete_key: None,
             presence_handlers: Vec::new(),
             svg_assets: Vec::new(),
             chatbar_buttons: Vec::new(),
@@ -430,6 +432,9 @@ impl PluginHostState {
         if let Some(item) = mutations.expression_menu_item {
             self.bridge.show_expression_menu_item(item)?;
         }
+        if mutations.delete_key.is_some() {
+            self.bridge.delete_on_click(&self.plugin_id, mutations.delete_key)?;
+        }
         for handler_id in mutations.presence_handlers {
             self.bridge.watch_presences(&self.plugin_id, handler_id)?;
         }
@@ -500,6 +505,7 @@ impl PluginHostState {
         let _ = self.bridge.clear_settings_schema(&self.plugin_id);
         let _ = self.bridge.clear_plugin_modals(&self.plugin_id);
         *self.expression_menu_handler.lock() = None;
+        let _ = self.bridge.delete_on_click(&self.plugin_id, None);
         let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);
         self.bridge.forget_messages(&self.plugin_id, None);
         self.commands.unregister_plugin(&self.plugin_id);
@@ -3265,6 +3271,33 @@ fn build_keybinds_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Re
 fn build_chat_object<'js>(ctx: &Ctx<'js>, state: Arc<PluginHostState>) -> Result<Object<'js>, RuntimeError> {
     let chat = Object::new(ctx.clone()).map_err(|e| RuntimeError::QuickJs(e.to_string()))?;
     let make_err = |e: QjsError| RuntimeError::QuickJs(e.to_string());
+
+    let st = state.clone();
+    chat.set(
+        "deleteOnClick",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: Option<String>| -> rquickjs::Result<()> {
+            st.broker
+                .require(PluginPermission::MESSAGE_DELETE, "chat.deleteOnClick")
+                .map_err(|e| throw_js(&ctx, e))?;
+            let key: Option<DeleteKey> = serde_json::from_value(key.into())
+                .map_err(|e| throw_js(&ctx, e.into()))?;
+            if key.is_some() && !st.bridge.can_delete_on_click() {
+                let error = sunrise_abi::BridgeError::Unavailable(
+                    "this version of Discord cannot delete messages on click".to_owned(),
+                );
+                return Err(throw_js(&ctx, error.into()));
+            }
+            if st.is_staging() {
+                st.pending.lock().delete_key = key;
+                return Ok(());
+            }
+            st.bridge
+                .delete_on_click(&st.plugin_id, key)
+                .map_err(|e| throw_js(&ctx, e.into()))
+        })
+        .map_err(make_err)?,
+    )
+    .map_err(make_err)?;
 
     chat.set(
         "moveReply",

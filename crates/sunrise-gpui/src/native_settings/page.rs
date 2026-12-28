@@ -820,6 +820,7 @@ fn permission_text(scope: &str) -> String {
         "external:fetch" => "Connect to websites",
         "local:ipc" => "Change your activity",
         "message:box" => "Start replies",
+        "message:delete" => "Delete messages when you click them",
         "expressions:add" => "Add emojis and stickers to your servers",
         other => other,
     };

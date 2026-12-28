@@ -172,6 +172,10 @@ impl PermissionBroker {
                     permissions |= PluginPermission::ADD_EXPRESSIONS;
                     declared_scopes.insert("expressions:add".to_owned());
                 }
+                "message:delete" => {
+                    permissions |= PluginPermission::MESSAGE_DELETE;
+                    declared_scopes.insert("message:delete".to_owned());
+                }
                 other => {
                     return Err(RuntimeError::PermissionDenied(format!(
                         "{plugin_id}: unknown capability scope '{other}'"
@@ -444,6 +448,9 @@ impl PermissionBroker {
         }
         if perms.contains(PluginPermission::ADD_EXPRESSIONS) {
             out.insert("expressions:add".to_owned());
+        }
+        if perms.contains(PluginPermission::MESSAGE_DELETE) {
+            out.insert("message:delete".to_owned());
         }
     }
 }
