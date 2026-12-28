@@ -175,7 +175,7 @@ pub unsafe fn bounded_raw_slice<'a>(
 }
 
 #[inline]
-fn validate_typed_slice_bounds<T>(start: usize, len: usize, max_len: usize) -> bool {
+pub(crate) fn validate_typed_slice_bounds<T>(start: usize, len: usize, max_len: usize) -> bool {
     if len == 0 || len > max_len {
         return false;
     }
