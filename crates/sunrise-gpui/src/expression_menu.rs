@@ -8,7 +8,7 @@ use sunrise_abi::{
     RVA_MENU_ITEM_WITH_ICON, RVA_MENU_ITEM_WITH_ID, RVA_PICKER_ITEM_NEW, UiEvent,
 };
 
-use crate::ffi_guard::{bounded_raw_slice, checked_read_at};
+use crate::ffi_guard::{bounded_raw_slice, checked_read_at, is_valid_user_addr};
 use crate::interaction::emit_owned_ui_event;
 use crate::settings_nav::read_phoenix_shared_string_24;
 use crate::settings_shell::{PhoenixSharedString24, make_phoenix_shared_string_24};
@@ -200,6 +200,35 @@ pub fn hide_expression_menu_item(plugin_id: &str) {
     OWNER.lock().take_if(|item| item.plugin_id == plugin_id);
 }
 
+fn is_valid_host_span<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 || ptr.is_null() {
+        return false;
+    }
+    let start = ptr as usize;
+    let align = std::mem::align_of::<T>();
+    if !is_valid_user_addr(start) || !start.is_multiple_of(align) {
+        return false;
+    }
+    let elem_size = std::mem::size_of::<T>();
+    if elem_size == 0 {
+        return count <= isize::MAX as usize;
+    }
+    let Some(byte_len) = count.checked_mul(elem_size) else {
+        return false;
+    };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
+    let Some(end) = start.checked_add(byte_len - 1) else {
+        return false;
+    };
+    is_valid_user_addr(end)
+}
+
+fn is_valid_host_ptr<T>(ptr: *const T) -> bool {
+    is_valid_host_span(ptr, 1)
+}
+
 unsafe fn read_clicked(at: usize) -> Option<Clicked> {
     unsafe {
         let tag = checked_read_at::<u64>(at, 0)?;
@@ -238,7 +267,8 @@ unsafe fn read_text<'a>(at: usize) -> Option<&'a str> {
 /// The picker offers to copy the id only of custom emojis and of stickers.
 unsafe fn read_picked_kind(expression: usize) -> Option<ExpressionKind> {
     unsafe {
-        read_text(expression + PICKER_ID)?.parse::<u64>().ok()?;
+        let id_at = expression.checked_add(PICKER_ID)?;
+        read_text(id_at)?.parse::<u64>().ok()?;
         let is_sticker = checked_read_at::<u8>(expression, PICKER_IS_STICKER)? != 0;
         Some(if is_sticker { ExpressionKind::Sticker } else { ExpressionKind::Emoji })
     }
@@ -251,8 +281,8 @@ unsafe fn read_chosen<'a>(
     let (id, markup, link) = unsafe {
         (
             read_text(id_at)?.parse().ok()?,
-            read_text(id_at + CHOSEN_MARKUP_AFTER_ID),
-            read_text(id_at + CHOSEN_LINK_AFTER_ID),
+            id_at.checked_add(CHOSEN_MARKUP_AFTER_ID).and_then(|at| read_text(at)),
+            id_at.checked_add(CHOSEN_LINK_AFTER_ID).and_then(|at| read_text(at)),
         )
     };
     let name = markup.and_then(name_in_markup);
@@ -295,8 +325,9 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
         "sunrise_message_menu_items_detour",
         {
             let bindings = BINDINGS.get().filter(|_| OWNER.lock().is_some());
-            bindings.and_then(|bindings| unsafe {
-                read_clicked(props as usize + bindings.expression_off)
+            bindings.and_then(|bindings| {
+                let at = (props as usize).checked_add(bindings.expression_off)?;
+                unsafe { read_clicked(at) }
             })
         },
         fallback => None
@@ -314,6 +345,7 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
                 let owner = OWNER.lock().clone();
                 if let (Some(owner), Some(bindings), Some(materializer)) =
                     (owner, BINDINGS.get(), global_materializer())
+                    && is_valid_host_ptr(items)
                 {
                     let host = materializer.host().as_ref();
                     unsafe {
@@ -346,6 +378,7 @@ pub unsafe extern "C" fn sunrise_picker_menu_detour(
             if let (Some(owner), Some(kind), Some(item_new), Some(materializer)) =
                 (owner, kind, PICKER_ITEM_NEW.get(), global_materializer())
                 && can_choose()
+                && is_valid_host_ptr(items)
             {
                 let host = materializer.host().as_ref();
                 unsafe {
@@ -372,7 +405,9 @@ pub unsafe extern "C" fn sunrise_picker_emoji_chosen_detour(
 ) -> usize {
     sunrise_abi::ffi_guard!(
         "sunrise_picker_emoji_chosen_detour",
-        unsafe { on_chosen(ExpressionKind::Emoji, texts as usize + CHOSEN_EMOJI_ID, id) },
+        if let Some(id_at) = (texts as usize).checked_add(CHOSEN_EMOJI_ID) {
+            unsafe { on_chosen(ExpressionKind::Emoji, id_at, id) };
+        },
         fallback => ()
     );
     unsafe { go_on_choosing(&ORIG_EMOJI_CHOSEN, texts, id, app, a) }
@@ -386,7 +421,9 @@ pub unsafe extern "C" fn sunrise_picker_sticker_chosen_detour(
 ) -> usize {
     sunrise_abi::ffi_guard!(
         "sunrise_picker_sticker_chosen_detour",
-        unsafe { on_chosen(ExpressionKind::Sticker, texts as usize + CHOSEN_STICKER_ID, id) },
+        if let Some(id_at) = (texts as usize).checked_add(CHOSEN_STICKER_ID) {
+            unsafe { on_chosen(ExpressionKind::Sticker, id_at, id) };
+        },
         fallback => ()
     );
     unsafe { go_on_choosing(&ORIG_STICKER_CHOSEN, texts, id, app, a) }
@@ -440,6 +477,9 @@ unsafe fn push<const WORDS: usize>(
     if list.len > MAX_ITEMS || list.len > list.capacity {
         return;
     }
+    if list.capacity > 0 && !is_valid_host_span(list.items, list.capacity) {
+        return;
+    }
     if list.len == list.capacity && !unsafe { grow(host, list) } {
         return;
     }
@@ -451,15 +491,37 @@ unsafe fn push<const WORDS: usize>(
 }
 
 unsafe fn grow<const WORDS: usize>(host: &dyn PhoenixHostOps, list: &mut ItemList<WORDS>) -> bool {
-    let size = WORDS * 8;
-    let capacity = (list.capacity * 2).max(4);
-    let items = host.tracking_alloc(capacity * size, 8).cast::<[u64; WORDS]>();
-    if items.is_null() {
+    if list.len > list.capacity {
         return false;
     }
-    if list.capacity > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(list.items, items, list.len) };
-        host.tracking_dealloc(list.items.cast(), list.capacity * size, 8);
+    let size = std::mem::size_of::<[u64; WORDS]>();
+    let align = std::mem::align_of::<[u64; WORDS]>();
+    let old_bytes = if list.capacity > 0 {
+        if !is_valid_host_span(list.items, list.capacity) {
+            return false;
+        }
+        let Some(bytes) = list.capacity.checked_mul(size) else {
+            return false;
+        };
+        Some(bytes)
+    } else {
+        None
+    };
+    let Some(capacity) = list.capacity.checked_mul(2).map(|cap| cap.max(4)) else {
+        return false;
+    };
+    let Some(new_bytes) = capacity.checked_mul(size) else {
+        return false;
+    };
+    let items = host.tracking_alloc(new_bytes, align).cast::<[u64; WORDS]>();
+    if !is_valid_host_span(items, capacity) {
+        return false;
+    }
+    if let Some(old_bytes) = old_bytes {
+        if list.len > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(list.items, items, list.len) };
+        }
+        host.tracking_dealloc(list.items.cast(), old_bytes, align);
     }
     (list.items, list.capacity) = (items, capacity);
     true
@@ -477,7 +539,7 @@ fn new_closure(host: &dyn PhoenixHostOps, clicked: Clicked) -> Option<*mut Click
     let closure = host
         .tracking_alloc(std::mem::size_of::<ClickClosure>(), 8)
         .cast::<ClickClosure>();
-    if closure.is_null() {
+    if !is_valid_host_ptr(closure) {
         return None;
     }
     unsafe {
@@ -525,7 +587,13 @@ unsafe extern "C" fn sunrise_clone_clicked(
 ) {
     sunrise_abi::ffi_guard!(
         "sunrise_clone_clicked",
-        send_clicked(unsafe { *clicked.cast::<Clicked>() }, None),
+        {
+            let clicked = clicked.cast::<Clicked>();
+            if !is_valid_host_ptr(clicked) {
+                return;
+            }
+            send_clicked(unsafe { *clicked }, None);
+        },
         fallback => ()
     )
 }
@@ -751,5 +819,196 @@ mod tests {
         click();
         let sent = UiEvent::Submit(clicked_json(clicked, None));
         assert_eq!(std::mem::take(&mut *SENT.lock()), [(9, sent.clone()), (9, sent)]);
+    }
+
+    struct FixedAllocHost {
+        inner: SimulatedPhoenixHostOps,
+        returned_ptr: usize,
+        alloc_calls: AtomicUsize,
+        dealloc_calls: AtomicUsize,
+    }
+
+    impl FixedAllocHost {
+        fn new(returned_ptr: usize) -> Self {
+            Self {
+                inner: SimulatedPhoenixHostOps::new(64),
+                returned_ptr,
+                alloc_calls: AtomicUsize::new(0),
+                dealloc_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PhoenixHostOps for FixedAllocHost {
+        fn tracking_alloc(&self, _size: usize, _align: usize) -> *mut u8 {
+            self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+            self.returned_ptr as *mut u8
+        }
+
+        fn tracking_dealloc(&self, _ptr: *mut u8, _size: usize, _align: usize) {
+            self.dealloc_calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn read_live_bytes(&self) -> i64 {
+            self.inner.read_live_bytes()
+        }
+
+        fn gpui_div_new(&self, out_div: &mut [u8; crate::splicer::PHOENIX_DIV_SIZE]) {
+            self.inner.gpui_div_new(out_div);
+        }
+
+        fn gpui_div_into_any(
+            &self,
+            div_buf: &mut [u8; crate::splicer::PHOENIX_DIV_SIZE],
+        ) -> crate::splicer::PhoenixAnyElement {
+            self.inner.gpui_div_into_any(div_buf)
+        }
+
+        fn gpui_style_default(
+            &self,
+            out_style: &mut [u8; crate::seams::STYLE_REFINEMENT_SIZE],
+        ) {
+            self.inner.gpui_style_default(out_style);
+        }
+
+        fn div_children_offset(&self) -> usize {
+            self.inner.div_children_offset()
+        }
+
+        fn interactivity_style_ptr_offset(&self) -> usize {
+            self.inner.interactivity_style_ptr_offset()
+        }
+
+        fn release_any_element(&self, elem: crate::splicer::PhoenixAnyElement) {
+            self.inner.release_any_element(elem);
+        }
+    }
+
+    #[test]
+    fn host_pointer_and_span_validation_rejects_invalid_pointers() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        let aligned = [0u64; 4];
+        assert!(is_valid_host_ptr(aligned.as_ptr()));
+        assert!(is_valid_host_span(aligned.as_ptr(), 4));
+
+        // Null and zero-count spans.
+        assert!(!is_valid_host_ptr(std::ptr::null::<u64>()));
+        assert!(!is_valid_host_span(aligned.as_ptr(), 0));
+
+        // Misaligned pointer.
+        let unaligned = unsafe { (aligned.as_ptr() as *const u8).add(1) as *const u64 };
+        assert!(!is_valid_host_ptr(unaligned));
+        assert!(!is_valid_host_span(unaligned, 1));
+
+        // Out-of-range low and high pointers, plus span crossing MAX_VALID_USER_PTR.
+        assert!(!is_valid_host_ptr((MIN_VALID_USER_PTR - 8) as *const u64));
+        assert!(!is_valid_host_ptr((MAX_VALID_USER_PTR + 1) as *const u64));
+        let near_max = (MAX_VALID_USER_PTR & !7) as *const u64;
+        assert!(!is_valid_host_span(near_max, 2));
+
+        // Multiplication overflow.
+        assert!(!is_valid_host_span(aligned.as_ptr(), usize::MAX));
+    }
+
+    #[test]
+    fn push_and_grow_reject_invalid_buffers_and_handle_empty_capacity_safely() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        let host = SimulatedPhoenixHostOps::new(64);
+        let mut backing = [[0u64; 2]; 4];
+        let unaligned = unsafe { (backing.as_mut_ptr() as *mut u8).add(1) as *mut [u64; 2] };
+        let invalid_ptrs: [*mut [u64; 2]; 4] = [
+            std::ptr::null_mut(),
+            unaligned,
+            (MIN_VALID_USER_PTR - 8) as *mut [u64; 2],
+            (MAX_VALID_USER_PTR & !7) as *mut [u64; 2],
+        ];
+
+        for bad_ptr in invalid_ptrs {
+            // push with capacity > 0 and invalid items must bail out without calling build.
+            let mut list = ItemList { capacity: 2, items: bad_ptr, len: 0 };
+            let mut built = false;
+            unsafe {
+                push(&host, &mut list, || {
+                    built = true;
+                    Some([1, 2])
+                });
+            }
+            assert!(!built);
+            assert_eq!((list.len, list.capacity, list.items), (0, 2, bad_ptr));
+
+            // grow with capacity > 0 and invalid items must return false without mutating list.
+            let mut full = ItemList { capacity: 1, items: bad_ptr, len: 1 };
+            assert!(!unsafe { grow(&host, &mut full) });
+            assert_eq!((full.len, full.capacity, full.items), (1, 1, bad_ptr));
+        }
+
+        // capacity == 0 with null or sentinel items pointer is allowed in push.
+        for empty_ptr in [std::ptr::null_mut(), 0x8 as *mut [u64; 2]] {
+            let mut empty = ItemList { capacity: 0, items: empty_ptr, len: 0 };
+            unsafe { push(&host, &mut empty, || Some([42, 99])) };
+            assert_eq!((empty.len, empty.capacity), (1, 4));
+            assert!(is_valid_host_span(empty.items, empty.capacity));
+            let shown = unsafe { std::slice::from_raw_parts(empty.items, empty.len) };
+            assert_eq!(shown, &[[42, 99]]);
+        }
+
+        // grow with capacity > 0 and len == 0 skips copy_nonoverlapping but still deallocates.
+        let valid_old = host.tracking_alloc(std::mem::size_of::<[u64; 2]>(), 8).cast::<[u64; 2]>();
+        let mut zero_len = ItemList { capacity: 1, items: valid_old, len: 0 };
+        assert!(unsafe { grow(&host, &mut zero_len) });
+        assert_eq!((zero_len.len, zero_len.capacity), (0, 4));
+        assert!(is_valid_host_span(zero_len.items, zero_len.capacity));
+
+        // grow rejects overflowing capacity multiplication.
+        let mut overflow = ItemList { capacity: usize::MAX, items: backing.as_mut_ptr(), len: 0 };
+        assert!(!unsafe { grow(&host, &mut overflow) });
+        assert_eq!((overflow.len, overflow.capacity), (0, usize::MAX));
+
+        // grow rejects invalid pointers returned by host.tracking_alloc without deallocating old buffer.
+        for bad_alloc in [0usize, unaligned as usize, 0x100, MAX_VALID_USER_PTR & !7] {
+            let bad_host = FixedAllocHost::new(bad_alloc);
+            let mut list = ItemList { capacity: 1, items: backing.as_mut_ptr(), len: 1 };
+            assert!(!unsafe { grow(&bad_host, &mut list) });
+            assert_eq!(bad_host.alloc_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(bad_host.dealloc_calls.load(Ordering::Relaxed), 0);
+            assert_eq!((list.len, list.capacity, list.items), (1, 1, backing.as_mut_ptr()));
+        }
+    }
+
+    #[test]
+    fn sunrise_clone_clicked_ignores_invalid_pointers() {
+        use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
+
+        let nothing = std::ptr::null_mut();
+        let aligned = [0u64; std::mem::size_of::<Clicked>().div_ceil(8) + 1];
+        let unaligned = unsafe { aligned.as_ptr().cast::<u8>().add(1) as *mut c_void };
+        let invalid_ptrs: [*mut c_void; 5] = [
+            std::ptr::null_mut(),
+            unaligned,
+            (MIN_VALID_USER_PTR - 8) as *mut c_void,
+            (MAX_VALID_USER_PTR + 1) as *mut c_void,
+            (MAX_VALID_USER_PTR & !7) as *mut c_void,
+        ];
+        for ptr in invalid_ptrs {
+            unsafe { sunrise_clone_clicked(ptr, nothing, nothing, nothing) };
+        }
+    }
+
+    #[test]
+    fn picker_readers_reject_overflowing_offsets() {
+        assert_eq!(unsafe { read_picked_kind(usize::MAX) }, None);
+        assert_eq!(unsafe { read_picked_kind(usize::MAX - PICKER_ID + 1) }, None);
+
+        assert_eq!(unsafe { read_chosen(ExpressionKind::Emoji, usize::MAX) }, None);
+        assert_eq!(
+            unsafe { read_chosen(ExpressionKind::Emoji, usize::MAX - CHOSEN_MARKUP_AFTER_ID + 1) },
+            None
+        );
+        assert_eq!(
+            unsafe { read_chosen(ExpressionKind::Sticker, usize::MAX - CHOSEN_LINK_AFTER_ID + 1) },
+            None
+        );
     }
 }
