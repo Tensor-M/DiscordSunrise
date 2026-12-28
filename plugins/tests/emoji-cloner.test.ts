@@ -132,7 +132,7 @@ describe("emoji-cloner", () => {
     expect(whyNot({ ok: false })).toBe("Discord could not add it. Try again.");
   });
 
-  test("streaming 100 server icons calls servers() once and skips hidden icon deltas", () => {
+  test("icons of servers that the search hides do not draw the dialog again", () => {
     const servers = Array.from({ length: 100 }, (_, i) => ({
       id: `130000000000000${String(i).padStart(4, "0")}`,
       name: `Server ${String(i).padStart(3, "0")}`,
@@ -146,95 +146,42 @@ describe("emoji-cloner", () => {
       openModalCalls += 1;
       origOpenModal(modalJson);
     };
+    const shows = (picture: string) => nodes().some((it) => JSON.stringify(it.widget_type).includes(picture));
 
     host.expressions.click(EMOJI);
-    expect(host.expressions.state.serversCalls).toBe(1);
-    expect(openModalCalls).toBe(1);
-
-    // Stream 100 icons in batches of 8 (12 batches of 8 + 1 final batch of 4 = 13 callbacks).
-    for (let start = 0; start < servers.length; start += 8) {
-      const batch = servers.slice(start, start + 8);
-      const delta = Object.fromEntries(
-        batch.map((server, idx) => [server.id, `sunrise/pictures/icon-${start + idx}.png`]),
-      );
-      host.expressions.finishIcons(start + 8 >= servers.length, delta);
-    }
-
-    // servers() was only called once during open(), never on icon batch callbacks.
-    expect(host.expressions.state.serversCalls).toBe(1);
-    expect(openModalCalls).toBe(1 + 13);
-    expect(nodes().filter((it) => JSON.stringify(it.widget_type).includes("sunrise/pictures/icon-"))).toHaveLength(100);
-
-    // Reopen and filter to Server 099, then deliver icons for Servers 000..007 (filtered out).
-    host.expressions.click(EMOJI);
-    expect(host.expressions.state.serversCalls).toBe(2);
     type("search", "Server 099");
     const callsAfterSearch = openModalCalls;
 
-    host.expressions.finishIcons(false, {
-      [servers[0].id]: "sunrise/pictures/hidden-0.png",
-      [servers[1].id]: "sunrise/pictures/hidden-1.png",
-    });
+    servers[0].icon = "sunrise/pictures/hidden-0.png";
+    servers[1].icon = "sunrise/pictures/hidden-1.png";
+    host.expressions.finishIcons(false);
     expect(openModalCalls).toBe(callsAfterSearch);
 
-    // Delivering an icon for the visible server triggers exactly one rebuild.
-    host.expressions.finishIcons(true, {
-      [servers[99].id]: "sunrise/pictures/visible-99.png",
-    });
+    servers[99].icon = "sunrise/pictures/visible-99.png";
+    host.expressions.finishIcons(false);
     expect(openModalCalls).toBe(callsAfterSearch + 1);
-    expect(nodes().some((it) => JSON.stringify(it.widget_type).includes("visible-99.png"))).toBe(true);
+    expect(shows("visible-99.png")).toBe(true);
 
-    // Clearing search reveals the icons merged while filtered out.
+    host.expressions.finishIcons();
+    expect(openModalCalls).toBe(callsAfterSearch + 1);
+
     type("search", "");
-    expect(nodes().some((it) => JSON.stringify(it.widget_type).includes("hidden-0.png"))).toBe(true);
+    expect(shows("hidden-0.png")).toBe(true);
+    expect(shows("hidden-1.png")).toBe(true);
   });
 
-  test("typing a 10-character name skips redundant modal rebuilds and still submits latest name", () => {
-    const servers = Array.from({ length: 100 }, (_, i) => ({
-      id: `130000000000000${String(i).padStart(4, "0")}`,
-      name: `Server ${String(i).padStart(3, "0")}`,
-      icon: null as string | null,
-    }));
-    host.expressions.state.servers = servers;
-
-    let openModalCalls = 0;
-    const origOpenModal = host.raw.gui.openModal;
-    host.raw.gui.openModal = (modalJson) => {
-      openModalCalls += 1;
-      origOpenModal(modalJson);
-    };
-
+  test("the name field keeps every typed letter", () => {
     host.expressions.click(EMOJI);
-    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: null });
-    click(`server-${servers[0].id}`);
-    // Clear initial fallback name so canAdd becomes false.
-    type("name", "");
-    expect(addButton().disabled).toBe(true);
-
-    const callsBeforeTyping = openModalCalls;
-    const typed = "party_cats"; // 10 characters
-    for (let len = 1; len <= typed.length; len += 1) {
-      type("name", typed.slice(0, len));
+    host.expressions.finishLoad({ picture: "sunrise/pictures/1.gif", name: "wave" });
+    click(`server-${CATS.id}`);
+    const typed = "party_cats";
+    for (let length = 0; length <= typed.length; length += 1) {
+      const name = typed.slice(0, length);
+      type("name", name);
+      expect(node("name").widget_type).toMatchObject({ Input: { value: name } });
     }
-
-    // Only 1 modal rebuild when canAdd transitions from false -> true at length 2.
-    expect(openModalCalls - callsBeforeTyping).toBe(1);
-    expect(addButton().disabled).toBe(false);
-
-    // Clicking add uses the full 10-character name stored in plugin state.
     click("add");
-    expect(host.expressions.state.adds).toMatchObject([
-      { serverId: servers[0].id, expression: EMOJI, name: "party_cats" },
-    ]);
-
-    // If an error is displayed, typing in Name clears it with one rebuild, then skips subsequent ones.
-    host.expressions.finishAdd({ ok: false, code: 30008, message: "Full" });
-    expect(texts()).toContain("This server has no free emoji slots.");
-    const callsAfterError = openModalCalls;
-    type("name", "party_cats1");
-    type("name", "party_cats12");
-    expect(openModalCalls - callsAfterError).toBe(1);
-    expect(texts()).not.toContain("This server has no free emoji slots.");
+    expect(host.expressions.state.adds).toMatchObject([{ serverId: CATS.id, expression: EMOJI, name: typed }]);
   });
 
   test("typing a 10-character search query filters accurately and preserves valid selection", () => {

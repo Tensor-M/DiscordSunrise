@@ -44,7 +44,6 @@ impl BoundedExpressionNames {
     }
 }
 
-/// Lightweight server metadata projected without cloning full `GuildRecord` roles or features.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedServer {
     pub id: Snowflake,
@@ -55,21 +54,6 @@ pub struct AllowedServer {
 impl ShadowStore {
     /// Servers where the user has at least one of the permissions. What a channel changes does
     /// not count.
-    pub fn servers_where_allowed(&self, permissions: u64) -> Vec<GuildRecord> {
-        let user = self.current_user_id.load(Ordering::Acquire);
-        if user == 0 {
-            return Vec::new();
-        }
-        self.guilds
-            .iter()
-            .filter(|server| !self.unavailable_guilds.contains(server.key()))
-            .filter(|server| self.server_permissions(server, user) & permissions != 0)
-            .map(|server| server.value().clone())
-            .collect()
-    }
-
-    /// Lightweight projection of servers where the user has at least one of the permissions.
-    /// Avoids cloning `GuildRecord` `features` and `roles` maps.
     pub fn allowed_server_summaries(&self, permissions: u64) -> Vec<AllowedServer> {
         let user = self.current_user_id.load(Ordering::Acquire);
         if user == 0 {
@@ -268,11 +252,13 @@ mod tests {
     #[test]
     fn only_servers_with_the_permission_are_found() {
         let store = ShadowStore::new();
-        assert!(store.servers_where_allowed(CREATE).is_empty());
+        assert!(store.allowed_server_summaries(CREATE).is_empty());
         let ready = json!({ "user": { "id": ME.to_string(), "username": "me" }, "guilds": [] });
         store.ingest_event("READY", &ready.to_string()).unwrap();
+        let mut with_icon = server(10, ME, 0, 0);
+        with_icon["icon"] = json!("some_hash");
         for server in [
-            server(10, ME, 0, 0),
+            with_icon,
             server(11, SOMEBODY, CREATE, 0),
             server(12, SOMEBODY, 0, MANAGE),
             server(13, SOMEBODY, 0, ADMINISTRATOR),
@@ -281,66 +267,23 @@ mod tests {
             store.ingest_event("GUILD_CREATE", &server.to_string()).unwrap();
         }
         let found = || {
-            let servers = store.servers_where_allowed(CREATE | MANAGE);
+            let servers = store.allowed_server_summaries(CREATE | MANAGE);
             let mut ids: Vec<_> = servers.iter().map(|server| server.id).collect();
             ids.sort_unstable();
             ids
         };
         assert_eq!(found(), [10, 11, 12, 13]);
+        let mut servers = store.allowed_server_summaries(CREATE);
+        servers.sort_by_key(|server| server.id);
+        let icon = Some("some_hash".to_owned());
+        assert_eq!(servers[0], AllowedServer { id: 10, name: "Server 10".to_owned(), icon });
+        assert_eq!(servers[1], AllowedServer { id: 11, name: "Server 11".to_owned(), icon: None });
 
         let lost = json!({ "guild_id": "12", "role": { "id": "77", "permissions": "0" } });
         store.ingest_event("GUILD_ROLE_UPDATE", &lost.to_string()).unwrap();
         let gone = json!({ "id": "10", "unavailable": true });
         store.ingest_event("GUILD_DELETE", &gone.to_string()).unwrap();
         assert_eq!(found(), [11, 13]);
-    }
-
-    #[test]
-    fn allowed_server_summaries_match_permission_rules_and_project_fields() {
-        let store = ShadowStore::new();
-        assert!(store.allowed_server_summaries(CREATE | MANAGE).is_empty());
-        let ready = json!({ "user": { "id": ME.to_string(), "username": "me" }, "guilds": [] });
-        store.ingest_event("READY", &ready.to_string()).unwrap();
-
-        let with_icon = |id: u64, owner: Snowflake, everyone: u64, mine: u64, icon: Option<&str>| {
-            let mut g = server(id, owner, everyone, mine);
-            if let Some(hash) = icon {
-                g["icon"] = json!(hash);
-            }
-            g
-        };
-
-        for guild in [
-            with_icon(10, ME, 0, 0, Some("owner_hash")),
-            with_icon(11, SOMEBODY, CREATE, 0, None),
-            with_icon(12, SOMEBODY, 0, MANAGE, Some("manage_hash")),
-            with_icon(13, SOMEBODY, 0, ADMINISTRATOR, Some("admin_hash")),
-            with_icon(14, SOMEBODY, 1 << 10, 1 << 11, Some("denied_hash")),
-        ] {
-            store.ingest_event("GUILD_CREATE", &guild.to_string()).unwrap();
-        }
-
-        let mut summaries = store.allowed_server_summaries(CREATE | MANAGE);
-        summaries.sort_by_key(|s| s.id);
-        assert_eq!(
-            summaries,
-            vec![
-                AllowedServer { id: 10, name: "Server 10".to_owned(), icon: Some("owner_hash".to_owned()) },
-                AllowedServer { id: 11, name: "Server 11".to_owned(), icon: None },
-                AllowedServer { id: 12, name: "Server 12".to_owned(), icon: Some("manage_hash".to_owned()) },
-                AllowedServer { id: 13, name: "Server 13".to_owned(), icon: Some("admin_hash".to_owned()) },
-            ]
-        );
-
-        let gone = json!({ "id": "10", "unavailable": true });
-        store.ingest_event("GUILD_DELETE", &gone.to_string()).unwrap();
-        let mut after_ids: Vec<_> = store
-            .allowed_server_summaries(CREATE | MANAGE)
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        after_ids.sort_unstable();
-        assert_eq!(after_ids, [11, 12, 13]);
     }
 
     #[test]

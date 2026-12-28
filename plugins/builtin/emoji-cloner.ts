@@ -198,13 +198,7 @@ function body(ctx: SunriseClient, open: Dialog): VNode {
           value: open.name,
           placeholder: `Name of the ${open.expression.kind}`,
           onChange: (event) => {
-            if (typeof event !== "object" || !("Input" in event)) return;
-            if (dialog !== open) return;
-            const wasReady = canAdd(open);
-            const hadError = open.error !== null;
-            open.name = event.Input;
-            open.error = null;
-            if (hadError || canAdd(open) !== wasReady) show(ctx, open);
+            if (typeof event === "object" && "Input" in event) change(ctx, open, { name: event.Input, error: null });
           },
         }),
       ),
@@ -307,15 +301,14 @@ function open(ctx: SunriseClient, expression: ClickedExpression): void {
     const known = opened.name || cleanName(expression.kind, name ?? expression.kind);
     change(ctx, opened, { picture, name: known, isLoading: false });
   });
-  stopIcons = ctx.expressions.loadServerIcons((icons) => {
+  stopIcons = ctx.expressions.loadServerIcons(() => {
     if (dialog !== opened) return;
     const updated = new Set<string>();
-    for (const [serverId, iconPath] of Object.entries(icons)) {
-      if (!iconPath) continue;
-      const server = opened.serversById.get(serverId);
-      if (!server || server.icon === iconPath) continue;
-      server.icon = iconPath;
-      updated.add(serverId);
+    for (const { id, icon } of ctx.expressions.servers()) {
+      const server = opened.serversById.get(id);
+      if (!icon || !server || server.icon === icon) continue;
+      server.icon = icon;
+      updated.add(id);
     }
     if (!updated.size || problem(opened)) return;
     if (opened.filteredServers.some((server) => updated.has(server.id))) show(ctx, opened);
