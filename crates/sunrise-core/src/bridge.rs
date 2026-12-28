@@ -26,6 +26,7 @@ use sunrise_abi::{
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    validate_title_bar_button_spec,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -835,6 +836,22 @@ impl ShadowStoreReader for SunriseHostBridge {
         self.shadow_store.get_relationships()
     }
 
+    fn get_relationship(&self, user_id: Snowflake) -> Option<RelationshipRecord> {
+        self.shadow_store.get_relationship(user_id)
+    }
+
+    fn get_users(&self, ids: &[Snowflake]) -> Vec<UserRecord> {
+        self.shadow_store.get_users(ids)
+    }
+
+    fn get_guilds(&self, ids: &[Snowflake]) -> Vec<GuildRecord> {
+        self.shadow_store.get_guilds(ids)
+    }
+
+    fn find_dm_channel(&self, user_id: Snowflake) -> Option<ChannelRecord> {
+        self.shadow_store.find_dm_channel(user_id)
+    }
+
     fn is_message_deleted(&self, message_id: Snowflake) -> bool {
         self.shadow_store.is_message_deleted(message_id)
     }
@@ -1110,12 +1127,12 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_title_bar_button(&self, mut spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        validate_title_bar_button_spec(&spec)?;
         spec.handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         if let Some(outside) = spec.outside_handler_id {
             spec.outside_handler_id = Some(self.alloc_host_handler(&spec.plugin_id, outside));
         }
-        title_bar_buttons::upsert_title_bar_button(spec);
-        Ok(())
+        title_bar_buttons::upsert_title_bar_button(spec)
     }
 
     fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {

@@ -492,6 +492,13 @@ struct NodeRef<'a> {
 
 impl<'a> NodeRef<'a> {
     unsafe fn check(node: *const u8, layout: &'a NodeLayout) -> Option<Self> {
+        unsafe { Self::check_with_children(node, layout) }.map(|(this, _)| this)
+    }
+
+    unsafe fn check_with_children(
+        node: *const u8,
+        layout: &'a NodeLayout,
+    ) -> Option<(Self, (usize, usize))> {
         let at = node as usize;
         if !is_plausible_ptr(at) {
             return None;
@@ -502,9 +509,12 @@ impl<'a> NodeRef<'a> {
             read_at::<u32>(at, 0) <= KEY_NONE
                 && is_part(this.part(layout.labels))
                 && is_part(this.part(layout.rare))
-                && this.children().is_some()
         };
-        is_node.then_some(this)
+        if !is_node {
+            return None;
+        }
+        let children = unsafe { this.children() }?;
+        Some((this, children))
     }
 
     unsafe fn part(self, offset: usize) -> usize {
@@ -901,22 +911,25 @@ unsafe fn enter_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
 #[inline]
 unsafe fn visit_node(node: *mut u8, window: *mut c_void) -> Option<Visit> {
     let bindings = BINDINGS.get()?;
-    let Some(this) = (unsafe { NodeRef::check(node, &bindings.layout) }) else {
+    let Some((this, (start, len))) =
+        (unsafe { NodeRef::check_with_children(node, &bindings.layout) })
+    else {
         IS_BROKEN.store(true, Ordering::Release);
         tracing::warn!("Discord's interface is not built as expected, plugins cannot draw on it");
         return None;
     };
-    if crate::sidebar::is_profile_wider() {
-        if let Some((start, len)) = unsafe { this.children() }.filter(|(_, len)| *len > 1) {
-            unsafe {
-                let children = std::slice::from_raw_parts_mut(start as *mut [u64; CHILD_SIZE / 8], len);
-                crate::sidebar::bring_profile_forward(children, |child| {
-                    let node = (child[0] as u32 == CHILD_NODE).then_some(child[1] as usize)?;
-                    let node = NodeRef::check(node.wrapping_add(COUNTS_SIZE) as *const u8, this.layout)?;
-                    let (start, len) = node.children()?;
-                    Some(std::slice::from_raw_parts(start as *const [u64; CHILD_SIZE / 8], len))
-                });
-            }
+    if crate::sidebar::is_profile_wider() && (2..=crate::sidebar::MAX_PARTS).contains(&len) {
+        unsafe {
+            let children = std::slice::from_raw_parts_mut(start as *mut [u64; CHILD_SIZE / 8], len);
+            crate::sidebar::bring_profile_forward(children, |child| {
+                let node = (child[0] as u32 == CHILD_NODE).then_some(child[1] as usize)?;
+                let (_, (start, len)) = NodeRef::check_with_children(
+                    node.wrapping_add(COUNTS_SIZE) as *const u8,
+                    this.layout,
+                )?;
+                (len <= crate::sidebar::MAX_PARTS)
+                    .then(|| std::slice::from_raw_parts(start as *const [u64; CHILD_SIZE / 8], len))
+            });
         }
     }
     if unsafe { this.has_no_name() } && !is_profile_name(this.at) {

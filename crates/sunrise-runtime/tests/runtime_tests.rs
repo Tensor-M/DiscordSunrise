@@ -60,6 +60,9 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 struct TestBridge {
     users: Mutex<BTreeMap<Snowflake, UserRecord>>,
+    guilds: Mutex<BTreeMap<Snowflake, GuildRecord>>,
+    channels: Mutex<BTreeMap<Snowflake, ChannelRecord>>,
+    relationships: Mutex<Vec<RelationshipRecord>>,
     messages: Mutex<BTreeMap<Snowflake, MessageRecord>>,
     deleted: Mutex<BTreeMap<Snowflake, bool>>,
     meta: Mutex<BTreeMap<(String, Snowflake, String), String>>,
@@ -106,6 +109,9 @@ impl Default for TestBridge {
     fn default() -> Self {
         Self {
             users: Mutex::new(BTreeMap::new()),
+            guilds: Mutex::new(BTreeMap::new()),
+            channels: Mutex::new(BTreeMap::new()),
+            relationships: Mutex::new(Vec::new()),
             messages: Mutex::new(BTreeMap::new()),
             deleted: Mutex::new(BTreeMap::new()),
             meta: Mutex::new(BTreeMap::new()),
@@ -154,7 +160,11 @@ impl ShadowStoreReader for TestBridge {
     fn get_user(&self, user_id: Snowflake) -> Option<UserRecord> {
         self.users.lock().get(&user_id).cloned()
     }
-    fn get_guild(&self, _guild_id: Snowflake) -> Option<GuildRecord> {
+    fn get_guild(&self, guild_id: Snowflake) -> Option<GuildRecord> {
+        let guilds = self.guilds.lock();
+        if !guilds.is_empty() {
+            return guilds.get(&guild_id).cloned();
+        }
         Some(GuildRecord {
             id: 1,
             name: "Sunrise".to_owned(),
@@ -167,6 +177,10 @@ impl ShadowStoreReader for TestBridge {
         })
     }
     fn get_channel(&self, channel_id: Snowflake) -> Option<ChannelRecord> {
+        let channels = self.channels.lock();
+        if !channels.is_empty() {
+            return channels.get(&channel_id).cloned();
+        }
         Some(ChannelRecord {
             id: channel_id,
             guild_id: Some(1),
@@ -210,7 +224,14 @@ impl ShadowStoreReader for TestBridge {
         })
     }
     fn get_relationships(&self) -> Vec<RelationshipRecord> {
-        Vec::new()
+        self.relationships.lock().clone()
+    }
+    fn find_dm_channel(&self, user_id: Snowflake) -> Option<ChannelRecord> {
+        self.channels
+            .lock()
+            .values()
+            .find(|ch| ch.channel_type == 1 && ch.guild_id.is_none() && ch.recipient_ids.contains(&user_id))
+            .cloned()
     }
     fn is_message_deleted(&self, message_id: Snowflake) -> bool {
         self.deleted.lock().get(&message_id).copied().unwrap_or(false)
@@ -3444,6 +3465,134 @@ globalThis.__sunrise_register({
 }
 
 #[test]
+fn title_bar_button_validation_rejects_invalid_ids_and_oversized_tooltips() {
+    let (runtime, _bridge, _frames) = make_runtime();
+
+    let cases = [
+        ("empty-id", r#"{ button_id: "", tooltip: "ok" }"#),
+        ("ws-id", r#"{ button_id: "   ", tooltip: "ok" }"#),
+        ("ctrl-id", r#"{ button_id: "bad\nid", tooltip: "ok" }"#),
+        ("long-id", r#"{ button_id: "a".repeat(65), tooltip: "ok" }"#),
+        ("long-tip", r#"{ button_id: "ok", tooltip: "t".repeat(257) }"#),
+    ];
+
+    for (plugin_id, expr) in cases {
+        let script = format!(
+            r#"globalThis.__sunrise_register({{
+                start(ctx) {{
+                    ctx.gui.addTitleBarButton(JSON.stringify({expr}));
+                }}
+            }});"#
+        );
+        let err = runtime
+            .load_js_plugin(
+                manifest(plugin_id, true, PluginPermission::UI_SLOTS),
+                &script,
+                "index.js",
+            )
+            .expect_err(&format!("expected validation failure for {plugin_id}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid argument") || msg.contains("title bar button"),
+            "unexpected error for {plugin_id}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn title_bar_button_quotas_bound_active_and_lifetime_slots_across_reloads() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    // Exceeding the 8-button active limit during staging must fail.
+    let overflow_active_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 9; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `btn-${i}`, tooltip: "t" }));
+            }
+        }
+    });"#;
+    let err = runtime
+        .load_js_plugin(
+            manifest("active-overflow", true, PluginPermission::UI_SLOTS),
+            overflow_active_script,
+            "index.js",
+        )
+        .expect_err("9 active title bar buttons should fail");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error, got: {err}"
+    );
+    assert!(bridge.title_bar_buttons.lock().is_empty());
+
+    // Updating an existing button must not consume a new active or lifetime slot, and
+    // repeated add-remove cycles must cap out at 32 lifetime unique IDs.
+    let lifecycle_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 8; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "v1", handler_id: 10 }));
+            }
+            // Updating an existing button must succeed.
+            ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-0", tooltip: "v2", handler_id: 10 }));
+            ctx.slots.onEvent(10, () => {
+                // Remove & add 24 more distinct IDs (total lifetime = 8 + 24 = 32).
+                for (let i = 8; i < 32; i++) {
+                    ctx.gui.removeTitleBarButton("b-0");
+                    ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "ok", handler_id: 10 }));
+                    ctx.gui.removeTitleBarButton(`b-${i}`);
+                }
+                // Re-registering a previously seen ID must still succeed.
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-0", tooltip: "reused", handler_id: 10 }));
+                // A 33rd brand-new ID must fail with quota exceeded.
+                ctx.gui.removeTitleBarButton("b-0");
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "b-32", tooltip: "boom", handler_id: 10 }));
+            });
+        }
+    });"#;
+    runtime
+        .load_js_plugin(
+            manifest("lifetime-plug", true, PluginPermission::UI_SLOTS),
+            lifecycle_script,
+            "index.js",
+        )
+        .expect("load 8 buttons + update");
+    assert_eq!(bridge.title_bar_buttons.lock().len(), 8);
+
+    let err = runtime
+        .dispatch_ui_event("lifetime-plug", 10, UiEvent::Click)
+        .expect_err("33rd unique button_id should fail");
+    assert!(
+        err.to_string().contains("lifetime title bar button id quota"),
+        "expected lifetime quota error, got: {err}"
+    );
+
+    // Hot-reloading the plugin with the same previously seen IDs must succeed.
+    let reload_reuse_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            for (let i = 0; i < 8; i++) {
+                ctx.gui.addTitleBarButton(JSON.stringify({ button_id: `b-${i}`, tooltip: "reloaded", handler_id: 10 }));
+            }
+        }
+    });"#;
+    runtime
+        .reload_js_plugin("lifetime-plug", reload_reuse_script, "index.js")
+        .expect("reloading with previously seen IDs should succeed");
+
+    // Hot-reloading with a brand-new ID past the lifetime cap must still fail.
+    let reload_new_id_script = r#"globalThis.__sunrise_register({
+        start(ctx) {
+            ctx.gui.addTitleBarButton(JSON.stringify({ button_id: "brand-new-after-reload", tooltip: "nope" }));
+        }
+    });"#;
+    let err = runtime
+        .reload_js_plugin("lifetime-plug", reload_new_id_script, "index.js")
+        .expect_err("brand-new ID after reload should fail lifetime quota");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "expected quota exceeded error after reload, got: {err}"
+    );
+}
+
+#[test]
 fn plugins_keep_deleted_messages_until_they_stop() {
     let (runtime, bridge, _) = make_runtime();
     let src = r#"({
@@ -6540,4 +6689,200 @@ fn runtime_allows_same_plugin_command_reload() {
         .expect("reload v2 should succeed without self-conflict");
     assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v2 in 7"));
 }
+
+#[test]
+fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    bridge.users.lock().insert(
+        10,
+        UserRecord {
+            id: 10,
+            username: "alice".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.users.lock().insert(
+        20,
+        UserRecord {
+            id: 20,
+            username: "bob".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.guilds.lock().insert(
+        100,
+        GuildRecord {
+            id: 100,
+            name: "Alpha".to_owned(),
+            icon: None,
+            owner_id: 10,
+            member_count: 2,
+            features: Vec::new(),
+            roles: BTreeMap::new(),
+            hydration: HydrationLevel::Full,
+        },
+    );
+    bridge.channels.lock().insert(
+        200,
+        ChannelRecord {
+            id: 200,
+            guild_id: Some(100),
+            channel_type: 0,
+            name: Some("general".to_owned()),
+            topic: None,
+            position: Some(0),
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10],
+        },
+    );
+    bridge.channels.lock().insert(
+        201,
+        ChannelRecord {
+            id: 201,
+            guild_id: None,
+            channel_type: 3,
+            name: Some("group".to_owned()),
+            topic: None,
+            position: None,
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10, 20],
+        },
+    );
+    bridge.channels.lock().insert(
+        202,
+        ChannelRecord {
+            id: 202,
+            guild_id: None,
+            channel_type: 1,
+            name: None,
+            topic: None,
+            position: None,
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10],
+        },
+    );
+    bridge.relationships.lock().push(RelationshipRecord {
+        id: 555,
+        relationship_type: 1,
+        nickname: None,
+        user_id: 10,
+    });
+
+    let js = r#"
+        export default {
+            start(ctx) {
+                const rel = JSON.parse(__sunrise_host.store.getRelationship("10"));
+                if (!rel || rel.relationship_type !== 1 || String(rel.user_id) !== "10") {
+                    throw new Error("unexpected relationship: " + JSON.stringify(rel));
+                }
+                if (__sunrise_host.store.getRelationship("999") != null) {
+                    throw new Error("expected nullish for missing relationship");
+                }
+                const users = JSON.parse(__sunrise_host.store.getUsers(JSON.stringify(["10", "999", "20"])));
+                if (users.length !== 2 || users[0].username !== "alice" || users[1].username !== "bob") {
+                    throw new Error("unexpected users: " + JSON.stringify(users));
+                }
+                if (JSON.parse(__sunrise_host.store.getUsers("[]")).length !== 0) {
+                    throw new Error("expected empty users");
+                }
+                const guilds = JSON.parse(__sunrise_host.store.getGuilds(JSON.stringify(["100", "999"])));
+                if (guilds.length !== 1 || guilds[0].name !== "Alpha") {
+                    throw new Error("unexpected guilds: " + JSON.stringify(guilds));
+                }
+                const dm = JSON.parse(__sunrise_host.store.findDmChannel("10"));
+                if (!dm || String(dm.id) !== "202") {
+                    throw new Error("unexpected dm: " + JSON.stringify(dm));
+                }
+                if (__sunrise_host.store.findDmChannel("20") != null) {
+                    throw new Error("group DM should not match findDmChannel");
+                }
+
+                let usersCapErr = false;
+                try {
+                    __sunrise_host.store.getUsers(JSON.stringify(Array.from({ length: 1002 }, (_, i) => String(i + 1))));
+                } catch (e) {
+                    usersCapErr = String(e).includes("1001");
+                }
+                if (!usersCapErr) throw new Error("expected getUsers cap error");
+
+                let guildsCapErr = false;
+                try {
+                    __sunrise_host.store.getGuilds(JSON.stringify(Array.from({ length: 501 }, (_, i) => String(i + 1))));
+                } catch (e) {
+                    guildsCapErr = String(e).includes("500");
+                }
+                if (!guildsCapErr) throw new Error("expected getGuilds cap error");
+
+                ctx.storage.set("ok", "1");
+            }
+        };
+    "#;
+
+    runtime
+        .load_js_plugin(
+            manifest(
+                "store-batch-ok",
+                false,
+                PluginPermission::STORE_READ | PluginPermission::STORAGE_KV,
+            ),
+            js,
+            "store-batch-ok.js",
+        )
+        .expect("store-batch-ok should succeed with STORE_READ");
+    assert_eq!(
+        bridge.kv.lock().get(&("store-batch-ok".to_owned(), "ok".to_owned())).map(String::as_str),
+        Some("1")
+    );
+
+    // Verify all 4 methods are denied without STORE_READ.
+    let denied_js = r#"
+        export default {
+            start(ctx) {
+                const calls = [
+                    () => __sunrise_host.store.getRelationship("10"),
+                    () => __sunrise_host.store.getUsers('["10"]'),
+                    () => __sunrise_host.store.getGuilds('["100"]'),
+                    () => __sunrise_host.store.findDmChannel("10"),
+                ];
+                for (const fn of calls) {
+                    let denied = false;
+                    try {
+                        fn();
+                    } catch (e) {
+                        denied = String(e).toLowerCase().includes("permission");
+                    }
+                    if (!denied) throw new Error("expected permission denial");
+                }
+                ctx.storage.set("denied", "4");
+            }
+        };
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("store-batch-denied", false, PluginPermission::STORAGE_KV),
+            denied_js,
+            "store-batch-denied.js",
+        )
+        .expect("store-batch-denied should observe permission errors on all 4 methods");
+    assert_eq!(
+        bridge.kv.lock().get(&("store-batch-denied".to_owned(), "denied".to_owned())).map(String::as_str),
+        Some("4")
+    );
+}
+
 

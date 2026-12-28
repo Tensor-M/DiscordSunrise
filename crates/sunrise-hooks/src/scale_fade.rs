@@ -3,22 +3,23 @@ use sunrise_abi::{LocatorTable, RVA_MANA_SCALE_FADE};
 
 use crate::account_actions::code_at;
 use crate::chat_commands::{call_target, single};
-use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, find_direct_callers_batch};
+use crate::solver::{SectionIndex, find_direct_callers_batch};
 
 const NAME: &[u8] = b"mana_gpui::components::motion::effects::ScaleFade";
 const PROPS_SIZE: u64 = 0x90;
 const WRITTEN: [u64; 7] = [0x38, 0x78, 0x7C, 0x80, 0x8C, 0x8D, 0x8F];
 const MAX_BEFORE_CALL: usize = 40;
 
-pub(crate) fn add_locators(pe: &PeImage, xref_index: &TextXrefIndex, table: &mut LocatorTable) {
-    let [named] = functions_with_texts(pe, xref_index, [NAME]);
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[NAME];
+
+pub(crate) fn add_locators(pe: &PeImage, index: &SectionIndex<'_>, table: &mut LocatorTable) {
+    let [named] = index.rdata.functions_with_texts(pe, index.text, [NAME]);
     let new = single(named.into_iter().filter(|&rva| takes_props(&code_at(pe, rva))));
     let Some(new) = new else {
         return;
     };
-    let callers = find_direct_callers_batch(pe, xref_index, &[new]);
+    let callers = find_direct_callers_batch(pe, index.text, &[new]);
     let is_known = callers
         .values()
         .flatten()

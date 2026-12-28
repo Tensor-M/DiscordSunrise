@@ -1,17 +1,18 @@
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
 use sunrise_abi::{LocatorTable, RVA_ZOOMED_SIZE};
 
 use crate::chat_commands::single;
 use crate::pe::PeImage;
+use crate::solver::SectionIndex;
 
-/// `movzx eax, cl; cvtsi2ss xmm0, eax; mov eax, [rip+..]`
-const START: [u8; 9] = [0x0F, 0xB6, 0xC1, 0xF3, 0x0F, 0x2A, 0xC0, 0x8B, 0x05];
 const SIZE: usize = 0x23;
 
-pub(crate) fn add_locators(pe: &PeImage, table: &mut LocatorTable) {
-    let starts = memmem::find_iter(pe.text_bytes(), &START)
-        .map(|at| pe.text.virtual_address + at as u32)
+pub(crate) fn add_locators(pe: &PeImage, index: &SectionIndex<'_>, table: &mut LocatorTable) {
+    let starts = index
+        .text
+        .zoom_sites()
+        .iter()
+        .copied()
         .filter(|&rva| multiplies_by_a_thread_local(pe, rva));
     if let Some(rva) = single(starts) {
         table.rvas.insert(RVA_ZOOMED_SIZE.to_owned(), rva.into());
