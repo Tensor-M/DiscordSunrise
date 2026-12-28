@@ -424,42 +424,4 @@ mod tests {
         assert_eq!(known.lowest, -720.0);
         assert_eq!(known.shown, -42.5);
     }
-
-    #[test]
-    fn bench_measure_box_10k_idle_and_non_sunrise() {
-        const ITERATIONS: usize = 10_000;
-        const SCROLL_OFF: usize = 0x40;
-        const CONTENT_OFF: usize = 0x80;
-
-        let _state = StateGuard::new();
-        SCROLL_OFFSET.store(SCROLL_OFF, Ordering::Release);
-        CONTENT_SIZE.store(CONTENT_OFF, Ordering::Release);
-
-        let mut offset_cell = AlignedBuf([0u8; 64]);
-        let mut interactivity = AlignedBuf([0u8; crate::test_support::INTERACTIVITY_BUFFER_BYTES]);
-        let offset_ptr = offset_cell.0.as_mut_ptr() as usize;
-        interactivity.0[SCROLL_OFF..SCROLL_OFF + 8].copy_from_slice(&offset_ptr.to_le_bytes());
-        crate::test_support::write_static_element_id_in_interactivity(
-            &mut interactivity.0,
-            "chat-message-list",
-        );
-        let inter_ptr = interactivity.0.as_ptr();
-
-        let idle_start = Instant::now();
-        for _ in 0..ITERATIONS {
-            unsafe { measure_box(std::hint::black_box(inter_ptr), std::hint::black_box(600.0)) };
-        }
-        let idle_elapsed = idle_start.elapsed();
-
-        note_box("sunrise-settings-scroll", 16.0);
-        let non_sunrise_start = Instant::now();
-        for _ in 0..ITERATIONS {
-            unsafe { measure_box(std::hint::black_box(inter_ptr), std::hint::black_box(600.0)) };
-        }
-        let non_sunrise_elapsed = non_sunrise_start.elapsed();
-
-        eprintln!(
-            "measure_box {ITERATIONS} calls: idle={idle_elapsed:?}, non_sunrise={non_sunrise_elapsed:?}"
-        );
-    }
 }
