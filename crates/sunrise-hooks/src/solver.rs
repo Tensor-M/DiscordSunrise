@@ -1354,15 +1354,10 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     }
     if table.rva(RVA_TAFFY_NODE_STYLE).is_some()
         && table.rva(RVA_TAFFY_COMPUTE_CHILD_LAYOUT).is_some()
-        && table.rva(RVA_TAFFY_MARK_DIRTY).is_some()
     {
         caps |= SunriseCaps::TAFFY_LAYOUT;
     }
-    if table.rva(RVA_ELEM_ID_PUSH).is_some()
-        && table.rva(RVA_ELEM_ID_AS_SLICE).is_some()
-        && table.rva(RVA_ELEM_ID_GUARD_DROP).is_some()
-        && table.offset(OFF_WINDOW_ELEM_ID_STACK).is_some()
-    {
+    if table.rva(RVA_ELEM_ID_PUSH).is_some() && table.rva(RVA_ELEM_ID_GUARD_DROP).is_some() {
         caps |= SunriseCaps::ELEMENT_ID_STACK;
     }
     if table.style_map.validate_bounds()
@@ -3268,7 +3263,7 @@ fn solve_elem_id_family(
             }
         }
 
-        if as_slice.is_some() && push.is_some() && guard_drop.is_some() {
+        if push.is_some() && guard_drop.is_some() {
             return (as_slice, push, guard_drop, stack_off, hash_off);
         }
     }
@@ -6330,6 +6325,26 @@ mod tests {
         let degraded = compute_resolved_caps(&table);
         assert!(!degraded.contains(SunriseCaps::NATIVE_DIV_SPLICE));
         assert!(!degraded.contains(SunriseCaps::SETTINGS_PAGE));
+    }
+
+    #[test]
+    fn message_slots_need_only_what_their_hooks_use() {
+        let used = [
+            RVA_TAFFY_NODE_STYLE,
+            RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
+            RVA_ELEM_ID_PUSH,
+            RVA_ELEM_ID_GUARD_DROP,
+        ];
+        let table = |keys: &[&str]| LocatorTable {
+            rvas: keys.iter().map(|key| (key.to_string(), 0x1000)).collect(),
+            ..Default::default()
+        };
+        let slots = SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
+        assert!(compute_resolved_caps(&table(&used)).contains(slots));
+        for missing in used {
+            let rest: Vec<&str> = used.into_iter().filter(|key| *key != missing).collect();
+            assert!(!compute_resolved_caps(&table(&rest)).intersects(slots), "{missing}");
+        }
     }
 
     static TEST_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
