@@ -1,6 +1,4 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
     LocatorTable, OFF_HTTP_CLIENT, OFF_MENU_EXPRESSION, OFF_MENU_MESSAGE, RVA_CREATE_EMOJI, RVA_CREATE_STICKER,
@@ -11,9 +9,8 @@ use sunrise_abi::{
 
 use crate::account_actions::code_at;
 use crate::chat_commands::{call_target, decode, rdata_lea, single};
-use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, find_direct_callers_batch};
+use crate::solver::{SectionIndex, find_direct_callers_batch};
 
 const SAVE_AUDIO: &[u8] = b"save-voice-message-audio";
 const VIDEO_STATS: &[u8] = b"video-stats-for-nerds";
@@ -24,6 +21,18 @@ const STICKERS_ROUTE: &[u8] = b"\x08/guilds/\xC0\x09/stickers\0";
 const RUNTIME_MAX_DEPTH: &[u8] = b"reached max `enter` depth";
 const RUNTIME_WRONG_ORDER: &[u8] = b"`EnterGuard` values dropped out of order.";
 const CREATE_EMOJI_BODY: &[u8] = b"CreateEmoji";
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[
+    SAVE_AUDIO,
+    VIDEO_STATS,
+    PICKER_UNFAVORITE,
+    PICKER_COPY_LINK,
+    EMOJIS_ROUTE,
+    STICKERS_ROUTE,
+    CREATE_EMOJI_BODY,
+    RUNTIME_MAX_DEPTH,
+    RUNTIME_WRONG_ORDER,
+];
 
 const ITEM_SIZE: u64 = 0x220;
 const ITEM_PROPS_SIZE: u64 = 0x1F0;
@@ -37,13 +46,12 @@ const PICKER_IS_STICKER_OFF: u64 = 0x60;
 const PICKER_ID_OFF: u64 = 0x18;
 const PICKER_ITEM_SIZE: u64 = 0x4B0;
 const PICKER_ICON_OFF: u64 = 0x496;
-const CHOSEN_COPY_LINK: [u8; 8] = *b"copy-ima";
 const CHOSEN_COPY_ID: [u8; 8] = *b"devmode-";
 /// Where the functions behind the picker's menus keep the texts they copy.
 const CHOSEN_EMOJI_OFFS: [u64; 4] = [0x18, 0x30, 0x48, 0x60];
 const CHOSEN_STICKER_OFFS: [u64; 4] = [0, 0x18, 0x30, 0x48];
 
-const BOX_EMOJI_START: [u8; 13] = [
+pub(crate) const BOX_EMOJI_START: [u8; 13] = [
     0x4C, 0x89, 0x00, 0x48, 0x89, 0x48, 0x08, 0x48, 0x89, 0x50, 0x10, 0xC6, 0x80,
 ];
 const BOX_EMOJI_CALL: [u8; 5] = [0x00, 0x48, 0x89, 0xC1, 0xE8];
@@ -55,29 +63,29 @@ const STICKER_FORM_OFFS: [u64; 13] = [
 const NO_RUNTIME: u64 = 2;
 const MAX_BEFORE_THREAD_STATE: usize = 12;
 const MAX_BEFORE_CALL: usize = 200;
-const CHUNK: usize = 4 * 1024 * 1024;
 
 pub(crate) fn add_expression_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    let [audio, stats, unfavorite, copy_link, emojis, stickers, body, max_depth, wrong_order] = functions_with_texts(
-        pe,
-        xref_index,
-        [
-            SAVE_AUDIO,
-            VIDEO_STATS,
-            PICKER_UNFAVORITE,
-            PICKER_COPY_LINK,
-            EMOJIS_ROUTE,
-            STICKERS_ROUTE,
-            CREATE_EMOJI_BODY,
-            RUNTIME_MAX_DEPTH,
-            RUNTIME_WRONG_ORDER,
-        ],
-    );
-    if let Some(picker) = solve_picker(pe, unfavorite.intersection(&copy_link)) {
+    let [audio, stats, unfavorite, copy_link, emojis, stickers, body, max_depth, wrong_order] =
+        index.rdata.functions_with_texts(
+            pe,
+            index.text,
+            [
+                SAVE_AUDIO,
+                VIDEO_STATS,
+                PICKER_UNFAVORITE,
+                PICKER_COPY_LINK,
+                EMOJIS_ROUTE,
+                STICKERS_ROUTE,
+                CREATE_EMOJI_BODY,
+                RUNTIME_MAX_DEPTH,
+                RUNTIME_WRONG_ORDER,
+            ],
+        );
+    if let Some(picker) = solve_picker(pe, index, unfavorite.intersection(&copy_link)) {
         for (key, rva) in [
             (RVA_PICKER_MENU, picker.items),
             (RVA_PICKER_ITEM_NEW, picker.item_new),
@@ -103,12 +111,12 @@ pub(crate) fn add_expression_locators(
             table.struct_offsets.insert(OFF_MENU_MESSAGE.to_owned(), message_off);
         }
     }
-    if let Some(create) = solve_create(pe, xref_index, &emojis, &stickers, &body) {
+    if let Some(create) = solve_create(pe, index, &emojis, &stickers, &body) {
         table.rvas.insert(RVA_CREATE_EMOJI.to_owned(), create.emoji.into());
         table.rvas.insert(RVA_CREATE_STICKER.to_owned(), create.sticker.into());
         table.struct_offsets.insert(OFF_HTTP_CLIENT.to_owned(), create.http_off);
     }
-    if let Some((enter, leave)) = solve_runtime(pe, xref_index, &max_depth, &wrong_order) {
+    if let Some((enter, leave)) = solve_runtime(pe, index.text, &max_depth, &wrong_order) {
         table.rvas.insert(RVA_RUNTIME_ENTER.to_owned(), enter.into());
         table.rvas.insert(RVA_RUNTIME_LEAVE.to_owned(), leave.into());
     }
@@ -247,11 +255,18 @@ struct Picker {
     sticker_chosen: u32,
 }
 
-fn solve_picker<'a>(pe: &PeImage, menus: impl Iterator<Item = &'a u32>) -> Option<Picker> {
+fn solve_picker<'a>(
+    pe: &PeImage,
+    index: &SectionIndex<'_>,
+    menus: impl Iterator<Item = &'a u32>,
+) -> Option<Picker> {
     let (items, item_new) =
         single(menus.filter_map(|&menu| Some((menu, solve_picker_menu(&code_at(pe, menu), pe)?))))?;
-    let chosen: FxHashSet<u32> = find_in_text(pe, &CHOSEN_COPY_LINK)
-        .into_iter()
+    let chosen: FxHashSet<u32> = index
+        .text
+        .chosen_copy_link_sites()
+        .iter()
+        .copied()
         .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
         .collect();
     let chosen: Vec<(u32, Vec<u64>)> = chosen
@@ -320,24 +335,10 @@ fn missing_text_offs(code: &[Instruction]) -> Vec<u64> {
     offs
 }
 
-fn find_in_text(pe: &PeImage, bytes: &[u8]) -> Vec<u32> {
-    let text = pe.text_bytes();
-    (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + bytes.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], bytes)
-                .map(move |at| pe.text.virtual_address + (start + at) as u32)
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 /// What tokio's `Handle::enter` calls, and what drops the guard that it returns.
 fn solve_runtime(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    xref_index: &crate::solver::TextXrefIndex,
     max_depth: &FxHashSet<u32>,
     wrong_order: &FxHashSet<u32>,
 ) -> Option<(u32, u32)> {
@@ -372,19 +373,19 @@ struct Create {
 
 fn solve_create(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     emojis: &FxHashSet<u32>,
     stickers: &FxHashSet<u32>,
     body: &FxHashSet<u32>,
 ) -> Option<Create> {
-    let emoji = solve_create_emoji(pe, emojis, body)?;
+    let emoji = solve_create_emoji(pe, index, emojis, body)?;
     let sticker = single(
         stickers
             .iter()
             .copied()
             .filter(|&rva| takes_sticker_form(&code_at(pe, rva))),
     )?;
-    let callers = find_direct_callers_batch(pe, xref_index, &[emoji, sticker]);
+    let callers = find_direct_callers_batch(pe, index.text, &[emoji, sticker]);
     let http_off = single(callers.values().flatten().filter_map(|&caller| {
         let code = code_at(pe, caller);
         let is_create = |rva: u32| rva == emoji || rva == sticker;
@@ -399,27 +400,35 @@ fn solve_create(
 
 fn solve_create_emoji(
     pe: &PeImage,
+    index: &SectionIndex<'_>,
     emojis: &FxHashSet<u32>,
     body: &FxHashSet<u32>,
 ) -> Option<u32> {
-    let text = pe.text_bytes();
-    single(find_in_text(pe, &BOX_EMOJI_START).into_iter().filter_map(|site| {
-        let at = (site - pe.text.virtual_address) as usize;
-        let state_end = at + BOX_EMOJI_START.len() + 4;
-        let call_end = state_end + BOX_EMOJI_CALL.len();
-        if text.get(state_end..call_end)? != BOX_EMOJI_CALL {
-            return None;
-        }
-        let next = pe.text.virtual_address + call_end as u32 + 4;
-        let call = i32::from_le_bytes(text.get(call_end..call_end + 4)?.try_into().ok()?);
-        let run = code_at(pe, next.wrapping_add_signed(call))
+    let tail_len = BOX_EMOJI_START.len() + 4 + BOX_EMOJI_CALL.len() + 4;
+    single(
+        index
+            .text
+            .box_emoji_sites()
             .iter()
-            .filter_map(|instr| rdata_lea(pe, instr))
-            .find_map(|vtable| pe.va_to_rva(pe.read_u64_rva(vtable + 24)?))?;
-        (emojis.contains(&run) && sends_emoji(pe, run, body))
-            .then(|| pe.find_function(site).map(|f| f.begin_rva))
-            .flatten()
-    }))
+            .copied()
+            .filter_map(|site| {
+                let bytes = pe.slice_rva(site, tail_len)?;
+                let state_end = BOX_EMOJI_START.len() + 4;
+                let call_end = state_end + BOX_EMOJI_CALL.len();
+                if &bytes[state_end..call_end] != BOX_EMOJI_CALL {
+                    return None;
+                }
+                let next = site.wrapping_add(call_end as u32 + 4);
+                let call = i32::from_le_bytes(bytes[call_end..call_end + 4].try_into().ok()?);
+                let run = code_at(pe, next.wrapping_add_signed(call))
+                    .iter()
+                    .filter_map(|instr| rdata_lea(pe, instr))
+                    .find_map(|vtable| pe.va_to_rva(pe.read_u64_rva(vtable + 24)?))?;
+                (emojis.contains(&run) && sends_emoji(pe, run, body))
+                    .then(|| pe.find_function(site).map(|f| f.begin_rva))
+                    .flatten()
+            }),
+    )
 }
 
 fn sends_emoji(pe: &PeImage, run: u32, body: &FxHashSet<u32>) -> bool {
