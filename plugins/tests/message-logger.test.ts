@@ -61,7 +61,8 @@ describe("MessageLogger", () => {
   const texts = (id: string) =>
     host.decorate.show(`message-content-${id}`).flat().flatMap(({ widget_type }) =>
       typeof widget_type === "object" && "Text" in widget_type ? [widget_type.Text] : []);
-  const isRed = (id: string) => host.decorate.styles(`message-content-${id}`).some(({ bg }) => bg != null);
+  const isRed = (id: string) => host.decorate.styles(`msg-${id}`).some(({ bg }) => bg != null);
+  const menu = (id: string) => host.decorate.messageMenu(id).map(({ label }) => label);
 
   test("a deleted message stays, and Discord still deletes it", () => {
     load("1", "hello", { attachments: [{ id: "9", filename: "cat.png", url: "", size: 1 }] });
@@ -70,6 +71,7 @@ describe("MessageLogger", () => {
     expect([...host.loaded.kept]).toEqual(["1"]);
     expect(texts("1")).toEqual(["Deleted · cat.png"]);
     expect(isRed("1")).toBe(true);
+    expect(host.decorate.styles("message-content-1")).toEqual([]);
     expect(host.state.replays).toEqual([]);
     expect(host.state.storage.size).toBe(0);
   });
@@ -150,19 +152,62 @@ describe("MessageLogger", () => {
     expect(host.runCommand("ml-ignore", { what: "server" }, CHANNEL, null).ok).toBe(false);
   });
 
+  test("Clear History in the menu of a deleted message removes it", () => {
+    load("1");
+    load("2");
+    expect(menu("1")).toEqual([]);
+    remove("1");
+    expect(menu("1")).toEqual(["Clear History"]);
+    expect(host.decorate.messageMenu("1")[0].icon).toBe("icons/ChatX.svg");
+    expect(menu("2")).toEqual([]);
+    host.decorate.pressMessageMenu("1", "Clear History");
+    expect([menu("1"), texts("1"), isRed("1"), host.loaded.kept.size]).toEqual([[], [], false, 0]);
+  });
+
+  test("Clear History in the menu of an edited message removes what it said before", () => {
+    load("1", "one");
+    change("1", "two");
+    load("1", "two");
+    change("1", "three");
+    expect([menu("1"), texts("1")]).toEqual([["Clear History"], ["two", "one"]]);
+    host.decorate.pressMessageMenu("1", "Clear History");
+    expect([menu("1"), texts("1")]).toEqual([[], []]);
+    load("1", "three");
+    change("1", "four");
+    expect([menu("1"), texts("1")]).toEqual([["Clear History"], ["three"]]);
+  });
+
+  test("Clear History is only on messages that it still has something of", () => {
+    for (let id = 1; id <= 1001; id++) load(String(id));
+    host.emitGateway("MESSAGE_DELETE_BULK", { ids: Array.from({ length: 1001 }, (_, at) => String(at + 1)), ...inServer });
+    expect([menu("1"), menu("2"), menu("1001")]).toEqual([[], ["Clear History"], ["Clear History"]]);
+  });
+
+  test("works in versions of Sunrise that cannot add to the menu", () => {
+    messageLogger.stop();
+    host.decorate.state.canAddMessageMenuItem = false;
+    messageLogger.start();
+    load("1");
+    remove("1");
+    expect([isRed("1"), menu("1")]).toEqual([true, []]);
+  });
+
   test("/ml-clear and turning it off remove everything", () => {
     for (const id of ["1", "2"]) load(id);
     remove("1");
     change("2", "changed");
     expect([isRed("1"), texts("2")]).toEqual([true, ["hello"]]);
+    expect([menu("1"), menu("2")]).toEqual([["Clear History"], ["Clear History"]]);
     expect(host.runCommand("ml-clear").reply_text).toBe("Cleared 2 messages.");
     expect([isRed("1"), texts("2"), host.loaded.kept.size]).toEqual([false, [], 0]);
+    expect([menu("1"), menu("2")]).toEqual([[], []]);
 
     load("3");
     remove("3");
     messageLogger.stop();
     expect(host.loaded.kept.size).toBe(0);
     expect(host.decorate.prefixes).toEqual([]);
+    expect(host.decorate.messageMenuItems).toBe(0);
     expect(host.loaded.listening).toBe(0);
   });
 

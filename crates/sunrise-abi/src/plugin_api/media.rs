@@ -83,7 +83,7 @@ pub trait MediaControl: Send + Sync {
 
     fn unwatch_media(&self, _watch: u32) {}
 
-    fn media_heard(&self, _watch: u32) {}
+    fn media_heard(&self, _plugin_id: &str, _watch: u32) {}
 
     fn media_state(&self, _app: MediaApp) -> Option<MediaState> {
         None
