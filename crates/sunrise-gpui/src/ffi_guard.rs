@@ -4,6 +4,8 @@
 //! bounded raw slice construction, non-empty host allocations, and bounded
 //! UTF-16 clipboard decoding so detours do not repeat subtle FFI safety bugs.
 
+use std::sync::atomic::AtomicUsize;
+
 /// Minimum plausible user-mode pointer address on 64-bit Windows.
 /// Kept consistent with `crate::redraw::MIN_VALID_USER_PTR`.
 pub const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -40,6 +42,49 @@ pub fn is_valid_user_ptr<T>(ptr: *const T) -> bool {
     is_valid_user_addr(ptr as usize)
 }
 
+/// Validates `base` and `base + offset` within user-mode address bounds,
+/// returning `None` on overflow or if either address lies outside
+/// `[MIN_VALID_USER_PTR, MAX_VALID_USER_PTR]`.
+#[inline]
+pub fn checked_user_add(base: usize, offset: usize) -> Option<usize> {
+    if !is_valid_user_addr(base) {
+        return None;
+    }
+    let target = base.checked_add(offset)?;
+    is_valid_user_addr(target).then_some(target)
+}
+
+/// Validates that `addr` falls within user-mode address bounds, is properly
+/// aligned for `T`, and that `[addr, addr + size_of::<T>() - 1]` stays within
+/// user-mode bounds without overflow.
+#[inline]
+pub fn checked_aligned_user_ptr<T>(addr: usize) -> Option<*const T> {
+    let align = std::mem::align_of::<T>();
+    if !is_valid_user_addr(addr) || !addr.is_multiple_of(align) {
+        return None;
+    }
+    let size = std::mem::size_of::<T>();
+    if size > 0 {
+        let end = addr.checked_add(size - 1)?;
+        if !is_valid_user_addr(end) {
+            return None;
+        }
+    }
+    Some(addr as *const T)
+}
+
+/// Validates `addr` for user-mode bounds and `AtomicUsize` alignment before
+/// returning a shared reference to the `AtomicUsize` at `addr`.
+///
+/// # Safety
+/// When `addr` passes bounds and alignment validation, the caller must ensure
+/// the memory at `addr` is a valid, live `AtomicUsize` for lifetime `'a`.
+#[inline]
+pub unsafe fn checked_atomic_usize<'a>(addr: usize) -> Option<&'a AtomicUsize> {
+    let ptr = checked_aligned_user_ptr::<AtomicUsize>(addr)?;
+    Some(unsafe { &*ptr })
+}
+
 /// Validates `base`, `base + offset`, and the end of `T` within user-mode address
 /// bounds before performing an unaligned read.
 ///
@@ -47,19 +92,10 @@ pub fn is_valid_user_ptr<T>(ptr: *const T) -> bool {
 /// If `base` and `base + offset` pass user-space range validation, the caller must
 /// still ensure the host memory at `base + offset` is readable and valid for `T`.
 pub unsafe fn checked_read_at<T: Copy>(base: usize, offset: usize) -> Option<T> {
-    if !is_valid_user_addr(base) {
-        return None;
-    }
-    let target = base.checked_add(offset)?;
-    if !is_valid_user_addr(target) {
-        return None;
-    }
+    let target = checked_user_add(base, offset)?;
     let size = std::mem::size_of::<T>();
     if size > 0 {
-        let end = target.checked_add(size - 1)?;
-        if !is_valid_user_addr(end) {
-            return None;
-        }
+        checked_user_add(target, size - 1)?;
     }
     Some(unsafe { std::ptr::read_unaligned(target as *const T) })
 }
@@ -610,5 +646,57 @@ mod tests {
             unsafe { read_phoenix_shared_string((MAX_VALID_USER_PTR + 1) as *const u8) },
             None
         );
+    }
+
+    #[test]
+    fn checked_user_add_validates_bounds_and_overflow() {
+        assert_eq!(
+            checked_user_add(MIN_VALID_USER_PTR, 0),
+            Some(MIN_VALID_USER_PTR)
+        );
+        assert_eq!(
+            checked_user_add(MIN_VALID_USER_PTR, 64),
+            Some(MIN_VALID_USER_PTR + 64)
+        );
+        assert_eq!(
+            checked_user_add(MAX_VALID_USER_PTR - 8, 8),
+            Some(MAX_VALID_USER_PTR)
+        );
+
+        assert_eq!(checked_user_add(0, 8), None);
+        assert_eq!(checked_user_add(MIN_VALID_USER_PTR - 8, 8), None);
+        assert_eq!(checked_user_add(MAX_VALID_USER_PTR, 1), None);
+        assert_eq!(checked_user_add(MIN_VALID_USER_PTR, usize::MAX), None);
+    }
+
+    #[test]
+    fn checked_aligned_user_ptr_and_atomic_usize_enforce_bounds_and_alignment() {
+        use std::sync::atomic::Ordering;
+
+        let counter = AtomicUsize::new(7);
+        let addr = &raw const counter as usize;
+        assert_eq!(
+            checked_aligned_user_ptr::<AtomicUsize>(addr),
+            Some(&raw const counter)
+        );
+        let atomic = unsafe { checked_atomic_usize(addr) }.expect("aligned counter should succeed");
+        assert_eq!(atomic.load(Ordering::Acquire), 7);
+
+        // Exact last aligned AtomicUsize fits within MAX_VALID_USER_PTR, while a 16-byte type overflows.
+        let last_aligned = MAX_VALID_USER_PTR & !7;
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(last_aligned).is_some());
+        assert!(checked_aligned_user_ptr::<[u64; 2]>(last_aligned).is_none());
+
+        // Null, below minimum, above maximum, and misaligned addresses.
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(0).is_none());
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(MIN_VALID_USER_PTR - 8).is_none());
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(MAX_VALID_USER_PTR + 1).is_none());
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(last_aligned + 8).is_none());
+        assert!(checked_aligned_user_ptr::<AtomicUsize>(addr + 1).is_none());
+
+        assert!(unsafe { checked_atomic_usize(0) }.is_none());
+        assert!(unsafe { checked_atomic_usize(MIN_VALID_USER_PTR - 8) }.is_none());
+        assert!(unsafe { checked_atomic_usize(last_aligned + 8) }.is_none());
+        assert!(unsafe { checked_atomic_usize(addr + 1) }.is_none());
     }
 }

@@ -3852,7 +3852,7 @@ mod dispatch_tests {
     impl sunrise_abi::MediaControl for DummyBridge {
         fn watch_media(&self, _: sunrise_abi::MediaApp, _: &str, _: u32) -> Result<(), BridgeError> { Ok(()) }
         fn unwatch_media(&self, _: u32) {}
-        fn media_heard(&self, _: u32) {}
+        fn media_heard(&self, _: &str, _: u32) {}
         fn media_state(&self, _: sunrise_abi::MediaApp) -> Option<sunrise_abi::MediaState> { None }
         fn control_media(&self, _: sunrise_abi::MediaApp, _: sunrise_abi::MediaCommand) -> Result<(), BridgeError> { Ok(()) }
     }
