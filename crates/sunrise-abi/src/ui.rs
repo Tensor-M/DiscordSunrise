@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::bridge::BridgeError;
 
 pub type NodeId = u32;
 pub type HandlerId = u32;
@@ -646,6 +649,186 @@ pub struct TitleBarButtonSpec {
     pub outside_handler_id: Option<HandlerId>,
 }
 
+pub const MAX_TITLE_BAR_BUTTON_ID_LEN: usize = 64;
+pub const MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN: usize = 256;
+pub const MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN: usize = 8;
+pub const MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN: usize = 32;
+
+/// Validates a title bar button identifier.
+///
+/// Rejects empty, whitespace-only, control-character, or oversized (`> 64` bytes) IDs.
+pub fn validate_title_bar_button_id(button_id: &str) -> Result<(), BridgeError> {
+    if button_id.trim().is_empty() {
+        return Err(BridgeError::InvalidArgument(
+            "title bar button_id must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    if button_id.len() > MAX_TITLE_BAR_BUTTON_ID_LEN {
+        return Err(BridgeError::InvalidArgument(format!(
+            "title bar button_id exceeds maximum length of {MAX_TITLE_BAR_BUTTON_ID_LEN} bytes (got {} bytes)",
+            button_id.len()
+        )));
+    }
+    if button_id.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(format!(
+            "title bar button_id must not contain control characters: {button_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a `TitleBarButtonSpec` before registration.
+pub fn validate_title_bar_button_spec(spec: &TitleBarButtonSpec) -> Result<(), BridgeError> {
+    if spec.plugin_id.trim().is_empty() || spec.plugin_id.chars().any(char::is_control) {
+        return Err(BridgeError::InvalidArgument(format!(
+            "invalid plugin_id for title bar button: {:?}",
+            spec.plugin_id
+        )));
+    }
+    validate_title_bar_button_id(&spec.button_id)?;
+    if spec.tooltip.len() > MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN {
+        return Err(BridgeError::InvalidArgument(format!(
+            "title bar button tooltip exceeds maximum length of {MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN} bytes (got {} bytes)",
+            spec.tooltip.len()
+        )));
+    }
+    if spec.tooltip.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(BridgeError::InvalidArgument(
+            "title bar button tooltip must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Staged title bar button mutation used when validating quotas during plugin staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBarButtonQuotaOp<'a> {
+    Upsert(&'a str),
+    Remove(&'a str),
+}
+
+#[derive(Debug, Default)]
+struct PluginTitleBarButtonQuotaEntry {
+    active_ids: BTreeSet<String>,
+    seen_ids: BTreeSet<String>,
+}
+
+/// Tracks per-plugin active title bar button count and cumulative lifetime unique `button_id`s.
+///
+/// `active_ids` is cleared when a plugin unloads or clears its buttons, while `seen_ids` persists
+/// across hot reloads to mirror the pinned host `ClickTarget` lifetime.
+#[derive(Debug, Default)]
+pub struct PluginTitleBarButtonQuotaTracker {
+    plugins: BTreeMap<String, PluginTitleBarButtonQuotaEntry>,
+}
+
+impl PluginTitleBarButtonQuotaTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Checks whether `spec` is valid and within active and lifetime quotas without mutating state.
+    pub fn check_can_upsert(&self, spec: &TitleBarButtonSpec) -> Result<(), BridgeError> {
+        validate_title_bar_button_spec(spec)?;
+        let Some(entry) = self.plugins.get(&spec.plugin_id) else {
+            return Ok(());
+        };
+        if !entry.active_ids.contains(&spec.button_id)
+            && entry.active_ids.len() >= MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {} exceeded max active title bar button count of {MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN}",
+                spec.plugin_id
+            )));
+        }
+        if !entry.seen_ids.contains(&spec.button_id)
+            && entry.seen_ids.len() >= MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {} exceeded lifetime title bar button id quota of {MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN}",
+                spec.plugin_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks whether staging `spec` on top of `staged_ops` stays within active and lifetime quotas.
+    ///
+    /// Active counts are computed from `staged_ops` alone because staging runs before the previous
+    /// plugin instance retires and clears its active buttons; lifetime counts include all previously
+    /// committed `seen_ids` for `plugin_id`.
+    pub fn check_staged_upsert<'a>(
+        &self,
+        plugin_id: &str,
+        staged_ops: impl IntoIterator<Item = TitleBarButtonQuotaOp<'a>>,
+        spec: &TitleBarButtonSpec,
+    ) -> Result<(), BridgeError> {
+        validate_title_bar_button_spec(spec)?;
+        let committed = self.plugins.get(plugin_id);
+        let mut active: BTreeSet<&str> = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = committed
+            .map(|entry| entry.seen_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        for op in staged_ops {
+            match op {
+                TitleBarButtonQuotaOp::Upsert(id) => {
+                    active.insert(id);
+                    seen.insert(id);
+                }
+                TitleBarButtonQuotaOp::Remove(id) => {
+                    active.remove(id);
+                }
+            }
+        }
+
+        if !active.contains(spec.button_id.as_str())
+            && active.len() >= MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {plugin_id} exceeded max active title bar button count of {MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN}"
+            )));
+        }
+        if !seen.contains(spec.button_id.as_str())
+            && seen.len() >= MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN
+        {
+            return Err(BridgeError::QuotaExceeded(format!(
+                "plugin {plugin_id} exceeded lifetime title bar button id quota of {MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records a successfully upserted title bar button for `plugin_id`.
+    pub fn record_upserted(&mut self, plugin_id: &str, button_id: String) {
+        let entry = self.plugins.entry(plugin_id.to_owned()).or_default();
+        entry.active_ids.insert(button_id.clone());
+        entry.seen_ids.insert(button_id);
+    }
+
+    /// Records removal of a title bar button, freeing its active slot while retaining lifetime accounting.
+    pub fn record_removed(&mut self, plugin_id: &str, button_id: &str) {
+        if let Some(entry) = self.plugins.get_mut(plugin_id) {
+            entry.active_ids.remove(button_id);
+        }
+    }
+
+    /// Clears active buttons on plugin unload or `clearAll` while retaining lifetime accounting.
+    pub fn clear_active(&mut self, plugin_id: &str) {
+        if let Some(entry) = self.plugins.get_mut(plugin_id) {
+            entry.active_ids.clear();
+        }
+    }
+
+    pub fn active_count(&self, plugin_id: &str) -> usize {
+        self.plugins.get(plugin_id).map_or(0, |e| e.active_ids.len())
+    }
+
+    pub fn lifetime_count(&self, plugin_id: &str) -> usize {
+        self.plugins.get(plugin_id).map_or(0, |e| e.seen_ids.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMenuItemSpec {
     pub item_id: String,
@@ -805,5 +988,122 @@ mod tests {
         let mut t = base;
         t.children[0].bg_expr = Some(sf);
         assert!(t.uses_store_fields());
+    }
+
+    fn make_title_bar_button(plugin_id: &str, button_id: &str) -> TitleBarButtonSpec {
+        TitleBarButtonSpec {
+            button_id: button_id.to_owned(),
+            plugin_id: plugin_id.to_owned(),
+            tooltip: "Tooltip".to_owned(),
+            icon_id: 1,
+            active_icon_id: None,
+            svg_asset_path: None,
+            active_svg_asset_path: None,
+            active: false,
+            danger: false,
+            handler_id: 1,
+            outside_handler_id: None,
+        }
+    }
+
+    #[test]
+    fn validates_title_bar_button_id_and_tooltip() {
+        assert!(validate_title_bar_button_id("btn-1").is_ok());
+        assert!(validate_title_bar_button_id(&"a".repeat(MAX_TITLE_BAR_BUTTON_ID_LEN)).is_ok());
+
+        for bad_id in [
+            "",
+            "   ",
+            "\t\n",
+            "bad\0id",
+            "bad\nid",
+            "bad\x1bid",
+            &"a".repeat(MAX_TITLE_BAR_BUTTON_ID_LEN + 1),
+        ] {
+            let err = validate_title_bar_button_id(bad_id).unwrap_err();
+            assert!(
+                matches!(err, BridgeError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad_id:?}, got {err:?}"
+            );
+        }
+
+        let mut ok_spec = make_title_bar_button("plug", "ok");
+        ok_spec.tooltip = "x".repeat(MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN);
+        assert!(validate_title_bar_button_spec(&ok_spec).is_ok());
+
+        let mut long_tooltip = make_title_bar_button("plug", "ok");
+        long_tooltip.tooltip = "x".repeat(MAX_TITLE_BAR_BUTTON_TOOLTIP_LEN + 1);
+        assert!(matches!(
+            validate_title_bar_button_spec(&long_tooltip),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+
+        let mut nul_tooltip = make_title_bar_button("plug", "ok");
+        nul_tooltip.tooltip = "hello\0world".to_owned();
+        assert!(matches!(
+            validate_title_bar_button_spec(&nul_tooltip),
+            Err(BridgeError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn title_bar_quota_enforces_active_and_lifetime_limits_with_reload_reuse() {
+        let mut tracker = PluginTitleBarButtonQuotaTracker::new();
+
+        // Fill active quota (8 buttons).
+        for i in 0..MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN {
+            let spec = make_title_bar_button("p", &format!("btn-{i}"));
+            tracker.check_can_upsert(&spec).unwrap();
+            tracker.record_upserted("p", spec.button_id);
+        }
+        assert_eq!(tracker.active_count("p"), MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN);
+        assert_eq!(tracker.lifetime_count("p"), MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN);
+
+        // Updating an existing active button must succeed without consuming a new slot.
+        let update_existing = make_title_bar_button("p", "btn-0");
+        tracker.check_can_upsert(&update_existing).unwrap();
+        tracker.record_upserted("p", update_existing.button_id);
+        assert_eq!(tracker.active_count("p"), MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN);
+        assert_eq!(tracker.lifetime_count("p"), MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN);
+
+        // Adding a 9th distinct active button must fail with QuotaExceeded.
+        let overflow_active = make_title_bar_button("p", "btn-overflow");
+        assert!(matches!(
+            tracker.check_can_upsert(&overflow_active),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Remove and add distinct IDs up to lifetime cap (32).
+        for i in MAX_ACTIVE_TITLE_BAR_BUTTONS_PER_PLUGIN..MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN {
+            tracker.record_removed("p", "btn-0");
+            let spec = make_title_bar_button("p", &format!("btn-{i}"));
+            tracker.check_can_upsert(&spec).unwrap();
+            tracker.record_upserted("p", spec.button_id.clone());
+            tracker.record_removed("p", &spec.button_id);
+        }
+        assert_eq!(tracker.lifetime_count("p"), MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN);
+
+        // Clearing active buttons (simulating unload/reload) preserves lifetime count.
+        tracker.clear_active("p");
+        assert_eq!(tracker.active_count("p"), 0);
+        assert_eq!(tracker.lifetime_count("p"), MAX_LIFETIME_TITLE_BAR_BUTTON_IDS_PER_PLUGIN);
+
+        // Re-registering a previously seen ID after reload must succeed.
+        let reused = make_title_bar_button("p", "btn-0");
+        tracker.check_can_upsert(&reused).unwrap();
+
+        // Registering a brand-new 33rd ID must fail with QuotaExceeded.
+        let brand_new = make_title_bar_button("p", "btn-brand-new");
+        assert!(matches!(
+            tracker.check_can_upsert(&brand_new),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
+
+        // Staged check also rejects brand-new IDs past lifetime cap while allowing reused IDs.
+        assert!(tracker.check_staged_upsert("p", [], &reused).is_ok());
+        assert!(matches!(
+            tracker.check_staged_upsert("p", [], &brand_new),
+            Err(BridgeError::QuotaExceeded(_))
+        ));
     }
 }
