@@ -264,7 +264,7 @@
     {
       "id": "translate",
       "name": "Translate",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Sunrise Team",
       "authors": [
         {
@@ -287,10 +287,10 @@
       "subscribed_events": [
         "MESSAGE_UPDATE"
       ],
-      "sha256": "f61df006d4bc2eae8e9484a8a39c3b1c5f4f8be8482df333d107dcfacf4101b1",
+      "sha256": "20e8b08fa79bf131bbc64af69e1d54d66fb689b292f7c729bccebc03533eac43",
       "source_path": "plugins/builtin/translate.ts",
       "discord_server": null,
-      "bundle_path_or_url": "packages/translate/f61df006d4bc2eae.js",
+      "bundle_path_or_url": "packages/translate/20e8b08fa79bf131.js",
       "assets": [],
       "min_sunrise_version": "0.3.0",
       "released_at": "2026-12-23T21:27:38Z"
