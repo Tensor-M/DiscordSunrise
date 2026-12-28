@@ -184,6 +184,25 @@ pub trait ShadowStoreReader: Send + Sync {
     fn get_voice_state(&self, user_id: Snowflake) -> Option<VoiceStateRecord>;
     fn get_presence(&self, user_id: Snowflake) -> Option<PresenceRecord>;
     fn get_relationships(&self) -> Vec<RelationshipRecord>;
+
+    fn get_relationship(&self, user_id: Snowflake) -> Option<RelationshipRecord> {
+        self.get_relationships()
+            .into_iter()
+            .find(|r| r.user_id == user_id)
+    }
+
+    fn get_users(&self, ids: &[Snowflake]) -> Vec<UserRecord> {
+        ids.iter().filter_map(|&id| self.get_user(id)).collect()
+    }
+
+    fn get_guilds(&self, ids: &[Snowflake]) -> Vec<GuildRecord> {
+        ids.iter().filter_map(|&id| self.get_guild(id)).collect()
+    }
+
+    fn find_dm_channel(&self, _user_id: Snowflake) -> Option<ChannelRecord> {
+        None
+    }
+
     fn is_message_deleted(&self, message_id: Snowflake) -> bool;
     fn get_message_edits(&self, message_id: Snowflake) -> Vec<MessageEdit>;
     fn current_user_id(&self) -> Option<Snowflake>;
