@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -298,17 +298,52 @@ fn api_address(url: &str) -> Option<String> {
     is_plain.then(|| format!("https://{API_HOST}/repos/{owner}/{repo}/contents/{path}?ref={branch}"))
 }
 
-pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+static SHARED_DOWNLOAD_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static DEFAULT_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+pub fn download_runtime_handle() -> Result<tokio::runtime::Handle, DataError> {
+    if let Some(rt) = SHARED_DOWNLOAD_RUNTIME.get() {
+        return Ok(rt.handle().clone());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("sunrise-download")
         .enable_all()
         .build()?;
-    runtime.block_on(MarketplaceClient::http_get_bytes(
+    let _ = SHARED_DOWNLOAD_RUNTIME.set(rt);
+    Ok(SHARED_DOWNLOAD_RUNTIME
+        .get()
+        .expect("shared download runtime initialized")
+        .handle()
+        .clone())
+}
+
+pub async fn download_async(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, DataError> {
+    MarketplaceClient::http_get_bytes(
         url.to_owned(),
         default_tls_config()?,
         max_bytes,
         timeout,
         true,
-    ))
+    )
+    .await
+}
+
+pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, DataError> {
+    let url = url.to_owned();
+    let handle = download_runtime_handle()?;
+    let fut = async move { download_async(&url, max_bytes, timeout).await };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || handle.block_on(fut))
+            .join()
+            .map_err(|_| DataError::Proxy("download worker panicked".to_owned()))?
+    } else {
+        handle.block_on(fut)
+    }
 }
 
 pub struct MarketplaceClient {
@@ -327,6 +362,9 @@ pub struct MarketplaceClient {
 }
 
 pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataError> {
+    if let Some(cfg) = DEFAULT_TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]
@@ -337,7 +375,9 @@ pub(crate) fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, DataErro
     .map_err(|err| DataError::Tls(err.to_string()))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    let cfg = Arc::new(cfg);
+    let _ = DEFAULT_TLS_CONFIG.set(Arc::clone(&cfg));
+    Ok(cfg)
 }
 
 fn now_unix_secs() -> u64 {

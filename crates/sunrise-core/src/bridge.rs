@@ -182,6 +182,7 @@ pub struct SunriseBridgeConfig {
     pub host_ops: Option<Arc<dyn PhoenixHostOps>>,
     pub rest_transport: Option<Arc<dyn RestTransport>>,
     pub rpc: Option<Arc<IpcRpcClient>>,
+    pub http_runtime: Option<tokio::runtime::Handle>,
     pub live_gateway_replay: bool,
     pub telemetry_blocker_enabled: bool,
 }
@@ -197,6 +198,7 @@ impl SunriseBridgeConfig {
             host_ops: None,
             rest_transport: None,
             rpc: None,
+            http_runtime: None,
             live_gateway_replay: false,
             telemetry_blocker_enabled: true,
         }
@@ -266,7 +268,7 @@ impl SunriseHostBridge {
             loaded: loaded::LoadedMessageQueue::default(),
             told_deletes: removed::ToldDeletes::default(),
             presence_watchers: presences::PresenceWatchers::default(),
-            expressions: expressions::ExpressionFiles::default(),
+            expressions: expressions::ExpressionFiles::new(config.http_runtime),
             meta_json: DashMap::new(),
             fast_meta,
             runtime_meta: RwLock::new(None),
@@ -1036,6 +1038,7 @@ impl SlotCommitSink for SunriseHostBridge {
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
+        self.expressions.remove_plugin(plugin_id);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();

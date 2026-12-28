@@ -32,7 +32,8 @@ pub use marketplace::{
     MARKETPLACE_SCHEMA_VERSION, MarketplaceAsset, MarketplaceAuthor, MarketplaceCategory,
     MarketplaceClient, MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage,
     MarketplaceSource,
-    compute_sha256_hex, download, filter_entries, parse_sha256_hex, sanitize_discord_invite,
+    compute_sha256_hex, download, download_async, download_runtime_handle, filter_entries,
+    parse_sha256_hex, sanitize_discord_invite,
     validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
 };
 pub use proto::{
