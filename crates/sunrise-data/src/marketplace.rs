@@ -128,6 +128,8 @@ pub struct MarketplaceEntry {
     /// Where the plugin's code is in the repository.
     #[serde(default)]
     pub source_path: String,
+    #[serde(default)]
+    pub released_at: String,
 }
 
 impl MarketplaceEntry {

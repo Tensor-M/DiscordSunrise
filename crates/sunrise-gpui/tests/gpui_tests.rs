@@ -4317,6 +4317,7 @@ fn sample_marketplace_snapshot() -> sunrise_gpui::native_settings::NativeSetting
                 sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_owned(),
                 source_path: "plugins/community/owned-plugin".to_owned(),
+                released_at: String::new(),
                 installed: false,
             },
             NativeMarketplaceEntry {
@@ -4332,6 +4333,7 @@ fn sample_marketplace_snapshot() -> sunrise_gpui::native_settings::NativeSetting
                 permissions: vec!["store.read".to_owned()],
                 sha256: "deadbeef".to_owned(),
                 source_path: "../elsewhere".to_owned(),
+                released_at: String::new(),
                 installed: true,
             },
         ],
@@ -4654,6 +4656,7 @@ fn sample_responsive_settings_snapshot(
             permissions: vec!["ui.chatbar".to_owned()],
             sha256: "abcdef0123456789".to_owned(),
             source_path: String::new(),
+            released_at: String::new(),
             installed: pkg_installed,
         }],
         ..Default::default()
@@ -5800,6 +5803,7 @@ fn native_settings_page_controls_take_the_pointer() {
     reachable("marketplace", &[
         "sunrise-error-dismiss",
         "sunrise-market-submit",
+        "sunrise-sort-dropdown-trigger",
         "sunrise-market-open-demo",
         "sunrise-market-more-demo",
         "sunrise-market-gear-demo",
@@ -6817,6 +6821,72 @@ fn the_list_of_a_select_stays_in_the_window() {
     for id in ["user-settings-content", "sunrise-native-page-host"] {
         record_measured_anchor(id, ClipRectF::new(0.0, 0.0, 720.0, 720.0));
     }
+}
+
+#[test]
+fn marketplace_sorts_by_release() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use sunrise_gpui::native_settings::{
+        NativeMarketplaceEntry, NativeSettingsPageSnapshot, SunriseSettingsTab,
+        build_settings_page, dispatch_native_settings_hit, open_select_id,
+        reset_settings_ui_state_for_tests, set_active_settings_tab,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::ui_kit::{RetainedNode, UiContent};
+
+    fn walk(node: &RetainedNode, ids: &mut Vec<String>, texts: &mut Vec<String>) {
+        ids.extend(node.id.strip_prefix("sunrise-market-open-").map(str::to_owned));
+        if let UiContent::Text(text) = &node.content {
+            texts.push(text.clone());
+        }
+        for child in &node.children {
+            walk(child, ids, texts);
+        }
+    }
+    let shown = || {
+        let (mut ids, mut texts) = (Vec::new(), Vec::new());
+        walk(&build_settings_page(), &mut ids, &mut texts);
+        (ids, texts)
+    };
+    let press = |id: &str| assert!(dispatch_native_settings_hit(id), "{id} does nothing");
+    let entry = |id: &str, released_at: &str| NativeMarketplaceEntry {
+        id: id.into(),
+        name: id.into(),
+        released_at: released_at.into(),
+        ..Default::default()
+    };
+
+    reset_settings_ui_state_for_tests();
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        marketplace: vec![
+            entry("a", "2026-12-23T21:27:38Z"),
+            entry("b", "2026-12-23T02:28:16Z"),
+            entry("c", "2027-01-04T10:00:00Z"),
+            entry("d", "2026-12-23T21:27:38Z"),
+            entry("gone", ""),
+        ],
+        ..Default::default()
+    });
+    set_active_settings_tab(SunriseSettingsTab::Marketplace);
+    let (ids, texts) = shown();
+    assert_eq!(ids, ["a", "b", "c", "d", "gone"]);
+    assert!(!texts.iter().any(|text| text == "Jan 4, 2027"));
+
+    press("sunrise-filter-dropdown-trigger");
+    press("sunrise-sort-dropdown-trigger");
+    assert_eq!(open_select_id().as_deref(), Some("sort"));
+    press("sunrise-dropdown-item-sort-newest");
+    assert_eq!(open_select_id(), None);
+    let (ids, texts) = shown();
+    assert_eq!(ids, ["c", "a", "d", "b", "gone"]);
+    assert!(texts.iter().any(|text| text == "Jan 4, 2027"));
+
+    press("sunrise-tab-plugins");
+    press("sunrise-tab-marketplace");
+    assert_eq!(shown().0, ["c", "a", "d", "b", "gone"]);
+    press("sunrise-dropdown-item-sort-name");
+    assert_eq!(shown().0, ["a", "b", "c", "d", "gone"]);
+    reset_settings_ui_state_for_tests();
 }
 
 #[test]

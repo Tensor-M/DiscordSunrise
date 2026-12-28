@@ -27,6 +27,7 @@ interface MarketplaceEntry {
   bundle_path_or_url: string;
   assets: { path: string; sha256: string; source: string }[];
   min_sunrise_version: string;
+  released_at?: string;
 }
 
 const DEFAULT_INSTALLED_IDS = new Set(["silent-typing"]);
@@ -202,6 +203,7 @@ for (const { plugin, entry, sourcePath, meta } of sources) {
     bundle_path_or_url: packagePath,
     assets: [],
     min_sunrise_version: meta.min_sunrise_version ?? DEFAULT_MIN_SUNRISE_VERSION,
+    released_at: meta.released_at,
   });
 }
 

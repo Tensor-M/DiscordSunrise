@@ -49,6 +49,7 @@ fn make_entry(
         assets,
         min_sunrise_version: "0.1.0".to_owned(),
         source_path: format!("plugins/community/{id}"),
+        released_at: String::new(),
     }
 }
 

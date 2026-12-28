@@ -178,6 +178,35 @@ impl PluginCategoryFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginSort {
+    #[default]
+    Name,
+    Newest,
+}
+
+impl PluginSort {
+    pub const ALL: [Self; 2] = [Self::Name, Self::Newest];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Newest => "newest",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == name)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "A to Z",
+            Self::Newest => "Newest First",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSettingsAction {
     TogglePlugin { plugin_id: String, next_enabled: bool },
@@ -255,6 +284,7 @@ pub struct NativeMarketplaceEntry {
     pub sha256: String,
     /// Where its code is in Sunrise's repository.
     pub source_path: String,
+    pub released_at: String,
     pub installed: bool,
 }
 
@@ -343,6 +373,8 @@ struct SettingsUiState {
     filter_mode: PluginFilterMode,
     filter_dropdown_open: bool,
     category_filter: PluginCategoryFilter,
+    sort: PluginSort,
+    sort_dropdown_open: bool,
     active_plugin_modal_id: Option<String>,
     /// `{plugin}__{setting}` of the select list that is open in the plugin's settings.
     modal_open_select_key: Option<String>,
@@ -360,9 +392,11 @@ impl SettingsUiState {
 
     fn close_menus(&mut self) -> bool {
         let had_menu = self.filter_dropdown_open
+            || self.sort_dropdown_open
             || self.open_overflow_menu_id.is_some()
             || self.modal_open_select_key.is_some();
         self.filter_dropdown_open = false;
+        self.sort_dropdown_open = false;
         self.open_overflow_menu_id = None;
         self.modal_open_select_key = None;
         had_menu
@@ -682,6 +716,7 @@ pub fn open_select_id() -> Option<String> {
     st.modal_open_select_key
         .clone()
         .or_else(|| st.filter_dropdown_open.then(|| "filter-mode".to_owned()))
+        .or_else(|| st.sort_dropdown_open.then(|| "sort".to_owned()))
 }
 
 pub(crate) fn is_dialog_open() -> bool {
@@ -1057,6 +1092,17 @@ fn dispatch_view_control(element_id: &str) -> bool {
         invalidate_phoenix_window();
         return true;
     }
+    if let Some(sort) = element_id
+        .strip_prefix("sunrise-dropdown-item-sort-")
+        .and_then(PluginSort::from_name)
+    {
+        update_state(|st| {
+            st.sort = sort;
+            st.close_menus();
+        });
+        invalidate_phoenix_window();
+        return true;
+    }
     match element_id {
         "sunrise-search-input" | "sunrise-search-clear" => {
             set_focused_input_key(None);
@@ -1071,6 +1117,16 @@ fn dispatch_view_control(element_id: &str) -> bool {
         }
         "sunrise-filter-dropdown-trigger" | "sunrise-filter-mode" => {
             set_filter_dropdown_open(!is_filter_dropdown_open());
+        }
+        "sunrise-sort-dropdown-trigger" => {
+            set_focused_input_key(None);
+            update_state(|st| {
+                let was_open = st.sort_dropdown_open;
+                st.close_menus();
+                st.clear_text_focus();
+                st.sort_dropdown_open = !was_open;
+            });
+            redraw_page();
         }
         "sunrise-dropdown-scrim" => {
             update_state(SettingsUiState::close_menus);
