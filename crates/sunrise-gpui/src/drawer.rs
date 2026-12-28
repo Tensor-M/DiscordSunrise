@@ -61,7 +61,6 @@ pub enum DrawerCommand {
     ApplyQuickCss {
         css: String,
     },
-    OpenWebViewStudio,
     StartElementPicker,
     UnquarantineHook {
         hook_id: String,
@@ -400,11 +399,6 @@ impl SafeModeDrawer {
                 });
             }
             ui.checkbox(&mut self.quick_css_auto_apply, "Live reload");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open WebView2 Studio").clicked() {
-                    commands.push(DrawerCommand::OpenWebViewStudio);
-                }
-            });
         });
 
         if let Some(err) = &self.quick_css_error {

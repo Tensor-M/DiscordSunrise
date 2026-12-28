@@ -45,9 +45,6 @@ use sunrise_gpui::splicer::{
 };
 use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
 use sunrise_gpui::underlay::UnderlayWallpaper;
-use sunrise_gpui::webview_studio::{
-    StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir,
-};
 use sunrise_gpui::wndproc::{HotkeyAction, InputRouter, OverlayHitRect, WindowInputDecision};
 use sunrise_gpui::{GpuiSubsystem, rect_from_xywh};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -817,7 +814,7 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
 }
 
 #[test]
-fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio() {
+fn underlay_png_decoding_animation_clock_fonts_picker_and_wndproc() {
     // Other tests turn motion off for the whole process.
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
@@ -1013,18 +1010,6 @@ fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio
     let hk = router.route_key_down(b'I' as u32, true, true, false);
     assert!(matches!(hk, WindowInputDecision::ConsumeByOverlay { .. }));
     assert_eq!(router.drain_hotkeys(), vec![HotkeyAction::TogglePicker]);
-
-    let studio = WebViewStudioHost::new(resolve_studio_user_data_dir());
-    assert!(!studio.is_open());
-    assert_eq!(studio.browser_pid(), None);
-    let parsed_msg: StudioInboundMessage =
-        serde_json::from_str(r##"{"op_type":"apply_css","css":"#x { width: 10px; }"}"##).unwrap();
-    assert_eq!(
-        parsed_msg,
-        StudioInboundMessage::ApplyCss {
-            css: "#x { width: 10px; }".to_owned()
-        }
-    );
 
     let tpl_false = TemplateDef {
         plugin_id: "p".to_owned(),
@@ -1622,7 +1607,6 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     assert!(copy_evs.iter().any(|e| matches!(e, egui::Event::Copy)));
 
     let outside_click = router.lock().route_pointer_button(
-        0x0201,
         100.0,
         100.0,
         egui::PointerButton::Primary,

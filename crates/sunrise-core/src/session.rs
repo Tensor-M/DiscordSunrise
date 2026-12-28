@@ -2989,7 +2989,7 @@ impl SunriseCoreSession {
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);
             }
-            DrawerCommand::OpenWebViewStudio | DrawerCommand::UnquarantineHook { .. } => {}
+            DrawerCommand::UnquarantineHook { .. } => {}
         }
         self.sync_input_router_flags();
         self.sync_native_settings_snapshot();

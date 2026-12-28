@@ -26,7 +26,6 @@ bitflags! {
         const SETTINGS_PAGE      = 1 << 24;
         const MESSAGE_SLOTS      = 1 << 25;
         const SHELL_SLOTS        = 1 << 26;
-        const WEB_STUDIO         = 1 << 27;
 
         const GPUI_TEXT_STYLE     = 1 << 28;
         const MANA_PALETTE_TOKENS = 1 << 29;
@@ -81,7 +80,6 @@ impl SunriseCaps {
             | Self::SETTINGS_PAGE
             | Self::MESSAGE_SLOTS
             | Self::SHELL_SLOTS
-            | Self::WEB_STUDIO
     }
 
     pub fn tier_components() -> Self {

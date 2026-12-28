@@ -115,7 +115,6 @@ pub struct PointerEventData {
 pub enum WindowInputDecision {
     PassToPhoenix,
     ConsumeByOverlay { synthesize_phoenix_leave: bool },
-    ConsumeByStudio { synthesize_phoenix_leave: bool },
 }
 
 #[derive(Debug, Default)]
@@ -123,15 +122,12 @@ pub struct InputRouter {
     pub drawer_open: bool,
     pub drawer_rect: Option<ClipRectF>,
     pub picker_active: bool,
-    pub studio_open: bool,
-    pub studio_rect: Option<ClipRectF>,
     pub egui_wants_keyboard: bool,
     pub hit_rects: Vec<OverlayHitRect>,
     pub pointer_in_overlay: bool,
     pub pointer_pos: Pos2,
     pub egui_events: VecDeque<Event>,
     pub pending_hotkeys: VecDeque<HotkeyAction>,
-    pub pending_studio_mouse: VecDeque<(u32, f32, f32, i16)>,
     pub pixels_per_point: f32,
 }
 
@@ -141,15 +137,12 @@ impl InputRouter {
             drawer_open: false,
             drawer_rect: None,
             picker_active: false,
-            studio_open: false,
-            studio_rect: None,
             egui_wants_keyboard: false,
             hit_rects: Vec::new(),
             pointer_in_overlay: false,
             pointer_pos: Pos2::ZERO,
             egui_events: VecDeque::new(),
             pending_hotkeys: VecDeque::new(),
-            pending_studio_mouse: VecDeque::new(),
             pixels_per_point: 1.0,
         }
     }
@@ -170,10 +163,6 @@ impl InputRouter {
         self.pending_hotkeys.drain(..).collect()
     }
 
-    pub fn drain_studio_mouse(&mut self) -> Vec<(u32, f32, f32, i16)> {
-        self.pending_studio_mouse.drain(..).collect()
-    }
-
     pub fn hit_test_overlay(&self, x: f32, y: f32) -> bool {
         if self.picker_active {
             return true;
@@ -188,15 +177,6 @@ impl InputRouter {
         self.hit_rects
             .iter()
             .any(|hr| !hr.occluded && point_in_rect(x, y, hr.rect))
-    }
-
-    pub fn hit_test_studio(&self, x: f32, y: f32) -> bool {
-        if !self.studio_open {
-            return false;
-        }
-        self.studio_rect
-            .map(|r| point_in_rect(x, y, r))
-            .unwrap_or(false)
     }
 
     pub fn route_key_down(
@@ -231,10 +211,9 @@ impl InputRouter {
                 };
             }
         }
-        if vk == VK_ESCAPE.0 as u32 && (self.picker_active || self.drawer_open || self.studio_open) {
+        if vk == VK_ESCAPE.0 as u32 && (self.picker_active || self.drawer_open) {
             self.picker_active = false;
             self.drawer_open = false;
-            self.studio_open = false;
             self.egui_wants_keyboard = false;
             self.pending_hotkeys.push_back(HotkeyAction::EscapeClose);
             return WindowInputDecision::ConsumeByOverlay {
@@ -285,11 +264,6 @@ impl InputRouter {
                 synthesize_phoenix_leave: false,
             };
         }
-        if self.studio_open {
-            return WindowInputDecision::ConsumeByStudio {
-                synthesize_phoenix_leave: false,
-            };
-        }
         WindowInputDecision::PassToPhoenix
     }
 
@@ -320,21 +294,11 @@ impl InputRouter {
                 synthesize_phoenix_leave: false,
             };
         }
-        if self.studio_open {
-            return WindowInputDecision::ConsumeByStudio {
-                synthesize_phoenix_leave: false,
-            };
-        }
         WindowInputDecision::PassToPhoenix
     }
 
     pub fn route_char(&mut self, codepoint: u32) -> WindowInputDecision {
         if !(self.drawer_open && self.egui_wants_keyboard) {
-            if self.studio_open {
-                return WindowInputDecision::ConsumeByStudio {
-                    synthesize_phoenix_leave: false,
-                };
-            }
             return WindowInputDecision::PassToPhoenix;
         }
         if let Some(ch) = char::from_u32(codepoint) {
@@ -351,16 +315,6 @@ impl InputRouter {
         let ppp = self.pixels_per_point.max(0.5);
         let logical = Pos2::new(x / ppp, y / ppp);
         self.pointer_pos = logical;
-
-        if self.hit_test_studio(logical.x, logical.y) {
-            let synth = !self.pointer_in_overlay;
-            self.pointer_in_overlay = true;
-            self.pending_studio_mouse
-                .push_back((WM_MOUSEMOVE, x, y, 0));
-            return WindowInputDecision::ConsumeByStudio {
-                synthesize_phoenix_leave: synth,
-            };
-        }
 
         if self.hit_test_overlay(logical.x, logical.y) {
             let synth = !self.pointer_in_overlay;
@@ -380,7 +334,6 @@ impl InputRouter {
 
     pub fn route_pointer_button(
         &mut self,
-        msg: u32,
         x: f32,
         y: f32,
         button: PointerButton,
@@ -390,15 +343,6 @@ impl InputRouter {
         let ppp = self.pixels_per_point.max(0.5);
         let logical = Pos2::new(x / ppp, y / ppp);
         self.pointer_pos = logical;
-
-        if self.hit_test_studio(logical.x, logical.y) {
-            let synth = !self.pointer_in_overlay;
-            self.pointer_in_overlay = true;
-            self.pending_studio_mouse.push_back((msg, x, y, 0));
-            return WindowInputDecision::ConsumeByStudio {
-                synthesize_phoenix_leave: synth,
-            };
-        }
 
         if self.hit_test_overlay(logical.x, logical.y) {
             let synth = !self.pointer_in_overlay;
@@ -430,14 +374,6 @@ impl InputRouter {
     ) -> WindowInputDecision {
         let ppp = self.pixels_per_point.max(0.5);
         let logical = Pos2::new(x / ppp, y / ppp);
-
-        if self.hit_test_studio(logical.x, logical.y) {
-            self.pending_studio_mouse
-                .push_back((WM_MOUSEWHEEL, x, y, wheel_delta));
-            return WindowInputDecision::ConsumeByStudio {
-                synthesize_phoenix_leave: false,
-            };
-        }
 
         if self.hit_test_overlay(logical.x, logical.y) {
             let lines = (wheel_delta as f32) / 120.0;
@@ -1100,13 +1036,13 @@ pub fn intercept_queued_message_with_mods(
                 }
             }
             WM_KEYUP => {
-                if (router.drawer_open && router.egui_wants_keyboard) || router.studio_open {
+                if router.drawer_open && router.egui_wants_keyboard {
                     let d = router.route_key_up(msg.wParam.0 as u32, ctrl, shift, alt);
                     consumed = !matches!(d, WindowInputDecision::PassToPhoenix);
                 }
             }
             WM_CHAR => {
-                if (router.drawer_open && router.egui_wants_keyboard) || router.studio_open {
+                if router.drawer_open && router.egui_wants_keyboard {
                     let d = router.route_char(msg.wParam.0 as u32);
                     consumed = !matches!(d, WindowInputDecision::PassToPhoenix);
                 }
@@ -1544,7 +1480,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                     }
                 }
                 WM_KEYUP => {
-                    if (router.drawer_open && router.egui_wants_keyboard) || router.studio_open {
+                    if router.drawer_open && router.egui_wants_keyboard {
                         let (ctrl, shift, alt, _) = current_win32_modifiers();
                         let d = router.route_key_up(wparam.0 as u32, ctrl, shift, alt);
                         if !matches!(d, WindowInputDecision::PassToPhoenix) {
@@ -1556,7 +1492,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                     }
                 }
                 WM_CHAR => {
-                    if (router.drawer_open && router.egui_wants_keyboard) || router.studio_open {
+                    if router.drawer_open && router.egui_wants_keyboard {
                         let d = router.route_char(wparam.0 as u32);
                         if !matches!(d, WindowInputDecision::PassToPhoenix) {
                             should_render_now = true;
@@ -1569,7 +1505,6 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 WM_MOUSEMOVE => {
                     if router.drawer_open
                         || router.picker_active
-                        || router.studio_open
                         || !router.hit_rects.is_empty()
                         || router.pointer_in_overlay
                     {
@@ -1587,7 +1522,6 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 | WM_MBUTTONDOWN | WM_MBUTTONUP => {
                     if router.drawer_open
                         || router.picker_active
-                        || router.studio_open
                         || !router.hit_rects.is_empty()
                     {
                         let (x, y) = unpack_xy(lparam);
@@ -1600,7 +1534,7 @@ pub unsafe extern "system" fn sunrise_wndproc(
                             WM_MBUTTONDOWN => (PointerButton::Middle, true),
                             _ => (PointerButton::Middle, false),
                         };
-                        let d = router.route_pointer_button(msg, x, y, btn, pressed, mods);
+                        let d = router.route_pointer_button(x, y, btn, pressed, mods);
                         if !matches!(d, WindowInputDecision::PassToPhoenix) {
                             should_render_now = true;
                         }
@@ -1612,7 +1546,6 @@ pub unsafe extern "system" fn sunrise_wndproc(
                 WM_MOUSEWHEEL => {
                     if router.drawer_open
                         || router.picker_active
-                        || router.studio_open
                         || !router.hit_rects.is_empty()
                     {
                         let (cx, cy) = wheel_position(hwnd, lparam);
@@ -1640,9 +1573,6 @@ pub unsafe extern "system" fn sunrise_wndproc(
 
         match decision {
             WindowInputDecision::ConsumeByOverlay {
-                synthesize_phoenix_leave,
-            }
-            | WindowInputDecision::ConsumeByStudio {
                 synthesize_phoenix_leave,
             } => {
                 if synthesize_phoenix_leave {

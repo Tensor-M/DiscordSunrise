@@ -12,8 +12,7 @@ fn sunrise_caps_roundtrip_and_tiers() {
     assert_eq!(all, parsed);
     assert!(all.contains(SunriseCaps::OVERLAY_DCOMP));
     assert!(all.contains(SunriseCaps::GATEWAY_DISPATCH));
-    assert!(all.contains(SunriseCaps::WEB_STUDIO));
-    assert_eq!(all.names().len(), 21);
+    assert_eq!(all.names().len(), 20);
     for name in all.names() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
@@ -21,7 +20,7 @@ fn sunrise_caps_roundtrip_and_tiers() {
     assert_eq!(components.names().len(), 22);
     let full = SunriseCaps::all_verified();
     assert_eq!(full, all | components);
-    assert_eq!(full.names().len(), 43);
+    assert_eq!(full.names().len(), 42);
     assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
     assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);

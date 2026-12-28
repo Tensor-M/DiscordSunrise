@@ -59,6 +59,7 @@ clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 
 windows = { version = "0.58", features = [
+    "implement",
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
@@ -98,7 +99,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.58"
-webview2-com = "0.33"
 winresource = "0.1"
 
 gpui = { version = "0.3", default-features = false, features = ["windows-manifest"] }

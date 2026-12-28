@@ -1402,7 +1402,6 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     if caps.contains(SunriseCaps::ELEMENT_ID_STACK) && caps.contains(SunriseCaps::TAFFY_LAYOUT) {
         caps |= SunriseCaps::MESSAGE_SLOTS | SunriseCaps::SHELL_SLOTS;
     }
-    caps |= SunriseCaps::WEB_STUDIO;
 
     if table.rva(RVA_TEXT_STYLE_DEBUG_FMT).is_some()
         && table.style_map.validate_text_bounds()

@@ -33,7 +33,6 @@ pub struct SandboxPaths {
     pub log_dir: PathBuf,
     pub local_dir: PathBuf,
     pub known_folders_dir: PathBuf,
-    pub webview_dir: PathBuf,
     pub secrets_dir: PathBuf,
 }
 
@@ -48,7 +47,6 @@ impl SandboxPaths {
             log_dir: root.join("logs"),
             local_dir: root.join("local"),
             known_folders_dir: root.join("known-folders"),
-            webview_dir: root.join("sunrise-webview"),
             secrets_dir: root.join("secrets"),
             root,
         }
@@ -67,7 +65,6 @@ impl SandboxPaths {
         env.insert("LOCALAPPDATA".to_owned(), self.local_dir.to_string_lossy().into_owned());
         env.insert(SANDBOX_ENV_VAR.to_owned(), "1".to_owned());
         env.insert("SUNRISE_SANDBOX_KNOWN_FOLDERS".to_owned(), self.known_folders_dir.to_string_lossy().into_owned());
-        env.insert("SUNRISE_WEBVIEW_DATA_DIR".to_owned(), self.webview_dir.to_string_lossy().into_owned());
         env.insert("SUNRISE_SANDBOX_SECRETS_DIR".to_owned(), self.secrets_dir.to_string_lossy().into_owned());
         env
     }
