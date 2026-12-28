@@ -9,6 +9,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crate::dom_mutations::{ElementSelector, GuiMutationOp, GuiMutationRule, mutation_engine};
+use crate::ffi_guard::{
+    MAX_VALID_USER_PTR, PHOENIX_SHARED_STRING_STATIC_TAG, checked_read_at, is_valid_user_addr,
+};
 use crate::redraw::{is_plausible_ptr, refresh_windows_now};
 use crate::wndproc::{post_ui_thread_task_after, subclassed_hwnd};
 
@@ -184,12 +187,55 @@ pub(crate) fn rule_changed(rule: &GuiMutationRule) {
 pub(crate) type NodeChild = [u64; 4];
 const NAMED_ELEMENT: u32 = 10;
 const NAMED_ELEMENT_SIZE: usize = 0x168;
+const PAGE_SIZE: usize = 0x1000;
 const PROFILE_PART: &[u8] = b"panel";
 const CHAT_PART: &[u8] = b"page";
 const MAX_PARTS: usize = 16;
 
+type PageCache = Option<(usize, bool)>;
+
 pub(crate) fn is_profile_wider() -> bool {
     IS_PROFILE_WIDER.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn is_page_readable_os(page_addr: usize) -> bool {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let queried = unsafe {
+        VirtualQuery(
+            Some(page_addr as *const c_void),
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0 || mbi.State != MEM_COMMIT {
+        return false;
+    }
+    matches!(
+        mbi.Protect,
+        PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
+    )
+}
+
+#[cfg(not(windows))]
+fn is_page_readable_os(_page_addr: usize) -> bool {
+    true
+}
+
+fn is_page_readable(page_addr: usize, page_cache: &mut PageCache) -> bool {
+    if let Some((cached_page, is_readable)) = *page_cache
+        && cached_page == page_addr
+    {
+        return is_readable;
+    }
+    let is_readable = is_page_readable_os(page_addr);
+    *page_cache = Some((page_addr, is_readable));
+    is_readable
 }
 
 /// Discord paints the chat over the profile, which nobody sees while the profile is as wide as the
@@ -202,16 +248,20 @@ pub(crate) unsafe fn bring_profile_forward<'a>(
     if children.len() < 2 || children.len() > MAX_PARTS {
         return;
     }
-    let is_chat = |child: &NodeChild| unsafe { is_part(child, CHAT_PART) };
-    let Some(chat) = children.iter().position(is_chat) else {
+    let mut page_cache: PageCache = None;
+    let Some(chat) = children
+        .iter()
+        .position(|child| unsafe { is_part(child, CHAT_PART, &mut page_cache) })
+    else {
         return;
     };
-    let has_profile = |child: &NodeChild| {
+    let profile = children.iter().position(|child| {
         let inside = inside(child).unwrap_or_default();
         inside.len() <= MAX_PARTS
-            && std::iter::once(child).chain(inside).any(|part| unsafe { is_part(part, PROFILE_PART) })
-    };
-    let profile = children.iter().position(has_profile);
+            && std::iter::once(child)
+                .chain(inside)
+                .any(|part| unsafe { is_part(part, PROFILE_PART, &mut page_cache) })
+    });
     if !IS_ORDER_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(?profile, chat, parts = children.len(), "profile in front");
     }
@@ -220,16 +270,87 @@ pub(crate) unsafe fn bring_profile_forward<'a>(
     }
 }
 
-unsafe fn is_part(child: &NodeChild, name: &[u8]) -> bool {
+#[inline]
+fn clamped_scan_len(element: usize) -> usize {
+    MAX_VALID_USER_PTR
+        .saturating_sub(element)
+        .saturating_add(1)
+        .min(NAMED_ELEMENT_SIZE)
+}
+
+unsafe fn scan_inline_name_slots(
+    element: usize,
+    name: &[u8],
+    start_offset: usize,
+    end_offset_inclusive: usize,
+) -> bool {
+    let mut offset = start_offset;
+    while offset <= end_offset_inclusive {
+        let Some(tag) = (unsafe { checked_read_at::<u8>(element, offset) }) else {
+            return false;
+        };
+        if tag as usize == name.len() {
+            let mut matched = true;
+            for (i, &expected) in name.iter().enumerate() {
+                match unsafe { checked_read_at::<u8>(element, offset + 1 + i) } {
+                    Some(byte) if byte == expected => {}
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        offset += 8;
+    }
+    false
+}
+
+unsafe fn is_part(child: &NodeChild, name: &[u8], page_cache: &mut PageCache) -> bool {
+    if name.is_empty() || name.len() >= PHOENIX_SHARED_STRING_STATIC_TAG as usize {
+        return false;
+    }
     let element = child[1] as usize;
     if child[0] as u32 != NAMED_ELEMENT || !is_plausible_ptr(element) {
         return false;
     }
-    // A short text is its length and then its letters.
-    let bytes = unsafe { std::slice::from_raw_parts(element as *const u8, NAMED_ELEMENT_SIZE) };
-    bytes.chunks_exact(8).enumerate().any(|(at, word)| {
-        word[0] as usize == name.len() && bytes[at * 8 + 1..].starts_with(name)
-    })
+    let max_scan = clamped_scan_len(element);
+    let name_total = name.len() + 1;
+    if max_scan < name_total {
+        return false;
+    }
+    let max_offset = max_scan - name_total;
+    let page_rem = PAGE_SIZE - (element & (PAGE_SIZE - 1));
+
+    // A short text is its length and then its letters. Scan all 8-byte aligned slots that fit
+    // completely inside the current 4 KiB page first with zero VirtualQuery syscalls.
+    let same_page_limit = max_scan.min(page_rem);
+    let next_offset = if same_page_limit >= name_total {
+        let same_page_max_offset = same_page_limit - name_total;
+        if unsafe { scan_inline_name_slots(element, name, 0, same_page_max_offset) } {
+            return true;
+        }
+        ((same_page_max_offset / 8) + 1) * 8
+    } else {
+        0
+    };
+
+    if next_offset > max_offset {
+        return false;
+    }
+
+    // Remaining slots either straddle the 4 KiB boundary or lie in the next page. Because
+    // NAMED_ELEMENT_SIZE (0x168) < PAGE_SIZE (0x1000), a scan can cross at most one page.
+    let Some(next_page) = element.checked_add(page_rem) else {
+        return false;
+    };
+    if !is_valid_user_addr(next_page) || !is_page_readable(next_page, page_cache) {
+        return false;
+    }
+    unsafe { scan_inline_name_slots(element, name, next_offset, max_offset) }
 }
 
 #[cfg(test)]
@@ -274,5 +395,157 @@ mod tests {
         assert_eq!(order([page, panel].map(child).to_vec()), [page, panel]);
         assert_eq!(order([list, panel].map(child).to_vec()), [list, panel], "no chat");
         assert_eq!(order(vec![[0, panel, 0, 0], child(page)]), [panel, page], "not an element");
+    }
+
+    #[test]
+    fn is_part_rejects_unaligned_out_of_range_and_invalid_names() {
+        #[repr(C, align(8))]
+        struct AlignedElem([u8; NAMED_ELEMENT_SIZE]);
+
+        let mut elem = AlignedElem([0u8; NAMED_ELEMENT_SIZE]);
+        elem.0[40] = PROFILE_PART.len() as u8;
+        elem.0[41..41 + PROFILE_PART.len()].copy_from_slice(PROFILE_PART);
+        let addr = elem.0.as_ptr() as u64;
+        let valid_child = [u64::from(NAMED_ELEMENT), addr, 0, 0];
+
+        // Valid variant-10 aligned element matches and rejects non-matching names.
+        assert!(unsafe { is_part(&valid_child, PROFILE_PART, &mut None) });
+        assert!(!unsafe { is_part(&valid_child, CHAT_PART, &mut None) });
+
+        // Wrong variant tag rejected.
+        assert!(!unsafe { is_part(&[0, addr, 0, 0], PROFILE_PART, &mut None) });
+
+        // Unaligned, null, below-MIN, and above-MAX pointers rejected without reading.
+        for bad_addr in [0u64, 0x100, addr + 1, (MAX_VALID_USER_PTR + 1) as u64, (MAX_VALID_USER_PTR + 8) as u64] {
+            assert!(!unsafe { is_part(&[u64::from(NAMED_ELEMENT), bad_addr, 0, 0], PROFILE_PART, &mut None) });
+        }
+
+        // Empty and oversized (>= PHOENIX_SHARED_STRING_STATIC_TAG) names rejected without reading.
+        assert!(!unsafe { is_part(&valid_child, b"", &mut None) });
+        let oversized = [b'a'; PHOENIX_SHARED_STRING_STATIC_TAG as usize];
+        assert!(!unsafe { is_part(&valid_child, &oversized, &mut None) });
+        assert!(!unsafe { is_part(&[u64::from(NAMED_ELEMENT), 0x10000, 0, 0], b"", &mut None) });
+        assert!(!unsafe { is_part(&[u64::from(NAMED_ELEMENT), 0x10000, 0, 0], &oversized, &mut None) });
+    }
+
+    #[test]
+    fn is_part_clamps_near_max_valid_user_ptr_and_matches_short_buffers() {
+        // Upper-bound clamping: 8 bytes remain at (MAX_VALID_USER_PTR & !7)..=MAX_VALID_USER_PTR.
+        let near_max = MAX_VALID_USER_PTR & !7;
+        assert_eq!(clamped_scan_len(near_max), 8);
+        assert_eq!(clamped_scan_len(near_max - 8), 16);
+        assert_eq!(clamped_scan_len(near_max - NAMED_ELEMENT_SIZE), NAMED_ELEMENT_SIZE);
+
+        // An 8-byte name needs 9 bytes (tag + 8), which exceeds the 8 clamped bytes at near_max,
+        // so is_part must return false without dereferencing near_max.
+        let near_max_child = [u64::from(NAMED_ELEMENT), near_max as u64, 0, 0];
+        assert!(!unsafe { is_part(&near_max_child, b"12345678", &mut None) });
+
+        // Short buffer (16 bytes, far smaller than NAMED_ELEMENT_SIZE) matches at offset 8
+        // without constructing a 360-byte slice.
+        #[repr(C, align(8))]
+        struct ShortBuf([u8; 16]);
+
+        let mut short = ShortBuf([0u8; 16]);
+        short.0[8] = PROFILE_PART.len() as u8;
+        short.0[9..9 + PROFILE_PART.len()].copy_from_slice(PROFILE_PART);
+        let short_child = [u64::from(NAMED_ELEMENT), short.0.as_ptr() as u64, 0, 0];
+        assert!(unsafe { is_part(&short_child, PROFILE_PART, &mut None) });
+
+        // Page cache hit returns the cached decision without re-querying.
+        let fake_page = 0x2000_0000usize;
+        let mut cache: PageCache = Some((fake_page, false));
+        assert!(!is_page_readable(fake_page, &mut cache));
+        let mut cache_true: PageCache = Some((fake_page, true));
+        assert!(is_page_readable(fake_page, &mut cache_true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_part_handles_short_variant10_allocation_before_guard_page() {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        let base = unsafe {
+            VirtualAlloc(
+                None,
+                PAGE_SIZE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!base.is_null(), "VirtualAlloc failed");
+
+        let mut old_protect = PAGE_READWRITE;
+        let guard_ok = unsafe {
+            VirtualProtect(
+                base.add(PAGE_SIZE) as *const c_void,
+                PAGE_SIZE,
+                PAGE_NOACCESS,
+                &mut old_protect,
+            )
+        };
+        assert!(guard_ok.is_ok(), "VirtualProtect failed");
+
+        // Short 24-byte variant-10 allocation right before the PAGE_NOACCESS guard page.
+        let short_elem = unsafe { base.add(PAGE_SIZE - 24) };
+        unsafe {
+            std::ptr::write_bytes(short_elem, 0, 24);
+            *short_elem.add(8) = PROFILE_PART.len() as u8;
+            std::ptr::copy_nonoverlapping(
+                PROFILE_PART.as_ptr(),
+                short_elem.add(9),
+                PROFILE_PART.len(),
+            );
+            // Place a straddling tag at offset 16 (16 + 1 + 8 = 25 > 24) right before the guard page.
+            *short_elem.add(16) = 8;
+        }
+
+        let short_child = [u64::from(NAMED_ELEMENT), short_elem as u64, 0, 0];
+        let mut cache: PageCache = None;
+
+        // Matches inside the first page with zero VirtualQuery calls (cache stays empty).
+        assert!(unsafe { is_part(&short_child, PROFILE_PART, &mut cache) });
+        assert_eq!(cache, None);
+
+        // Non-matching scan reaches the guard page boundary, queries it once, caches false,
+        // and stops without faulting.
+        assert!(!unsafe { is_part(&short_child, CHAT_PART, &mut cache) });
+        assert_eq!(cache, Some((unsafe { base.add(PAGE_SIZE) } as usize, false)));
+
+        // Straddling inline name at offset 16 must not read into the guard page.
+        assert!(!unsafe { is_part(&short_child, b"longname", &mut cache) });
+
+        // Re-enable read/write on the second page and verify straddling + second-page matches.
+        let restore_ok = unsafe {
+            VirtualProtect(
+                base.add(PAGE_SIZE) as *const c_void,
+                PAGE_SIZE,
+                PAGE_READWRITE,
+                &mut old_protect,
+            )
+        };
+        assert!(restore_ok.is_ok(), "VirtualProtect restore failed");
+
+        unsafe {
+            // Complete the straddling name "longname" across the page boundary (offset 16..25).
+            std::ptr::copy_nonoverlapping(b"longname".as_ptr(), short_elem.add(17), 8);
+            // Place CHAT_PART in the second page (offset 32..37).
+            *short_elem.add(32) = CHAT_PART.len() as u8;
+            std::ptr::copy_nonoverlapping(
+                CHAT_PART.as_ptr(),
+                short_elem.add(33),
+                CHAT_PART.len(),
+            );
+        }
+
+        let mut fresh_cache: PageCache = None;
+        assert!(unsafe { is_part(&short_child, b"longname", &mut fresh_cache) });
+        assert_eq!(fresh_cache, Some((unsafe { base.add(PAGE_SIZE) } as usize, true)));
+        assert!(unsafe { is_part(&short_child, CHAT_PART, &mut fresh_cache) });
+
+        let _ = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }
 }
