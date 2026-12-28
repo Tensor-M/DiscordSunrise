@@ -26,6 +26,7 @@ use sunrise_abi::{
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
     SyntheticReplayRequest, TemplateDef, TitleBarButtonSpec, TypingRecord, UiNode, UiOp, UserRecord,
     VoiceStateRecord, normalize_and_validate_plugin_svg_path, validate_plugin_svg_bytes,
+    validate_title_bar_button_spec,
 };
 use sunrise_data::{
     DEFAULT_PLUGIN_QUOTA_BYTES, DataError, GatewayPipeline, RateLimitTracker, RestPipeline,
@@ -1126,12 +1127,12 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn upsert_title_bar_button(&self, mut spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
+        validate_title_bar_button_spec(&spec)?;
         spec.handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         if let Some(outside) = spec.outside_handler_id {
             spec.outside_handler_id = Some(self.alloc_host_handler(&spec.plugin_id, outside));
         }
-        title_bar_buttons::upsert_title_bar_button(spec);
-        Ok(())
+        title_bar_buttons::upsert_title_bar_button(spec)
     }
 
     fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {

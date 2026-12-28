@@ -207,30 +207,73 @@ const MAX_AUTO_BATCH_WORKERS = 2;
 const MAX_BATCH_ITEMS = 20;
 const MAX_BATCH_CHARS = 12_000;
 
+class TranslationCancelledError extends Error {
+  constructor() {
+    super("Translation cancelled");
+    this.name = "TranslationCancelledError";
+  }
+}
+
+const isCancelled = (err: unknown) => err instanceof TranslationCancelledError;
+
 interface FetchLimitOptions {
   auto?: boolean;
   autoLimit?: number;
+  isActive?: () => boolean;
 }
 
 interface FetchLimiter {
   run<T>(task: () => Promise<T>, options?: FetchLimitOptions): Promise<T>;
+  pruneInactive(): void;
+}
+
+interface QueuedFetch {
+  isActive?: () => boolean;
+  start: () => void;
+  cancel: () => void;
+}
+
+interface QueuedAutoFetch extends QueuedFetch {
+  autoLimit: number;
 }
 
 function createFetchLimiter(): FetchLimiter {
   let totalInFlight = 0;
   let autoInFlight = 0;
-  const interactiveQueue: (() => void)[] = [];
-  const autoQueue: { autoLimit: number; start: () => void }[] = [];
+  const interactiveQueue: QueuedFetch[] = [];
+  const autoQueue: QueuedAutoFetch[] = [];
+
+  const dropFrom = <E extends QueuedFetch>(queue: E[], shouldDrop: (entry: E) => boolean) => {
+    const dropped: E[] = [];
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (shouldDrop(queue[i])) {
+        dropped.push(queue[i]);
+        queue.splice(i, 1);
+      }
+    }
+    for (let i = dropped.length - 1; i >= 0; i--) {
+      dropped[i].cancel();
+    }
+  };
 
   const pump = () => {
     while (totalInFlight < MAX_TOTAL_FETCHES && interactiveQueue.length > 0) {
       const next = interactiveQueue.shift()!;
+      if (next.isActive && !next.isActive()) {
+        next.cancel();
+        continue;
+      }
       totalInFlight++;
-      next();
+      next.start();
     }
     if (interactiveQueue.length > 0) return;
     for (let i = 0; i < autoQueue.length && totalInFlight < MAX_TOTAL_FETCHES; ) {
       const entry = autoQueue[i];
+      if (entry.isActive && !entry.isActive()) {
+        autoQueue.splice(i, 1);
+        entry.cancel();
+        continue;
+      }
       if (autoInFlight < entry.autoLimit) {
         autoQueue.splice(i, 1);
         totalInFlight++;
@@ -244,6 +287,9 @@ function createFetchLimiter(): FetchLimiter {
 
   return {
     run<T>(task: () => Promise<T>, options: FetchLimitOptions = {}): Promise<T> {
+      if (options.isActive && !options.isActive()) {
+        return Promise.reject(new TranslationCancelledError());
+      }
       const isAuto = options.auto === true;
       const autoLimit = Math.min(options.autoLimit ?? MAX_AUTO_FETCHES, MAX_AUTO_FETCHES);
       const execute = (): Promise<T> => {
@@ -269,8 +315,14 @@ function createFetchLimiter(): FetchLimiter {
           return execute();
         }
         return new Promise<T>((resolve, reject) => {
-          interactiveQueue.push(() => {
-            execute().then(resolve, reject);
+          interactiveQueue.push({
+            isActive: options.isActive,
+            start: () => {
+              execute().then(resolve, reject);
+            },
+            cancel: () => {
+              reject(new TranslationCancelledError());
+            },
           });
         });
       }
@@ -283,11 +335,21 @@ function createFetchLimiter(): FetchLimiter {
       return new Promise<T>((resolve, reject) => {
         autoQueue.push({
           autoLimit,
+          isActive: options.isActive,
           start: () => {
             execute().then(resolve, reject);
           },
+          cancel: () => {
+            reject(new TranslationCancelledError());
+          },
         });
       });
+    },
+
+    pruneInactive(): void {
+      dropFrom(interactiveQueue, (entry) => Boolean(entry.isActive && !entry.isActive()));
+      dropFrom(autoQueue, (entry) => Boolean(entry.isActive && !entry.isActive()));
+      pump();
     },
   };
 }
@@ -608,11 +670,20 @@ function createInternalTranslator(ctx: SunriseClient): InternalTranslator {
     return promise;
   };
 
-  const translate = (text: string, to: string, limit?: FetchLimitOptions): Promise<Translation> => {
-    const service = currentService();
+  const translate = (
+    text: string,
+    to: string,
+    limit?: FetchLimitOptions,
+    service: ServiceId = currentService(),
+  ): Promise<Translation> => {
     const key = cacheKey(service, to, text);
     const existing = known.get(key);
-    if (existing) return rememberPromise(key, existing);
+    if (existing) {
+      return rememberPromise(key, existing).catch((err) => {
+        if (isCancelled(err) && (!limit?.isActive || limit.isActive())) return translate(text, to, limit, service);
+        throw err;
+      });
+    }
     return rememberPromise(key, translateText(ctx, text, to, service, limit));
   };
 
@@ -747,7 +818,7 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.1.1",
+  version: "1.1.2",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
@@ -769,6 +840,7 @@ export default definePlugin({
     const waiting: string[] = [];
     const older = new Map<string, Message>();
     let isRunning = true;
+    const interactiveLimit: FetchLimitOptions = { isActive: () => isRunning };
     let isReady = false;
     let settle = () => {};
     const settled = new Promise<void>((resolve) => (settle = resolve));
@@ -810,7 +882,7 @@ export default definePlugin({
       text: string,
       isAuto: boolean,
       to: string,
-      limit?: FetchLimitOptions,
+      limit: FetchLimitOptions = interactiveLimit,
     ) => {
       const loading: State = { kind: "loading" };
       if (isAuto) states.set(id, loading);
@@ -902,6 +974,11 @@ export default definePlugin({
       const shouldContinue = () => isRunning && settings.store.auto && generation === runGen;
       const autoLimitFor = (service: ServiceId) =>
         service === "google" ? MAX_AUTO_GOOGLE_FETCHES : MAX_AUTO_FETCHES;
+      const autoLimitOptions = (autoLimit: number): FetchLimitOptions => ({
+        auto: true,
+        autoLimit,
+        isActive: () => isRunning && generation === runGen,
+      });
 
       const handleAutoError = (err: unknown) => {
         if (!isRunning || generation !== runGen) return;
@@ -921,10 +998,13 @@ export default definePlugin({
           const first = popNextPending();
           if (first) {
             const service = currentService();
-            await translateMessage(first.id, first.content, true, settings.store.language, {
-              auto: true,
-              autoLimit: autoLimitFor(service),
-            });
+            await translateMessage(
+              first.id,
+              first.content,
+              true,
+              settings.store.language,
+              autoLimitOptions(autoLimitFor(service)),
+            );
           }
         }
 
@@ -960,7 +1040,7 @@ export default definePlugin({
                     batch.map((item) => item.content),
                     to,
                     service,
-                    { auto: true, autoLimit },
+                    autoLimitOptions(autoLimit),
                   );
                   await Promise.all(
                     promises.map((promise, idx) =>
@@ -986,7 +1066,7 @@ export default definePlugin({
                   const next = popNextPending();
                   if (!next) return;
                   try {
-                    await translateMessage(next.id, next.content, true, to, { auto: true, autoLimit });
+                    await translateMessage(next.id, next.content, true, to, autoLimitOptions(autoLimit));
                   } catch (err) {
                     recordFailure(err);
                   }
@@ -1001,7 +1081,7 @@ export default definePlugin({
         handleAutoError(err);
       } finally {
         isBusy = false;
-        if (generation !== runGen) void workOff();
+        if (isRunning && generation !== runGen) void workOff();
       }
     };
 
@@ -1104,7 +1184,7 @@ export default definePlugin({
       });
       slowTimers.add(offSlow);
       try {
-        const { text, from } = await translate(message.content, to);
+        const { text, from } = await translate(message.content, to, interactiveLimit);
         if (!isLanguage(from, to)) return { ...message, content: text };
       } finally {
         slowTimers.delete(offSlow);
@@ -1179,7 +1259,7 @@ export default definePlugin({
       },
       (_invocation, args) => {
         const text = String(args.text ?? "").trim();
-        translate(text, settings.store.language).then(
+        translate(text, settings.store.language, interactiveLimit).then(
           (translation) => {
             if (isRunning) ctx.notices.info(translation.text, 10_000);
           },
@@ -1212,6 +1292,7 @@ export default definePlugin({
         generation++;
         waiting.length = 0;
         states.clear();
+        getFetchLimiter(ctx).pruneInactive();
         translations.refresh();
         barButtons?.refresh();
       }
@@ -1221,6 +1302,7 @@ export default definePlugin({
       isRunning = false;
       generation++;
       changed = () => {};
+      getFetchLimiter(ctx).pruneInactive();
       offSettle();
       offBreak?.();
       offBreak = null;

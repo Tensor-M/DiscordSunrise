@@ -1,6 +1,4 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
-use memchr::memmem;
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sunrise_abi::{
     LocatorTable, OFF_ACCOUNT_SESSION, OFF_USER_SETTINGS, OFF_USER_SETTINGS_LOADED,
@@ -8,10 +6,10 @@ use sunrise_abi::{
     RVA_USER_SETTINGS_READ,
 };
 
-use crate::account_actions::{calls, code_at, functions_with};
+use crate::account_actions::{calls, code_at};
 use crate::chat_commands::{call_target, rdata_lea, single};
 use crate::pe::PeImage;
-use crate::solver::TextXrefIndex;
+use crate::solver::SectionIndex;
 
 const SHARE_SWITCH: &[u8] = b"sharing-popout-switch";
 const SHARE_SETTING: &[u8] = b"status.show_current_game";
@@ -19,7 +17,8 @@ const SHARE_CLOSURE_SIZE: u64 = 0x20;
 const FUTURE_SIZE: u64 = 0x10;
 const MAX_CALLS_AFTER_SWITCH: usize = 24;
 const LOCK_SIZE: usize = 0x10;
-const CHUNK: usize = 4 * 1024 * 1024;
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[SHARE_SWITCH];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShareActivity {
@@ -34,8 +33,8 @@ struct ShareActivity {
     session_off: usize,
 }
 
-pub(crate) fn add_locators(pe: &PeImage, xref_index: &TextXrefIndex, table: &mut LocatorTable) {
-    let Some(share) = solve(pe, xref_index) else {
+pub(crate) fn add_locators(pe: &PeImage, index: &SectionIndex<'_>, table: &mut LocatorTable) {
+    let Some(share) = solve(pe, index) else {
         return;
     };
     for (key, rva) in [
@@ -73,8 +72,16 @@ pub(crate) fn is_found(table: &LocatorTable) -> bool {
         && table.offset(OFF_ACCOUNT_SESSION).is_some()
 }
 
-fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<ShareActivity> {
-    let popout = code_at(pe, single(functions_with(pe, xref_index, SHARE_SWITCH).into_iter())?);
+fn solve(pe: &PeImage, index: &SectionIndex<'_>) -> Option<ShareActivity> {
+    let popout = code_at(
+        pe,
+        single(
+            index
+                .rdata
+                .functions_with(pe, index.text, SHARE_SWITCH)
+                .into_iter(),
+        )?,
+    );
     let (switch, set_setting) = solve_switch(pe, &popout)?;
     let (at, is_on, field) = popout.iter().enumerate().find_map(|(at, instr)| {
         let rva = call_target(instr)?;
@@ -88,8 +95,8 @@ fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<ShareActivity> {
         && code_at(pe, drop)
             .iter()
             .any(|instr| instr.mnemonic() == Mnemonic::Xadd && instr.has_lock_prefix());
-    let (apply, loaded_off) = solve_apply(pe, settings_off)?;
-    let session_off = solve_session(pe, loaded_off)?;
+    let (apply, loaded_off) = solve_apply(pe, index, settings_off)?;
+    let session_off = solve_session(pe, index, loaded_off)?;
     is_found.then_some(ShareActivity {
         switch,
         set_setting,
@@ -103,11 +110,14 @@ fn solve(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<ShareActivity> {
     })
 }
 
-fn solve_apply(pe: &PeImage, settings_off: usize) -> Option<(u32, usize)> {
+fn solve_apply(pe: &PeImage, index: &SectionIndex<'_>, settings_off: usize) -> Option<(u32, usize)> {
     let settings = settings_off.checked_sub(LOCK_SIZE)? as u32;
-    let functions = functions_with_offset(pe, settings, |before| {
-        matches!(*before, [0x48..=0x4F, 0x8D, _])
-    });
+    let functions: FxHashSet<u32> = index
+        .text
+        .apply_lea_sites(settings)
+        .into_iter()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     single(functions.into_iter().filter_map(|rva| {
         let code = code_at(pe, rva);
         let takes_a_kind = code.iter().take(24).any(|instr| {
@@ -289,41 +299,21 @@ fn setting_name(pe: &PeImage, names: u32, setting: u8) -> Option<&[u8]> {
     pe.slice_rva(places.wrapping_add(place), len.into())
 }
 
-fn functions_with_offset(
-    pe: &PeImage,
-    offset: u32,
-    is_wanted: impl Fn(&[u8; 3]) -> bool + Sync,
-) -> FxHashSet<u32> {
-    let wanted = offset.to_le_bytes();
-    let text = pe.text_bytes();
-    (0..text.len().div_ceil(CHUNK))
-        .into_par_iter()
-        .flat_map_iter(|chunk| {
-            let start = chunk * CHUNK;
-            let end = (start + CHUNK + wanted.len() - 1).min(text.len());
-            memmem::find_iter(&text[start..end], &wanted)
-                .filter_map(|at| {
-                    let before = text[..start + at].last_chunk()?;
-                    let site = pe.text.virtual_address + (start + at) as u32;
-                    is_wanted(before).then(|| pe.find_function(site)).flatten()
-                })
-                .map(|f| f.begin_rva)
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn solve_session(pe: &PeImage, loaded_off: usize) -> Option<usize> {
+fn solve_session(pe: &PeImage, index: &SectionIndex<'_>, loaded_off: usize) -> Option<usize> {
     let loaded = loaded_off.checked_sub(LOCK_SIZE)? as u32;
+    let functions: FxHashSet<u32> = index
+        .text
+        .session_check_sites(loaded)
+        .into_iter()
+        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
+        .collect();
     let session = single(
-        functions_with_offset(pe, loaded, |_| true)
-            .into_iter()
-            .flat_map(|rva| {
-                let code = code_at(pe, rva);
-                code.windows(3)
-                    .filter_map(|run| session_check(run, loaded))
-                    .collect::<Vec<_>>()
-            }),
+        functions.into_iter().flat_map(|rva| {
+            let code = code_at(pe, rva);
+            code.windows(3)
+                .filter_map(|run| session_check(run, loaded))
+                .collect::<Vec<_>>()
+        }),
     )?;
     Some(session as usize + LOCK_SIZE)
 }
