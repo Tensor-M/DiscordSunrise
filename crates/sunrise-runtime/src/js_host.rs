@@ -127,7 +127,9 @@ impl Loader for VirtualModuleStore {
             // SAFETY: Bytecode was produced in-process by `Module::write(false)` from the
             // compile-time embedded module source and lives in a `'static` `OnceLock` buffer,
             // satisfying QuickJS's `JS_READ_OBJ_ROM_DATA` lifetime requirement.
-            VirtualModule::Bytecode(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
+            VirtualModule::Bytecode(bytes) => {
+                memory::unlimited(|| unsafe { Module::load(ctx.clone(), bytes) })
+            }
         }
     }
 }
