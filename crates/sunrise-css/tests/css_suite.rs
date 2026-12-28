@@ -1613,4 +1613,327 @@ fn merge_stylesheets_2000_tokens_and_symbols_benchmark() {
     assert_eq!(merged.rules.len(), layers.len() * symbols_per_sheet);
 }
 
+#[test]
+fn has_multi_step_combinators_nested_and_anchor_boundaries() {
+    let css = r#"
+        #r-child-ok:has(.a > .b > .c) { opacity: 0.1; }
+        #r-child-skip:has(.a > .b > .c) { opacity: 0.1; }
+        #r-anchor-boundary:has(.a > .b) { opacity: 0.2; }
+        #r-anchor-desc-boundary:has(.a .b) { opacity: 0.2; }
+        #r-outer-boundary:has(.outer .b) { opacity: 0.2; }
+        #r-desc-ok:has(.a .b .c) { opacity: 0.3; }
+        #r-desc-sibling:has(.a .b .c) { opacity: 0.3; }
+        #r-mixed-dc-ok:has(.a .b > .c) { opacity: 0.4; }
+        #r-mixed-dc-no:has(.a .b > .c) { opacity: 0.4; }
+        #r-mixed-cd-ok:has(.a > .b .c) { opacity: 0.5; }
+        #r-mixed-cd-no:has(.a > .b .c) { opacity: 0.5; }
+        #r-nested-ok:has(.group:has(.inner > .leaf)) { opacity: 0.6; }
+        #r-nested-no:has(.group:has(.inner > .leaf)) { opacity: 0.6; }
+        #r-adj-no:has(.first + .second) { opacity: 0.7; }
+        #r-empty:has(.a > .b) { opacity: 0.8; }
+        #r-deep:has(.mid .leaf) { opacity: 0.9; }
+        #r-deep:has(.mid > .leaf) { width: 999px; }
+    "#;
+    let sheet = compile_stylesheet(css);
+    let index = SelectorIndex::build(&sheet);
+
+    let sym = |s: &str| index.lookup_symbol(s);
+    let cls = |s: &str| [index.lookup_symbol(s).unwrap()];
+    let cls_a = cls("a");
+    let cls_b = cls("b");
+    let cls_c = cls("c");
+    let cls_outer = cls("outer");
+    let cls_group = cls("group");
+    let cls_inner = cls("inner");
+    let cls_leaf = cls("leaf");
+    let cls_first = cls("first");
+    let cls_second = cls("second");
+    let cls_mid = cls("mid");
+
+    let mut out = SmallVec::new();
+
+    // 1. Multi-step child chain: matches a > b > c, rejects a > x > b > c
+    {
+        let nodes = [
+            MatchNode { id_sym: sym("r-child-ok"), id_str: "r-child-ok", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, Some(0.1));
+
+        let nodes_skip = [
+            MatchNode { id_sym: sym("r-child-skip"), id_str: "r-child-skip", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_skip, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+    }
+
+    // 2. Anchor boundary: neither anchor itself nor outer ancestors may satisfy :has() chain steps
+    {
+        // Anchor itself has .a, direct child has .b -> must NOT match :has(.a > .b) or :has(.a .b)
+        let nodes_child = [
+            MatchNode { id_sym: sym("r-anchor-boundary"), id_str: "r-anchor-boundary", classes: &cls_a, children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_child, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+
+        let nodes_desc = [
+            MatchNode { id_sym: sym("r-anchor-desc-boundary"), id_str: "r-anchor-desc-boundary", classes: &cls_a, children: &[1], ..MatchNode::default() },
+            MatchNode { children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_desc, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+
+        // Outer ancestor above anchor has .outer, child of anchor has .b -> must NOT match :has(.outer .b)
+        let nodes_outer = [
+            MatchNode { classes: &cls_outer, children: &[1], ..MatchNode::default() },
+            MatchNode { id_sym: sym("r-outer-boundary"), id_str: "r-outer-boundary", children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_outer, &[0], None, 1, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+    }
+
+    // 3. Multi-step descendant chain + sibling branch backtracking
+    {
+        let nodes_ok = [
+            MatchNode { id_sym: sym("r-desc-ok"), id_str: "r-desc-ok", children: &[1], ..MatchNode::default() },
+            MatchNode { children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[3], ..MatchNode::default() },
+            MatchNode { children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[5], ..MatchNode::default() },
+            MatchNode { children: &[6], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_ok, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, Some(0.3));
+
+        // .a is in first branch, .b -> .c is in second sibling branch -> must NOT match
+        let nodes_sibling = [
+            MatchNode { id_sym: sym("r-desc-sibling"), id_str: "r-desc-sibling", children: &[1, 3], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_sibling, &[], None, 0, &mut out);
+        let (_, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+    }
+
+    // 4. Mixed combinators: (.a .b > .c) and (.a > .b .c)
+    {
+        let nodes_dc_ok = [
+            MatchNode { id_sym: sym("r-mixed-dc-ok"), id_str: "r-mixed-dc-ok", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_dc_ok, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, Some(0.4));
+
+        let nodes_dc_no = [
+            MatchNode { id_sym: sym("r-mixed-dc-no"), id_str: "r-mixed-dc-no", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[3], ..MatchNode::default() },
+            MatchNode { children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_dc_no, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, None);
+
+        let nodes_cd_ok = [
+            MatchNode { id_sym: sym("r-mixed-cd-ok"), id_str: "r-mixed-cd-ok", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[3], ..MatchNode::default() },
+            MatchNode { children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_cd_ok, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, Some(0.5));
+
+        let nodes_cd_no = [
+            MatchNode { id_sym: sym("r-mixed-cd-no"), id_str: "r-mixed-cd-no", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_a, children: &[2], ..MatchNode::default() },
+            MatchNode { children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_b, children: &[4], ..MatchNode::default() },
+            MatchNode { classes: &cls_c, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_cd_no, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, None);
+    }
+
+    // 5. Nested :has()
+    {
+        let nodes_nested_ok = [
+            MatchNode { id_sym: sym("r-nested-ok"), id_str: "r-nested-ok", children: &[1], ..MatchNode::default() },
+            MatchNode { classes: &cls_group, children: &[2], ..MatchNode::default() },
+            MatchNode { classes: &cls_inner, children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_leaf, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_nested_ok, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, Some(0.6));
+
+        let nodes_nested_no = [
+            MatchNode { id_sym: sym("r-nested-no"), id_str: "r-nested-no", children: &[1, 2], ..MatchNode::default() },
+            MatchNode { classes: &cls_group, ..MatchNode::default() },
+            MatchNode { classes: &cls_inner, children: &[3], ..MatchNode::default() },
+            MatchNode { classes: &cls_leaf, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_nested_no, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, None);
+    }
+
+    // 6. Adjacent combinator inside :has() and empty anchor children
+    {
+        let nodes_adj = [
+            MatchNode { id_sym: sym("r-adj-no"), id_str: "r-adj-no", children: &[1, 2], ..MatchNode::default() },
+            MatchNode { classes: &cls_first, ..MatchNode::default() },
+            MatchNode { classes: &cls_second, ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_adj, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, None);
+
+        let nodes_empty = [
+            MatchNode { id_sym: sym("r-empty"), id_str: "r-empty", ..MatchNode::default() },
+        ];
+        index.match_node_in_tree(&nodes_empty, &[], None, 0, &mut out);
+        assert_eq!(index.resolve_cascade(&out).1.opacity, None);
+    }
+
+    // 7. Deep subtree (> 32 levels) spilling SmallVec safely
+    {
+        let depth = 64usize;
+        let child_slots: Vec<[u32; 1]> = (1..=depth).map(|i| [i as u32]).collect();
+        let mut nodes = Vec::with_capacity(depth + 1);
+        nodes.push(MatchNode {
+            id_sym: sym("r-deep"),
+            id_str: "r-deep",
+            children: &child_slots[0],
+            ..MatchNode::default()
+        });
+        for i in 1..=depth {
+            let classes: &[sunrise_abi::css::SymbolId] = if i == 35 {
+                &cls_mid
+            } else if i == depth {
+                &cls_leaf
+            } else {
+                &[]
+            };
+            let children: &[u32] = child_slots.get(i).map_or(&[], <[u32; 1]>::as_slice);
+            nodes.push(MatchNode {
+                classes,
+                children,
+                ..MatchNode::default()
+            });
+        }
+        index.match_node_in_tree(&nodes, &[], None, 0, &mut out);
+        let (taffy, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, Some(0.9));
+        assert_eq!(taffy.width, None);
+    }
+}
+
+#[test]
+fn has_large_subtree_linear_scaling_benchmark() {
+    let css = r#"
+        #anchor:has(.missing-group > .middle > .item) { opacity: 0.5; }
+        #anchor:has(.target-group > .middle > .item) { width: 320px; }
+    "#;
+    let sheet = compile_stylesheet(css);
+    let index = SelectorIndex::build(&sheet);
+
+    let anchor_id = index.lookup_symbol("anchor");
+    let cls_group = [index.lookup_symbol("target-group").unwrap()];
+    let cls_middle = [index.lookup_symbol("middle").unwrap()];
+    let cls_item = [index.lookup_symbol("item").unwrap()];
+
+    let run_bench = |groups: usize, iters: usize| -> std::time::Duration {
+        // Tree layout:
+        //   0: #anchor -> children = [1, 4, 7, ..., 1 + 3*(groups-1)]
+        //   For each g in 0..groups:
+        //     base = 1 + 3*g
+        //     base:     group node (only the last group has .target-group) -> children = [base + 1]
+        //     base + 1: .middle -> children = [base + 2]
+        //     base + 2: .item (leaf)
+        let root_children: Vec<u32> = (0..groups).map(|g| (1 + 3 * g) as u32).collect();
+        let single_children: Vec<[u32; 1]> = (0..groups)
+            .flat_map(|g| {
+                let base = (1 + 3 * g) as u32;
+                [[base + 1], [base + 2]]
+            })
+            .collect();
+
+        let mut nodes = Vec::with_capacity(1 + 3 * groups);
+        nodes.push(MatchNode {
+            id_sym: anchor_id,
+            id_str: "anchor",
+            children: &root_children,
+            ..MatchNode::default()
+        });
+        for g in 0..groups {
+            let group_classes: &[sunrise_abi::css::SymbolId] = if g + 1 == groups { &cls_group } else { &[] };
+            nodes.push(MatchNode {
+                classes: group_classes,
+                children: &single_children[2 * g],
+                ..MatchNode::default()
+            });
+            nodes.push(MatchNode {
+                classes: &cls_middle,
+                children: &single_children[2 * g + 1],
+                ..MatchNode::default()
+            });
+            nodes.push(MatchNode {
+                classes: &cls_item,
+                ..MatchNode::default()
+            });
+        }
+
+        let mut out = SmallVec::new();
+        // Warmup & correctness check
+        index.match_node_in_tree(&nodes, &[], None, 0, &mut out);
+        let (taffy, visual, _) = index.resolve_cascade(&out);
+        assert_eq!(visual.opacity, None);
+        assert_eq!(taffy.width, Some(LengthValue::Px(320.0)));
+
+        let start = Instant::now();
+        for _ in 0..iters {
+            index.match_node_in_tree(black_box(&nodes), &[], None, 0, &mut out);
+            black_box(out.len());
+        }
+        start.elapsed()
+    };
+
+    let iters = 200;
+    let small_elapsed = run_bench(400, iters); // 1,200 descendants
+    let large_elapsed = run_bench(1600, iters); // 4,800 descendants (4x size)
+    let ratio = large_elapsed.as_secs_f64() / small_elapsed.as_secs_f64().max(1e-9);
+
+    eprintln!(
+        "has_large_subtree_linear_scaling_benchmark: 1200_desc={small_elapsed:?}, 4800_desc={large_elapsed:?}, ratio={ratio:.2}x (iters={iters})"
+    );
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        ratio < 8.0,
+        "expected roughly linear scaling (<8x for 4x nodes), got {ratio:.2}x (1200={small_elapsed:?}, 4800={large_elapsed:?})"
+    );
+}
+
+
 
