@@ -1,13 +1,4 @@
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
-use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,23 +11,11 @@ use sunrise_abi::{
 };
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
-use sunrise_data::{
-    DataError, GatewayCompression, GatewayStreamRelay, RestHookOutcome, RestTransport,
-    UpstreamOverride, ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor,
-    ZstdStreamDecompressor,
-};
+use sunrise_data::{DataError, RestHookOutcome, RestTransport};
 use sunrise_gpui::dcomp::ClipRectF;
 use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
-use sunrise_hooks::should_allow_pinned_loopback_cert;
 use sunrise_runtime::SlotEvalResult;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsConnector;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::Role;
-use tokio_tungstenite::WebSocketStream;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 static FULL_SESSION_LOCK: Mutex<()> = Mutex::new(());
@@ -89,8 +68,6 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 fn build_default_session(
     data_dir: &Path,
     transport: Option<Arc<dyn RestTransport>>,
-    enable_proxy: bool,
-    upstream_override: Option<UpstreamOverride>,
 ) -> Arc<SunriseCoreSession> {
     let root = repo_root();
     let mp_dst = data_dir.join("marketplace");
@@ -100,8 +77,6 @@ fn build_default_session(
     cfg.themes_dir = Some(root.join("plugins/themes"));
     cfg.marketplace_dir = Some(mp_dst);
     cfg.rest_transport = transport;
-    cfg.enable_loopback_proxy = enable_proxy;
-    cfg.upstream_override = upstream_override;
     SunriseCoreSession::new(cfg).expect("create core session")
 }
 
@@ -136,11 +111,9 @@ fn load_test_plugins(session: &SunriseCoreSession) {
 fn build_full_session(
     data_dir: &Path,
     transport: Option<Arc<dyn RestTransport>>,
-    enable_proxy: bool,
-    upstream_override: Option<UpstreamOverride>,
 ) -> Arc<SunriseCoreSession> {
     let root = repo_root();
-    let session = build_default_session(data_dir, transport, enable_proxy, upstream_override);
+    let session = build_default_session(data_dir, transport);
     let catalog_ids: Vec<String> = session
         .marketplace()
         .cached_index()
@@ -179,7 +152,7 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
     let transport = Arc::new(RecordingRestTransport::default());
-    let session = build_full_session(tmp.path(), Some(transport.clone()), false, None);
+    let session = build_full_session(tmp.path(), Some(transport.clone()));
 
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
@@ -857,293 +830,6 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
 }
 
 #[test]
-fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
-    let _guard = FULL_SESSION_LOCK.lock();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let upstream_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("upstream tokio rt");
-
-    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-    let upstream_paths_srv = upstream_paths.clone();
-
-    let (upstream_addr, upstream_handle) = upstream_rt.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let paths = upstream_paths_srv.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        let paths = paths.clone();
-                        async move {
-                            let is_ws = req
-                                .headers()
-                                .get(http::header::UPGRADE)
-                                .and_then(|v| v.to_str().ok())
-                                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                                .unwrap_or(false);
-                            if is_ws {
-                                let uri = req.uri().to_string();
-                                let key = req
-                                    .headers()
-                                    .get("sec-websocket-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let accept = derive_accept_key(key.as_bytes());
-                                let use_zstd = uri.contains("zstd-stream");
-                                tokio::spawn(async move {
-                                    if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                        let mut ws = WebSocketStream::from_raw_socket(
-                                            TokioIo::new(upgraded),
-                                            Role::Server,
-                                            None,
-                                        )
-                                        .await;
-                                        let payload = json!({
-                                            "op": 0,
-                                            "t": "MESSAGE_CREATE",
-                                            "s": 1,
-                                            "d": {
-                                                "id": "1300000000000010000",
-                                                "channel_id": "9001",
-                                                "author": { "id": "88", "username": "relay_bot", "discriminator": "0", "bot": false },
-                                                "content": "https://example.org/watch?utm_source=ws&v=7"
-                                            }
-                                        })
-                                        .to_string();
-                                        let wire = if use_zstd {
-                                            let mut enc = ZstdStreamCompressor::new(3).unwrap();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        } else {
-                                            let mut enc = ZlibStreamCompressor::default();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        };
-                                        let _ = ws.send(WsMessage::Binary(Bytes::from(wire))).await;
-                                        let _ = ws.send(WsMessage::Close(None)).await;
-                                    }
-                                });
-                                return Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::SWITCHING_PROTOCOLS)
-                                        .header(http::header::UPGRADE, "websocket")
-                                        .header(http::header::CONNECTION, "Upgrade")
-                                        .header("sec-websocket-accept", accept)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                );
-                            }
-                            paths
-                                .lock()
-                                .push(format!("{} {}", req.method(), req.uri()));
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(br#"{"upstream":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
-        (addr, task)
-    });
-
-    let session = build_full_session(
-        tmp.path(),
-        None,
-        true,
-        Some(UpstreamOverride {
-            target_addr: upstream_addr,
-            use_tls: false,
-            sni_host: None,
-        }),
-    );
-
-    let proxy_addr = session.loopback_proxy_addr().expect("proxy started");
-    let ca = session.ephemeral_ca().expect("ephemeral ca");
-    let thumbprint = session.ca_thumbprint_sha256().expect("ca thumbprint");
-
-    assert!(should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("discord.com"),
-        &thumbprint,
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("o64374.ingest.us.sentry.io"),
-        &thumbprint,
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("discord.com"),
-        &[0u8; 32],
-    ));
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
-        .unwrap();
-    #[allow(deprecated)]
-    let client_tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
-
-    upstream_rt.block_on(async {
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = Request::builder()
-            .method("CONNECT")
-            .uri("o64374.ingest.us.sentry.io:443")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
-            .await
-            .unwrap();
-        let mut head = [0u8; 64];
-        let n = tcp.read(&mut head).await.unwrap();
-        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
-        let tls = TlsConnector::from(client_tls.clone())
-            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
-            .await
-            .unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let sci_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v9/science")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::from_static(br#"{"events":[]}"#)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sci_resp.status(), StatusCode::NO_CONTENT);
-
-        let typing_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v9/channels/9001/typing")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(typing_resp.status(), StatusCode::NO_CONTENT);
-
-        let allowed_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v9/channels/9001/messages")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(allowed_resp.status(), StatusCode::OK);
-        let body = allowed_resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body.as_ref(), br#"{"upstream":true}"#);
-
-        for (query, comp) in [
-            ("?v=10&encoding=json&compress=zlib-stream", GatewayCompression::ZlibStream),
-            ("?v=10&encoding=json&compress=zstd-stream", GatewayCompression::ZstdStream),
-        ] {
-            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
-            tcp.write_all(
-                b"CONNECT gateway.discord.gg:443 HTTP/1.1\r\nHost: gateway.discord.gg:443\r\n\r\n",
-            )
-            .await
-            .unwrap();
-            let mut resp_buf = [0u8; 64];
-            let n = tcp.read(&mut resp_buf).await.unwrap();
-            assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("200"));
-
-            let tls = TlsConnector::from(client_tls.clone())
-                .connect(ServerName::try_from("gateway.discord.gg").unwrap(), tcp)
-                .await
-                .unwrap();
-            let ws_uri = format!("wss://gateway.discord.gg/{query}");
-            let (mut ws, _) = tokio_tungstenite::client_async(ws_uri, tls).await.unwrap();
-            let msg = ws.next().await.unwrap().unwrap();
-            let bin = match msg {
-                WsMessage::Binary(b) => b,
-                other => panic!("expected binary compressed frame for {comp:?}, got {other:?}"),
-            };
-            let plain = match comp {
-                GatewayCompression::ZlibStream => {
-                    let mut dec = ZlibStreamDecompressor::new();
-                    dec.push_chunk(&bin).unwrap().unwrap()
-                }
-                GatewayCompression::ZstdStream => {
-                    let mut dec = ZstdStreamDecompressor::new().unwrap();
-                    dec.decompress_chunk(&bin).unwrap()
-                }
-                GatewayCompression::None => bin.to_vec(),
-            };
-            let parsed: Value = serde_json::from_slice(&plain).unwrap();
-            assert_eq!(parsed["s"], 1);
-            let content = parsed["d"]["content"].as_str().unwrap();
-            assert!(!content.contains("utm_source"), "clean-links must change the ws message: {content}");
-            assert!(content.contains("v=7"));
-        }
-    });
-
-    let seen = upstream_paths.lock().clone();
-    assert_eq!(seen, vec!["GET /api/v9/channels/9001/messages"]);
-
-    let mut relay = GatewayStreamRelay::new(GatewayCompression::ZlibStream).unwrap();
-    let mut enc = ZlibStreamCompressor::default();
-    let frame = enc
-        .compress_frame(
-            br#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"1300000000000020000","channel_id":"9001","author":{"id":"88","username":"u","discriminator":"0","bot":false},"content":"hello"}}"#,
-        )
-        .unwrap();
-    let res = relay
-        .process_inbound_chunk(&frame, session.bridge().gateway_pipeline())
-        .unwrap();
-    assert!(res.wire_bytes.is_some());
-    assert_eq!(relay.seq_tracker().last_upstream_seq(), Some(42));
-
-    session.shutdown();
-    upstream_handle.abort();
-}
-
-#[test]
 fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1242,7 +928,7 @@ fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
 
     load_test_plugins(&session);
 
@@ -1300,7 +986,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     let gpui = session.bridge().gpui();
 
     let sunrise_icon = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg");
@@ -1803,7 +1489,7 @@ fn e2e_silent_typing_says_when_it_hid_your_typing_if_asked_to() {
 
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     session.install_global_ui_callbacks();
     let type_something = || {
         sunrise_hooks::report_dropped_request(HttpMethod::Post, "/channels/4001/typing");
@@ -2221,7 +1907,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         session.handle_chatbar_button_click(&button.id, button.handler_id);
     };
     {
-        let session = build_default_session(tmp.path(), None, false, None);
+        let session = build_default_session(tmp.path(), None);
         assert!(is_hiding());
         session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
             plugin_id: "silent-typing".to_owned(),
@@ -2246,7 +1932,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         wasm_dir.join("my_copy.wasm"),
     )
     .expect("built wasm plugin");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     assert!(!is_hiding(), "the choice is gone after a restart");
     let settings = session.bridge().get_plugin_settings("silent-typing");
     assert_eq!(settings.get("enabled"), Some(&json!(false)));
@@ -2327,7 +2013,7 @@ fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
     std::fs::create_dir_all(&wasm_dir).unwrap();
     let transport = Arc::new(RecordingRestTransport::default());
     let start = || {
-        let session = build_default_session(tmp.path(), Some(transport.clone()), false, None);
+        let session = build_default_session(tmp.path(), Some(transport.clone()));
         session.install_global_ui_callbacks();
         reset_settings_ui_state_for_tests();
         set_active_settings_tab(SunriseSettingsTab::Plugins);
@@ -2405,7 +2091,7 @@ fn e2e_plugins_are_updated_when_discord_starts() {
     use sunrise_gpui::native_settings::NativeSettingsAction;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     let index_path = tmp.path().join("marketplace/index.json");
     let edit = |change: &dyn Fn(&mut Value)| {
         let mut index: Value =
@@ -2471,7 +2157,7 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     session.install_global_ui_callbacks();
     let index_path = tmp.path().join("marketplace/index.json");
     let edit_catalog = |edit: &dyn Fn(&mut Vec<Value>)| {

@@ -1,7 +1,6 @@
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -21,10 +20,10 @@ use sunrise_css::{
     import_legacy_theme,
 };
 use sunrise_data::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EphemeralCa, EventPredicate, HttpRestTransport,
-    InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
+    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EventPredicate, HttpRestTransport,
+    InstalledPluginRecord, MarketplaceClient,
     MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
-    RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
+    RestResponseHookOutcome, RestTransport, SunriseStorageBundle,
     validate_plugin_id, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
@@ -161,8 +160,6 @@ pub struct SunriseSessionConfig {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
-    pub enable_loopback_proxy: bool,
-    pub upstream_override: Option<UpstreamOverride>,
     pub sandbox_mode: bool,
     pub telemetry_blocker_enabled: bool,
     pub live_gateway_replay: bool,
@@ -187,8 +184,6 @@ impl SunriseSessionConfig {
             external_fetch: None,
             web_requests: false,
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
-            enable_loopback_proxy: false,
-            upstream_override: None,
             sandbox_mode: true,
             telemetry_blocker_enabled: true,
             live_gateway_replay: false,
@@ -272,8 +267,6 @@ pub struct SunriseCoreSession {
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
     http_rt: Arc<tokio::runtime::Runtime>,
-    proxy: Mutex<Option<LoopbackProxy>>,
-    ephemeral_ca: Option<Arc<EphemeralCa>>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
     loaded_manifests: RwLock<Vec<PluginManifest>>,
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
@@ -430,24 +423,6 @@ impl SunriseCoreSession {
                 }
             });
 
-        let (ephemeral_ca, proxy) = if config.enable_loopback_proxy {
-            let ca = Arc::new(EphemeralCa::generate()?);
-            let mut proxy_cfg = LoopbackProxyConfig::new(
-                ca.clone(),
-                bridge.gateway_pipeline().clone(),
-                bridge.rest_pipeline().clone(),
-                bridge.rate_limits().clone(),
-            )?
-            .with_shadow_store(bridge.shadow_store().clone());
-            if let Some(upstream) = config.upstream_override {
-                proxy_cfg = proxy_cfg.with_upstream_override(upstream);
-            }
-            let started = tokio_rt.block_on(LoopbackProxy::start(proxy_cfg))?;
-            (Some(ca), Some(started))
-        } else {
-            (None, None)
-        };
-
         let mut mp_cfg = MarketplaceConfig::new(&config.data_dir);
         if let Some(mp_dir) = config.marketplace_dir.clone() {
             mp_cfg.local_catalog_dir = Some(mp_dir);
@@ -474,8 +449,6 @@ impl SunriseCoreSession {
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
             http_rt,
-            proxy: Mutex::new(proxy),
-            ephemeral_ca,
             stylesheet_watcher: Mutex::new(None),
             loaded_manifests: RwLock::new(Vec::new()),
             loaded_themes: RwLock::new(Vec::new()),
@@ -1036,24 +1009,6 @@ impl SunriseCoreSession {
 
     pub fn http_tokio_handle(&self) -> tokio::runtime::Handle {
         self.http_rt.handle().clone()
-    }
-
-    pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::local_addr)
-    }
-
-    pub fn loopback_proxy_url(&self) -> Option<String> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::proxy_url)
-    }
-
-    pub fn ca_thumbprint_sha256(&self) -> Option<[u8; 32]> {
-        self.ephemeral_ca
-            .as_ref()
-            .map(|ca| ca.ca_thumbprint_sha256())
-    }
-
-    pub fn ephemeral_ca(&self) -> Option<&Arc<EphemeralCa>> {
-        self.ephemeral_ca.as_ref()
     }
 
     pub fn loaded_manifests(&self) -> Vec<PluginManifest> {
@@ -3033,9 +2988,6 @@ impl SunriseCoreSession {
 
     pub fn shutdown(&self) {
         *self.stylesheet_watcher.lock() = None;
-        if let Some(proxy) = self.proxy.lock().take() {
-            self.tokio_rt.block_on(proxy.shutdown());
-        }
     }
 }
 
@@ -3152,6 +3104,7 @@ fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     #[test]
     fn a_plugin_that_was_removed_while_it_was_fetched_stays_removed() {

@@ -124,7 +124,7 @@ use sunrise_gpui::wndproc::{
     subclass_phoenix_window,
 };
 use sunrise_hooks::{
-    ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
+    ActionListRegistrar, GatewayFallbackRegistryHook, GatewayInterceptor,
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
@@ -502,7 +502,6 @@ pub struct ActiveHooksBundle {
     pub title_bar_detours: Vec<InlineDetour>,
     pub seam3_detours: Vec<InlineDetour>,
     pub seam1_detours: Vec<InlineDetour>,
-    pub cert_pin: Option<CertVerifyPinHook>,
     pub peek_message_iat: IatHookTable,
     pub background_focus_iat: IatHookTable,
     pub dwrite_iat: IatHookTable,
@@ -552,7 +551,6 @@ impl Default for ActiveHooksBundle {
             title_bar_detours: Vec::new(),
             seam3_detours: Vec::new(),
             seam1_detours: Vec::new(),
-            cert_pin: None,
             peek_message_iat: IatHookTable::new(),
             background_focus_iat: IatHookTable::new(),
             dwrite_iat: IatHookTable::new(),
@@ -666,15 +664,6 @@ impl ActiveHooksBundle {
                     })
                 } {
                     unsafe { self.dwrite_iat.push_hook(hook) };
-                }
-            }
-        }
-
-        if let Some(thumbprint) = session.ca_thumbprint_sha256() {
-            if !is_hook_quarantined(quarantined, "cert_verify_pin") {
-                set_active(boot_state, 3, "cert_verify_pin");
-                if let Ok(pin) = unsafe { CertVerifyPinHook::install(module_base, thumbprint) } {
-                    self.cert_pin = Some(pin);
                 }
             }
         }

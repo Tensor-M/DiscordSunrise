@@ -359,10 +359,6 @@ fn run_entrypoint_bootstrap() {
         );
     }
 
-    let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-
     // For trying out plugins that are not on GitHub yet.
     let local_catalog = std::env::var_os("SUNRISE_MARKETPLACE_DIR")
         .filter(|dir| !dir.is_empty())
@@ -383,8 +379,6 @@ fn run_entrypoint_bootstrap() {
         external_fetch: None,
         web_requests: true,
         rpc: None,
-        enable_loopback_proxy: enable_proxy,
-        upstream_override: None,
         sandbox_mode: isolated,
         telemetry_blocker_enabled: telemetry_enabled,
         live_gateway_replay: true,

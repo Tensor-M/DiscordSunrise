@@ -1303,9 +1303,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let proxy_rt = tokio::runtime::Builder::new_multi_thread()
+        let worker_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("test-proxy")
+            .thread_name("test-worker")
             .enable_all()
             .build()
             .unwrap();
@@ -1322,10 +1322,9 @@ mod tests {
             DEFAULT_POOL_MAX_IDLE_PER_HOST,
         ));
 
-        // Simulate a LoopbackProxy Tokio worker thread invoking both send() and send_async().
         let t_sync = Arc::clone(&transport);
-        let sync_resp = proxy_rt
-            .block_on(proxy_rt.spawn(async move {
+        let sync_resp = worker_rt
+            .block_on(worker_rt.spawn(async move {
                 t_sync.send(
                     &RestRequest {
                         method: HttpMethod::Get,
@@ -1336,13 +1335,13 @@ mod tests {
                     &BTreeMap::new(),
                 )
             }))
-            .expect("sync send inside proxy tokio thread must not panic")
+            .expect("sync send on a worker thread must not panic")
             .expect("sync send ok");
         assert_eq!(sync_resp.status, 200);
 
         let t_async = Arc::clone(&transport);
-        let async_resp = proxy_rt
-            .block_on(proxy_rt.spawn(async move {
+        let async_resp = worker_rt
+            .block_on(worker_rt.spawn(async move {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 t_async.send_async(
                     RestRequest {
@@ -1358,7 +1357,7 @@ mod tests {
                 );
                 rx.await.expect("oneshot")
             }))
-            .expect("async send inside proxy tokio thread must not panic")
+            .expect("async send on a worker thread must not panic")
             .expect("async send ok");
         assert_eq!(async_resp.status, 200);
 

@@ -9,7 +9,6 @@ bitflags! {
         const FONT_OVERRIDE      = 1 << 2;
         const WINDOW_SUBCLASS    = 1 << 3;
         const SANDBOX_SHIELD     = 1 << 4;
-        const LOCAL_PROXY_NET    = 1 << 5;
 
         const TRACKING_ALLOC     = 1 << 10;
         const GATEWAY_DISPATCH   = 1 << 11;
@@ -59,7 +58,6 @@ impl SunriseCaps {
             | Self::FONT_OVERRIDE
             | Self::WINDOW_SUBCLASS
             | Self::SANDBOX_SHIELD
-            | Self::LOCAL_PROXY_NET
     }
 
     pub fn tier1() -> Self {

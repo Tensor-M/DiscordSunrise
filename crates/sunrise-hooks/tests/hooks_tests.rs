@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha256};
 use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
     CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
@@ -1271,38 +1270,7 @@ fn restart_after_update_goes_through_launcher() {
 }
 
 #[test]
-fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
-    let fake_ca_der = b"SUNRISE-EPHEMERAL-CA-DER-BYTES";
-    let mut hasher = Sha256::new();
-    hasher.update(fake_ca_der);
-    let pin: [u8; 32] = hasher.finalize().into();
-
-    assert!(should_allow_pinned_loopback_cert(
-        &[b"leaf-der", fake_ca_der],
-        Some("discord.com"),
-        &pin
-    ));
-    assert!(should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("gateway.discord.gg"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("example.com"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[b"wrong-ca"],
-        Some("discord.com"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("sentry.discord.com"),
-        &pin
-    ));
-
+fn relaunch_bounce_actions_and_telemetry_guard() {
     let launcher = Path::new(r"C:\Sunrise\sunrise-launcher.exe");
     match classify_process_launch(
         Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),

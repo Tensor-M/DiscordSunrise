@@ -5,8 +5,6 @@ use parking_lot::RwLock;
 use regex::Regex;
 use sunrise_abi::{HttpMethod, RestResponse};
 
-use crate::ca::normalize_dns_host;
-
 pub const BLOCKED_TELEMETRY_HOSTS: &[&str] = &[
     "sentry.io",
     "datadog.discord.tools",
@@ -52,6 +50,16 @@ pub struct TelemetryBlockStats {
     pub crash_reports: u64,
     pub sentry: u64,
     pub other: u64,
+}
+
+fn normalize_dns_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let stripped = if trimmed.ends_with("..") {
+        trimmed
+    } else {
+        trimmed.strip_suffix('.').unwrap_or(trimmed)
+    };
+    stripped.to_ascii_lowercase()
 }
 
 pub struct TelemetryBlocker {
