@@ -20,8 +20,7 @@ use sunrise_abi::{
     GuildRecord,
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
     ModalSpec, ReplyMove,
-    NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec,
-    PluginTitleBarButtonQuotaTracker, PresenceRecord,
+    NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
     SlotStatus, Snowflake, StorageProvider, StylesheetRegistry, SyntheticGatewayInjector,
@@ -233,7 +232,6 @@ pub struct SunriseHostBridge {
     plugin_settings_sections: RwLock<Vec<PluginSettingsSectionSpec>>,
     plugin_settings_schemas: DashMap<String, Vec<PluginSettingDef>>,
     plugin_svg_assets: RwLock<BTreeMap<String, Vec<String>>>,
-    title_bar_button_quotas: Mutex<PluginTitleBarButtonQuotaTracker>,
     handler_tokens: RwLock<HandlerTokenTable>,
 }
 
@@ -292,7 +290,6 @@ impl SunriseHostBridge {
             plugin_settings_sections: RwLock::new(Vec::new()),
             plugin_settings_schemas: DashMap::new(),
             plugin_svg_assets: RwLock::new(BTreeMap::new()),
-            title_bar_button_quotas: Mutex::new(PluginTitleBarButtonQuotaTracker::new()),
             handler_tokens: RwLock::new(HandlerTokenTable::default()),
         })
     }
@@ -1115,31 +1112,20 @@ impl SlotCommitSink for SunriseHostBridge {
 
     fn upsert_title_bar_button(&self, mut spec: TitleBarButtonSpec) -> Result<(), BridgeError> {
         validate_title_bar_button_spec(&spec)?;
-        self.title_bar_button_quotas.lock().check_can_upsert(&spec)?;
         spec.handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
         if let Some(outside) = spec.outside_handler_id {
             spec.outside_handler_id = Some(self.alloc_host_handler(&spec.plugin_id, outside));
         }
-        let plugin_id = spec.plugin_id.clone();
-        let button_id = spec.button_id.clone();
-        title_bar_buttons::upsert_title_bar_button(spec)?;
-        self.title_bar_button_quotas
-            .lock()
-            .record_upserted(&plugin_id, button_id);
-        Ok(())
+        title_bar_buttons::upsert_title_bar_button(spec)
     }
 
     fn remove_title_bar_button(&self, plugin_id: &str, button_id: &str) -> Result<(), BridgeError> {
         title_bar_buttons::remove_title_bar_button(plugin_id, button_id);
-        self.title_bar_button_quotas
-            .lock()
-            .record_removed(plugin_id, button_id);
         Ok(())
     }
 
     fn clear_plugin_title_bar_buttons(&self, plugin_id: &str) -> Result<(), BridgeError> {
         title_bar_buttons::clear_title_bar_buttons(plugin_id);
-        self.title_bar_button_quotas.lock().clear_active(plugin_id);
         Ok(())
     }
 
