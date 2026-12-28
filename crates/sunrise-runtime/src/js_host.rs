@@ -127,7 +127,9 @@ impl Loader for VirtualModuleStore {
             // SAFETY: Bytecode was produced in-process by `Module::write(false)` from the
             // compile-time embedded module source and lives in a `'static` `OnceLock` buffer,
             // satisfying QuickJS's `JS_READ_OBJ_ROM_DATA` lifetime requirement.
-            VirtualModule::Bytecode(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
+            VirtualModule::Bytecode(bytes) => {
+                memory::unlimited(|| unsafe { Module::load(ctx.clone(), bytes) })
+            }
         }
     }
 }
@@ -3852,7 +3854,7 @@ mod dispatch_tests {
     impl sunrise_abi::MediaControl for DummyBridge {
         fn watch_media(&self, _: sunrise_abi::MediaApp, _: &str, _: u32) -> Result<(), BridgeError> { Ok(()) }
         fn unwatch_media(&self, _: u32) {}
-        fn media_heard(&self, _: u32) {}
+        fn media_heard(&self, _: &str, _: u32) {}
         fn media_state(&self, _: sunrise_abi::MediaApp) -> Option<sunrise_abi::MediaState> { None }
         fn control_media(&self, _: sunrise_abi::MediaApp, _: sunrise_abi::MediaCommand) -> Result<(), BridgeError> { Ok(()) }
     }
