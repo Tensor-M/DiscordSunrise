@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -31,6 +31,7 @@ static DISCORDS_WIDTH: Mutex<Option<f32>> = Mutex::new(None);
 static IS_PROFILE_WIDER: AtomicBool = AtomicBool::new(false);
 static IS_REDRAW_PLANNED: AtomicBool = AtomicBool::new(false);
 static IS_ORDER_SAID: AtomicBool = AtomicBool::new(false);
+static NAME_OFFSET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 thread_local! {
     static HAS_DM_LIST: Cell<bool> = const { Cell::new(false) };
@@ -55,6 +56,12 @@ pub fn install_profile_width_orig_ptr(orig: *mut c_void) {
 #[doc(hidden)]
 pub fn open_dm_list_for_tests(is_open: bool) {
     IS_DM_LIST_OPEN.store(is_open, Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_name_offset_for_tests() {
+    NAME_OFFSET.store(usize::MAX, Ordering::Relaxed);
 }
 
 fn width_from_rules(name: &str) -> Option<f32> {
@@ -184,9 +191,40 @@ pub(crate) fn rule_changed(rule: &GuiMutationRule) {
 pub(crate) type NodeChild = [u64; 4];
 const NAMED_ELEMENT: u32 = 10;
 const NAMED_ELEMENT_SIZE: usize = 0x168;
-const PROFILE_PART: &[u8] = b"panel";
-const CHAT_PART: &[u8] = b"page";
-const MAX_PARTS: usize = 16;
+const NAMED_ELEMENT_WORDS: usize = NAMED_ELEMENT_SIZE / 8;
+const PROFILE_PART: PartPattern = PartPattern::new(b"panel");
+const CHAT_PART: PartPattern = PartPattern::new(b"page");
+pub(crate) const MAX_PARTS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PartPattern {
+    value: u64,
+    mask: u64,
+}
+
+impl PartPattern {
+    const fn new(name: &[u8]) -> Self {
+        assert!(name.len() < 8);
+        let mut bytes = [0u8; 8];
+        bytes[0] = name.len() as u8;
+        let mut i = 0;
+        while i < name.len() {
+            bytes[i + 1] = name[i];
+            i += 1;
+        }
+        let bits = (name.len() + 1) * 8;
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        Self {
+            value: u64::from_le_bytes(bytes),
+            mask,
+        }
+    }
+
+    #[inline(always)]
+    const fn matches(self, word: u64) -> bool {
+        (word & self.mask) == self.value
+    }
+}
 
 pub(crate) fn is_profile_wider() -> bool {
     IS_PROFILE_WIDER.load(Ordering::Relaxed)
@@ -199,37 +237,75 @@ pub(crate) unsafe fn bring_profile_forward<'a>(
     children: &mut [NodeChild],
     inside: impl Fn(&NodeChild) -> Option<&'a [NodeChild]>,
 ) {
-    if children.len() < 2 || children.len() > MAX_PARTS {
+    if !(2..=MAX_PARTS).contains(&children.len()) {
         return;
     }
-    let is_chat = |child: &NodeChild| unsafe { is_part(child, CHAT_PART) };
-    let Some(chat) = children.iter().position(is_chat) else {
+    let Some((chat, chat_offset)) = children
+        .iter()
+        .enumerate()
+        .find_map(|(index, child)| unsafe { find_part_offset(child, CHAT_PART) }.map(|offset| (index, offset)))
+    else {
         return;
     };
-    let has_profile = |child: &NodeChild| {
-        let inside = inside(child).unwrap_or_default();
-        inside.len() <= MAX_PARTS
-            && std::iter::once(child).chain(inside).any(|part| unsafe { is_part(part, PROFILE_PART) })
+    if chat == 0 {
+        return;
+    }
+    let find_profile = |child: &NodeChild| -> Option<usize> {
+        if child[0] as u32 == NAMED_ELEMENT {
+            return unsafe { find_part_offset(child, PROFILE_PART) };
+        }
+        let inner = inside(child)?;
+        (inner.len() <= MAX_PARTS)
+            .then(|| inner.iter().find_map(|part| unsafe { find_part_offset(part, PROFILE_PART) }))
+            .flatten()
     };
-    let profile = children.iter().position(has_profile);
+    let found_profile = children[..chat]
+        .iter()
+        .enumerate()
+        .find_map(|(index, child)| find_profile(child).map(|offset| (index, offset)));
+    let profile = found_profile.map(|(index, _)| index);
+    if let Some((_, profile_offset)) = found_profile
+        && profile_offset == chat_offset
+    {
+        let _ = NAME_OFFSET.compare_exchange(
+            usize::MAX,
+            chat_offset,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
     if !IS_ORDER_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(?profile, chat, parts = children.len(), "profile in front");
     }
-    if let Some(profile) = profile.filter(|profile| *profile < chat) {
+    if let Some(profile) = profile {
         children[profile..=chat].rotate_left(1);
     }
 }
 
-unsafe fn is_part(child: &NodeChild, name: &[u8]) -> bool {
+#[inline]
+unsafe fn read_named_word(element: usize, word_index: usize) -> u64 {
+    u64::from_le(unsafe { (element as *const u64).add(word_index).read_unaligned() })
+}
+
+#[inline]
+unsafe fn find_part_offset(child: &NodeChild, pattern: PartPattern) -> Option<usize> {
     let element = child[1] as usize;
     if child[0] as u32 != NAMED_ELEMENT || !is_plausible_ptr(element) {
-        return false;
+        return None;
     }
-    // A short text is its length and then its letters.
-    let bytes = unsafe { std::slice::from_raw_parts(element as *const u8, NAMED_ELEMENT_SIZE) };
-    bytes.chunks_exact(8).enumerate().any(|(at, word)| {
-        word[0] as usize == name.len() && bytes[at * 8 + 1..].starts_with(name)
-    })
+    let cached = NAME_OFFSET.load(Ordering::Relaxed);
+    if cached < NAMED_ELEMENT_WORDS {
+        let word = unsafe { read_named_word(element, cached) };
+        return pattern.matches(word).then_some(cached);
+    }
+    // A short text is its length and then its letters, stored in an 8-byte-aligned slot.
+    for word_index in 0..NAMED_ELEMENT_WORDS {
+        let word = unsafe { read_named_word(element, word_index) };
+        if pattern.matches(word) {
+            return Some(word_index);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -250,16 +326,23 @@ mod tests {
         assert_eq!(enter("composer-area").also_named, None);
     }
 
+    static OFFSET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_part_at(offset: usize, name: &str) -> u64 {
+        let mut element = [0u8; NAMED_ELEMENT_SIZE];
+        element[offset] = name.len() as u8;
+        element[offset + 1..offset + 1 + name.len()].copy_from_slice(name.as_bytes());
+        Box::leak(Box::new(std::array::from_fn::<u64, NAMED_ELEMENT_WORDS, _>(|at| {
+            u64::from_le_bytes(element[at * 8..at * 8 + 8].try_into().unwrap())
+        })))
+        .as_ptr() as u64
+    }
+
     #[test]
     fn the_profile_is_painted_over_the_chat_and_the_others_keep_their_order() {
-        let part = |name: &str| {
-            let mut element = [0u8; NAMED_ELEMENT_SIZE];
-            element[40] = name.len() as u8;
-            element[41..41 + name.len()].copy_from_slice(name.as_bytes());
-            Box::leak(Box::new(std::array::from_fn::<u64, { NAMED_ELEMENT_SIZE / 8 }, _>(|at| {
-                u64::from_le_bytes(element[at * 8..at * 8 + 8].try_into().unwrap())
-            }))).as_ptr() as u64
-        };
+        let _guard = OFFSET_TEST_LOCK.lock();
+        reset_name_offset_for_tests();
+        let part = |name: &str| make_part_at(40, name);
         let [list, handle, panel, page, layer] = ["list", "handle", "panel", "page", "devtools"].map(part);
         let child = |element: u64| [u64::from(NAMED_ELEMENT), element, 0, 0];
         let boxed: &'static [NodeChild] = Box::leak(vec![child(panel)].into_boxed_slice());
@@ -274,5 +357,97 @@ mod tests {
         assert_eq!(order([page, panel].map(child).to_vec()), [page, panel]);
         assert_eq!(order([list, panel].map(child).to_vec()), [list, panel], "no chat");
         assert_eq!(order(vec![[0, panel, 0, 0], child(page)]), [panel, page], "not an element");
+    }
+
+    #[test]
+    fn cached_offset_reads_only_confirmed_word_and_narrows_profile_scan_before_chat() {
+        let _guard = OFFSET_TEST_LOCK.lock();
+        reset_name_offset_for_tests();
+        let child = |element: u64| [u64::from(NAMED_ELEMENT), element, 0, 0];
+
+        // Mismatched offsets between "panel" (40) and "page" (48) must rotate via fallback
+        // without locking the cache.
+        let panel_mismatched = make_part_at(40, "panel");
+        let page_mismatched = make_part_at(48, "page");
+        let mut mismatched = [child(panel_mismatched), child(page_mismatched)];
+        unsafe { bring_profile_forward(&mut mismatched, |_| None) };
+        assert_eq!(NAME_OFFSET.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!([mismatched[0][1], mismatched[1][1]], [page_mismatched, panel_mismatched]);
+
+        // Matching offsets (byte 40 == word 5) lock the cache to word 5.
+        let panel_40 = make_part_at(40, "panel");
+        let page_40 = make_part_at(40, "page");
+        let mut matched = [child(panel_40), child(page_40)];
+        unsafe { bring_profile_forward(&mut matched, |_| None) };
+        assert_eq!(NAME_OFFSET.load(Ordering::Relaxed), 5);
+        assert_eq!([matched[0][1], matched[1][1]], [page_40, panel_40]);
+
+        // With word 5 cached, an element placing "page"/"panel" at byte 48 (word 6) is NOT
+        // matched (proving O(1) single-word lookup at the cached offset).
+        let panel_48 = make_part_at(48, "panel");
+        let page_48 = make_part_at(48, "page");
+        let mut wrong_offset = [child(panel_48), child(page_48)];
+        unsafe { bring_profile_forward(&mut wrong_offset, |_| None) };
+        assert_eq!([wrong_offset[0][1], wrong_offset[1][1]], [panel_48, page_48]);
+
+        // When chat == 0, bring_profile_forward returns early without calling `inside`.
+        let wrapper_after = [0, 2, 0, 0];
+        let mut chat_first = [child(page_40), wrapper_after];
+        let visited_wrappers = std::cell::RefCell::new(Vec::new());
+        unsafe {
+            bring_profile_forward(&mut chat_first, |c| {
+                visited_wrappers.borrow_mut().push(c[1]);
+                None
+            });
+        }
+        assert!(visited_wrappers.borrow().is_empty(), "chat == 0 must return early");
+
+        // When chat > 0, `inside` is only called for non-NAMED_ELEMENT siblings strictly before chat.
+        let wrapper_before = [0, 1, 0, 0];
+        let list_40 = make_part_at(40, "list");
+        let mut mixed = [child(list_40), wrapper_before, child(page_40), wrapper_after];
+        unsafe {
+            bring_profile_forward(&mut mixed, |c| {
+                visited_wrappers.borrow_mut().push(c[1]);
+                None
+            });
+        }
+        assert_eq!(
+            *visited_wrappers.borrow(),
+            vec![1],
+            "only wrappers before chat should be inspected"
+        );
+    }
+
+    #[test]
+    fn benchmark_non_matching_named_element_containers() {
+        let _guard = OFFSET_TEST_LOCK.lock();
+        reset_name_offset_for_tests();
+        let child = |element: u64| [u64::from(NAMED_ELEMENT), element, 0, 0];
+        let mut warmup = [make_part_at(40, "panel"), make_part_at(40, "page")].map(child);
+        unsafe { bring_profile_forward(&mut warmup, |_| None) };
+        assert_eq!(NAME_OFFSET.load(Ordering::Relaxed), 5);
+
+        let names = ["list", "handle", "header", "content", "footer", "toolbar", "badge", "avatar"];
+        let mut containers: Vec<[NodeChild; 8]> = (0..64)
+            .map(|_| names.map(|n| child(make_part_at(40, n))))
+            .collect();
+
+        let rounds = 200usize;
+        let samples = 5usize;
+        let mut ns_per_call = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                for children in &mut containers {
+                    unsafe { bring_profile_forward(std::hint::black_box(children.as_mut_slice()), |_| None) };
+                }
+            }
+            let total_calls = (rounds * containers.len()) as f64;
+            ns_per_call.push(start.elapsed().as_nanos() as f64 / total_calls);
+        }
+        ns_per_call.sort_by(|a, b| a.total_cmp(b));
+        let median = ns_per_call[samples / 2];
+        eprintln!("bring_profile_forward non-matching batch (8 NAMED_ELEMENT children): median {median:.1} ns/call");
     }
 }
