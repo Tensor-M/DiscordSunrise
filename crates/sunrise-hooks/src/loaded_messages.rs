@@ -11,15 +11,16 @@ use sunrise_abi::{
 };
 
 use crate::chat_commands::{call_target, decode, single};
-use crate::chat_reply::functions_with_texts;
 use crate::pe::PeImage;
-use crate::solver::TextXrefIndex;
 use crate::removed_messages::solve_remove_message;
+use crate::solver::SectionIndex;
 use crate::timeline::{
     solve_message_size, solve_timeline, solve_timeline_clock, solve_timeline_update,
 };
 
 const READING_FAILED: &[u8] = b"bot message didn't parse";
+
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[READING_FAILED];
 const NOT_A_MESSAGE: u32 = 2;
 const MAX_READER_LEN: u32 = 0x80;
 const MAX_ARGS: usize = 8;
@@ -86,26 +87,26 @@ unsafe extern "C" fn message_from_json_detour(
 
 pub(crate) fn insert_messages(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
-    let Some(message_from_json) = solve_message_from_json(pe, xref_index) else {
+    let Some(message_from_json) = solve_message_from_json(pe, index) else {
         return;
     };
     table.rvas.insert(RVA_MESSAGE_FROM_JSON.to_owned(), message_from_json.into());
     let timeline = table
         .offset(OFF_MESSAGE_TYPE)
         .zip(table.offset(OFF_ITEM_ID))
-        .and_then(|(type_off, item_id_off)| solve_timeline(pe, type_off, item_id_off));
+        .and_then(|(type_off, item_id_off)| solve_timeline(pe, index, type_off, item_id_off));
     let Some(timeline) = timeline else {
         return;
     };
     let Some(message_size) =
-        solve_message_size(pe, xref_index, message_from_json, timeline.message_id_off)
+        solve_message_size(pe, index.text, message_from_json, timeline.message_id_off)
     else {
         return;
     };
-    let update = solve_timeline_update(pe, xref_index, timeline.rows);
+    let update = solve_timeline_update(pe, index, timeline.rows);
     let clock = update.and_then(|update| solve_timeline_clock(pe, update));
     for (key, rva) in [
         (RVA_TIMELINE_ROWS, Some(timeline.rows)),
@@ -113,7 +114,7 @@ pub(crate) fn insert_messages(
         (RVA_MESSAGE_DROP, Some(timeline.drop_message)),
         (RVA_TIMELINE_UPDATE, update),
         (RVA_CLIENT_NOW, clock.map(|clock| clock.now)),
-        (RVA_REMOVE_MESSAGE, solve_remove_message(pe)),
+        (RVA_REMOVE_MESSAGE, solve_remove_message(pe, index)),
     ] {
         if let Some(rva) = rva {
             table.rvas.insert(key.to_owned(), rva.into());
@@ -131,8 +132,10 @@ pub(crate) fn insert_messages(
     }
 }
 
-fn solve_message_from_json(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32> {
-    let [functions] = functions_with_texts(pe, xref_index, [READING_FAILED]);
+fn solve_message_from_json(pe: &PeImage, index: &SectionIndex<'_>) -> Option<u32> {
+    let [functions] = index
+        .rdata
+        .functions_with_texts(pe, index.text, [READING_FAILED]);
     let readers = functions.iter().filter_map(|&rva| {
         let code = decode(pe, pe.find_function(rva)?);
         single(

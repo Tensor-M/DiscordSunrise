@@ -175,6 +175,10 @@ export interface StoreClient extends PresencesClient {
   currentCall(): CurrentCall | null;
   getPresence(userId: Snowflake | number): PresenceRecord | null;
   getRelationships(): RelationshipRecord[];
+  getRelationship(userId: Snowflake | number): RelationshipRecord | null;
+  getUsers(ids: (Snowflake | number)[]): UserRecord[];
+  getGuilds(ids: (Snowflake | number)[]): GuildRecord[];
+  findDmChannel(userId: Snowflake | number): ChannelRecord | null;
   isMessageDeleted(id: Snowflake | number): boolean;
   getMessageEdits(id: Snowflake | number): MessageEdit[];
   getReadState(channelId: Snowflake | number): ReadStateRecord | null;
@@ -504,6 +508,48 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
     getVoiceState: (userId) => parseJsonOrNull<VoiceStateRecord>(resolveHost().store.getVoiceState(toSnowflake(userId))),
     getPresence: (userId) => parseJsonOrNull<PresenceRecord>(resolveHost().store.getPresence(toSnowflake(userId))),
     getRelationships: () => parseJsonOrNull<RelationshipRecord[]>(resolveHost().store.getRelationships()) ?? [],
+    getRelationship: (userId) => {
+      const raw = resolveHost().store;
+      const target = toSnowflake(userId);
+      if (typeof raw.getRelationship === "function") {
+        return parseJsonOrNull<RelationshipRecord>(raw.getRelationship(target));
+      }
+      const all = parseJsonOrNull<RelationshipRecord[]>(raw.getRelationships()) ?? [];
+      return all.find((r) => String(r.user_id) === target) ?? null;
+    },
+    getUsers: (ids) => {
+      if (ids.length === 0) return [];
+      const raw = resolveHost().store;
+      if (typeof raw.getUsers === "function") {
+        return parseJsonOrNull<UserRecord[]>(raw.getUsers(JSON.stringify(ids.map(toSnowflake)))) ?? [];
+      }
+      const out: UserRecord[] = [];
+      for (const id of ids) {
+        const user = parseJsonOrNull<UserRecord>(raw.getUser(toSnowflake(id)));
+        if (user) out.push(user);
+      }
+      return out;
+    },
+    getGuilds: (ids) => {
+      if (ids.length === 0) return [];
+      const raw = resolveHost().store;
+      if (typeof raw.getGuilds === "function") {
+        return parseJsonOrNull<GuildRecord[]>(raw.getGuilds(JSON.stringify(ids.map(toSnowflake)))) ?? [];
+      }
+      const out: GuildRecord[] = [];
+      for (const id of ids) {
+        const guild = parseJsonOrNull<GuildRecord>(raw.getGuild(toSnowflake(id)));
+        if (guild) out.push(guild);
+      }
+      return out;
+    },
+    findDmChannel: (userId) => {
+      const raw = resolveHost().store;
+      if (typeof raw.findDmChannel === "function") {
+        return parseJsonOrNull<ChannelRecord>(raw.findDmChannel(toSnowflake(userId)));
+      }
+      return null;
+    },
     isMessageDeleted: (id) => Boolean(resolveHost().store.isMessageDeleted(toSnowflake(id))),
     getMessageEdits: (id) => parseJsonOrNull<MessageEdit[]>(resolveHost().store.getMessageEdits(toSnowflake(id))) ?? [],
     getReadState: (channelId) =>

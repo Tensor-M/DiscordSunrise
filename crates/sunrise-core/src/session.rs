@@ -1,9 +1,10 @@
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
@@ -18,7 +19,7 @@ use sunrise_css::{
     import_legacy_theme,
 };
 use sunrise_data::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, EphemeralCa, EventPredicate, HttpRestTransport,
+    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EphemeralCa, EventPredicate, HttpRestTransport,
     InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
     MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
     RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
@@ -200,15 +201,53 @@ const CONFIG_UPDATE_PLUGINS: &str = "_sunrise_update_plugins";
 const LOADING_CATALOG: &str = "Loading the list of plugins.";
 /// Opening the Marketplace looks for new plugins if the last look is longer ago.
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+/// Maximum number of concurrent plugin package downloads during startup auto-updates.
+const PLUGIN_UPDATE_CONCURRENCY: usize = 4;
 /// How long Discord may take longer to close so that the last changes get saved.
 const LOADED_MESSAGES_PER_CALL: usize = 50;
 const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
+#[derive(Default)]
+struct CatalogRefreshState {
+    checked_at: Option<Instant>,
+    in_flight: bool,
+    last_error: Option<String>,
+}
+
+struct CatalogRefreshGuard<'a> {
+    state: &'a Mutex<CatalogRefreshState>,
+    done: &'a Condvar,
+    finished: bool,
+}
+
+impl<'a> CatalogRefreshGuard<'a> {
+    fn finish(mut self, last_error: Option<String>) {
+        let mut state = self.state.lock();
+        state.in_flight = false;
+        state.checked_at = Some(Instant::now());
+        state.last_error = last_error;
+        self.finished = true;
+        self.done.notify_all();
+    }
+}
+
+impl Drop for CatalogRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut state = self.state.lock();
+            state.in_flight = false;
+            state.last_error = Some("catalog refresh aborted".to_owned());
+            self.done.notify_all();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LoadedPluginSource {
     path: PathBuf,
     manifest: PluginManifest,
+    permission_names: Vec<String>,
     is_wasm: bool,
     wasm_scopes: Vec<String>,
     asks_for: Vec<String>,
@@ -220,8 +259,9 @@ pub struct SunriseCoreSession {
     runtime: Arc<SunriseRuntime>,
     marketplace: Arc<MarketplaceClient>,
     marketplace_status: RwLock<String>,
-    /// Locked while the registry is being asked.
-    catalog_checked_at: Mutex<Option<Instant>>,
+    /// Short-locked catalog refresh coordination state (never held across network I/O).
+    catalog_refresh: Mutex<CatalogRefreshState>,
+    catalog_refresh_done: Condvar,
     /// The last install that was asked for, for each plugin that is being fetched.
     wanted_installs: Mutex<BTreeMap<String, u64>>,
     plugin_categories: RwLock<BTreeMap<String, String>>,
@@ -407,6 +447,7 @@ impl SunriseCoreSession {
             mp_cfg.local_catalog_dir = Some(mp_dir);
         }
         mp_cfg.registry_url = config.registry_url;
+        mp_cfg.allow_loopback_http = config.sandbox_mode;
         let marketplace = Arc::new(MarketplaceClient::with_runtime(
             mp_cfg,
             tokio_rt.handle().clone(),
@@ -421,7 +462,8 @@ impl SunriseCoreSession {
             runtime,
             marketplace,
             marketplace_status: RwLock::new(marketplace_status),
-            catalog_checked_at: Mutex::new(None),
+            catalog_refresh: Mutex::new(CatalogRefreshState::default()),
+            catalog_refresh_done: Condvar::new(),
             wanted_installs: Mutex::new(BTreeMap::new()),
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
@@ -469,33 +511,70 @@ impl SunriseCoreSession {
 
     /// Looks for new plugins. This can take as long as the registry takes to answer.
     pub fn refresh_marketplace(&self) -> Result<usize, CoreError> {
-        let mut checked_at = self.catalog_checked_at.lock();
-        *checked_at = Some(Instant::now());
+        {
+            let mut state = self.catalog_refresh.lock();
+            if state.in_flight {
+                while state.in_flight {
+                    self.catalog_refresh_done.wait(&mut state);
+                }
+                if let Some(err) = state.last_error.clone() {
+                    return Err(CoreError::Data(DataError::Proxy(
+                        err.trim_start_matches("proxy error: ").to_owned(),
+                    )));
+                }
+                drop(state);
+                let count = self
+                    .marketplace
+                    .cached_index_arc()
+                    .map_or(0, |index| index.plugins.len());
+                return Ok(count);
+            }
+            state.in_flight = true;
+            state.checked_at = Some(Instant::now());
+            state.last_error = None;
+        }
+        let guard = CatalogRefreshGuard {
+            state: &self.catalog_refresh,
+            done: &self.catalog_refresh_done,
+            finished: false,
+        };
         if self.marketplace.cached_index_arc().is_none() {
             LOADING_CATALOG.clone_into(&mut self.marketplace_status.write());
             self.sync_native_settings_snapshot();
         }
         let loaded = self.marketplace.load_index();
+        let error_msg = loaded.as_ref().err().map(ToString::to_string);
         *self.marketplace_status.write() = match &loaded {
             Ok(_) => describe_catalog(&self.marketplace, true),
             Err(err) => format!("The list of plugins could not be loaded: {err}"),
         };
         self.sync_native_settings_snapshot();
         invalidate_phoenix_window();
+        guard.finish(error_msg);
         Ok(loaded?.plugins.len())
     }
 
     /// Looks for new plugins, unless it has done so a short while ago.
     pub(crate) fn refresh_old_marketplace(&self) {
-        let is_recent = match self.catalog_checked_at.try_lock() {
-            Some(checked_at) => checked_at.is_some_and(|at| at.elapsed() < CATALOG_MAX_AGE),
-            None => true,
+        let is_recent = {
+            let state = self.catalog_refresh.lock();
+            state.in_flight
+                || state
+                    .checked_at
+                    .is_some_and(|at| at.elapsed() < CATALOG_MAX_AGE)
         };
         if is_recent {
             return;
         }
         if let Err(err) = self.refresh_marketplace() {
             tracing::warn!(error = %err, "could not look for new plugins");
+        }
+    }
+
+    fn wait_for_catalog_refresh(&self) {
+        let mut state = self.catalog_refresh.lock();
+        while state.in_flight {
+            self.catalog_refresh_done.wait(&mut state);
         }
     }
 
@@ -517,7 +596,7 @@ impl SunriseCoreSession {
             return;
         }
         // The Marketplace can be asking for the catalog already.
-        drop(self.catalog_checked_at.lock());
+        self.wait_for_catalog_refresh();
         let is_old = self.marketplace.registry_url().is_some()
             && self.marketplace.last_source() != Some(MarketplaceSource::Remote);
         if is_old {
@@ -526,9 +605,19 @@ impl SunriseCoreSession {
         let Some(index) = self.marketplace.cached_index_arc() else {
             return;
         };
+        let catalog_by_id: HashMap<&str, &MarketplaceEntry> = index
+            .plugins
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+
+        let mut candidates = Vec::new();
         for installed in self.marketplace.list_installed().unwrap_or_default() {
-            let entry = index.plugins.iter().find(|entry| entry.id == installed.id);
-            let Some(entry) = entry.filter(|entry| self.is_outdated(&installed, entry)) else {
+            let Some(entry) = catalog_by_id
+                .get(installed.id.as_str())
+                .copied()
+                .filter(|entry| self.is_outdated(&installed, entry))
+            else {
                 continue;
             };
             if self.wants_more_permissions(entry) {
@@ -536,24 +625,64 @@ impl SunriseCoreSession {
                 continue;
             }
             let request = self.begin_marketplace_install(&entry.id);
-            match self.fetch_marketplace_package(&entry.id) {
-                Ok(package) => {
-                    tracing::info!(plugin = %entry.id, version = %entry.version, "updating a plugin");
-                    self.queue_ui_job(UiJob::InstallPackage {
-                        plugin_id: entry.id.clone(),
-                        request,
-                        package: Ok(package),
+            candidates.push((entry.id.clone(), entry.version.clone(), request));
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let worker_count = candidates.len().min(PLUGIN_UPDATE_CONCURRENCY);
+        let next_idx = AtomicUsize::new(0);
+
+        if worker_count == 1 {
+            let (plugin_id, version, request) = &candidates[0];
+            self.fetch_update_candidate(plugin_id, version, *request);
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((plugin_id, version, request)) = candidates.get(idx) else {
+                            break;
+                        };
+                        self.fetch_update_candidate(plugin_id, version, *request);
                     });
                 }
-                Err(err) => {
-                    tracing::warn!(plugin = %entry.id, error = %err, "could not update a plugin");
-                    self.cancel_marketplace_install(&entry.id, request);
-                }
+            });
+        }
+    }
+
+    fn fetch_update_candidate(&self, plugin_id: &str, version: &str, request: u64) {
+        let package = catch_unwind(AssertUnwindSafe(|| {
+            self.fetch_marketplace_package(plugin_id)
+        }))
+        .unwrap_or_else(|_| Err("the download crashed".to_owned()));
+        match package {
+            Ok(package) => {
+                tracing::info!(plugin = %plugin_id, version = %version, "updating a plugin");
+                self.queue_ui_job(UiJob::InstallPackage {
+                    plugin_id: plugin_id.to_owned(),
+                    request,
+                    package: Ok(package),
+                });
+            }
+            Err(err) => {
+                tracing::warn!(plugin = %plugin_id, error = %err, "could not update a plugin");
+                self.cancel_marketplace_install(plugin_id, request);
             }
         }
     }
 
     fn wants_more_permissions(&self, entry: &MarketplaceEntry) -> bool {
+        if let Some(source) = self.plugin_sources.read().get(&entry.id) {
+            return !entry.permissions.iter().all(|permission| {
+                source.permission_names.contains(permission) || {
+                    let parsed = parse_permission_names(std::slice::from_ref(permission));
+                    !parsed.is_empty() && source.manifest.permissions.contains(parsed)
+                }
+            });
+        }
         let manifest = self.marketplace.installed_root().join(&entry.id).join("manifest.json");
         let known = std::fs::read_to_string(manifest)
             .ok()
@@ -621,6 +750,7 @@ impl SunriseCoreSession {
                 LoadedPluginSource {
                     path: entry_path.clone(),
                     manifest: manifest.clone(),
+                    permission_names: entry.permissions.clone(),
                     is_wasm: false,
                     wasm_scopes: Vec::new(),
                     asks_for: Vec::new(),
@@ -691,6 +821,16 @@ impl SunriseCoreSession {
         &self,
         package: &MarketplacePackage,
     ) -> Result<PluginManifest, CoreError> {
+        let manifest = self.install_marketplace_package_inner(package)?;
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
+        Ok(manifest)
+    }
+
+    fn install_marketplace_package_inner(
+        &self,
+        package: &MarketplacePackage,
+    ) -> Result<PluginManifest, CoreError> {
         let installed_before = self.marketplace.list_installed()?;
         let pkg = self.marketplace.install_package(package)?;
         let raw_manifest = std::fs::read_to_string(&pkg.manifest_path)?;
@@ -750,6 +890,7 @@ impl SunriseCoreSession {
             LoadedPluginSource {
                 path: pkg.entry_path,
                 manifest: manifest.clone(),
+                permission_names: entry.permissions.clone(),
                 is_wasm: false,
                 wasm_scopes: Vec::new(),
                 asks_for: Vec::new(),
@@ -777,8 +918,6 @@ impl SunriseCoreSession {
             disabled.retain(|d| d != &manifest.id);
             self.save_string_set_config(CONFIG_DISABLED_PLUGINS, &disabled);
         }
-        self.sync_native_settings_snapshot();
-        invalidate_phoenix_window();
         Ok(manifest)
     }
 
@@ -826,7 +965,7 @@ impl SunriseCoreSession {
             return;
         }
         let installed = package.as_ref().map_err(Clone::clone).and_then(|package| {
-            self.install_marketplace_package(package)
+            self.install_marketplace_package_inner(package)
                 .map_err(|err| err.to_string())
         });
         if let Err(err) = &installed {
@@ -834,6 +973,7 @@ impl SunriseCoreSession {
         }
         // Some of it can have changed even if it failed.
         self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
         let error = installed.err().map(|err| format!("Install failed: {err}"));
         finish_marketplace_install(plugin_id, error);
     }
@@ -963,6 +1103,7 @@ impl SunriseCoreSession {
                 LoadedPluginSource {
                     path: bundle_path.clone(),
                     manifest: manifest.clone(),
+                    permission_names: entry.permissions.clone(),
                     is_wasm: false,
                     wasm_scopes: Vec::new(),
                     asks_for: Vec::new(),
@@ -1358,6 +1499,7 @@ impl SunriseCoreSession {
             LoadedPluginSource {
                 path: wasm_path.to_path_buf(),
                 manifest: manifest.clone(),
+                permission_names: Vec::new(),
                 is_wasm: true,
                 wasm_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
                 asks_for,
@@ -3050,5 +3192,647 @@ mod tests {
         assert_eq!(diag.quarantined_hooks, expected_quarantined);
         assert_eq!(diag.boot_phase, BootPhase::Healthy);
         assert_eq!(diag.allocator_live_bytes, 42_000);
+    }
+
+    fn make_test_entry(
+        id: &str,
+        version: &str,
+        bundle: &[u8],
+        permissions: Vec<String>,
+        bundle_loc: &str,
+    ) -> MarketplaceEntry {
+        MarketplaceEntry {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: version.to_owned(),
+            author: "Sunrise".to_owned(),
+            authors: Vec::new(),
+            description: format!("Test plugin {id}"),
+            readme_markdown: String::new(),
+            category: sunrise_data::MarketplaceCategory::Utility,
+            permissions,
+            subscribed_events: Vec::new(),
+            sha256: sunrise_data::compute_sha256_hex(bundle),
+            discord_server: None,
+            bundle_path_or_url: bundle_loc.to_owned(),
+            assets: Vec::new(),
+            min_sunrise_version: "0.1.0".to_owned(),
+            source_path: format!("plugins/{id}"),
+            released_at: String::new(),
+        }
+    }
+
+    struct MockRegistryServer {
+        addr: SocketAddr,
+        index_json: Arc<RwLock<Vec<u8>>>,
+        files: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+        delays: Arc<RwLock<HashMap<String, Duration>>>,
+        index_requests: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        completions: Arc<Mutex<Vec<String>>>,
+        index_arrived: Arc<tokio::sync::Notify>,
+        index_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl MockRegistryServer {
+        fn start() -> Self {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let index_json = Arc::new(RwLock::new(Vec::new()));
+            let files = Arc::new(RwLock::new(HashMap::new()));
+            let delays = Arc::new(RwLock::new(HashMap::new()));
+            let index_requests = Arc::new(AtomicUsize::new(0));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let completions = Arc::new(Mutex::new(Vec::new()));
+            let index_arrived = Arc::new(tokio::sync::Notify::new());
+            let index_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::new(Mutex::new(None));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let s_index_json = index_json.clone();
+            let s_files = files.clone();
+            let s_delays = delays.clone();
+            let s_index_requests = index_requests.clone();
+            let s_in_flight = in_flight.clone();
+            let s_max_in_flight = max_in_flight.clone();
+            let s_completions = completions.clone();
+            let s_index_arrived = index_arrived.clone();
+            let s_index_gate = index_gate.clone();
+
+            rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { break; };
+                            let io = hyper_util::rt::TokioIo::new(stream);
+                            let index_json = s_index_json.clone();
+                            let files = s_files.clone();
+                            let delays = s_delays.clone();
+                            let index_requests = s_index_requests.clone();
+                            let in_flight = s_in_flight.clone();
+                            let max_in_flight = s_max_in_flight.clone();
+                            let completions = s_completions.clone();
+                            let index_arrived = s_index_arrived.clone();
+                            let index_gate = s_index_gate.clone();
+
+                            tokio::spawn(async move {
+                                let svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                                    let index_json = index_json.clone();
+                                    let files = files.clone();
+                                    let delays = delays.clone();
+                                    let index_requests = index_requests.clone();
+                                    let in_flight = in_flight.clone();
+                                    let max_in_flight = max_in_flight.clone();
+                                    let completions = completions.clone();
+                                    let index_arrived = index_arrived.clone();
+                                    let index_gate = index_gate.clone();
+
+                                    async move {
+                                        let path = req.uri().path().to_owned();
+                                        if path == "/index.json" {
+                                            index_requests.fetch_add(1, Ordering::SeqCst);
+                                            index_arrived.notify_one();
+                                            let gate = index_gate.lock().clone();
+                                            if let Some(gate) = gate {
+                                                gate.notified().await;
+                                            }
+                                            let body = index_json.read().clone();
+                                            return Ok::<_, std::convert::Infallible>(
+                                                http::Response::builder()
+                                                    .status(http::StatusCode::OK)
+                                                    .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                                                    .unwrap(),
+                                            );
+                                        }
+
+                                        let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                        max_in_flight.fetch_max(current, Ordering::SeqCst);
+                                        let delay = delays.read().get(&path).copied().unwrap_or(Duration::ZERO);
+                                        if !delay.is_zero() {
+                                            tokio::time::sleep(delay).await;
+                                        }
+                                        let body = files.read().get(&path).cloned();
+                                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                                        completions.lock().push(path);
+
+                                        let resp = match body {
+                                            Some(bytes) => http::Response::builder()
+                                                .status(http::StatusCode::OK)
+                                                .body(http_body_util::Full::new(bytes::Bytes::from(bytes)))
+                                                .unwrap(),
+                                            None => http::Response::builder()
+                                                .status(http::StatusCode::NOT_FOUND)
+                                                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                                                .unwrap(),
+                                        };
+                                        Ok::<_, std::convert::Infallible>(resp)
+                                    }
+                                });
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, svc)
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                index_json,
+                files,
+                delays,
+                index_requests,
+                in_flight,
+                max_in_flight,
+                completions,
+                index_arrived,
+                index_gate,
+                shutdown_tx: Some(shutdown_tx),
+                rt,
+            }
+        }
+
+        fn registry_url(&self) -> String {
+            format!("http://{}/index.json", self.addr)
+        }
+
+        fn set_catalog(&self, plugins: Vec<MarketplaceEntry>, files: &[(&str, &[u8])]) {
+            let index = MarketplaceIndex {
+                schema_version: sunrise_data::MARKETPLACE_SCHEMA_VERSION,
+                registry_name: "Test Registry".to_owned(),
+                plugins,
+            };
+            *self.index_json.write() = serde_json::to_vec(&index).unwrap();
+            let mut file_map = self.files.write();
+            file_map.clear();
+            for (path, bytes) in files {
+                file_map.insert((*path).to_owned(), (*bytes).to_vec());
+            }
+        }
+
+        fn reset_metrics(&self) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.completions.lock().clear();
+        }
+    }
+
+    impl Drop for MockRegistryServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_marketplace_releases_catalog_lock_during_network_io() {
+        let server = MockRegistryServer::start();
+        let bundle = b"export default { name: 'Alpha' };";
+        server.set_catalog(
+            vec![make_test_entry(
+                "alpha",
+                "1.0.0",
+                bundle,
+                vec!["UI_SLOTS".to_owned()],
+                "packages/alpha.js",
+            )],
+            &[("/packages/alpha.js", bundle)],
+        );
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.index_gate.lock() = Some(gate.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+
+        let arrived = server.index_arrived.clone();
+        let leader_session = session.clone();
+        let leader = std::thread::spawn(move || leader_session.refresh_marketplace());
+
+        // Wait until the leader is actively blocked inside load_index() network I/O.
+        server.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+                .await
+                .expect("refresh_marketplace did not hit mock server");
+        });
+
+        // Requirement 1: catalog_refresh mutex MUST NOT be held during network I/O.
+        {
+            let guard = session
+                .catalog_refresh
+                .try_lock()
+                .expect("catalog_refresh mutex must not be held during load_index()");
+            assert!(guard.in_flight, "in_flight should be true while load_index() runs");
+        }
+
+        // refresh_old_marketplace should return immediately without blocking.
+        let t0 = Instant::now();
+        session.refresh_old_marketplace();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "refresh_old_marketplace blocked while refresh was in flight"
+        );
+
+        // Concurrent refresh_marketplace joins the active refresh without issuing a second request.
+        let follower_session = session.clone();
+        let follower = std::thread::spawn(move || follower_session.refresh_marketplace());
+
+        // update_plugins waits on Condvar without holding the mutex.
+        let updater_session = session.clone();
+        let updater_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let updater_done_flag = updater_done.clone();
+        let updater = std::thread::spawn(move || {
+            updater_session.update_plugins();
+            updater_done_flag.store(true, Ordering::SeqCst);
+        });
+
+        // Give follower and updater time to enter Condvar::wait, then verify lock is still free.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            session.catalog_refresh.try_lock().is_some(),
+            "Condvar waiters must not hold catalog_refresh mutex"
+        );
+        assert!(
+            !updater_done.load(Ordering::SeqCst),
+            "update_plugins should wait for active catalog refresh"
+        );
+
+        // Unblock the mock server response.
+        *server.index_gate.lock() = None;
+        gate.notify_waiters();
+
+        assert_eq!(leader.join().unwrap().unwrap(), 1);
+        assert_eq!(follower.join().unwrap().unwrap(), 1);
+        updater.join().unwrap();
+        assert!(updater_done.load(Ordering::SeqCst));
+        assert_eq!(
+            server.index_requests.load(Ordering::SeqCst),
+            1,
+            "concurrent refresh_marketplace should join active refresh instead of duplicating request"
+        );
+        assert!(!session.catalog_refresh.lock().in_flight);
+    }
+
+    #[test]
+    fn update_plugins_downloads_concurrently_without_head_of_line_blocking() {
+        let server = MockRegistryServer::start();
+        let ids = ["plugin-slow", "plugin-a", "plugin-b", "plugin-c", "plugin-d"];
+        let v1_bundle = b"export default { v: 1 };";
+        let v2_bundle = b"export default { v: 2 };";
+
+        let v1_entries: Vec<MarketplaceEntry> = ids
+            .iter()
+            .map(|id| {
+                make_test_entry(
+                    id,
+                    "1.0.0",
+                    v1_bundle,
+                    vec!["UI_SLOTS".to_owned()],
+                    &format!("packages/{id}.js"),
+                )
+            })
+            .collect();
+        let v1_files: Vec<(String, &[u8])> = ids
+            .iter()
+            .map(|id| (format!("/packages/{id}.js"), v1_bundle.as_slice()))
+            .collect();
+        let v1_file_refs: Vec<(&str, &[u8])> =
+            v1_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        server.set_catalog(v1_entries, &v1_file_refs);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        for id in ids {
+            session.install_marketplace_plugin(id).unwrap();
+        }
+
+        // Publish v2.0.0 with one stalled plugin (4s) and 4 healthy plugins (120ms).
+        let v2_entries: Vec<MarketplaceEntry> = ids
+            .iter()
+            .map(|id| {
+                make_test_entry(
+                    id,
+                    "2.0.0",
+                    v2_bundle,
+                    vec!["UI_SLOTS".to_owned()],
+                    &format!("packages/{id}.js"),
+                )
+            })
+            .collect();
+        let v2_files: Vec<(String, &[u8])> = ids
+            .iter()
+            .map(|id| (format!("/packages/{id}.js"), v2_bundle.as_slice()))
+            .collect();
+        let v2_file_refs: Vec<(&str, &[u8])> =
+            v2_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        server.set_catalog(v2_entries, &v2_file_refs);
+        session.refresh_marketplace().unwrap();
+
+        {
+            let mut delays = server.delays.write();
+            delays.insert("/packages/plugin-slow.js".to_owned(), Duration::from_secs(4));
+            for id in &ids[1..] {
+                delays.insert(format!("/packages/{id}.js"), Duration::from_millis(120));
+            }
+        }
+        server.reset_metrics();
+
+        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
+        let _ = session.ui_worker.set(worker);
+
+        let updater_session = session.clone();
+        let updater = std::thread::spawn(move || updater_session.update_plugins());
+
+        let healthy_updated = || {
+            let installed = session.marketplace.list_installed().unwrap();
+            ids[1..]
+                .iter()
+                .all(|id| installed.iter().any(|r| r.id == *id && r.version == "2.0.0"))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !healthy_updated() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(healthy_updated(), "healthy plugins were not updated");
+        assert!(
+            !server
+                .completions
+                .lock()
+                .iter()
+                .any(|path| path == "/packages/plugin-slow.js"),
+            "healthy plugins were installed only after plugin-slow was downloaded"
+        );
+
+        updater.join().unwrap();
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+
+        let max_in_flight = server.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max_in_flight >= 2,
+            "expected concurrent plugin downloads, got max_in_flight={max_in_flight}"
+        );
+        assert!(
+            max_in_flight <= PLUGIN_UPDATE_CONCURRENCY,
+            "concurrency exceeded cap: max_in_flight={max_in_flight} > {PLUGIN_UPDATE_CONCURRENCY}"
+        );
+
+        let installed = session.marketplace.list_installed().unwrap();
+        for id in ids {
+            let rec = installed.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rec.version, "2.0.0", "plugin {id} was not updated");
+        }
+    }
+
+    #[test]
+    fn wants_more_permissions_uses_in_memory_sources_and_blocks_new_permissions() {
+        let server = MockRegistryServer::start();
+        let bundle = b"export default { name: 'PermCheck' };";
+        server.set_catalog(
+            vec![make_test_entry(
+                "perm-check",
+                "1.0.0",
+                bundle,
+                vec!["UI_SLOTS".to_owned()],
+                "packages/perm-check.js",
+            )],
+            &[("/packages/perm-check.js", bundle)],
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        session.install_marketplace_plugin("perm-check").unwrap();
+
+        // Remove manifest.json from disk to prove wants_more_permissions uses self.plugin_sources.
+        let disk_manifest = session
+            .marketplace
+            .installed_root()
+            .join("perm-check")
+            .join("manifest.json");
+        let saved_manifest = std::fs::read(&disk_manifest).unwrap();
+        std::fs::remove_file(&disk_manifest).unwrap();
+        assert!(!disk_manifest.exists());
+
+        let same_perms = make_test_entry(
+            "perm-check",
+            "2.0.0",
+            bundle,
+            vec!["UI_SLOTS".to_owned()],
+            "packages/perm-check.js",
+        );
+        let added_known = make_test_entry(
+            "perm-check",
+            "2.0.0",
+            bundle,
+            vec!["UI_SLOTS".to_owned(), "EXTERNAL_FETCH".to_owned()],
+            "packages/perm-check.js",
+        );
+        let added_unknown = make_test_entry(
+            "perm-check",
+            "2.0.0",
+            bundle,
+            vec!["UI_SLOTS".to_owned(), "FUTURE_UNRECOGNIZED_PERM".to_owned()],
+            "packages/perm-check.js",
+        );
+
+        assert!(
+            !session.wants_more_permissions(&same_perms),
+            "should allow update with identical permissions from in-memory plugin_sources"
+        );
+        assert!(
+            session.wants_more_permissions(&added_known),
+            "should block update requesting a new known permission"
+        );
+        assert!(
+            session.wants_more_permissions(&added_unknown),
+            "should block update requesting a new unknown permission"
+        );
+
+        // Verify disk fallback when plugin_sources has no entry for the plugin.
+        session.plugin_sources.write().remove("perm-check");
+        std::fs::write(&disk_manifest, saved_manifest).unwrap();
+        assert!(!session.wants_more_permissions(&same_perms));
+        assert!(session.wants_more_permissions(&added_known));
+    }
+
+    #[test]
+    fn startup_updates_sync_snapshot_once_per_plugin() {
+        let server = MockRegistryServer::start();
+        let ids = ["batch-1", "batch-2", "batch-3", "batch-4"];
+        let v1_bundle = b"export default { v: 1 };";
+        let v2_bundle = b"export default { v: 2 };";
+
+        let v1_entries: Vec<MarketplaceEntry> = ids
+            .iter()
+            .map(|id| {
+                make_test_entry(
+                    id,
+                    "1.0.0",
+                    v1_bundle,
+                    vec!["UI_SLOTS".to_owned()],
+                    &format!("packages/{id}.js"),
+                )
+            })
+            .collect();
+        let v1_files: Vec<(String, &[u8])> = ids
+            .iter()
+            .map(|id| (format!("/packages/{id}.js"), v1_bundle.as_slice()))
+            .collect();
+        let v1_file_refs: Vec<(&str, &[u8])> =
+            v1_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        server.set_catalog(v1_entries, &v1_file_refs);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        for id in ids {
+            session.install_marketplace_plugin(id).unwrap();
+        }
+
+        // Single finish_marketplace_install should sync snapshot once (not twice).
+        let single_pkg = session.fetch_marketplace_package("batch-1");
+        let single_req = session.begin_marketplace_install("batch-1");
+        let single_before = session.snapshot_sync_count();
+        session.finish_marketplace_install("batch-1", single_req, &single_pkg);
+        assert_eq!(
+            session.snapshot_sync_count() - single_before,
+            1,
+            "single finish_marketplace_install must sync snapshot once, not twice"
+        );
+
+        // Publish v2.0.0 for all 4 plugins.
+        let v2_entries: Vec<MarketplaceEntry> = ids
+            .iter()
+            .map(|id| {
+                make_test_entry(
+                    id,
+                    "2.0.0",
+                    v2_bundle,
+                    vec!["UI_SLOTS".to_owned()],
+                    &format!("packages/{id}.js"),
+                )
+            })
+            .collect();
+        let v2_files: Vec<(String, &[u8])> = ids
+            .iter()
+            .map(|id| (format!("/packages/{id}.js"), v2_bundle.as_slice()))
+            .collect();
+        let v2_file_refs: Vec<(&str, &[u8])> =
+            v2_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        server.set_catalog(v2_entries, &v2_file_refs);
+        session.refresh_marketplace().unwrap();
+
+        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
+        let _ = session.ui_worker.set(worker);
+
+        let before = session.snapshot_sync_count();
+        session.update_plugins();
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        let after = session.snapshot_sync_count();
+
+        assert_eq!(
+            after - before,
+            ids.len() as u64,
+            "each startup update must sync the snapshot once"
+        );
+
+        let installed = session.marketplace.list_installed().unwrap();
+        for id in ids {
+            let rec = installed.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(rec.version, "2.0.0");
+        }
+    }
+
+    #[test]
+    fn update_plugins_respects_wanted_installs_cancellation_during_parallel_fetch() {
+        let server = MockRegistryServer::start();
+        let ids = ["cancel-me", "keep-me"];
+        let v1_bundle = b"export default { v: 1 };";
+        let v2_bundle = b"export default { v: 2 };";
+
+        let make_catalog = |version: &str, bundle: &[u8]| {
+            let entries: Vec<MarketplaceEntry> = ids
+                .iter()
+                .map(|id| {
+                    make_test_entry(
+                        id,
+                        version,
+                        bundle,
+                        vec!["UI_SLOTS".to_owned()],
+                        &format!("packages/{id}.js"),
+                    )
+                })
+                .collect();
+            let files: Vec<(String, &[u8])> = ids
+                .iter()
+                .map(|id| (format!("/packages/{id}.js"), bundle))
+                .collect();
+            let file_refs: Vec<(&str, &[u8])> =
+                files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+            server.set_catalog(entries, &file_refs);
+        };
+
+        make_catalog("1.0.0", v1_bundle);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        session.refresh_marketplace().unwrap();
+        for id in ids {
+            session.install_marketplace_plugin(id).unwrap();
+        }
+
+        make_catalog("2.0.0", v2_bundle);
+        session.refresh_marketplace().unwrap();
+        {
+            let mut delays = server.delays.write();
+            delays.insert("/packages/cancel-me.js".to_owned(), Duration::from_millis(300));
+            delays.insert("/packages/keep-me.js".to_owned(), Duration::from_millis(50));
+        }
+
+        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
+        let _ = session.ui_worker.set(worker);
+
+        let updater_session = session.clone();
+        let updater = std::thread::spawn(move || updater_session.update_plugins());
+
+        // Wait until both downloads are in flight, then uninstall `cancel-me`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.in_flight.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.uninstall_marketplace_plugin("cancel-me").unwrap();
+
+        updater.join().unwrap();
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+
+        assert!(
+            !session.marketplace.is_installed("cancel-me").unwrap(),
+            "uninstalled plugin must not be reinstalled by an in-flight auto-update"
+        );
+        let installed = session.marketplace.list_installed().unwrap();
+        let kept = installed.iter().find(|r| r.id == "keep-me").unwrap();
+        assert_eq!(kept.version, "2.0.0");
     }
 }

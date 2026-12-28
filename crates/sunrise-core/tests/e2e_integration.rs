@@ -1603,16 +1603,18 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
                 ctx.slots.onEvent(4102, function(ev) {
                     ctx.storage.set("a-close", ev);
                 });
-                ctx.gui.openModal(JSON.stringify({
-                    modal_id: "a-modal",
-                    plugin_id: "owner-a",
-                    title: "Owner A Modal",
-                    body_root: null,
-                    body_nodes: [],
-                    footer_root: null,
-                    footer_nodes: [],
-                    on_close: 4102
-                }));
+                ctx.slots.onEvent(4103, function() {
+                    ctx.gui.openModal(JSON.stringify({
+                        modal_id: "a-modal",
+                        plugin_id: "owner-a",
+                        title: "Owner A Modal",
+                        body_root: null,
+                        body_nodes: [],
+                        footer_root: null,
+                        footer_nodes: [],
+                        on_close: 4102
+                    }));
+                });
             },
             onSettingChange(key, value) {
                 __sunrise_host.storage.set("a-set-" + key, JSON.stringify(value));
@@ -1641,6 +1643,10 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
             "owner-a.js",
         )
         .expect("load owner-a");
+    session
+        .runtime()
+        .dispatch_ui_event("owner-a", 4103, UiEvent::Click)
+        .expect("open owner-a modal via click");
     session
         .runtime()
         .load_js_plugin_with_broker(
@@ -1857,7 +1863,6 @@ fn e2e_closing_a_plugin_dialog_from_javascript_or_by_disabling_the_plugin_does_n
                 ctx.slots.onEvent(9201, () => ctx.storage.set("closed", String(++closed)));
                 ctx.slots.onEvent(9202, () => ctx.gui.closeModal("ask"));
                 ctx.slots.onEvent(9203, open);
-                open();
             }
         });
     "#;
@@ -1883,6 +1888,7 @@ fn e2e_closing_a_plugin_dialog_from_javascript_or_by_disabling_the_plugin_does_n
     };
     let times_closed = || session.bridge().kv_get("dialogs", "closed").unwrap();
 
+    click(9203);
     assert_eq!(active_custom_modal_id().as_deref(), Some("ask"));
     click(9202);
     assert_eq!(active_custom_modal_id(), None);
@@ -3059,4 +3065,152 @@ fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
     assert!(is_new(), "the watcher saw the change");
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+}
+
+#[test]
+fn e2e_modal_ownership_blocks_cross_plugin_hijack_and_clears_on_disable() {
+    let _guard = FULL_SESSION_LOCK.lock();
+    use std::time::Duration;
+    use sunrise_gpui::native_settings::{
+        NativePluginRow, NativeSettingsPageSnapshot, active_custom_modal_id,
+        active_plugin_settings_modal_id, open_plugin_settings_modal,
+        reset_settings_ui_state_for_tests, update_native_settings_snapshot,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path()))
+        .expect("headless core session");
+    session.bridge().gpui().install_global_singletons();
+    session.install_global_ui_callbacks();
+    reset_settings_ui_state_for_tests();
+
+    let make_manifest = |id: &str, name: &str| sunrise_abi::PluginManifest {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Modal ownership test".to_owned(),
+        authors: vec!["Sunrise".to_owned()],
+        entry: format!("{id}.js"),
+        builtin: false,
+        is_wasm: false,
+        permissions: sunrise_abi::PluginPermission::UI_SLOTS
+            | sunrise_abi::PluginPermission::STORAGE_KV,
+        subscribed_events: Vec::new(),
+    };
+
+    let plugin_a = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                let closed = 0;
+                ctx.slots.onEvent(101, () => ctx.storage.set("closed", String(++closed)));
+                ctx.slots.onEvent(102, () => ctx.gui.openModal(JSON.stringify({
+                    modal_id: "modal-a", plugin_id: "plugin-a", title: "Modal A",
+                    body_root: null, body_nodes: [], footer_root: null, footer_nodes: [],
+                    on_close: 101
+                })));
+            }
+        });
+    "#;
+    let plugin_b = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                ctx.slots.onEvent(202, () => {
+                    try {
+                        ctx.gui.openModal(JSON.stringify({
+                            modal_id: "modal-b", plugin_id: "plugin-b", title: "Modal B",
+                            body_root: null, body_nodes: [], footer_root: null, footer_nodes: []
+                        }));
+                        ctx.storage.set("open_b", "ok");
+                    } catch (err) {
+                        ctx.storage.set("open_b", String(err));
+                    }
+                });
+            }
+        });
+    "#;
+
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            make_manifest("plugin-a", "Plugin A"),
+            sunrise_runtime::PermissionBroker::from_scopes("plugin-a", &["ui:slots", "storage:kv"])
+                .unwrap(),
+            plugin_a,
+            "plugin-a.js",
+        )
+        .expect("load plugin-a");
+    session
+        .runtime()
+        .load_js_plugin_with_broker(
+            make_manifest("plugin-b", "Plugin B"),
+            sunrise_runtime::PermissionBroker::from_scopes("plugin-b", &["ui:slots", "storage:kv"])
+                .unwrap(),
+            plugin_b,
+            "plugin-b.js",
+        )
+        .expect("load plugin-b");
+
+    let click = |plugin_id: &str, handler_id: u32| {
+        sunrise_gpui::interaction::emit_owned_ui_event(
+            Some(plugin_id),
+            handler_id,
+            None,
+            None,
+            UiEvent::Click,
+        );
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    };
+
+    // Plugin A opens its modal.
+    click("plugin-a", 102);
+    assert_eq!(active_custom_modal_id().as_deref(), Some("modal-a"));
+
+    // Plugin B tries to replace Plugin A's modal and must fail without notifying Plugin A.
+    click("plugin-b", 202);
+    let b_err = session.bridge().kv_get("plugin-b", "open_b").unwrap().unwrap();
+    assert!(
+        b_err.contains("permission denied") || b_err.contains("plugin-a"),
+        "expected ownership denial for plugin-b, got: {b_err}"
+    );
+    assert_eq!(active_custom_modal_id().as_deref(), Some("modal-a"));
+    assert_eq!(session.bridge().kv_get("plugin-a", "closed").unwrap(), None);
+
+    // Disabling Plugin A clears its modal slot so Plugin B can now open its own modal.
+    session.queue_drawer_command(sunrise_gpui::drawer::DrawerCommand::TogglePlugin {
+        plugin_id: "plugin-a".to_owned(),
+        enabled: false,
+    });
+    assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+    assert_eq!(active_custom_modal_id(), None);
+
+    click("plugin-b", 202);
+    assert_eq!(
+        session.bridge().kv_get("plugin-b", "open_b").unwrap().as_deref(),
+        Some("ok")
+    );
+    assert_eq!(active_custom_modal_id().as_deref(), Some("modal-b"));
+
+    // While Plugin A's settings dialog is open, Plugin B cannot hijack it.
+    update_native_settings_snapshot(NativeSettingsPageSnapshot {
+        plugins: vec![NativePluginRow {
+            id: "plugin-a".to_owned(),
+            name: "Plugin A".to_owned(),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(open_plugin_settings_modal("plugin-a"));
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-a"));
+
+    click("plugin-b", 202);
+    let b_settings_err = session.bridge().kv_get("plugin-b", "open_b").unwrap().unwrap();
+    assert!(
+        b_settings_err.contains("Sunrise settings dialog"),
+        "expected Sunrise settings dialog denial, got: {b_settings_err}"
+    );
+    assert_eq!(active_plugin_settings_modal_id().as_deref(), Some("plugin-a"));
+    assert_eq!(active_custom_modal_id(), None);
+
+    reset_settings_ui_state_for_tests();
 }

@@ -221,6 +221,9 @@ pub trait SlotCommitSink: Send + Sync {
     fn open_modal(&self, _modal: ModalSpec) -> Result<(), BridgeError> {
         Ok(())
     }
+    fn can_open_modal_without_gesture(&self, _plugin_id: &str, _modal_id: &str) -> bool {
+        false
+    }
     fn close_modal(&self, _plugin_id: &str, _modal_id: Option<&str>) -> Result<(), BridgeError> {
         Ok(())
     }

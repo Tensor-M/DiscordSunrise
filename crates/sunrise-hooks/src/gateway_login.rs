@@ -1,5 +1,3 @@
-use memchr::memmem;
-use rustc_hash::FxHashSet;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -10,16 +8,18 @@ use sunrise_abi::{
 use crate::chat_commands::{call_target, decode, single};
 use crate::gateway::gateway_interceptor;
 use crate::pe::PeImage;
-use crate::solver::{TextXrefIndex, rdata_lea_sites};
+use crate::solver::SectionIndex;
 
 const READY: &str = "READY";
 const READY_SUPPLEMENTAL: &str = "READY_SUPPLEMENTAL";
 const READY_TEXT: &[u8] = b"READY's apply panicked in a guard";
 const MAX_JSON_LEN: usize = 256 * 1024 * 1024;
 
+pub(crate) const RDATA_ANCHORS: &[&[u8]] = &[READY_TEXT, READY_SUPPLEMENTAL.as_bytes()];
+
 pub(crate) fn add_login_locators(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     table: &mut LocatorTable,
 ) {
     let Some(dispatch) = table.rva(RVA_GATEWAY_DISPATCH_SINGLE) else {
@@ -29,7 +29,7 @@ pub(crate) fn add_login_locators(
         (RVA_GATEWAY_READY, READY_TEXT),
         (RVA_GATEWAY_READY_SUPPLEMENTAL, READY_SUPPLEMENTAL.as_bytes()),
     ] {
-        if let Some(rva) = function_with_text_that_calls(pe, xref_index, text, dispatch as u32) {
+        if let Some(rva) = function_with_text_that_calls(pe, index, text, dispatch as u32) {
             table.rvas.insert(key.to_owned(), rva.into());
         }
     }
@@ -37,15 +37,11 @@ pub(crate) fn add_login_locators(
 
 fn function_with_text_that_calls(
     pe: &PeImage,
-    xref_index: &TextXrefIndex,
+    index: &SectionIndex<'_>,
     text: &[u8],
     callee: u32,
 ) -> Option<u32> {
-    let rdata_rva = pe.rdata.virtual_address;
-    let users: FxHashSet<u32> = memmem::find_iter(pe.rdata_bytes(), text)
-        .flat_map(|at| rdata_lea_sites(xref_index, rdata_rva + at as u32))
-        .filter_map(|site| Some(pe.find_function(site)?.begin_rva))
-        .collect();
+    let users = index.rdata.functions_with(pe, index.text, text);
     single(users.into_iter().filter(|&rva| {
         pe.find_function(rva)
             .is_some_and(|f| decode(pe, f).iter().filter_map(call_target).any(|to| to == callee))
