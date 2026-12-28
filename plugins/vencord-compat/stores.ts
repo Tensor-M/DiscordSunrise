@@ -207,16 +207,9 @@ export const UserStore = {
     }
     if (ids.length === 0) return {};
     const out: Record<string, UserRecord> = {};
-    if (typeof c.store.getUsers === "function") {
-      for (const user of c.store.getUsers(ids)) {
-        const id = normalizeId(user.id);
-        if (id) out[id] = user;
-      }
-      return out;
-    }
-    for (const id of ids) {
-      const user = c.store.getUser(id);
-      if (user) out[id] = user;
+    for (const user of c.store.getUsers(ids)) {
+      const id = normalizeId(user.id);
+      if (id) out[id] = user;
     }
     return out;
   },
@@ -237,16 +230,9 @@ export const GuildStore = {
     if (knownGuildIds.size === 0) return {};
     const ids = Array.from(knownGuildIds);
     const out: Record<string, GuildRecord> = {};
-    if (typeof c.store.getGuilds === "function") {
-      for (const guild of c.store.getGuilds(ids)) {
-        const id = normalizeId(guild.id);
-        if (id) out[id] = guild;
-      }
-      return out;
-    }
-    for (const id of ids) {
-      const guild = c.store.getGuild(id);
-      if (guild) out[id] = guild;
+    for (const guild of c.store.getGuilds(ids)) {
+      const id = normalizeId(guild.id);
+      if (id) out[id] = guild;
     }
     return out;
   },
@@ -282,7 +268,7 @@ export const ChannelStore = {
     if (!target) return null;
     const c = safeClient();
     if (!c) return null;
-    if (typeof getRawHost().store.findDmChannel === "function" && typeof c.store.findDmChannel === "function") {
+    if (typeof getRawHost().store.findDmChannel === "function") {
       return c.store.findDmChannel(target);
     }
     for (const id of channelMessageCache.keys()) {
@@ -454,11 +440,7 @@ export const RelationshipStore = {
     if (!target) return 0;
     const c = safeClient();
     if (!c) return 0;
-    if (typeof c.store.getRelationship === "function") {
-      const rel = c.store.getRelationship(target);
-      return rel ? rel.relationship_type : 0;
-    }
-    const rel = c.store.getRelationships().find((r) => normalizeId(r.user_id) === target);
+    const rel = c.store.getRelationship(target);
     return rel ? rel.relationship_type : 0;
   },
   isFriend(userId: MaybeId): boolean {
