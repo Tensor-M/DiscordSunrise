@@ -151,7 +151,7 @@ function removeSavedMessages(ctx: SunriseClient): () => void {
 export default definePlugin({
   id: "message-logger",
   name: "MessageLogger",
-  version: "1.1.2",
+  version: "1.2.0",
   description: "Keeps deleted messages in the chat and shows what edited ones said before.",
   authors: ["Sunrise"],
   permissions: ["GATEWAY_LISTEN", "GATEWAY_MUTATE", "STORE_READ", "UI_SLOTS", "STORAGE_KV", "COMMANDS"],
@@ -188,24 +188,45 @@ export default definePlugin({
           }),
         );
       }
-      return {
-        tree: ui.column({ style: { gap: 2, min_width: 0 } }, ...lines),
-        style: files ? { bg: "background-feedback-mod-critical", radius: 4 } : null,
-      };
+      return ui.column({ style: { gap: 2, min_width: 0 } }, ...lines);
     });
+
+    const rows = ctx.gui.decorate("msg-", (id) =>
+      deleted.has(id) ? { style: { bg: "background-feedback-mod-critical" } } : null,
+    );
 
     const forgetVersions = (id: string) => {
       for (const { text } of edited.get(id) ?? []) textLength -= text.length;
       edited.delete(id);
     };
 
+    const clearHistory =
+      ctx.gui.addMessageMenuItem?.({
+        label: "Clear History",
+        icon: "icons/ChatX.svg",
+        onClick(id) {
+          deleted.delete(id);
+          forgetVersions(id);
+          ctx.messages.forget(id);
+          clearHistory?.hide(id);
+          drawings.refresh(id);
+          rows.refresh(id);
+        },
+      }) ?? null;
+
+    const unmark = (id: string) => {
+      if (!deleted.has(id) && !edited.has(id)) clearHistory?.hide(id);
+    };
+
     const setVersions = (id: string, versions: Version[]) => {
       forgetVersions(id);
       edited.set(id, versions.slice(0, MAX_VERSIONS));
       for (const { text } of edited.get(id)!) textLength += text.length;
+      clearHistory?.show(id);
       for (const oldest of edited.keys()) {
         if (edited.size <= MAX_MESSAGES && textLength <= MAX_TEXT) break;
         forgetVersions(oldest);
+        unmark(oldest);
       }
       drawings.refresh(id);
     };
@@ -221,11 +242,15 @@ export default definePlugin({
         deleted.set(id, (message.attachments ?? []).map((file) => file.filename));
         return true;
       });
+      if (kept.length > 0) clearHistory?.show(kept);
       for (const oldest of deleted.keys()) {
         if (deleted.size <= MAX_MESSAGES) break;
         deleted.delete(oldest);
+        unmark(oldest);
       }
-      if (kept.length > 0) drawings.refresh(kept);
+      if (kept.length === 0) return;
+      drawings.refresh(kept);
+      rows.refresh(kept);
     };
 
     const stops = [
@@ -301,7 +326,9 @@ export default definePlugin({
           deleted.clear();
           edited.clear();
           textLength = 0;
+          clearHistory?.hide();
           drawings.refresh();
+          rows.refresh();
           const reply = count === 0 ? "There is nothing to clear." : `Cleared ${count} ${count === 1 ? "message" : "messages"}.`;
           return { ok: true, reply_text: reply, send_content: null };
         },
@@ -311,6 +338,8 @@ export default definePlugin({
     return () => {
       for (const stop of stops) stop();
       drawings.stop();
+      rows.stop();
+      clearHistory?.stop();
       ctx.messages.forget();
     };
   },

@@ -29,6 +29,7 @@ use sunrise_abi::{
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use crate::ffi_guard::{bounded_raw_slice, bounded_typed_slice, checked_aligned_user_ptr};
 use crate::redraw::{AppUpdateBindings, with_window_update};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -506,7 +507,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         "sunrise_chat_plan_detour",
         {
         let orig = ORIG_CHAT_PLAN.load(Ordering::Acquire);
-        if orig.is_null() {
+        if orig.is_null() || checked_aligned_user_ptr::<Plan>(plan as usize).is_none() {
             return plan;
         }
         let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
@@ -516,11 +517,12 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
             (*plan).tag
         };
         let bindings = *BINDINGS.lock();
-        let typed = match text.is_null() {
-            true => None,
-            false => {
-                std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, text_len) }).ok()
+        let typed = unsafe {
+            StaticStr {
+                ptr: text,
+                len: text_len,
             }
+            .as_str()
         };
         let (Some(bindings), Some(typed), Some(submitting)) = (bindings, typed, SUBMITTING.take())
         else {
@@ -601,7 +603,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         plan
     },
         fallback => {
-            if !plan.is_null() {
+            if checked_aligned_user_ptr::<Plan>(plan as usize).is_some() {
                 unsafe { (*plan).tag = PLAN_BLOCKED };
             }
             plan
@@ -892,10 +894,14 @@ impl StaticStr {
     }
 
     pub(crate) unsafe fn as_str<'a>(self) -> Option<&'a str> {
-        if self.ptr.is_null() || self.len > MAX_TEXT_LEN {
+        if self.ptr.is_null() {
             return None;
         }
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.ptr, self.len) }).ok()
+        if self.len == 0 {
+            return Some("");
+        }
+        let bytes = unsafe { bounded_raw_slice(self.ptr, self.len, MAX_TEXT_LEN) }?;
+        std::str::from_utf8(bytes).ok()
     }
 }
 
@@ -964,7 +970,7 @@ pub unsafe extern "C" fn sunrise_command_list_detour(
             }
             let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
             unsafe {
-                if !rows.is_null()
+                if checked_aligned_user_ptr::<CommandRows>(rows as usize).is_some()
                     && let Some(longer) = with_plugin_commands(*rows)
                 {
                     *rows = longer;
@@ -1004,7 +1010,8 @@ unsafe fn with_plugin_commands(rows: CommandRows) -> Option<CommandRows> {
         Some(table) => table.rows,
         None if tables.len() >= MAX_TABLES => return None,
         None => {
-            let own = unsafe { std::slice::from_raw_parts(rows.next, len) };
+            let own =
+                unsafe { bounded_typed_slice::<CommandRow>(rows.next, len, MAX_DISCORD_COMMANDS) }?;
             let (rows, choices) = build_rows(own, &commands);
             tables.push(CommandTable {
                 discords,
@@ -1371,7 +1378,8 @@ fn knows_choices(
 ) -> bool {
     let options_of = |row: &CommandRow| match row.options_len {
         0 => &[][..],
-        len => unsafe { std::slice::from_raw_parts(row.options, len) },
+        len => unsafe { bounded_typed_slice::<OptionRow>(row.options, len, MAX_OPTIONS) }
+            .unwrap_or(&[]),
     };
     let has_choices = |option: &OptionRow| option.flags[2] != 0;
     let Some(row) = discords.iter().find(|row| options_of(row).iter().any(has_choices)) else {
@@ -3045,5 +3053,285 @@ pub(crate) mod tests {
 
         *KNOWS_CHOICES.lock() = None;
         TABLES.lock().clear();
+    }
+
+    #[test]
+    fn static_str_as_str_handles_empty_and_rejects_invalid_bounds() {
+        assert_eq!(unsafe { StaticStr::from("").as_str() }, Some(""));
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: b"hello".as_ptr(),
+                    len: 0,
+                }
+                .as_str()
+            },
+            Some("")
+        );
+        assert_eq!(unsafe { StaticStr::from("hello").as_str() }, Some("hello"));
+
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                }
+                .as_str()
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: std::ptr::null(),
+                    len: 4,
+                }
+                .as_str()
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: (crate::ffi_guard::MIN_VALID_USER_PTR - 1) as *const u8,
+                    len: 4,
+                }
+                .as_str()
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: (crate::ffi_guard::MAX_VALID_USER_PTR - 2) as *const u8,
+                    len: 8,
+                }
+                .as_str()
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: usize::MAX as *const u8,
+                    len: 2,
+                }
+                .as_str()
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                StaticStr {
+                    ptr: b"hello".as_ptr(),
+                    len: MAX_TEXT_LEN + 1,
+                }
+                .as_str()
+            },
+            None
+        );
+    }
+
+    #[test]
+    fn chat_plan_detour_rejects_invalid_plan_and_text_pointers() {
+        static PLAN_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn counting_plan(
+            plan: *mut Plan,
+            _state: *mut c_void,
+            _channel_id: u64,
+            _text: *const u8,
+            _text_len: usize,
+        ) -> *mut Plan {
+            PLAN_CALLS.fetch_add(1, Ordering::AcqRel);
+            if checked_aligned_user_ptr::<Plan>(plan as usize).is_some() {
+                unsafe { (*plan).tag = PLAN_TEXT };
+            }
+            plan
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        PLAN_CALLS.store(0, Ordering::Release);
+        install_chat_plan_orig_ptr(counting_plan as *mut c_void);
+
+        let nobody = std::ptr::null_mut();
+        let valid_text = b"/timestamp now";
+
+        // Null, low-address, near-max-overflow, and misaligned plan pointers must not dereference or call orig.
+        let mut misaligned_buf = [0u64; std::mem::size_of::<Plan>() / 8 + 1];
+        let misaligned_plan =
+            unsafe { misaligned_buf.as_mut_ptr().cast::<u8>().add(1) as *mut Plan };
+        let near_max_plan = (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut Plan;
+
+        for bad_plan in [
+            std::ptr::null_mut(),
+            0x100 as *mut Plan,
+            near_max_plan,
+            misaligned_plan,
+        ] {
+            let returned = unsafe {
+                sunrise_chat_plan_detour(
+                    bad_plan,
+                    nobody,
+                    200,
+                    valid_text.as_ptr(),
+                    valid_text.len(),
+                )
+            };
+            assert_eq!(returned, bad_plan);
+        }
+        assert_eq!(PLAN_CALLS.load(Ordering::Acquire), 0);
+
+        // Valid plan with invalid text pointers must not read text, and still delegates safely to orig.
+        let mut plan = Plan {
+            tag: PLAN_NOTHING,
+            data: [0; 8],
+        };
+        let returned = unsafe {
+            sunrise_chat_plan_detour(&mut plan, nobody, 200, 0x100 as *const u8, 10)
+        };
+        assert_eq!(returned, &mut plan as *mut Plan);
+        assert_eq!(plan.tag, PLAN_TEXT);
+        assert_eq!(PLAN_CALLS.load(Ordering::Acquire), 1);
+
+        plan.tag = PLAN_NOTHING;
+        let returned = unsafe {
+            sunrise_chat_plan_detour(
+                &mut plan,
+                nobody,
+                200,
+                (crate::ffi_guard::MAX_VALID_USER_PTR - 2) as *const u8,
+                8,
+            )
+        };
+        assert_eq!(returned, &mut plan as *mut Plan);
+        assert_eq!(plan.tag, PLAN_TEXT);
+        assert_eq!(PLAN_CALLS.load(Ordering::Acquire), 2);
+
+        install_chat_plan_orig_ptr(discord_plan as *mut c_void);
+    }
+
+    #[test]
+    fn command_list_detour_validates_rows_and_calls_orig_after_a_panic() {
+        static ORIG_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn counting_list(
+            list: *mut c_void,
+            _rows: *mut CommandRows,
+        ) -> *mut c_void {
+            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
+            list
+        }
+
+        struct PanickingCommands;
+        impl CommandHost for PanickingCommands {
+            fn is_command(&self, _text: &str) -> bool {
+                false
+            }
+            fn is_complete(&self, _text: &str) -> bool {
+                true
+            }
+            fn run(&self, _command: TypedCommand) {}
+            fn commands(&self) -> Vec<CommandDef> {
+                panic!("commands() panicked before orig");
+            }
+        }
+
+        let _lock = ONE_AT_A_TIME.lock();
+        let _plugins = start_discord(&["timestamp"]);
+        TABLES.lock().clear();
+
+        // Invalid CommandRows pointers (null, low address, misaligned) must not be dereferenced.
+        ORIG_CALLS.store(0, Ordering::Release);
+        install_command_list_orig_ptr(counting_list as *mut c_void);
+        let sentinel = 0x1234 as *mut c_void;
+        let mut misaligned_rows_buf = [0u64; std::mem::size_of::<CommandRows>() / 8 + 1];
+        let misaligned_rows =
+            unsafe { misaligned_rows_buf.as_mut_ptr().cast::<u8>().add(1) as *mut CommandRows };
+
+        for bad_rows in [
+            std::ptr::null_mut(),
+            0x100 as *mut CommandRows,
+            misaligned_rows,
+        ] {
+            let returned = unsafe { sunrise_command_list_detour(sentinel, bad_rows) };
+            assert_eq!(returned, sentinel);
+        }
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 3);
+
+        // Invalid CommandRow slice ranges in with_plugin_commands must return None without dereferencing.
+        let misaligned_row_buf = [0u64; std::mem::size_of::<CommandRow>() / 8 + 1];
+        let misaligned_row_ptr =
+            unsafe { misaligned_row_buf.as_ptr().cast::<u8>().add(1) as *const CommandRow };
+        let misaligned_row_end = unsafe {
+            (misaligned_row_ptr as *const u8).add(std::mem::size_of::<CommandRow>())
+                as *const CommandRow
+        };
+        assert!(unsafe {
+            with_plugin_commands(CommandRows {
+                next: std::ptr::null(),
+                end: std::mem::size_of::<CommandRow>() as *const CommandRow,
+            })
+        }
+        .is_none());
+        assert!(unsafe {
+            with_plugin_commands(CommandRows {
+                next: 0x100 as *const CommandRow,
+                end: (0x100 + std::mem::size_of::<CommandRow>()) as *const CommandRow,
+            })
+        }
+        .is_none());
+        assert!(unsafe {
+            with_plugin_commands(CommandRows {
+                next: misaligned_row_ptr,
+                end: misaligned_row_end,
+            })
+        }
+        .is_none());
+
+        // Panic inside with_plugin_commands before orig runs -> fallback calls orig exactly once.
+        let plain = [command_row(&command("me", "Discord's"), 1)];
+        let range = plain.as_ptr_range();
+        let mut rows = CommandRows {
+            next: range.start,
+            end: range.end,
+        };
+        register_command_host(Arc::new(PanickingCommands));
+        ORIG_CALLS.store(0, Ordering::Release);
+        let returned = unsafe { sunrise_command_list_detour(sentinel, &mut rows) };
+        assert_eq!(returned, sentinel);
+        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
+
+        install_command_list_orig_ptr(discord_list as *mut c_void);
+        TABLES.lock().clear();
+    }
+
+    #[test]
+    fn knows_choices_and_option_helpers_reject_malformed_slices() {
+        let base_row = command_row(&command("dice", "Discord's"), 1);
+
+        // Null, low-address, misaligned, and oversized (> MAX_OPTIONS) OptionRow slices must return false
+        // without dereferencing row.options or invoking from_row.
+        let misaligned_opt_buf = [0u64; std::mem::size_of::<OptionRow>() / 8 + 1];
+        let misaligned_opt_ptr =
+            unsafe { misaligned_opt_buf.as_ptr().cast::<u8>().add(1) as *const OptionRow };
+
+        let malformed_cases = [
+            (std::ptr::null(), 1usize),
+            (0x100 as *const OptionRow, 1usize),
+            (misaligned_opt_ptr, 1usize),
+            (base_row.options, MAX_OPTIONS + 1),
+        ];
+        for (options, options_len) in malformed_cases {
+            let mut row = base_row;
+            row.options = options;
+            row.options_len = options_len;
+            let called = Cell::new(false);
+            assert!(!knows_choices(&[row], |_, _| {
+                called.set(true);
+            }));
+            assert!(!called.get());
+        }
     }
 }
