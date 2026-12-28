@@ -1371,7 +1371,7 @@ pub fn modal_shell_with_eyebrow(
                 .child_opt(eyebrow.map(|label| {
                     wrapped_text(label)
                         .with_id("sunrise-modal-plugin-attribution")
-                        .with_style(|s| s.text_sm().font_weight(600).fg(mana("text_muted")))
+                        .with_style(|s| s.text_sm().font_weight(600).fg(mana("text_subtle")))
                 }))
                 .child(wrapped_text(title).with_style(|s| {
                     s.font_size(20.0)
