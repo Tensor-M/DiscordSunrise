@@ -153,6 +153,32 @@
       "released_at": "2026-12-23T21:27:38Z"
     },
     {
+      "id": "quick-delete",
+      "name": "QuickDelete",
+      "version": "1.0.0",
+      "author": "Sunrise Team",
+      "authors": [
+        {
+          "name": "Sunrise Team",
+          "role": "Maintainer"
+        }
+      ],
+      "description": "Hold Backspace and click a message to delete it.",
+      "readme_markdown": "# QuickDelete\n\nHold Backspace and click a message to delete it.\n\n## Features\n- Deletes right away, without the question.\n- Works for your own messages, and for other people's where you may manage messages.\n- Keep holding and click on to delete more.\n- Choose Delete instead of Backspace in the settings.\n\n> Deleted messages cannot be brought back. Backspace also erases what you are typing.\n\n```text\nBackspace + click -> the message is gone\n```",
+      "category": "Chat",
+      "permissions": [
+        "MESSAGE_DELETE"
+      ],
+      "subscribed_events": [],
+      "sha256": "eaaf1966c073d32bd2e81a4079e65a3a8dbef6fd0dc6d8388ff883632c2cf4fd",
+      "source_path": "plugins/builtin/quick-delete.ts",
+      "discord_server": null,
+      "bundle_path_or_url": "packages/quick-delete/eaaf1966c073d32b.js",
+      "assets": [],
+      "min_sunrise_version": "0.4.2",
+      "released_at": "2026-12-28T23:31:57Z"
+    },
+    {
       "id": "quick-reply",
       "name": "QuickReply",
       "version": "1.0.0",
