@@ -418,36 +418,4 @@ mod tests {
             "only wrappers before chat should be inspected"
         );
     }
-
-    #[test]
-    fn benchmark_non_matching_named_element_containers() {
-        let _guard = OFFSET_TEST_LOCK.lock();
-        reset_name_offset_for_tests();
-        let child = |element: u64| [u64::from(NAMED_ELEMENT), element, 0, 0];
-        let mut warmup = [make_part_at(40, "panel"), make_part_at(40, "page")].map(child);
-        unsafe { bring_profile_forward(&mut warmup, |_| None) };
-        assert_eq!(NAME_OFFSET.load(Ordering::Relaxed), 5);
-
-        let names = ["list", "handle", "header", "content", "footer", "toolbar", "badge", "avatar"];
-        let mut containers: Vec<[NodeChild; 8]> = (0..64)
-            .map(|_| names.map(|n| child(make_part_at(40, n))))
-            .collect();
-
-        let rounds = 200usize;
-        let samples = 5usize;
-        let mut ns_per_call = Vec::with_capacity(samples);
-        for _ in 0..samples {
-            let start = std::time::Instant::now();
-            for _ in 0..rounds {
-                for children in &mut containers {
-                    unsafe { bring_profile_forward(std::hint::black_box(children.as_mut_slice()), |_| None) };
-                }
-            }
-            let total_calls = (rounds * containers.len()) as f64;
-            ns_per_call.push(start.elapsed().as_nanos() as f64 / total_calls);
-        }
-        ns_per_call.sort_by(|a, b| a.total_cmp(b));
-        let median = ns_per_call[samples / 2];
-        eprintln!("bring_profile_forward non-matching batch (8 NAMED_ELEMENT children): median {median:.1} ns/call");
-    }
 }
