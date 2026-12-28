@@ -381,7 +381,6 @@ fn run_entrypoint_bootstrap() {
         rpc: None,
         sandbox_mode: isolated,
         telemetry_blocker_enabled: telemetry_enabled,
-        live_gateway_replay: true,
         boot_stage: stage,
         build_version,
     };

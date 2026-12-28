@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sunrise_abi::{
     GatewayEvent, GatewayInterceptOutcome, HttpMethod, HydrationLevel, RestDispatcher,
-    RestRequest, RestResponse, ShadowStoreReader, StorageProvider, SyntheticGatewayInjector,
-    SyntheticReplayRequest,
+    RestRequest, RestResponse, ShadowStoreReader, StorageProvider,
 };
 use sunrise_data::{
     DEFAULT_MAX_CONFIG_BYTES, DEFAULT_MAX_SECRET_VALUE_BYTES, DataError,
@@ -319,7 +318,7 @@ fn shadow_store_full_lifecycle_and_lru() {
 }
 
 #[test]
-fn gateway_pipeline_filters_chains_and_enforces_dispatch_thread() {
+fn gateway_pipeline_filters_and_chains() {
     let pipeline = Arc::new(GatewayPipeline::default());
     let hf_hits = Arc::new(AtomicU64::new(0));
     let hf_hits_clone = Arc::clone(&hf_hits);
@@ -401,24 +400,6 @@ fn gateway_pipeline_filters_chains_and_enforces_dispatch_thread() {
     assert_eq!(outcome, GatewayInterceptOutcome::Drop);
     assert!(eff.is_none());
     assert!(!third_called.load(Ordering::Relaxed));
-
-    pipeline.bind_dispatch_thread().unwrap();
-    pipeline
-        .enqueue_synthetic_dispatch(SyntheticReplayRequest {
-            event_name: "MESSAGE_UPDATE".to_string(),
-            payload_json: r#"{"id":"1","content":"restored"}"#.to_string(),
-            source_plugin: "message-logger".to_string(),
-        })
-        .unwrap();
-    let other_pipe = Arc::clone(&pipeline);
-    let wrong_thread_res = std::thread::spawn(move || other_pipe.drain_synthetic_pairs())
-        .join()
-        .unwrap();
-    assert!(matches!(wrong_thread_res, Err(DataError::WrongThread)));
-
-    let drained = pipeline.drain_synthetic_pairs().unwrap();
-    assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].0, "MESSAGE_UPDATE");
 }
 
 #[derive(Default)]

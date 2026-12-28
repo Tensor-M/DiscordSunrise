@@ -195,7 +195,7 @@ fn servers_in_the_background_and_calls_in_dms_are_followed() {
 
 #[test]
 fn plugins_learn_of_a_login_but_not_what_is_in_it() {
-    let pipeline = GatewayPipeline::new(8);
+    let pipeline = GatewayPipeline::default();
     let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let sink = seen.clone();
     pipeline.register_inbound_fn(

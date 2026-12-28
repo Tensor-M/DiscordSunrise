@@ -1,19 +1,13 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::ThreadId;
+use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sunrise_abi::{
-    BridgeError, GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, Snowflake,
-    SyntheticGatewayInjector, SyntheticReplayRequest, is_login_event,
+    GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, Snowflake, is_login_event,
 };
-
-use crate::error::DataError;
-
-pub const DEFAULT_SYNTHETIC_QUEUE_CAP: usize = 1024;
 
 pub const HIGH_FREQUENCY_EVENTS: &[&str] = &["PRESENCE_UPDATE", "TYPING_START"];
 
@@ -282,8 +276,6 @@ pub struct GatewayPipelineMetrics {
     pub outbound_dropped: u64,
     pub filtered_skipped: u64,
     pub hooks_invoked: u64,
-    pub synthetic_enqueued: u64,
-    pub synthetic_drained: u64,
 }
 
 struct PipelineCounters {
@@ -295,8 +287,6 @@ struct PipelineCounters {
     outbound_dropped: AtomicU64,
     filtered_skipped: AtomicU64,
     hooks_invoked: AtomicU64,
-    synthetic_enqueued: AtomicU64,
-    synthetic_drained: AtomicU64,
 }
 
 impl Default for PipelineCounters {
@@ -310,69 +300,27 @@ impl Default for PipelineCounters {
             outbound_dropped: AtomicU64::new(0),
             filtered_skipped: AtomicU64::new(0),
             hooks_invoked: AtomicU64::new(0),
-            synthetic_enqueued: AtomicU64::new(0),
-            synthetic_drained: AtomicU64::new(0),
         }
     }
-}
-
-struct SyntheticQueueState {
-    items: VecDeque<(String, String)>,
-    sources: VecDeque<String>,
-    capacity: usize,
 }
 
 pub struct GatewayPipeline {
     next_id: AtomicU64,
     hooks: RwLock<Vec<HookEntry>>,
-    synthetic: Mutex<SyntheticQueueState>,
-    dispatch_thread: OnceLock<ThreadId>,
     counters: PipelineCounters,
 }
 
 impl Default for GatewayPipeline {
     fn default() -> Self {
-        Self::new(DEFAULT_SYNTHETIC_QUEUE_CAP)
+        Self {
+            next_id: AtomicU64::new(1),
+            hooks: RwLock::new(Vec::new()),
+            counters: PipelineCounters::default(),
+        }
     }
 }
 
 impl GatewayPipeline {
-    pub fn new(synthetic_queue_capacity: usize) -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            hooks: RwLock::new(Vec::new()),
-            synthetic: Mutex::new(SyntheticQueueState {
-                items: VecDeque::new(),
-                sources: VecDeque::new(),
-                capacity: synthetic_queue_capacity.max(1),
-            }),
-            dispatch_thread: OnceLock::new(),
-            counters: PipelineCounters::default(),
-        }
-    }
-
-    pub fn bind_dispatch_thread(&self) -> Result<(), DataError> {
-        let current = std::thread::current().id();
-        match self.dispatch_thread.get() {
-            Some(existing) if *existing == current => Ok(()),
-            Some(_) => Err(DataError::WrongThread),
-            None => {
-                let _ = self.dispatch_thread.set(current);
-                match self.dispatch_thread.get() {
-                    Some(bound) if *bound == current => Ok(()),
-                    _ => Err(DataError::WrongThread),
-                }
-            }
-        }
-    }
-
-    pub fn is_dispatch_thread(&self) -> bool {
-        match self.dispatch_thread.get() {
-            Some(bound) => *bound == std::thread::current().id(),
-            None => true,
-        }
-    }
-
     pub fn register_hook(
         &self,
         direction: GatewayDirection,
@@ -659,62 +607,6 @@ impl GatewayPipeline {
         }
     }
 
-    pub fn enqueue_synthetic_pair(
-        &self,
-        event_name: impl Into<String>,
-        payload_json: impl Into<String>,
-    ) -> Result<(), DataError> {
-        let event_name = event_name.into();
-        let payload_json = payload_json.into();
-        if event_name.trim().is_empty() {
-            return Err(DataError::InvalidArgument(
-                "synthetic event name cannot be empty".to_string(),
-            ));
-        }
-        serde_json::from_str::<Value>(&payload_json)?;
-        let mut state = self.synthetic.lock();
-        if state.items.len() >= state.capacity {
-            return Err(DataError::QueueFull);
-        }
-        state.items.push_back((event_name, payload_json));
-        state.sources.push_back(String::new());
-        self.counters
-            .synthetic_enqueued
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    pub fn synthetic_queue_len(&self) -> usize {
-        self.synthetic.lock().items.len()
-    }
-
-    pub fn drain_synthetic_pairs(&self) -> Result<VecDeque<(String, String)>, DataError> {
-        self.bind_dispatch_thread()?;
-        let mut state = self.synthetic.lock();
-        let drained = std::mem::take(&mut state.items);
-        state.sources.clear();
-        if !drained.is_empty() {
-            self.counters
-                .synthetic_drained
-                .fetch_add(drained.len() as u64, Ordering::Relaxed);
-        }
-        Ok(drained)
-    }
-
-    pub fn drain_synthetic_events(&self) -> Result<Vec<GatewayEvent>, DataError> {
-        let pairs = self.drain_synthetic_pairs()?;
-        Ok(pairs
-            .into_iter()
-            .map(|(name, payload_json)| GatewayEvent {
-                name,
-                domain_id: 0,
-                payload_json,
-                seq: None,
-                synthetic: true,
-            })
-            .collect())
-    }
-
     pub fn metrics(&self) -> GatewayPipelineMetrics {
         GatewayPipelineMetrics {
             inbound_seen: self.counters.inbound_seen.load(Ordering::Relaxed),
@@ -725,32 +617,6 @@ impl GatewayPipeline {
             outbound_dropped: self.counters.outbound_dropped.load(Ordering::Relaxed),
             filtered_skipped: self.counters.filtered_skipped.load(Ordering::Relaxed),
             hooks_invoked: self.counters.hooks_invoked.load(Ordering::Relaxed),
-            synthetic_enqueued: self.counters.synthetic_enqueued.load(Ordering::Relaxed),
-            synthetic_drained: self.counters.synthetic_drained.load(Ordering::Relaxed),
         }
-    }
-}
-
-impl SyntheticGatewayInjector for GatewayPipeline {
-    fn enqueue_synthetic_dispatch(&self, request: SyntheticReplayRequest) -> Result<(), BridgeError> {
-        if request.event_name.trim().is_empty() {
-            return Err(BridgeError::InvalidArgument(
-                "synthetic event name cannot be empty".to_string(),
-            ));
-        }
-        serde_json::from_str::<Value>(&request.payload_json)
-            .map_err(|err| BridgeError::InvalidArgument(err.to_string()))?;
-        let mut state = self.synthetic.lock();
-        if state.items.len() >= state.capacity {
-            return Err(BridgeError::Unavailable("synthetic queue full".to_string()));
-        }
-        state
-            .items
-            .push_back((request.event_name, request.payload_json));
-        state.sources.push_back(request.source_plugin);
-        self.counters
-            .synthetic_enqueued
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 }

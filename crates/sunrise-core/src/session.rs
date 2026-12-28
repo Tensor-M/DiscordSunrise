@@ -162,7 +162,6 @@ pub struct SunriseSessionConfig {
     pub rpc: Option<Arc<IpcRpcClient>>,
     pub sandbox_mode: bool,
     pub telemetry_blocker_enabled: bool,
-    pub live_gateway_replay: bool,
     pub boot_stage: BootStage,
     pub build_version: String,
 }
@@ -186,7 +185,6 @@ impl SunriseSessionConfig {
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
             sandbox_mode: true,
             telemetry_blocker_enabled: true,
-            live_gateway_replay: false,
             boot_stage: BootStage::NormalBoot,
             build_version: "2.0.101989".to_owned(),
         }
@@ -323,7 +321,6 @@ impl SunriseCoreSession {
             rest_transport,
             rpc: Some(rpc.clone()),
             http_runtime: Some(http_rt.handle().clone()),
-            live_gateway_replay: config.live_gateway_replay,
             telemetry_blocker_enabled: config.telemetry_blocker_enabled,
         };
         let bridge = Arc::new(SunriseHostBridge::new(bridge_cfg)?);

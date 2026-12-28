@@ -29,7 +29,7 @@ pub use marketplace::{
     validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
 };
 pub use proto::{
-    DEFAULT_SYNTHETIC_QUEUE_CAP, EventPredicate, GatewayDirection, GatewayHook, GatewayMeta,
+    EventPredicate, GatewayDirection, GatewayHook, GatewayMeta,
     GatewayPipeline, GatewayPipelineMetrics, HIGH_FREQUENCY_EVENTS, HookRegistrationId,
     extract_gateway_meta, is_high_frequency_event, parse_snowflake_value,
 };
