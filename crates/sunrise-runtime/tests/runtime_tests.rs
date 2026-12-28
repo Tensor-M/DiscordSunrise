@@ -60,6 +60,9 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 struct TestBridge {
     users: Mutex<BTreeMap<Snowflake, UserRecord>>,
+    guilds: Mutex<BTreeMap<Snowflake, GuildRecord>>,
+    channels: Mutex<BTreeMap<Snowflake, ChannelRecord>>,
+    relationships: Mutex<Vec<RelationshipRecord>>,
     messages: Mutex<BTreeMap<Snowflake, MessageRecord>>,
     deleted: Mutex<BTreeMap<Snowflake, bool>>,
     meta: Mutex<BTreeMap<(String, Snowflake, String), String>>,
@@ -106,6 +109,9 @@ impl Default for TestBridge {
     fn default() -> Self {
         Self {
             users: Mutex::new(BTreeMap::new()),
+            guilds: Mutex::new(BTreeMap::new()),
+            channels: Mutex::new(BTreeMap::new()),
+            relationships: Mutex::new(Vec::new()),
             messages: Mutex::new(BTreeMap::new()),
             deleted: Mutex::new(BTreeMap::new()),
             meta: Mutex::new(BTreeMap::new()),
@@ -154,7 +160,11 @@ impl ShadowStoreReader for TestBridge {
     fn get_user(&self, user_id: Snowflake) -> Option<UserRecord> {
         self.users.lock().get(&user_id).cloned()
     }
-    fn get_guild(&self, _guild_id: Snowflake) -> Option<GuildRecord> {
+    fn get_guild(&self, guild_id: Snowflake) -> Option<GuildRecord> {
+        let guilds = self.guilds.lock();
+        if !guilds.is_empty() {
+            return guilds.get(&guild_id).cloned();
+        }
         Some(GuildRecord {
             id: 1,
             name: "Sunrise".to_owned(),
@@ -167,6 +177,10 @@ impl ShadowStoreReader for TestBridge {
         })
     }
     fn get_channel(&self, channel_id: Snowflake) -> Option<ChannelRecord> {
+        let channels = self.channels.lock();
+        if !channels.is_empty() {
+            return channels.get(&channel_id).cloned();
+        }
         Some(ChannelRecord {
             id: channel_id,
             guild_id: Some(1),
@@ -210,7 +224,14 @@ impl ShadowStoreReader for TestBridge {
         })
     }
     fn get_relationships(&self) -> Vec<RelationshipRecord> {
-        Vec::new()
+        self.relationships.lock().clone()
+    }
+    fn find_dm_channel(&self, user_id: Snowflake) -> Option<ChannelRecord> {
+        self.channels
+            .lock()
+            .values()
+            .find(|ch| ch.channel_type == 1 && ch.guild_id.is_none() && ch.recipient_ids.contains(&user_id))
+            .cloned()
     }
     fn is_message_deleted(&self, message_id: Snowflake) -> bool {
         self.deleted.lock().get(&message_id).copied().unwrap_or(false)
@@ -6358,4 +6379,302 @@ fn runtime_allows_same_plugin_command_reload() {
         .expect("reload v2 should succeed without self-conflict");
     assert_eq!(reply(&runtime, "/ping").as_deref(), Some("v2 in 7"));
 }
+
+#[test]
+fn js_store_targeted_and_batch_bindings_enforce_permissions_and_caps() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    bridge.users.lock().insert(
+        10,
+        UserRecord {
+            id: 10,
+            username: "alice".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.users.lock().insert(
+        20,
+        UserRecord {
+            id: 20,
+            username: "bob".to_owned(),
+            discriminator: "0".to_owned(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+            public_flags: 0,
+        },
+    );
+    bridge.guilds.lock().insert(
+        100,
+        GuildRecord {
+            id: 100,
+            name: "Alpha".to_owned(),
+            icon: None,
+            owner_id: 10,
+            member_count: 2,
+            features: Vec::new(),
+            roles: BTreeMap::new(),
+            hydration: HydrationLevel::Full,
+        },
+    );
+    bridge.channels.lock().insert(
+        200,
+        ChannelRecord {
+            id: 200,
+            guild_id: Some(100),
+            channel_type: 0,
+            name: Some("general".to_owned()),
+            topic: None,
+            position: Some(0),
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10],
+        },
+    );
+    bridge.channels.lock().insert(
+        201,
+        ChannelRecord {
+            id: 201,
+            guild_id: None,
+            channel_type: 3,
+            name: Some("group".to_owned()),
+            topic: None,
+            position: None,
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10, 20],
+        },
+    );
+    bridge.channels.lock().insert(
+        202,
+        ChannelRecord {
+            id: 202,
+            guild_id: None,
+            channel_type: 1,
+            name: None,
+            topic: None,
+            position: None,
+            parent_id: None,
+            nsfw: false,
+            last_message_id: None,
+            recipient_ids: vec![10],
+        },
+    );
+    bridge.relationships.lock().push(RelationshipRecord {
+        id: 555,
+        relationship_type: 1,
+        nickname: None,
+        user_id: 10,
+    });
+
+    let js = r#"
+        export default {
+            start(ctx) {
+                const rel = JSON.parse(__sunrise_host.store.getRelationship("10"));
+                if (!rel || rel.relationship_type !== 1 || String(rel.user_id) !== "10") {
+                    throw new Error("unexpected relationship: " + JSON.stringify(rel));
+                }
+                if (__sunrise_host.store.getRelationship("999") != null) {
+                    throw new Error("expected nullish for missing relationship");
+                }
+                const users = JSON.parse(__sunrise_host.store.getUsers(JSON.stringify(["10", "999", "20"])));
+                if (users.length !== 2 || users[0].username !== "alice" || users[1].username !== "bob") {
+                    throw new Error("unexpected users: " + JSON.stringify(users));
+                }
+                if (JSON.parse(__sunrise_host.store.getUsers("[]")).length !== 0) {
+                    throw new Error("expected empty users");
+                }
+                const guilds = JSON.parse(__sunrise_host.store.getGuilds(JSON.stringify(["100", "999"])));
+                if (guilds.length !== 1 || guilds[0].name !== "Alpha") {
+                    throw new Error("unexpected guilds: " + JSON.stringify(guilds));
+                }
+                const dm = JSON.parse(__sunrise_host.store.findDmChannel("10"));
+                if (!dm || String(dm.id) !== "202") {
+                    throw new Error("unexpected dm: " + JSON.stringify(dm));
+                }
+                if (__sunrise_host.store.findDmChannel("20") != null) {
+                    throw new Error("group DM should not match findDmChannel");
+                }
+
+                let usersCapErr = false;
+                try {
+                    __sunrise_host.store.getUsers(JSON.stringify(Array.from({ length: 1002 }, (_, i) => String(i + 1))));
+                } catch (e) {
+                    usersCapErr = String(e).includes("1001");
+                }
+                if (!usersCapErr) throw new Error("expected getUsers cap error");
+
+                let guildsCapErr = false;
+                try {
+                    __sunrise_host.store.getGuilds(JSON.stringify(Array.from({ length: 501 }, (_, i) => String(i + 1))));
+                } catch (e) {
+                    guildsCapErr = String(e).includes("500");
+                }
+                if (!guildsCapErr) throw new Error("expected getGuilds cap error");
+
+                ctx.storage.set("ok", "1");
+            }
+        };
+    "#;
+
+    runtime
+        .load_js_plugin(
+            manifest(
+                "store-batch-ok",
+                false,
+                PluginPermission::STORE_READ | PluginPermission::STORAGE_KV,
+            ),
+            js,
+            "store-batch-ok.js",
+        )
+        .expect("store-batch-ok should succeed with STORE_READ");
+    assert_eq!(
+        bridge.kv.lock().get(&("store-batch-ok".to_owned(), "ok".to_owned())).map(String::as_str),
+        Some("1")
+    );
+
+    // Verify all 4 methods are denied without STORE_READ.
+    let denied_js = r#"
+        export default {
+            start(ctx) {
+                const calls = [
+                    () => __sunrise_host.store.getRelationship("10"),
+                    () => __sunrise_host.store.getUsers('["10"]'),
+                    () => __sunrise_host.store.getGuilds('["100"]'),
+                    () => __sunrise_host.store.findDmChannel("10"),
+                ];
+                for (const fn of calls) {
+                    let denied = false;
+                    try {
+                        fn();
+                    } catch (e) {
+                        denied = String(e).toLowerCase().includes("permission");
+                    }
+                    if (!denied) throw new Error("expected permission denial");
+                }
+                ctx.storage.set("denied", "4");
+            }
+        };
+    "#;
+    runtime
+        .load_js_plugin(
+            manifest("store-batch-denied", false, PluginPermission::STORAGE_KV),
+            denied_js,
+            "store-batch-denied.js",
+        )
+        .expect("store-batch-denied should observe permission errors on all 4 methods");
+    assert_eq!(
+        bridge.kv.lock().get(&("store-batch-denied".to_owned(), "denied".to_owned())).map(String::as_str),
+        Some("4")
+    );
+}
+
+#[test]
+fn js_store_targeted_and_batch_bridge_benchmark_regression() {
+    let (runtime, bridge, _frames) = make_runtime();
+
+    {
+        let mut rels = bridge.relationships.lock();
+        for i in 1..=200u64 {
+            rels.push(RelationshipRecord {
+                id: i,
+                relationship_type: if i % 2 == 0 { 1 } else { 2 },
+                nickname: None,
+                user_id: i,
+            });
+        }
+    }
+    {
+        let mut users = bridge.users.lock();
+        for i in 1..=500u64 {
+            users.insert(
+                i,
+                UserRecord {
+                    id: i,
+                    username: format!("user-{i}"),
+                    discriminator: "0".to_owned(),
+                    global_name: None,
+                    avatar: None,
+                    bot: false,
+                    public_flags: 0,
+                },
+            );
+        }
+    }
+
+    let js = r#"
+        export default {
+            start(ctx) {
+                const ids = Array.from({ length: 500 }, (_, i) => String(i + 1));
+
+                const legacyRelStart = Date.now();
+                for (let i = 1; i <= 100; i++) {
+                    const target = String(i);
+                    const rel = JSON.parse(__sunrise_host.store.getRelationships()).find((r) => String(r.user_id) === target);
+                    if (!rel) throw new Error("missing rel");
+                }
+                const legacyRelMs = Date.now() - legacyRelStart;
+
+                const optRelStart = Date.now();
+                for (let i = 1; i <= 100; i++) {
+                    const rel = JSON.parse(__sunrise_host.store.getRelationship(String(i)));
+                    if (!rel) throw new Error("missing rel");
+                }
+                const optRelMs = Date.now() - optRelStart;
+
+                const legacyUsersStart = Date.now();
+                let legacyCount = 0;
+                for (const id of ids) {
+                    if (JSON.parse(__sunrise_host.store.getUser(id))) legacyCount += 1;
+                }
+                const legacyUsersMs = Date.now() - legacyUsersStart;
+
+                const optUsersStart = Date.now();
+                const optUsers = JSON.parse(__sunrise_host.store.getUsers(JSON.stringify(ids)));
+                const optUsersMs = Date.now() - optUsersStart;
+
+                if (legacyCount !== 500 || optUsers.length !== 500) {
+                    throw new Error(`unexpected user counts: ${legacyCount} vs ${optUsers.length}`);
+                }
+                ctx.storage.set(
+                    "bench",
+                    JSON.stringify({ legacyRelMs, optRelMs, legacyUsersMs, optUsersMs }),
+                );
+                if (optRelMs > legacyRelMs) {
+                    throw new Error(`expected optRelMs (${optRelMs}) <= legacyRelMs (${legacyRelMs})`);
+                }
+                if (optUsersMs > legacyUsersMs) {
+                    throw new Error(`expected optUsersMs (${optUsersMs}) <= legacyUsersMs (${legacyUsersMs})`);
+                }
+            }
+        };
+    "#;
+
+    runtime
+        .load_js_plugin(
+            manifest(
+                "store-bridge-bench",
+                false,
+                PluginPermission::STORE_READ | PluginPermission::STORAGE_KV,
+            ),
+            js,
+            "store-bridge-bench.js",
+        )
+        .expect("store-bridge-bench should pass");
+
+    let bench_log = bridge
+        .kv
+        .lock()
+        .get(&("store-bridge-bench".to_owned(), "bench".to_owned()))
+        .cloned()
+        .expect("benchmark kv entry");
+    eprintln!("QuickJS bridge benchmark: {bench_log}");
+}
+
 

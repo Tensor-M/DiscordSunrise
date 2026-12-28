@@ -1,6 +1,5 @@
 import {
-  createSunriseClient,
-  hasRawHost,
+  getRawHost,
   type ChannelRecord,
   type GuildRecord,
   type MemberRecord,
@@ -15,6 +14,7 @@ import {
   type UserRecord,
   type VoiceStateRecord,
 } from "@sunrise/sdk";
+import { getSafeCompatClient } from "./client.ts";
 
 export type StoreChangeListener = () => void;
 type MaybeId = Snowflake | number | null | undefined;
@@ -75,7 +75,7 @@ const selectedChannelStoreListeners = registerStoreListeners();
 const selectedGuildStoreListeners = registerStoreListeners();
 
 function safeClient() {
-  return hasRawHost() ? createSunriseClient() : null;
+  return getSafeCompatClient();
 }
 
 function normalizeId(id: MaybeId): Snowflake | null {
@@ -197,15 +197,26 @@ export const UserStore = {
   getUsers(): Record<string, UserRecord> {
     const c = safeClient();
     if (!c) return {};
-    const out: Record<string, UserRecord> = {};
+    const ids: Snowflake[] = [];
     for (const id of knownUserIds) {
-      const user = c.store.getUser(id);
-      if (user) out[id] = user;
+      ids.push(id);
     }
     const selfId = normalizeId(c.store.currentUserId());
-    if (selfId) {
-      const self = c.store.getUser(selfId);
-      if (self) out[selfId] = self;
+    if (selfId && !knownUserIds.has(selfId)) {
+      ids.push(selfId);
+    }
+    if (ids.length === 0) return {};
+    const out: Record<string, UserRecord> = {};
+    if (typeof c.store.getUsers === "function") {
+      for (const user of c.store.getUsers(ids)) {
+        const id = normalizeId(user.id);
+        if (id) out[id] = user;
+      }
+      return out;
+    }
+    for (const id of ids) {
+      const user = c.store.getUser(id);
+      if (user) out[id] = user;
     }
     return out;
   },
@@ -223,8 +234,17 @@ export const GuildStore = {
   getGuilds(): Record<string, GuildRecord> {
     const c = safeClient();
     if (!c) return {};
+    if (knownGuildIds.size === 0) return {};
+    const ids = Array.from(knownGuildIds);
     const out: Record<string, GuildRecord> = {};
-    for (const id of knownGuildIds) {
+    if (typeof c.store.getGuilds === "function") {
+      for (const guild of c.store.getGuilds(ids)) {
+        const id = normalizeId(guild.id);
+        if (id) out[id] = guild;
+      }
+      return out;
+    }
+    for (const id of ids) {
       const guild = c.store.getGuild(id);
       if (guild) out[id] = guild;
     }
@@ -262,6 +282,9 @@ export const ChannelStore = {
     if (!target) return null;
     const c = safeClient();
     if (!c) return null;
+    if (typeof getRawHost().store.findDmChannel === "function" && typeof c.store.findDmChannel === "function") {
+      return c.store.findDmChannel(target);
+    }
     for (const id of channelMessageCache.keys()) {
       const ch = c.store.getChannel(id);
       if (
@@ -431,6 +454,10 @@ export const RelationshipStore = {
     if (!target) return 0;
     const c = safeClient();
     if (!c) return 0;
+    if (typeof c.store.getRelationship === "function") {
+      const rel = c.store.getRelationship(target);
+      return rel ? rel.relationship_type : 0;
+    }
     const rel = c.store.getRelationships().find((r) => normalizeId(r.user_id) === target);
     return rel ? rel.relationship_type : 0;
   },

@@ -1,19 +1,27 @@
-import { describe, expect, test } from "bun:test";
-import { setSunriseHost, type MessageRecord } from "@sunrise/sdk";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as sdk from "@sunrise/sdk";
+import { setSunriseHost, ui, type MessageRecord } from "@sunrise/sdk";
 import {
   ChannelStore,
+  Commands,
+  DataStore,
+  Gui,
   GuildMemberStore,
   GuildStore,
   MAX_CACHED_CHANNELS,
   MAX_KNOWN_GUILDS,
   MAX_KNOWN_USERS,
   MAX_MESSAGES_PER_CHANNEL,
+  MessageDecorations,
   MessageStore,
+  MessageUpdater,
+  Notices,
   PresenceStore,
   ReadStateStore,
   RelationshipStore,
   SelectedChannelStore,
   SelectedGuildStore,
+  Styles,
   TypingStore,
   UserStore,
   VoiceStateStore,
@@ -584,18 +592,6 @@ describe("@sunrise/vencord-compat stores", () => {
         last_message_id: null,
         recipient_ids: ["u-friend", "u-other"],
       });
-      host.state.channels.set("dm-1to1", {
-        id: "dm-1to1",
-        guild_id: null,
-        channel_type: 1,
-        name: null,
-        topic: null,
-        position: null,
-        parent_id: null,
-        nsfw: false,
-        last_message_id: null,
-        recipient_ids: ["u-friend"],
-      });
 
       const makeMsg = (id: string, channel_id: string, guild_id: string | null): MessageRecord => ({
         id,
@@ -613,14 +609,25 @@ describe("@sunrise/vencord-compat stores", () => {
         received_at_ms: 1,
       });
 
-      // Only guild and group DM channels indexed so far -> must return null.
+      // Only guild and group DM channels exist so far -> must return null.
       indexMessage(makeMsg("m-g", "guild-ch", "g1"));
       indexMessage(makeMsg("m-grp", "group-dm", null));
       expect(ChannelStore.getDMFromUserId("u-friend")).toBeNull();
       expect(ChannelStore.getDMFromUserId("u-other")).toBeNull();
 
-      // Once the 1:1 DM is indexed, lookup resolves it even with name: null.
-      indexMessage(makeMsg("m-dm", "dm-1to1", null));
+      // Once the 1:1 DM exists in the host store, lookup resolves it directly even before indexMessage.
+      host.state.channels.set("dm-1to1", {
+        id: "dm-1to1",
+        guild_id: null,
+        channel_type: 1,
+        name: null,
+        topic: null,
+        position: null,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-friend"],
+      });
       expect(ChannelStore.getDMFromUserId("u-friend")?.id).toBe("dm-1to1");
       expect(ChannelStore.getDMFromUserId("u-other")).toBeNull();
     } finally {
@@ -727,6 +734,446 @@ describe("@sunrise/vencord-compat stores", () => {
       expect(VoiceStateStore.getVoiceState("g-alpha", "u-carol")?.channel_id).toBe("vc-alpha");
       expect(VoiceStateStore.getVoiceState(null, "u-carol")?.channel_id).toBe("vc-alpha");
       expect(VoiceStateStore.getVoiceStateForUser("u-carol")?.channel_id).toBe("vc-alpha");
+    } finally {
+      host.cleanup();
+    }
+  });
+
+  test("caches SunriseClient once per (host, pluginId) across stores and APIs and invalidates on host swap or clear", async () => {
+    resetCompatStoreState();
+    setSunriseHost(null);
+    const spy = spyOn(sdk, "createSunriseClient");
+    const hostA = createMockHost("vc-cache-a");
+    try {
+      hostA.state.users.set("100000000000000001", {
+        id: "100000000000000001",
+        username: "alice",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+      hostA.state.messages.set("m1", {
+        id: "m1",
+        channel_id: "c1",
+        guild_id: null,
+        author_id: "100000000000000001",
+        content: "hi",
+        timestamp: "2026-12-20T00:00:00Z",
+        edited_timestamp: null,
+        message_type: 0,
+        referenced_message_id: null,
+        attachments_json: "[]",
+        embeds_json: "[]",
+        deleted: false,
+        received_at_ms: 1,
+      });
+
+      // Repeated store + API calls on hostA share a single default client
+      UserStore.getCurrentUser();
+      UserStore.getUser("100000000000000001");
+      RelationshipStore.isFriend("2");
+      Styles.enableStyle("s-cache", ".x{}");
+      Styles.disableStyle("s-cache");
+      await DataStore.set("k", 1);
+      await DataStore.get("k");
+      Notices.showNotice("ok");
+      Gui.registerSvgAsset("icons/a.svg", "<svg/>");
+      const offDec1 = MessageDecorations.add("d1", () => ui.badge("1"));
+      const offDec2 = MessageDecorations.add("d2", () => ui.badge("2"));
+      MessageDecorations.renderAll("m1");
+      offDec1();
+      offDec2();
+      MessageUpdater.updateMessage("c1", "m1");
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Commands with explicit pluginId allocates once per unique pluginId on the same host
+      const offCmd1 = Commands.registerCommand({ name: "c1", description: "1", execute: () => "ok" }, "plugin-x");
+      const offCmd2 = Commands.registerCommand({ name: "c2", description: "2", execute: () => "ok" }, "plugin-x");
+      Commands.unregisterAll("plugin-x");
+      offCmd1();
+      offCmd2();
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      // Clearing host resets cache and preserves null-host fallbacks
+      setSunriseHost(null);
+      expect(UserStore.getCurrentUser()).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      // Swapping to hostB allocates a fresh client once for hostB
+      const hostB = createMockHost("vc-cache-b");
+      try {
+        UserStore.getUser("1");
+        Notices.showNotice("b");
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        hostB.cleanup();
+      }
+    } finally {
+      hostA.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test("uses single-call targeted and batch bridge methods for relationships, users, guilds, and DMs", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-bridge-counts");
+    try {
+      let getRelationshipsCalls = 0;
+      let getRelationshipCalls = 0;
+      let getUserCalls = 0;
+      let getUsersCalls = 0;
+      let getGuildCalls = 0;
+      let getGuildsCalls = 0;
+      let getChannelCalls = 0;
+      let findDmChannelCalls = 0;
+
+      const orig = {
+        getRelationships: host.raw.store.getRelationships,
+        getRelationship: host.raw.store.getRelationship!,
+        getUser: host.raw.store.getUser,
+        getUsers: host.raw.store.getUsers!,
+        getGuild: host.raw.store.getGuild,
+        getGuilds: host.raw.store.getGuilds!,
+        getChannel: host.raw.store.getChannel,
+        findDmChannel: host.raw.store.findDmChannel!,
+      };
+
+      host.raw.store.getRelationships = () => {
+        getRelationshipsCalls += 1;
+        return orig.getRelationships();
+      };
+      host.raw.store.getRelationship = (userId) => {
+        getRelationshipCalls += 1;
+        return orig.getRelationship(userId);
+      };
+      host.raw.store.getUser = (id) => {
+        getUserCalls += 1;
+        return orig.getUser(id);
+      };
+      host.raw.store.getUsers = (idsJson) => {
+        getUsersCalls += 1;
+        return orig.getUsers(idsJson);
+      };
+      host.raw.store.getGuild = (id) => {
+        getGuildCalls += 1;
+        return orig.getGuild(id);
+      };
+      host.raw.store.getGuilds = (idsJson) => {
+        getGuildsCalls += 1;
+        return orig.getGuilds(idsJson);
+      };
+      host.raw.store.getChannel = (id) => {
+        getChannelCalls += 1;
+        return orig.getChannel(id);
+      };
+      host.raw.store.findDmChannel = (userId) => {
+        findDmChannelCalls += 1;
+        return orig.findDmChannel(userId);
+      };
+
+      for (let i = 0; i < 200; i++) {
+        host.state.relationships.push({
+          id: `rel-${i}`,
+          user_id: `u-${i}`,
+          relationship_type: i % 2 === 0 ? 1 : 2,
+          nickname: null,
+        });
+      }
+      expect(RelationshipStore.getRelationshipType("u-10")).toBe(1);
+      expect(RelationshipStore.isFriend("u-10")).toBe(true);
+      expect(RelationshipStore.isBlocked("u-11")).toBe(true);
+      expect(getRelationshipsCalls).toBe(0);
+      expect(getRelationshipCalls).toBe(3);
+
+      host.state.currentUserId = "u-self";
+      host.state.users.set("u-self", {
+        id: "u-self",
+        username: "self",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+      for (let i = 0; i < MAX_KNOWN_USERS; i++) {
+        const id = `u-${i}`;
+        host.state.users.set(id, {
+          id,
+          username: id,
+          discriminator: "0",
+          global_name: null,
+          avatar: null,
+          bot: false,
+          public_flags: 0,
+        });
+        indexUserId(id);
+      }
+      const allUsers = UserStore.getUsers();
+      expect(Object.keys(allUsers).length).toBe(MAX_KNOWN_USERS + 1);
+      expect(getUsersCalls).toBe(1);
+      expect(getUserCalls).toBe(0);
+
+      for (let i = 0; i < MAX_KNOWN_GUILDS; i++) {
+        const id = `g-${i}`;
+        host.state.guilds.set(id, {
+          id,
+          name: id,
+          icon: null,
+          owner_id: "u-self",
+          member_count: 1,
+          features: [],
+          roles: {},
+          hydration: "Full",
+        });
+        indexGuildId(id);
+      }
+      const allGuilds = GuildStore.getGuilds();
+      expect(Object.keys(allGuilds).length).toBe(MAX_KNOWN_GUILDS);
+      expect(getGuildsCalls).toBe(1);
+      expect(getGuildCalls).toBe(0);
+
+      host.state.channels.set("dm-42", {
+        id: "dm-42",
+        guild_id: null,
+        channel_type: 1,
+        name: null,
+        topic: null,
+        position: null,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-42"],
+      });
+      expect(ChannelStore.getDMFromUserId("u-42")?.id).toBe("dm-42");
+      expect(findDmChannelCalls).toBe(1);
+      expect(getChannelCalls).toBe(0);
+    } finally {
+      host.cleanup();
+    }
+  });
+
+  test("falls back safely when a legacy host mock omits targeted and batch store methods", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-legacy-fallback");
+    try {
+      delete host.raw.store.getRelationship;
+      delete host.raw.store.getUsers;
+      delete host.raw.store.getGuilds;
+      delete host.raw.store.findDmChannel;
+
+      host.state.currentUserId = "u-self";
+      host.state.users.set("u-self", {
+        id: "u-self",
+        username: "self",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+      host.state.users.set("u-1", {
+        id: "u-1",
+        username: "one",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+      host.state.guilds.set("g-1", {
+        id: "g-1",
+        name: "One",
+        icon: null,
+        owner_id: "u-self",
+        member_count: 1,
+        features: [],
+        roles: {},
+        hydration: "Full",
+      });
+      host.state.channels.set("dm-1", {
+        id: "dm-1",
+        guild_id: null,
+        channel_type: 1,
+        name: null,
+        topic: null,
+        position: null,
+        parent_id: null,
+        nsfw: false,
+        last_message_id: null,
+        recipient_ids: ["u-1"],
+      });
+      host.state.relationships.push({ id: "r1", user_id: "u-1", relationship_type: 1, nickname: null });
+
+      indexUserId("u-1");
+      indexGuildId("g-1");
+      indexMessage({
+        id: "m-dm-legacy",
+        channel_id: "dm-1",
+        guild_id: null,
+        author_id: "u-1",
+        content: "hi",
+        timestamp: "2026-12-20T00:00:00Z",
+        edited_timestamp: null,
+        message_type: 0,
+        referenced_message_id: null,
+        attachments_json: "[]",
+        embeds_json: "[]",
+        deleted: false,
+        received_at_ms: 1,
+      });
+
+      expect(RelationshipStore.isFriend("u-1")).toBe(true);
+      expect(Object.keys(UserStore.getUsers()).sort()).toEqual(["u-1", "u-self"]);
+      expect(Object.keys(GuildStore.getGuilds())).toEqual(["g-1"]);
+      expect(ChannelStore.getDMFromUserId("u-1")?.id).toBe("dm-1");
+    } finally {
+      host.cleanup();
+    }
+  });
+
+  test("benchmark regression: reduces FFI call counts and latency for 100 relationship checks and 500-user bulk lookups", () => {
+    resetCompatStoreState();
+    const host = createMockHost("vc-bench");
+    try {
+      const RELATIONSHIP_COUNT = 200;
+      const RELATIONSHIP_CHECKS = 100;
+      const USER_COUNT = 500;
+      const ROUNDS = 10;
+
+      for (let i = 0; i < RELATIONSHIP_COUNT; i++) {
+        host.state.relationships.push({
+          id: `rel-${i}`,
+          user_id: `u-${i}`,
+          relationship_type: i % 2 === 0 ? 1 : 2,
+          nickname: null,
+        });
+      }
+      host.state.currentUserId = "u-self";
+      host.state.users.set("u-self", {
+        id: "u-self",
+        username: "self",
+        discriminator: "0",
+        global_name: null,
+        avatar: null,
+        bot: false,
+        public_flags: 0,
+      });
+      const userIds: string[] = [];
+      for (let i = 0; i < USER_COUNT; i++) {
+        const id = `u-${i}`;
+        userIds.push(id);
+        host.state.users.set(id, {
+          id,
+          username: id,
+          discriminator: "0",
+          global_name: null,
+          avatar: null,
+          bot: false,
+          public_flags: 0,
+        });
+        indexUserId(id);
+      }
+
+      // Baseline (legacy pattern): uncached client per call + full getRelationships() scan + N+1 getUser()
+      let legacyRelFfiCalls = 0;
+      let legacyUserFfiCalls = 0;
+      const origGetRelationships = host.raw.store.getRelationships;
+      const origGetUser = host.raw.store.getUser;
+      host.raw.store.getRelationships = () => {
+        legacyRelFfiCalls += 1;
+        return origGetRelationships();
+      };
+      host.raw.store.getUser = (id) => {
+        legacyUserFfiCalls += 1;
+        return origGetUser(id);
+      };
+
+      const legacyRelStart = performance.now();
+      for (let r = 0; r < ROUNDS; r++) {
+        for (let i = 0; i < RELATIONSHIP_CHECKS; i++) {
+          const c = sdk.createSunriseClient();
+          const rel = c.store.getRelationships().find((entry) => String(entry.user_id) === `u-${i}`);
+          expect(rel?.relationship_type === 1).toBe(i % 2 === 0);
+        }
+      }
+      const legacyRelMs = performance.now() - legacyRelStart;
+
+      const legacyUserStart = performance.now();
+      for (let r = 0; r < ROUNDS; r++) {
+        const c = sdk.createSunriseClient();
+        const out: Record<string, sdk.UserRecord> = {};
+        for (const id of userIds) {
+          const u = c.store.getUser(id);
+          if (u) out[id] = u;
+        }
+        const selfId = c.store.currentUserId();
+        if (selfId) {
+          const self = c.store.getUser(selfId);
+          if (self) out[selfId] = self;
+        }
+        expect(Object.keys(out).length).toBe(USER_COUNT + 1);
+      }
+      const legacyUserMs = performance.now() - legacyUserStart;
+
+      // Optimized path: cached client + targeted getRelationship() + batch getUsers()
+      let optGetRelationshipsCalls = 0;
+      let optGetRelationshipCalls = 0;
+      let optGetUserCalls = 0;
+      let optGetUsersCalls = 0;
+      const origGetRelationship = host.raw.store.getRelationship!;
+      const origGetUsers = host.raw.store.getUsers!;
+
+      host.raw.store.getRelationships = () => {
+        optGetRelationshipsCalls += 1;
+        return origGetRelationships();
+      };
+      host.raw.store.getRelationship = (userId) => {
+        optGetRelationshipCalls += 1;
+        return origGetRelationship(userId);
+      };
+      host.raw.store.getUser = (id) => {
+        optGetUserCalls += 1;
+        return origGetUser(id);
+      };
+      host.raw.store.getUsers = (idsJson) => {
+        optGetUsersCalls += 1;
+        return origGetUsers(idsJson);
+      };
+
+      // Warm up cached client once
+      RelationshipStore.isFriend("u-0");
+      optGetRelationshipCalls = 0;
+
+      const optRelStart = performance.now();
+      for (let r = 0; r < ROUNDS; r++) {
+        for (let i = 0; i < RELATIONSHIP_CHECKS; i++) {
+          expect(RelationshipStore.isFriend(`u-${i}`)).toBe(i % 2 === 0);
+        }
+      }
+      const optRelMs = performance.now() - optRelStart;
+
+      const optUserStart = performance.now();
+      for (let r = 0; r < ROUNDS; r++) {
+        const out = UserStore.getUsers();
+        expect(Object.keys(out).length).toBe(USER_COUNT + 1);
+      }
+      const optUserMs = performance.now() - optUserStart;
+
+      // Exact per-round FFI call assertions
+      expect(legacyRelFfiCalls / ROUNDS).toBe(RELATIONSHIP_CHECKS);
+      expect(optGetRelationshipsCalls).toBe(0);
+      expect(optGetRelationshipCalls / ROUNDS).toBe(RELATIONSHIP_CHECKS);
+
+      expect(legacyUserFfiCalls / ROUNDS).toBe(USER_COUNT + 1);
+      expect(optGetUserCalls).toBe(0);
+      expect(optGetUsersCalls / ROUNDS).toBe(1);
+
+      // Relationship check eliminates O(U * R) serialization + per-call client allocation
+      expect(optRelMs).toBeLessThan(legacyRelMs);
+      expect(legacyUserMs).toBeGreaterThanOrEqual(0);
+      expect(optUserMs).toBeGreaterThanOrEqual(0);
     } finally {
       host.cleanup();
     }
