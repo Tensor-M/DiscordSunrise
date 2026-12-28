@@ -19,6 +19,7 @@ import type {
   CommandInvocation,
   CommandResult,
   ContextMenuItemSpec,
+  DeleteKey,
   EndpointRuleAction,
   EndpointRuleSpec,
   GatewayEvent,
@@ -257,6 +258,7 @@ export interface KeybindsClient {
 }
 
 export interface ChatClient {
+  deleteOnClick(key: DeleteKey): () => void;
   moveReply(to: ReplyTo, options?: { ping?: boolean }): void;
 }
 
@@ -1054,6 +1056,10 @@ export function createSunriseClient(pluginIdOverride?: string, defaultMetaScope?
   };
 
   const chat: ChatClient = {
+    deleteOnClick(key) {
+      resolveHost().chat.deleteOnClick(key);
+      return () => resolveHost().chat.deleteOnClick(null);
+    },
     moveReply(to, options) {
       const reply: ReplyMove = { to, ping: options?.ping ?? true };
       resolveHost().chat.moveReply(JSON.stringify(reply));

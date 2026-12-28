@@ -19,7 +19,7 @@ use sunrise_abi::{
     GatewayEventRef, GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector,
     GuildRecord,
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
-    ModalSpec, ReplyMove,
+    DeleteKey, ModalSpec, ReplyMove,
     NoticeRequest, PluginNotifier, PluginSettingDef, PluginSettingsSectionSpec, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestDispatcher, RestDone, RestRequest, RestResponse,
     SettingOptionType, ShadowStoreReader, ShadowStoreStats, Shortcut, SlotCommitBatch, SlotCommitSink, SlotDiagnostics,
@@ -41,6 +41,7 @@ use sunrise_gpui::dom_mutations::{
     GuiMutationRule as GpuiGuiMutationRule,
 };
 use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
+use sunrise_gpui::chat_delete::{can_delete_on_click, delete_on_click};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
 use sunrise_gpui::expression_menu::{hide_expression_menu_item, remove_message_menu_items};
@@ -1441,6 +1442,14 @@ impl MessageBox for SunriseHostBridge {
         Err(BridgeError::Unavailable(
             "replies cannot be started in this version of Discord".to_owned(),
         ))
+    }
+
+    fn can_delete_on_click(&self) -> bool {
+        can_delete_on_click()
+    }
+
+    fn delete_on_click(&self, plugin_id: &str, key: Option<DeleteKey>) -> Result<(), BridgeError> {
+        delete_on_click(plugin_id, key).map_err(BridgeError::Unavailable)
     }
 }
 

@@ -150,7 +150,7 @@ fn build_full_session(
         .filter(|p| p.source_path.starts_with("plugins/builtin/"))
         .map(|p| p.id)
         .collect();
-    assert_eq!(catalog_ids.len(), 11, "11 built-in catalog plugins expected");
+    assert_eq!(catalog_ids.len(), 12, "12 built-in catalog plugins expected");
     for id in catalog_ids {
         session
             .install_marketplace_plugin(&id)
@@ -183,13 +183,13 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
 
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
-        13,
-        "11 built-in and 2 test plugins must load"
+        14,
+        "12 built-in and 2 test plugins must load"
     );
     assert_eq!(
         session.loaded_manifests().len(),
-        12,
-        "11 built-in and 1 WASM plugin manifests expected"
+        13,
+        "12 built-in and 1 WASM plugin manifests expected"
     );
     assert_eq!(
         session.loaded_themes().len(),
@@ -603,7 +603,7 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     assert!(frame_out.overlay_active);
     let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
     assert!(diag.telemetry_shield_enabled);
-    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 12);
+    assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 13);
     assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
 }
 

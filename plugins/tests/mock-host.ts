@@ -26,6 +26,7 @@ import {
   type RawSunriseHost,
   type ReadStateRecord,
   type RelationshipRecord,
+  type DeleteKey,
   type ReplyMove,
   type RestRequest,
   type RestResponse,
@@ -99,6 +100,7 @@ export interface MockHostState {
   commands: Map<string, { def: CommandDef; fn: (invJson: string) => string }>;
   keybinds: KeybindDef[];
   replyMoves: ReplyMove[];
+  deleteKey: DeleteKey | null;
   replays: { eventName: string; payload: any }[];
   sentRest: RestRequest[];
   fetchCalls: { url: string; options: any }[];
@@ -132,6 +134,7 @@ const ALL_PERMISSIONS = [
   "ACCOUNT_ACTIONS",
   "VOICE_VOLUME",
   "ADD_EXPRESSIONS",
+  "MESSAGE_DELETE",
 ];
 
 /** What a plugin needs to call a function, or any function of a group. The same as in js_host.rs. */
@@ -154,6 +157,7 @@ const NEEDED_PERMISSIONS: Record<string, string | null> = {
   commands: "COMMANDS",
   keybinds: "KEYBINDS",
   chat: "MESSAGE_BOX",
+  "chat.deleteOnClick": "MESSAGE_DELETE",
   account: "ACCOUNT_ACTIONS",
   expressions: "ADD_EXPRESSIONS",
   media: "MEDIA_CONTROL",
@@ -228,6 +232,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     commands: new Map(),
     keybinds: [],
     replyMoves: [],
+    deleteKey: null,
     replays: [],
     sentRest: [],
     fetchCalls: [],
@@ -606,6 +611,9 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     chat: {
+      deleteOnClick(key) {
+        state.deleteKey = key;
+      },
       moveReply(replyJson) {
         state.replyMoves.push(JSON.parse(replyJson) as ReplyMove);
       },
