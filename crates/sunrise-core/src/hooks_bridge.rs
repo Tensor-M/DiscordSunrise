@@ -1921,6 +1921,23 @@ fn rollback_detour_group<D>(
     drop(detours);
 }
 
+fn install_detour_group<T, D>(
+    specs: impl IntoIterator<Item = T>,
+    mut install_one: impl FnMut(T) -> Option<D>,
+    remove_detour: impl FnMut(&D),
+    clear_origs: impl FnOnce(),
+) -> Vec<D> {
+    let mut installed = Vec::new();
+    for spec in specs {
+        let Some(detour) = install_one(spec) else {
+            rollback_detour_group(installed, remove_detour, clear_origs);
+            return Vec::new();
+        };
+        installed.push(detour);
+    }
+    installed
+}
+
 fn install_tracked_detour(
     module_base: usize,
     rva: u64,
@@ -1962,18 +1979,28 @@ fn install_menu_translate_hooks(
     if !is_complete {
         return Vec::new();
     }
-    let install = |(key, id, target, set_orig): (&str, u32, *const c_void, fn(*mut c_void))| {
-        install_tracked_detour(
-            module_base,
-            locators.rva(key)?,
-            target as usize,
-            id,
-            key,
-            boot_state,
-            |tramp| set_orig(tramp as *mut c_void),
-        )
-    };
-    hooks.into_iter().filter_map(install).collect()
+    install_detour_group(
+        hooks,
+        |(key, id, target, set_orig)| {
+            install_tracked_detour(
+                module_base,
+                locators.rva(key)?,
+                target as usize,
+                id,
+                key,
+                boot_state,
+                |tramp| set_orig(tramp as *mut c_void),
+            )
+        },
+        |detour| {
+            let _ = detour.remove();
+        },
+        || {
+            for (_, _, _, set_orig) in &hooks {
+                set_orig(std::ptr::null_mut());
+            }
+        },
+    )
 }
 
 fn install_expression_menu_hooks(
@@ -2079,9 +2106,16 @@ fn install_avatar_hooks(
             install_native_avatar_orig_ptr,
         );
         let Some(native) = native else {
-            drop(gpui);
-            install_gpui_avatar_orig_ptr(std::ptr::null_mut());
-            install_native_avatar_orig_ptr(std::ptr::null_mut());
+            rollback_detour_group(
+                vec![gpui],
+                |detour| {
+                    let _ = detour.remove();
+                },
+                || {
+                    install_gpui_avatar_orig_ptr(std::ptr::null_mut());
+                    install_native_avatar_orig_ptr(std::ptr::null_mut());
+                },
+            );
             return None;
         };
         let as_node = install(
@@ -2329,6 +2363,130 @@ mod tests {
                 "drop:0".to_owned(),
                 "drop:1".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn install_detour_group_rolls_back_first_hook_before_dropping_on_second_failure() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let origs = [
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ];
+
+        let installed = install_detour_group(
+            [0usize, 1],
+            |id| {
+                if id == 0 {
+                    origs[id].store(0x1000, Ordering::Release);
+                    events.borrow_mut().push("install:0".to_owned());
+                    Some(FakeDetour {
+                        id,
+                        events: events.clone(),
+                    })
+                } else {
+                    events.borrow_mut().push("install:1:err".to_owned());
+                    None
+                }
+            },
+            |d| {
+                events.borrow_mut().push(format!("remove:{}", d.id));
+            },
+            || {
+                for orig in &origs {
+                    orig.store(0, Ordering::Release);
+                }
+                events.borrow_mut().push("clear_origs".to_owned());
+            },
+        );
+
+        assert!(installed.is_empty());
+        assert_eq!(origs[0].load(Ordering::Acquire), 0);
+        assert_eq!(origs[1].load(Ordering::Acquire), 0);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "install:0".to_owned(),
+                "install:1:err".to_owned(),
+                "remove:0".to_owned(),
+                "clear_origs".to_owned(),
+                "drop:0".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn install_detour_group_returns_all_handles_without_rollback_on_full_success() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let origs = [
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ];
+
+        let installed = install_detour_group(
+            [(0usize, 0x1000usize), (1, 0x2000)],
+            |(id, tramp)| {
+                origs[id].store(tramp, Ordering::Release);
+                events.borrow_mut().push(format!("install:{id}"));
+                Some(FakeDetour {
+                    id,
+                    events: events.clone(),
+                })
+            },
+            |d| {
+                events.borrow_mut().push(format!("remove:{}", d.id));
+            },
+            || {
+                for orig in &origs {
+                    orig.store(0, Ordering::Release);
+                }
+                events.borrow_mut().push("clear_origs".to_owned());
+            },
+        );
+
+        assert_eq!(installed.len(), 2);
+        assert_eq!(installed[0].id, 0);
+        assert_eq!(installed[1].id, 1);
+        assert_eq!(origs[0].load(Ordering::Acquire), 0x1000);
+        assert_eq!(origs[1].load(Ordering::Acquire), 0x2000);
+        assert_eq!(
+            *events.borrow(),
+            vec!["install:0".to_owned(), "install:1".to_owned()]
+        );
+        drop(installed);
+    }
+
+    #[test]
+    fn install_detour_group_handles_first_hook_failure_with_empty_rollback() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let origs = [
+            std::sync::atomic::AtomicUsize::new(0x1000),
+            std::sync::atomic::AtomicUsize::new(0x2000),
+        ];
+
+        let installed: Vec<FakeDetour> = install_detour_group(
+            [0usize, 1],
+            |id| {
+                events.borrow_mut().push(format!("install:{id}:err"));
+                None::<FakeDetour>
+            },
+            |d: &FakeDetour| {
+                events.borrow_mut().push(format!("remove:{}", d.id));
+            },
+            || {
+                for orig in &origs {
+                    orig.store(0, Ordering::Release);
+                }
+                events.borrow_mut().push("clear_origs".to_owned());
+            },
+        );
+
+        assert!(installed.is_empty());
+        assert_eq!(origs[0].load(Ordering::Acquire), 0);
+        assert_eq!(origs[1].load(Ordering::Acquire), 0);
+        assert_eq!(
+            *events.borrow(),
+            vec!["install:0:err".to_owned(), "clear_origs".to_owned()]
         );
     }
 
