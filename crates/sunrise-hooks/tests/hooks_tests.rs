@@ -1719,3 +1719,236 @@ fn only_signed_newer_updates_are_used() {
     assert!(!is_newer("0.1.0", "0.1.0"));
     assert!(!is_newer("newest", "0.1.0"));
 }
+
+#[test]
+fn tracking_allocator_bridge_rejects_misaligned_and_overflowing_inputs() {
+    static MOCK_LIVE: AtomicU64 = AtomicU64::new(42);
+    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn mock_alloc(_size: usize, _align: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn mock_dealloc(_ptr: *mut u8, _size: usize, _align: usize) {
+        DEALLOC_CALLS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    ALLOC_CALLS.store(0, Ordering::Release);
+    DEALLOC_CALLS.store(0, Ordering::Release);
+
+    // Null and misaligned live_bytes_ptr must be rejected with HooksError::Allocator.
+    let null_err = unsafe {
+        TrackingAllocatorBridge::from_raw_fns(mock_alloc, mock_dealloc, std::ptr::null())
+    }
+    .unwrap_err();
+    assert!(matches!(null_err, HooksError::Allocator(_)));
+
+    let aligned_buf = [0u64; 2];
+    let misaligned_live = unsafe { (aligned_buf.as_ptr() as *const u8).add(1) } as *const AtomicU64;
+    let misaligned_err = unsafe {
+        TrackingAllocatorBridge::from_raw_fns(mock_alloc, mock_dealloc, misaligned_live)
+    }
+    .unwrap_err();
+    assert!(matches!(misaligned_err, HooksError::Allocator(_)));
+
+    // from_resolved must reject misaligned live_bytes_rva and overflowing RVA additions.
+    let resolved_misaligned = unsafe {
+        TrackingAllocatorBridge::from_resolved(0x1000_0000, 0x100, 0x200, 0x301)
+    }
+    .unwrap_err();
+    assert!(matches!(resolved_misaligned, HooksError::Allocator(_)));
+
+    for (alloc_rva, dealloc_rva, live_rva) in [
+        (0x100u64, 0x10u64, 0x10u64),
+        (0x10u64, 0x100u64, 0x10u64),
+        (0x10u64, 0x10u64, 0x100u64),
+    ] {
+        let overflow_err = unsafe {
+            TrackingAllocatorBridge::from_resolved(usize::MAX - 0x20, alloc_rva, dealloc_rva, live_rva)
+        }
+        .unwrap_err();
+        assert!(matches!(overflow_err, HooksError::Allocator(_)));
+    }
+
+    // Valid bridge must reject invalid and overflowing layouts without invoking alloc_fn/dealloc_fn.
+    let bridge = unsafe {
+        TrackingAllocatorBridge::from_raw_fns(mock_alloc, mock_dealloc, &MOCK_LIVE)
+    }
+    .expect("valid aligned bridge");
+
+    let invalid_layouts = [
+        (0usize, 8usize),
+        (16usize, 0usize),
+        (16usize, 3usize),
+        (isize::MAX as usize, 16usize),
+        ((isize::MAX as usize) - 7, 16usize),
+        (usize::MAX, 1usize),
+    ];
+    for (size, align) in invalid_layouts {
+        let err = bridge.alloc(size, align).unwrap_err();
+        assert!(
+            matches!(err, HooksError::Allocator(_)),
+            "expected Allocator error for size={size}, align={align}"
+        );
+        unsafe {
+            bridge.dealloc(std::ptr::NonNull::dangling(), size, align);
+        }
+    }
+    assert_eq!(ALLOC_CALLS.load(Ordering::Acquire), 0);
+    assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn global_allocator_concurrent_registration_returns_consistent_triples() {
+    static LIVE_A: AtomicU64 = AtomicU64::new(0xAAAA_1111);
+    static LIVE_B: AtomicU64 = AtomicU64::new(0xBBBB_2222);
+
+    unsafe extern "C" fn alloc_a(_size: usize, _align: usize) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dealloc_a(_ptr: *mut u8, _size: usize, _align: usize) {}
+    unsafe extern "C" fn alloc_b(_size: usize, _align: usize) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dealloc_b(_ptr: *mut u8, _size: usize, _align: usize) {}
+
+    let bridge_a =
+        unsafe { TrackingAllocatorBridge::from_raw_fns(alloc_a, dealloc_a, &LIVE_A) }.unwrap();
+    let bridge_b =
+        unsafe { TrackingAllocatorBridge::from_raw_fns(alloc_b, dealloc_b, &LIVE_B) }.unwrap();
+
+    register_global_allocator(bridge_a);
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    for i in 0..2 {
+        let target = if i == 0 { bridge_a } else { bridge_b };
+        let other = if i == 0 { bridge_b } else { bridge_a };
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..20_000 {
+                register_global_allocator(if iter % 2 == 0 { target } else { other });
+            }
+        }));
+    }
+
+    let expected_a = (bridge_a.alloc_fn_addr(), bridge_a.dealloc_fn_addr(), 0xAAAA_1111u64);
+    let expected_b = (bridge_b.alloc_fn_addr(), bridge_b.dealloc_fn_addr(), 0xBBBB_2222u64);
+
+    let mut reader_handles = Vec::new();
+    for _ in 0..4 {
+        let done_flag = done.clone();
+        reader_handles.push(std::thread::spawn(move || {
+            while !done_flag.load(Ordering::Acquire) {
+                let got = global_allocator().expect("global allocator registered");
+                let triple = (got.alloc_fn_addr(), got.dealloc_fn_addr(), got.read_live_bytes());
+                assert!(
+                    triple == expected_a || triple == expected_b,
+                    "observed torn global allocator triple: {triple:?}"
+                );
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in reader_handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn action_list_rejects_misaligned_pointers_and_skips_zeroed_ctor_slot() {
+    static NAME_ONE: &[u8] = b"sunrise::FirstValid";
+    static NAME_TWO: &[u8] = b"sunrise::SecondValid";
+    unsafe extern "C" fn dummy_builder() {}
+
+    unsafe extern "C" fn ctor_one() -> ActionDescriptor {
+        ActionDescriptor {
+            name_ptr: NAME_ONE.as_ptr(),
+            name_len: NAME_ONE.len(),
+            builder_ptr: dummy_builder as *const () as usize,
+            type_id_or_vtable: 1,
+            aliases_ptr: std::ptr::null(),
+            aliases_len: 0,
+        }
+    }
+    unsafe extern "C" fn ctor_two() -> ActionDescriptor {
+        ActionDescriptor {
+            name_ptr: NAME_TWO.as_ptr(),
+            name_len: NAME_TWO.len(),
+            builder_ptr: dummy_builder as *const () as usize,
+            type_id_or_vtable: 2,
+            aliases_ptr: std::ptr::null(),
+            aliases_len: 0,
+        }
+    }
+
+    // Misaligned head_slot and node pointers must return HooksError::Gateway.
+    let mut raw_buf = [0u64; 8];
+    let misaligned_head =
+        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut *mut ActionListNode;
+    let misaligned_node =
+        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut ActionListNode;
+    let mut valid_head: *mut ActionListNode = std::ptr::null_mut();
+    let mut valid_node = ActionListNode::new(std::ptr::null());
+
+    assert!(matches!(
+        unsafe { ActionListRegistrar::from_raw_head(misaligned_head) },
+        Err(HooksError::Gateway(_))
+    ));
+    assert!(matches!(
+        unsafe { ActionListRegistrar::from_resolved(0x1000_0000, 0x1001) },
+        Err(HooksError::Gateway(_))
+    ));
+    assert!(matches!(
+        unsafe { ActionListRegistrar::from_resolved(usize::MAX - 8, 0x100) },
+        Err(HooksError::Gateway(_))
+    ));
+    assert!(matches!(
+        unsafe { prepend_action_node(misaligned_head, &mut valid_node) },
+        Err(HooksError::Gateway(_))
+    ));
+    assert!(matches!(
+        unsafe { prepend_action_node(&mut valid_head, misaligned_node) },
+        Err(HooksError::Gateway(_))
+    ));
+
+    // walk_action_list must return empty on misaligned head_slot.
+    let empty_walk = unsafe { walk_action_list(misaligned_head as *const *mut ActionListNode) };
+    assert!(empty_walk.is_empty());
+
+    // Build a list: valid_one -> zeroed_ctor -> misaligned_ctor -> valid_two -> misaligned_next.
+    let ctor_slot_one: Option<ActionCtorFn> = Some(ctor_one);
+    let ctor_slot_zeroed: Option<ActionCtorFn> = None;
+    let ctor_slot_two: Option<ActionCtorFn> = Some(ctor_two);
+    let misaligned_ctor_slot =
+        unsafe { (raw_buf.as_ptr() as *const u8).add(1) } as *const ActionCtorFn;
+
+    let mut node_two = ActionListNode::new(&ctor_slot_two as *const Option<ActionCtorFn> as *const ActionCtorFn);
+    node_two.next.store(misaligned_node, Ordering::Release);
+
+    let mut node_misaligned_ctor = ActionListNode::new(misaligned_ctor_slot);
+    node_misaligned_ctor.next.store(&mut node_two, Ordering::Release);
+
+    let mut node_zeroed = ActionListNode::new(&ctor_slot_zeroed as *const Option<ActionCtorFn> as *const ActionCtorFn);
+    node_zeroed.next.store(&mut node_misaligned_ctor, Ordering::Release);
+
+    let mut node_one = ActionListNode::new(&ctor_slot_one as *const Option<ActionCtorFn> as *const ActionCtorFn);
+    node_one.next.store(&mut node_zeroed, Ordering::Release);
+
+    let head: *mut ActionListNode = &mut node_one;
+    let walked = unsafe { walk_action_list(&head) };
+    let names: Vec<String> = walked
+        .iter()
+        .map(|d| {
+            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
+            String::from_utf8_lossy(s).into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["sunrise::FirstValid", "sunrise::SecondValid"]);
+}
