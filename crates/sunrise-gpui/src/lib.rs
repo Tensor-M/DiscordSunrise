@@ -662,8 +662,11 @@ impl SlotCommitSink for GpuiSubsystem {
     }
 
     fn open_modal(&self, modal: ModalSpec) -> Result<(), BridgeError> {
-        crate::native_settings::open_custom_modal(modal);
-        Ok(())
+        crate::native_settings::open_custom_modal(modal)
+    }
+
+    fn can_open_modal_without_gesture(&self, plugin_id: &str, modal_id: &str) -> bool {
+        crate::native_settings::can_open_custom_modal_without_gesture(plugin_id, modal_id)
     }
 
     fn close_modal(&self, plugin_id: &str, modal_id: Option<&str>) -> Result<(), BridgeError> {

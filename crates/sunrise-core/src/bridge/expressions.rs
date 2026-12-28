@@ -4,13 +4,13 @@ use md5::{Digest, Md5};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sunrise_abi::{
     AddExpression, BridgeError, Expression, ExpressionKind, ExpressionMenuItem, ExpressionServer,
     Expressions, HandlerId, Snowflake, UiEvent,
 };
-use sunrise_data::download;
+use sunrise_data::PooledDownloader;
 use sunrise_gpui::expression_menu::{
     hide_expression_menu_item, is_expression_menu_installed, show_expression_menu_item,
 };
@@ -19,6 +19,7 @@ use sunrise_gpui::expression_upload::{
 };
 use sunrise_gpui::interaction::emit_owned_ui_event;
 use sunrise_gpui::pictures::{add_icon, add_moving_picture};
+use tokio::sync::Semaphore;
 
 use super::SunriseHostBridge;
 
@@ -28,9 +29,12 @@ const MAX_EMOJI_BYTES: usize = 256 * 1024;
 const MAX_STICKER_BYTES: usize = 512 * 1024;
 const MAX_ICON_BYTES: usize = 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
-const ICON_THREADS: usize = 6;
+const ICON_LOADS: usize = 6;
+const EXPRESSION_LOADS: usize = 8;
+const ICON_WAITERS_PER_PLUGIN: usize = 4;
 const ICONS_PER_ANSWER: usize = 8;
 const KEPT_FILES: usize = 4;
+const MAX_CACHED_PLUGINS: usize = 64;
 const STICKER_TAG: &str = "smile";
 
 struct LoadedFile {
@@ -40,109 +44,224 @@ struct LoadedFile {
 }
 
 #[derive(Default)]
-struct IconCache {
-    loaded: HashMap<(Snowflake, String), Option<String>>,
-    in_flight: HashSet<(Snowflake, String)>,
-    pending_delta: HashMap<String, String>,
-    completed_since_flush: usize,
-    listeners: Vec<(String, HandlerId)>,
+struct PluginFileCache {
+    by_plugin: HashMap<String, VecDeque<Arc<LoadedFile>>>,
+    order: VecDeque<String>,
 }
 
-#[derive(Default)]
-pub(super) struct ExpressionFiles {
-    files: Arc<Mutex<VecDeque<Arc<LoadedFile>>>>,
-    icons: Arc<Mutex<IconCache>>,
-}
+impl PluginFileCache {
+    fn insert(&mut self, plugin_id: &str, file: Arc<LoadedFile>) {
+        self.touch_plugin(plugin_id);
+        let files = self.by_plugin.entry(plugin_id.to_owned()).or_default();
+        files.retain(|other| other.expression != file.expression);
+        files.push_front(file);
+        files.truncate(KEPT_FILES);
+    }
 
-impl ExpressionFiles {
-    fn find(&self, expression: Expression) -> Option<Arc<LoadedFile>> {
-        let files = self.files.lock();
+    fn find(&self, plugin_id: &str, expression: Expression) -> Option<Arc<LoadedFile>> {
+        let files = self.by_plugin.get(plugin_id)?;
         files.iter().find(|file| file.expression == expression).cloned()
     }
 
-    fn load_icons_with<F, E>(
-        &self,
-        candidates: Vec<(Snowflake, String)>,
+    fn remove_plugin(&mut self, plugin_id: &str) {
+        self.by_plugin.remove(plugin_id);
+        self.order.retain(|id| id != plugin_id);
+    }
+
+    fn touch_plugin(&mut self, plugin_id: &str) {
+        self.order.retain(|id| id != plugin_id);
+        self.order.push_back(plugin_id.to_owned());
+        if self.order.len() > MAX_CACHED_PLUGINS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.by_plugin.remove(&oldest);
+        }
+    }
+}
+
+type Icon = (Snowflake, String);
+
+struct IconWaiter {
+    plugin_id: String,
+    handler_id: HandlerId,
+    pending: HashSet<Icon>,
+    loaded: usize,
+}
+
+#[derive(Default)]
+struct IconState {
+    known: HashMap<Icon, String>,
+    in_flight: HashSet<Icon>,
+    waiters: Vec<IconWaiter>,
+}
+
+impl IconState {
+    fn plan_loads(
+        &mut self,
         plugin_id: &str,
         handler_id: HandlerId,
-        fetch: Arc<F>,
-        emit: Arc<E>,
-    ) -> usize
-    where
-        F: Fn(Snowflake, &str) -> Option<String> + Send + Sync + 'static,
-        E: Fn(&str, HandlerId, Value) + Send + Sync + 'static,
-    {
-        let missing: VecDeque<(Snowflake, String)> = {
-            let mut cache = self.icons.lock();
-            let mut missing = VecDeque::new();
-            let mut any_in_flight = false;
-            for icon in candidates {
-                if cache.loaded.contains_key(&icon) {
-                    continue;
-                }
-                if cache.in_flight.contains(&icon) {
-                    any_in_flight = true;
-                    continue;
-                }
-                cache.in_flight.insert(icon.clone());
-                missing.push_back(icon);
-                any_in_flight = true;
-            }
-            if !any_in_flight {
-                return 0;
-            }
-            let listener = (plugin_id.to_owned(), handler_id);
-            if !cache.listeners.contains(&listener) {
-                cache.listeners.push(listener);
-            }
-            missing
-        };
-        if missing.is_empty() {
-            return 0;
+        icons: impl IntoIterator<Item = Icon>,
+    ) -> Vec<Icon> {
+        let pending: HashSet<Icon> =
+            icons.into_iter().filter(|icon| !self.known.contains_key(icon)).collect();
+        if pending.is_empty() {
+            return Vec::new();
         }
-        let threads = missing.len().min(ICON_THREADS);
-        let left = Arc::new(Mutex::new(missing));
-        for _ in 0..threads {
-            let (left, icons, fetch, emit) =
-                (left.clone(), self.icons.clone(), fetch.clone(), emit.clone());
-            std::thread::spawn(move || {
-                loop {
-                    let Some(icon) = left.lock().pop_front() else {
-                        break;
-                    };
-                    let picture = fetch(icon.0, &icon.1);
-                    let batch = {
-                        let mut cache = icons.lock();
-                        cache.in_flight.remove(&icon);
-                        if let Some(path) = picture.as_ref() {
-                            cache.pending_delta.insert(icon.0.to_string(), path.clone());
-                        }
-                        cache.loaded.insert(icon, picture);
-                        cache.completed_since_flush += 1;
-                        if cache.in_flight.is_empty() {
-                            let delta = std::mem::take(&mut cache.pending_delta);
-                            cache.completed_since_flush = 0;
-                            let listeners = std::mem::take(&mut cache.listeners);
-                            Some((listeners, true, delta))
-                        } else if cache.completed_since_flush >= ICONS_PER_ANSWER {
-                            let delta = std::mem::take(&mut cache.pending_delta);
-                            cache.completed_since_flush = 0;
-                            let listeners = cache.listeners.clone();
-                            Some((listeners, false, delta))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((listeners, done, delta)) = batch {
-                        let payload = json!({ "done": done, "icons": delta });
-                        for (pid, hid) in listeners {
-                            emit(&pid, hid, payload.clone());
-                        }
-                    }
-                }
-            });
+        let new_icons =
+            pending.iter().filter(|icon| self.in_flight.insert((*icon).clone())).cloned().collect();
+
+        let is_own = |waiter: &IconWaiter| waiter.plugin_id == plugin_id;
+        if self.waiters.iter().filter(|waiter| is_own(waiter)).count() >= ICON_WAITERS_PER_PLUGIN
+            && let Some(oldest) = self.waiters.iter().position(is_own)
+        {
+            self.waiters.remove(oldest);
         }
-        threads
+        self.waiters.push(IconWaiter {
+            plugin_id: plugin_id.to_owned(),
+            handler_id,
+            pending,
+            loaded: 0,
+        });
+        new_icons
+    }
+
+    fn finish_icon(
+        &mut self,
+        icon: &Icon,
+        picture: Option<String>,
+    ) -> Vec<(String, HandlerId, bool)> {
+        self.in_flight.remove(icon);
+        if let Some(picture) = picture {
+            self.known.insert(icon.clone(), picture);
+        }
+        let mut news = Vec::new();
+        self.waiters.retain_mut(|waiter| {
+            if !waiter.pending.remove(icon) {
+                return true;
+            }
+            waiter.loaded += 1;
+            let is_done = waiter.pending.is_empty();
+            if is_done || waiter.loaded % ICONS_PER_ANSWER == 0 {
+                news.push((waiter.plugin_id.clone(), waiter.handler_id, is_done));
+            }
+            !is_done
+        });
+        news
+    }
+
+    fn remove_plugin(&mut self, plugin_id: &str) {
+        self.waiters.retain(|waiter| waiter.plugin_id != plugin_id);
+    }
+}
+
+struct IconLoad {
+    icons: Arc<Mutex<IconState>>,
+    icon: Icon,
+    picture: Option<String>,
+}
+
+impl Drop for IconLoad {
+    fn drop(&mut self) {
+        let news = self.icons.lock().finish_icon(&self.icon, self.picture.take());
+        for (plugin_id, handler_id, is_done) in news {
+            answer(&plugin_id, handler_id, &json!({ "done": is_done }));
+        }
+    }
+}
+
+pub(super) struct ExpressionFiles {
+    files: Arc<Mutex<PluginFileCache>>,
+    icons: Arc<Mutex<IconState>>,
+    icon_slots: Arc<Semaphore>,
+    expression_slots: Arc<Semaphore>,
+    http_runtime: Option<tokio::runtime::Handle>,
+    fallback_runtime: OnceLock<tokio::runtime::Runtime>,
+    downloader: OnceLock<Arc<PooledDownloader>>,
+    #[cfg(test)]
+    cdn_base: Mutex<Option<String>>,
+}
+
+impl ExpressionFiles {
+    pub(super) fn new(http_runtime: Option<tokio::runtime::Handle>) -> Self {
+        Self {
+            files: Arc::default(),
+            icons: Arc::default(),
+            icon_slots: Arc::new(Semaphore::new(ICON_LOADS)),
+            expression_slots: Arc::new(Semaphore::new(EXPRESSION_LOADS)),
+            http_runtime,
+            fallback_runtime: OnceLock::new(),
+            downloader: OnceLock::new(),
+            #[cfg(test)]
+            cdn_base: Mutex::default(),
+        }
+    }
+
+    pub(super) fn remove_plugin(&self, plugin_id: &str) {
+        self.files.lock().remove_plugin(plugin_id);
+        self.icons.lock().remove_plugin(plugin_id);
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        if let Some(handle) = &self.http_runtime {
+            return Some(handle.clone());
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return Some(handle);
+        }
+        if let Some(rt) = self.fallback_runtime.get() {
+            return Some(rt.handle().clone());
+        }
+        match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("sunrise-expressions")
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => Some(self.fallback_runtime.get_or_init(|| rt).handle().clone()),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not start fallback expression runtime");
+                None
+            }
+        }
+    }
+
+    fn downloader(&self) -> Option<Arc<PooledDownloader>> {
+        if let Some(client) = self.downloader.get() {
+            return Some(Arc::clone(client));
+        }
+        match PooledDownloader::new() {
+            Ok(client) => Some(Arc::clone(self.downloader.get_or_init(|| Arc::new(client)))),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not build pooled expression downloader");
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_test_transport(&self, downloader: PooledDownloader, cdn_base: String) {
+        let _ = self.downloader.set(Arc::new(downloader));
+        *self.cdn_base.lock() = Some(cdn_base);
+    }
+
+    fn resolve_url(&self, url: String) -> String {
+        #[cfg(test)]
+        {
+            if let Some(base) = self.cdn_base.lock().as_deref() {
+                let base = base.trim_end_matches('/');
+                if let Some(rest) = url.strip_prefix("https://cdn.discordapp.com") {
+                    return format!("{base}{rest}");
+                }
+                if let Some(rest) = url.strip_prefix("https://media.discordapp.net") {
+                    return format!("{base}{rest}");
+                }
+            }
+        }
+        url
+    }
+
+    fn find(&self, plugin_id: &str, expression: Expression) -> Option<Arc<LoadedFile>> {
+        self.files.lock().find(plugin_id, expression)
     }
 }
 
@@ -169,20 +288,15 @@ impl Expressions for SunriseHostBridge {
     }
 
     fn expression_servers(&self) -> Vec<ExpressionServer> {
-        let store = self.shadow_store();
-        let allowed = store.allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS);
+        let allowed =
+            self.shadow_store().allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS);
         let icons = self.expressions.icons.lock();
         let mut servers: Vec<ExpressionServer> = allowed
             .into_iter()
-            .map(|server| {
-                let icon = server
-                    .icon
-                    .and_then(|hash| icons.loaded.get(&(server.id, hash)).cloned().flatten());
-                ExpressionServer {
-                    id: server.id,
-                    name: server.name,
-                    icon,
-                }
+            .map(|server| ExpressionServer {
+                icon: server.icon.and_then(|hash| icons.known.get(&(server.id, hash)).cloned()),
+                id: server.id,
+                name: server.name,
             })
             .collect();
         drop(icons);
@@ -191,24 +305,41 @@ impl Expressions for SunriseHostBridge {
     }
 
     fn load_server_icons(&self, plugin_id: &str, handler_id: HandlerId) {
-        let candidates: Vec<(Snowflake, String)> = self
+        let icons = self
             .shadow_store()
             .allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
             .into_iter()
-            .filter_map(|server| Some((server.id, server.icon?)))
+            .filter_map(|server| Some((server.id, server.icon?)));
+        let new_icons = self.expressions.icons.lock().plan_loads(plugin_id, handler_id, icons);
+        let loads: Vec<IconLoad> = new_icons
+            .into_iter()
+            .map(|icon| IconLoad { icons: self.expressions.icons.clone(), icon, picture: None })
             .collect();
-        self.expressions.load_icons_with(
-            candidates,
-            plugin_id,
-            handler_id,
-            Arc::new(|server, hash| {
-                let url = icon_url(server, hash);
-                download(&url, MAX_ICON_BYTES, DOWNLOAD_TIMEOUT)
-                    .ok()
-                    .and_then(|file| add_icon(&file))
-            }),
-            Arc::new(|pid, hid, payload| answer(pid, hid, &payload)),
-        );
+        if loads.is_empty() {
+            return;
+        }
+        let Some(handle) = self.expressions.runtime_handle() else {
+            return;
+        };
+        let Some(downloader) = self.expressions.downloader() else {
+            return;
+        };
+        for mut load in loads {
+            let url = self.expressions.resolve_url(icon_url(load.icon.0, &load.icon.1));
+            let slots = Arc::clone(&self.expressions.icon_slots);
+            let downloader = Arc::clone(&downloader);
+            handle.spawn(async move {
+                let Ok(_slot) = slots.acquire_owned().await else {
+                    return;
+                };
+                let file = downloader.download(&url, MAX_ICON_BYTES, DOWNLOAD_TIMEOUT).await;
+                if let Ok(file) = file {
+                    load.picture =
+                        tokio::task::spawn_blocking(move || add_icon(&file)).await.ok().flatten();
+                }
+                drop(load);
+            });
+        }
     }
 
     fn load_expression(
@@ -219,26 +350,53 @@ impl Expressions for SunriseHostBridge {
     ) -> Result<(), BridgeError> {
         let store = self.shadow_store().clone();
         let files = self.expressions.files.clone();
+        let slots = Arc::clone(&self.expressions.expression_slots);
         let plugin_id = plugin_id.to_owned();
-        std::thread::spawn(move || {
+        let Some(handle) = self.expressions.runtime_handle() else {
             let name = store.expression_name(expression.id);
-            let file = file_urls(expression).into_iter().find_map(|url| {
-                let bytes = download(&url, max_bytes(expression.kind), DOWNLOAD_TIMEOUT)
-                    .inspect_err(|err| tracing::warn!(error = %err, "could not load a picture"))
-                    .ok()?;
-                let mime = mime_of(&bytes)?;
-                Some(LoadedFile { expression, mime, bytes })
-            });
-            let Some(file) = file else {
+            answer(&plugin_id, handler_id, &json!({ "name": name, "picture": null }));
+            return Ok(());
+        };
+        let Some(downloader) = self.expressions.downloader() else {
+            let name = store.expression_name(expression.id);
+            answer(&plugin_id, handler_id, &json!({ "name": name, "picture": null }));
+            return Ok(());
+        };
+        let urls = file_urls(expression).map(|url| self.expressions.resolve_url(url));
+        handle.spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else {
+                return;
+            };
+            let name = store.expression_name(expression.id);
+            let mut loaded = None;
+            for url in urls {
+                let bytes = match downloader
+                    .download(&url, max_bytes(expression.kind), DOWNLOAD_TIMEOUT)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not load a picture");
+                        continue;
+                    }
+                };
+                let Some(mime) = mime_of(&bytes) else {
+                    continue;
+                };
+                loaded = Some(LoadedFile { expression, mime, bytes });
+                break;
+            }
+            let Some(file) = loaded else {
                 return answer(&plugin_id, handler_id, &json!({ "name": name, "picture": null }));
             };
-            let picture = add_moving_picture(&file.bytes);
-            {
-                let mut files = files.lock();
-                files.retain(|other| other.expression != expression);
-                files.push_front(Arc::new(file));
-                files.truncate(KEPT_FILES);
-            }
+            let file = Arc::new(file);
+            let file_for_decode = Arc::clone(&file);
+            let picture =
+                tokio::task::spawn_blocking(move || add_moving_picture(&file_for_decode.bytes))
+                    .await
+                    .ok()
+                    .flatten();
+            files.lock().insert(&plugin_id, file);
             answer(&plugin_id, handler_id, &json!({ "name": name, "picture": picture }));
         });
         Ok(())
@@ -252,7 +410,7 @@ impl Expressions for SunriseHostBridge {
         }
         let file = self
             .expressions
-            .find(request.expression)
+            .find(&request.plugin_id, request.expression)
             .ok_or_else(|| BridgeError::NotFound("load the picture first".to_owned()))?;
         let new = new_expression(&file, &request.name);
         let AddExpression { plugin_id, handler_id, server, .. } = request;
@@ -338,6 +496,7 @@ fn result_json(result: Result<(), UploadError>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sunrise_gpui::interaction::register_owned_ui_event_sink;
 
     fn file(kind: ExpressionKind, bytes: &[u8]) -> LoadedFile {
         LoadedFile {
@@ -386,114 +545,392 @@ mod tests {
         assert_eq!(result_json(Err(UploadError::Failed)), json!({ "ok": false }));
     }
 
-    #[test]
-    fn load_icons_deduplicates_in_flight_and_streams_delta_batches() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Barrier, Condvar, Mutex as StdMutex};
+    fn tiny_png() -> Vec<u8> {
+        // Minimal valid 1x1 RGBA PNG.
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
 
-        let files = ExpressionFiles::default();
-        let candidates: Vec<(Snowflake, String)> =
-            (1..=10).map(|id| (id, format!("hash_{id}"))).collect();
+    fn collect_answers(plugin_id: &'static str) -> Arc<Mutex<Vec<(HandlerId, Value)>>> {
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&answers);
+        register_owned_ui_event_sink(move |event| {
+            if event.plugin_id == plugin_id
+                && let UiEvent::Input(text) = event.event
+            {
+                heard.lock().push((event.handler_id, serde_json::from_str(&text).unwrap()));
+            }
+        });
+        answers
+    }
 
-        let fetch_count = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(Barrier::new(2));
-        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
-        let done_signal = Arc::new((StdMutex::new(false), Condvar::new()));
-        let events: Arc<Mutex<Vec<(String, HandlerId, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let fetch = {
-            let fetch_count = fetch_count.clone();
-            let started = started.clone();
-            let gate = gate.clone();
-            Arc::new(move |server: Snowflake, hash: &str| {
-                if fetch_count.fetch_add(1, Ordering::SeqCst) == 0 {
-                    started.wait();
-                }
-                let (lock, cvar) = &*gate;
-                let mut released = lock.lock().unwrap();
-                while !*released {
-                    released = cvar.wait(released).unwrap();
-                }
-                drop(released);
-                Some(format!("sunrise/pictures/{server}-{hash}.png"))
-            })
-        };
-
-        let emit = {
-            let events = events.clone();
-            let done_signal = done_signal.clone();
-            Arc::new(move |pid: &str, hid: HandlerId, payload: Value| {
-                let is_done = payload.get("done").and_then(Value::as_bool) == Some(true);
-                events.lock().push((pid.to_owned(), hid, payload));
-                if is_done {
-                    let (lock, cvar) = &*done_signal;
-                    *lock.lock().unwrap() = true;
-                    cvar.notify_all();
-                }
-            })
-        };
-
-        let first_threads = files.load_icons_with(
-            candidates.clone(),
-            "emoji-cloner",
-            1,
-            fetch.clone(),
-            emit.clone(),
-        );
-        assert_eq!(first_threads, ICON_THREADS);
-
-        // Wait until at least one worker has started, then reopen while all icons are in-flight.
-        started.wait();
-        let second_threads = files.load_icons_with(
-            candidates.clone(),
-            "emoji-cloner",
-            2,
-            fetch.clone(),
-            emit.clone(),
-        );
-        assert_eq!(second_threads, 0, "reopen while in-flight must spawn zero duplicate threads");
-
-        // Release all workers.
-        {
-            let (lock, cvar) = &*gate;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
+    fn wait_for_answer(answers: &Mutex<Vec<(HandlerId, Value)>>, handler_id: HandlerId) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some((_, answer)) = answers.lock().iter().find(|(id, _)| *id == handler_id) {
+                return answer.clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        // Wait until done event is emitted.
-        {
-            let (lock, cvar) = &*done_signal;
-            let mut finished = lock.lock().unwrap();
-            while !*finished {
-                finished = cvar.wait(finished).unwrap();
+        panic!("no answer for handler {handler_id}");
+    }
+
+    fn emoji(id: Snowflake) -> Expression {
+        Expression { kind: ExpressionKind::Emoji, id, is_animated: false }
+    }
+
+    #[test]
+    fn expression_cache_is_scoped_per_plugin_and_cleared_on_unload() {
+        let cache = ExpressionFiles::new(None);
+        let keep = |plugin_id: &str, id| {
+            let mut kept = file(ExpressionKind::Emoji, b"GIF89a");
+            kept.expression.id = id;
+            cache.files.lock().insert(plugin_id, Arc::new(kept));
+        };
+        let has = |plugin_id: &str, id| cache.find(plugin_id, emoji(id)).is_some();
+        let last = KEPT_FILES as u64 + 1;
+
+        keep("plugin-b", 99);
+        for id in 1..=last {
+            keep("plugin-a", id);
+        }
+        assert!(has("plugin-b", 99) && !has("plugin-a", 99));
+        assert!(has("plugin-a", last) && !has("plugin-a", 1));
+
+        cache.remove_plugin("plugin-b");
+        assert!(!has("plugin-b", 99) && has("plugin-a", last));
+
+        for idx in 0..MAX_CACHED_PLUGINS {
+            keep(&format!("bulk-{idx}"), 1);
+        }
+        assert_eq!(cache.files.lock().by_plugin.len(), MAX_CACHED_PLUGINS);
+        assert!(!has("plugin-a", last));
+    }
+
+    #[test]
+    fn repeated_icon_loads_deduplicate_in_flight_and_clear_on_drop() {
+        let cache = ExpressionFiles::new(None);
+        let icons = vec![(1, "hash1".to_owned()), (2, "hash2".to_owned())];
+        let plan = |plugin_id: &str, handler_id| {
+            cache.icons.lock().plan_loads(plugin_id, handler_id, icons.clone())
+        };
+        let load = |icon: &Icon, picture: Option<&str>| IconLoad {
+            icons: cache.icons.clone(),
+            icon: icon.clone(),
+            picture: picture.map(str::to_owned),
+        };
+
+        assert_eq!(plan("plugin-a", 1).len(), 2);
+        assert!(plan("plugin-b", 2).is_empty());
+        assert_eq!(cache.icons.lock().waiters.len(), 2);
+
+        drop(load(&icons[0], Some("icon1.png")));
+        assert_eq!(cache.icons.lock().known[&icons[0]], "icon1.png");
+        assert_eq!(cache.icons.lock().in_flight.len(), 1);
+        assert_eq!(cache.icons.lock().waiters.len(), 2);
+
+        drop(load(&icons[1], None));
+        assert!(cache.icons.lock().in_flight.is_empty());
+        assert!(cache.icons.lock().waiters.is_empty());
+        assert_eq!(plan("plugin-a", 3), vec![icons[1].clone()]);
+    }
+
+    #[test]
+    fn a_dialog_that_opens_again_hears_about_loading_icons() {
+        let cache = ExpressionFiles::new(None);
+        let last = ICON_WAITERS_PER_PLUGIN as HandlerId + 1;
+        for handler_id in 1..=last {
+            cache.icons.lock().plan_loads("plugin-a", handler_id, [(1, "hash1".to_owned())]);
+        }
+        let news = cache.icons.lock().finish_icon(&(1, "hash1".to_owned()), None);
+        let heard: Vec<HandlerId> = news.iter().map(|(_, handler_id, _)| *handler_id).collect();
+        assert_eq!(heard, (2..=last).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn load_server_icons_emits_progress_every_8_and_retries_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use bytes::Bytes;
+        use http::{Request, Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let png = Bytes::from(tiny_png());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        let requests_c = Arc::clone(&requests);
+
+        let (addr, server_handle) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepted_c.fetch_add(1, Ordering::Relaxed);
+                    let requests_c = Arc::clone(&requests_c);
+                    let png = png.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let requests_c = Arc::clone(&requests_c);
+                            let png = png.clone();
+                            async move {
+                                requests_c.fetch_add(1, Ordering::Relaxed);
+                                let path = req.uri().path();
+                                // Servers 17 and 18 fail with 404.
+                                let resp = if path.contains("/icons/1017/")
+                                    || path.contains("/icons/1018/")
+                                {
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-length", png.len())
+                                        .body(Full::new(png))
+                                        .unwrap()
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = crate::bridge::SunriseBridgeConfig::headless(tmp.path());
+        cfg.http_runtime = Some(rt.handle().clone());
+        let bridge = SunriseHostBridge::new(cfg).unwrap();
+        bridge.expressions.set_test_transport(
+            PooledDownloader::with_loopback_http(true).unwrap(),
+            format!("http://{addr}"),
+        );
+
+        let me: Snowflake = 1_300_000_000_000_000_001;
+        let ready = json!({ "user": { "id": me.to_string(), "username": "me" }, "guilds": [] });
+        bridge
+            .shadow_store()
+            .ingest_event("READY", &ready.to_string())
+            .unwrap();
+        for i in 1..=18u64 {
+            let guild_id = 1000 + i;
+            let guild = json!({
+                "id": guild_id.to_string(),
+                "name": format!("Server {i:02}"),
+                "icon": format!("hash_{i}"),
+                "owner_id": me.to_string(),
+                "roles": [],
+                "members": [],
+                "channels": []
+            });
+            bridge
+                .shadow_store()
+                .ingest_event("GUILD_CREATE", &guild.to_string())
+                .unwrap();
+        }
+
+        let handler_id: HandlerId = 9001;
+        let answers = collect_answers("icons-test");
+        bridge.load_server_icons("icons-test", handler_id);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut payloads: Vec<Value> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            payloads = answers
+                .lock()
+                .iter()
+                .filter(|(id, _)| *id == handler_id)
+                .map(|(_, answer)| answer.clone())
+                .collect();
+            if payloads.iter().any(|v| v.get("done") == Some(&Value::Bool(true))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let progress_count = payloads
+            .iter()
+            .filter(|v| *v == &json!({ "done": false }))
+            .count();
+        let done_count = payloads
+            .iter()
+            .filter(|v| *v == &json!({ "done": true }))
+            .count();
+        assert_eq!(progress_count, 2, "18 icons should emit 2 progress events (at 8 and 16)");
+        assert_eq!(done_count, 1, "should emit exactly one done=true event");
+        assert_eq!(payloads.last(), Some(&json!({ "done": true })));
+
+        // Verify valid icons are cached and failed lookups (1017, 1018) are not.
+        let servers = bridge.expression_servers();
+        assert_eq!(servers.len(), 18);
+        for server in &servers {
+            if server.id == 1017 || server.id == 1018 {
+                assert!(server.icon.is_none(), "failed icon {} should be None", server.id);
+            } else {
+                assert!(server.icon.is_some(), "valid icon {} should be cached", server.id);
             }
         }
+        {
+            let icons = bridge.expressions.icons.lock();
+            assert_eq!(icons.known.len(), 16);
+            assert!(icons.in_flight.is_empty() && icons.waiters.is_empty());
+        }
 
-        assert_eq!(fetch_count.load(Ordering::SeqCst), 10, "each icon fetched exactly once");
+        let reqs_before = requests.load(Ordering::Relaxed);
+        bridge.load_server_icons("icons-test", handler_id + 1);
+        let retried = wait_for_answer(&answers, handler_id + 1);
+        assert_eq!(retried, json!({ "done": true }));
+        assert_eq!(requests.load(Ordering::Relaxed), reqs_before + 2);
+        assert!(
+            accepted.load(Ordering::Relaxed) <= ICON_LOADS * 2,
+            "expected pooled keep-alive reuse (<= {} connections for 18 icons), got {}",
+            ICON_LOADS * 2,
+            accepted.load(Ordering::Relaxed)
+        );
 
-        let recorded = events.lock();
-        let h2_events: Vec<&Value> = recorded
-            .iter()
-            .filter(|(_, hid, _)| *hid == 2)
-            .map(|(_, _, payload)| payload)
-            .collect();
-        assert_eq!(h2_events.len(), 2, "10 icons should emit 1 batch of 8 + 1 final batch of 2");
-        assert_eq!(h2_events[0]["done"], json!(false));
-        assert_eq!(h2_events[0]["icons"].as_object().unwrap().len(), ICONS_PER_ANSWER);
-        assert_eq!(h2_events[1]["done"], json!(true));
-        assert_eq!(h2_events[1]["icons"].as_object().unwrap().len(), 2);
+        server_handle.abort();
+    }
 
-        let mut all_ids: Vec<String> = h2_events
-            .iter()
-            .flat_map(|e| e["icons"].as_object().unwrap().keys().cloned())
-            .collect();
-        all_ids.sort();
-        let mut expected_ids: Vec<String> = (1..=10).map(|id| id.to_string()).collect();
-        expected_ids.sort();
-        assert_eq!(all_ids, expected_ids);
+    #[test]
+    fn load_expression_falls_back_to_secondary_url_and_evicts_after_kept_files() {
+        use bytes::Bytes;
+        use http::{Request, Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
 
-        // Subsequent call after all icons are cached spawns zero threads and fetches nothing.
-        let third_threads = files.load_icons_with(candidates, "emoji-cloner", 3, fetch, emit);
-        assert_eq!(third_threads, 0);
-        assert_eq!(fetch_count.load(Ordering::SeqCst), 10);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let png = Bytes::from(tiny_png());
+        let (addr, server_handle) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let png = png.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let png = png.clone();
+                            async move {
+                                let path = req.uri().path();
+                                // Primary .gif fails for animated emoji 501, fallback .webp succeeds.
+                                let resp = if path.ends_with("/emojis/501.gif") {
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-length", png.len())
+                                        .body(Full::new(png))
+                                        .unwrap()
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = crate::bridge::SunriseBridgeConfig::headless(tmp.path());
+        cfg.http_runtime = Some(rt.handle().clone());
+        let bridge = SunriseHostBridge::new(cfg).unwrap();
+        bridge.expressions.set_test_transport(
+            PooledDownloader::with_loopback_http(true).unwrap(),
+            format!("http://{addr}"),
+        );
+
+        let answers = collect_answers("expression-test");
+        // Load 5 expressions (first one exercises primary->fallback) to verify KEPT_FILES = 4 eviction.
+        for idx in 0..5 {
+            let id = 501 + Snowflake::from(idx);
+            let handler_id: HandlerId = 9100 + idx;
+            let expr = Expression {
+                kind: ExpressionKind::Emoji,
+                id,
+                is_animated: idx == 0,
+            };
+            bridge.load_expression("expression-test", handler_id, expr).unwrap();
+            let reply = wait_for_answer(&answers, handler_id);
+            assert!(
+                reply.get("picture").and_then(Value::as_str).is_some(),
+                "expected loaded picture for expression {id}, got {reply}"
+            );
+        }
+
+        assert_eq!(
+            bridge.expressions.files.lock().by_plugin["expression-test"].len(),
+            KEPT_FILES
+        );
+        assert!(
+            bridge
+                .expressions
+                .find(
+                    "expression-test",
+                    Expression { kind: ExpressionKind::Emoji, id: 501, is_animated: true },
+                )
+                .is_none(),
+            "oldest expression should be evicted after KEPT_FILES = 4"
+        );
+        assert!(
+            bridge
+                .expressions
+                .find("expression-test", emoji(505))
+                .is_some()
+        );
+
+        let busy = bridge.expressions.expression_slots.try_acquire_many(EXPRESSION_LOADS as u32).unwrap();
+        bridge.load_expression("expression-test", 9200, emoji(506)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!answers.lock().iter().any(|(id, _)| *id == 9200));
+        drop(busy);
+        assert!(wait_for_answer(&answers, 9200)["picture"].is_string());
+
+        server_handle.abort();
     }
 }
