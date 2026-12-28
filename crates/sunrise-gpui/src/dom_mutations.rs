@@ -1088,7 +1088,7 @@ pub unsafe extern "C" fn sunrise_div_layout_core_detour(
                 };
                 let out = unsafe { orig(window, elem_id_opt, ctx) };
                 done.set(Some(out));
-                if (div_ptr as usize) >= MIN_VALID_USER_PTR {
+                if crate::smooth_scroll::has_boxes() && (div_ptr as usize) >= MIN_VALID_USER_PTR {
                     unsafe {
                         let inter_ptr = *(div_ptr.add(8) as *const *const u8);
                         crate::smooth_scroll::place_box(inter_ptr, window);
