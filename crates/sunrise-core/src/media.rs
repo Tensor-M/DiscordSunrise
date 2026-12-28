@@ -137,9 +137,13 @@ pub(crate) fn unwatch(id: u32) {
     }
 }
 
-pub(crate) fn heard(id: u32) {
+pub(crate) fn heard(plugin_id: &str, id: u32) {
     let mut hub = HUB.lock();
-    if let Some(watch) = hub.watches.iter_mut().find(|watch| watch.id == id) {
+    if let Some(watch) = hub
+        .watches
+        .iter_mut()
+        .find(|watch| watch.id == id && watch.plugin_id == plugin_id)
+    {
         watch.news = News::default();
     }
 }
@@ -421,5 +425,32 @@ mod tests {
             .filter(|&at| !is_outdated(&commands[at], &commands[at + 1..]))
             .collect();
         assert_eq!(sent, [1, 2, 3]);
+    }
+
+    #[test]
+    fn heard_only_clears_news_for_the_owning_plugin() {
+        let watch_id = 0x7FFF_0001;
+        {
+            let mut hub = HUB.lock();
+            hub.watches.push(Watch {
+                app: MediaApp::Spotify,
+                plugin_id: "owner-plugin".to_owned(),
+                id: watch_id,
+                news: News::fresh(),
+            });
+        }
+        heard("other-plugin", watch_id);
+        {
+            let hub = HUB.lock();
+            let watch = hub.watches.iter().find(|w| w.id == watch_id).unwrap();
+            assert_eq!(watch.news.times_left, MAX_TIMES_TOLD);
+        }
+        heard("owner-plugin", watch_id);
+        {
+            let mut hub = HUB.lock();
+            let watch = hub.watches.iter().find(|w| w.id == watch_id).unwrap();
+            assert_eq!(watch.news, News::default());
+            hub.watches.retain(|w| w.id != watch_id);
+        }
     }
 }
