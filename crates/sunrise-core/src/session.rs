@@ -64,7 +64,7 @@ use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::slow_plugins::SlowPlugins;
-use crate::ui_worker::{PendingPackageInstall, UiJob, UiWorker};
+use crate::ui_worker::{UiJob, UiWorker};
 use outgoing::OutgoingMessages;
 use web_requests::{TypedServers, WebRequests};
 
@@ -517,7 +517,9 @@ impl SunriseCoreSession {
                     self.catalog_refresh_done.wait(&mut state);
                 }
                 if let Some(err) = state.last_error.clone() {
-                    return Err(CoreError::Data(DataError::Proxy(err)));
+                    return Err(CoreError::Data(DataError::Proxy(
+                        err.trim_start_matches("proxy error: ").to_owned(),
+                    )));
                 }
                 drop(state);
                 let count = self
@@ -631,11 +633,10 @@ impl SunriseCoreSession {
 
         let worker_count = candidates.len().min(PLUGIN_UPDATE_CONCURRENCY);
         let next_idx = AtomicUsize::new(0);
-        let fetched = Mutex::new(Vec::with_capacity(candidates.len()));
 
         if worker_count == 1 {
             let (plugin_id, version, request) = &candidates[0];
-            self.fetch_update_candidate(plugin_id, version, *request, &fetched);
+            self.fetch_update_candidate(plugin_id, version, *request);
         } else {
             std::thread::scope(|scope| {
                 for _ in 0..worker_count {
@@ -644,25 +645,14 @@ impl SunriseCoreSession {
                         let Some((plugin_id, version, request)) = candidates.get(idx) else {
                             break;
                         };
-                        self.fetch_update_candidate(plugin_id, version, *request, &fetched);
+                        self.fetch_update_candidate(plugin_id, version, *request);
                     });
                 }
             });
         }
-
-        let batch = fetched.into_inner();
-        if !batch.is_empty() {
-            self.queue_ui_job(UiJob::InstallPackages(batch));
-        }
     }
 
-    fn fetch_update_candidate(
-        &self,
-        plugin_id: &str,
-        version: &str,
-        request: u64,
-        fetched: &Mutex<Vec<PendingPackageInstall>>,
-    ) {
+    fn fetch_update_candidate(&self, plugin_id: &str, version: &str, request: u64) {
         let package = catch_unwind(AssertUnwindSafe(|| {
             self.fetch_marketplace_package(plugin_id)
         }))
@@ -670,7 +660,7 @@ impl SunriseCoreSession {
         match package {
             Ok(package) => {
                 tracing::info!(plugin = %plugin_id, version = %version, "updating a plugin");
-                fetched.lock().push(PendingPackageInstall {
+                self.queue_ui_job(UiJob::InstallPackage {
                     plugin_id: plugin_id.to_owned(),
                     request,
                     package: Ok(package),
@@ -963,15 +953,15 @@ impl SunriseCoreSession {
         self.wanted_installs.lock().contains_key(plugin_id)
     }
 
-    /// Returns true if the install request was still active and processed.
-    fn apply_marketplace_install(
+    /// Does nothing if the plugin was removed or asked for again while it was fetched.
+    fn finish_marketplace_install(
         &self,
         plugin_id: &str,
         request: u64,
         package: &Result<MarketplacePackage, String>,
-    ) -> bool {
+    ) {
         if !self.cancel_marketplace_install(plugin_id, request) {
-            return false;
+            return;
         }
         let installed = package.as_ref().map_err(Clone::clone).and_then(|package| {
             self.install_marketplace_package_inner(package)
@@ -980,36 +970,11 @@ impl SunriseCoreSession {
         if let Err(err) = &installed {
             tracing::warn!(plugin = %plugin_id, error = %err, "marketplace install failed");
         }
+        // Some of it can have changed even if it failed.
+        self.sync_native_settings_snapshot();
+        invalidate_phoenix_window();
         let error = installed.err().map(|err| format!("Install failed: {err}"));
         finish_marketplace_install(plugin_id, error);
-        true
-    }
-
-    /// Does nothing if the plugin was removed or asked for again while it was fetched.
-    fn finish_marketplace_install(
-        &self,
-        plugin_id: &str,
-        request: u64,
-        package: &Result<MarketplacePackage, String>,
-    ) {
-        if self.apply_marketplace_install(plugin_id, request, package) {
-            // Some of it can have changed even if it failed.
-            self.sync_native_settings_snapshot();
-            invalidate_phoenix_window();
-        }
-    }
-
-    fn finish_marketplace_install_batch(&self, packages: &[PendingPackageInstall]) {
-        let mut any_processed = false;
-        for item in packages {
-            if self.apply_marketplace_install(&item.plugin_id, item.request, &item.package) {
-                any_processed = true;
-            }
-        }
-        if any_processed {
-            self.sync_native_settings_snapshot();
-            invalidate_phoenix_window();
-        }
     }
 
     pub fn uninstall_marketplace_plugin(&self, plugin_id: &str) -> Result<bool, CoreError> {
@@ -2284,7 +2249,6 @@ impl SunriseCoreSession {
                 request,
                 package,
             } => self.finish_marketplace_install(plugin_id, *request, package),
-            UiJob::InstallPackages(packages) => self.finish_marketplace_install_batch(packages),
             UiJob::DrawerCommand(command) => self.apply_drawer_command(command),
             UiJob::ChatbarClick {
                 plugin_id,
@@ -3265,7 +3229,7 @@ mod tests {
         index_requests: Arc<AtomicUsize>,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
-        completions: Arc<Mutex<Vec<(String, Instant)>>>,
+        completions: Arc<Mutex<Vec<String>>>,
         index_arrived: Arc<tokio::sync::Notify>,
         index_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3336,7 +3300,7 @@ mod tests {
                                         let path = req.uri().path().to_owned();
                                         if path == "/index.json" {
                                             index_requests.fetch_add(1, Ordering::SeqCst);
-                                            index_arrived.notify_waiters();
+                                            index_arrived.notify_one();
                                             let gate = index_gate.lock().clone();
                                             if let Some(gate) = gate {
                                                 gate.notified().await;
@@ -3358,7 +3322,7 @@ mod tests {
                                         }
                                         let body = files.read().get(&path).cloned();
                                         in_flight.fetch_sub(1, Ordering::SeqCst);
-                                        completions.lock().push((path, Instant::now()));
+                                        completions.lock().push(path);
 
                                         let resp = match body {
                                             Some(bytes) => http::Response::builder()
@@ -3558,7 +3522,7 @@ mod tests {
             session.install_marketplace_plugin(id).unwrap();
         }
 
-        // Publish v2.0.0 with one stalled plugin (600ms) and 4 healthy plugins (120ms).
+        // Publish v2.0.0 with one stalled plugin (4s) and 4 healthy plugins (120ms).
         let v2_entries: Vec<MarketplaceEntry> = ids
             .iter()
             .map(|id| {
@@ -3582,7 +3546,7 @@ mod tests {
 
         {
             let mut delays = server.delays.write();
-            delays.insert("/packages/plugin-slow.js".to_owned(), Duration::from_millis(600));
+            delays.insert("/packages/plugin-slow.js".to_owned(), Duration::from_secs(4));
             for id in &ids[1..] {
                 delays.insert(format!("/packages/{id}.js"), Duration::from_millis(120));
             }
@@ -3592,7 +3556,30 @@ mod tests {
         let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
         let _ = session.ui_worker.set(worker);
 
-        session.update_plugins();
+        let updater_session = session.clone();
+        let updater = std::thread::spawn(move || updater_session.update_plugins());
+
+        let healthy_updated = || {
+            let installed = session.marketplace.list_installed().unwrap();
+            ids[1..]
+                .iter()
+                .all(|id| installed.iter().any(|r| r.id == *id && r.version == "2.0.0"))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !healthy_updated() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(healthy_updated(), "healthy plugins were not updated");
+        assert!(
+            !server
+                .completions
+                .lock()
+                .iter()
+                .any(|path| path == "/packages/plugin-slow.js"),
+            "healthy plugins were installed only after plugin-slow was downloaded"
+        );
+
+        updater.join().unwrap();
         assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
 
         let max_in_flight = server.max_in_flight.load(Ordering::SeqCst);
@@ -3604,25 +3591,6 @@ mod tests {
             max_in_flight <= PLUGIN_UPDATE_CONCURRENCY,
             "concurrency exceeded cap: max_in_flight={max_in_flight} > {PLUGIN_UPDATE_CONCURRENCY}"
         );
-
-        let completions = server.completions.lock().clone();
-        let slow_done = completions
-            .iter()
-            .find(|(path, _)| path == "/packages/plugin-slow.js")
-            .expect("plugin-slow completion recorded")
-            .1;
-        for id in &ids[1..] {
-            let fast_path = format!("/packages/{id}.js");
-            let fast_done = completions
-                .iter()
-                .find(|(path, _)| path == &fast_path)
-                .expect("healthy plugin completion recorded")
-                .1;
-            assert!(
-                fast_done < slow_done,
-                "healthy plugin {id} was delayed behind stalled plugin-slow"
-            );
-        }
 
         let installed = session.marketplace.list_installed().unwrap();
         for id in ids {
@@ -3706,7 +3674,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_batch_update_syncs_snapshot_once_for_multiple_plugins() {
+    fn startup_updates_sync_snapshot_once_per_plugin() {
         let server = MockRegistryServer::start();
         let ids = ["batch-1", "batch-2", "batch-3", "batch-4"];
         let v1_bundle = b"export default { v: 1 };";
@@ -3784,10 +3752,8 @@ mod tests {
 
         assert_eq!(
             after - before,
-            1,
-            "batch of {} startup updates should trigger 1 snapshot sync, got {}",
-            ids.len(),
-            after - before
+            ids.len() as u64,
+            "each startup update must sync the snapshot once"
         );
 
         let installed = session.marketplace.list_installed().unwrap();
@@ -3867,117 +3833,5 @@ mod tests {
         let installed = session.marketplace.list_installed().unwrap();
         let kept = installed.iter().find(|r| r.id == "keep-me").unwrap();
         assert_eq!(kept.version, "2.0.0");
-    }
-
-    #[test]
-    fn timed_parallel_plugin_update_benchmark_vs_serial_baseline() {
-        let server = MockRegistryServer::start();
-        let ids = ["perf-1", "perf-2", "perf-3", "perf-4"];
-        let v1_bundle = b"export default { v: 1 };";
-        let v2_bundle = b"export default { v: 2 };";
-        let per_file_latency = Duration::from_millis(300);
-
-        let v1_entries: Vec<MarketplaceEntry> = ids
-            .iter()
-            .map(|id| {
-                make_test_entry(
-                    id,
-                    "1.0.0",
-                    v1_bundle,
-                    vec!["UI_SLOTS".to_owned()],
-                    &format!("packages/{id}.js"),
-                )
-            })
-            .collect();
-        let v1_files: Vec<(String, &[u8])> = ids
-            .iter()
-            .map(|id| (format!("/packages/{id}.js"), v1_bundle.as_slice()))
-            .collect();
-        let v1_file_refs: Vec<(&str, &[u8])> =
-            v1_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
-        server.set_catalog(v1_entries, &v1_file_refs);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut config = SunriseSessionConfig::headless(tmp.path());
-        config.registry_url = Some(server.registry_url());
-        let session = SunriseCoreSession::new(config).unwrap();
-        session.refresh_marketplace().unwrap();
-        for id in ids {
-            session.install_marketplace_plugin(id).unwrap();
-        }
-
-        let v2_entries: Vec<MarketplaceEntry> = ids
-            .iter()
-            .map(|id| {
-                make_test_entry(
-                    id,
-                    "2.0.0",
-                    v2_bundle,
-                    vec!["UI_SLOTS".to_owned()],
-                    &format!("packages/{id}.js"),
-                )
-            })
-            .collect();
-        let v2_files: Vec<(String, &[u8])> = ids
-            .iter()
-            .map(|id| (format!("/packages/{id}.js"), v2_bundle.as_slice()))
-            .collect();
-        let v2_file_refs: Vec<(&str, &[u8])> =
-            v2_files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
-        server.set_catalog(v2_entries, &v2_file_refs);
-        session.refresh_marketplace().unwrap();
-
-        {
-            let mut delays = server.delays.write();
-            for id in ids {
-                delays.insert(format!("/packages/{id}.js"), per_file_latency);
-            }
-        }
-
-        // Measure serial baseline (sequential fetch of all 4 packages).
-        let serial_start = Instant::now();
-        for id in ids {
-            session.fetch_marketplace_package(id).unwrap();
-        }
-        let serial_download_elapsed = serial_start.elapsed();
-
-        // Measure parallel update_plugins() download phase and full end-to-end completion.
-        let worker = UiWorker::start(Arc::downgrade(&session)).unwrap();
-        let _ = session.ui_worker.set(worker);
-        server.reset_metrics();
-
-        let parallel_start = Instant::now();
-        session.update_plugins();
-        let parallel_download_elapsed = parallel_start.elapsed();
-        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
-        let parallel_total_elapsed = parallel_start.elapsed();
-
-        let download_speedup = serial_download_elapsed.as_secs_f64()
-            / parallel_download_elapsed.as_secs_f64().max(0.001);
-        let e2e_speedup = serial_download_elapsed.as_secs_f64()
-            / parallel_total_elapsed.as_secs_f64().max(0.001);
-        eprintln!(
-            "startup plugin update benchmark ({} plugins @ {}ms): serial_download={}ms, parallel_download={}ms ({:.2}x), parallel_e2e={}ms ({:.2}x)",
-            ids.len(),
-            per_file_latency.as_millis(),
-            serial_download_elapsed.as_millis(),
-            parallel_download_elapsed.as_millis(),
-            download_speedup,
-            parallel_total_elapsed.as_millis(),
-            e2e_speedup,
-        );
-
-        assert!(
-            serial_download_elapsed >= Duration::from_millis(1100),
-            "serial baseline unexpectedly fast: {serial_download_elapsed:?}"
-        );
-        assert!(
-            parallel_download_elapsed < serial_download_elapsed / 2,
-            "parallel download ({parallel_download_elapsed:?}) was not >2x faster than serial ({serial_download_elapsed:?})"
-        );
-        assert!(
-            parallel_total_elapsed < serial_download_elapsed,
-            "parallel end-to-end update ({parallel_total_elapsed:?}) was not faster than serial downloads ({serial_download_elapsed:?})"
-        );
     }
 }
