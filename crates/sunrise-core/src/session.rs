@@ -283,6 +283,7 @@ impl SunriseCoreSession {
             host_ops: config.host_ops,
             rest_transport,
             rpc: Some(rpc.clone()),
+            http_runtime: Some(http_rt.handle().clone()),
             live_gateway_replay: config.live_gateway_replay,
             telemetry_blocker_enabled: config.telemetry_blocker_enabled,
         };
