@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sunrise_abi::{
     GatewayEvent, GatewayEventRef, GatewayInterceptOutcome, Snowflake, is_login_event,
@@ -15,12 +14,6 @@ pub fn is_high_frequency_event(event_name: &str) -> bool {
     HIGH_FREQUENCY_EVENTS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(event_name))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GatewayDirection {
-    Inbound,
-    Outbound,
 }
 
 pub type HookRegistrationId = u64;
@@ -137,11 +130,6 @@ impl EventPredicate {
         self
     }
 
-    pub fn with_high_frequency(mut self, include: bool) -> Self {
-        self.include_high_frequency = include;
-        self
-    }
-
     pub fn matches_event_name(&self, event_name: &str) -> bool {
         let upper = event_name.to_ascii_uppercase();
         if is_high_frequency_event(&upper) && !self.include_high_frequency {
@@ -177,14 +165,10 @@ impl EventPredicate {
 pub trait GatewayHook: Send + Sync {
     fn plugin_id(&self) -> &str;
     fn predicate(&self) -> &EventPredicate;
-    fn on_event(&self, direction: GatewayDirection, event: &GatewayEvent) -> GatewayInterceptOutcome;
+    fn on_event(&self, event: &GatewayEvent) -> GatewayInterceptOutcome;
 
-    fn on_event_ref(
-        &self,
-        direction: GatewayDirection,
-        event: GatewayEventRef<'_>,
-    ) -> GatewayInterceptOutcome {
-        self.on_event(direction, &event.to_owned())
+    fn on_event_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        self.on_event(&event.to_owned())
     }
 
     fn prefers_ref(&self) -> bool {
@@ -200,7 +184,7 @@ struct ClosureGatewayHook<F> {
 
 impl<F> GatewayHook for ClosureGatewayHook<F>
 where
-    F: Fn(GatewayDirection, &GatewayEvent) -> GatewayInterceptOutcome + Send + Sync + 'static,
+    F: Fn(&GatewayEvent) -> GatewayInterceptOutcome + Send + Sync + 'static,
 {
     fn plugin_id(&self) -> &str {
         &self.plugin_id
@@ -210,12 +194,8 @@ where
         &self.predicate
     }
 
-    fn on_event(
-        &self,
-        direction: GatewayDirection,
-        event: &GatewayEvent,
-    ) -> GatewayInterceptOutcome {
-        (self.handler)(direction, event)
+    fn on_event(&self, event: &GatewayEvent) -> GatewayInterceptOutcome {
+        (self.handler)(event)
     }
 }
 
@@ -227,7 +207,7 @@ struct ClosureGatewayRefHook<F> {
 
 impl<F> GatewayHook for ClosureGatewayRefHook<F>
 where
-    F: Fn(GatewayDirection, GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
+    F: Fn(GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
 {
     fn plugin_id(&self) -> &str {
         &self.plugin_id
@@ -237,20 +217,12 @@ where
         &self.predicate
     }
 
-    fn on_event(
-        &self,
-        direction: GatewayDirection,
-        event: &GatewayEvent,
-    ) -> GatewayInterceptOutcome {
-        (self.handler)(direction, event.as_ref())
+    fn on_event(&self, event: &GatewayEvent) -> GatewayInterceptOutcome {
+        (self.handler)(event.as_ref())
     }
 
-    fn on_event_ref(
-        &self,
-        direction: GatewayDirection,
-        event: GatewayEventRef<'_>,
-    ) -> GatewayInterceptOutcome {
-        (self.handler)(direction, event)
+    fn on_event_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
+        (self.handler)(event)
     }
 
     fn prefers_ref(&self) -> bool {
@@ -261,7 +233,6 @@ where
 struct HookEntry {
     id: HookRegistrationId,
     priority: i32,
-    direction: GatewayDirection,
     plugin_id: String,
     hook: Arc<dyn GatewayHook>,
 }
@@ -271,9 +242,6 @@ pub struct GatewayPipelineMetrics {
     pub inbound_seen: u64,
     pub inbound_mutated: u64,
     pub inbound_dropped: u64,
-    pub outbound_seen: u64,
-    pub outbound_mutated: u64,
-    pub outbound_dropped: u64,
     pub filtered_skipped: u64,
     pub hooks_invoked: u64,
 }
@@ -282,9 +250,6 @@ struct PipelineCounters {
     inbound_seen: AtomicU64,
     inbound_mutated: AtomicU64,
     inbound_dropped: AtomicU64,
-    outbound_seen: AtomicU64,
-    outbound_mutated: AtomicU64,
-    outbound_dropped: AtomicU64,
     filtered_skipped: AtomicU64,
     hooks_invoked: AtomicU64,
 }
@@ -295,9 +260,6 @@ impl Default for PipelineCounters {
             inbound_seen: AtomicU64::new(0),
             inbound_mutated: AtomicU64::new(0),
             inbound_dropped: AtomicU64::new(0),
-            outbound_seen: AtomicU64::new(0),
-            outbound_mutated: AtomicU64::new(0),
-            outbound_dropped: AtomicU64::new(0),
             filtered_skipped: AtomicU64::new(0),
             hooks_invoked: AtomicU64::new(0),
         }
@@ -323,7 +285,6 @@ impl Default for GatewayPipeline {
 impl GatewayPipeline {
     pub fn register_hook(
         &self,
-        direction: GatewayDirection,
         priority: i32,
         hook: Arc<dyn GatewayHook>,
     ) -> HookRegistrationId {
@@ -333,7 +294,6 @@ impl GatewayPipeline {
         guard.push(HookEntry {
             id,
             priority,
-            direction,
             plugin_id,
             hook,
         });
@@ -354,9 +314,9 @@ impl GatewayPipeline {
         let hook = Arc::new(ClosureGatewayHook {
             plugin_id: plugin_id.into(),
             predicate,
-            handler: move |_dir: GatewayDirection, ev: &GatewayEvent| handler(ev),
+            handler,
         });
-        self.register_hook(GatewayDirection::Inbound, priority, hook)
+        self.register_hook(priority, hook)
     }
 
     pub fn register_inbound_ref_fn<F>(
@@ -372,52 +332,9 @@ impl GatewayPipeline {
         let hook = Arc::new(ClosureGatewayRefHook {
             plugin_id: plugin_id.into(),
             predicate,
-            handler: move |_dir: GatewayDirection, ev: GatewayEventRef<'_>| handler(ev),
+            handler,
         });
-        self.register_hook(GatewayDirection::Inbound, priority, hook)
-    }
-
-    pub fn register_outbound_fn<F>(
-        &self,
-        plugin_id: impl Into<String>,
-        priority: i32,
-        predicate: EventPredicate,
-        handler: F,
-    ) -> HookRegistrationId
-    where
-        F: Fn(&GatewayEvent) -> GatewayInterceptOutcome + Send + Sync + 'static,
-    {
-        let hook = Arc::new(ClosureGatewayHook {
-            plugin_id: plugin_id.into(),
-            predicate,
-            handler: move |_dir: GatewayDirection, ev: &GatewayEvent| handler(ev),
-        });
-        self.register_hook(GatewayDirection::Outbound, priority, hook)
-    }
-
-    pub fn register_outbound_ref_fn<F>(
-        &self,
-        plugin_id: impl Into<String>,
-        priority: i32,
-        predicate: EventPredicate,
-        handler: F,
-    ) -> HookRegistrationId
-    where
-        F: Fn(GatewayEventRef<'_>) -> GatewayInterceptOutcome + Send + Sync + 'static,
-    {
-        let hook = Arc::new(ClosureGatewayRefHook {
-            plugin_id: plugin_id.into(),
-            predicate,
-            handler: move |_dir: GatewayDirection, ev: GatewayEventRef<'_>| handler(ev),
-        });
-        self.register_hook(GatewayDirection::Outbound, priority, hook)
-    }
-
-    pub fn unregister_hook(&self, id: HookRegistrationId) -> bool {
-        let mut guard = self.hooks.write();
-        let before = guard.len();
-        guard.retain(|entry| entry.id != id);
-        guard.len() != before
+        self.register_hook(priority, hook)
     }
 
     pub fn unregister_plugin(&self, plugin_id: &str) -> usize {
@@ -425,10 +342,6 @@ impl GatewayPipeline {
         let before = guard.len();
         guard.retain(|entry| entry.plugin_id != plugin_id);
         before - guard.len()
-    }
-
-    pub fn hook_count(&self) -> usize {
-        self.hooks.read().len()
     }
 
     pub fn process_inbound_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
@@ -467,10 +380,10 @@ impl GatewayPipeline {
                 payload_json: "{}",
                 ..event
             };
-            self.run_chain_ref(GatewayDirection::Inbound, told, None);
+            self.run_chain_ref(told, None);
             return GatewayInterceptOutcome::Pass;
         }
-        let outcome = self.run_chain_ref(GatewayDirection::Inbound, event, owned_initial);
+        let outcome = self.run_chain_ref(event, owned_initial);
         match &outcome {
             GatewayInterceptOutcome::Pass => {}
             GatewayInterceptOutcome::MutateJson(_) => {
@@ -487,40 +400,8 @@ impl GatewayPipeline {
         outcome
     }
 
-    pub fn process_outbound_ref(&self, event: GatewayEventRef<'_>) -> GatewayInterceptOutcome {
-        self.process_outbound_inner(event, None)
-    }
-
-    pub fn process_outbound(&self, event: &GatewayEvent) -> GatewayInterceptOutcome {
-        self.process_outbound_inner(event.as_ref(), Some(event))
-    }
-
-    fn process_outbound_inner(
-        &self,
-        event: GatewayEventRef<'_>,
-        owned_initial: Option<&GatewayEvent>,
-    ) -> GatewayInterceptOutcome {
-        self.counters.outbound_seen.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.run_chain_ref(GatewayDirection::Outbound, event, owned_initial);
-        match &outcome {
-            GatewayInterceptOutcome::Pass => {}
-            GatewayInterceptOutcome::MutateJson(_) => {
-                self.counters
-                    .outbound_mutated
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            GatewayInterceptOutcome::Drop => {
-                self.counters
-                    .outbound_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        outcome
-    }
-
     fn run_chain_ref(
         &self,
-        direction: GatewayDirection,
         initial_event: GatewayEventRef<'_>,
         owned_initial: Option<&GatewayEvent>,
     ) -> GatewayInterceptOutcome {
@@ -528,9 +409,6 @@ impl GatewayPipeline {
             let guard = self.hooks.read();
             let mut matched = Vec::new();
             for entry in guard.iter() {
-                if entry.direction != direction {
-                    continue;
-                }
                 if entry.hook.predicate().matches_event_name(initial_event.name) {
                     matched.push(Arc::clone(&entry.hook));
                 } else {
@@ -570,13 +448,13 @@ impl GatewayPipeline {
                     payload_json: current_payload,
                     ..initial_event
                 };
-                hook.on_event_ref(direction, current_ref)
+                hook.on_event_ref(current_ref)
             } else if mutated_json.is_none() {
                 if let Some(owned) = owned_initial {
-                    hook.on_event(direction, owned)
+                    hook.on_event(owned)
                 } else {
                     let owned = owned_cache.get_or_insert_with(|| initial_event.to_owned());
-                    hook.on_event(direction, owned)
+                    hook.on_event(owned)
                 }
             } else {
                 let owned = owned_cache.get_or_insert_with(|| GatewayEvent {
@@ -586,7 +464,7 @@ impl GatewayPipeline {
                     seq: initial_event.seq,
                     synthetic: initial_event.synthetic,
                 });
-                hook.on_event(direction, owned)
+                hook.on_event(owned)
             };
 
             match outcome {
@@ -612,9 +490,6 @@ impl GatewayPipeline {
             inbound_seen: self.counters.inbound_seen.load(Ordering::Relaxed),
             inbound_mutated: self.counters.inbound_mutated.load(Ordering::Relaxed),
             inbound_dropped: self.counters.inbound_dropped.load(Ordering::Relaxed),
-            outbound_seen: self.counters.outbound_seen.load(Ordering::Relaxed),
-            outbound_mutated: self.counters.outbound_mutated.load(Ordering::Relaxed),
-            outbound_dropped: self.counters.outbound_dropped.load(Ordering::Relaxed),
             filtered_skipped: self.counters.filtered_skipped.load(Ordering::Relaxed),
             hooks_invoked: self.counters.hooks_invoked.load(Ordering::Relaxed),
         }
