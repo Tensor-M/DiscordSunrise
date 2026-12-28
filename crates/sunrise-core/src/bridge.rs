@@ -42,7 +42,7 @@ use sunrise_gpui::dom_mutations::{
 use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::expression_menu::hide_expression_menu_item;
+use sunrise_gpui::expression_menu::{hide_expression_menu_item, remove_message_menu_items};
 use sunrise_gpui::menu_translate::hide_menu_translate;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
@@ -1052,6 +1052,7 @@ impl SlotCommitSink for SunriseHostBridge {
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
+        remove_message_menu_items(plugin_id, None);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();

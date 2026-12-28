@@ -638,6 +638,28 @@ impl sunrise_abi::RowDecorator for TestBridge {
         self.decorator_calls.lock().push(format!("no-menu:{plugin_id}:{handler_id}"));
         Ok(())
     }
+    fn can_add_message_menu_item(&self) -> bool {
+        true
+    }
+    fn add_message_menu_item(&self, item: sunrise_abi::MessageMenuItem) -> Result<(), BridgeError> {
+        let sunrise_abi::MessageMenuItem { plugin_id, handler_id, label, icon } = item;
+        self.decorator_calls.lock().push(format!("item:{plugin_id}:{handler_id}:{label}:{icon:?}"));
+        Ok(())
+    }
+    fn show_message_menu_item(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        ids: Option<Vec<u64>>,
+        is_shown: bool,
+    ) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("shown:{plugin_id}:{handler_id}:{ids:?}:{is_shown}"));
+        Ok(())
+    }
+    fn remove_message_menu_item(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("no-item:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
     fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
         self.decorator_places.lock().push(spec.place.clone());
         self.decorator_calls
@@ -710,7 +732,7 @@ impl sunrise_abi::MediaControl for TestBridge {
         self.media_watches.lock().retain(|known| *known != watch);
     }
 
-    fn media_heard(&self, watch: u32) {
+    fn media_heard(&self, _plugin_id: &str, watch: u32) {
         self.media_heard.lock().push(watch);
     }
 
@@ -1139,6 +1161,130 @@ fn plugins_follow_and_control_a_known_player() {
     assert!(!after_reload.contains(&watches[0]));
     runtime.unload_plugin("media-js").expect("unload");
     assert!(bridge.media_watches.lock().is_empty());
+}
+
+#[test]
+fn media_heard_requires_permission_and_watch_ownership() {
+    let (runtime, bridge, _) = make_runtime();
+
+    let owner_src = r#"
+export default {
+    id: "owner-plugin",
+    name: "OwnerPlugin",
+    start(ctx) {
+        const id = ctx.media.watch("spotify", () => {});
+        ctx.storage.set("watch_id", String(id));
+        ctx.slots.onEvent(1, () => ctx.media.heard(id));
+        ctx.slots.onEvent(2, () => {
+            ctx.media.unwatch(id);
+            ctx.media.heard(id);
+        });
+    }
+};
+"#;
+    let owner_broker =
+        PermissionBroker::from_scopes("owner-plugin", &["storage:kv", "ui:slots", "media:control"])
+            .expect("owner broker");
+    let owner_manifest = manifest("owner-plugin", true, owner_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(owner_manifest, owner_broker, owner_src, "owner.js")
+        .expect("load owner plugin");
+
+    let watch_id: u32 = bridge
+        .kv
+        .lock()
+        .get(&("owner-plugin".to_owned(), "watch_id".to_owned()))
+        .expect("owner saved watch_id")
+        .parse()
+        .expect("numeric watch_id");
+
+    // 1. An unprivileged plugin without media:control is rejected and cannot trigger bridge.media_heard.
+    let unpriv_src = format!(
+        r#"
+export default {{
+    id: "unprivileged-plugin",
+    name: "UnprivilegedPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let unpriv_broker =
+        PermissionBroker::from_scopes("unprivileged-plugin", &["storage:kv"]).expect("unpriv broker");
+    let unpriv_manifest = manifest("unprivileged-plugin", true, unpriv_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(unpriv_manifest, unpriv_broker, &unpriv_src, "unpriv.js")
+        .expect("load unprivileged plugin");
+
+    let unpriv_result = bridge
+        .kv
+        .lock()
+        .get(&("unprivileged-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        unpriv_result.contains("permission denied"),
+        "expected permission denied, got: {unpriv_result}"
+    );
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "unprivileged plugin must not trigger bridge.media_heard"
+    );
+
+    // 2. A second plugin with media:control cannot acknowledge owner-plugin's watch.
+    let other_src = format!(
+        r#"
+export default {{
+    id: "other-media-plugin",
+    name: "OtherMediaPlugin",
+    start(ctx) {{
+        try {{
+            ctx.media.heard({watch_id});
+            ctx.storage.set("result", "ok");
+        }} catch (err) {{
+            ctx.storage.set("result", String(err));
+        }}
+    }}
+}};
+"#
+    );
+    let other_broker =
+        PermissionBroker::from_scopes("other-media-plugin", &["storage:kv", "media:control"])
+            .expect("other broker");
+    let other_manifest = manifest("other-media-plugin", true, other_broker.permissions());
+    runtime
+        .load_js_plugin_with_broker(other_manifest, other_broker, &other_src, "other.js")
+        .expect("load other media plugin");
+
+    let other_result = bridge
+        .kv
+        .lock()
+        .get(&("other-media-plugin".to_owned(), "result".to_owned()))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(other_result, "ok", "non-owned watch should be a silent no-op");
+    assert!(
+        !bridge.media_heard.lock().contains(&watch_id),
+        "other plugin with media:control must not trigger bridge.media_heard for another plugin's watch"
+    );
+
+    // 3. The owning plugin can still acknowledge its own watch.
+    runtime
+        .dispatch_ui_event("owner-plugin", 1, UiEvent::Click)
+        .expect("owner heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
+
+    // 4. Calling media.heard after media.unwatch is a silent no-op (in-flight teardown edge case).
+    runtime
+        .dispatch_ui_event("owner-plugin", 2, UiEvent::Click)
+        .expect("owner unwatch then heard");
+    assert_eq!(*bridge.media_heard.lock(), [watch_id]);
 }
 
 const VOLUME_PLUGIN: &str = r#"
@@ -3701,6 +3847,42 @@ fn a_plugin_can_draw_before_a_button_and_take_translate_in_the_menu() {
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["menu:menu:6"]);
     runtime.dispatch_ui_event("menu", 6, UiEvent::Submit("55".to_owned())).unwrap();
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["no-menu:menu:6"]);
+}
+
+#[test]
+fn a_plugin_puts_an_item_in_the_menu_of_some_messages() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, slots } = ctx.host;
+                if (!gui.canAddMessageMenuItem()) throw new Error("no menu");
+                gui.addMessageMenuItem("Clear history", "icons/ChatX.svg", 7);
+                gui.showMessageMenuItem(7, '["1300000000000000005"]', true);
+                gui.addMessageMenuItem("Gone soon", null, 8);
+                gui.showMessageMenuItem(8, '["1300000000000000006"]', true);
+                gui.removeMessageMenuItem(8);
+                slots.onEvent(7, () => {
+                    gui.showMessageMenuItem(7, '["1300000000000000005"]', false);
+                    gui.showMessageMenuItem(7, null, false);
+                    gui.removeMessageMenuItem(7);
+                });
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("logger", false, PluginPermission::UI_SLOTS), source, "index.js")
+        .unwrap();
+    assert_eq!(*bridge.decorator_calls.lock(), [
+        r#"item:logger:7:Clear history:Some("icons/ChatX.svg")"#,
+        "shown:logger:7:Some([1300000000000000005]):true",
+    ]);
+    runtime.dispatch_ui_event("logger", 7, UiEvent::Submit("1300000000000000005".to_owned())).unwrap();
+    assert_eq!(bridge.decorator_calls.lock().split_off(2), [
+        "shown:logger:7:Some([1300000000000000005]):false",
+        "shown:logger:7:None:false",
+        "no-item:logger:7",
+    ]);
 }
 
 #[test]

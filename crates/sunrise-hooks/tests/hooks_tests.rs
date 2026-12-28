@@ -419,6 +419,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_MENU_TRANSLATE_MESSAGE, 0x18),
         (OFF_MESSAGE_TEXT_LEN, 0x1e0),
         (sunrise_abi::OFF_MENU_EXPRESSION, 0x60),
+        (sunrise_abi::OFF_MENU_MESSAGE, 0x98),
         (sunrise_abi::OFF_HTTP_CLIENT, 0x7e0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
