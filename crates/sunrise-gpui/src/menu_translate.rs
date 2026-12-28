@@ -68,8 +68,15 @@ pub fn is_menu_translate_hook_installed() -> bool {
             .all(|orig| !orig.load(Ordering::Acquire).is_null())
 }
 
-pub fn show_menu_translate(plugin_id: &str, handler_id: HandlerId) {
-    *OWNER.lock() = Some((plugin_id.to_owned(), handler_id));
+pub fn show_menu_translate(plugin_id: &str, handler_id: HandlerId) -> Result<(), String> {
+    let mut owner = OWNER.lock();
+    if let Some((existing, _)) = owner.as_ref()
+        && existing != plugin_id
+    {
+        return Err(format!("menu translate handler is already owned by plugin '{existing}'"));
+    }
+    *owner = Some((plugin_id.to_owned(), handler_id));
+    Ok(())
 }
 
 pub fn hide_menu_translate(plugin_id: &str, handler_id: Option<HandlerId>) {
@@ -155,6 +162,7 @@ mod tests {
     use crate::interaction::register_owned_ui_event_sink;
 
     const PLUGIN: &str = "menu-translate-test";
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     static SENT: Mutex<Vec<(HandlerId, UiEvent)>> = Mutex::new(Vec::new());
     static DISCORDS_CLICKS: Mutex<usize> = Mutex::new(0);
 
@@ -186,6 +194,8 @@ mod tests {
 
     #[test]
     fn a_plugin_can_have_the_item_that_discord_hides() {
+        let _guard = TEST_LOCK.lock();
+        *OWNER.lock() = None;
         let mut locators = LocatorTable::default();
         for (key, off) in [(OFF_MESSAGE_TEXT_LEN, 8), (OFF_MENU_TRANSLATE_MESSAGE, 0x18)] {
             locators.struct_offsets.insert(key.to_owned(), off);
@@ -216,7 +226,7 @@ mod tests {
 
         assert!(!is_in_menu(5));
         assert_eq!(press(&no_language), 7);
-        show_menu_translate(PLUGIN, 3);
+        assert!(show_menu_translate(PLUGIN, 3).is_ok());
         assert!(is_in_menu(5));
         assert!(!is_in_menu(0));
 
@@ -259,5 +269,74 @@ mod tests {
         press(&spanish);
         assert_eq!(*DISCORDS_CLICKS.lock(), 2);
         assert!(SENT.lock().is_empty());
+    }
+
+    #[test]
+    fn another_plugin_cannot_hijack_the_menu_translate_slot() {
+        let _guard = TEST_LOCK.lock();
+        *OWNER.lock() = None;
+        let mut locators = LocatorTable::default();
+        for (key, off) in [(OFF_MESSAGE_TEXT_LEN, 8), (OFF_MENU_TRANSLATE_MESSAGE, 0x18)] {
+            locators.struct_offsets.insert(key.to_owned(), off);
+        }
+        install_menu_translate_from_locators(&locators);
+
+        const PLUGIN_A: &str = "menu-translate-owner-a";
+        const PLUGIN_B: &str = "menu-translate-owner-b";
+        static CONTENTION_SENT: Mutex<Vec<(String, HandlerId, UiEvent)>> = Mutex::new(Vec::new());
+        register_owned_ui_event_sink(|event| {
+            if event.plugin_id == PLUGIN_A || event.plugin_id == PLUGIN_B {
+                CONTENTION_SENT.lock().push((event.plugin_id, event.handler_id, event.event));
+            }
+        });
+
+        let click = [0u64, 0, 0, 1_300_000_000_000_000_400];
+        let (code, name) = ("fr", "Français");
+        let french = Language {
+            code: code.as_ptr(),
+            code_len: code.len(),
+            name: name.as_ptr(),
+            name_len: name.len(),
+        };
+        let press = || unsafe {
+            sunrise_menu_translate_click_detour(click.as_ptr().cast(), &french, 0, 0)
+        };
+        let expected_event =
+            UiEvent::Submit(r#"{"id":"1300000000000000400","language":"fr"}"#.to_owned());
+
+        assert!(show_menu_translate(PLUGIN_A, 10).is_ok());
+        // Same owning plugin can update its handler_id idempotently.
+        assert!(show_menu_translate(PLUGIN_A, 11).is_ok());
+        assert_eq!(OWNER.lock().as_ref(), Some(&(PLUGIN_A.to_owned(), 11)));
+
+        // Another plugin must be rejected and cannot overwrite OWNER or intercept clicks.
+        let err = show_menu_translate(PLUGIN_B, 20).unwrap_err();
+        assert!(err.contains(PLUGIN_A), "unexpected error: {err}");
+        assert_eq!(OWNER.lock().as_ref(), Some(&(PLUGIN_A.to_owned(), 11)));
+
+        press();
+        assert_eq!(
+            std::mem::take(&mut *CONTENTION_SENT.lock()),
+            [(PLUGIN_A.to_owned(), 11, expected_event.clone())]
+        );
+
+        // Non-owner hide must not release the slot.
+        hide_menu_translate(PLUGIN_B, None);
+        assert_eq!(OWNER.lock().as_ref(), Some(&(PLUGIN_A.to_owned(), 11)));
+
+        // Owner hide releases the slot so Plugin B can claim it afterward.
+        hide_menu_translate(PLUGIN_A, Some(11));
+        assert!(OWNER.lock().is_none());
+        assert!(show_menu_translate(PLUGIN_B, 20).is_ok());
+        assert_eq!(OWNER.lock().as_ref(), Some(&(PLUGIN_B.to_owned(), 20)));
+
+        press();
+        assert_eq!(
+            std::mem::take(&mut *CONTENTION_SENT.lock()),
+            [(PLUGIN_B.to_owned(), 20, expected_event)]
+        );
+
+        hide_menu_translate(PLUGIN_B, None);
+        assert!(OWNER.lock().is_none());
     }
 }

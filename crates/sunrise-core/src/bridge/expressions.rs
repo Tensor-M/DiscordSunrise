@@ -70,8 +70,7 @@ impl Expressions for SunriseHostBridge {
         if !is_expression_menu_installed() || !can_upload_expressions() {
             tracing::warn!(plugin = %item.plugin_id, "cannot copy emojis in this version of Discord");
         }
-        show_expression_menu_item(item);
-        Ok(())
+        show_expression_menu_item(item).map_err(BridgeError::PermissionDenied)
     }
 
     fn hide_expression_menu_item(&self, plugin_id: &str) {
