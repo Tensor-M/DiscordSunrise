@@ -617,6 +617,28 @@ impl sunrise_abi::RowDecorator for TestBridge {
         self.decorator_calls.lock().push(format!("no-menu:{plugin_id}:{handler_id}"));
         Ok(())
     }
+    fn can_add_message_menu_item(&self) -> bool {
+        true
+    }
+    fn add_message_menu_item(&self, item: sunrise_abi::MessageMenuItem) -> Result<(), BridgeError> {
+        let sunrise_abi::MessageMenuItem { plugin_id, handler_id, label, icon } = item;
+        self.decorator_calls.lock().push(format!("item:{plugin_id}:{handler_id}:{label}:{icon:?}"));
+        Ok(())
+    }
+    fn show_message_menu_item(
+        &self,
+        plugin_id: &str,
+        handler_id: u32,
+        ids: Option<Vec<u64>>,
+        is_shown: bool,
+    ) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("shown:{plugin_id}:{handler_id}:{ids:?}:{is_shown}"));
+        Ok(())
+    }
+    fn remove_message_menu_item(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
+        self.decorator_calls.lock().push(format!("no-item:{plugin_id}:{handler_id}"));
+        Ok(())
+    }
     fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
         self.decorator_places.lock().push(spec.place.clone());
         self.decorator_calls
@@ -3804,6 +3826,42 @@ fn a_plugin_can_draw_before_a_button_and_take_translate_in_the_menu() {
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["menu:menu:6"]);
     runtime.dispatch_ui_event("menu", 6, UiEvent::Submit("55".to_owned())).unwrap();
     assert_eq!(bridge.decorator_calls.lock().split_off(4), ["no-menu:menu:6"]);
+}
+
+#[test]
+fn a_plugin_puts_an_item_in_the_menu_of_some_messages() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let source = r#"
+        globalThis.__sunrise_register({
+            start(ctx) {
+                const { gui, slots } = ctx.host;
+                if (!gui.canAddMessageMenuItem()) throw new Error("no menu");
+                gui.addMessageMenuItem("Clear history", "icons/ChatX.svg", 7);
+                gui.showMessageMenuItem(7, '["1300000000000000005"]', true);
+                gui.addMessageMenuItem("Gone soon", null, 8);
+                gui.showMessageMenuItem(8, '["1300000000000000006"]', true);
+                gui.removeMessageMenuItem(8);
+                slots.onEvent(7, () => {
+                    gui.showMessageMenuItem(7, '["1300000000000000005"]', false);
+                    gui.showMessageMenuItem(7, null, false);
+                    gui.removeMessageMenuItem(7);
+                });
+            },
+        });
+    "#;
+    runtime
+        .load_js_plugin(manifest("logger", false, PluginPermission::UI_SLOTS), source, "index.js")
+        .unwrap();
+    assert_eq!(*bridge.decorator_calls.lock(), [
+        r#"item:logger:7:Clear history:Some("icons/ChatX.svg")"#,
+        "shown:logger:7:Some([1300000000000000005]):true",
+    ]);
+    runtime.dispatch_ui_event("logger", 7, UiEvent::Submit("1300000000000000005".to_owned())).unwrap();
+    assert_eq!(bridge.decorator_calls.lock().split_off(2), [
+        "shown:logger:7:Some([1300000000000000005]):false",
+        "shown:logger:7:None:false",
+        "no-item:logger:7",
+    ]);
 }
 
 #[test]
