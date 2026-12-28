@@ -1070,10 +1070,12 @@ impl LoadedWasmPlugin {
                     guild_id: invocation.guild_id,
                     args_json: invocation.args_json.clone(),
                 };
+                store.data_mut().modal_gesture_armed = true;
                 let result = bindings
                     .sunrise_plugin_events()
-                    .call_on_command(store, &invocation)
-                    .map_err(explain_trap)?;
+                    .call_on_command(&mut *store, &invocation);
+                store.data_mut().modal_gesture_armed = false;
+                let result = result.map_err(explain_trap)?;
                 Ok(CommandResult {
                     ok: result.ok,
                     reply_text: result.reply_text,

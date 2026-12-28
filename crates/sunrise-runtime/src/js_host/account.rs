@@ -23,6 +23,12 @@ impl ClickPass {
         MODAL_GESTURE.set(is_modal_gesture.then(|| plugin_id.to_owned()));
         Self(())
     }
+
+    pub(super) fn for_command(plugin_id: &str) -> Self {
+        CLICKED.set(None);
+        MODAL_GESTURE.set(Some(plugin_id.to_owned()));
+        Self(())
+    }
 }
 
 impl Drop for ClickPass {

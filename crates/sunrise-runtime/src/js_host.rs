@@ -354,9 +354,12 @@ impl PluginHostState {
             return Err(unloaded());
         }
         let slot = self.plugin_ref_slot.clone();
+        let plugin_id = self.plugin_id.clone();
         let handler = Arc::new(move |inv: &CommandInvocation| -> Result<CommandResult, RuntimeError> {
             let plugin_ref = slot.upgrade().and_then(|slot| slot.lock().clone());
-            plugin_ref.ok_or_else(&unloaded)?.call_command(inv)
+            let plugin_ref = plugin_ref.ok_or_else(&unloaded)?;
+            let _click = account::ClickPass::for_command(&plugin_id);
+            plugin_ref.call_command(inv)
         });
         self.commands.register_on(self.bridge.as_ref(), cmd, handler)
     }
@@ -466,7 +469,10 @@ impl PluginHostState {
             let _ = self.bridge.close_modal(&self.plugin_id, modal_id.as_deref());
         }
         for modal in mutations.opened_modals {
-            self.bridge.open_modal(modal)?;
+            if let Err(err) = self.bridge.open_modal(modal) {
+                self.bridge
+                    .log_plugin(&self.plugin_id, "warn", &err.to_string());
+            }
         }
         if mutations.clear_endpoint_rules {
             let _ = self.bridge.clear_plugin_endpoint_rules(&self.plugin_id);

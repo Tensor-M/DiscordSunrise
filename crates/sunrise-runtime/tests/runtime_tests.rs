@@ -6711,6 +6711,7 @@ fn js_open_modal_enforces_user_gesture_allows_settings_refresh_and_expression_me
     let (runtime, bridge, _frames) = make_runtime();
     let perms = PluginPermission::UI_SLOTS
         | PluginPermission::STORAGE_KV
+        | PluginPermission::COMMANDS
         | PluginPermission::ADD_EXPRESSIONS;
 
     let script = r#"
@@ -6763,6 +6764,13 @@ globalThis.__sunrise_register({
             ctx.gui.openModal(modalJson("settings-modal", "In Settings"));
             ctx.storage.set("settings", "ok");
         });
+        ctx.commands.register(
+            JSON.stringify({ plugin_id: "", name: "ask", description: "ask", options: [] }),
+            () => {
+                ctx.gui.openModal(modalJson("command-modal", "From Command"));
+                return JSON.stringify({ ok: true, reply_text: "opened", send_content: null });
+            },
+        );
     }
 });
 "#;
@@ -6814,6 +6822,9 @@ globalThis.__sunrise_register({
         .expect("dispatch expression menu click");
     assert_eq!(bridge.kv_get("modal-guard", "expr").unwrap().as_deref(), Some("ok"));
     assert_eq!(bridge.opened_modals.lock().last().unwrap().modal_id, "expr-modal");
+
+    assert_eq!(reply(&runtime, "/ask").as_deref(), Some("opened"));
+    assert_eq!(bridge.opened_modals.lock().last().unwrap().modal_id, "command-modal");
 
     // When Sunrise settings page is active, opening a new modal works without a click gesture.
     bridge
