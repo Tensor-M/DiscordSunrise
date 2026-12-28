@@ -1056,6 +1056,7 @@ impl SlotCommitSink for SunriseHostBridge {
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
         remove_message_menu_items(plugin_id, None);
+        self.expressions.remove_plugin(plugin_id);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
             redraw_with_new_sizes();
