@@ -67,8 +67,7 @@ impl RowDecorator for SunriseHostBridge {
         plugin_id: &str,
         handler_id: HandlerId,
     ) -> Result<(), BridgeError> {
-        show_menu_translate(plugin_id, handler_id);
-        Ok(())
+        show_menu_translate(plugin_id, handler_id).map_err(BridgeError::PermissionDenied)
     }
 
     fn hide_menu_translate(

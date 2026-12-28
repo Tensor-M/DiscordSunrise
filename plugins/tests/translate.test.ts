@@ -224,6 +224,13 @@ describe("reading", () => {
     expect(barPlaces()).toEqual([{ names: ["more", "delete"] }]);
   });
 
+  test("the button stays in the bar if another plugin has the menu", () => {
+    start();
+    host.decorate.state.isMenuTranslateTaken = true;
+    change("place", "menu");
+    expect(barPlaces()).toEqual([{ names: ["more", "delete"] }]);
+  });
+
   test("a click always has an answer", async () => {
     start();
     const unknown = "260000000000000001";

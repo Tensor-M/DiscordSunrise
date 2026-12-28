@@ -87,7 +87,13 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       });
       host.handlers().bound(handlerId);
       listener.set("menu", [handlerId]);
-      raw.showMenuTranslate!(handlerId);
+      try {
+        raw.showMenuTranslate!(handlerId);
+      } catch (error) {
+        host.logError(error instanceof Error ? error.message : String(error));
+        listener.dropAll();
+        return null;
+      }
       const item: Decorator = {
         refresh() {},
         stop() {

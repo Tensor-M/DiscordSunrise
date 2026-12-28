@@ -9,7 +9,12 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
   const ask = (handlerId: number, ids: string[]) => {
     if (ids.length > 0) send(handlerId, JSON.stringify({ Submit: JSON.stringify(ids) }));
   };
-  const state = { canReplaceStatusDots: true, canShowMenuTranslate: true, canAddMessageMenuItem: true };
+  const state = {
+    canReplaceStatusDots: true,
+    canShowMenuTranslate: true,
+    isMenuTranslateTaken: false,
+    canAddMessageMenuItem: true,
+  };
   let menuTranslate: number | null = null;
   const messageItems = new Map<number, { label: string; icon: string | null; shown: Set<string> }>();
   const raw: RawDecorate = {
@@ -29,7 +34,10 @@ export function createMockDecorate(send: (handlerId: number, eventJson: string) 
     },
     removeDecorator: (handlerId) => void decorators.delete(handlerId),
     canShowMenuTranslate: () => state.canShowMenuTranslate,
-    showMenuTranslate: (handlerId) => void (menuTranslate = handlerId),
+    showMenuTranslate(handlerId) {
+      if (state.isMenuTranslateTaken) throw new Error("menu translate handler is already owned by plugin 'other'");
+      menuTranslate = handlerId;
+    },
     hideMenuTranslate(handlerId) {
       if (menuTranslate === handlerId) menuTranslate = null;
     },
