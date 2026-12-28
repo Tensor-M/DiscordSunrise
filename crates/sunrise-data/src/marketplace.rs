@@ -5,10 +5,11 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Uri;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
@@ -17,8 +18,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tower_service::Service;
 
 use crate::error::DataError;
+use crate::http_client::{
+    BoxConnectFuture, MaybeTlsStream, PooledClient, build_pooled_client, format_authority,
+    send_request,
+};
 use crate::storage::{atomic_write_file, validate_segment};
 
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
@@ -309,6 +315,233 @@ pub fn download(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8
         timeout,
         true,
     ))
+}
+
+#[derive(Clone)]
+struct DownloadConnector {
+    tls_config: Arc<rustls::ClientConfig>,
+    allow_loopback_http: bool,
+}
+
+impl Service<Uri> for DownloadConnector {
+    type Response = MaybeTlsStream;
+    type Error = DataError;
+    type Future = BoxConnectFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls_config = Arc::clone(&self.tls_config);
+        let allow_loopback_http = self.allow_loopback_http;
+        Box::pin(async move {
+            let scheme = uri
+                .scheme_str()
+                .ok_or_else(|| DataError::InvalidArgument("url missing scheme".to_owned()))?
+                .to_ascii_lowercase();
+            let host = uri
+                .host()
+                .ok_or_else(|| DataError::InvalidArgument("url missing host".to_owned()))?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            if host.is_empty() {
+                return Err(DataError::InvalidArgument("url host empty".to_owned()));
+            }
+            let is_https = match scheme.as_str() {
+                "https" => true,
+                "http" if allow_loopback_http && is_loopback_host(&host) => false,
+                "http" => {
+                    return Err(DataError::DisallowedHost(format!(
+                        "insecure http download disallowed: {uri}"
+                    )));
+                }
+                other => {
+                    return Err(DataError::DisallowedHost(format!(
+                        "unsupported url scheme '{other}': {uri}"
+                    )));
+                }
+            };
+            let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+            let tcp = TcpStream::connect((host.as_str(), port)).await?;
+            if is_https {
+                let server_name = ServerName::try_from(host)
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                let tls = TlsConnector::from(tls_config)
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|err| DataError::Tls(err.to_string()))?;
+                Ok(MaybeTlsStream::tls(tls))
+            } else {
+                Ok(MaybeTlsStream::plain(tcp))
+            }
+        })
+    }
+}
+
+/// Reusable pooled HTTP/HTTPS downloader backed by `http_client::build_pooled_client`
+/// and a single shared `rustls::ClientConfig`.
+#[derive(Clone)]
+pub struct PooledDownloader {
+    client: PooledClient<DownloadConnector>,
+    allow_loopback_http: bool,
+}
+
+impl PooledDownloader {
+    pub fn new() -> Result<Self, DataError> {
+        Self::with_loopback_http(false)
+    }
+
+    pub fn with_loopback_http(allow_loopback_http: bool) -> Result<Self, DataError> {
+        Ok(Self::with_tls_config(
+            default_tls_config()?,
+            allow_loopback_http,
+        ))
+    }
+
+    pub fn with_tls_config(
+        tls_config: Arc<rustls::ClientConfig>,
+        allow_loopback_http: bool,
+    ) -> Self {
+        let connector = DownloadConnector {
+            tls_config,
+            allow_loopback_http,
+        };
+        Self {
+            client: build_pooled_client(connector),
+            allow_loopback_http,
+        }
+    }
+
+    pub async fn download(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout_dur: Duration,
+    ) -> Result<Vec<u8>, DataError> {
+        let other = api_address(url);
+        let mut busy = None;
+        for wait in WAIT_BEFORE_TRIES {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            match self.get_moved(url.to_owned(), max_bytes, timeout_dur).await? {
+                Reply::Body(bytes) => return Ok(bytes),
+                Reply::Busy(err) => busy = Some(err),
+                Reply::Moved(_) => break,
+            }
+            if let Some(other) = &other
+                && let Ok(Reply::Body(bytes)) =
+                    self.get_moved(other.clone(), max_bytes, timeout_dur).await
+            {
+                return Ok(bytes);
+            }
+        }
+        Err(busy.unwrap_or_else(|| DataError::Proxy(format!("too many redirects from {url}"))))
+    }
+
+    async fn get_moved(
+        &self,
+        mut url: String,
+        max_bytes: usize,
+        timeout_dur: Duration,
+    ) -> Result<Reply, DataError> {
+        for _ in 0..MAX_ADDRESSES {
+            match self.get_once(&url, max_bytes, timeout_dur).await? {
+                Reply::Moved(next) => url = next,
+                reply => return Ok(reply),
+            }
+        }
+        Ok(Reply::Moved(url))
+    }
+
+    async fn get_once(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout_dur: Duration,
+    ) -> Result<Reply, DataError> {
+        let parsed = parse_remote_url(url, self.allow_loopback_http)?;
+        let authority = format_authority(&parsed.host, parsed.port, parsed.is_https);
+        let full_uri = format!("{}://{}{}", parsed.scheme, authority, parsed.path_and_query);
+        let accept = if parsed.host == API_HOST {
+            "application/vnd.github.raw+json"
+        } else {
+            "application/json, application/octet-stream, */*"
+        };
+        let req = hyper::Request::builder()
+            .method(http::Method::GET)
+            .uri(&full_uri)
+            .header(http::header::USER_AGENT, "Sunrise")
+            .header(http::header::HOST, &authority)
+            .header(http::header::ACCEPT, accept)
+            .body(Full::new(Bytes::new()))
+            .map_err(|err| DataError::Proxy(err.to_string()))?;
+
+        let fetch_fut = async {
+            let resp: hyper::Response<Incoming> =
+                send_request(&self.client, req, |err| DataError::Proxy(err.to_string())).await?;
+
+            let status = resp.status();
+            let moved_to = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|location| location.to_str().ok());
+            if let Some(location) = moved_to.filter(|_| status.is_redirection()) {
+                let next = match location.strip_prefix('/') {
+                    Some(path) => format!("{}://{authority}/{path}", parsed.scheme),
+                    None => location.to_owned(),
+                };
+                return Ok(Reply::Moved(next));
+            }
+            if !status.is_success() {
+                let err = DataError::Proxy(format!(
+                    "marketplace fetch failed: HTTP {} for {}://{}",
+                    status.as_u16(),
+                    parsed.scheme,
+                    parsed.host
+                ));
+                let is_busy =
+                    status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS;
+                return if is_busy { Ok(Reply::Busy(err)) } else { Err(err) };
+            }
+
+            if let Some(len) = resp
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if len > max_bytes {
+                    return Err(DataError::QuotaExceeded(format!(
+                        "marketplace payload exceeds limit: {len} > {max_bytes}"
+                    )));
+                }
+            }
+
+            let mut body = resp.into_body();
+            let mut out = Vec::new();
+            while let Some(frame_res) = body.frame().await {
+                let frame = frame_res.map_err(|err| DataError::Proxy(err.to_string()))?;
+                if let Ok(chunk) = frame.into_data() {
+                    if out.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(DataError::QuotaExceeded(format!(
+                            "marketplace payload exceeds limit: > {max_bytes}"
+                        )));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            drop(body);
+            tokio::task::yield_now().await;
+            Ok(Reply::Body(out))
+        };
+
+        tokio::time::timeout(timeout_dur, fetch_fut)
+            .await
+            .map_err(|_| DataError::Proxy(format!("marketplace request timed out for {url}")))?
+    }
 }
 
 pub struct MarketplaceClient {
