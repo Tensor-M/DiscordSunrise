@@ -80,7 +80,9 @@ use crate::loaded_messages::insert_messages;
 use crate::error::HooksError;
 use crate::manifest::verify_fallback_manifest;
 use crate::node_render::{insert_node_render, resolves_node_render};
-use crate::pe::{PeImage, RuntimeFunction};
+use crate::pe::{
+    PeImage, RdataRelocIndex, RuntimeFunction, rdata_bytes_access_count, text_bytes_access_count,
+};
 use crate::style_recovery::{
     extract_alloc_size_in_fn, inspect_div_drop_callee, recover_div_layout,
     recover_style_offset_map, recover_text_style_offset_map,
@@ -349,19 +351,21 @@ pub fn resolve_binary_with_report(
     }
 
     let stage12_start = Instant::now();
-    let ((text_ptr_relocs, loc_matches), str_rvas) = rayon::join(
+    let (relocs, rdata_anchors) = rayon::join(
         || pe.scan_rdata_relocs_and_locations(RS_ANCHOR_SUFFIXES),
-        || harvest_rdata_strings(&pe),
+        || harvest_rdata_anchors(&pe),
     );
+    let text_ptr_relocs = &relocs.text_ptr_relocs;
     let mut target_rdata: FxHashMap<u32, Vec<u16>> = FxHashMap::default();
     let mut rdata_bloom = [0u64; BLOOM_WORDS];
-    for (tag, rvas) in &str_rvas {
-        for &rva in rvas {
-            target_rdata.entry(rva).or_default().push(*tag);
+    for (idx, &needle) in STR_ANCHORS.iter().enumerate() {
+        let tag = TAG_STR_BASE + idx as u16;
+        for &rva in rdata_anchors.rvas(needle) {
+            target_rdata.entry(rva).or_default().push(tag);
             bloom_insert(&mut rdata_bloom, rva);
         }
     }
-    for (&rs_idx, locs) in &loc_matches {
+    for (&rs_idx, locs) in &relocs.loc_matches {
         let tag = TAG_LOC_BASE + rs_idx as u16;
         for loc in locs {
             target_rdata.entry(loc.loc_rva).or_default().push(tag);
@@ -371,12 +375,17 @@ pub fn resolve_binary_with_report(
     let reloc_and_strings_ms = stage12_start.elapsed().as_secs_f64() * 1000.0;
 
     let stage2_start = Instant::now();
-    let ((xrefs_by_tag, xref_index), heavy_callers) = rayon::join(
-        || harvest_text_xrefs(&pe, &target_rdata, &rdata_bloom),
-        || sample_heavy_hitters(&pe),
-    );
+    let (xrefs_by_tag, xref_index) = harvest_text_xrefs(&pe, &target_rdata, &rdata_bloom);
+    let heavy_callers = heavy_hitters_from_index(&xref_index);
     let text_xref_harvest_ms = stage2_start.elapsed().as_secs_f64() * 1000.0;
 
+    let stage34_text_before = text_bytes_access_count();
+    let stage34_rdata_before = rdata_bytes_access_count();
+    let section_index = SectionIndex {
+        relocs: &relocs,
+        rdata: &rdata_anchors,
+        text: &xref_index,
+    };
     let stage34_start = Instant::now();
     let mut table = LocatorTable {
         fingerprint: Some(fingerprint.clone()),
@@ -912,7 +921,7 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    if let Some(redraw) = solve_window_redraw(&pe) {
+    if let Some(redraw) = solve_window_redraw(&pe, &xref_index) {
         table
             .rvas
             .insert(RVA_WINDOW_REFRESH.to_owned(), redraw.refresh as u64);
@@ -929,13 +938,13 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    if let Some(len_off) = solve_window_content_mask(pe.text_bytes()) {
+    if let Some(len_off) = solve_window_content_mask_indexed(&xref_index) {
         table
             .struct_offsets
             .insert(OFF_WINDOW_CONTENT_MASK_LEN.to_owned(), len_off);
     }
 
-    if let Some((scroll_offset, content_size)) = solve_scroll_fields(&pe) {
+    if let Some((scroll_offset, content_size)) = solve_scroll_fields(&pe, &xref_index) {
         for (key, off) in [
             (OFF_INTERACTIVITY_SCROLL_OFFSET, scroll_offset),
             (OFF_INTERACTIVITY_CONTENT_SIZE, content_size),
@@ -991,7 +1000,7 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    if let Some(commands) = find_command_table(&pe) {
+    if let Some(commands) = find_command_table(&pe, &section_index) {
         if let Some(rva) = solve_command_list(&pe, &xref_index, commands) {
             table.rvas.insert(RVA_COMMAND_LIST.to_owned(), rva as u64);
             if let Some(lookup) = solve_command_lookup(&pe, &xref_index, commands, rva) {
@@ -1004,10 +1013,10 @@ pub fn resolve_binary_with_report(
                 }
             }
         }
-        if let Some(rva) = solve_command_selected_event(&pe, &xref_index) {
+        if let Some(rva) = solve_command_selected_event(&pe, &section_index) {
             table.rvas.insert(RVA_COMMAND_SELECTED_EVENT.to_owned(), rva as u64);
         }
-        if let Some(chat) = solve_chat_submit(&pe, &xref_index, commands) {
+        if let Some(chat) = solve_chat_submit(&pe, &section_index, commands) {
             for (key, rva) in [
                 (RVA_CHAT_SUBMIT, chat.submit),
                 (RVA_CHAT_PLAN, chat.plan),
@@ -1035,7 +1044,7 @@ pub fn resolve_binary_with_report(
             ] {
                 table.struct_offsets.insert(key.to_owned(), off);
             }
-            if let Some(reply) = solve_chat_reply(&pe, &xref_index, chat.entity) {
+            if let Some(reply) = solve_chat_reply(&pe, &section_index, chat.entity) {
                 for (key, rva) in [
                     (RVA_WINDOW_DISPATCH_ACTION, reply.dispatch_action),
                     (RVA_EDIT_LAST_ACTION, reply.edit_last_action),
@@ -1079,21 +1088,21 @@ pub fn resolve_binary_with_report(
         }
     }
 
-    insert_messages(&pe, &xref_index, &mut table);
+    insert_messages(&pe, &section_index, &mut table);
 
-    account_actions::add_account_locators(&pe, &xref_index, &mut table);
-    read_all::add_read_all_locators(&pe, &xref_index, &mut table);
-    add_menu_translate_locators(&pe, &xref_index, &mut table);
-    crate::expressions::add_expression_locators(&pe, &xref_index, &mut table);
-    crate::scale_fade::add_locators(&pe, &xref_index, &mut table);
-    voice_volume::add_volume_locators(&pe, &xref_index, &mut table);
-    crate::zoom::add_locators(&pe, &mut table);
-    crate::sidebar::add_locators(&pe, &xref_index, &mut table);
+    account_actions::add_account_locators(&pe, &section_index, &mut table);
+    read_all::add_read_all_locators(&pe, &section_index, &mut table);
+    add_menu_translate_locators(&pe, &section_index, &mut table);
+    crate::expressions::add_expression_locators(&pe, &section_index, &mut table);
+    crate::scale_fade::add_locators(&pe, &section_index, &mut table);
+    voice_volume::add_volume_locators(&pe, &section_index, &mut table);
+    crate::zoom::add_locators(&pe, &section_index, &mut table);
+    crate::sidebar::add_locators(&pe, &section_index, &mut table);
 
-    insert_node_render(&pe, &xref_index, &mut table);
+    insert_node_render(&pe, &section_index, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
 
-    if let Some(image) = solve_image_element(&pe, &xref_index) {
+    if let Some(image) = solve_image_element(&pe, &section_index) {
         for (key, rva) in [
             (RVA_GPUI_IMAGE_NEW, image.new),
             (RVA_GPUI_IMAGE_INTO_ANY, image.into_any),
@@ -1126,7 +1135,7 @@ pub fn resolve_binary_with_report(
             .rvas
             .insert(RVA_COMPOSER_GIFT_MOUNT_RENDER.to_owned(), rva as u64);
     }
-    if let Some(rva) = solve_mana_icon_into_any(&pe, mana_cx_theme) {
+    if let Some(rva) = solve_mana_icon_into_any(&pe, &xref_index, mana_cx_theme) {
         table
             .rvas
             .insert(RVA_MANA_ICON_INTO_ANY.to_owned(), rva as u64);
@@ -1170,8 +1179,16 @@ pub fn resolve_binary_with_report(
             }
         }
     }
-    add_login_locators(&pe, &xref_index, &mut table);
-    add_cached_server_locators(&pe, &xref_index, &mut table);
+    add_login_locators(&pe, &section_index, &mut table);
+    add_cached_server_locators(&pe, &section_index, &mut table);
+    LAST_STAGE34_TEXT_SCANS.store(
+        text_bytes_access_count().saturating_sub(stage34_text_before),
+        Ordering::Relaxed,
+    );
+    LAST_STAGE34_RDATA_SCANS.store(
+        rdata_bytes_access_count().saturating_sub(stage34_rdata_before),
+        Ordering::Relaxed,
+    );
     drop(xref_index);
     let graph_solve_ms = stage34_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1563,24 +1580,230 @@ fn bloom_contains(bloom: &[u64; BLOOM_WORDS], val: u32) -> bool {
     (bloom[h >> 6] & (1u64 << (h & 63))) != 0
 }
 
-fn harvest_rdata_strings(pe: &PeImage) -> Vec<(u16, Vec<u32>)> {
-    let rdata = pe.rdata_bytes();
-    let rdata_va = pe.rdata.virtual_address;
-    STR_ANCHORS
-        .par_iter()
-        .enumerate()
-        .map(|(idx, needle)| {
-            let finder = memmem::Finder::new(needle);
-            let mut rvas = Vec::new();
-            for off in finder.find_iter(rdata) {
-                rvas.push(rdata_va + off as u32);
-            }
-            (TAG_STR_BASE + idx as u16, rvas)
-        })
-        .collect()
+static RDATA_ANCHOR_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
+static TEXT_XREF_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
+static PDATA_SWEEP_PASSES: AtomicUsize = AtomicUsize::new(0);
+static LAST_STAGE34_TEXT_SCANS: AtomicUsize = AtomicUsize::new(0);
+static LAST_STAGE34_RDATA_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct SectionIndex<'a> {
+    pub(crate) relocs: &'a RdataRelocIndex,
+    pub(crate) rdata: &'a RdataAnchorIndex,
+    pub(crate) text: &'a TextXrefIndex,
 }
 
-static TEXT_XREF_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
+#[derive(Debug, Default)]
+pub(crate) struct RdataAnchorIndex {
+    anchors: FxHashMap<&'static [u8], Vec<u32>>,
+    picture_tables: Vec<u32>,
+}
+
+impl RdataAnchorIndex {
+    pub(crate) fn rvas(&self, needle: &[u8]) -> &[u32] {
+        self.anchors.get(needle).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn picture_tables(&self) -> &[u32] {
+        &self.picture_tables
+    }
+
+    pub(crate) fn functions_with(
+        &self,
+        pe: &PeImage,
+        xref_index: &TextXrefIndex,
+        needle: &[u8],
+    ) -> FxHashSet<u32> {
+        lea_sites(xref_index, self.rvas(needle).iter().copied())
+            .into_iter()
+            .filter_map(|(site, _)| Some(pe.find_function(site)?.begin_rva))
+            .collect()
+    }
+
+    pub(crate) fn functions_with_texts<const N: usize>(
+        &self,
+        pe: &PeImage,
+        xref_index: &TextXrefIndex,
+        needles: [&[u8]; N],
+    ) -> [FxHashSet<u32>; N] {
+        let mut places: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (which, needle) in needles.iter().enumerate() {
+            for &rva in self.rvas(needle) {
+                places.entry(rva).or_default().push(which);
+            }
+        }
+        let mut functions = [(); N].map(|_| FxHashSet::default());
+        for (site, target) in lea_sites(xref_index, places.keys().copied()) {
+            if let Some(f) = pe.find_function(site) {
+                if let Some(indices) = places.get(&target) {
+                    for &which in indices {
+                        functions[which].insert(f.begin_rva);
+                    }
+                }
+            }
+        }
+        functions
+    }
+}
+
+fn all_static_rdata_anchors() -> Vec<&'static [u8]> {
+    let mut anchors: Vec<&'static [u8]> = Vec::new();
+    let mut seen: FxHashSet<&'static [u8]> = FxHashSet::default();
+    let mut push = |needle: &'static [u8]| {
+        if !needle.is_empty() && seen.insert(needle) {
+            anchors.push(needle);
+        }
+    };
+    for &s in STR_ANCHORS {
+        push(s);
+    }
+    for &s in crate::account_actions::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::share_activity::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::cached_servers::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::chat_commands::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::chat_reply::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::expressions::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::gateway_login::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::image_element::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::loaded_messages::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::menu_translate::RDATA_ANCHORS {
+        push(s);
+    }
+    for s in crate::node_render::rdata_anchors() {
+        push(s);
+    }
+    for &s in crate::read_all::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::scale_fade::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::sidebar::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::voice_volume::RDATA_ANCHORS {
+        push(s);
+    }
+    anchors
+}
+
+fn harvest_rdata_anchors(pe: &PeImage) -> RdataAnchorIndex {
+    RDATA_ANCHOR_SCAN_PASSES.fetch_add(1, Ordering::Relaxed);
+    let anchors = all_static_rdata_anchors();
+    let rdata = pe.rdata_bytes();
+    let rdata_va = pe.rdata.virtual_address;
+    if rdata.is_empty() {
+        return RdataAnchorIndex::default();
+    }
+
+    const RDATA_CHUNK_SIZE: usize = 256 * 1024;
+    let finders: Vec<memmem::Finder<'static>> =
+        anchors.iter().map(|&n| memmem::Finder::new(n)).collect();
+    let num_chunks = rdata.len().div_ceil(RDATA_CHUNK_SIZE);
+
+    let partials: Vec<(Vec<(usize, u32)>, Vec<u32>)> = (0..num_chunks)
+        .into_par_iter()
+        .map(|cidx| {
+            let start = cidx * RDATA_CHUNK_SIZE;
+            let valid_end = (start + RDATA_CHUNK_SIZE).min(rdata.len());
+            let valid_limit = valid_end - start;
+            let mut local_hits = Vec::new();
+            for (idx, (&needle, finder)) in anchors.iter().zip(&finders).enumerate() {
+                let end = (valid_end + needle.len().saturating_sub(1)).min(rdata.len());
+                for rel in finder.find_iter(&rdata[start..end]) {
+                    if rel < valid_limit {
+                        local_hits.push((idx, rdata_va + (start + rel) as u32));
+                    }
+                }
+            }
+            let mut local_tables = Vec::new();
+            crate::avatars::picture_tables_in_rdata_range(
+                pe,
+                rdata,
+                start,
+                valid_end,
+                &mut local_tables,
+            );
+            (local_hits, local_tables)
+        })
+        .collect();
+
+    let mut per_anchor: Vec<Vec<u32>> = vec![Vec::new(); anchors.len()];
+    let mut picture_tables = Vec::new();
+    for (hits, tables) in partials {
+        for (idx, rva) in hits {
+            per_anchor[idx].push(rva);
+        }
+        picture_tables.extend_from_slice(&tables);
+    }
+    picture_tables.sort_unstable();
+    picture_tables.dedup();
+
+    let mut map: FxHashMap<&'static [u8], Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(anchors.len(), Default::default());
+    for (needle, mut rvas) in anchors.into_iter().zip(per_anchor) {
+        if !rvas.is_empty() {
+            rvas.sort_unstable();
+            rvas.dedup();
+            map.insert(needle, rvas);
+        }
+    }
+
+    RdataAnchorIndex {
+        anchors: map,
+        picture_tables,
+    }
+}
+
+#[derive(Debug, Default)]
+struct TextPatternIndex {
+    mana_icon_into_any_sites: Vec<u32>,
+    app_finish_update_sites: Vec<u32>,
+    app_borrow_drop_sites: Vec<u32>,
+    account_id_sites: Vec<u32>,
+    zoom_sites: Vec<u32>,
+    chosen_copy_link_sites: Vec<u32>,
+    box_emoji_sites: Vec<u32>,
+    send_in_threads_sites: Vec<u32>,
+    remove_message_sites: Vec<u32>,
+    /// Sorted by `(enum_number, site_rva)`.
+    voice_enum_sites: Vec<(u16, u32)>,
+    movsd_curve_sites: Vec<u32>,
+    movsd_inv_curve_sites: Vec<u32>,
+    /// `(target_rva_in_rdata, site_rva)`
+    pcmpeqb_rdata_sites: Vec<(u32, u32)>,
+    /// `(target_rva_in_rdata, site_rva)`
+    movups_rdata_sites: Vec<(u32, u32)>,
+    window_content_mask_offs: Vec<usize>,
+    scroll_clamp_hits: Vec<(usize, usize)>,
+    /// Sorted by `(disp32, site_rva)` for `cmp byte [reg+disp32], 1`.
+    cmp_byte_disp32_1: Vec<(u32, u32)>,
+    /// Sorted by `(disp32, site_rva)` for `cmp byte [reg+disp32], 66`.
+    cmp_byte_disp32_66: Vec<(u32, u32)>,
+    /// Sorted by `(disp32, site_rva)` for `mov byte [reg+..], 1; lea r64, [reg+disp32]`.
+    apply_lea_sites: Vec<(u32, u32)>,
+    /// Sorted by `(loaded_disp32, site_rva)` for `cmp qword [reg+..], -1; jne; movzx/cmp [reg+loaded]`.
+    session_check_sites: Vec<(u32, u32)>,
+    chat_scroll_sites: Vec<u32>,
+    layer_open_sites: Vec<u32>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct TextXrefIndex {
@@ -1588,6 +1811,7 @@ pub(crate) struct TextXrefIndex {
     leas: Vec<(u32, u32)>,
     /// Sorted by `(target_rva, site_rva)` and deduplicated.
     calls: Vec<(u32, u32)>,
+    patterns: TextPatternIndex,
 }
 
 impl TextXrefIndex {
@@ -1600,6 +1824,135 @@ impl TextXrefIndex {
         let rest = &entries[start..];
         let len = rest.partition_point(|&(t, _)| t == target_rva);
         &rest[..len]
+    }
+
+    #[inline]
+    fn range_for_u16(entries: &[(u16, u32)], key: u16) -> &[(u16, u32)] {
+        let start = entries.partition_point(|&(k, _)| k < key);
+        if start == entries.len() || entries[start].0 != key {
+            return &[];
+        }
+        let rest = &entries[start..];
+        let len = rest.partition_point(|&(k, _)| k == key);
+        &rest[..len]
+    }
+
+    pub(crate) fn mana_icon_into_any_sites(&self) -> &[u32] {
+        &self.patterns.mana_icon_into_any_sites
+    }
+
+    pub(crate) fn app_finish_update_sites(&self) -> &[u32] {
+        &self.patterns.app_finish_update_sites
+    }
+
+    pub(crate) fn app_borrow_drop_sites(&self) -> &[u32] {
+        &self.patterns.app_borrow_drop_sites
+    }
+
+    pub(crate) fn account_id_sites(&self) -> &[u32] {
+        &self.patterns.account_id_sites
+    }
+
+    pub(crate) fn zoom_sites(&self) -> &[u32] {
+        &self.patterns.zoom_sites
+    }
+
+    pub(crate) fn chosen_copy_link_sites(&self) -> &[u32] {
+        &self.patterns.chosen_copy_link_sites
+    }
+
+    pub(crate) fn box_emoji_sites(&self) -> &[u32] {
+        &self.patterns.box_emoji_sites
+    }
+
+    pub(crate) fn send_in_threads_sites(&self) -> &[u32] {
+        &self.patterns.send_in_threads_sites
+    }
+
+    pub(crate) fn remove_message_sites(&self) -> &[u32] {
+        &self.patterns.remove_message_sites
+    }
+
+    pub(crate) fn voice_enum_sites(&self, number: u64) -> Vec<u32> {
+        let Ok(key) = u16::try_from(number) else {
+            return Vec::new();
+        };
+        Self::range_for_u16(&self.patterns.voice_enum_sites, key)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn movsd_curve_sites(&self) -> &[u32] {
+        &self.patterns.movsd_curve_sites
+    }
+
+    pub(crate) fn movsd_inv_curve_sites(&self) -> &[u32] {
+        &self.patterns.movsd_inv_curve_sites
+    }
+
+    pub(crate) fn pcmpeqb_sites_matching(&self, pe: &PeImage, wanted: &[u8]) -> Vec<u32> {
+        self.patterns
+            .pcmpeqb_rdata_sites
+            .iter()
+            .filter_map(|&(target, site)| {
+                (pe.slice_rva(target, wanted.len()) == Some(wanted)).then_some(site)
+            })
+            .collect()
+    }
+
+    pub(crate) fn movups_sites_matching(&self, pe: &PeImage, wanted: &[u8]) -> Vec<u32> {
+        self.patterns
+            .movups_rdata_sites
+            .iter()
+            .filter_map(|&(target, site)| {
+                (pe.slice_rva(target, wanted.len()) == Some(wanted)).then_some(site)
+            })
+            .collect()
+    }
+
+    pub(crate) fn window_content_mask_offs(&self) -> &[usize] {
+        &self.patterns.window_content_mask_offs
+    }
+
+    pub(crate) fn scroll_clamp_hits(&self) -> &[(usize, usize)] {
+        &self.patterns.scroll_clamp_hits
+    }
+
+    pub(crate) fn cmp_byte_disp32_1_sites(&self, disp: u32) -> Vec<u32> {
+        Self::range_for(&self.patterns.cmp_byte_disp32_1, disp)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn cmp_byte_disp32_66_sites(&self, disp: u32) -> Vec<u32> {
+        Self::range_for(&self.patterns.cmp_byte_disp32_66, disp)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn apply_lea_sites(&self, disp: u32) -> Vec<u32> {
+        Self::range_for(&self.patterns.apply_lea_sites, disp)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn session_check_sites(&self, loaded_disp: u32) -> Vec<u32> {
+        Self::range_for(&self.patterns.session_check_sites, loaded_disp)
+            .iter()
+            .map(|&(_, site)| site)
+            .collect()
+    }
+
+    pub(crate) fn chat_scroll_sites(&self) -> &[u32] {
+        &self.patterns.chat_scroll_sites
+    }
+
+    pub(crate) fn layer_open_sites(&self) -> &[u32] {
+        &self.patterns.layer_open_sites
     }
 
     pub(crate) fn lea_sites_for_target(&self, target_rva: u32) -> Vec<u32> {
@@ -1668,12 +2021,143 @@ fn in_valid_section(rva: u32, min_va: u32, max_va: u32, ranges: &[(u32, u32)]) -
     ranges.iter().any(|&(start, end)| rva >= start && rva < end)
 }
 
+fn match_session_check_at(text: &[u8], text_va: u32, abs_pos: usize) -> Option<u32> {
+    if abs_pos == 0 || !matches!(text[abs_pos - 1], 0x48..=0x4F) {
+        return None;
+    }
+    let modrm = *text.get(abs_pos + 1)?;
+    if (modrm >> 3) & 7 != 7 {
+        return None;
+    }
+    let m = modrm >> 6;
+    if m == 3 {
+        return None;
+    }
+    let rm = modrm & 7;
+    let mut off = abs_pos + 2;
+    if rm == 4 {
+        off += 1; // SIB byte
+    }
+    match m {
+        0 if rm == 5 => off += 4,
+        0 => {}
+        1 => off += 1,
+        2 => off += 4,
+        _ => return None,
+    }
+    if *text.get(off)? != 0xFF {
+        return None;
+    }
+    let jump_pos = off + 1;
+    let after_jump = match text.get(jump_pos..jump_pos + 2) {
+        Some([0x75, _]) => jump_pos + 2,
+        Some([0x0F, 0x85]) => jump_pos + 6,
+        _ => return None,
+    };
+    let tail = text.get(after_jump..(after_jump + 15).min(text.len()))?;
+    let mut dec = Decoder::with_ip(64, tail, u64::from(text_va + after_jump as u32), DecoderOptions::NONE);
+    let instr = dec.decode();
+    if matches!(instr.mnemonic(), Mnemonic::Movzx | Mnemonic::Cmp)
+        && (0..instr.op_count()).any(|i| instr.op_kind(i) == OpKind::Memory)
+    {
+        u32::try_from(instr.memory_displacement64()).ok()
+    } else {
+        None
+    }
+}
+
+fn match_layer_open_call_at(text: &[u8], text_va: u32, abs_pos: usize) -> bool {
+    let mut after = abs_pos + 5;
+    while text.get(after) == Some(&0x90) {
+        after += 1;
+    }
+    if text.get(after..after + 2) != Some(&[0x84, 0xC0]) {
+        return false;
+    }
+    let jne_pos = after + 2;
+    let leave_rva = match text.get(jne_pos..jne_pos + 6) {
+        Some([0x75, rel, ..]) => {
+            (text_va + jne_pos as u32 + 2).wrapping_add_signed(i32::from(*rel as i8))
+        }
+        Some([0x0F, 0x85, a, b, c, d]) => {
+            (text_va + jne_pos as u32 + 6).wrapping_add_signed(i32::from_le_bytes([*a, *b, *c, *d]))
+        }
+        _ => match text.get(jne_pos..jne_pos + 2) {
+            Some([0x75, rel]) => {
+                (text_va + jne_pos as u32 + 2).wrapping_add_signed(i32::from(*rel as i8))
+            }
+            _ => return false,
+        },
+    };
+    let look_start = abs_pos.saturating_sub(64);
+    for p in look_start..abs_pos {
+        if text[p] == 0x75 && p >= 2 && text[p - 2] == 0x84 && (text[p - 1] & 0xC0) == 0xC0 {
+            if let Some(&rel) = text.get(p + 1) {
+                let target = (text_va + p as u32 + 2).wrapping_add_signed(i32::from(rel as i8));
+                if target == leave_rva {
+                    return true;
+                }
+            }
+        } else if text[p] == 0x0F
+            && text.get(p + 1) == Some(&0x85)
+            && p >= 2
+            && text[p - 2] == 0x84
+            && (text[p - 1] & 0xC0) == 0xC0
+        {
+            if let Some(disp) = text.get(p + 2..p + 6) {
+                let target = (text_va + p as u32 + 6)
+                    .wrapping_add_signed(i32::from_le_bytes(disp.try_into().unwrap()));
+                if target == leave_rva {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn harvest_text_xrefs(
     pe: &PeImage,
     target_rdata: &FxHashMap<u32, Vec<u16>>,
     bloom: &[u64; BLOOM_WORDS],
 ) -> (FxHashMap<u16, Vec<RdataXref>>, TextXrefIndex) {
     TEXT_XREF_SCAN_PASSES.fetch_add(1, Ordering::Relaxed);
+
+    const MANA_ICON_PAT: &[u8] = &[0x49, 0xBB, 0x28, 0x00, 0x00, 0x00, 0x10, 0x14, 0x04, 0x00];
+    const APP_FINISH_PAT: &[u8] = &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x81,
+    ];
+    const APP_BORROW_PAT: &[u8] = &[
+        0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x30, 0x48, 0xC7, 0x45, 0xF8, 0xFE,
+        0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x4D, 0xF0, 0xE8,
+    ];
+    const ACCOUNT_ID_PAT: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x71];
+    const ZOOM_PAT: &[u8] = &[0x0F, 0xB6, 0xC1, 0xF3, 0x0F, 0x2A, 0xC0, 0x8B, 0x05];
+    const CHOSEN_COPY_PAT: &[u8] = b"copy-ima";
+    const BOX_EMOJI_PAT: &[u8] = &[
+        0x4C, 0x89, 0x00, 0x48, 0x89, 0x48, 0x08, 0x48, 0x89, 0x50, 0x10, 0xC6, 0x80,
+    ];
+    const SEND_IN_THREADS_PAT: [u8; 8] = 0x40_0000_0800u64.to_le_bytes();
+    const ENUM_NICHE_SUFFIX: &[u8] = &[0, 0, 0, 0, 0, 0x80];
+    const PCMPEQB_PAT: &[u8] = &[0x66, 0x0F, 0x74, 0x05];
+    const MOVUPS_PAT: &[u8] = &[0x0F, 0x10, 0x05];
+    const MOVSD_XMM1_PAT: &[u8] = &[0xF2, 0x0F, 0x10, 0x0D];
+
+    let f_mana_icon = memmem::Finder::new(MANA_ICON_PAT);
+    let f_app_finish = memmem::Finder::new(APP_FINISH_PAT);
+    let f_app_borrow = memmem::Finder::new(APP_BORROW_PAT);
+    let f_account_id = memmem::Finder::new(ACCOUNT_ID_PAT);
+    let f_zoom = memmem::Finder::new(ZOOM_PAT);
+    let f_chosen_copy = memmem::Finder::new(CHOSEN_COPY_PAT);
+    let f_box_emoji = memmem::Finder::new(BOX_EMOJI_PAT);
+    let f_send_threads = memmem::Finder::new(&SEND_IN_THREADS_PAT);
+    let f_enum_suffix = memmem::Finder::new(ENUM_NICHE_SUFFIX);
+    let f_pcmpeqb = memmem::Finder::new(PCMPEQB_PAT);
+    let f_movups = memmem::Finder::new(MOVUPS_PAT);
+    let f_movsd_xmm1 = memmem::Finder::new(MOVSD_XMM1_PAT);
+
+    let curve_bytes = crate::voice_volume::CURVE.to_le_bytes();
+    let inv_curve_bytes = (1.0 / crate::voice_volume::CURVE).to_le_bytes();
 
     let text = pe.text_bytes();
     let text_va = pe.text.virtual_address;
@@ -1694,36 +2178,55 @@ fn harvest_text_xrefs(
     let chunk_size = 4 * 1024 * 1024;
     let num_chunks = text.len().div_ceil(chunk_size);
 
-    let partials: Vec<(Vec<RdataXref>, Vec<(u32, u32)>, Vec<(u32, u32)>)> = (0..num_chunks)
+    let partials: Vec<(Vec<RdataXref>, Vec<(u32, u32)>, Vec<(u32, u32)>, TextPatternIndex)> = (0..num_chunks)
         .into_par_iter()
         .map(|cidx| {
             let start = cidx * chunk_size;
-            let end = (start + chunk_size + 16).min(text.len());
+            let valid_end = (start + chunk_size).min(text.len());
+            let valid_limit = valid_end - start;
+            let end = (valid_end + 16).min(text.len());
             let slice = &text[start..end];
-            let valid_limit = (start + chunk_size).min(text.len()) - start;
             let mut local_xrefs = Vec::new();
             let mut local_leas = Vec::with_capacity(valid_limit / 256);
             let mut local_calls = Vec::with_capacity(valid_limit / 128);
+            let mut pat = TextPatternIndex::default();
 
             for pos in memchr::memchr2_iter(0x8D, 0xE8, slice) {
+                if pos >= valid_limit {
+                    break;
+                }
+                let abs_pos = start + pos;
                 if slice[pos] == 0x8D {
-                    if pos == 0 || pos >= valid_limit || pos + 6 > slice.len() {
+                    if abs_pos == 0 || abs_pos + 6 > text.len() {
                         continue;
                     }
-                    let rex = slice[pos - 1];
+                    let rex = text[abs_pos - 1];
+                    if (0x48..=0x4F).contains(&rex)
+                        && abs_pos >= 2
+                        && text[abs_pos - 2] == 0x01
+                    {
+                        let disp = u32::from_le_bytes([
+                            text[abs_pos + 2],
+                            text[abs_pos + 3],
+                            text[abs_pos + 4],
+                            text[abs_pos + 5],
+                        ]);
+                        pat.apply_lea_sites
+                            .push((disp, text_va + (abs_pos + 2) as u32));
+                    }
                     if rex != 0x48 && rex != 0x4C {
                         continue;
                     }
-                    if (slice[pos + 1] & 0xC7) != 0x05 {
+                    if (text[abs_pos + 1] & 0xC7) != 0x05 {
                         continue;
                     }
                     let disp = i32::from_le_bytes([
-                        slice[pos + 2],
-                        slice[pos + 3],
-                        slice[pos + 4],
-                        slice[pos + 5],
+                        text[abs_pos + 2],
+                        text[abs_pos + 3],
+                        text[abs_pos + 4],
+                        text[abs_pos + 5],
                     ]);
-                    let site_rva = text_va + (start + pos - 1) as u32;
+                    let site_rva = text_va + (abs_pos - 1) as u32;
                     let target_rva = (site_rva + 7).wrapping_add(disp as u32);
                     if in_valid_section(target_rva, min_sec_va, max_sec_va, &section_ranges) {
                         local_leas.push((target_rva, site_rva));
@@ -1735,7 +2238,7 @@ fn harvest_text_xrefs(
                         continue;
                     }
                     if let Some(tags) = target_rdata.get(&target_rva) {
-                        let fat_len = extract_adjacent_fat_len(slice, pos + 6);
+                        let fat_len = extract_adjacent_fat_len(text, abs_pos + 6);
                         for &tag in tags {
                             local_xrefs.push(RdataXref {
                                 site_rva,
@@ -1745,38 +2248,281 @@ fn harvest_text_xrefs(
                         }
                     }
                 } else {
-                    if pos >= valid_limit || pos + 5 > slice.len() {
+                    if abs_pos + 5 > text.len() {
                         continue;
                     }
                     let disp = i32::from_le_bytes([
-                        slice[pos + 1],
-                        slice[pos + 2],
-                        slice[pos + 3],
-                        slice[pos + 4],
+                        text[abs_pos + 1],
+                        text[abs_pos + 2],
+                        text[abs_pos + 3],
+                        text[abs_pos + 4],
                     ]);
-                    let site_rva = text_va + (start + pos) as u32;
+                    let site_rva = text_va + abs_pos as u32;
                     let target_rva = (site_rva + 5).wrapping_add(disp as u32);
                     if in_valid_section(target_rva, min_sec_va, max_sec_va, &section_ranges) {
                         local_calls.push((target_rva, site_rva));
                     }
+                    if match_layer_open_call_at(text, text_va, abs_pos) {
+                        pat.layer_open_sites.push(site_rva);
+                    }
                 }
             }
-            (local_xrefs, local_leas, local_calls)
+
+            // Single-byte opcode scan for 0xC1 (content mask), 0x83 (scroll clamp, chat scroll, session), 0x80 (cmp byte disp32).
+            for pos in memchr::memchr3_iter(0xC1, 0x83, 0x80, &text[start..valid_end]) {
+                let abs_pos = start + pos;
+                match text[abs_pos] {
+                    0xC1 => {
+                        if let Some(len_off) = match_window_content_mask_at(text, abs_pos) {
+                            pat.window_content_mask_offs.push(len_off);
+                        }
+                    }
+                    0x83 => {
+                        if let Some(hit) = match_scroll_clamp_at(text, abs_pos) {
+                            pat.scroll_clamp_hits.push(hit);
+                        }
+                        if let Some(&modrm) = text.get(abs_pos + 1) {
+                            if (0x38..=0x3F).contains(&modrm) {
+                                let is_cmp_zero_1 = if modrm == 0x3C {
+                                    text.get(abs_pos + 2..abs_pos + 4) == Some(&[0x24, 0x01])
+                                } else {
+                                    text.get(abs_pos + 2) == Some(&0x01)
+                                };
+                                if is_cmp_zero_1
+                                    && text[abs_pos.saturating_sub(12)..abs_pos].contains(&0x01)
+                                {
+                                    pat.chat_scroll_sites.push(text_va + abs_pos as u32);
+                                }
+                            }
+                        }
+                        if let Some(loaded_disp) = match_session_check_at(text, text_va, abs_pos) {
+                            pat.session_check_sites
+                                .push((loaded_disp, text_va + abs_pos as u32));
+                        }
+                    }
+                    0x80 => {
+                        if abs_pos + 7 <= text.len() && (0xB8..=0xBF).contains(&text[abs_pos + 1]) {
+                            let imm = text[abs_pos + 6];
+                            if imm == 1 || imm == 66 {
+                                let disp = u32::from_le_bytes([
+                                    text[abs_pos + 2],
+                                    text[abs_pos + 3],
+                                    text[abs_pos + 4],
+                                    text[abs_pos + 5],
+                                ]);
+                                let site = text_va + (abs_pos + 2) as u32;
+                                if imm == 1 {
+                                    pat.cmp_byte_disp32_1.push((disp, site));
+                                } else {
+                                    pat.cmp_byte_disp32_66.push((disp, site));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Boundary-safe fixed multi-byte pattern scans over the current 4 MiB chunk.
+            let scan_pat = |finder: &memmem::Finder<'_>, pat_len: usize, out: &mut Vec<u32>| {
+                let pend = (valid_end + pat_len.saturating_sub(1)).min(text.len());
+                for rel in finder.find_iter(&text[start..pend]) {
+                    if rel < valid_limit {
+                        out.push(text_va + (start + rel) as u32);
+                    }
+                }
+            };
+
+            scan_pat(&f_mana_icon, MANA_ICON_PAT.len(), &mut pat.mana_icon_into_any_sites);
+            scan_pat(&f_app_finish, APP_FINISH_PAT.len(), &mut pat.app_finish_update_sites);
+            scan_pat(&f_app_borrow, APP_BORROW_PAT.len(), &mut pat.app_borrow_drop_sites);
+            scan_pat(&f_account_id, ACCOUNT_ID_PAT.len(), &mut pat.account_id_sites);
+            scan_pat(&f_zoom, ZOOM_PAT.len(), &mut pat.zoom_sites);
+            scan_pat(&f_chosen_copy, CHOSEN_COPY_PAT.len(), &mut pat.chosen_copy_link_sites);
+            scan_pat(&f_box_emoji, BOX_EMOJI_PAT.len(), &mut pat.box_emoji_sites);
+            scan_pat(&f_send_threads, SEND_IN_THREADS_PAT.len(), &mut pat.send_in_threads_sites);
+
+            {
+                let pend = (valid_end + ENUM_NICHE_SUFFIX.len() - 1).min(text.len());
+                for rel in f_enum_suffix.find_iter(&text[start..pend]) {
+                    if rel >= valid_limit {
+                        break;
+                    }
+                    let abs_pos = start + rel;
+                    if abs_pos >= 4
+                        && text[abs_pos - 1] == 0
+                        && (text[abs_pos - 4] & 0xFE) == 0x48
+                        && (text[abs_pos - 3] & 0xF8) == 0xB8
+                    {
+                        pat.remove_message_sites
+                            .push(text_va + (abs_pos - 1) as u32);
+                    }
+                    if abs_pos >= 2 {
+                        let num = u16::from_le_bytes([text[abs_pos - 2], text[abs_pos - 1]]);
+                        if u64::from(num) < crate::voice_volume::MAX_REQUESTS {
+                            pat.voice_enum_sites
+                                .push((num, text_va + (abs_pos - 2) as u32));
+                        }
+                    }
+                }
+            }
+
+            {
+                let pend = (valid_end + PCMPEQB_PAT.len() - 1).min(text.len());
+                for rel in f_pcmpeqb.find_iter(&text[start..pend]) {
+                    if rel >= valid_limit {
+                        break;
+                    }
+                    let abs_pos = start + rel;
+                    if abs_pos + 8 <= text.len() {
+                        let site = text_va + abs_pos as u32;
+                        let disp = u32::from_le_bytes([
+                            text[abs_pos + 4],
+                            text[abs_pos + 5],
+                            text[abs_pos + 6],
+                            text[abs_pos + 7],
+                        ]);
+                        let target = (site + 8).wrapping_add(disp);
+                        if pe.rdata.contains_rva(target) {
+                            pat.pcmpeqb_rdata_sites.push((target, site));
+                        }
+                    }
+                }
+            }
+
+            {
+                let pend = (valid_end + MOVUPS_PAT.len() - 1).min(text.len());
+                for rel in f_movups.find_iter(&text[start..pend]) {
+                    if rel >= valid_limit {
+                        break;
+                    }
+                    let abs_pos = start + rel;
+                    if abs_pos + 7 <= text.len() {
+                        let site = text_va + abs_pos as u32;
+                        let disp = u32::from_le_bytes([
+                            text[abs_pos + 3],
+                            text[abs_pos + 4],
+                            text[abs_pos + 5],
+                            text[abs_pos + 6],
+                        ]);
+                        let target = (site + 7).wrapping_add(disp);
+                        if pe.rdata.contains_rva(target) {
+                            pat.movups_rdata_sites.push((target, site));
+                        }
+                    }
+                }
+            }
+
+            {
+                let pend = (valid_end + MOVSD_XMM1_PAT.len() - 1).min(text.len());
+                for rel in f_movsd_xmm1.find_iter(&text[start..pend]) {
+                    if rel >= valid_limit {
+                        break;
+                    }
+                    let abs_pos = start + rel;
+                    if abs_pos + 8 <= text.len() {
+                        let site = text_va + abs_pos as u32;
+                        let disp = u32::from_le_bytes([
+                            text[abs_pos + 4],
+                            text[abs_pos + 5],
+                            text[abs_pos + 6],
+                            text[abs_pos + 7],
+                        ]);
+                        let target = (site + 8).wrapping_add(disp);
+                        if pe.rdata.contains_rva(target) {
+                            if let Some(val) = pe.slice_rva(target, 8) {
+                                if val == curve_bytes {
+                                    pat.movsd_curve_sites.push(site);
+                                } else if val == inv_curve_bytes {
+                                    pat.movsd_inv_curve_sites.push(site);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            (local_xrefs, local_leas, local_calls, pat)
         })
         .collect();
 
-    let total_leas: usize = partials.iter().map(|(_, leas, _)| leas.len()).sum();
-    let total_calls: usize = partials.iter().map(|(_, _, calls)| calls.len()).sum();
+    let total_leas: usize = partials.iter().map(|(_, leas, _, _)| leas.len()).sum();
+    let total_calls: usize = partials.iter().map(|(_, _, calls, _)| calls.len()).sum();
     let mut by_tag: FxHashMap<u16, Vec<RdataXref>> = FxHashMap::default();
     let mut leas = Vec::with_capacity(total_leas);
     let mut calls = Vec::with_capacity(total_calls);
+    let mut patterns = TextPatternIndex::default();
 
-    for (chunk_xrefs, chunk_leas, chunk_calls) in partials {
+    for (chunk_xrefs, chunk_leas, chunk_calls, chunk_pat) in partials {
         for xref in chunk_xrefs {
             by_tag.entry(xref.tag).or_default().push(xref);
         }
         leas.extend_from_slice(&chunk_leas);
         calls.extend_from_slice(&chunk_calls);
+        patterns
+            .mana_icon_into_any_sites
+            .extend_from_slice(&chunk_pat.mana_icon_into_any_sites);
+        patterns
+            .app_finish_update_sites
+            .extend_from_slice(&chunk_pat.app_finish_update_sites);
+        patterns
+            .app_borrow_drop_sites
+            .extend_from_slice(&chunk_pat.app_borrow_drop_sites);
+        patterns
+            .account_id_sites
+            .extend_from_slice(&chunk_pat.account_id_sites);
+        patterns.zoom_sites.extend_from_slice(&chunk_pat.zoom_sites);
+        patterns
+            .chosen_copy_link_sites
+            .extend_from_slice(&chunk_pat.chosen_copy_link_sites);
+        patterns
+            .box_emoji_sites
+            .extend_from_slice(&chunk_pat.box_emoji_sites);
+        patterns
+            .send_in_threads_sites
+            .extend_from_slice(&chunk_pat.send_in_threads_sites);
+        patterns
+            .remove_message_sites
+            .extend_from_slice(&chunk_pat.remove_message_sites);
+        patterns
+            .voice_enum_sites
+            .extend_from_slice(&chunk_pat.voice_enum_sites);
+        patterns
+            .movsd_curve_sites
+            .extend_from_slice(&chunk_pat.movsd_curve_sites);
+        patterns
+            .movsd_inv_curve_sites
+            .extend_from_slice(&chunk_pat.movsd_inv_curve_sites);
+        patterns
+            .pcmpeqb_rdata_sites
+            .extend_from_slice(&chunk_pat.pcmpeqb_rdata_sites);
+        patterns
+            .movups_rdata_sites
+            .extend_from_slice(&chunk_pat.movups_rdata_sites);
+        patterns
+            .window_content_mask_offs
+            .extend_from_slice(&chunk_pat.window_content_mask_offs);
+        patterns
+            .scroll_clamp_hits
+            .extend_from_slice(&chunk_pat.scroll_clamp_hits);
+        patterns
+            .cmp_byte_disp32_1
+            .extend_from_slice(&chunk_pat.cmp_byte_disp32_1);
+        patterns
+            .cmp_byte_disp32_66
+            .extend_from_slice(&chunk_pat.cmp_byte_disp32_66);
+        patterns
+            .apply_lea_sites
+            .extend_from_slice(&chunk_pat.apply_lea_sites);
+        patterns
+            .session_check_sites
+            .extend_from_slice(&chunk_pat.session_check_sites);
+        patterns
+            .chat_scroll_sites
+            .extend_from_slice(&chunk_pat.chat_scroll_sites);
+        patterns
+            .layer_open_sites
+            .extend_from_slice(&chunk_pat.layer_open_sites);
     }
 
     rayon::join(
@@ -1789,8 +2535,25 @@ fn harvest_text_xrefs(
             calls.dedup();
         },
     );
+    patterns.voice_enum_sites.sort_unstable();
+    patterns.voice_enum_sites.dedup();
+    patterns.cmp_byte_disp32_1.sort_unstable();
+    patterns.cmp_byte_disp32_1.dedup();
+    patterns.cmp_byte_disp32_66.sort_unstable();
+    patterns.cmp_byte_disp32_66.dedup();
+    patterns.apply_lea_sites.sort_unstable();
+    patterns.apply_lea_sites.dedup();
+    patterns.session_check_sites.sort_unstable();
+    patterns.session_check_sites.dedup();
 
-    (by_tag, TextXrefIndex { leas, calls })
+    (
+        by_tag,
+        TextXrefIndex {
+            leas,
+            calls,
+            patterns,
+        },
+    )
 }
 
 fn extract_adjacent_fat_len(slice: &[u8], after_lea: usize) -> Option<u32> {
@@ -1816,51 +2579,21 @@ fn extract_adjacent_fat_len(slice: &[u8], after_lea: usize) -> Option<u32> {
     None
 }
 
-fn sample_heavy_hitters(pe: &PeImage) -> Vec<(u32, u32)> {
-    let text = pe.text_bytes();
-    let text_va = pe.text.virtual_address;
-    let text_end = text_va.saturating_add(pe.text.virtual_size);
-    let sample_windows = 16usize;
-    let win_len = (1024 * 1024usize).min(text.len());
-    let stride = if text.len() > win_len {
-        (text.len() - win_len) / sample_windows.max(1)
-    } else {
-        0
-    };
-
-    let partials: Vec<FxHashMap<u32, u32>> = (0..sample_windows)
-        .into_par_iter()
-        .map(|w| {
-            let start = (w * stride).min(text.len().saturating_sub(win_len));
-            let end = (start + win_len).min(text.len());
-            let slice = &text[start..end];
-            let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
-            for pos in memchr::memchr_iter(0xE8, slice) {
-                if pos + 5 > slice.len() {
-                    continue;
-                }
-                let disp = i32::from_le_bytes([
-                    slice[pos + 1],
-                    slice[pos + 2],
-                    slice[pos + 3],
-                    slice[pos + 4],
-                ]);
-                let target = (text_va + (start + pos + 5) as u32).wrapping_add(disp as u32);
-                if target >= text_va && target < text_end && (target & 0xF) == 0 {
-                    *counts.entry(target).or_insert(0) += 1;
-                }
-            }
-            counts
-        })
-        .collect();
-
-    let mut merged: FxHashMap<u32, u32> = FxHashMap::default();
-    for part in partials {
-        for (k, v) in part {
-            *merged.entry(k).or_insert(0) += v;
+fn heavy_hitters_from_index(xref_index: &TextXrefIndex) -> Vec<(u32, u32)> {
+    let mut ranked: Vec<(u32, u32)> = Vec::new();
+    let calls = &xref_index.calls;
+    let mut i = 0;
+    while i < calls.len() {
+        let target = calls[i].0;
+        let start = i;
+        while i < calls.len() && calls[i].0 == target {
+            i += 1;
+        }
+        let count = (i - start) as u32;
+        if (target & 0xF) == 0 && count >= 20 {
+            ranked.push((target, count));
         }
     }
-    let mut ranked: Vec<(u32, u32)> = merged.into_iter().filter(|&(_, c)| c >= 20).collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     ranked.truncate(96);
     ranked
@@ -4006,32 +4739,12 @@ fn solve_composer_gift_mount_render(
         .or_else(|| by_wrap.into_iter().next())
 }
 
-fn solve_mana_icon_into_any(pe: &PeImage, mana_cx_theme: Option<u32>) -> Option<u32> {
-    const PATTERN: &[u8] = &[0x49, 0xBB, 0x28, 0x00, 0x00, 0x00, 0x10, 0x14, 0x04, 0x00];
-    let text = pe.text_bytes();
-    let text_va = pe.text.virtual_address;
-    let chunk_size = 4 * 1024 * 1024;
-    let num_chunks = text.len().div_ceil(chunk_size);
-    let finder = memmem::Finder::new(PATTERN);
-
-    let hits: Vec<u32> = (0..num_chunks)
-        .into_par_iter()
-        .flat_map_iter(|cidx| {
-            let start = cidx * chunk_size;
-            let end = (start + chunk_size + PATTERN.len()).min(text.len());
-            let valid_limit = (start + chunk_size).min(text.len()) - start;
-            let slice = &text[start..end];
-            let mut local = Vec::new();
-            for off in finder.find_iter(slice) {
-                if off < valid_limit {
-                    local.push(text_va + (start + off) as u32);
-                }
-            }
-            local
-        })
-        .collect();
-
-    for site_rva in hits {
+fn solve_mana_icon_into_any(
+    pe: &PeImage,
+    xref_index: &TextXrefIndex,
+    mana_cx_theme: Option<u32>,
+) -> Option<u32> {
+    for &site_rva in xref_index.mana_icon_into_any_sites() {
         let Some(f) = pe.find_function(site_rva) else {
             continue;
         };
@@ -4586,10 +5299,9 @@ fn queues_next_frame_callback(pe: &PeImage, rva: u32, invalidator_off: usize) ->
     wakes_platform && takes_invalidator
 }
 
-fn match_window_request_frame(
+fn extract_window_request_frame_candidate(
     pe: &PeImage,
     f: RuntimeFunction,
-    invalidator_off: usize,
 ) -> Option<(u32, usize)> {
     if !(40..=80).contains(&f.len()) {
         return None;
@@ -4613,8 +5325,7 @@ fn match_window_request_frame(
             }
         } else if let Some(target) = leaving_jump_target(&instr, f) {
             let len = len_off.filter(|_| loads_base)?;
-            return queues_next_frame_callback(pe, target, invalidator_off)
-                .then_some((target, len));
+            return Some((target, len));
         }
     }
     None
@@ -4683,24 +5394,48 @@ fn window_list_walk_offset(recent: &[iced_x86::Instruction]) -> Option<usize> {
         .map(|w| w[0].1)
 }
 
-fn solve_window_redraw(pe: &PeImage) -> Option<WindowRedrawFns> {
-    let functions: Vec<RuntimeFunction> = (0..pe.pdata_count())
+fn solve_window_redraw(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<WindowRedrawFns> {
+    PDATA_SWEEP_PASSES.fetch_add(1, Ordering::Relaxed);
+    let (refreshes, request_candidates): (Vec<WindowRefreshMatch>, Vec<(u32, usize)>) = (0..pe
+        .pdata_count())
         .into_par_iter()
-        .filter_map(|i| pe.pdata_entry(i))
-        .filter(|f| f.end_rva > f.begin_rva && f.len() >= 40)
-        .collect();
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut refs, mut reqs), i| {
+                if let Some(f) = pe.pdata_entry(i) {
+                    if f.end_rva > f.begin_rva {
+                        let len = f.len();
+                        if (56..=120).contains(&len) {
+                            if let Some(m) = match_window_refresh(pe, f) {
+                                refs.push(m);
+                            }
+                        }
+                        if (40..=80).contains(&len) {
+                            if let Some(cand) = extract_window_request_frame_candidate(pe, f) {
+                                reqs.push(cand);
+                            }
+                        }
+                    }
+                }
+                (refs, reqs)
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new()),
+            |(mut refs_a, mut reqs_a), (refs_b, reqs_b)| {
+                refs_a.extend(refs_b);
+                reqs_a.extend(reqs_b);
+                (refs_a, reqs_a)
+            },
+        );
 
-    let refreshes: Vec<WindowRefreshMatch> = functions
-        .par_iter()
-        .filter_map(|&f| match_window_refresh(pe, f))
-        .collect();
     let [refresh] = refreshes.as_slice() else {
         return None;
     };
 
-    let mut requests: Vec<(u32, usize)> = functions
-        .par_iter()
-        .filter_map(|&f| match_window_request_frame(pe, f, refresh.invalidator_off))
+    let mut requests: Vec<(u32, usize)> = request_candidates
+        .into_iter()
+        .filter(|&(target, _)| queues_next_frame_callback(pe, target, refresh.invalidator_off))
         .collect();
     requests.sort_unstable();
     requests.dedup();
@@ -4708,10 +5443,14 @@ fn solve_window_redraw(pe: &PeImage) -> Option<WindowRedrawFns> {
         return None;
     };
 
-    let mut window_lists: Vec<usize> = functions
+    let callers = find_direct_callers_batch(pe, xref_index, &[refresh.set_dirty]);
+    let mut window_lists: Vec<usize> = callers
+        .get(&refresh.set_dirty)
+        .map_or(&[][..], Vec::as_slice)
         .par_iter()
+        .filter_map(|&rva| pe.find_function(rva))
         .filter(|f| f.len() >= 200)
-        .filter_map(|&f| match_app_window_list(pe, f, refresh))
+        .filter_map(|f| match_app_window_list(pe, f, refresh))
         .collect();
     window_lists.sort_unstable();
     window_lists.dedup();
@@ -4729,6 +5468,51 @@ fn solve_window_redraw(pe: &PeImage) -> Option<WindowRedrawFns> {
     })
 }
 
+fn match_window_content_mask_at(text: &[u8], shift: usize) -> Option<usize> {
+    const SEARCH_AFTER: usize = 64;
+    // `shl r64, 4`
+    let is_shift = shift >= 24
+        && matches!(text[shift - 1], 0x48 | 0x49)
+        && text.get(shift + 1).is_some_and(|m| (0xE0..=0xE7).contains(m))
+        && text.get(shift + 2) == Some(&4);
+    if !is_shift {
+        return None;
+    }
+    let ptr_off = window_field(&text[shift - 8..shift - 1], 0x8B)?;
+    // `jz` is two bytes long, or six if the other branch is far away.
+    let jump = if text[shift - 10] == 0x74 {
+        shift - 10
+    } else if text[shift - 14..shift - 12] == [0x0F, 0x84] {
+        shift - 14
+    } else {
+        return None;
+    };
+    let is_test = matches!(text[jump - 3], 0x48..=0x4D) && text[jump - 2] == 0x85;
+    if !is_test {
+        return None;
+    }
+    let len_off = window_field(&text[jump - 10..jump - 3], 0x8B)?;
+    if ptr_off + 8 != len_off {
+        return None;
+    }
+    let after = &text[shift..text.len().min(shift + SEARCH_AFTER)];
+    let fields: Vec<usize> = after
+        .windows(7)
+        .filter_map(|code| window_field(code, 0x8D))
+        .collect();
+    fields.iter().any(|f| fields.contains(&(f + 4))).then_some(len_off)
+}
+
+fn solve_window_content_mask_indexed(xref_index: &TextXrefIndex) -> Option<usize> {
+    let mut found = None;
+    for &len_off in xref_index.window_content_mask_offs() {
+        if *found.get_or_insert(len_off) != len_off {
+            return None;
+        }
+    }
+    found
+}
+
 /// Where a window keeps the length of its stack of clip rectangles. Everything that paints asks
 /// for the last of them, or takes the whole viewport if there is none:
 ///
@@ -4743,47 +5527,13 @@ fn solve_window_redraw(pe: &PeImage) -> Option<WindowRedrawFns> {
 /// lea  a, [window+VIEWPORT]
 /// lea  b, [window+VIEWPORT+4]
 /// ```
+#[cfg(test)]
 fn solve_window_content_mask(text: &[u8]) -> Option<usize> {
-    const SEARCH_AFTER: usize = 64;
     let mut found = None;
     for shift in memchr::memchr_iter(0xC1, text) {
-        // `shl r64, 4`
-        let is_shift = shift >= 24
-            && matches!(text[shift - 1], 0x48 | 0x49)
-            && text.get(shift + 1).is_some_and(|m| (0xE0..=0xE7).contains(m))
-            && text.get(shift + 2) == Some(&4);
-        if !is_shift {
-            continue;
-        }
-        let Some(ptr_off) = window_field(&text[shift - 8..shift - 1], 0x8B) else {
+        let Some(len_off) = match_window_content_mask_at(text, shift) else {
             continue;
         };
-        // `jz` is two bytes long, or six if the other branch is far away.
-        let jump = if text[shift - 10] == 0x74 {
-            shift - 10
-        } else if text[shift - 14..shift - 12] == [0x0F, 0x84] {
-            shift - 14
-        } else {
-            continue;
-        };
-        let is_test = matches!(text[jump - 3], 0x48..=0x4D) && text[jump - 2] == 0x85;
-        if !is_test {
-            continue;
-        }
-        let Some(len_off) = window_field(&text[jump - 10..jump - 3], 0x8B) else {
-            continue;
-        };
-        if ptr_off + 8 != len_off {
-            continue;
-        }
-        let after = &text[shift..text.len().min(shift + SEARCH_AFTER)];
-        let fields: Vec<usize> = after
-            .windows(7)
-            .filter_map(|code| window_field(code, 0x8D))
-            .collect();
-        if !fields.iter().any(|f| fields.contains(&(f + 4))) {
-            continue;
-        }
         if *found.get_or_insert(len_off) != len_off {
             return None;
         }
@@ -4862,8 +5612,10 @@ fn solve_hitbox_offset(pe: &PeImage, occlude: u32) -> Option<usize> {
     found
 }
 
-fn solve_scroll_fields(pe: &PeImage) -> Option<(usize, usize)> {
-    let (at, scroll_offset) = find_scroll_clamp(pe.text_bytes())?;
+fn solve_scroll_fields(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(usize, usize)> {
+    let &[(at, scroll_offset)] = xref_index.scroll_clamp_hits() else {
+        return None;
+    };
     let clamp = pe.find_function(pe.text.virtual_address + at as u32)?;
     let code = pe.function_bytes(clamp)?;
     let mut dec = Decoder::with_ip(64, code, clamp.begin_rva as u64, DecoderOptions::NONE);
@@ -4884,22 +5636,23 @@ fn solve_scroll_fields(pe: &PeImage) -> Option<(usize, usize)> {
     Some((scroll_offset, content_size?))
 }
 
-fn find_scroll_clamp(text: &[u8]) -> Option<(usize, usize)> {
+fn match_scroll_clamp_at(text: &[u8], cmp: usize) -> Option<(usize, usize)> {
     const MAX_GAP: usize = 12;
+    let is_borrow_check = cmp > 0
+        && matches!(text[cmp - 1], 0x48 | 0x49)
+        && matches!(text.get(cmp + 1..cmp + 4), Some([0x78..=0x7F, 0x10, 0]));
+    if !is_borrow_check {
+        return None;
+    }
+    let (handle, _) = checked_field_before(text, cmp - 1)?;
+    (0..=MAX_GAP.min(handle)).find_map(|gap| checked_field_before(text, handle - gap))
+}
+
+#[cfg(test)]
+fn find_scroll_clamp(text: &[u8]) -> Option<(usize, usize)> {
     let mut found = None;
     for cmp in memchr::memchr_iter(0x83, text) {
-        let is_borrow_check = cmp > 0
-            && matches!(text[cmp - 1], 0x48 | 0x49)
-            && matches!(text.get(cmp + 1..cmp + 4), Some([0x78..=0x7F, 0x10, 0]));
-        if !is_borrow_check {
-            continue;
-        }
-        let Some((handle, _)) = checked_field_before(text, cmp - 1) else {
-            continue;
-        };
-        let Some(offset) = (0..=MAX_GAP.min(handle))
-            .find_map(|gap| checked_field_before(text, handle - gap))
-        else {
+        let Some(offset) = match_scroll_clamp_at(text, cmp) else {
             continue;
         };
         if found.replace(offset).is_some() {
@@ -5116,12 +5869,12 @@ fn solve_toast(
     let &[show_for] = show_for.as_slice() else {
         return None;
     };
-    let (finish_update, pending_updates_off) = solve_app_finish_update(pe)?;
+    let (finish_update, pending_updates_off) = solve_app_finish_update(pe, xref_index)?;
     Some(ToastLocators {
         new,
         show_for,
         finish_update,
-        borrow_drop: solve_app_borrow_drop(pe)?,
+        borrow_drop: solve_app_borrow_drop(pe, xref_index)?,
         pending_updates_off,
         kind_off,
         id_off: toast_id_offset(pe.slice_rva(new, 48)?)?,
@@ -5188,15 +5941,11 @@ fn toast_id_offset(code: &[u8]) -> Option<usize> {
 /// dec  rax
 /// mov  [app+PENDING], rax
 /// ```
-fn solve_app_finish_update(pe: &PeImage) -> Option<(u32, usize)> {
-    const START: &[u8] = &[
-        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x81,
-    ];
+fn solve_app_finish_update(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<(u32, usize)> {
     const LEN: usize = 52;
-    let text = pe.text_bytes();
     let mut found = None;
-    for at in memmem::find_iter(text, START) {
-        let Some(code) = text.get(at..at + LEN) else {
+    for &rva in xref_index.app_finish_update_sites() {
+        let Some(code) = pe.slice_rva(rva, LEN) else {
             continue;
         };
         let pending: [u8; 4] = [code[11], code[12], code[13], code[14]];
@@ -5207,11 +5956,7 @@ fn solve_app_finish_update(pe: &PeImage) -> Option<(u32, usize)> {
             && code[36..42] == [0x48, 0xFF, 0xC8, 0x48, 0x89, 0x86]
             && code[42..46] == pending
             && code[46..] == [0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3];
-        if is_match
-            && found
-                .replace((pe.text.virtual_address + at as u32, pending))
-                .is_some()
-        {
+        if is_match && found.replace((rva, pending)).is_some() {
             return None;
         }
     }
@@ -5228,21 +5973,20 @@ fn solve_app_finish_update(pe: &PeImage) -> Option<(u32, usize)> {
 /// mov  rax, [rax+8]
 /// inc  qword ptr [rax]
 /// ```
-fn solve_app_borrow_drop(pe: &PeImage) -> Option<u32> {
-    const START: &[u8] = &[
-        0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x30, 0x48, 0xC7, 0x45, 0xF8, 0xFE,
-        0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x4D, 0xF0, 0xE8,
-    ];
+fn solve_app_borrow_drop(pe: &PeImage, xref_index: &TextXrefIndex) -> Option<u32> {
+    const START_LEN: usize = 23;
     const END: &[u8] = &[
         0x90, 0x48, 0x8B, 0x45, 0xF0, 0x48, 0x8B, 0x40, 0x08, 0x48, 0xFF, 0x00, 0x48, 0x83, 0xC4,
         0x30, 0x5D, 0xC3,
     ];
-    let text = pe.text_bytes();
-    let copies: Vec<(u32, u32)> = memmem::find_iter(text, START)
-        .filter_map(|at| {
-            let (call, rest) = text.get(at + START.len()..)?.split_first_chunk::<4>()?;
-            let rva = pe.text.virtual_address + at as u32;
-            let after_call = rva + START.len() as u32 + 4;
+    let copies: Vec<(u32, u32)> = xref_index
+        .app_borrow_drop_sites()
+        .iter()
+        .copied()
+        .filter_map(|rva| {
+            let tail = pe.slice_rva(rva.wrapping_add(START_LEN as u32), 4 + END.len())?;
+            let (call, rest) = tail.split_first_chunk::<4>()?;
+            let after_call = rva + START_LEN as u32 + 4;
             rest.starts_with(END)
                 .then(|| (rva, after_call.wrapping_add_signed(i32::from_le_bytes(*call))))
         })
@@ -5934,22 +6678,255 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let cache_path = cache_dir.path().join("locators.cache.json");
 
-        let before = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        let reloc_before = crate::pe::reloc_scan_pass_count();
+        let rdata_anchor_before = RDATA_ANCHOR_SCAN_PASSES.load(Ordering::Relaxed);
+        let text_xref_before = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        let pdata_before = PDATA_SWEEP_PASSES.load(Ordering::Relaxed);
+        let text_bytes_before = text_bytes_access_count();
+        let rdata_bytes_before = rdata_bytes_access_count();
+
         let cold = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
             .expect("cold resolve");
-        let after_cold = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+
+        let reloc_after_cold = crate::pe::reloc_scan_pass_count();
+        let rdata_anchor_after_cold = RDATA_ANCHOR_SCAN_PASSES.load(Ordering::Relaxed);
+        let text_xref_after_cold = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+        let pdata_after_cold = PDATA_SWEEP_PASSES.load(Ordering::Relaxed);
+        let text_bytes_after_cold = text_bytes_access_count();
+        let rdata_bytes_after_cold = rdata_bytes_access_count();
+        let stage34_text = LAST_STAGE34_TEXT_SCANS.load(Ordering::Relaxed);
+        let stage34_rdata = LAST_STAGE34_RDATA_SCANS.load(Ordering::Relaxed);
+
         assert!(!cold.cache_hit);
         assert_eq!(
-            after_cold - before,
+            reloc_after_cold - reloc_before,
             1,
-            "resolve_binary_with_report must perform exactly 1 full-.text LEA/CALL pass in Stage 2 and 0 in Stages 3-4"
+            "cold resolve must run exactly 1 Stage 1 .reloc scan"
+        );
+        assert_eq!(
+            rdata_anchor_after_cold - rdata_anchor_before,
+            1,
+            "cold resolve must run exactly 1 Stage 1 .rdata anchor scan"
+        );
+        assert_eq!(
+            text_xref_after_cold - text_xref_before,
+            1,
+            "cold resolve must run exactly 1 Stage 2 .text xref+pattern pass"
+        );
+        assert_eq!(
+            pdata_after_cold - pdata_before,
+            1,
+            "cold resolve must run exactly 1 fused .pdata sweep"
+        );
+        assert_eq!(
+            text_bytes_after_cold - text_bytes_before,
+            1,
+            "cold resolve must touch full .text bytes only once (Stage 2)"
+        );
+        assert_eq!(
+            rdata_bytes_after_cold - rdata_bytes_before,
+            1,
+            "cold resolve must touch full .rdata bytes only once (Stage 1)"
+        );
+        assert_eq!(
+            stage34_text, 0,
+            "Stages 3 and 4 must perform 0 raw full-.text scans"
+        );
+        assert_eq!(
+            stage34_rdata, 0,
+            "Stages 3 and 4 must perform 0 raw full-.rdata scans"
         );
 
         let warm = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
             .expect("warm resolve");
-        let after_warm = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
+
         assert!(warm.cache_hit);
-        assert_eq!(after_warm - after_cold, 0);
+        assert_eq!(crate::pe::reloc_scan_pass_count() - reloc_after_cold, 0);
+        assert_eq!(
+            RDATA_ANCHOR_SCAN_PASSES.load(Ordering::Relaxed) - rdata_anchor_after_cold,
+            0
+        );
+        assert_eq!(
+            TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed) - text_xref_after_cold,
+            0
+        );
+        assert_eq!(
+            PDATA_SWEEP_PASSES.load(Ordering::Relaxed) - pdata_after_cold,
+            0
+        );
+        assert_eq!(text_bytes_access_count() - text_bytes_after_cold, 0);
+        assert_eq!(rdata_bytes_access_count() - rdata_bytes_after_cold, 0);
         assert_eq!(warm.locators, cold.locators);
+    }
+
+    #[test]
+    fn text_pattern_index_handles_4mib_chunk_boundaries() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap();
+        let fixture = build_synthetic_pe_fixture();
+        let mut buf = fs::read(&fixture.path).expect("read fixture");
+        let text_raw_off: usize = 0x1000;
+        let text_va: u32 = 0x1000;
+        let boundary: usize = 4 * 1024 * 1024;
+
+        let box_emoji_pat: [u8; 13] = [
+            0x4C, 0x89, 0x00, 0x48, 0x89, 0x48, 0x08, 0x48, 0x89, 0x50, 0x10, 0xC6, 0x80,
+        ];
+        let mana_icon_pat: [u8; 10] = [0x49, 0xBB, 0x28, 0x00, 0x00, 0x00, 0x10, 0x14, 0x04, 0x00];
+
+        // Place 13-byte BOX_EMOJI_PAT straddling the 4 MiB chunk boundary (6 bytes in chunk 0, 7 in chunk 1).
+        let p1_off = boundary - 6;
+        buf[text_raw_off + p1_off..text_raw_off + p1_off + box_emoji_pat.len()]
+            .copy_from_slice(&box_emoji_pat);
+
+        // Place 10-byte MANA_ICON_PAT right after the boundary in chunk 1.
+        let p2_off = boundary + 32;
+        buf[text_raw_off + p2_off..text_raw_off + p2_off + mana_icon_pat.len()]
+            .copy_from_slice(&mana_icon_pat);
+
+        let c1_off = boundary - 40;
+        let disp1: u32 = 0x1234;
+        let cmp1 = [
+            0x80,
+            0xB8,
+            disp1 as u8,
+            (disp1 >> 8) as u8,
+            (disp1 >> 16) as u8,
+            (disp1 >> 24) as u8,
+            0x01,
+        ];
+        buf[text_raw_off + c1_off..text_raw_off + c1_off + cmp1.len()].copy_from_slice(&cmp1);
+
+        let file = tempfile::NamedTempFile::new().expect("temp PE");
+        fs::write(file.path(), &buf).expect("write PE");
+        let pe = PeImage::open_readonly(file.path()).expect("open PE");
+        let target_rdata: FxHashMap<u32, Vec<u16>> = FxHashMap::default();
+        let bloom = [0u64; BLOOM_WORDS];
+        let (_xrefs, xref_index) = harvest_text_xrefs(&pe, &target_rdata, &bloom);
+
+        // Exactly 1 match (no miss, no duplicate) for the boundary-straddling 13-byte pattern.
+        assert_eq!(
+            xref_index.box_emoji_sites(),
+            &[text_va + p1_off as u32],
+            "13-byte pattern straddling 4 MiB boundary must be found once"
+        );
+        assert_eq!(
+            xref_index.patterns.mana_icon_into_any_sites,
+            vec![text_va + p2_off as u32]
+        );
+        assert_eq!(
+            xref_index.cmp_byte_disp32_1_sites(disp1),
+            vec![text_va + (c1_off + 2) as u32]
+        );
+
+        // Now test a 7-byte cmp_byte_disp32_66 straddling the exact 4 MiB boundary (3 bytes in chunk 0, 4 in chunk 1).
+        let mut buf2 = fs::read(&fixture.path).expect("read fixture 2");
+        let c66_off = boundary - 3;
+        let disp66: u32 = 0x5678;
+        let cmp66 = [
+            0x80,
+            0xBF,
+            disp66 as u8,
+            (disp66 >> 8) as u8,
+            (disp66 >> 16) as u8,
+            (disp66 >> 24) as u8,
+            66,
+        ];
+        buf2[text_raw_off + c66_off..text_raw_off + c66_off + cmp66.len()].copy_from_slice(&cmp66);
+        let file2 = tempfile::NamedTempFile::new().expect("temp PE 2");
+        fs::write(file2.path(), &buf2).expect("write PE 2");
+        let pe2 = PeImage::open_readonly(file2.path()).expect("open PE 2");
+        let (_xrefs2, xref_index2) = harvest_text_xrefs(&pe2, &target_rdata, &bloom);
+        assert_eq!(
+            xref_index2.cmp_byte_disp32_66_sites(disp66),
+            vec![text_va + (c66_off + 2) as u32],
+            "7-byte opcode pattern straddling 4 MiB boundary must be found once"
+        );
+    }
+
+    #[test]
+    fn zero_copy_picture_tables_matches_legacy_u64_scan_across_chunk_boundaries() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap();
+        let image_base: u64 = 0x1_4000_0000;
+        let text_va: u32 = 0x1000;
+        let text_raw_off: u32 = 0x1000;
+        let text_raw_size: u32 = 0x1000;
+        let rdata_va: u32 = 0x2000;
+        let rdata_raw_off: u32 = 0x2000;
+        let rdata_raw_size: u32 = 0x80000; // 512 KiB = two 256 KiB chunks
+        let data_va: u32 = 0x82000;
+        let data_raw_off: u32 = 0x82000;
+        let data_raw_size: u32 = 0x1000;
+        let size_of_image: u32 = 0x84000;
+        let total_size = (data_raw_off + data_raw_size) as usize;
+        let mut buf = vec![0u8; total_size];
+
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off = 0x80usize;
+        buf[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 4..pe_off + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[pe_off + 6..pe_off + 8].copy_from_slice(&3u16.to_le_bytes());
+        buf[pe_off + 20..pe_off + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = pe_off + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        buf[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+        buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let sections: [(&[u8; 8], u32, u32, u32, u32, u32); 3] = [
+            (b".text\0\0\0", text_raw_size, text_va, text_raw_size, text_raw_off, 0x6000_0020),
+            (b".rdata\0\0", rdata_raw_size, rdata_va, rdata_raw_size, rdata_raw_off, 0x4000_0040),
+            (b".data\0\0\0", data_raw_size, data_va, data_raw_size, data_raw_off, 0xC000_0040),
+        ];
+        let sh = opt + 0xF0;
+        for (i, &(name, vsize, va, rsize, roff, chars)) in sections.iter().enumerate() {
+            let off = sh + i * 40;
+            buf[off..off + 8].copy_from_slice(name);
+            buf[off + 8..off + 12].copy_from_slice(&vsize.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&va.to_le_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&rsize.to_le_bytes());
+            buf[off + 20..off + 24].copy_from_slice(&roff.to_le_bytes());
+            buf[off + 36..off + 40].copy_from_slice(&chars.to_le_bytes());
+        }
+
+        // Write valid 48-byte picture vtables: chunk 0, straddling 256 KiB boundary, and chunk 1.
+        let write_table = |buf: &mut [u8], rdata_off: usize, fn_rva: u32, same_w4_w5: bool| {
+            let raw = rdata_raw_off as usize + rdata_off;
+            let fn_va = image_base + fn_rva as u64;
+            let words: [u64; 6] = [
+                fn_va,
+                (sunrise_abi::PERSON_PICTURE_SIZE - 0x10) as u64,
+                8,
+                fn_va,
+                fn_va,
+                if same_w4_w5 { fn_va } else { fn_va + 0x10 },
+            ];
+            for (i, w) in words.iter().enumerate() {
+                buf[raw + i * 8..raw + (i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+
+        let chunk_boundary = 256 * 1024usize;
+        let expected_offs = [
+            0x100usize,
+            chunk_boundary - 24, // table starts in chunk 0, [SIZE, ALIGN] & w4/w5 cross into chunk 1
+            chunk_boundary + 0x40,
+        ];
+        write_table(&mut buf, expected_offs[0], text_va + 0x100, true);
+        write_table(&mut buf, expected_offs[1], text_va + 0x200, true);
+        write_table(&mut buf, expected_offs[2], text_va + 0x300, true);
+        // Decoy with w4 != w5 must be rejected.
+        write_table(&mut buf, 0x300, text_va + 0x100, false);
+
+        let file = tempfile::NamedTempFile::new().expect("temp PE");
+        fs::write(file.path(), &buf).expect("write PE");
+        let pe = PeImage::open_readonly(file.path()).expect("open PE");
+
+        let index = harvest_rdata_anchors(&pe);
+        let legacy_single_pass = crate::avatars::picture_tables(&pe);
+        let expected: Vec<u32> = expected_offs.iter().map(|&o| rdata_va + o as u32).collect();
+
+        assert_eq!(index.picture_tables, expected);
+        assert_eq!(index.picture_tables, legacy_single_pass);
     }
 }

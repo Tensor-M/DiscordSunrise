@@ -1,6 +1,7 @@
 use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
@@ -16,6 +17,46 @@ const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT: u32 = 28;
 const VS_FIXEDFILEINFO_SIGNATURE: u32 = 0xFEEF_04BD;
+
+static TEXT_BYTES_ACCESSES: AtomicUsize = AtomicUsize::new(0);
+static RDATA_BYTES_ACCESSES: AtomicUsize = AtomicUsize::new(0);
+static RELOC_SCAN_PASSES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn text_bytes_access_count() -> usize {
+    TEXT_BYTES_ACCESSES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn rdata_bytes_access_count() -> usize {
+    RDATA_BYTES_ACCESSES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reloc_scan_pass_count() -> usize {
+    RELOC_SCAN_PASSES.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, Default)]
+pub struct RdataRelocIndex {
+    pub text_ptr_relocs: FxHashMap<u32, Vec<u32>>,
+    pub rdata_ptr_relocs: FxHashMap<u32, Vec<u32>>,
+    pub loc_matches: FxHashMap<usize, Vec<RustLocation>>,
+}
+
+impl RdataRelocIndex {
+    pub(crate) fn pointers_to(&self, pe: &PeImage, target_rva: u32) -> &[u32] {
+        if pe.text.contains_rva(target_rva) {
+            self.text_ptr_relocs
+                .get(&target_rva)
+                .map_or(&[], Vec::as_slice)
+        } else if pe.rdata.contains_rva(target_rva) {
+            self.rdata_ptr_relocs
+                .get(&target_rva)
+                .map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeSection {
@@ -250,10 +291,12 @@ impl PeImage {
     }
 
     pub fn text_bytes(&self) -> &[u8] {
+        TEXT_BYTES_ACCESSES.fetch_add(1, Ordering::Relaxed);
         self.section_bytes(&self.text)
     }
 
     pub fn rdata_bytes(&self) -> &[u8] {
+        RDATA_BYTES_ACCESSES.fetch_add(1, Ordering::Relaxed);
         self.section_bytes(&self.rdata)
     }
 
@@ -485,19 +528,26 @@ impl PeImage {
         Some(String::from_utf8_lossy(&tail[..end]).into_owned())
     }
 
-    pub fn scan_rdata_relocs_and_locations(
-        &self,
-        rs_suffixes: &[&str],
-    ) -> (FxHashMap<u32, Vec<u32>>, FxHashMap<usize, Vec<RustLocation>>) {
-        let mut ptr_targets: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    pub fn scan_rdata_relocs_and_locations(&self, rs_suffixes: &[&str]) -> RdataRelocIndex {
+        RELOC_SCAN_PASSES.fetch_add(1, Ordering::Relaxed);
+        let mut text_ptr_relocs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut rdata_ptr_relocs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut loc_matches: FxHashMap<usize, Vec<RustLocation>> = FxHashMap::default();
 
         let dir = self.data_dirs[5];
         if dir.rva == 0 || dir.size == 0 {
-            return (ptr_targets, loc_matches);
+            return RdataRelocIndex {
+                text_ptr_relocs,
+                rdata_ptr_relocs,
+                loc_matches,
+            };
         }
         let Some(reloc_start) = self.rva_to_raw(dir.rva) else {
-            return (ptr_targets, loc_matches);
+            return RdataRelocIndex {
+                text_ptr_relocs,
+                rdata_ptr_relocs,
+                loc_matches,
+            };
         };
         let bytes = self.raw_bytes();
         let reloc_end = reloc_start
@@ -555,12 +605,16 @@ impl PeImage {
                 }
                 let target_rva = (target_va - img_base) as u32;
                 if target_rva >= text_va && target_rva < text_end {
-                    ptr_targets.entry(target_rva).or_default().push(loc_rva);
+                    text_ptr_relocs.entry(target_rva).or_default().push(loc_rva);
                     continue;
                 }
                 if target_rva < rdata_va || target_rva >= rdata_end {
                     continue;
                 }
+                rdata_ptr_relocs
+                    .entry(target_rva)
+                    .or_default()
+                    .push(loc_rva);
                 if raw.checked_add(24).is_none_or(|end| end > rdata_raw_end) {
                     continue;
                 }
@@ -600,7 +654,11 @@ impl PeImage {
             }
             pos = next_pos;
         }
-        (ptr_targets, loc_matches)
+        RdataRelocIndex {
+            text_ptr_relocs,
+            rdata_ptr_relocs,
+            loc_matches,
+        }
     }
 
     pub fn extract_file_version(&self) -> String {
@@ -1003,11 +1061,11 @@ mod tests {
         write_u16(&mut buf, 0xA08, (IMAGE_REL_BASED_DIR64 << 12) | 0x0010); // overflows
         write_u16(&mut buf, 0xA0A, 0);
 
-        // Block 1 at raw 0xA0C: valid relocation pointing from .rdata to .text.
+        // Block 1 at raw 0xA0C: valid relocations pointing from .rdata to .text and .rdata to .rdata.
         write_u32(&mut buf, 0xA0C, 0x2000);
         write_u32(&mut buf, 0xA10, 12);
         write_u16(&mut buf, 0xA14, (IMAGE_REL_BASED_DIR64 << 12) | 0x0010);
-        write_u16(&mut buf, 0xA16, 0);
+        write_u16(&mut buf, 0xA16, (IMAGE_REL_BASED_DIR64 << 12) | 0x0020);
 
         // Block 2 at raw 0xA18: overflowing block_size.
         write_u32(&mut buf, 0xA18, 0x2000);
@@ -1015,10 +1073,19 @@ mod tests {
 
         // Put a valid pointer to .text (image_base + 0x1040) at .rdata + 0x10 (raw 0x610).
         write_u64(&mut buf, 0x610, 0x0000_0001_4000_0000 + 0x1040);
+        // Put a valid pointer to .rdata (image_base + 0x2080) at .rdata + 0x20 (raw 0x620).
+        write_u64(&mut buf, 0x620, 0x0000_0001_4000_0000 + 0x2080);
 
         let pe = open_pe_from_bytes(&buf).expect("parse PE with relocs");
-        let (ptrs, locs) = pe.scan_rdata_relocs_and_locations(&["src/main.rs"]);
-        assert_eq!(ptrs.get(&0x1040).map(Vec::as_slice), Some(&[0x2010][..]));
-        assert!(locs.is_empty());
+        let index = pe.scan_rdata_relocs_and_locations(&["src/main.rs"]);
+        assert_eq!(
+            index.text_ptr_relocs.get(&0x1040).map(Vec::as_slice),
+            Some(&[0x2010][..])
+        );
+        assert_eq!(
+            index.rdata_ptr_relocs.get(&0x2080).map(Vec::as_slice),
+            Some(&[0x2020][..])
+        );
+        assert!(index.loc_matches.is_empty());
     }
 }
