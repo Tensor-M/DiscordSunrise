@@ -40,8 +40,12 @@ fn is_session_field(name: &str) -> bool {
 fn is_server_field(name: &str) -> bool {
     !matches!(
         name,
-        "emojis" | "experiments" | "guild_scheduled_events" | "activity_instances"
+        "experiments" | "guild_scheduled_events" | "activity_instances"
     )
+}
+
+fn is_emoji_field(name: &str) -> bool {
+    matches!(name, "id" | "name")
 }
 
 fn is_channel_field(name: &str) -> bool {
@@ -95,6 +99,7 @@ impl<'de> Visitor<'de> for Fields {
                 "channels" | "threads" | "private_channels" | "lazy_private_channels" => {
                     fields.next_value_seed(List(is_channel_field))?
                 }
+                "emojis" => fields.next_value_seed(MapOrList(is_emoji_field))?,
                 "d" => fields.next_value_seed(Fields(is_login_field))?,
                 _ => fields.next_value()?,
             };
@@ -131,6 +136,45 @@ impl<'de> Visitor<'de> for List {
             kept.push(item);
         }
         Ok(Value::Array(kept))
+    }
+}
+
+struct MapOrList(IsWanted);
+
+impl<'de> DeserializeSeed<'de> for MapOrList {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MapOrList {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a list or map")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut kept = Vec::new();
+        while let Some(item) = items.next_element_seed(Fields(self.0))? {
+            kept.push(item);
+        }
+        Ok(Value::Array(kept))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            let value = fields.next_value_seed(Fields(self.0))?;
+            kept.insert(name, value);
+        }
+        Ok(Value::Object(kept))
     }
 }
 
@@ -347,7 +391,7 @@ impl ShadowStore {
     }
 
     pub(super) fn handle_server(&self, id: Snowflake, server: &Value) {
-        self.take_sticker_names(server);
+        self.take_guild_expression_names(server);
         if has_only_changes(server) {
             self.handle_server_changes(id, server);
         } else {
@@ -360,7 +404,7 @@ impl ShadowStore {
         let nothing = Value::Null;
         let changes = server.get("partial_updates").unwrap_or(&nothing);
         self.guilds.entry(id).or_insert_with(|| unknown_server(id));
-        self.take_sticker_names(changes);
+        self.take_guild_expression_names(changes);
         self.fill_from_cache(id);
         if let Some(mut record) = self.guilds.get_mut(&id) {
             update_server(&mut record, server);
