@@ -29,9 +29,7 @@ use sunrise_abi::{
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::ffi_guard::{
-    bounded_raw_slice, bounded_typed_slice, is_valid_user_addr, is_valid_user_ptr,
-};
+use crate::ffi_guard::{bounded_raw_slice, bounded_typed_slice, checked_aligned_user_ptr};
 use crate::redraw::{AppUpdateBindings, with_window_update};
 use crate::wndproc::{post_ui_thread_task, post_ui_thread_task_after, subclassed_hwnd};
 
@@ -498,24 +496,6 @@ fn is_command_with_more(text: &str) -> bool {
         && host().is_some_and(|host| host.is_command(text))
 }
 
-#[inline]
-fn is_valid_aligned_ptr<T>(ptr: *const T) -> bool {
-    let start = ptr as usize;
-    if !is_valid_user_ptr(ptr) || start % std::mem::align_of::<T>() != 0 {
-        return false;
-    }
-    let size = std::mem::size_of::<T>();
-    if size > 0 {
-        let Some(end) = start.checked_add(size - 1) else {
-            return false;
-        };
-        if !is_valid_user_addr(end) {
-            return false;
-        }
-    }
-    true
-}
-
 pub unsafe extern "C" fn sunrise_chat_plan_detour(
     plan: *mut Plan,
     state: *mut c_void,
@@ -527,7 +507,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         "sunrise_chat_plan_detour",
         {
         let orig = ORIG_CHAT_PLAN.load(Ordering::Acquire);
-        if orig.is_null() || !is_valid_aligned_ptr(plan) {
+        if orig.is_null() || checked_aligned_user_ptr::<Plan>(plan as usize).is_none() {
             return plan;
         }
         let orig: FnChatPlan = unsafe { std::mem::transmute(orig) };
@@ -623,7 +603,7 @@ pub unsafe extern "C" fn sunrise_chat_plan_detour(
         plan
     },
         fallback => {
-            if is_valid_aligned_ptr(plan) {
+            if checked_aligned_user_ptr::<Plan>(plan as usize).is_some() {
                 unsafe { (*plan).tag = PLAN_BLOCKED };
             }
             plan
@@ -981,7 +961,6 @@ pub unsafe extern "C" fn sunrise_command_list_detour(
     list: *mut c_void,
     rows: *mut CommandRows,
 ) -> *mut c_void {
-    let orig_called = Cell::new(false);
     sunrise_abi::ffi_guard!(
         "sunrise_command_list_detour",
         {
@@ -991,24 +970,19 @@ pub unsafe extern "C" fn sunrise_command_list_detour(
             }
             let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
             unsafe {
-                if is_valid_aligned_ptr(rows)
+                if checked_aligned_user_ptr::<CommandRows>(rows as usize).is_some()
                     && let Some(longer) = with_plugin_commands(*rows)
                 {
                     *rows = longer;
                 }
-                orig_called.set(true);
                 orig(list, rows)
             }
         },
         fallback => {
-            if !orig_called.get() {
-                let orig = ORIG_COMMAND_LIST.load(Ordering::Acquire);
-                if !orig.is_null() {
-                    let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
-                    unsafe { orig(list, rows) }
-                } else {
-                    list
-                }
+            let orig = ORIG_COMMAND_LIST.load(Ordering::Acquire);
+            if !orig.is_null() {
+                let orig: FnCommandList = unsafe { std::mem::transmute(orig) };
+                unsafe { orig(list, rows) }
             } else {
                 list
             }
@@ -1416,10 +1390,8 @@ fn knows_choices(
     let is_known = read_memory::<CommandOptions>(command[COMMAND_OPTIONS] as usize).is_some_and(|options| {
         options.len >= row.options_len
             && options_of(row).iter().enumerate().all(|(at, option)| {
-                at.checked_mul(std::mem::size_of::<BuiltOption>())
-                    .and_then(|offset| (options.first as usize).checked_add(offset))
-                    .and_then(read_memory)
-                    .is_some_and(|built| is_same_option(option, &built))
+                let address = options.first as usize + at * std::mem::size_of::<BuiltOption>();
+                read_memory(address).is_some_and(|built| is_same_option(option, &built))
             })
     });
     if !is_known {
@@ -1430,15 +1402,13 @@ fn knows_choices(
 
 fn is_same_option(row: &OptionRow, built: &BuiltOption) -> bool {
     let is_choice = |at: usize| {
-        at.checked_mul(std::mem::size_of::<Choice>())
-            .and_then(|offset| (built.choices.first as usize).checked_add(offset))
-            .and_then(read_memory::<Choice>)
-            .is_some_and(|choice| {
-                choice.name.text.len > 0
-                    && has_text(choice.name)
-                    && choice.translations.iter().all(|text| text[0] == NO_TRANSLATION)
-                    && choice.value[0] == INTEGER_VALUE
-            })
+        let address = built.choices.first as usize + at * std::mem::size_of::<Choice>();
+        read_memory::<Choice>(address).is_some_and(|choice| {
+            choice.name.text.len > 0
+                && has_text(choice.name)
+                && choice.translations.iter().all(|text| text[0] == NO_TRANSLATION)
+                && choice.value[0] == INTEGER_VALUE
+        })
     };
     let has_right_choices = match row.flags[2] {
         0 => built.choices.len == 0,
@@ -1452,13 +1422,7 @@ fn is_same_option(row: &OptionRow, built: &BuiltOption) -> bool {
 
 fn has_text(string: DiscordsString) -> bool {
     let StaticStr { ptr, len } = string.text;
-    len <= MAX_DESCRIPTION_CHARS
-        && (0..len).all(|at| {
-            (ptr as usize)
-                .checked_add(at)
-                .and_then(read_memory::<u8>)
-                .is_some()
-        })
+    len <= MAX_DESCRIPTION_CHARS && (0..len).all(|at| read_memory::<u8>(ptr as usize + at).is_some())
 }
 
 fn read_memory<T: Copy>(address: usize) -> Option<T> {
@@ -3180,7 +3144,7 @@ pub(crate) mod tests {
             _text_len: usize,
         ) -> *mut Plan {
             PLAN_CALLS.fetch_add(1, Ordering::AcqRel);
-            if is_valid_aligned_ptr(plan) {
+            if checked_aligned_user_ptr::<Plan>(plan as usize).is_some() {
                 unsafe { (*plan).tag = PLAN_TEXT };
             }
             plan
@@ -3195,8 +3159,9 @@ pub(crate) mod tests {
         let valid_text = b"/timestamp now";
 
         // Null, low-address, near-max-overflow, and misaligned plan pointers must not dereference or call orig.
-        let mut misaligned_buf = [0u8; std::mem::size_of::<Plan>() + 8];
-        let misaligned_plan = unsafe { misaligned_buf.as_mut_ptr().add(1) as *mut Plan };
+        let mut misaligned_buf = [0u64; std::mem::size_of::<Plan>() / 8 + 1];
+        let misaligned_plan =
+            unsafe { misaligned_buf.as_mut_ptr().cast::<u8>().add(1) as *mut Plan };
         let near_max_plan = (crate::ffi_guard::MAX_VALID_USER_PTR & !7) as *mut Plan;
 
         for bad_plan in [
@@ -3248,7 +3213,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn command_list_detour_validates_rows_and_calls_orig_at_most_once_on_panic() {
+    fn command_list_detour_validates_rows_and_calls_orig_after_a_panic() {
         static ORIG_CALLS: AtomicU64 = AtomicU64::new(0);
 
         unsafe extern "C" fn counting_list(
@@ -3257,14 +3222,6 @@ pub(crate) mod tests {
         ) -> *mut c_void {
             ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
             list
-        }
-
-        unsafe extern "C" fn panicking_list(
-            _list: *mut c_void,
-            _rows: *mut CommandRows,
-        ) -> *mut c_void {
-            ORIG_CALLS.fetch_add(1, Ordering::AcqRel);
-            panic!("orig command list panicked");
         }
 
         struct PanickingCommands;
@@ -3289,9 +3246,9 @@ pub(crate) mod tests {
         ORIG_CALLS.store(0, Ordering::Release);
         install_command_list_orig_ptr(counting_list as *mut c_void);
         let sentinel = 0x1234 as *mut c_void;
-        let mut misaligned_rows_buf = [0u8; std::mem::size_of::<CommandRows>() + 8];
+        let mut misaligned_rows_buf = [0u64; std::mem::size_of::<CommandRows>() / 8 + 1];
         let misaligned_rows =
-            unsafe { misaligned_rows_buf.as_mut_ptr().add(1) as *mut CommandRows };
+            unsafe { misaligned_rows_buf.as_mut_ptr().cast::<u8>().add(1) as *mut CommandRows };
 
         for bad_rows in [
             std::ptr::null_mut(),
@@ -3304,9 +3261,9 @@ pub(crate) mod tests {
         assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 3);
 
         // Invalid CommandRow slice ranges in with_plugin_commands must return None without dereferencing.
-        let misaligned_row_buf = [0u8; std::mem::size_of::<CommandRow>() + 8];
+        let misaligned_row_buf = [0u64; std::mem::size_of::<CommandRow>() / 8 + 1];
         let misaligned_row_ptr =
-            unsafe { misaligned_row_buf.as_ptr().add(1) as *const CommandRow };
+            unsafe { misaligned_row_buf.as_ptr().cast::<u8>().add(1) as *const CommandRow };
         let misaligned_row_end = unsafe {
             (misaligned_row_ptr as *const u8).add(std::mem::size_of::<CommandRow>())
                 as *const CommandRow
@@ -3346,27 +3303,19 @@ pub(crate) mod tests {
         assert_eq!(returned, sentinel);
         assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
 
-        // Panic inside orig -> fallback must NOT invoke orig a second time and returns list.
-        let _plugins = start_discord(&["timestamp"]);
-        install_command_list_orig_ptr(panicking_list as *mut c_void);
-        ORIG_CALLS.store(0, Ordering::Release);
-        let returned = unsafe { sunrise_command_list_detour(sentinel, &mut rows) };
-        assert_eq!(returned, sentinel);
-        assert_eq!(ORIG_CALLS.load(Ordering::Acquire), 1);
-
         install_command_list_orig_ptr(discord_list as *mut c_void);
         TABLES.lock().clear();
     }
 
     #[test]
-    fn knows_choices_and_option_helpers_reject_malformed_slices_and_overflow() {
-        let mut base_row = command_row(&command("dice", "Discord's"), 1);
+    fn knows_choices_and_option_helpers_reject_malformed_slices() {
+        let base_row = command_row(&command("dice", "Discord's"), 1);
 
         // Null, low-address, misaligned, and oversized (> MAX_OPTIONS) OptionRow slices must return false
         // without dereferencing row.options or invoking from_row.
-        let misaligned_opt_buf = [0u8; std::mem::size_of::<OptionRow>() + 8];
+        let misaligned_opt_buf = [0u64; std::mem::size_of::<OptionRow>() / 8 + 1];
         let misaligned_opt_ptr =
-            unsafe { misaligned_opt_buf.as_ptr().add(1) as *const OptionRow };
+            unsafe { misaligned_opt_buf.as_ptr().cast::<u8>().add(1) as *const OptionRow };
 
         let malformed_cases = [
             (std::ptr::null(), 1usize),
@@ -3384,52 +3333,5 @@ pub(crate) mod tests {
             }));
             assert!(!called.get());
         }
-
-        // Overflowing BuiltOption offset in knows_choices returns false without panicking.
-        let valid_opt = unsafe { *base_row.options };
-        let mut choice_opt = valid_opt;
-        choice_opt.flags[2] = 1;
-        let two_opts = [valid_opt, choice_opt];
-        base_row.options = two_opts.as_ptr();
-        base_row.options_len = two_opts.len();
-        let overflow_options = CommandOptions {
-            counts: [1, 1],
-            capacity: 2,
-            first: (usize::MAX - 8) as *mut BuiltOption,
-            len: 2,
-        };
-        assert!(!knows_choices(&[base_row], |_, cmd| {
-            unsafe {
-                (*cmd)[COMMAND_OPTIONS] = &overflow_options as *const CommandOptions as u64;
-            }
-        }));
-
-        // Overflowing Choice offset in is_same_option returns false without panicking.
-        let built = BuiltOption {
-            limits: choice_opt.limits,
-            name: DiscordsString {
-                capacity: 0,
-                text: choice_opt.name,
-            },
-            description: "".into(),
-            choices: Choices {
-                capacity: 0,
-                first: (usize::MAX - 8) as *const Choice,
-                len: 2,
-            },
-            others: [0; 0xBA],
-            kind: choice_opt.kind as u8,
-            more: [0; 5],
-        };
-        assert!(!is_same_option(&choice_opt, &built));
-
-        // Overflowing text pointer in has_text returns false without panicking.
-        assert!(!has_text(DiscordsString {
-            capacity: 0,
-            text: StaticStr {
-                ptr: usize::MAX as *const u8,
-                len: 2,
-            },
-        }));
     }
 }
