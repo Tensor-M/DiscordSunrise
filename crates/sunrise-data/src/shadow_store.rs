@@ -24,6 +24,7 @@ mod cached;
 mod expressions;
 mod login;
 
+pub use expressions::AllowedServer;
 use login::update_server;
 
 pub const DEFAULT_MESSAGE_LRU_CAPACITY: usize = 4_000;

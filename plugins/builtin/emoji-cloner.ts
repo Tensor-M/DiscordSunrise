@@ -22,12 +22,19 @@ const LIMIT_REACHED: Record<number, string> = {
   50013: "Discord does not let you add this to that server.",
 };
 
+interface DialogServer extends ExpressionServer {
+  lowerName: string;
+  initials: string;
+}
+
 interface Dialog {
   expression: ClickedExpression;
   name: string;
   picture: string | null;
   isLoading: boolean;
-  servers: ExpressionServer[];
+  servers: DialogServer[];
+  serversById: Map<string, DialogServer>;
+  filteredServers: DialogServer[];
   serverId: string | null;
   search: string;
   isAdding: boolean;
@@ -97,7 +104,7 @@ function label(text: string): VNode {
   return ui.text(text, { style: { fontSize: 14, fontWeight: 600, fg: "text_strong" } });
 }
 
-function serverRow(ctx: SunriseClient, open: Dialog, server: ExpressionServer): VNode {
+function serverRow(ctx: SunriseClient, open: Dialog, server: DialogServer): VNode {
   const isPicked = server.id === open.serverId;
   const icon = server.icon
     ? ui.image(server.icon, ICON_SIZE, ICON_SIZE, { style: { radius: 8 } })
@@ -113,7 +120,7 @@ function serverRow(ctx: SunriseClient, open: Dialog, server: ExpressionServer): 
             justifyContent: "center",
           },
         },
-        ui.text(initials(server.name), { style: { fontSize: 11, fontWeight: 600 } }),
+        ui.text(server.initials, { style: { fontSize: 11, fontWeight: 600 } }),
       );
   return ui.row(
     {
@@ -137,13 +144,14 @@ function serverRow(ctx: SunriseClient, open: Dialog, server: ExpressionServer): 
   );
 }
 
-function found(servers: ExpressionServer[], search: string): ExpressionServer[] {
+function found(servers: DialogServer[], search: string): DialogServer[] {
   const wanted = search.trim().toLowerCase();
-  return servers.filter((server) => server.name.toLowerCase().includes(wanted));
+  if (!wanted) return servers;
+  return servers.filter((server) => server.lowerName.includes(wanted));
 }
 
 function serverList(ctx: SunriseClient, open: Dialog): VNode {
-  const shown = found(open.servers, open.search);
+  const shown = open.filteredServers;
   const isLong = open.servers.length > SEARCH_FROM;
   return ui.column(
     { style: { gap: 8 } },
@@ -156,8 +164,9 @@ function serverList(ctx: SunriseClient, open: Dialog): VNode {
           onChange: (event) => {
             if (typeof event !== "object" || !("Input" in event)) return;
             const search = event.Input;
-            const isShown = found(open.servers, search).some(({ id }) => id === open.serverId);
-            change(ctx, open, { search, serverId: isShown ? open.serverId : null });
+            const filteredServers = found(open.servers, search);
+            const isShown = open.serverId !== null && filteredServers.some(({ id }) => id === open.serverId);
+            change(ctx, open, { search, filteredServers, serverId: isShown ? open.serverId : null });
           },
         })
       : null,
@@ -189,7 +198,13 @@ function body(ctx: SunriseClient, open: Dialog): VNode {
           value: open.name,
           placeholder: `Name of the ${open.expression.kind}`,
           onChange: (event) => {
-            if (typeof event === "object" && "Input" in event) change(ctx, open, { name: event.Input, error: null });
+            if (typeof event !== "object" || !("Input" in event)) return;
+            if (dialog !== open) return;
+            const wasReady = canAdd(open);
+            const hadError = open.error !== null;
+            open.name = event.Input;
+            open.error = null;
+            if (hadError || canAdd(open) !== wasReady) show(ctx, open);
           },
         }),
       ),
@@ -265,12 +280,20 @@ function add(ctx: SunriseClient, open: Dialog): void {
 function open(ctx: SunriseClient, expression: ClickedExpression): void {
   forget();
   const canLoad = expression.format !== "lottie";
+  const servers: DialogServer[] = ctx.expressions.servers().map((server) => ({
+    ...server,
+    lowerName: server.name.toLowerCase(),
+    initials: initials(server.name),
+  }));
+  const serversById = new Map(servers.map((server) => [server.id, server]));
   const opened: Dialog = {
     expression,
     name: expression.name ?? "",
     picture: null,
     isLoading: canLoad,
-    servers: ctx.expressions.servers(),
+    servers,
+    serversById,
+    filteredServers: servers,
     serverId: null,
     search: "",
     isAdding: false,
@@ -284,9 +307,19 @@ function open(ctx: SunriseClient, expression: ClickedExpression): void {
     const known = opened.name || cleanName(expression.kind, name ?? expression.kind);
     change(ctx, opened, { picture, name: known, isLoading: false });
   });
-  stopIcons = ctx.expressions.loadServerIcons(() =>
-    change(ctx, opened, { servers: ctx.expressions.servers() }),
-  );
+  stopIcons = ctx.expressions.loadServerIcons((icons) => {
+    if (dialog !== opened) return;
+    const updated = new Set<string>();
+    for (const [serverId, iconPath] of Object.entries(icons)) {
+      if (!iconPath) continue;
+      const server = opened.serversById.get(serverId);
+      if (!server || server.icon === iconPath) continue;
+      server.icon = iconPath;
+      updated.add(serverId);
+    }
+    if (!updated.size || problem(opened)) return;
+    if (opened.filteredServers.some((server) => updated.has(server.id))) show(ctx, opened);
+  });
 }
 
 export default definePlugin({

@@ -3,7 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use md5::{Digest, Md5};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use sunrise_abi::{
@@ -40,9 +40,18 @@ struct LoadedFile {
 }
 
 #[derive(Default)]
+struct IconCache {
+    loaded: HashMap<(Snowflake, String), Option<String>>,
+    in_flight: HashSet<(Snowflake, String)>,
+    pending_delta: HashMap<String, String>,
+    completed_since_flush: usize,
+    listeners: Vec<(String, HandlerId)>,
+}
+
+#[derive(Default)]
 pub(super) struct ExpressionFiles {
     files: Arc<Mutex<VecDeque<Arc<LoadedFile>>>>,
-    icons: Arc<Mutex<HashMap<(Snowflake, String), Option<String>>>>,
+    icons: Arc<Mutex<IconCache>>,
 }
 
 impl ExpressionFiles {
@@ -51,8 +60,89 @@ impl ExpressionFiles {
         files.iter().find(|file| file.expression == expression).cloned()
     }
 
-    fn icon(&self, server: Snowflake, hash: Option<&String>) -> Option<String> {
-        self.icons.lock().get(&(server, hash?.clone())).cloned().flatten()
+    fn load_icons_with<F, E>(
+        &self,
+        candidates: Vec<(Snowflake, String)>,
+        plugin_id: &str,
+        handler_id: HandlerId,
+        fetch: Arc<F>,
+        emit: Arc<E>,
+    ) -> usize
+    where
+        F: Fn(Snowflake, &str) -> Option<String> + Send + Sync + 'static,
+        E: Fn(&str, HandlerId, Value) + Send + Sync + 'static,
+    {
+        let missing: VecDeque<(Snowflake, String)> = {
+            let mut cache = self.icons.lock();
+            let mut missing = VecDeque::new();
+            let mut any_in_flight = false;
+            for icon in candidates {
+                if cache.loaded.contains_key(&icon) {
+                    continue;
+                }
+                if cache.in_flight.contains(&icon) {
+                    any_in_flight = true;
+                    continue;
+                }
+                cache.in_flight.insert(icon.clone());
+                missing.push_back(icon);
+                any_in_flight = true;
+            }
+            if !any_in_flight {
+                return 0;
+            }
+            let listener = (plugin_id.to_owned(), handler_id);
+            if !cache.listeners.contains(&listener) {
+                cache.listeners.push(listener);
+            }
+            missing
+        };
+        if missing.is_empty() {
+            return 0;
+        }
+        let threads = missing.len().min(ICON_THREADS);
+        let left = Arc::new(Mutex::new(missing));
+        for _ in 0..threads {
+            let (left, icons, fetch, emit) =
+                (left.clone(), self.icons.clone(), fetch.clone(), emit.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let Some(icon) = left.lock().pop_front() else {
+                        break;
+                    };
+                    let picture = fetch(icon.0, &icon.1);
+                    let batch = {
+                        let mut cache = icons.lock();
+                        cache.in_flight.remove(&icon);
+                        if let Some(path) = picture.as_ref() {
+                            cache.pending_delta.insert(icon.0.to_string(), path.clone());
+                        }
+                        cache.loaded.insert(icon, picture);
+                        cache.completed_since_flush += 1;
+                        if cache.in_flight.is_empty() {
+                            let delta = std::mem::take(&mut cache.pending_delta);
+                            cache.completed_since_flush = 0;
+                            let listeners = std::mem::take(&mut cache.listeners);
+                            Some((listeners, true, delta))
+                        } else if cache.completed_since_flush >= ICONS_PER_ANSWER {
+                            let delta = std::mem::take(&mut cache.pending_delta);
+                            cache.completed_since_flush = 0;
+                            let listeners = cache.listeners.clone();
+                            Some((listeners, false, delta))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((listeners, done, delta)) = batch {
+                        let payload = json!({ "done": done, "icons": delta });
+                        for (pid, hid) in listeners {
+                            emit(&pid, hid, payload.clone());
+                        }
+                    }
+                }
+            });
+        }
+        threads
     }
 }
 
@@ -80,61 +170,45 @@ impl Expressions for SunriseHostBridge {
 
     fn expression_servers(&self) -> Vec<ExpressionServer> {
         let store = self.shadow_store();
-        let mut servers: Vec<ExpressionServer> = store
-            .servers_where_allowed(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
+        let allowed = store.allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS);
+        let icons = self.expressions.icons.lock();
+        let mut servers: Vec<ExpressionServer> = allowed
             .into_iter()
-            .map(|server| ExpressionServer {
-                icon: self.expressions.icon(server.id, server.icon.as_ref()),
-                id: server.id,
-                name: server.name,
+            .map(|server| {
+                let icon = server
+                    .icon
+                    .and_then(|hash| icons.loaded.get(&(server.id, hash)).cloned().flatten());
+                ExpressionServer {
+                    id: server.id,
+                    name: server.name,
+                    icon,
+                }
             })
             .collect();
+        drop(icons);
         servers.sort_by_cached_key(|server| (server.name.to_lowercase(), server.id));
         servers
     }
 
     fn load_server_icons(&self, plugin_id: &str, handler_id: HandlerId) {
-        let known = &self.expressions.icons;
-        let missing: VecDeque<(Snowflake, String)> = {
-            let known = known.lock();
-            self.shadow_store()
-                .servers_where_allowed(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
-                .into_iter()
-                .filter_map(|server| Some((server.id, server.icon?)))
-                .filter(|icon| !known.contains_key(icon))
-                .collect()
-        };
-        if missing.is_empty() {
-            return;
-        }
-        let threads = missing.len().min(ICON_THREADS);
-        let left = Arc::new(Mutex::new((missing, 0)));
-        for _ in 0..threads {
-            let (left, known, plugin_id) = (left.clone(), known.clone(), plugin_id.to_owned());
-            std::thread::spawn(move || {
-                loop {
-                    let Some(icon) = left.lock().0.pop_front() else {
-                        break;
-                    };
-                    let url = icon_url(icon.0, &icon.1);
-                    let picture = download(&url, MAX_ICON_BYTES, DOWNLOAD_TIMEOUT)
-                        .ok()
-                        .and_then(|file| add_icon(&file));
-                    known.lock().insert(icon, picture);
-                    let has_enough = {
-                        let (_, loaded) = &mut *left.lock();
-                        *loaded += 1;
-                        *loaded % ICONS_PER_ANSWER == 0
-                    };
-                    if has_enough {
-                        answer(&plugin_id, handler_id, &json!({ "done": false }));
-                    }
-                }
-                if Arc::into_inner(left).is_some() {
-                    answer(&plugin_id, handler_id, &json!({ "done": true }));
-                }
-            });
-        }
+        let candidates: Vec<(Snowflake, String)> = self
+            .shadow_store()
+            .allowed_server_summaries(CREATE_EXPRESSIONS | MANAGE_EXPRESSIONS)
+            .into_iter()
+            .filter_map(|server| Some((server.id, server.icon?)))
+            .collect();
+        self.expressions.load_icons_with(
+            candidates,
+            plugin_id,
+            handler_id,
+            Arc::new(|server, hash| {
+                let url = icon_url(server, hash);
+                download(&url, MAX_ICON_BYTES, DOWNLOAD_TIMEOUT)
+                    .ok()
+                    .and_then(|file| add_icon(&file))
+            }),
+            Arc::new(|pid, hid, payload| answer(pid, hid, &payload)),
+        );
     }
 
     fn load_expression(
@@ -310,5 +384,116 @@ mod tests {
         assert_eq!(result_json(Ok(())), json!({ "ok": true }));
         assert_eq!(result_json(full), json!({ "ok": false, "code": 30008, "message": message }));
         assert_eq!(result_json(Err(UploadError::Failed)), json!({ "ok": false }));
+    }
+
+    #[test]
+    fn load_icons_deduplicates_in_flight_and_streams_delta_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Barrier, Condvar, Mutex as StdMutex};
+
+        let files = ExpressionFiles::default();
+        let candidates: Vec<(Snowflake, String)> =
+            (1..=10).map(|id| (id, format!("hash_{id}"))).collect();
+
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let done_signal = Arc::new((StdMutex::new(false), Condvar::new()));
+        let events: Arc<Mutex<Vec<(String, HandlerId, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let fetch = {
+            let fetch_count = fetch_count.clone();
+            let started = started.clone();
+            let gate = gate.clone();
+            Arc::new(move |server: Snowflake, hash: &str| {
+                if fetch_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    started.wait();
+                }
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                drop(released);
+                Some(format!("sunrise/pictures/{server}-{hash}.png"))
+            })
+        };
+
+        let emit = {
+            let events = events.clone();
+            let done_signal = done_signal.clone();
+            Arc::new(move |pid: &str, hid: HandlerId, payload: Value| {
+                let is_done = payload.get("done").and_then(Value::as_bool) == Some(true);
+                events.lock().push((pid.to_owned(), hid, payload));
+                if is_done {
+                    let (lock, cvar) = &*done_signal;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+            })
+        };
+
+        let first_threads = files.load_icons_with(
+            candidates.clone(),
+            "emoji-cloner",
+            1,
+            fetch.clone(),
+            emit.clone(),
+        );
+        assert_eq!(first_threads, ICON_THREADS);
+
+        // Wait until at least one worker has started, then reopen while all icons are in-flight.
+        started.wait();
+        let second_threads = files.load_icons_with(
+            candidates.clone(),
+            "emoji-cloner",
+            2,
+            fetch.clone(),
+            emit.clone(),
+        );
+        assert_eq!(second_threads, 0, "reopen while in-flight must spawn zero duplicate threads");
+
+        // Release all workers.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        // Wait until done event is emitted.
+        {
+            let (lock, cvar) = &*done_signal;
+            let mut finished = lock.lock().unwrap();
+            while !*finished {
+                finished = cvar.wait(finished).unwrap();
+            }
+        }
+
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 10, "each icon fetched exactly once");
+
+        let recorded = events.lock();
+        let h2_events: Vec<&Value> = recorded
+            .iter()
+            .filter(|(_, hid, _)| *hid == 2)
+            .map(|(_, _, payload)| payload)
+            .collect();
+        assert_eq!(h2_events.len(), 2, "10 icons should emit 1 batch of 8 + 1 final batch of 2");
+        assert_eq!(h2_events[0]["done"], json!(false));
+        assert_eq!(h2_events[0]["icons"].as_object().unwrap().len(), ICONS_PER_ANSWER);
+        assert_eq!(h2_events[1]["done"], json!(true));
+        assert_eq!(h2_events[1]["icons"].as_object().unwrap().len(), 2);
+
+        let mut all_ids: Vec<String> = h2_events
+            .iter()
+            .flat_map(|e| e["icons"].as_object().unwrap().keys().cloned())
+            .collect();
+        all_ids.sort();
+        let mut expected_ids: Vec<String> = (1..=10).map(|id| id.to_string()).collect();
+        expected_ids.sort();
+        assert_eq!(all_ids, expected_ids);
+
+        // Subsequent call after all icons are cached spawns zero threads and fetches nothing.
+        let third_threads = files.load_icons_with(candidates, "emoji-cloner", 3, fetch, emit);
+        assert_eq!(third_threads, 0);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 10);
     }
 }

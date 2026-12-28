@@ -6,6 +6,7 @@ export function createMockExpressions(send: (handlerId: number, eventJson: strin
   };
   const state = {
     servers: [] as ExpressionServer[],
+    serversCalls: 0,
     menuItem: null as { emojiLabel: string; stickerLabel: string; handlerId: number } | null,
     iconRequests: [] as number[],
     loads: [] as { expression: ClickedExpression; handlerId: number }[],
@@ -14,7 +15,10 @@ export function createMockExpressions(send: (handlerId: number, eventJson: strin
   const raw: RawExpressions = {
     showMenuItem: (emojiLabel, stickerLabel, handlerId) => void (state.menuItem = { emojiLabel, stickerLabel, handlerId }),
     hideMenuItem: () => void (state.menuItem = null),
-    servers: () => JSON.stringify(state.servers),
+    servers: () => {
+      state.serversCalls += 1;
+      return JSON.stringify(state.servers);
+    },
     loadServerIcons: (handlerId) => void state.iconRequests.push(handlerId),
     load: (json, handlerId) => void state.loads.push({ expression: JSON.parse(json), handlerId }),
     add: (serverId, json, name, handlerId) =>
@@ -27,7 +31,14 @@ export function createMockExpressions(send: (handlerId: number, eventJson: strin
       if (state.menuItem) send(state.menuItem.handlerId, JSON.stringify({ Submit: JSON.stringify(clicked) }));
     },
     finishLoad: (loaded: LoadedExpression) => answer(state.loads.at(-1)?.handlerId, loaded),
-    finishIcons: (done = true) => answer(state.iconRequests.at(-1), { done }),
+    finishIcons: (done = true, icons?: Record<string, string>) => {
+      const delta =
+        icons ??
+        Object.fromEntries(
+          state.servers.flatMap((server) => (server.icon ? [[server.id, server.icon]] : [])),
+        );
+      answer(state.iconRequests.at(-1), { done, icons: delta });
+    },
     finishAdd: (added: AddedExpression) => answer(state.adds.at(-1)?.handlerId, added),
   };
 }

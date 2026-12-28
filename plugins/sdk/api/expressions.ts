@@ -45,8 +45,8 @@ export interface ExpressionsClient {
   /** Adds an item to the menu of messages, when it was opened on an emoji or sticker. */
   addMenuItem(options: ExpressionMenuItemOptions): () => void;
   servers(): ExpressionServer[];
-  /** `loaded` runs each time a few more of the icons in `servers()` are there. */
-  loadServerIcons(loaded: () => void): () => void;
+  /** `loaded` runs each time a few more of the icons in `servers()` are there, receiving the new server ID to icon path deltas. */
+  loadServerIcons(loaded: (icons: Record<Snowflake, string>) => void): () => void;
   load(expression: ClickedExpression, done: (loaded: LoadedExpression) => void): void;
   /** Works once for each click, for an emoji or sticker that was loaded before. */
   add(options: NewExpression, done: (added: AddedExpression) => void): void;
@@ -104,10 +104,10 @@ export function createExpressions(raw: () => RawExpressions, listen: Listen): Ex
     servers: () => parseJsonOrNull<ExpressionServer[]>(raw().servers()) ?? [],
     loadServerIcons(loaded) {
       const { id, cancel } = listen((event, stop) => {
-        const answer = answerIn<{ done: boolean }>(event);
+        const answer = answerIn<{ done: boolean; icons?: Record<Snowflake, string> }>(event);
         if (!answer) return;
         if (answer.done) stop();
-        loaded();
+        loaded(answer.icons ?? {});
       });
       raw().loadServerIcons(id);
       return cancel;
