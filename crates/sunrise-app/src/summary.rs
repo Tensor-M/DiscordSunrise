@@ -1,6 +1,7 @@
 use sunrise_hooks::update::is_newer;
 use sunrise_launcher::setup::{State, Status};
 
+const SHOWN_FEATURES: usize = 2;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,15 @@ pub fn new_version(status: &Status, core_hash: Option<&str>) -> Option<String> {
     can_update.then(|| APP_VERSION.to_owned())
 }
 
+pub fn list_features(names: &[&str]) -> String {
+    let (shown, rest) = names.split_at(names.len().min(SHOWN_FEATURES));
+    let mut text = shown.join(", ");
+    if !rest.is_empty() {
+        text += &format!(", {} more", rest.len());
+    }
+    text
+}
+
 pub fn summarize(status: &Status, core_hash: Option<&str>) -> Summary {
     let (dot, text, action) = match status.state {
         State::NoDiscord => (
@@ -102,6 +112,13 @@ mod tests {
             needs_restart: false,
             new_version: None,
         }
+    }
+
+    #[test]
+    fn a_long_list_of_features_stays_short() {
+        assert_eq!(list_features(&["Themes"]), "Themes");
+        assert_eq!(list_features(&["Themes", "Slash commands"]), "Themes, Slash commands");
+        assert_eq!(list_features(&["Themes", "a", "b", "c"]), "Themes, a, 2 more");
     }
 
     #[test]

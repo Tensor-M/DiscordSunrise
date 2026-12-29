@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use sunrise_abi::{BootStage, SunriseCaps};
+use sunrise_abi::BootStage;
+use sunrise_hooks::missing_features;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::discord::{RunningDiscord, find_running, uses_phoenix};
@@ -123,14 +124,17 @@ pub fn get_status(places: &Places) -> Status {
     }
 }
 
-pub fn count_missing_features(places: &Places) -> Option<usize> {
+pub fn find_missing_features(places: &Places) -> Option<Vec<&'static str>> {
     let phoenix = find_phoenix(places)?;
     let cache = locator_cache_path(&places.sunrise_dir);
     let cache = is_installed(places).then_some(cache.as_path());
-    let found = sunrise_hooks::resolve_binary(&phoenix.exe_path, cache).ok()?;
-    let missing = SunriseCaps::all_verified() - found.caps();
+    let mut found = sunrise_hooks::resolve_binary(&phoenix.exe_path, cache).ok()?;
     let crashes = QuarantineStore::load(&quarantine_store_path(&places.sunrise_dir));
-    Some(missing.names().len() + crashes.quarantined_hooks.len())
+    let core = places.sunrise_dir.join(CORE_DLL);
+    if crashes.made_for == build_key(&phoenix.exe_path, Some(&core)) {
+        found.quarantined_hooks = crashes.quarantined_hooks;
+    }
+    Some(missing_features(&found))
 }
 
 #[derive(Debug, Clone)]
