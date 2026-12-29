@@ -2,6 +2,7 @@ use parking_lot::{Mutex, RwLock};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use sunrise_abi::{
     ContextMenuItemSpec, LocatorTable, MenuTarget, MenuType, OFF_MENU_ITEM_COLOR,
     OFF_MENU_ITEM_DISABLED, Snowflake, UiEvent,
@@ -20,6 +21,7 @@ use crate::title_bar::{ClickVtable, drop_nothing};
 const DANGER: u8 = 2;
 const ITEM_FIELDS: std::ops::Range<usize> = PROPS_AT * 8..ITEM_WORDS * 8;
 const MAX_ITEMS_PER_PLUGIN: usize = 16;
+const REBUILD_TIME: Duration = Duration::from_millis(250);
 const KEYS: [(&str, MenuType); 9] = [
     ("user-menu-", MenuType::User),
     ("member-menu-", MenuType::User),
@@ -82,11 +84,19 @@ struct Opened {
     items: Vec<Shown>,
 }
 
+struct Rebuilt {
+    at: Instant,
+    asked: MenuTarget,
+    target: MenuTarget,
+    items: Vec<Shown>,
+}
+
 static LOOKS: OnceLock<Looks> = OnceLock::new();
 static ORIG_OPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_BUILD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ITEMS: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
 static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
+static REBUILT: Mutex<Option<Rebuilt>> = Mutex::new(None);
 static FIT_ITEMS: RwLock<Option<FitItems>> = RwLock::new(None);
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 static CLICK_VTABLE: ClickVtable = ClickVtable {
@@ -198,15 +208,33 @@ fn target_in(key: &str) -> Option<MenuTarget> {
     })
 }
 
+fn opened_with(builder: Builder) -> Option<(MenuTarget, Vec<Shown>)> {
+    let opened = OPENED.lock();
+    let opened = opened.as_ref().filter(|opened| opened.builder == builder)?;
+    Some((opened.target, still_there(&opened.items)))
+}
+
+fn still_there(shown: &[Shown]) -> Vec<Shown> {
+    let items = ITEMS.lock();
+    shown.iter().filter(|shown| items.iter().any(|it| it.key == shown.key)).cloned().collect()
+}
+
 pub(crate) unsafe fn add_items_for(
     host: &dyn PhoenixHostOps,
     items: &mut MessageItems,
     target: MenuTarget,
 ) {
-    if is_usable(items) && !ITEMS.lock().is_empty() {
-        let (target, shown) = items_for(target);
-        unsafe { add_items(host, items, target, shown) };
+    if !is_usable(items) || ITEMS.lock().is_empty() {
+        return;
     }
+    let mut rebuilt = REBUILT.lock();
+    let last = rebuilt.take_if(|last| last.asked == target && last.at.elapsed() < REBUILD_TIME);
+    let (completed, shown) = match last {
+        Some(last) => (last.target, last.items),
+        None => items_for(target),
+    };
+    unsafe { add_items(host, items, completed, still_there(&shown)) };
+    *rebuilt = Some(Rebuilt { at: Instant::now(), asked: target, target: completed, items: shown });
 }
 
 unsafe fn add_items(
@@ -304,11 +332,7 @@ pub unsafe extern "C" fn sunrise_menu_build_detour(
         "sunrise_menu_build_detour",
         {
             let builder = unsafe { checked_read_at::<Builder>(builder as usize, 0) };
-            let opened = OPENED
-                .lock()
-                .as_ref()
-                .filter(|opened| Some(opened.builder) == builder)
-                .map(|opened| (opened.target, opened.items.clone()));
+            let opened = builder.and_then(opened_with);
             if let (Some((target, shown)), Some(materializer)) = (opened, global_materializer()) {
                 let host = materializer.host().as_ref();
                 unsafe { add_items(host, &mut *items, target, shown) };
@@ -416,7 +440,9 @@ mod tests {
                 SENT.lock().push((event.plugin_id, event.event));
             }
         });
+        static ASKED: AtomicU64 = AtomicU64::new(0);
         register_fit_menu_items(|target, items| {
+            ASKED.fetch_add(1, Ordering::Relaxed);
             let fits = |item: &ContextMenuItemSpec| item.item_id != "hidden";
             (target, items.into_iter().filter(fits).collect())
         });
@@ -435,10 +461,12 @@ mod tests {
         let all = ["Discord's", "menu-a 2", "menu-a 4", "menu-b 1", "menu-b 3", "-", "Discord's"];
         let menu = open(5);
         assert_eq!(labels(&menu), all);
+        assert_eq!(labels(&open(5)), all);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1, "Discord only built the menu again");
 
         let renamed = ContextMenuItemSpec { label: "New name".to_owned(), ..item(FIRST, "2") };
         add_context_menu_item(renamed).unwrap();
-        assert_eq!(labels(&open(5))[1..3], ["New name", "menu-a 4"]);
+        assert_eq!(labels(&open(6))[1..3], ["New name", "menu-a 4"]);
 
         let click = |at: usize| unsafe {
             let data = (*menu.items.add(at))[2] as usize + std::mem::size_of::<ClickCounters>();
@@ -447,14 +475,20 @@ mod tests {
         };
         click(1);
         click(4);
+        let builder = [7, 8];
+        let (target, items) = items_for(user(5));
+        *OPENED.lock() = Some(Opened { builder, target, items });
+        assert!(opened_with([7, 9]).is_none());
+        assert_eq!(opened_with(builder).unwrap().1.len(), 4);
         remove_context_menu_items(FIRST, None);
+        assert_eq!(opened_with(builder).unwrap().1.len(), 2);
         click(1);
         assert_eq!(
             std::mem::take(&mut *SENT.lock()),
             [FIRST, SECOND].map(|id| (id.to_owned(), UiEvent::MenuClick(user(5))))
         );
         remove_context_menu_items(SECOND, Some("1"));
-        assert_eq!(labels(&open(5)), ["Discord's", "menu-b 3", "-", "Discord's"]);
+        assert_eq!(labels(&open(6)), ["Discord's", "menu-b 3", "-", "Discord's"]);
 
         for at in 0..MAX_ITEMS_PER_PLUGIN - 1 {
             add_context_menu_item(item(SECOND, &format!("more-{at}"))).unwrap();
