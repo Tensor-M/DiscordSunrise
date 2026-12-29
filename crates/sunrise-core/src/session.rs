@@ -2988,6 +2988,7 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
             "ACCOUNT_ACTIONS" => perms |= PluginPermission::ACCOUNT_ACTIONS,
             "VOICE_VOLUME" => perms |= PluginPermission::VOICE_VOLUME,
             "ADD_EXPRESSIONS" => perms |= PluginPermission::ADD_EXPRESSIONS,
+            "MESSAGE_DELETE" => perms |= PluginPermission::MESSAGE_DELETE,
             _ if is_host(raw) => perms |= PluginPermission::EXTERNAL_FETCH,
             _ => {}
         }

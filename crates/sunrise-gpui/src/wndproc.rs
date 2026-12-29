@@ -1593,9 +1593,16 @@ pub unsafe extern "system" fn sunrise_wndproc(
                         | WM_LBUTTONUP
                         | WM_CAPTURECHANGED
                 ) {
-                    let refresh_dpi = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
-                    let scale = cached_or_query_dpi_scale(hwnd, refresh_dpi);
+                    let is_press = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+                    let scale = cached_or_query_dpi_scale(hwnd, is_press);
                     if handle_native_pointer_message(hwnd, msg, wparam, lparam, scale) {
+                        return LRESULT(0);
+                    }
+                    if is_press
+                        && crate::chat_delete::is_key_held()
+                        && crate::chat_delete::delete_hovered()
+                    {
+                        CONSUMED_NATIVE_LBUTTON_DOWN.store(true, Ordering::Release);
                         return LRESULT(0);
                     }
                 }

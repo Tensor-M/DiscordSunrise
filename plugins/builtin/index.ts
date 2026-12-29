@@ -7,6 +7,7 @@ import callTimer from "./call-timer.ts";
 import platformIndicators from "./platform-indicators.ts";
 import readAllNotifications from "./read-all-notifications.ts";
 import spotifyControls from "./spotify-controls.ts";
+import quickDelete from "./quick-delete.ts";
 import quickReply from "./quick-reply.ts";
 import gameActivity from "./game-activity.ts";
 import volumeBooster from "./volume-booster.ts";
@@ -21,6 +22,7 @@ export const builtinPlugins: SunrisePlugin<any>[] = [
   platformIndicators,
   readAllNotifications,
   spotifyControls,
+  quickDelete,
   quickReply,
   gameActivity,
   volumeBooster,
@@ -36,6 +38,7 @@ export {
   platformIndicators,
   readAllNotifications,
   spotifyControls,
+  quickDelete,
   quickReply,
   gameActivity,
   volumeBooster,

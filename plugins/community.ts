@@ -28,6 +28,7 @@ const PERMISSIONS = new Set([
   "ACCOUNT_ACTIONS",
   "VOICE_VOLUME",
   "ADD_EXPRESSIONS",
+  "MESSAGE_DELETE",
 ]);
 // Windows cannot make files with the last names, whatever comes after them.
 const RESERVED_IDS = /^(code-highlight|con|prn|aux|nul|com\d|lpt\d)$/;
