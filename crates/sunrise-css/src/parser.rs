@@ -1,6 +1,5 @@
 use sunrise_abi::css::{Combinator, LayerOrder, ThemeImportDiagnostic};
 
-use crate::error::CssError;
 use crate::lexer::{Token, TokenType, tokenize};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,25 +127,6 @@ pub fn parse_stylesheet_with_options(input: &str, options: ParseOptions) -> Styl
     };
     parser.parse_block(None, false);
     parser.ast
-}
-
-pub fn parse_selector_list(input: &str) -> Result<Vec<SelectorAst>, CssError> {
-    let tokens = tokenize(input);
-    let mut parser = Parser {
-        src: input,
-        tokens: &tokens,
-        pos: 0,
-        options: ParseOptions::default(),
-        ast: StylesheetAst::default(),
-    };
-    let selectors = parser.parse_selectors_until(&[TokenType::Eof]);
-    if selectors.is_empty() {
-        return Err(CssError::Parse {
-            line: 1,
-            message: format!("invalid selector: '{input}'"),
-        });
-    }
-    Ok(selectors)
 }
 
 pub fn parse_nth_child(raw: &str) -> Option<(i32, i32)> {

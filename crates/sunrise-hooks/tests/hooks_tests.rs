@@ -4,18 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha256};
 use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
-    CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
-    GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome,
-    LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
-    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
+    CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec,
+    GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome,
+    OFF_DIV_CHILDREN, OFF_DIV_SIZE,
+    OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
-    OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
-    OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
+    OFF_INTERACTIVITY_SIZE,
+    OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
-    OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
+    OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_FOCUS_MESSAGE, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
     OFF_CHAT_STATE_EDIT, RVA_EDIT_HAS_BLANK, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
@@ -23,7 +22,7 @@ use sunrise_abi::{
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_CHAT_IN_SLOT, RVA_ESCAPE_CHANNELS, RVA_ESCAPE_CHANNELS_ACTION,
     RVA_REPLY_JUMP, RVA_SCROLL_TO_MESSAGE, RVA_WORKSPACE_CHATS, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
-    OFF_TOAST_KIND, OFF_TOOLTIP_OPTIONS_SIZE, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_TOAST_KIND, OFF_TOOLTIP_OPTIONS_SIZE, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_VIEW_STACK_LEN, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP, RVA_CHAT_SHOW_WRONG_OPTION,
@@ -33,27 +32,21 @@ use sunrise_abi::{
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
-    RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
-    RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
-    RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
-    RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
-    RVA_ELEM_ID_GUARD_DROP,
-    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
+    RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
+    RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP,
+    RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
-    RVA_GPUI_DIV_NEW, RVA_GPUI_DIV_REQUEST_LAYOUT, RVA_GPUI_STYLE_DEBUG_FMT,
+    RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
-    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
-    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
-    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
-    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
-    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
-    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
-    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
+    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW,
+    RVA_HTTP_TYPING_POLL,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
+    RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_80,
+    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT,
+    RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
-    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY, RVA_TAFFY_CACHE_STORE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE,
+    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
     RVA_TEXT_STYLE_DEBUG_FMT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT,
     RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
     RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
@@ -86,18 +79,47 @@ use sunrise_hooks::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::core::GUID;
 
-fn local_phoenix_exe() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let candidate = std::path::PathBuf::from(base)
-        .join("Discord")
-        .join("phoenix-2.0.101989")
-        .join("Discord.exe");
-    candidate.exists().then_some(candidate)
+const CHECKED_BUILD: &str = "phoenix-2.0.101989";
+
+fn local_phoenix_exes() -> Vec<std::path::PathBuf> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let folders = std::fs::read_dir(std::path::PathBuf::from(base).join("Discord"));
+    let build = |path: &Path| {
+        let version = path.file_name()?.to_str()?.strip_prefix("phoenix-")?.to_owned();
+        version.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u32>>>()
+    };
+    folders
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| build(path) >= build(Path::new(CHECKED_BUILD)))
+        .map(|path| path.join("Discord.exe"))
+        .filter(|exe| exe.exists())
+        .collect()
+}
+
+#[test]
+fn every_newer_phoenix_build_has_all_that_sunrise_needs() {
+    for exe in local_phoenix_exes() {
+        let found = resolve_binary_with_report(&exe, None).expect("solve");
+        let locators = &found.locators;
+        let at = exe.display();
+        assert_eq!(locators.missing_rvas(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.missing_globals(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.missing_offsets(), Vec::<&str>::new(), "{at}");
+        assert_eq!(locators.hook_problems, BTreeMap::new(), "{at}");
+        assert_eq!(found.telemetry_choke_points.missing(), Vec::<&str>::new(), "{at}");
+        assert_eq!(missing_features(locators), Vec::<&str>::new(), "{at}");
+    }
 }
 
 #[test]
 fn real_phoenix_binary_solver_full_verification() {
-    let Some(exe_path_buf) = local_phoenix_exe() else {
+    let is_checked = |exe: &std::path::PathBuf| exe.iter().any(|part| part == CHECKED_BUILD);
+    let Some(exe_path_buf) = local_phoenix_exes().into_iter().find(is_checked) else {
         return;
     };
     let exe_path = exe_path_buf.as_path();
@@ -111,10 +133,9 @@ fn real_phoenix_binary_solver_full_verification() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let cache_path = temp_dir.path().join("locators.cache.json");
 
-    let cold = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+    let cold = resolve_binary_with_report(exe_path, Some(&cache_path))
         .expect("cold solve against phoenix binary");
     assert!(!cold.cache_hit);
-    assert!(!cold.fallback_manifest_used);
 
     let loc = &cold.locators;
     let expected_rvas: &[(&str, u64)] = &[
@@ -128,18 +149,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (sunrise_abi::RVA_CACHED_CHANNEL, 0x115154c0),
         (RVA_GATEWAY_LOOKUP, 0x0beb85c0),
         (RVA_GATEWAY_REGISTRY_BUILDER, 0x0bdf1440),
-        (RVA_HTTP_CLIENT_POLL, 0x00227370),
-        (RVA_HTTP_RESPONSE_POLL, 0x00297deb),
-        (RVA_TAFFY_NODE_STYLE, 0x0cfa5f40),
-        (RVA_TAFFY_COMPUTE_CHILD_LAYOUT, 0x0cf4e140),
-        (RVA_TAFFY_MARK_DIRTY, 0x0cfc4da0),
-        (RVA_TAFFY_CACHE_STORE, 0x12123df0),
-        (RVA_ELEM_ID_PUSH, 0x0b92dd30),
-        (RVA_ELEM_ID_AS_SLICE, 0x0b9d05c0),
-        (RVA_ELEM_ID_GUARD_DROP, 0x0cfdcb40),
         (RVA_GPUI_DIV_NEW, 0x0cfd50a0),
         (RVA_GPUI_DIV_INTO_ANY, 0x0ce9e1f0),
-        (RVA_GPUI_DIV_REQUEST_LAYOUT, 0x0cfd58a0),
         (RVA_GPUI_STYLE_DEFAULT, 0x0cfef7d0),
         (RVA_GPUI_STYLE_DEBUG_FMT, 0x0cfefa00),
         (RVA_GPUI_APP_REFRESH_WINDOWS, 0x0b9268b0),
@@ -147,21 +158,14 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_GPUI_SVG_INTO_ANY, 0x0b526590),
         (RVA_MANA_CX_THEME, 0x0b6d8f80),
         (RVA_MANA_PALETTE_POOL_80, 0x0b572bf0),
-        (RVA_MANA_PALETTE_POOL_64, 0x0b5731e0),
-        (RVA_MANA_THEME_UPDATE, 0x0b5688d0),
-        (RVA_DISCORD_CACHED_VIEWS_A, 0x0b80d400),
-        (RVA_DISCORD_CACHED_VIEWS_B, 0x0b883000),
-        (RVA_DISCORD_DAMAGE_DIFF, 0x0b99a0d0),
-        (RVA_DISCORD_BOUNDS_TREE, 0x0b8e02f0),
-        (RVA_A11Y_TREE_SNAPSHOT, 0x0b3c5a60),
-        (RVA_LEYLINE_MENU_COPY, 0x0ab28180),
-        (RVA_LEYLINE_TEXT_INPUT_COPY, 0x0aaa9a90),
+        (sunrise_abi::RVA_MANA_PALETTE_BUILD, 0x0b6d8410),
+        (sunrise_abi::RVA_SET_THEME_SATURATION, 0x0b569650),
+        (sunrise_abi::RVA_BUILT_IN_THEMES, 0x0d3b1002),
+        (sunrise_abi::RVA_RESOLVE_FONT, 0x0cf774a0),
+        (sunrise_abi::RVA_ADD_FONTS, 0x0ee86760),
         (RVA_SETTINGS_SIDEBAR, 0x0017299a),
         (RVA_SETTINGS_SIDEBAR_COMMIT, 0x00256368),
         (RVA_SETTINGS_SIDEBAR_GROW, 0x0025f600),
-        (RVA_DCOMP_SDR_SWAPCHAIN, 0x119efe00),
-        (RVA_DCOMP_HDR_SWAPCHAIN, 0x119feb90),
-        (RVA_DWRITE_INIT, 0x0ee57410),
         (RVA_ASSET_SOURCE_LOAD, 0x0b4b7d30),
         (RVA_US_RENDER_NAV_ITEM, 0x0009906b),
         (RVA_US_SIDEBAR_ROW_WRAP, 0x00046536),
@@ -171,20 +175,10 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_US_CONTENT, 0x00097d0d),
         (RVA_US_CONTENT_HDR, 0x0009718d),
         (RVA_US_FRAME, 0x0009bb4d),
-        (RVA_SETTINGS_ROW_BUILD, 0x07785728),
         (RVA_SETTINGS_ROW_WRAP, 0x0778f59d),
-        (RVA_SETTINGS_PAGE_TITLE, 0x07797350),
-        (RVA_SETTINGS_PAGE_DESC, 0x077972af),
-        (RVA_SETTINGS_PAGE_SECTION, 0x0779717a),
         (RVA_SETTINGS_SECTION_APPEND, 0x07726ae9),
-        (RVA_SETTINGS_BTN_A, 0x077aa582),
-        (RVA_SETTINGS_BTN_B, 0x07726c5f),
-        (RVA_NATIVE_BADGE_A, 0x0a45a390),
-        (RVA_NATIVE_BADGE_B, 0x07554d0e),
         (RVA_NODE_V_FLEX, 0x0af97d60),
-        (RVA_NODE_H_FLEX, 0x0af95d60),
         (RVA_NODE_SET_ID, 0x0ab55530),
-        (RVA_NODE_PUSH_ANY, 0x0ab55750),
         (RVA_NODE_RENDER, 0x0af46300),
         (RVA_NODE_RENDER_PLAIN, 0x0af1e310),
         (RVA_NODE_SET_NAME, 0x000441c0),
@@ -210,7 +204,6 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_MANA_TEXT, 0x00af2258),
         (RVA_MANA_ICON_INTO_ANY, 0x079816d9),
         (RVA_COMPOSER_APPS, 0x05d3dea0),
-        (RVA_COMPOSER_STICKER, 0x02f95750),
         (RVA_COMPOSER_GIFT_MOUNT_RENDER, 0x01889820),
         (RVA_HTTP_TYPING_POLL, 0x0c5a2390),
         (RVA_TEXT_STYLE_DEBUG_FMT, 0x0cfe0970),
@@ -222,10 +215,6 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_DIV_SET_TOOLTIP, 0x0a5a29a0),
         (RVA_MANA_CHECKBOX, 0x0b42fb30),
         (RVA_MANA_RADIO, 0x0b427f90),
-        (RVA_LEY_PROGRESS_BAR, 0x0aa3f350),
-        (RVA_LEY_SPINNER, 0x0aa3ca20),
-        (RVA_LEY_TOOLTIP, 0x0aadc2b0),
-        (RVA_MANA_ICON, 0x0b2cbe00),
         (RVA_TOAST_NEW, 0x0da7084d),
         (RVA_TOAST_SHOW_FOR, 0x0b05f520),
         (RVA_TITLE_BAR, 0x0e044766),
@@ -294,6 +283,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (sunrise_abi::RVA_MENU_ITEM_NEW, 0x0a0c6b23),
         (sunrise_abi::RVA_MENU_ITEM_WITH_ID, 0x08b5f315),
         (sunrise_abi::RVA_MENU_ITEM_WITH_ICON, 0x08d054f2),
+        (sunrise_abi::RVA_MENU_OPEN, 0x08d748ea),
+        (sunrise_abi::RVA_MENU_BUILD, 0x088d80a0),
         (sunrise_abi::RVA_CREATE_EMOJI, 0x0d67c60d),
         (sunrise_abi::RVA_CREATE_STICKER, 0x0d67cc55),
         (sunrise_abi::RVA_RUNTIME_ENTER, 0x0db917d9),
@@ -341,12 +332,11 @@ fn real_phoenix_binary_solver_full_verification() {
 
     let expected_globals: &[(&str, u64)] = &[
         (GLOBAL_TRACKING_LIVE_BYTES, 0x206674c8),
-        (GLOBAL_GATEWAY_HASHMAP, 0x205607d0),
-        (GLOBAL_ACTION_LIST_HEAD, 0x20667ba0),
         (GLOBAL_VOLUME_SLIDERS, 0x2054be48),
         (GLOBAL_NAME_LINE, 0x148fd9f8),
         (GLOBAL_NAME_LINE_OTHER, 0x148fda28),
         (GLOBAL_PERSON_PICTURE, 0x0da98870),
+        (sunrise_abi::GLOBAL_TEXT_SYSTEM_METHODS, 0x18a4b0b8),
     ];
     assert_eq!(expected_globals.len(), CANONICAL_GLOBAL_KEYS.len());
     for &(key, want) in expected_globals {
@@ -372,20 +362,13 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_NODE_RARE_LAYOUT, 0x210),
         (OFF_NODE_ROLE_OF_NAMES, 4),
         (OFF_PROFILE_USER, 0x258),
-        (OFF_WINDOW_ELEM_ID_STACK, 0x3c60),
-        (OFF_WINDOW_ELEM_HASH_STACK, 0x4168),
-        (OFF_WINDOW_LAYOUT_FRAME_STACK, 0x18e0),
         (OFF_DIV_SIZE, 136),
         (OFF_INTERACTIVITY_SIZE, 1272),
         (OFF_DIV_CHILDREN, 64),
         (OFF_STYLE_SIZE, 640),
-        (OFF_INTERACTIVITY_STYLE_PTR, 0x448),
-        (OFF_INTERACTIVITY_ELEMENT_ID, 0x3c8),
         (OFF_INTERACTIVITY_HITBOX, 0x4ef),
         (OFF_INTERACTIVITY_SCROLL_OFFSET, 0x470),
         (OFF_INTERACTIVITY_CONTENT_SIZE, 0x450),
-        (OFF_DRAWABLE_DIV_INNER, 0x88),
-        (OFF_DRAWABLE_DIV_INTERACTIVITY, 0x90),
         (OFF_WINDOW_INVALIDATOR, 0x3980),
         (OFF_INVALIDATOR_DIRTY, 0x71),
         (OFF_APP_WINDOWS, 0x108),
@@ -427,6 +410,8 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_MESSAGE_TEXT_LEN, 0x1e0),
         (sunrise_abi::OFF_MENU_EXPRESSION, 0x60),
         (sunrise_abi::OFF_MENU_MESSAGE, 0x98),
+        (sunrise_abi::OFF_MENU_ITEM_COLOR, 0x20e),
+        (sunrise_abi::OFF_MENU_ITEM_DISABLED, 0x203),
         (sunrise_abi::OFF_HTTP_CLIENT, 0x7e0),
         (OFF_TOAST_KIND, 0x7b),
         (OFF_TOAST_ID, 0x60),
@@ -436,11 +421,14 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_CLICKABLE_NO_DRAG, 0x2d4),
         (OFF_TITLE_BAR_UPDATE_ICON, 166),
         (OFF_MANA_PALETTE_SIZE, 3012),
+        (sunrise_abi::OFF_THEME_SATURATION, 0xa8),
+        (sunrise_abi::OFF_FONTS_VERSION, 0x10),
+        (sunrise_abi::OFF_BUILT_IN_THEME_SIZE, 0xc28),
+        (sunrise_abi::OFF_BUILT_IN_THEME_COUNT, 4),
+        (sunrise_abi::OFF_BUILT_IN_THEME_PALETTE, 0x60),
         (OFF_MANA_SWITCH_DESC_SIZE, 48),
         (OFF_MANA_CHECKBOX_DESC_SIZE, 48),
         (OFF_MANA_RADIO_DESC_SIZE, 88),
-        (OFF_LEY_PROGRESS_BAR_DESC_SIZE, 192),
-        (OFF_LEY_SPINNER_DESC_SIZE, 144),
     ];
     assert_eq!(expected_offsets.len(), CANONICAL_OFFSET_KEYS.len());
     for &(key, want) in expected_offsets {
@@ -496,6 +484,7 @@ fn real_phoenix_binary_solver_full_verification() {
 
     let expected_caps = SunriseCaps::all_verified();
     assert_eq!(loc.caps(), expected_caps);
+    assert_eq!(loc.hook_problems, BTreeMap::new());
 
     assert_eq!(cold.telemetry_choke_points.sentry_hook_minidump, Some(0x11ce9390));
     assert_eq!(cold.telemetry_choke_points.live_minidump_writer, Some(0x11ceab0e));
@@ -505,14 +494,15 @@ fn real_phoenix_binary_solver_full_verification() {
     assert_eq!(cold.telemetry_choke_points.metrics, send(0x0c585ff0, 0x338));
     assert_eq!(cold.telemetry_choke_points.as_rva_list().len(), 5);
 
-    let warm = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+    let warm = resolve_binary_with_report(exe_path, Some(&cache_path))
         .expect("warm cache load");
     assert!(warm.cache_hit);
     assert_eq!(warm.locators, cold.locators);
     assert!(
-        warm.timings.total_ms < 5.0,
-        "warm cache reload took {:.2} ms (budget < 5 ms)",
-        warm.timings.total_ms
+        warm.timings.total_ms * 20.0 < cold.timings.total_ms,
+        "warm cache reload took {:.2} ms, cold solve {:.2} ms",
+        warm.timings.total_ms,
+        cold.timings.total_ms
     );
 
     eprintln!(
@@ -607,35 +597,6 @@ fn iced_x86_relocation_and_live_trampoline_execution() {
     assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
     assert_eq!(unsafe { entry_fn(11, 22) }, 40);
     assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
-}
-
-#[test]
-fn ed25519_signed_fallback_manifest_verification() {
-    let secret_bytes = [7u8; 32];
-    let signing_key = SigningKey::from_bytes(&secret_bytes);
-    let pubkey_bytes = signing_key.verifying_key().to_bytes();
-
-    let mut locators = LocatorTable::default();
-    locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x069901c0);
-    let sha = "a".repeat(64);
-
-    let signed = sign_fallback_manifest(&sha, 1_766_000_000, locators.clone(), &signing_key)
-        .expect("sign manifest");
-    let raw = serde_json::to_vec(&signed).expect("serialize manifest");
-
-    let verified = verify_fallback_manifest(&raw, &sha, &pubkey_bytes).expect("verify manifest");
-    assert_eq!(verified, locators);
-
-    assert!(verify_fallback_manifest(&raw, &"b".repeat(64), &pubkey_bytes).is_err());
-
-    let mut wrong_key = pubkey_bytes;
-    wrong_key[0] ^= 0xFF;
-    assert!(verify_fallback_manifest(&raw, &sha, &wrong_key).is_err());
-
-    let mut tampered = signed.clone();
-    tampered.locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x1234);
-    let tampered_raw = serde_json::to_vec(&tampered).expect("serialize tampered");
-    assert!(verify_fallback_manifest(&tampered_raw, &sha, &pubkey_bytes).is_err());
 }
 
 #[test]
@@ -1278,38 +1239,7 @@ fn restart_after_update_goes_through_launcher() {
 }
 
 #[test]
-fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
-    let fake_ca_der = b"SUNRISE-EPHEMERAL-CA-DER-BYTES";
-    let mut hasher = Sha256::new();
-    hasher.update(fake_ca_der);
-    let pin: [u8; 32] = hasher.finalize().into();
-
-    assert!(should_allow_pinned_loopback_cert(
-        &[b"leaf-der", fake_ca_der],
-        Some("discord.com"),
-        &pin
-    ));
-    assert!(should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("gateway.discord.gg"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("example.com"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[b"wrong-ca"],
-        Some("discord.com"),
-        &pin
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[fake_ca_der],
-        Some("sentry.discord.com"),
-        &pin
-    ));
-
+fn relaunch_bounce_and_telemetry_guard() {
     let launcher = Path::new(r"C:\Sunrise\sunrise-launcher.exe");
     match classify_process_launch(
         Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
@@ -1405,63 +1335,6 @@ fn cert_pinning_relaunch_bounce_actions_and_telemetry_guard() {
     };
     assert_eq!(ret_ptr, dump_sret.as_mut_ptr() as *mut u8);
     assert_eq!(dump_sret[0], u64::MAX);
-
-    static ACTION_NAME_A: &[u8] = b"sunrise::ToggleDrawer";
-    static ACTION_NAME_B: &[u8] = b"sunrise::OpenPicker";
-    unsafe extern "C" fn dummy_action_builder() {}
-    unsafe extern "C" fn ctor_a() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_A.as_ptr(),
-            name_len: ACTION_NAME_A.len(),
-            builder_ptr: dummy_action_builder as *const () as usize,
-            type_id_or_vtable: 0x1111,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_b() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_B.as_ptr(),
-            name_len: ACTION_NAME_B.len(),
-            builder_ptr: dummy_action_builder as *const () as usize,
-            type_id_or_vtable: 0x2222,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_invalid() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_A.as_ptr(),
-            name_len: ACTION_NAME_A.len(),
-            builder_ptr: 0,
-            type_id_or_vtable: 0,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-
-    let mut head: *mut ActionListNode = std::ptr::null_mut();
-    let registrar = unsafe { ActionListRegistrar::from_raw_head(&mut head) }.unwrap();
-    assert!(registrar.register_action(ctor_invalid).is_err());
-    registrar.register_action(ctor_a).unwrap();
-    registrar.register_action(ctor_b).unwrap();
-    assert_eq!(registrar.registered_count(), 2);
-    assert!(!head.is_null());
-    let first_ctor_slot = unsafe { (*head).ctor_slot };
-    assert!(!first_ctor_slot.is_null());
-    assert_eq!(unsafe { *first_ctor_slot } as usize, ctor_b as *const () as usize);
-    let walked = unsafe { walk_action_list(&head) };
-    assert_eq!(walked.len(), 2);
-    let names: Vec<String> = walked
-        .iter()
-        .map(|d| {
-            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
-            String::from_utf8_lossy(s).into_owned()
-        })
-        .collect();
-    assert_eq!(names, vec!["sunrise::OpenPicker", "sunrise::ToggleDrawer"]);
-
-    let _unused: BTreeMap<String, usize> = BTreeMap::new();
 }
 
 #[test]
@@ -1806,96 +1679,4 @@ fn tracking_allocator_bridge_rejects_misaligned_and_overflowing_inputs() {
     }
     assert_eq!(ALLOC_CALLS.load(Ordering::Acquire), 0);
     assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn action_list_rejects_misaligned_pointers_and_skips_zeroed_ctor_slot() {
-    static NAME_ONE: &[u8] = b"sunrise::FirstValid";
-    static NAME_TWO: &[u8] = b"sunrise::SecondValid";
-    unsafe extern "C" fn dummy_builder() {}
-
-    unsafe extern "C" fn ctor_one() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: NAME_ONE.as_ptr(),
-            name_len: NAME_ONE.len(),
-            builder_ptr: dummy_builder as *const () as usize,
-            type_id_or_vtable: 1,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_two() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: NAME_TWO.as_ptr(),
-            name_len: NAME_TWO.len(),
-            builder_ptr: dummy_builder as *const () as usize,
-            type_id_or_vtable: 2,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-
-    // Misaligned head_slot and node pointers must return HooksError::Gateway.
-    let mut raw_buf = [0u64; 8];
-    let misaligned_head =
-        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut *mut ActionListNode;
-    let misaligned_node =
-        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut ActionListNode;
-    let mut valid_head: *mut ActionListNode = std::ptr::null_mut();
-    let mut valid_node = ActionListNode::new(std::ptr::null());
-
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_raw_head(misaligned_head) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_resolved(0x1000_0000, 0x1001) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_resolved(usize::MAX - 8, 0x100) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { prepend_action_node(misaligned_head, &mut valid_node) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { prepend_action_node(&mut valid_head, misaligned_node) },
-        Err(HooksError::Gateway(_))
-    ));
-
-    // walk_action_list must return empty on misaligned head_slot.
-    let empty_walk = unsafe { walk_action_list(misaligned_head as *const *mut ActionListNode) };
-    assert!(empty_walk.is_empty());
-
-    // Build a list: valid_one -> zeroed_ctor -> misaligned_ctor -> valid_two -> misaligned_next.
-    let ctor_slot_one: Option<ActionCtorFn> = Some(ctor_one);
-    let ctor_slot_zeroed: Option<ActionCtorFn> = None;
-    let ctor_slot_two: Option<ActionCtorFn> = Some(ctor_two);
-    let misaligned_ctor_slot =
-        unsafe { (raw_buf.as_ptr() as *const u8).add(1) } as *const ActionCtorFn;
-
-    let mut node_two = ActionListNode::new(&ctor_slot_two as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_two.next.store(misaligned_node, Ordering::Release);
-
-    let mut node_misaligned_ctor = ActionListNode::new(misaligned_ctor_slot);
-    node_misaligned_ctor.next.store(&mut node_two, Ordering::Release);
-
-    let mut node_zeroed = ActionListNode::new(&ctor_slot_zeroed as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_zeroed.next.store(&mut node_misaligned_ctor, Ordering::Release);
-
-    let mut node_one = ActionListNode::new(&ctor_slot_one as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_one.next.store(&mut node_zeroed, Ordering::Release);
-
-    let head: *mut ActionListNode = &mut node_one;
-    let walked = unsafe { walk_action_list(&head) };
-    let names: Vec<String> = walked
-        .iter()
-        .map(|d| {
-            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
-            String::from_utf8_lossy(s).into_owned()
-        })
-        .collect();
-    assert_eq!(names, vec!["sunrise::FirstValid", "sunrise::SecondValid"]);
 }

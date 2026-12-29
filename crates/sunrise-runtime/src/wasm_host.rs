@@ -1,3 +1,5 @@
+mod events;
+
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
@@ -30,6 +32,7 @@ use crate::js_host::ExternalFetchHandler;
 use crate::permissions::{PermissionBroker, enforce_caller_scope};
 use crate::slot_evaluator::SlotEvaluator;
 use crate::template_eval::parse_expr_value_json;
+use crate::wasm_info::WasmPluginInfo;
 
 wasmtime::component::bindgen!({
     path: "../../wit/sunrise-plugin.wit",
@@ -83,7 +86,7 @@ pub struct WasmPluginState {
     pub registered_styles: Arc<Mutex<Vec<String>>>,
     pub svg_quotas: Arc<Mutex<PluginSvgQuotaTracker>>,
     pub limits: StoreLimits,
-    describe_only: bool,
+    is_waiting: Arc<AtomicBool>,
     modal_gesture_armed: bool,
     plugins: Weak<LoadedPlugins>,
     time_limit: Duration,
@@ -93,16 +96,11 @@ pub struct WasmPluginState {
 }
 
 impl WasmPluginState {
-    fn reject_if_describe(&self, op: &str) -> Result<(), String> {
-        if self.describe_only {
-            return Err(format!("{op} is not available during describe"));
-        }
-        Ok(())
-    }
-
     fn wait_for<T>(&mut self, run: impl FnOnce(&Self) -> T) -> T {
         let started = Instant::now();
+        self.is_waiting.store(true, Ordering::Release);
         let result = run(self);
+        self.is_waiting.store(false, Ordering::Release);
         let waited = started.elapsed().min(self.wait_left);
         self.wait_left -= waited;
         self.deadline += waited;
@@ -159,9 +157,6 @@ impl sunrise::plugin::types::Host for WasmPluginState {}
 
 impl sunrise::plugin::host::Host for WasmPluginState {
     fn log(&mut self, level: sunrise::plugin::types::LogLevel, message: String) {
-        if self.describe_only {
-            return;
-        }
         let lvl = match level {
             sunrise::plugin::types::LogLevel::Trace => "trace",
             sunrise::plugin::types::LogLevel::Debug => "debug",
@@ -173,14 +168,14 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn current_user_id(&mut self) -> Option<u64> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge.current_user_id()
     }
 
     fn get_user(&mut self, id: u64) -> Option<sunrise::plugin::types::UserSnapshot> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge.get_user(id).map(|u| sunrise::plugin::types::UserSnapshot {
@@ -193,7 +188,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_guild(&mut self, id: u64) -> Option<sunrise::plugin::types::GuildSnapshot> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge.get_guild(id).map(|g| sunrise::plugin::types::GuildSnapshot {
@@ -209,7 +204,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_channel(&mut self, id: u64) -> Option<sunrise::plugin::types::ChannelSnapshot> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge.get_channel(id).map(|c| sunrise::plugin::types::ChannelSnapshot {
@@ -221,7 +216,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_message(&mut self, id: u64) -> Option<sunrise::plugin::types::MessageSnapshot> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge.get_message(id).map(|m| sunrise::plugin::types::MessageSnapshot {
@@ -237,7 +232,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_member_json(&mut self, guild_id: u64, user_id: u64) -> Option<String> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge
@@ -246,7 +241,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_voice_state_json(&mut self, user_id: u64) -> Option<String> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge
@@ -255,7 +250,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_presence_json(&mut self, user_id: u64) -> Option<String> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return None;
         }
         self.bridge
@@ -264,21 +259,21 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn get_relationships_json(&mut self) -> String {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return "[]".to_owned();
         }
         serde_json::to_string(&self.bridge.get_relationships()).unwrap_or_else(|_| "[]".to_owned())
     }
 
     fn is_message_deleted(&mut self, id: u64) -> bool {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return false;
         }
         self.bridge.is_message_deleted(id)
     }
 
     fn get_message_edits_json(&mut self, id: u64) -> String {
-        if self.describe_only || !self.broker.has(PluginPermission::STORE_READ) {
+        if !self.broker.has(PluginPermission::STORE_READ) {
             return "[]".to_owned();
         }
         serde_json::to_string(&self.bridge.get_message_edits(id)).unwrap_or_else(|_| "[]".to_owned())
@@ -299,7 +294,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         key: String,
         value_json: String,
     ) -> Result<(), String> {
-        self.reject_if_describe("set-target-meta")?;
         let eff_scope = enforce_caller_scope(&self.plugin_id, Some(&scope))
             .map_err(|e| e.to_string())?;
         self.bridge
@@ -317,9 +311,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         target_id: u64,
         key: String,
     ) -> Option<String> {
-        if self.describe_only {
-            return None;
-        }
         let eff_scope = enforce_caller_scope(&self.plugin_id, Some(&scope)).ok()?;
         self.bridge.get_meta(eff_scope, target_id, &key)
     }
@@ -332,7 +323,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         size: sunrise::plugin::types::IntrinsicSize,
         policy: sunrise::plugin::types::ScrollPolicy,
     ) -> Result<(), String> {
-        self.reject_if_describe("commit-ui-ops")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "commit-ui-ops")
             .map_err(|e| e.to_string())?;
@@ -366,7 +356,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         template: sunrise::plugin::types::TemplateDef,
     ) -> Result<(), String> {
-        self.reject_if_describe("mount-template")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "mount-template")
             .map_err(|e| e.to_string())?;
@@ -433,7 +422,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn unmount_target(&mut self, slot_id: String, target_id: Option<u64>) -> Result<(), String> {
-        self.reject_if_describe("unmount-target")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "unmount-target")
             .map_err(|e| e.to_string())?;
@@ -445,9 +433,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn slot_status(&mut self, slot_id: String) -> String {
-        if self.describe_only {
-            return "Unavailable".to_owned();
-        }
         match self.bridge.slot_status(&slot_id) {
             sunrise_abi::SlotStatus::ActiveNative => "ActiveNative".to_owned(),
             sunrise_abi::SlotStatus::DegradedOverlay => "DegradedOverlay".to_owned(),
@@ -456,7 +441,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn register_svg_asset(&mut self, asset_path: String, svg_bytes: Vec<u8>) -> Result<(), String> {
-        self.reject_if_describe("register-svg-asset")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "register-svg-asset")
             .map_err(|e| e.to_string())?;
@@ -483,7 +467,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         button: sunrise::plugin::types::ChatbarButtonSpec,
     ) -> Result<(), String> {
-        self.reject_if_describe("upsert-chatbar-button")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "upsert-chatbar-button")
             .map_err(|e| e.to_string())?;
@@ -508,7 +491,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn remove_chatbar_button(&mut self, button_id: String) -> Result<(), String> {
-        self.reject_if_describe("remove-chatbar-button")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "remove-chatbar-button")
             .map_err(|e| e.to_string())?;
@@ -521,15 +503,18 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         item: sunrise::plugin::types::ContextMenuItemSpec,
     ) -> Result<(), String> {
-        self.reject_if_describe("add-context-menu-item")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "add-context-menu-item")
             .map_err(|e| e.to_string())?;
         let spec = ContextMenuItemSpec {
             item_id: item.item_id,
             plugin_id: self.plugin_id.clone(),
-            label: item.label,
-            danger: item.danger,
+            menus: item.menus.into_iter().map(events::from_wit_menu).collect(),
+            label: item.look.label,
+            icon: item.look.icon,
+            danger: item.look.danger,
+            disabled: item.look.disabled,
+            has_filter: item.has_filter,
             handler_id: item.handler_id,
         };
         self.bridge
@@ -537,11 +522,19 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             .map_err(|e| e.to_string())
     }
 
+    fn remove_context_menu_item(&mut self, item_id: String) -> Result<(), String> {
+        self.broker
+            .require(PluginPermission::UI_SLOTS, "remove-context-menu-item")
+            .map_err(|e| e.to_string())?;
+        self.bridge
+            .remove_context_menu_item(&self.plugin_id, &item_id)
+            .map_err(|e| e.to_string())
+    }
+
     fn register_settings_section(
         &mut self,
         section: sunrise::plugin::types::SettingsSectionSpec,
     ) -> Result<(), String> {
-        self.reject_if_describe("register-settings-section")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "register-settings-section")
             .map_err(|e| e.to_string())?;
@@ -566,7 +559,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         defs: Vec<sunrise::plugin::types::PluginSettingDef>,
     ) -> Result<(), String> {
-        self.reject_if_describe("register-settings-schema")?;
         let converted = defs
             .into_iter()
             .map(|d| PluginSettingDef {
@@ -610,7 +602,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn open_modal(&mut self, modal: sunrise::plugin::types::ModalSpec) -> Result<(), String> {
-        self.reject_if_describe("open-modal")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "open-modal")
             .map_err(|e| e.to_string())?;
@@ -654,7 +645,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn close_modal(&mut self, modal_id: Option<String>) -> Result<(), String> {
-        self.reject_if_describe("close-modal")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "close-modal")
             .map_err(|e| e.to_string())?;
@@ -667,7 +657,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         rule: sunrise::plugin::types::GuiMutationRule,
     ) -> Result<(), String> {
-        self.reject_if_describe("upsert-gui-mutation")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "upsert-gui-mutation")
             .map_err(|e| e.to_string())?;
@@ -704,7 +693,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn remove_gui_mutation(&mut self, rule_id: String) -> Result<(), String> {
-        self.reject_if_describe("remove-gui-mutation")?;
         self.broker
             .require(PluginPermission::UI_SLOTS, "remove-gui-mutation")
             .map_err(|e| e.to_string())?;
@@ -717,7 +705,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         rule: sunrise::plugin::types::EndpointRuleSpec,
     ) -> Result<(), String> {
-        self.reject_if_describe("upsert-endpoint-rule")?;
         self.broker
             .require(PluginPermission::REST_INTERCEPT, "upsert-endpoint-rule")
             .map_err(|e| e.to_string())?;
@@ -737,7 +724,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn remove_endpoint_rule(&mut self, rule_id: String) -> Result<(), String> {
-        self.reject_if_describe("remove-endpoint-rule")?;
         self.broker
             .require(PluginPermission::REST_INTERCEPT, "remove-endpoint-rule")
             .map_err(|e| e.to_string())?;
@@ -752,7 +738,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         source: String,
         layer: u8,
     ) -> Result<(), String> {
-        self.reject_if_describe("upsert-stylesheet")?;
         self.broker
             .require(PluginPermission::STYLESHEETS, "upsert-stylesheet")
             .map_err(|e| e.to_string())?;
@@ -783,7 +768,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn remove_stylesheet(&mut self, style_id: String) -> Result<(), String> {
-        self.reject_if_describe("remove-stylesheet")?;
         self.broker
             .require(PluginPermission::STYLESHEETS, "remove-stylesheet")
             .map_err(|e| e.to_string())?;
@@ -797,7 +781,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn set_stylesheet_enabled(&mut self, style_id: String, enabled: bool) -> Result<(), String> {
-        self.reject_if_describe("set-stylesheet-enabled")?;
         self.broker
             .require(PluginPermission::STYLESHEETS, "set-stylesheet-enabled")
             .map_err(|e| e.to_string())?;
@@ -809,14 +792,13 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn kv_get(&mut self, key: String) -> Option<String> {
-        if self.describe_only || !self.broker.has(PluginPermission::STORAGE_KV) {
+        if !self.broker.has(PluginPermission::STORAGE_KV) {
             return None;
         }
         self.bridge.kv_get(&self.plugin_id, &key).ok().flatten()
     }
 
     fn kv_set(&mut self, key: String, value_json: String) -> Result<(), String> {
-        self.reject_if_describe("kv-set")?;
         self.broker
             .require(PluginPermission::STORAGE_KV, "kv-set")
             .map_err(|e| e.to_string())?;
@@ -826,7 +808,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn kv_delete(&mut self, key: String) -> Result<(), String> {
-        self.reject_if_describe("kv-delete")?;
         self.broker
             .require(PluginPermission::STORAGE_KV, "kv-delete")
             .map_err(|e| e.to_string())?;
@@ -839,18 +820,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         req: sunrise::plugin::types::RestRequest,
     ) -> Result<sunrise::plugin::types::RestResponse, String> {
-        self.reject_if_describe("send-rest")?;
-        let method = HttpMethod::parse(&req.method).ok_or_else(|| format!("bad method {}", req.method))?;
-        let mut headers = BTreeMap::new();
-        for pair in req.headers {
-            headers.insert(pair.name, pair.value);
-        }
-        let abi_req = RestRequest {
-            method,
-            path: req.path,
-            headers,
-            body: req.body,
-        };
+        let abi_req = events::from_wit_request(req)?;
         let checked = self
             .broker
             .check_rest_request(&abi_req)
@@ -871,15 +841,7 @@ impl sunrise::plugin::host::Host for WasmPluginState {
             })
             .map_err(|e| e.to_string())?
             .scrubbed();
-        Ok(sunrise::plugin::types::RestResponse {
-            status: resp.status,
-            headers: resp
-                .headers
-                .into_iter()
-                .map(|(name, value)| sunrise::plugin::types::HeaderPair { name, value })
-                .collect(),
-            body: resp.body,
-        })
+        Ok(events::to_wit_response(&resp))
     }
 
     fn enqueue_synthetic_gateway(
@@ -887,7 +849,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         event_name: String,
         payload_json: String,
     ) -> Result<(), String> {
-        self.reject_if_describe("enqueue-synthetic-gateway")?;
         self.broker
             .require(PluginPermission::GATEWAY_REPLAY, "enqueue-synthetic-gateway")
             .map_err(|e| e.to_string())?;
@@ -901,7 +862,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn fetch_url(&mut self, url: String, options_json: Option<String>) -> Result<String, String> {
-        self.reject_if_describe("fetch-url")?;
         let access = self
             .broker
             .check_network_url_access(&url)
@@ -929,7 +889,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         &mut self,
         cmd: sunrise::plugin::types::CommandDef,
     ) -> Result<(), String> {
-        self.reject_if_describe("register-command")?;
         self.broker
             .require(PluginPermission::COMMANDS, "register-command")
             .map_err(|e| e.to_string())?;
@@ -944,7 +903,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn unregister_commands(&mut self) -> Result<(), String> {
-        self.reject_if_describe("unregister-commands")?;
         self.broker
             .require(PluginPermission::COMMANDS, "unregister-commands")
             .map_err(|e| e.to_string())?;
@@ -961,7 +919,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         shortcut: String,
         handler: u32,
     ) -> Result<(), String> {
-        self.reject_if_describe("register-keybind")?;
         self.broker
             .require(PluginPermission::KEYBINDS, "register-keybind")
             .map_err(|e| e.to_string())?;
@@ -977,7 +934,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn unregister_keybinds(&mut self) -> Result<(), String> {
-        self.reject_if_describe("unregister-keybinds")?;
         self.broker
             .require(PluginPermission::KEYBINDS, "unregister-keybinds")
             .map_err(|e| e.to_string())?;
@@ -987,7 +943,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn set_rpc_activity(&mut self, activity_json: String) -> Result<(), String> {
-        self.reject_if_describe("set-rpc-activity")?;
         self.broker
             .require(PluginPermission::LOCAL_IPC, "set-rpc-activity")
             .map_err(|e| e.to_string())?;
@@ -999,7 +954,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
     }
 
     fn clear_rpc_activity(&mut self) -> Result<(), String> {
-        self.reject_if_describe("clear-rpc-activity")?;
         self.broker
             .require(PluginPermission::LOCAL_IPC, "clear-rpc-activity")
             .map_err(|e| e.to_string())?;
@@ -1014,9 +968,6 @@ impl sunrise::plugin::host::Host for WasmPluginState {
         message: String,
         duration_ms: u32,
     ) {
-        if self.describe_only {
-            return;
-        }
         let abi_level = match level {
             sunrise::plugin::types::NoticeLevel::Info => NoticeLevel::Info,
             sunrise::plugin::types::NoticeLevel::Success => NoticeLevel::Success,
@@ -1046,10 +997,16 @@ enum LoadedWasmPlugin {
     },
 }
 
-type PluginSlot = Arc<Mutex<Option<LoadedWasmPlugin>>>;
-type LoadedPlugins = Mutex<FxHashMap<String, PluginSlot>>;
+struct PluginSlot {
+    plugin: Mutex<Option<LoadedWasmPlugin>>,
+    is_waiting: Arc<AtomicBool>,
+    has_crashed: AtomicBool,
+    hears: events::Hears,
+}
 
-fn find_plugin(plugins: &LoadedPlugins, plugin_id: &str) -> Result<PluginSlot, RuntimeError> {
+type LoadedPlugins = Mutex<FxHashMap<String, Arc<PluginSlot>>>;
+
+fn find_plugin(plugins: &LoadedPlugins, plugin_id: &str) -> Result<Arc<PluginSlot>, RuntimeError> {
     let plugin = plugins.lock().get(plugin_id).cloned();
     plugin.ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))
 }
@@ -1134,7 +1091,7 @@ fn add_command(
         let not_found = || RuntimeError::PluginNotFound(plugin_id.clone());
         let plugins = plugins.upgrade().ok_or_else(not_found)?;
         let plugin = find_plugin(&plugins, &plugin_id)?;
-        let mut plugin = plugin.lock();
+        let mut plugin = plugin.plugin.lock();
         plugin
             .as_mut()
             .ok_or_else(not_found)?
@@ -1160,27 +1117,6 @@ pub fn detect_wasm_format(wasm_bytes: &[u8]) -> Result<WasmArtifactFormat, Runti
             "unsupported wasm binary version: {ver:02x?}"
         ))),
     }
-}
-
-type OpenCorePlugin = (
-    Store<StoreLimits>,
-    wasmtime::Instance,
-    sunrise::plugin::types::PluginInfo,
-);
-type OpenComponent = (
-    Store<WasmPluginState>,
-    SunrisePlugin,
-    sunrise::plugin::types::PluginInfo,
-);
-
-#[derive(Debug, Clone, serde::Deserialize)]
-struct CorePluginInfoJson {
-    id: String,
-    name: String,
-    version: String,
-    description: String,
-    #[serde(default)]
-    permissions: Vec<String>,
 }
 
 struct EngineBundle {
@@ -1367,77 +1303,43 @@ impl WasmHost {
         wasmtime::Module::new(engine, wasm_bytes).map_err(|e| RuntimeError::Wasm(e.to_string()))
     }
 
-    pub fn describe_wasm_plugin(
-        &self,
-        wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        Ok(match detect_wasm_format(wasm_bytes)? {
-            WasmArtifactFormat::Component => {
-                let broker = PermissionBroker::from_scopes("", &[])?;
-                self.open_component(broker, wasm_bytes)?.2
-            }
-            WasmArtifactFormat::Core => self.open_core_plugin(wasm_bytes)?.2,
-        })
-    }
-
     pub fn load_wasm_plugin_bytes(
         &self,
         broker: PermissionBroker,
         wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        match detect_wasm_format(wasm_bytes)? {
-            WasmArtifactFormat::Component => self.load_component_bytes(broker, wasm_bytes),
-            WasmArtifactFormat::Core => self.load_core_plugin_bytes(broker, wasm_bytes),
+    ) -> Result<WasmPluginInfo, RuntimeError> {
+        let info = WasmPluginInfo::read(wasm_bytes)?;
+        if info.id != broker.plugin_id() {
+            return Err(RuntimeError::Wasm(format!(
+                "plugin id {:?} does not match host-assigned id {:?}",
+                info.id,
+                broker.plugin_id()
+            )));
         }
+        match detect_wasm_format(wasm_bytes)? {
+            WasmArtifactFormat::Component => self.load_component_bytes(broker, &info, wasm_bytes)?,
+            WasmArtifactFormat::Core => self.load_core_plugin_bytes(broker, &info, wasm_bytes)?,
+        }
+        Ok(info)
     }
 
-    fn open_core_plugin(&self, wasm_bytes: &[u8]) -> Result<OpenCorePlugin, RuntimeError> {
+    fn load_core_plugin_bytes(
+        &self,
+        broker: PermissionBroker,
+        info: &WasmPluginInfo,
+        wasm_bytes: &[u8],
+    ) -> Result<(), RuntimeError> {
         let bundle = self.ensure_engine()?;
         let module = self.load_or_compile_core_module(&bundle.engine, wasm_bytes)?;
-        let limits = self.make_limits();
-        let mut store = Store::new(&bundle.engine, limits);
+        let mut store = Store::new(&bundle.engine, self.make_limits());
         store.limiter(|lim| lim);
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let instance = wasmtime::Instance::new(&mut store, &module, &[])
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let describe_fn = instance
-            .get_typed_func::<(), i64>(&mut store, "sunrise_describe")
-            .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let packed = describe_fn
-            .call(&mut store, ())
-            .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let desc_json = read_and_free_packed_string(&mut store, &instance, packed as u64)?
-            .ok_or_else(|| RuntimeError::Wasm("sunrise_describe returned null".to_owned()))?;
-        let parsed: CorePluginInfoJson = serde_json::from_str(&desc_json)?;
-        let info = sunrise::plugin::types::PluginInfo {
-            id: parsed.id,
-            name: parsed.name,
-            version: parsed.version,
-            description: parsed.description,
-            permissions: parsed.permissions,
-        };
-        check_plugin_id(&info)?;
-        Ok((store, instance, info))
-    }
-
-    pub fn load_core_plugin_bytes(
-        &self,
-        broker: PermissionBroker,
-        wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        let expected_id = broker.plugin_id().to_owned();
-        validate_plugin_id_syntax(&expected_id)?;
-        let (mut store, instance, info) = self.open_core_plugin(wasm_bytes)?;
-        if info.id != expected_id {
-            return Err(RuntimeError::Wasm(format!(
-                "plugin describe() id {:?} does not match host-assigned id {:?}",
-                info.id, expected_id
-            )));
-        }
         let on_start = instance
             .get_typed_func::<(), i32>(&mut store, "sunrise_on_start")
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let plugin_id = expected_id;
+        let plugin_id = info.id.clone();
         let _ = self.unload_plugin(&plugin_id);
         store.set_epoch_deadline(self.config.epoch_deadline_ticks);
         let rc = on_start
@@ -1450,20 +1352,18 @@ impl WasmHost {
             });
         }
         let commands = read_core_commands(&mut store, &instance)?;
-        self.add_plugin(
-            &plugin_id,
-            LoadedWasmPlugin::Core {
-                store,
-                instance,
-                epoch_deadline_ticks: self.config.epoch_deadline_ticks,
-            },
-        );
+        let plugin = LoadedWasmPlugin::Core {
+            store,
+            instance,
+            epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+        };
+        self.add_plugin(info, plugin, Arc::default(), events::Hears::new(&broker, &info.events));
         if commands.is_empty() {
-            return Ok(info);
+            return Ok(());
         }
         if let Err(err) = broker.require(PluginPermission::COMMANDS, "sunrise_commands") {
             self.bridge.log_plugin(&plugin_id, "warn", &err.to_string());
-            return Ok(info);
+            return Ok(());
         }
         for mut def in commands {
             def.plugin_id.clone_from(&plugin_id);
@@ -1473,18 +1373,22 @@ impl WasmHost {
                 return Err(err);
             }
         }
-        Ok(info)
+        Ok(())
     }
 
-    fn open_component(
+    fn load_component_bytes(
         &self,
         broker: PermissionBroker,
+        info: &WasmPluginInfo,
         wasm_bytes: &[u8],
-    ) -> Result<OpenComponent, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let bundle = self.ensure_engine()?;
         let component = self.load_or_compile_component(&bundle.engine, wasm_bytes)?;
         let limits = self.make_limits();
         let tick_ms = self.config.epoch_tick_ms.max(1);
+        let hears = events::Hears::new(&broker, &info.events);
+        let is_waiting = Arc::new(AtomicBool::new(false));
+        let registered_styles = Arc::new(Mutex::new(Vec::new()));
         let state = WasmPluginState {
             plugin_id: broker.plugin_id().to_owned(),
             broker,
@@ -1493,10 +1397,10 @@ impl WasmHost {
             commands: self.commands.clone(),
             rpc: self.rpc.clone(),
             external_fetch: self.external_fetch.clone(),
-            registered_styles: Arc::new(Mutex::new(Vec::new())),
+            registered_styles: registered_styles.clone(),
             svg_quotas: self.svg_quotas.clone(),
             limits,
-            describe_only: true,
+            is_waiting: is_waiting.clone(),
             modal_gesture_armed: false,
             plugins: Arc::downgrade(&self.plugins),
             time_limit: Duration::from_millis(tick_ms * self.config.epoch_deadline_ticks),
@@ -1517,32 +1421,7 @@ impl WasmHost {
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let bindings = SunrisePlugin::instantiate(&mut store, &component, &bundle.linker)
             .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        let info = bindings
-            .sunrise_plugin_lifecycle()
-            .call_describe(&mut store)
-            .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-        check_plugin_id(&info)?;
-        Ok((store, bindings, info))
-    }
-
-    pub fn load_component_bytes(
-        &self,
-        broker: PermissionBroker,
-        wasm_bytes: &[u8],
-    ) -> Result<sunrise::plugin::types::PluginInfo, RuntimeError> {
-        let expected_id = broker.plugin_id().to_owned();
-        validate_plugin_id_syntax(&expected_id)?;
-        let (mut store, bindings, info) = self.open_component(broker, wasm_bytes)?;
-        if info.id != expected_id {
-            return Err(RuntimeError::Wasm(format!(
-                "plugin describe() id {:?} does not match host-assigned id {:?}",
-                info.id, expected_id
-            )));
-        }
-        let plugin_id = expected_id;
-        let state = store.data_mut();
-        state.describe_only = false;
-        let registered_styles = state.registered_styles.clone();
+        let plugin_id = info.id.clone();
         let _ = self.unload_plugin(&plugin_id);
         start_time_limit(&mut store, self.config.epoch_deadline_ticks);
         let started = bindings
@@ -1560,27 +1439,36 @@ impl WasmHost {
             self.remove_registrations(&plugin_id, styles);
             return Err(err);
         }
-        self.add_plugin(
-            &plugin_id,
-            LoadedWasmPlugin::Component {
-                store,
-                bindings,
-                registered_styles,
-                epoch_deadline_ticks: self.config.epoch_deadline_ticks,
-            },
-        );
-        Ok(info)
+        let plugin = LoadedWasmPlugin::Component {
+            store,
+            bindings,
+            registered_styles,
+            epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+        };
+        self.add_plugin(info, plugin, is_waiting, hears);
+        Ok(())
     }
 
-    fn add_plugin(&self, plugin_id: &str, plugin: LoadedWasmPlugin) {
-        let slot = Arc::new(Mutex::new(Some(plugin)));
-        self.plugins.lock().insert(plugin_id.to_owned(), slot);
+    fn add_plugin(
+        &self,
+        info: &WasmPluginInfo,
+        plugin: LoadedWasmPlugin,
+        is_waiting: Arc<AtomicBool>,
+        hears: events::Hears,
+    ) {
+        let slot = PluginSlot {
+            plugin: Mutex::new(Some(plugin)),
+            is_waiting,
+            has_crashed: AtomicBool::new(false),
+            hears,
+        };
+        self.plugins.lock().insert(info.id.clone(), Arc::new(slot));
     }
 
     pub fn unload_plugin(&self, plugin_id: &str) -> Result<(), RuntimeError> {
         let slot = self.plugins.lock().remove(plugin_id);
         let plugin = slot
-            .and_then(|slot| slot.lock().take())
+            .and_then(|slot| slot.plugin.lock().take())
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
         let mut styles_to_remove = Vec::new();
         match plugin {
@@ -1636,7 +1524,7 @@ impl WasmHost {
         value_json: &str,
     ) -> Result<(), RuntimeError> {
         let slot = find_plugin(&self.plugins, plugin_id)?;
-        let mut plugin = slot.lock();
+        let mut plugin = slot.plugin.lock();
         let plugin = plugin
             .as_mut()
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
@@ -1688,54 +1576,6 @@ impl WasmHost {
         }
     }
 
-    pub fn transform_code_block(
-        &self,
-        plugin_id: &str,
-        language: &str,
-        code: &str,
-    ) -> Result<Option<String>, RuntimeError> {
-        let slot = find_plugin(&self.plugins, plugin_id)?;
-        let mut plugin = slot.lock();
-        let plugin = plugin
-            .as_mut()
-            .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
-        match plugin {
-            LoadedWasmPlugin::Component {
-                store,
-                bindings,
-                registered_styles: _,
-                epoch_deadline_ticks,
-            } => {
-                start_time_limit(store, *epoch_deadline_ticks);
-                bindings
-                    .sunrise_plugin_events()
-                    .call_transform_code_block(store, language, code)
-                    .map_err(|e| RuntimeError::Wasm(e.to_string()))
-            }
-            LoadedWasmPlugin::Core {
-                store,
-                instance,
-                epoch_deadline_ticks,
-            } => {
-                store.set_epoch_deadline(*epoch_deadline_ticks);
-                let (l_ptr, l_len) = write_guest_bytes(store, instance, language.as_bytes())?;
-                let (c_ptr, c_len) = write_guest_bytes(store, instance, code.as_bytes())?;
-                let func = instance
-                    .get_typed_func::<(i32, i32, i32, i32), i64>(
-                        &mut *store,
-                        "sunrise_transform_code_block",
-                    )
-                    .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-                let packed = func
-                    .call(&mut *store, (l_ptr, l_len, c_ptr, c_len))
-                    .map_err(|e| RuntimeError::Wasm(e.to_string()))?;
-                free_guest_bytes(store, instance, l_ptr, l_len);
-                free_guest_bytes(store, instance, c_ptr, c_len);
-                read_and_free_packed_string(store, instance, packed as u64)
-            }
-        }
-    }
-
     pub fn dispatch_ui_event(
         &self,
         plugin_id: &str,
@@ -1743,7 +1583,7 @@ impl WasmHost {
         event: &UiEvent,
     ) -> Result<(), RuntimeError> {
         let slot = find_plugin(&self.plugins, plugin_id)?;
-        let mut plugin = slot.lock();
+        let mut plugin = slot.plugin.lock();
         let plugin = plugin
             .as_mut()
             .ok_or_else(|| RuntimeError::PluginNotFound(plugin_id.to_owned()))?;
@@ -1756,7 +1596,7 @@ impl WasmHost {
             } => {
                 start_time_limit(store, *epoch_deadline_ticks);
                 store.data_mut().modal_gesture_armed =
-                    matches!(event, UiEvent::Click | UiEvent::Toggle(_));
+                    matches!(event, UiEvent::Click | UiEvent::Toggle(_) | UiEvent::MenuClick(_));
                 let wit_event = match event {
                     UiEvent::Click => sunrise::plugin::types::UiEvent::Click,
                     UiEvent::Toggle(b) => sunrise::plugin::types::UiEvent::Toggle(*b),
@@ -1766,6 +1606,9 @@ impl WasmHost {
                     UiEvent::Submit(s) => sunrise::plugin::types::UiEvent::Submit(s.clone()),
                     UiEvent::TabChange(s) => sunrise::plugin::types::UiEvent::TabChange(s.clone()),
                     UiEvent::Radio(s) => sunrise::plugin::types::UiEvent::Radio(s.clone()),
+                    UiEvent::MenuClick(target) => {
+                        sunrise::plugin::types::UiEvent::MenuClick(events::to_wit_target(*target))
+                    }
                     UiEvent::Dismiss => sunrise::plugin::types::UiEvent::Dismiss,
                 };
                 let result = bindings
@@ -1922,37 +1765,6 @@ fn read_and_free_packed_string(
         free_guest_bytes(store, instance, ptr_i32, len_i32);
     }
     Ok(Some(text_result?))
-}
-
-fn validate_plugin_id_syntax(plugin_id: &str) -> Result<(), RuntimeError> {
-    if plugin_id.is_empty() {
-        return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
-    }
-    if plugin_id.len() > 64 {
-        return Err(RuntimeError::Wasm(format!("plugin id too long: {plugin_id}")));
-    }
-    let mut chars = plugin_id.chars();
-    let first = chars
-        .next()
-        .ok_or_else(|| RuntimeError::Wasm("the plugin has no id".to_owned()))?;
-    if !first.is_ascii_alphanumeric() {
-        return Err(RuntimeError::Wasm(format!(
-            "plugin id must start with alphanumeric: {plugin_id}"
-        )));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(RuntimeError::Wasm(format!(
-            "plugin id contains invalid characters: {plugin_id}"
-        )));
-    }
-    Ok(())
-}
-
-fn check_plugin_id(info: &sunrise::plugin::types::PluginInfo) -> Result<(), RuntimeError> {
-    if info.id.trim().is_empty() {
-        return Err(RuntimeError::Wasm("the plugin has no id".to_owned()));
-    }
-    validate_plugin_id_syntax(&info.id)
 }
 
 fn read_core_commands(
@@ -2416,7 +2228,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(1),
             wait_left: Duration::from_secs(1),
             limits: StoreLimitsBuilder::new().build(),
-            describe_only: false,
+            is_waiting: Arc::default(),
             modal_gesture_armed: false,
             registered_styles: Arc::new(Mutex::new(Vec::new())),
             svg_quotas: Arc::new(Mutex::new(PluginSvgQuotaTracker::new())),

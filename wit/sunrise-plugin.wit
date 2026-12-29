@@ -1,4 +1,4 @@
-package sunrise:plugin@0.3.0;
+package sunrise:plugin@0.4.0;
 
 interface types {
     type snowflake = u64;
@@ -285,6 +285,21 @@ interface types {
         set-children(set-children-op),
     }
 
+    enum menu-type {
+        message,
+        user,
+        channel,
+        guild,
+    }
+
+    record menu-target {
+        menu: menu-type,
+        message-id: option<snowflake>,
+        channel-id: option<snowflake>,
+        user-id: option<snowflake>,
+        guild-id: option<snowflake>,
+    }
+
     variant ui-event {
         click,
         toggle(bool),
@@ -294,6 +309,7 @@ interface types {
         submit(string),
         tab-change(string),
         radio(string),
+        menu-click(menu-target),
         dismiss,
     }
 
@@ -352,10 +368,19 @@ interface types {
         handler-id: handler-id,
     }
 
+    record menu-item-look {
+        label: string,
+        icon: option<string>,
+        danger: bool,
+        disabled: bool,
+    }
+
     record context-menu-item-spec {
         item-id: string,
-        label: string,
-        danger: bool,
+        menus: list<menu-type>,
+        look: menu-item-look,
+        /// Calls `fit-menu-item` each time one of `menus` opens.
+        has-filter: bool,
         handler-id: handler-id,
     }
 
@@ -428,6 +453,12 @@ interface types {
         path: string,
         headers: list<header-pair>,
         body: option<string>,
+    }
+
+    variant request-outcome {
+        pass,
+        change(rest-request),
+        cancel,
     }
 
     record rest-response {
@@ -507,14 +538,6 @@ interface types {
         reply-text: option<string>,
         send-content: option<string>,
     }
-
-    record plugin-info {
-        id: string,
-        name: string,
-        version: string,
-        description: string,
-        permissions: list<string>,
-    }
 }
 
 interface host {
@@ -554,6 +577,7 @@ interface host {
     upsert-chatbar-button: func(button: chatbar-button-spec) -> result<_, string>;
     remove-chatbar-button: func(button-id: string) -> result<_, string>;
     add-context-menu-item: func(item: context-menu-item-spec) -> result<_, string>;
+    remove-context-menu-item: func(item-id: string) -> result<_, string>;
     register-settings-section: func(section: settings-section-spec) -> result<_, string>;
     register-settings-schema: func(defs: list<plugin-setting-def>) -> result<_, string>;
     open-modal: func(modal: modal-spec) -> result<_, string>;
@@ -584,24 +608,28 @@ interface host {
     show-notice: func(level: notice-level, message: string, duration-ms: u32);
 }
 
+/// The file says what it is and what it needs in a custom section called `sunrise-plugin`, as JSON:
+/// `{"id": "", "name": "", "version": "", "description": "", "permissions": [], "events": []}`.
 interface lifecycle {
-    use types.{plugin-info};
-
-    describe: func() -> plugin-info;
     on-start: func() -> result<_, string>;
     on-stop: func();
     on-setting-change: func(key: string, value-json: string) -> result<_, string>;
 }
 
 interface events {
-    use types.{gateway-event, gateway-outcome, rest-request, rest-response, ui-event, handler-id, command-invocation, command-result};
+    use types.{gateway-event, gateway-outcome, rest-request, request-outcome, rest-response, ui-event, handler-id, command-invocation, command-result, menu-target, menu-item-look};
 
+    /// Needs `gateway:listen`, and `gateway:mutate` to change or drop events. Runs for the names in
+    /// `events`, or for all with `*`. A plugin that waits for an answer misses events meanwhile.
     on-gateway-event: func(event: gateway-event) -> gateway-outcome;
-    on-rest-request: func(req: rest-request) -> option<rest-request>;
+    /// Needs `rest:intercept`. Runs for requests that plugins send, and for typing signals that a
+    /// plugin stopped. Other requests of Discord are not shown.
+    on-rest-request: func(req: rest-request) -> request-outcome;
     on-rest-response: func(req: rest-request, resp: rest-response) -> option<rest-response>;
     on-ui-event: func(handler: handler-id, event: ui-event) -> result<_, string>;
     on-command: func(invocation: command-invocation) -> command-result;
-    transform-code-block: func(language: string, code: string) -> option<string>;
+    /// Returns how the item looks in this menu, or none if it does not belong there.
+    fit-menu-item: func(item-id: string, target: menu-target) -> option<menu-item-look>;
 }
 
 world sunrise-plugin {

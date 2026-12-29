@@ -38,7 +38,6 @@ export {
   ChannelListDecorators,
   ChatButtons,
   Commands,
-  ContextMenu,
   DataStore,
   Forms,
   Gui,

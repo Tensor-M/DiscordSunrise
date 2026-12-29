@@ -1,13 +1,4 @@
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
-use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,23 +11,10 @@ use sunrise_abi::{
 };
 use sunrise_core::{SunriseCoreSession, SunriseSessionConfig};
 use sunrise_css::WatchSource;
-use sunrise_data::{
-    DataError, GatewayCompression, GatewayStreamRelay, RestHookOutcome, RestTransport,
-    UpstreamOverride, ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor,
-    ZstdStreamDecompressor,
-};
-use sunrise_gpui::dcomp::ClipRectF;
-use sunrise_gpui::scope_tree::TaffyGeometrySnapshot;
+use sunrise_data::{DataError, RestHookOutcome, RestTransport};
+use sunrise_gpui::theme_colors::ThemeColors;
 use sunrise_gpui::slots::BoundsTreeSnapshot;
-use sunrise_hooks::should_allow_pinned_loopback_cert;
 use sunrise_runtime::SlotEvalResult;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsConnector;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::Role;
-use tokio_tungstenite::WebSocketStream;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 static FULL_SESSION_LOCK: Mutex<()> = Mutex::new(());
@@ -89,8 +67,6 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 fn build_default_session(
     data_dir: &Path,
     transport: Option<Arc<dyn RestTransport>>,
-    enable_proxy: bool,
-    upstream_override: Option<UpstreamOverride>,
 ) -> Arc<SunriseCoreSession> {
     let root = repo_root();
     let mp_dst = data_dir.join("marketplace");
@@ -100,8 +76,6 @@ fn build_default_session(
     cfg.themes_dir = Some(root.join("plugins/themes"));
     cfg.marketplace_dir = Some(mp_dst);
     cfg.rest_transport = transport;
-    cfg.enable_loopback_proxy = enable_proxy;
-    cfg.upstream_override = upstream_override;
     SunriseCoreSession::new(cfg).expect("create core session")
 }
 
@@ -136,11 +110,9 @@ fn load_test_plugins(session: &SunriseCoreSession) {
 fn build_full_session(
     data_dir: &Path,
     transport: Option<Arc<dyn RestTransport>>,
-    enable_proxy: bool,
-    upstream_override: Option<UpstreamOverride>,
 ) -> Arc<SunriseCoreSession> {
     let root = repo_root();
-    let session = build_default_session(data_dir, transport, enable_proxy, upstream_override);
+    let session = build_default_session(data_dir, transport);
     let catalog_ids: Vec<String> = session
         .marketplace()
         .cached_index()
@@ -174,12 +146,12 @@ fn build_full_session(
 }
 
 #[test]
-fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
+fn e2e_loads_all_js_plugins_wasm_and_themes_and_drives_gateway_rest_slots() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
     let transport = Arc::new(RecordingRestTransport::default());
-    let session = build_full_session(tmp.path(), Some(transport.clone()), false, None);
+    let session = build_full_session(tmp.path(), Some(transport.clone()));
 
     assert_eq!(
         session.runtime().js_host().loaded_plugin_ids().len(),
@@ -193,8 +165,8 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     );
     assert_eq!(
         session.loaded_themes().len(),
-        5,
-        "all 5 themes (3 sunrise + 2 legacy) must load"
+        3,
+        "all bundled themes must load"
     );
 
     let ready_evt = GatewayEvent {
@@ -571,40 +543,13 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     assert_eq!(recorded_reqs.len(), 1);
     assert!(!recorded_reqs[0].headers.contains_key("Authorization"));
 
-    for (lang, snippet, expected_token) in [
-        ("rust", "pub fn sunrise() -> u32 { 42 }", "pub"),
-        ("javascript", "const total = 123; return total;", "const"),
-        ("json", r#"{"theme":"frosted","enabled":true}"#, "frosted"),
-    ] {
-        let highlighted = session
-            .runtime()
-            .wasm_host()
-            .transform_code_block("code-highlight", lang, snippet)
-            .expect("wasm highlight call")
-            .expect("highlighted json");
-        let parsed: Value = serde_json::from_str(&highlighted).expect("valid transform payload json");
-        let ui_op: sunrise_abi::UiOp =
-            serde_json::from_value(parsed["ui_op"].clone()).expect("valid UiOp ReplaceTree");
-        let sunrise_abi::UiOp::ReplaceTree { root, nodes } = ui_op else {
-            panic!("expected ReplaceTree for {lang}");
-        };
-        assert!(root.is_some());
-        assert!(nodes.len() >= 3, "expected colored token spans for {lang}");
-        let spans = parsed["spans"].as_array().expect("spans array");
-        assert!(!spans.is_empty(), "expected colored spans for {lang}");
-        assert!(
-            highlighted.contains(expected_token),
-            "token {expected_token} missing in {lang} highlight output"
-        );
-    }
-
     session.bridge().gpui().drawer.lock().set_open(true);
     let frame_out = session.tick_ui_frame(1280.0, 720.0, 1.0, 1000, 16, &BoundsTreeSnapshot::new());
     assert!(frame_out.overlay_active);
     let diag = session.bridge().gpui().drawer.lock().diagnostics.clone();
     assert!(diag.telemetry_shield_enabled);
     assert_eq!(session.bridge().gpui().drawer.lock().plugins.len(), 13);
-    assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 5);
+    assert_eq!(session.bridge().gpui().drawer.lock().themes.len(), 3);
 }
 
 #[test]
@@ -712,104 +657,56 @@ fn e2e_always_on_telemetry_blocker_and_guard_even_without_no_track_plugin() {
 }
 
 #[test]
-fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
+fn e2e_themes_change_colors_and_elements_and_quick_css_reloads() {
     let _guard = FULL_SESSION_LOCK.lock();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = repo_root();
-    let themes_dir = root.join("plugins/themes");
+    let themes_dir = repo_root().join("plugins/themes");
+    let session =
+        SunriseCoreSession::new(SunriseSessionConfig::headless(tmp.path())).expect("session");
+    let color = |name: &str| {
+        let gpui = session.bridge().gpui();
+        let colors = ThemeColors::of(gpui.scope_tree.read().merged_stylesheet());
+        colors.dark.get(name).copied()
+    };
+    let rules = || {
+        let rules = session.bridge().gpui().mutations.list_rules();
+        let mut names: Vec<String> =
+            rules.iter().map(|rule| rule.selector.canonical_text()).collect();
+        names.sort();
+        names
+    };
 
-    let cfg = SunriseSessionConfig::headless(tmp.path());
-    let session = SunriseCoreSession::new(cfg).expect("session");
-
-    let compact = session
-        .load_theme_file(&themes_dir.join("compact-grid.sunrise.css"), true)
-        .expect("compact-grid");
-    assert!(!compact.is_legacy);
-    assert!(compact.rule_count >= 10);
-
-    let tokens_after_compact = session.bridge().gpui().seams.theme_tokens.read().clone();
-    assert_eq!(tokens_after_compact.background_primary, [0x1a, 0x1d, 0x24, 255]);
-
-    {
-        let mut tree = session.bridge().gpui().scope_tree.write();
-        tree.on_scope_push("message-row-999".to_owned());
-        tree.on_taffy_node_sync(
-            1,
-            &[],
-            TaffyGeometrySnapshot {
-                bounds: ClipRectF::new(0.0, 0.0, 640.0, 32.0),
-                ..TaffyGeometrySnapshot::default()
-            },
-        );
-        tree.on_scope_drop();
+    let own = [
+        ("midnight", [0x0e, 0x13, 0x22, 255], vec![]),
+        ("minimal", [0x14, 0x14, 0x16, 255], vec!["#dm-nitro-row", "#dm-quests", "#dm-shop-row"]),
+        ("slate", [0x1a, 0x1d, 0x24, 255], vec![]),
+    ];
+    for (id, background, hidden) in own {
+        let file = themes_dir.join(format!("{id}.sunrise.css"));
+        let theme = session.load_theme_file(&file, true).expect(id);
+        assert_eq!(theme.name.to_lowercase(), id);
+        assert!(theme.description.is_some());
+        assert!(theme.diagnostics.is_empty(), "{id}: {:?}", theme.diagnostics);
+        assert_eq!(color("background-primary"), Some(background));
+        assert_eq!(rules(), hidden);
+        session.bridge().set_stylesheet_enabled(id, false).expect(id);
+        assert_eq!(color("background-primary"), None);
+        assert!(rules().is_empty());
     }
-    let eval_report = session.bridge().gpui().run_pre_compute_selector_pass();
-    assert!(eval_report.evaluated_nodes >= 1);
-    assert!(
-        session
-            .bridge()
-            .gpui()
-            .scope_tree
-            .read()
-            .last_resolved_patch(1)
-            .is_some(),
-        "compact-grid selector must match message-row-999"
-    );
 
-    session
-        .bridge()
-        .set_stylesheet_enabled(&compact.id, false)
-        .expect("disable compact");
-
-    let frosted = session
-        .load_theme_file(&themes_dir.join("frosted-midnight.sunrise.css"), true)
-        .expect("frosted-midnight");
-    assert!(!frosted.is_legacy);
-    assert!(frosted.has_wallpaper);
-    assert!(
-        session
-            .bridge()
-            .gpui()
-            .scope_tree
-            .read()
-            .merged_stylesheet()
-            .wallpaper
-            .is_some()
-    );
-    session
-        .bridge()
-        .set_stylesheet_enabled(&frosted.id, false)
-        .expect("disable frosted");
-
-    let right_rail = session
-        .load_theme_file(&themes_dir.join("right-rail-minimal.sunrise.css"), true)
-        .expect("right-rail-minimal");
-    assert!(!right_rail.is_legacy);
-    assert!(right_rail.rule_count >= 8);
-    session
-        .bridge()
-        .set_stylesheet_enabled(&right_rail.id, false)
-        .expect("disable right-rail");
-
-    let legacy_midnight = session
-        .load_theme_file(&themes_dir.join("legacy-midnight.theme.css"), true)
-        .expect("legacy-midnight");
-    assert!(legacy_midnight.is_legacy);
-    assert_eq!(legacy_midnight.name, "Midnight Legacy Fixture");
-    assert!(!legacy_midnight.diagnostics.is_empty());
-    let tokens_after_legacy = session.bridge().gpui().seams.theme_tokens.read().clone();
-    assert_eq!(tokens_after_legacy.background_primary, [0x11, 0x13, 0x1a, 255]);
-    session
-        .bridge()
-        .set_stylesheet_enabled(&legacy_midnight.id, false)
-        .expect("disable legacy-midnight");
-
-    let legacy_wallpaper = session
-        .load_theme_file(&themes_dir.join("legacy-wallpaper.theme.css"), true)
-        .expect("legacy-wallpaper");
-    assert!(legacy_wallpaper.is_legacy);
-    assert_eq!(legacy_wallpaper.name, "Wallpaper Legacy Fixture");
-    assert!(legacy_wallpaper.has_wallpaper);
+    let old = tmp.path().join("old.theme.css");
+    std::fs::write(
+        &old,
+        "/** @name Old */
+:root { --background-primary: #11131a; --app-bg: url(\"a.png\"); }
+.theme-dark .container__2637a { border-radius: 8px; }",
+    )
+    .expect("write old theme");
+    let old = session.load_theme_file(&old, true).expect("old theme");
+    assert!(old.is_legacy && old.has_wallpaper);
+    assert_eq!(old.name, "Old");
+    assert_eq!(old.diagnostics.iter().map(|note| note.line).collect::<Vec<_>>(), [0, 3]);
+    assert_eq!(color("bg-primary"), Some([0x11, 0x13, 0x1a, 255]));
 
     let live_css = tmp.path().join("quick.sunrise.css");
     std::fs::write(&live_css, "@layer user { :root { --bg-primary: #223344; } }")
@@ -826,16 +723,7 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
             Duration::from_millis(15),
         )
         .expect("start watcher");
-    assert_eq!(
-        session
-            .bridge()
-            .gpui()
-            .seams
-            .theme_tokens
-            .read()
-            .background_primary,
-        [0x22, 0x33, 0x44, 255]
-    );
+    assert_eq!(color("bg-primary"), Some([0x22, 0x33, 0x44, 255]));
 
     std::fs::write(&live_css, "@layer user { :root { --bg-primary: #445566; } }")
         .expect("update live css");
@@ -844,303 +732,7 @@ fn e2e_all_5_themes_compile_into_gpui_and_watcher_hot_reloads() {
         .expect("reload now")
         .expect("compile_us");
     assert!(compile_us < 100_000);
-    assert_eq!(
-        session
-            .bridge()
-            .gpui()
-            .seams
-            .theme_tokens
-            .read()
-            .background_primary,
-        [0x44, 0x55, 0x66, 255]
-    );
-}
-
-#[test]
-fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
-    let _guard = FULL_SESSION_LOCK.lock();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let upstream_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("upstream tokio rt");
-
-    let upstream_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-    let upstream_paths_srv = upstream_paths.clone();
-
-    let (upstream_addr, upstream_handle) = upstream_rt.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let paths = upstream_paths_srv.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        let paths = paths.clone();
-                        async move {
-                            let is_ws = req
-                                .headers()
-                                .get(http::header::UPGRADE)
-                                .and_then(|v| v.to_str().ok())
-                                .map(|v| v.eq_ignore_ascii_case("websocket"))
-                                .unwrap_or(false);
-                            if is_ws {
-                                let uri = req.uri().to_string();
-                                let key = req
-                                    .headers()
-                                    .get("sec-websocket-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let accept = derive_accept_key(key.as_bytes());
-                                let use_zstd = uri.contains("zstd-stream");
-                                tokio::spawn(async move {
-                                    if let Ok(upgraded) = hyper::upgrade::on(&mut req).await {
-                                        let mut ws = WebSocketStream::from_raw_socket(
-                                            TokioIo::new(upgraded),
-                                            Role::Server,
-                                            None,
-                                        )
-                                        .await;
-                                        let payload = json!({
-                                            "op": 0,
-                                            "t": "MESSAGE_CREATE",
-                                            "s": 1,
-                                            "d": {
-                                                "id": "1300000000000010000",
-                                                "channel_id": "9001",
-                                                "author": { "id": "88", "username": "relay_bot", "discriminator": "0", "bot": false },
-                                                "content": "https://example.org/watch?utm_source=ws&v=7"
-                                            }
-                                        })
-                                        .to_string();
-                                        let wire = if use_zstd {
-                                            let mut enc = ZstdStreamCompressor::new(3).unwrap();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        } else {
-                                            let mut enc = ZlibStreamCompressor::default();
-                                            enc.compress_frame(payload.as_bytes()).unwrap()
-                                        };
-                                        let _ = ws.send(WsMessage::Binary(Bytes::from(wire))).await;
-                                        let _ = ws.send(WsMessage::Close(None)).await;
-                                    }
-                                });
-                                return Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::SWITCHING_PROTOCOLS)
-                                        .header(http::header::UPGRADE, "websocket")
-                                        .header(http::header::CONNECTION, "Upgrade")
-                                        .header("sec-websocket-accept", accept)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                );
-                            }
-                            paths
-                                .lock()
-                                .push(format!("{} {}", req.method(), req.uri()));
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from_static(br#"{"upstream":true}"#)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
-        (addr, task)
-    });
-
-    let session = build_full_session(
-        tmp.path(),
-        None,
-        true,
-        Some(UpstreamOverride {
-            target_addr: upstream_addr,
-            use_tls: false,
-            sni_host: None,
-        }),
-    );
-
-    let proxy_addr = session.loopback_proxy_addr().expect("proxy started");
-    let ca = session.ephemeral_ca().expect("ephemeral ca");
-    let thumbprint = session.ca_thumbprint_sha256().expect("ca thumbprint");
-
-    assert!(should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("discord.com"),
-        &thumbprint,
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("o64374.ingest.us.sentry.io"),
-        &thumbprint,
-    ));
-    assert!(!should_allow_pinned_loopback_cert(
-        &[ca.ca_cert_der()],
-        Some("discord.com"),
-        &[0u8; 32],
-    ));
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
-        .unwrap();
-    #[allow(deprecated)]
-    let client_tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
-
-    upstream_rt.block_on(async {
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = Request::builder()
-            .method("CONNECT")
-            .uri("o64374.ingest.us.sentry.io:443")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        tcp.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
-            .await
-            .unwrap();
-        let mut head = [0u8; 64];
-        let n = tcp.read(&mut head).await.unwrap();
-        assert!(String::from_utf8_lossy(&head[..n]).contains("200"));
-        let tls = TlsConnector::from(client_tls.clone())
-            .connect(ServerName::try_from("discord.com").unwrap(), tcp)
-            .await
-            .unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let sci_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v9/science")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::from_static(br#"{"events":[]}"#)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sci_resp.status(), StatusCode::NO_CONTENT);
-
-        let typing_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v9/channels/9001/typing")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(typing_resp.status(), StatusCode::NO_CONTENT);
-
-        let allowed_resp = sender
-            .send_request(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v9/channels/9001/messages")
-                    .header("host", "discord.com")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(allowed_resp.status(), StatusCode::OK);
-        let body = allowed_resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body.as_ref(), br#"{"upstream":true}"#);
-
-        for (query, comp) in [
-            ("?v=10&encoding=json&compress=zlib-stream", GatewayCompression::ZlibStream),
-            ("?v=10&encoding=json&compress=zstd-stream", GatewayCompression::ZstdStream),
-        ] {
-            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
-            tcp.write_all(
-                b"CONNECT gateway.discord.gg:443 HTTP/1.1\r\nHost: gateway.discord.gg:443\r\n\r\n",
-            )
-            .await
-            .unwrap();
-            let mut resp_buf = [0u8; 64];
-            let n = tcp.read(&mut resp_buf).await.unwrap();
-            assert!(String::from_utf8_lossy(&resp_buf[..n]).contains("200"));
-
-            let tls = TlsConnector::from(client_tls.clone())
-                .connect(ServerName::try_from("gateway.discord.gg").unwrap(), tcp)
-                .await
-                .unwrap();
-            let ws_uri = format!("wss://gateway.discord.gg/{query}");
-            let (mut ws, _) = tokio_tungstenite::client_async(ws_uri, tls).await.unwrap();
-            let msg = ws.next().await.unwrap().unwrap();
-            let bin = match msg {
-                WsMessage::Binary(b) => b,
-                other => panic!("expected binary compressed frame for {comp:?}, got {other:?}"),
-            };
-            let plain = match comp {
-                GatewayCompression::ZlibStream => {
-                    let mut dec = ZlibStreamDecompressor::new();
-                    dec.push_chunk(&bin).unwrap().unwrap()
-                }
-                GatewayCompression::ZstdStream => {
-                    let mut dec = ZstdStreamDecompressor::new().unwrap();
-                    dec.decompress_chunk(&bin).unwrap()
-                }
-                GatewayCompression::None => bin.to_vec(),
-            };
-            let parsed: Value = serde_json::from_slice(&plain).unwrap();
-            assert_eq!(parsed["s"], 1);
-            let content = parsed["d"]["content"].as_str().unwrap();
-            assert!(!content.contains("utm_source"), "clean-links must change the ws message: {content}");
-            assert!(content.contains("v=7"));
-        }
-    });
-
-    let seen = upstream_paths.lock().clone();
-    assert_eq!(seen, vec!["GET /api/v9/channels/9001/messages"]);
-
-    let mut relay = GatewayStreamRelay::new(GatewayCompression::ZlibStream).unwrap();
-    let mut enc = ZlibStreamCompressor::default();
-    let frame = enc
-        .compress_frame(
-            br#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"1300000000000020000","channel_id":"9001","author":{"id":"88","username":"u","discriminator":"0","bot":false},"content":"hello"}}"#,
-        )
-        .unwrap();
-    let res = relay
-        .process_inbound_chunk(&frame, session.bridge().gateway_pipeline())
-        .unwrap();
-    assert!(res.wire_bytes.is_some());
-    assert_eq!(relay.seq_tracker().last_upstream_seq(), Some(42));
-
-    session.shutdown();
-    upstream_handle.abort();
+    assert_eq!(color("bg-primary"), Some([0x44, 0x55, 0x66, 255]));
 }
 
 #[test]
@@ -1154,11 +746,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     let handle = sunrise_core::BootStateHandle::open(&boot_path).expect("open boot state");
     assert_eq!(handle.stage(), sunrise_abi::BootStage::NormalBoot);
     handle.set_phase(sunrise_abi::BootPhase::EntryHook);
-    handle.set_active_hook(12, "mana_palette_pool_64");
+    handle.set_active_hook(12, "mana_palette_build");
     let snap = handle.read().expect("read boot state");
     assert_eq!(snap.boot_phase(), sunrise_abi::BootPhase::EntryHook);
     assert_eq!(snap.active_hook_id, 12);
-    assert_eq!(snap.active_hook_str(), "mana_palette_pool_64");
+    assert_eq!(snap.active_hook_str(), "mana_palette_build");
 
     handle.clear_active_hook();
     handle.mark_first_frame();
@@ -1194,11 +786,11 @@ fn e2e_boot_state_handle_telemetry_choke_cache_and_storage_vault() {
     );
 
     assert!(sunrise_core::is_hook_quarantined(
-        &["seam1_mana".to_owned()],
-        "SEAM1_MANA"
+        &["mana_palette_build".to_owned()],
+        "MANA_PALETTE_BUILD"
     ));
     assert!(!sunrise_core::is_hook_quarantined(
-        &["seam1_mana".to_owned()],
+        &["mana_palette_build".to_owned()],
         "dcomp_iat"
     ));
 
@@ -1242,7 +834,7 @@ fn e2e_dom_mutation_splices_plugin_badge_into_phoenix_div() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
 
     load_test_plugins(&session);
 
@@ -1300,7 +892,7 @@ fn e2e_qa_pipe_commands_drive_session_marketplace_chatbar_and_modals() {
     let _guard = FULL_SESSION_LOCK.lock();
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     let gpui = session.bridge().gpui();
 
     let sunrise_icon = sunrise_gpui::assets::lookup_custom_asset("icons/sunrise.svg");
@@ -1665,57 +1257,25 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     assert!(synced_defs.iter().any(|d| d.key == "customView" && d.option_type == SettingOptionType::Custom));
     assert!(session.bridge().plugin_settings_schemas("owner-a").is_some());
 
-    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
-    let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
-        out.push(id);
-        out.push(payload.len() as u8);
-        out.extend_from_slice(payload);
-    };
-    let mut core_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    push_sec(
-        &mut core_wasm,
-        1,
-        &[
-            4,
-            0x60, 0, 1, 0x7e,
-            0x60, 0, 1, 0x7f,
-            0x60, 1, 0x7f, 1, 0x7f,
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-        ],
-    );
-    push_sec(&mut core_wasm, 3, &[4, 0, 1, 2, 3]);
-    push_sec(&mut core_wasm, 5, &[1, 0, 1]);
-    let mut exports = vec![5];
-    for (name, export_tag, idx) in [
-        ("memory", 0x02u8, 0u8),
-        ("sunrise_describe", 0x00, 0),
-        ("sunrise_on_start", 0x00, 1),
-        ("sunrise_alloc", 0x00, 2),
-        ("sunrise_on_ui_event", 0x00, 3),
-    ] {
-        exports.push(name.len() as u8);
-        exports.extend_from_slice(name.as_bytes());
-        exports.push(export_tag);
-        exports.push(idx);
-    }
-    push_sec(&mut core_wasm, 7, &exports);
-    let b0: &[u8] = &[0x42, desc_json.len() as u8, 0x0b];
-    let b1: &[u8] = &[0x41, 0x00, 0x0b];
-    let b2: &[u8] = &[0x41, 0x80, 0x02, 0x0b];
-    let b3: &[u8] = &[0x20, 0x00, 0x41, 0xcd, 0x00, 0x47, 0x0b];
-    let mut code = vec![4];
-    for body in [b0, b1, b2, b3] {
-        code.push((body.len() + 1) as u8);
-        code.push(0);
-        code.extend_from_slice(body);
-    }
-    push_sec(&mut core_wasm, 10, &code);
-    let mut data = vec![1, 0, 0x41, 0x00, 0x0b, desc_json.len() as u8];
-    data.extend_from_slice(desc_json);
-    push_sec(&mut core_wasm, 11, &data);
+    let core_wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (@custom "sunrise-plugin" "{\"id\":\"core-ui\",\"name\":\"C\",\"version\":\"1\"}")
+            (func (export "sunrise_on_start") (result i32) (i32.const 0))
+            (func (export "sunrise_alloc") (param i32) (result i32) (i32.const 256))
+            (global $saved (mut i32) (i32.const 0))
+            (func (export "sunrise_on_setting_change") (param i32 i32 i32 i32) (result i32)
+                (global.set $saved (i32.load8_u (local.get 2)))
+                (i32.const 0))
+            (func (export "sunrise_on_ui_event") (param i32 i32 i32) (result i32)
+                (i32.ne (local.get 0) (global.get $saved)))
+        )"#,
+    )
+    .expect("wat");
 
     let wasm_path = tmp.path().join("core_ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
+    session.bridge().storage().configs.set("core-ui", r#"{"size":5}"#).expect("save a setting");
     session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load core wasm in session");
@@ -1733,12 +1293,12 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
         .runtime()
         .dispatch_owned_ui_event(&OwnedUiEvent {
             plugin_id: "core-ui".to_owned(),
-            handler_id: 77,
+            handler_id: u32::from(b'5'),
             surface_id: None,
             node_key: None,
             event: UiEvent::Radio("cozy".to_owned()),
         })
-        .expect("core-ui radio event via OwnedUiEvent");
+        .expect("it has its saved setting");
 
     let _ = session.tick_ui_frame(800.0, 600.0, 1.0, 100, 16, &BoundsTreeSnapshot::new());
     assert!(session.wait_for_ui_jobs(std::time::Duration::from_secs(10)));
@@ -1803,7 +1363,7 @@ fn e2e_silent_typing_says_when_it_hid_your_typing_if_asked_to() {
 
     sunrise_hooks::clear_all_endpoint_rules();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     session.install_global_ui_callbacks();
     let type_something = || {
         sunrise_hooks::report_dropped_request(HttpMethod::Post, "/channels/4001/typing");
@@ -2221,7 +1781,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         session.handle_chatbar_button_click(&button.id, button.handler_id);
     };
     {
-        let session = build_default_session(tmp.path(), None, false, None);
+        let session = build_default_session(tmp.path(), None);
         assert!(is_hiding());
         session.handle_native_settings_action(&NativeSettingsAction::UpdatePluginSetting {
             plugin_id: "silent-typing".to_owned(),
@@ -2246,7 +1806,7 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         wasm_dir.join("my_copy.wasm"),
     )
     .expect("built wasm plugin");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     assert!(!is_hiding(), "the choice is gone after a restart");
     let settings = session.bridge().get_plugin_settings("silent-typing");
     assert_eq!(settings.get("enabled"), Some(&json!(false)));
@@ -2256,17 +1816,8 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         let ids = session.runtime().wasm_host().loaded_plugin_ids();
         ids.contains(&"code-highlight".to_owned())
     };
-    let configs = &session.bridge().storage().configs;
-    configs.set("code-highlight", r#"{"palette":"gruvbox"}"#).expect("save");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
     assert!(is_running());
-    let host = session.runtime().wasm_host();
-    let paint = || host.transform_code_block("code-highlight", "rust", "let x = 1;").expect("paint");
-    let saved = paint();
-    host.on_setting_change("code-highlight", "palette", "\"midnight\"").expect("setting");
-    assert_ne!(saved, paint(), "it did not get its saved settings");
-    host.on_setting_change("code-highlight", "palette", "\"gruvbox\"").expect("setting");
-    assert_eq!(saved, paint());
     let run = || session.execute_command("/highlight code:x language:CSS", Some(4001), None).expect("run");
     assert!(run().expect("a result").ok);
     session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {
@@ -2310,15 +1861,10 @@ fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
     };
 
     let asks_for_nothing = build_echo_plugin(|source| {
-        source.replace(r#""\58\01\00\00\01\00\00\00""#, r#""\58\01\00\00\00\00\00\00""#)
+        source.replace(r#"[\"rest:send\"]"#, "[]")
     });
     let sends = build_echo_plugin(str::to_owned);
-    let asks_for = |scope: &str| {
-        build_echo_plugin(|source| {
-            let len = format!(r"\48\01\00\00\{:02x}\00\00\00", scope.len());
-            source.replace("rest:send", scope).replace(r"\48\01\00\00\09\00\00\00", &len)
-        })
-    };
+    let asks_for = |scope: &str| build_echo_plugin(|source| source.replace("rest:send", scope));
     let writes = asks_for("rest:write");
     let has_typo = asks_for("rest:sent");
 
@@ -2327,7 +1873,7 @@ fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
     std::fs::create_dir_all(&wasm_dir).unwrap();
     let transport = Arc::new(RecordingRestTransport::default());
     let start = || {
-        let session = build_default_session(tmp.path(), Some(transport.clone()), false, None);
+        let session = build_default_session(tmp.path(), Some(transport.clone()));
         session.install_global_ui_callbacks();
         reset_settings_ui_state_for_tests();
         set_active_settings_tab(SunriseSettingsTab::Plugins);
@@ -2405,7 +1951,7 @@ fn e2e_plugins_are_updated_when_discord_starts() {
     use sunrise_gpui::native_settings::NativeSettingsAction;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     let index_path = tmp.path().join("marketplace/index.json");
     let edit = |change: &dyn Fn(&mut Value)| {
         let mut index: Value =
@@ -2471,7 +2017,7 @@ fn e2e_installed_plugins_can_be_updated_and_removed_after_they_left_the_catalog(
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let session = build_default_session(tmp.path(), None, false, None);
+    let session = build_default_session(tmp.path(), None);
     session.install_global_ui_callbacks();
     let index_path = tmp.path().join("marketplace/index.json");
     let edit_catalog = |edit: &dyn Fn(&mut Vec<Value>)| {
@@ -2732,10 +2278,7 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
     let wasm_dir = tmp.path().join("wasm_batch");
     std::fs::create_dir_all(&wasm_dir).unwrap();
     for id in ["echo-a", "echo-b", "echo-c"] {
-        let bytes = build_echo_plugin(|wat| {
-            wat.replace("\"echo\"", &format!("\"{id}\""))
-                .replace(r"\00\01\00\00\04\00\00\00", r"\00\01\00\00\06\00\00\00")
-        });
+        let bytes = build_echo_plugin(|wat| wat.replace(r#"\"echo\""#, &format!(r#"\"{id}\""#)));
         std::fs::write(wasm_dir.join(format!("{id}.wasm")), bytes).unwrap();
     }
 
@@ -2986,7 +2529,7 @@ fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
         assert!(ids.contains(&format!("watched-{i:02}")), "missing watched-{i:02}");
     }
     assert_eq!(
-        gpui.seams.theme_tokens.read().background_primary,
+        ThemeColors::of(gpui.scope_tree.read().merged_stylesheet()).dark["bg-primary"],
         [0x33, 0x44, 0x55, 255]
     );
     assert_eq!(gpui.scope_tree.read().merged_stylesheet().rules.len(), 2000);
@@ -3007,7 +2550,7 @@ fn e2e_multi_source_watcher_reload_batch_upsert_and_metrics() {
         "failed reload must not apply side effects"
     );
     assert_eq!(
-        gpui.seams.theme_tokens.read().background_primary,
+        ThemeColors::of(gpui.scope_tree.read().merged_stylesheet()).dark["bg-primary"],
         [0x33, 0x44, 0x55, 255],
         "failed reload must retain previous active GPUI tokens"
     );
@@ -3049,7 +2592,7 @@ fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
         .start_stylesheet_watcher(vec![source], Duration::from_millis(15))
         .expect("start_stylesheet_watcher");
     let gpui = session.bridge().gpui().clone();
-    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+    assert_eq!(gpui.scope_tree.read().merged_stylesheet().fonts[0].family, "Own");
 
     std::fs::write(&path, css(9)).expect("save css");
     let is_new = || {
@@ -3064,7 +2607,7 @@ fn e2e_fonts_of_a_watched_file_stay_after_it_is_saved() {
     }
     assert!(is_new(), "the watcher saw the change");
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(gpui.fonts.registered_families(), ["Own"]);
+    assert_eq!(gpui.scope_tree.read().merged_stylesheet().fonts[0].family, "Own");
 }
 
 #[test]

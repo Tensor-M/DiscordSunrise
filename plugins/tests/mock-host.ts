@@ -1,5 +1,6 @@
 import { createMockAccount } from "./mock-api/account.ts";
 import { createMockExpressions } from "./mock-api/expressions.ts";
+import { createMockContextMenu } from "./mock-api/context-menu.ts";
 import { createMockDecorate } from "./mock-api/decorate.ts";
 import { createMockLoaded } from "./mock-api/loaded.ts";
 import { createMockMedia } from "./mock-api/media.ts";
@@ -88,7 +89,6 @@ export interface MockHostState {
   guiRules: Map<string, { ruleId: string; selector: string; mode: string; name?: string; payload: any }>;
   svgAssets: Map<string, string>;
   chatbarButtons: Map<string, any>;
-  contextMenuItems: any[];
   settingsSections: any[];
   settingsSchemas: any[];
   modals: Map<string, any>;
@@ -176,7 +176,10 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
       continue;
     }
     const needed = name in NEEDED_PERMISSIONS ? NEEDED_PERMISSIONS[name] : NEEDED_PERMISSIONS[group];
-    if (typeof value === "function" && needed && !permissions.includes(needed)) {
+    const isAllowed =
+      permissions.includes(needed ?? "") ||
+      (needed === "EXTERNAL_FETCH" && permissions.some((name) => name.startsWith("network:")));
+    if (typeof value === "function" && needed && !isAllowed) {
       host[key] = () => {
         throw new Error(`${name} needs ${needed} in permissions`);
       };
@@ -189,6 +192,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   const account = createMockAccount();
   const expressions = createMockExpressions((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
+  const contextMenu = createMockContextMenu((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const loaded = createMockLoaded();
   const media = createMockMedia();
   const outgoing = createMockOutgoing();
@@ -220,7 +224,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     guiRules: new Map(),
     svgAssets: new Map(),
     chatbarButtons: new Map(),
-    contextMenuItems: [],
     settingsSections: [],
     settingsSchemas: [],
     modals: new Map(),
@@ -288,6 +291,10 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     async fetch(url, optionsJson) {
+      const host = `network:${url.split("/")[2]}`;
+      if (!permissions.includes("EXTERNAL_FETCH") && !permissions.includes(host)) {
+        throw new Error(`fetch needs ${host} in permissions`);
+      }
       const options = optionsJson ? JSON.parse(optionsJson) : undefined;
       state.fetchCalls.push({ url, options });
       const resp = state.fetchResponder
@@ -474,6 +481,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     gui: {
+      ...contextMenu.raw,
       ...decorate.raw,
       ...titleBar.raw,
       prepend(ruleId, selector, nodesJson) {
@@ -510,9 +518,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       removeChatbarButton(buttonId) {
         state.chatbarButtons.delete(buttonId);
       },
-      addContextMenuItem(itemJson) {
-        state.contextMenuItems.push(JSON.parse(itemJson));
-      },
       registerSettingsSection(sectionJson) {
         state.settingsSections.push(JSON.parse(sectionJson));
       },
@@ -534,7 +539,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
         state.guiRules.clear();
         state.chatbarButtons.clear();
         titleBar.buttons.clear();
-        state.contextMenuItems = [];
+        contextMenu.clear();
         state.settingsSections = [];
         state.modals.clear();
         decorate.clear();
@@ -648,6 +653,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     raw,
     account,
     expressions,
+    contextMenu,
     decorate,
     loaded,
     media,

@@ -3,23 +3,21 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
-    AlignValue, ColorValue, DisplayValue, Edges, FlexDir, GLOBAL_TRACKING_LIVE_BYTES, HandlerId,
+    AlignValue, ColorValue, DisplayValue, Edges, FlexDir, GLOBAL_TRACKING_LIVE_BYTES,
     JustifyValue, LengthValue, LocatorTable, NodeId, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_RADIO_DESC_SIZE,
     OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
     RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT, OFF_INTERACTIVITY_HITBOX,
     RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
-    RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON,
+    RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, StyleProps,
     SunriseCaps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
 };
 
 static GLOBAL_MATERIALIZER: OnceLock<Arc<VNodeMaterializer>> = OnceLock::new();
-static ORIG_LEYLINE_MENU_COPY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static LEYLINE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 use crate::error::GpuiError;
 use crate::seams::{
@@ -33,7 +31,6 @@ use crate::settings_shell::{
 use crate::zoom::zoomed;
 
 pub const PHOENIX_DIV_SIZE: usize = 136;
-pub const MAX_PHOENIX_DIV_SIZE: usize = 512;
 pub const PHOENIX_SVG_SIZE: usize = 0x5A8;
 const BLOCK_MOUSE: u8 = 1;
 const BLOCK_MOUSE_EXCEPT_SCROLL: u8 = 2;
@@ -42,56 +39,25 @@ pub const PHOENIX_ANY_ELEMENT_SIZE: usize = 32;
 pub const PHOENIX_DIV_CHILDREN_DEFAULT_OFFSET: usize = 64;
 pub const PHOENIX_DIV_CHILDREN_TAG_OFFSET: usize = 128;
 pub const PHOENIX_DIV_CHILDREN_INLINE_CAP: usize = 2;
-pub const LEYLINE_MENU_DESCRIPTOR_SIZE: usize = 176;
 pub const VALID_DIV_CHILDREN_OFFSETS: &[usize] = &[16, 32, 48, 64, 128];
-pub const PHOENIX_GPUI_SVG_NEW_RVA: u32 = 0x0CFD_52A0;
-pub const PHOENIX_GPUI_SVG_INTO_ANY_RVA: u32 = 0x0B52_6590;
-pub const PHOENIX_MANA_ICON_INTO_ANY_RVA: u32 = 0x0798_16D9;
-pub const PHOENIX_MANA_ICON_INTO_ANY_PROLOGUE: [u8; 16] = [
-    0x56, 0x57, 0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xF3, 0x0F, 0x10, 0x84,
-];
 pub const SVG_STYLE_PTR_OFFSET: usize = 0x448;
 pub const SVG_PATH_OFFSET: usize = 0x550;
 pub const PHOENIX_IMAGE_SIZE: usize = 0x568;
-pub const STYLE_FONT_WEIGHT_OFFSET: usize = 0x30;
-pub const STYLE_FONT_SIZE_OFFSET: usize = 0x38;
-pub const STYLE_LINE_HEIGHT_OFFSET: usize = 0x58;
 pub const STYLE_TEXT_COLOR_OFFSET: usize = 0x88;
 pub const STYLE_FLEX_GROW_OFFSET: usize = 0xF0;
 pub const STYLE_FLEX_SHRINK_OFFSET: usize = 0xF8;
-pub const STYLE_OPACITY_OFFSET: usize = 0x100;
-pub const STYLE_BORDER_WIDTHS_OFFSET: usize = 0x110;
 pub const STYLE_CORNER_RADII_OFFSET: usize = 0x130;
 pub const STYLE_BACKGROUND_OFFSET: usize = 0x150;
 pub const STYLE_PADDING_OFFSET: usize = 0x198;
-pub const STYLE_PADDING_TOP_OFFSET: usize = 0x198;
-pub const STYLE_PADDING_BOTTOM_OFFSET: usize = 0x1A8;
-pub const STYLE_GAP_OFFSET: usize = 0x1B8;
-pub const STYLE_INSET_OFFSET: usize = 0x1C8;
 pub const STYLE_WIDTH_OFFSET: usize = 0x1E8;
 pub const STYLE_HEIGHT_OFFSET: usize = 0x1F0;
-pub const STYLE_MIN_WIDTH_OFFSET: usize = 0x1F8;
-pub const STYLE_MIN_HEIGHT_OFFSET: usize = 0x200;
 pub const STYLE_MAX_WIDTH_OFFSET: usize = 0x208;
 pub const STYLE_MARGIN_OFFSET: usize = 0x218;
 pub const STYLE_FLEX_BASIS_OFFSET: usize = 0x238;
-pub const STYLE_BORDER_COLOR_OFFSET: usize = 0x250;
-pub const STYLE_OVERFLOW_OFFSET: usize = 0x270;
-pub const STYLE_POSITION_OFFSET: usize = 0x275;
-pub const STYLE_FLEX_WRAP_OFFSET: usize = 0x276;
-pub const STYLE_DISPLAY_OFFSET: usize = 0x277;
-pub const STYLE_FLEX_DIR_OFFSET: usize = 0x278;
 pub const STYLE_ALIGN_ITEMS_OFFSET: usize = 0x279;
-pub const STYLE_JUSTIFY_CONTENT_OFFSET: usize = 0x27C;
 pub const STYLE_MOUSE_CURSOR_OFFSET: usize = 0x27D;
 pub const CURSOR_STYLE_IBEAM: u8 = 1;
 pub const CURSOR_STYLE_POINTING_HAND: u8 = 5;
-pub const JUSTIFY_CONTENT_START: u8 = 0;
-pub const JUSTIFY_CONTENT_END: u8 = 1;
-pub const JUSTIFY_CONTENT_CENTER: u8 = 4;
-pub const JUSTIFY_CONTENT_SPACE_BETWEEN: u8 = 6;
-pub const ALIGN_ITEMS_START: u8 = 0;
-pub const ALIGN_ITEMS_CENTER: u8 = 4;
 pub const ALIGN_ITEMS_STRETCH: u8 = 6;
 
 #[repr(C, align(8))]
@@ -149,65 +115,11 @@ pub fn patch_div_style_with(
     result.map(|writes| writes > 0).unwrap_or(false)
 }
 
-pub unsafe fn style_set_bg_rgba(style_ptr: *mut u8, rgba: [u8; 4]) {
-    let hsla = crate::seams::srgba_to_hsla(rgba);
-    unsafe {
-        *(style_ptr.add(STYLE_BACKGROUND_OFFSET) as *mut u32) = 0u32;
-        *(style_ptr.add(STYLE_BACKGROUND_OFFSET + 4) as *mut u32) = 0u32;
-        std::ptr::write_unaligned(
-            style_ptr.add(STYLE_BACKGROUND_OFFSET + 8) as *mut [f32; 4],
-            hsla,
-        );
-        std::ptr::write_bytes(style_ptr.add(STYLE_BACKGROUND_OFFSET + 24), 0, 48);
-    }
-}
-
-pub unsafe fn style_set_border(style_ptr: *mut u8, width_px: f32, rgba: [u8; 4]) {
-    let len_bits = (width_px.to_bits() as u64) << 32;
-    let hsla = crate::seams::srgba_to_hsla(rgba);
-    unsafe {
-        for i in 0..4usize {
-            *(style_ptr.add(STYLE_BORDER_WIDTHS_OFFSET + i * 8) as *mut u64) = len_bits;
-        }
-        *(style_ptr.add(STYLE_BORDER_COLOR_OFFSET) as *mut u32) = 1u32;
-        std::ptr::write_unaligned(
-            style_ptr.add(STYLE_BORDER_COLOR_OFFSET + 4) as *mut [f32; 4],
-            hsla,
-        );
-    }
-}
-
-pub unsafe fn style_set_border_edges(style_ptr: *mut u8, edges_px: [f32; 4], rgba: [u8; 4]) {
-    let hsla = crate::seams::srgba_to_hsla(rgba);
-    unsafe {
-        for (i, w) in edges_px.iter().enumerate() {
-            if *w > 0.0 {
-                let len_bits = (w.to_bits() as u64) << 32;
-                *(style_ptr.add(STYLE_BORDER_WIDTHS_OFFSET + i * 8) as *mut u64) = len_bits;
-            }
-        }
-        *(style_ptr.add(STYLE_BORDER_COLOR_OFFSET) as *mut u32) = 1u32;
-        std::ptr::write_unaligned(
-            style_ptr.add(STYLE_BORDER_COLOR_OFFSET + 4) as *mut [f32; 4],
-            hsla,
-        );
-    }
-}
-
 pub unsafe fn style_set_radius(style_ptr: *mut u8, radius_px: f32) {
     let len_bits = (radius_px.to_bits() as u64) << 32;
     unsafe {
         for i in 0..4usize {
             *(style_ptr.add(STYLE_CORNER_RADII_OFFSET + i * 8) as *mut u64) = len_bits;
-        }
-    }
-}
-
-pub unsafe fn style_set_padding(style_ptr: *mut u8, top: f32, right: f32, bottom: f32, left: f32) {
-    let vals = [top, right, bottom, left];
-    unsafe {
-        for (i, v) in vals.iter().enumerate() {
-            *(style_ptr.add(STYLE_PADDING_OFFSET + i * 8) as *mut u64) = (v.to_bits() as u64) << 32;
         }
     }
 }
@@ -221,13 +133,6 @@ pub unsafe fn style_set_margin(style_ptr: *mut u8, top: f32, right: f32, bottom:
     }
 }
 
-pub unsafe fn style_set_gap(style_ptr: *mut u8, gap_x: f32, gap_y: f32) {
-    unsafe {
-        *(style_ptr.add(STYLE_GAP_OFFSET) as *mut u64) = (gap_x.to_bits() as u64) << 32;
-        *(style_ptr.add(STYLE_GAP_OFFSET + 8) as *mut u64) = (gap_y.to_bits() as u64) << 32;
-    }
-}
-
 pub unsafe fn style_set_size_px(style_ptr: *mut u8, w: Option<f32>, h: Option<f32>) {
     unsafe {
         if let Some(wv) = w {
@@ -235,69 +140,6 @@ pub unsafe fn style_set_size_px(style_ptr: *mut u8, w: Option<f32>, h: Option<f3
         }
         if let Some(hv) = h {
             *(style_ptr.add(STYLE_HEIGHT_OFFSET) as *mut u64) = (hv.to_bits() as u64) << 32;
-        }
-    }
-}
-
-pub unsafe fn style_set_w_full(style_ptr: *mut u8) {
-    unsafe {
-        *(style_ptr.add(STYLE_WIDTH_OFFSET) as *mut u64) = 0x3F80_0000_0000_0002u64;
-    }
-}
-
-pub unsafe fn style_set_min_size_px(style_ptr: *mut u8, min_w: Option<f32>, min_h: Option<f32>) {
-    unsafe {
-        if let Some(w) = min_w {
-            *(style_ptr.add(STYLE_MIN_WIDTH_OFFSET) as *mut u64) = (w.to_bits() as u64) << 32;
-        }
-        if let Some(h) = min_h {
-            *(style_ptr.add(STYLE_MIN_HEIGHT_OFFSET) as *mut u64) = (h.to_bits() as u64) << 32;
-        }
-    }
-}
-
-pub unsafe fn style_clear_max_width(style_ptr: *mut u8) {
-    unsafe {
-        *(style_ptr.add(STYLE_MAX_WIDTH_OFFSET) as *mut u64) = 0x0000_0000_FFFF_FFFEu64;
-    }
-}
-
-pub unsafe fn style_set_max_size_px(style_ptr: *mut u8, max_w: Option<f32>, max_h: Option<f32>) {
-    unsafe {
-        if let Some(w) = max_w {
-            *(style_ptr.add(STYLE_MAX_WIDTH_OFFSET) as *mut u64) = (w.to_bits() as u64) << 32;
-        }
-        if let Some(h) = max_h {
-            *(style_ptr.add(STYLE_MAX_WIDTH_OFFSET + 8) as *mut u64) = (h.to_bits() as u64) << 32;
-        }
-    }
-}
-
-pub unsafe fn style_set_overflow_hidden(style_ptr: *mut u8, hide_x: bool, hide_y: bool) {
-    unsafe {
-        if hide_x {
-            *style_ptr.add(STYLE_OVERFLOW_OFFSET) = 2u8;
-        }
-        if hide_y {
-            *style_ptr.add(STYLE_OVERFLOW_OFFSET + 1) = 2u8;
-        }
-    }
-}
-
-pub unsafe fn style_set_flex(
-    style_ptr: *mut u8,
-    dir: u8,
-    align_items: Option<u8>,
-    justify_content: Option<u8>,
-) {
-    unsafe {
-        *style_ptr.add(STYLE_DISPLAY_OFFSET) = 1u8;
-        *style_ptr.add(STYLE_FLEX_DIR_OFFSET) = dir;
-        if let Some(ai) = align_items {
-            *style_ptr.add(STYLE_ALIGN_ITEMS_OFFSET) = ai;
-        }
-        if let Some(jc) = justify_content {
-            *style_ptr.add(STYLE_JUSTIFY_CONTENT_OFFSET) = jc;
         }
     }
 }
@@ -321,122 +163,6 @@ pub unsafe fn style_set_flex_grow_shrink_basis(
             *(style_ptr.add(STYLE_FLEX_BASIS_OFFSET) as *mut u64) = (b.to_bits() as u64) << 32;
         }
     }
-}
-
-pub unsafe fn style_set_flex_wrap(style_ptr: *mut u8, wrap: bool) {
-    unsafe {
-        *style_ptr.add(STYLE_FLEX_WRAP_OFFSET) = if wrap { 1u8 } else { 0u8 };
-    }
-}
-
-pub unsafe fn style_set_text(
-    style_ptr: *mut u8,
-    size_px: f32,
-    weight: f32,
-    rgba: [u8; 4],
-    line_height_px: Option<f32>,
-) {
-    let hsla = crate::seams::srgba_to_hsla(rgba);
-    unsafe {
-        *(style_ptr.add(STYLE_FONT_SIZE_OFFSET) as *mut u64) = (size_px.to_bits() as u64) << 32;
-        *(style_ptr.add(STYLE_FONT_WEIGHT_OFFSET) as *mut u32) = 1u32;
-        *(style_ptr.add(STYLE_FONT_WEIGHT_OFFSET + 4) as *mut u32) = weight.to_bits();
-        *(style_ptr.add(STYLE_TEXT_COLOR_OFFSET) as *mut u32) = 1u32;
-        std::ptr::write_unaligned(
-            style_ptr.add(STYLE_TEXT_COLOR_OFFSET + 4) as *mut [f32; 4],
-            hsla,
-        );
-        if let Some(lh) = line_height_px {
-            *(style_ptr.add(STYLE_LINE_HEIGHT_OFFSET) as *mut u64) = (lh.to_bits() as u64) << 32;
-        }
-    }
-}
-
-pub unsafe fn style_set_cursor_pointer(style_ptr: *mut u8) {
-    unsafe {
-        *style_ptr.add(STYLE_MOUSE_CURSOR_OFFSET) = CURSOR_STYLE_POINTING_HAND;
-    }
-}
-
-pub unsafe fn style_set_absolute_inset(
-    style_ptr: *mut u8,
-    top: Option<f32>,
-    right: Option<f32>,
-    bottom: Option<f32>,
-    left: Option<f32>,
-) {
-    unsafe {
-        *style_ptr.add(STYLE_POSITION_OFFSET) = 1u8;
-        let edges = [top, right, bottom, left];
-        for (i, val) in edges.iter().enumerate() {
-            if let Some(v) = val {
-                *(style_ptr.add(STYLE_INSET_OFFSET + i * 8) as *mut u64) =
-                    (v.to_bits() as u64) << 32;
-            }
-        }
-    }
-}
-
-pub unsafe fn style_set_relative(style_ptr: *mut u8) {
-    unsafe {
-        *style_ptr.add(STYLE_POSITION_OFFSET) = 0u8;
-    }
-}
-
-pub fn build_styled_text_div(
-    host: &dyn PhoenixHostOps,
-    text: &str,
-    size_px: f32,
-    weight: f32,
-    rgba: [u8; 4],
-    line_height_px: Option<f32>,
-) -> Option<PhoenixAnyElement> {
-    let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div_buf);
-    if let Some(style_ptr) = unsafe { div_style_ptr(host, &mut div_buf) } {
-        unsafe {
-            style_set_text(style_ptr, size_px, weight, rgba, line_height_px);
-            style_set_min_size_px(style_ptr, Some(0.0), None);
-        }
-    }
-    if let Some(text_elem) = host.gpui_shared_string_into_any(text) {
-        if push_child_into_phoenix_div(host, &mut div_buf, text_elem).is_err() {
-            host.release_any_element(text_elem);
-        }
-    } else {
-        host.gpui_div_set_text(&mut div_buf, text);
-    }
-    let any = host.gpui_div_into_any(&mut div_buf);
-    if any.is_valid() { Some(any) } else { None }
-}
-
-pub fn build_wrapped_text_div(
-    host: &dyn PhoenixHostOps,
-    text: &str,
-    size_px: f32,
-    weight: f32,
-    rgba: [u8; 4],
-    line_height_px: Option<f32>,
-) -> Option<PhoenixAnyElement> {
-    let mut div_buf = [0u8; PHOENIX_DIV_SIZE];
-    host.gpui_div_new(&mut div_buf);
-    if let Some(style_ptr) = unsafe { div_style_ptr(host, &mut div_buf) } {
-        unsafe {
-            style_set_text(style_ptr, size_px, weight, rgba, line_height_px);
-            style_set_w_full(style_ptr);
-            style_set_min_size_px(style_ptr, Some(0.0), None);
-            style_set_flex_grow_shrink_basis(style_ptr, None, Some(1.0), None);
-        }
-    }
-    if let Some(text_elem) = host.gpui_shared_string_into_any(text) {
-        if push_child_into_phoenix_div(host, &mut div_buf, text_elem).is_err() {
-            host.release_any_element(text_elem);
-        }
-    } else {
-        host.gpui_div_set_text(&mut div_buf, text);
-    }
-    let any = host.gpui_div_into_any(&mut div_buf);
-    if any.is_valid() { Some(any) } else { None }
 }
 
 pub type FnGpuiDivNew = unsafe extern "C" fn(*mut u8) -> *mut u8;
@@ -500,11 +226,9 @@ pub type FnManaIconIntoAny = unsafe extern "C" fn(
     u8,
     *mut c_void,
 ) -> *mut PhoenixAnyElement;
-pub const PHOENIX_SHARED_STRING_INTO_ANY_RVA: u32 = 0x0CE9_DFE0;
 
 pub type FnTrackingAlloc = unsafe extern "C" fn(usize, usize) -> *mut u8;
 pub type FnTrackingDealloc = unsafe extern "C" fn(*mut u8, usize, usize);
-pub type FnLeylineMenuCopy = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 pub type FnDivSetIdStr = unsafe extern "C" fn(*mut u8, *mut u8, *const u8, usize) -> *mut u8;
 pub type FnDivSetText =
     unsafe extern "C" fn(*mut u8, *mut u8, *const PhoenixSharedString24) -> *mut u8;
@@ -615,10 +339,6 @@ pub struct TierAComponentFns {
     pub switch_desc_size: usize,
     pub checkbox_desc_size: usize,
     pub radio_desc_size: usize,
-    pub progress_bar_present: bool,
-    pub spinner_present: bool,
-    pub tooltip_present: bool,
-    pub mana_icon_present: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -928,10 +648,6 @@ impl LivePhoenixHostOps {
             switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
             checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
             radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
-            progress_bar_present: locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
-            spinner_present: locators.rva(RVA_LEY_SPINNER).is_some(),
-            tooltip_present: locators.rva(RVA_LEY_TOOLTIP).is_some(),
-            mana_icon_present: locators.rva(RVA_MANA_ICON).is_some(),
         };
 
         unsafe {
@@ -1597,10 +1313,6 @@ impl SimulatedPhoenixHostOps {
         self.recorded_mana_icons.read().clone()
     }
 
-    pub fn clear_recorded_mana_icons(&self) {
-        self.recorded_mana_icons.write().clear();
-    }
-
     pub fn recorded_texts(&self) -> Vec<String> {
         self.recorded_texts.read().clone()
     }
@@ -2081,27 +1793,9 @@ pub fn style_props_to_patches(props: &StyleProps, widget_type: &WidgetType) -> (
     (taffy, visual)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextMenuItem {
-    pub id: String,
-    pub plugin_id: String,
-    pub label: String,
-    pub danger: bool,
-    pub handler_id: HandlerId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeSettingsSection {
-    pub id: String,
-    pub label: String,
-    pub active_native: bool,
-}
-
 pub struct VNodeMaterializer {
     host: Arc<dyn PhoenixHostOps>,
     style_patcher: RwLock<StyleRefinementPatcher>,
-    menu_items: RwLock<Vec<ContextMenuItem>>,
-    settings_section: RwLock<NativeSettingsSection>,
     materialized_count: AtomicUsize,
 }
 
@@ -2110,12 +1804,6 @@ impl VNodeMaterializer {
         Self {
             host,
             style_patcher: RwLock::new(style_patcher),
-            menu_items: RwLock::new(Vec::new()),
-            settings_section: RwLock::new(NativeSettingsSection {
-                id: "sunrise-settings".to_owned(),
-                label: "Sunrise".to_owned(),
-                active_native: false,
-            }),
             materialized_count: AtomicUsize::new(0),
         }
     }
@@ -2126,51 +1814,6 @@ impl VNodeMaterializer {
 
     pub fn materialized_count(&self) -> usize {
         self.materialized_count.load(Ordering::Relaxed)
-    }
-
-    pub fn update_style_patcher(&self, patcher: StyleRefinementPatcher) {
-        *self.style_patcher.write() = patcher;
-    }
-
-    pub fn register_context_menu_item(&self, item: ContextMenuItem) {
-        let mut guard = self.menu_items.write();
-        guard.retain(|existing| !(existing.plugin_id == item.plugin_id && existing.id == item.id));
-        guard.push(item);
-        LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
-    }
-
-    pub fn unregister_plugin_menu_items(&self, plugin_id: &str) {
-        let mut guard = self.menu_items.write();
-        guard.retain(|item| item.plugin_id != plugin_id);
-        LEYLINE_MENU_ACTIVE.store(!guard.is_empty(), Ordering::Release);
-    }
-
-    pub fn context_menu_items(&self) -> Vec<ContextMenuItem> {
-        self.menu_items.read().clone()
-    }
-
-    pub fn splice_leyline_menu_descriptor(
-        &self,
-        descriptor_buf: &mut [u8],
-        caps: SunriseCaps,
-    ) -> Result<usize, GpuiError> {
-        if !caps.contains(SunriseCaps::LEYLINE_MENUS) {
-            return Err(GpuiError::CapabilityDisabled("LEYLINE_MENUS".to_owned()));
-        }
-        if descriptor_buf.len() < LEYLINE_MENU_DESCRIPTOR_SIZE {
-            return Err(GpuiError::Slot(
-                "leyline menu descriptor shorter than 176 bytes".to_owned(),
-            ));
-        }
-        let items = self.menu_items.read();
-        Ok(items.len())
-    }
-
-    pub fn configure_native_settings_page(&self, caps: SunriseCaps) -> NativeSettingsSection {
-        let mut section = self.settings_section.write();
-        section.active_native =
-            caps.contains(SunriseCaps::SETTINGS_PAGE) && caps.contains(SunriseCaps::NATIVE_DIV_SPLICE);
-        section.clone()
     }
 
     pub fn materialize_tree(
@@ -2230,58 +1873,6 @@ pub fn register_global_materializer(materializer: Arc<VNodeMaterializer>) {
 
 pub fn global_materializer() -> Option<Arc<VNodeMaterializer>> {
     GLOBAL_MATERIALIZER.get().cloned()
-}
-
-pub fn install_leyline_menu_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_LEYLINE_MENU_COPY.store(orig, Ordering::Release);
-    }
-}
-
-pub fn leyline_menu_hook_target() -> *const c_void {
-    sunrise_leyline_menu_copy_detour as *const c_void
-}
-
-pub unsafe extern "C" fn sunrise_leyline_menu_copy_detour(
-    out_any: *mut u8,
-    desc_ptr: *const u8,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "sunrise_leyline_menu_copy_detour",
-        {
-            if LEYLINE_MENU_ACTIVE.load(Ordering::Relaxed) {
-                if let Some(mat) = GLOBAL_MATERIALIZER.get() {
-                    if !desc_ptr.is_null() {
-                        let mut copy = [0u8; LEYLINE_MENU_DESCRIPTOR_SIZE];
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                desc_ptr,
-                                copy.as_mut_ptr(),
-                                LEYLINE_MENU_DESCRIPTOR_SIZE,
-                            );
-                        }
-                        let _ = mat
-                            .splice_leyline_menu_descriptor(&mut copy, SunriseCaps::LEYLINE_MENUS);
-                    }
-                }
-            }
-            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
-                return unsafe { orig(out_any, desc_ptr) };
-            }
-            out_any
-        },
-        fallback => {
-            let orig_raw = ORIG_LEYLINE_MENU_COPY.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnLeylineMenuCopy = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(out_any, desc_ptr) }
-            } else {
-                out_any
-            }
-        },
-    )
 }
 
 #[cfg(test)]

@@ -2,16 +2,28 @@ use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use sunrise_abi::{BootStage, BootState};
+use sunrise_abi::{BootStage, BootState, CANONICAL_RVA_KEYS, LocatorTable, SunriseCaps};
+use sunrise_hooks::PeImage;
 use sunrise_launcher::discord::{close_discord, find_running, phoenix_args, uses_phoenix};
+use sunrise_launcher::error::LauncherError;
 use sunrise_launcher::launch::{LaunchOptions, Opened, open_discord};
 use sunrise_launcher::links::{Places, point_to_sunrise, split_command};
-use sunrise_launcher::phoenix_locator::{boot_state_path, quarantine_store_path};
+use sunrise_launcher::old_discord::{
+    CHOICE_FILE, NEXT_CACHE_FILE, keep_old_discord, pick_to_open, use_new_discord,
+};
+use sunrise_launcher::phoenix_locator::{
+    boot_state_path, locator_cache_path, quarantine_store_path, resolve_phoenix_in_dir,
+};
 use sunrise_launcher::registry::{delete_key, read_text, write_text};
 use sunrise_launcher::setup::{State, clear_crashes, get_status, install, uninstall};
 use sunrise_launcher::shortcut::{Shortcut, read_shortcut, save_shortcut};
 use sunrise_launcher::watchdog::{QuarantineStore, build_key, find_late_crash};
 use tempfile::TempDir;
+
+fn long_name(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    PathBuf::from(path.to_str().unwrap().trim_start_matches(r"\\?\"))
+}
 
 struct FakePc {
     places: Places,
@@ -22,20 +34,21 @@ struct FakePc {
 impl FakePc {
     fn new() -> Self {
         let root = tempfile::Builder::new().prefix("sunrise-setup-").tempdir().unwrap();
-        let places = Places::inside(root.path());
+        let folder = long_name(root.path());
+        let places = Places::inside(&folder);
         let exe = places.discord_exe();
         let phoenix = places.discord_dir.join("phoenix-2.0.101989");
         fs::create_dir_all(&phoenix).unwrap();
         fs::create_dir_all(places.discord_dir.join("install-state")).unwrap();
         fs::create_dir_all(places.start_menu.join("Discord Inc")).unwrap();
-        fs::create_dir_all(root.path().join("Desktop")).unwrap();
+        fs::create_dir_all(folder.join("Desktop")).unwrap();
         fs::write(places.discord_dir.join("launcher_settings.toml"), "distribution = \"phoenix\"\n").unwrap();
         fs::write(places.discord_dir.join(r"install-state\phoenix.toml"), "next = \"2.0.101989\"\n").unwrap();
         fs::copy(sleeper(), &exe).unwrap();
         fs::copy(sleeper(), phoenix.join("Discord.exe")).unwrap();
 
         let pc = Self {
-            app: root.path().join("DiscordSunrise.exe"),
+            app: folder.join("DiscordSunrise.exe"),
             places,
             _root: root,
         };
@@ -221,6 +234,70 @@ fn pause_ends_when_discord_or_sunrise_changes() {
     crashes.save_atomic(&store).unwrap();
     fs::write(&core, b"fixed core").unwrap();
     assert_eq!(get_status(&pc.places).state, State::Installed);
+}
+
+fn save_as_supported(exe: &Path, cache: &Path) {
+    let mut found = LocatorTable {
+        fingerprint: Some(PeImage::open_readonly(exe).unwrap().compute_fingerprint()),
+        rvas: CANONICAL_RVA_KEYS.iter().map(|key| ((*key).to_owned(), 1)).collect(),
+        ..Default::default()
+    };
+    found.set_caps(SunriseCaps::all_verified());
+    fs::write(cache, serde_json::to_vec(&found).unwrap()).unwrap();
+}
+
+#[test]
+fn the_old_discord_stays_only_if_the_user_wants_it_and_while_the_new_one_lacks_features() {
+    let pc = FakePc::new();
+    pc.install();
+    let dir = &pc.places.discord_dir;
+    let old = dir.join(r"phoenix-2.0.101989\Discord.exe");
+    let new = dir.join(r"phoenix-2.0.102170\Discord.exe");
+    let used = locator_cache_path(&pc.places.sunrise_dir);
+    let next = pc.places.sunrise_dir.join(NEXT_CACHE_FILE);
+    save_as_supported(&old, &used);
+    assert_eq!(get_status(&pc.places).offer, None);
+
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    let mut changed = fs::read(&old).unwrap();
+    changed.push(0);
+    fs::write(&new, &changed).unwrap();
+    let skipped = dir.join(r"phoenix-2.0.102000\Discord.exe");
+    fs::create_dir_all(skipped.parent().unwrap()).unwrap();
+    changed.push(0);
+    fs::write(&skipped, changed).unwrap();
+    fs::write(dir.join(r"install-state\phoenix.toml"), "next = \"2.0.102170\"\n").unwrap();
+    let asks = open_discord(&LaunchOptions::default(), &pc.places);
+    assert!(matches!(asks, Err(LauncherError::AsksForVersion)), "{asks:?}");
+    let by_name = LaunchOptions { exe: Some(new.clone()), ..Default::default() };
+    assert!(matches!(open_discord(&by_name, &pc.places), Err(LauncherError::AsksForVersion)));
+    assert!(find_running(dir).is_empty());
+    let offer = get_status(&pc.places).offer.expect("an offer");
+    assert_eq!((offer.old.as_str(), offer.new.as_str()), ("2.0.101989", "2.0.102170"));
+    assert!(offer.lost.contains(&"Themes"));
+
+    let opens = || pick_to_open(&pc.places, resolve_phoenix_in_dir(dir).unwrap()).unwrap().version;
+    keep_old_discord(&pc.places).unwrap();
+    assert_eq!(opens(), "2.0.101989");
+    let status = get_status(&pc.places);
+    assert!(status.keeps_old_discord && status.offer.is_none());
+    assert_eq!(status.discord_version.as_deref(), Some("2.0.101989"));
+
+    save_as_supported(&new, &next);
+    assert!(!get_status(&pc.places).keeps_old_discord);
+    assert_eq!(opens(), "2.0.102170");
+    assert!(!next.exists() && !pc.places.sunrise_dir.join(CHOICE_FILE).exists());
+
+    save_as_supported(&old, &used);
+    assert!(open_discord(&LaunchOptions::default(), &pc.places).is_err());
+    use_new_discord(&pc.places).unwrap();
+    assert_eq!(get_status(&pc.places).offer, None);
+    assert_eq!(opens(), "2.0.102170");
+
+    save_as_supported(&old, &used);
+    keep_old_discord(&pc.places).unwrap();
+    fs::remove_dir_all(old.parent().unwrap()).unwrap();
+    assert_eq!(opens(), "2.0.102170");
 }
 
 #[test]

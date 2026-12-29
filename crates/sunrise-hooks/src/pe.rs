@@ -4,10 +4,10 @@ use std::path::Path;
 
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
-use sha2::{Digest, Sha256};
 use sunrise_abi::{BuildFingerprint, LOCATOR_SCHEMA_VERSION};
 
 use crate::error::HooksError;
+use crate::unwind::UnwindInfo;
 
 const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
@@ -77,6 +77,7 @@ pub struct DataDirectory {
     pub size: u32,
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeFunction {
     pub begin_rva: u32,
@@ -380,6 +381,25 @@ impl PeImage {
         None
     }
 
+    pub fn next_function(&self, rva: u32) -> Option<u32> {
+        let mut lo = 0;
+        let mut hi = self.pdata_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.pdata_entry(mid)?.begin_rva <= rva {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.pdata_entry(lo).map(|next| next.begin_rva)
+    }
+
+    pub(crate) fn unwind_info(&self, func: RuntimeFunction) -> Option<UnwindInfo<'_>> {
+        let header = *self.slice_rva(func.unwind_rva, 4)?.first_chunk()?;
+        UnwindInfo::parse(self.slice_rva(func.unwind_rva, UnwindInfo::len_in_bytes(header))?)
+    }
+
     pub fn function_bytes(&self, func: RuntimeFunction) -> Option<&[u8]> {
         self.slice_rva(func.begin_rva, func.len() as usize)
     }
@@ -410,34 +430,6 @@ impl PeImage {
 
     pub fn guard_cf_count(&self) -> usize {
         self.guard_cf.map(|g| g.count).unwrap_or(0)
-    }
-
-    pub fn is_guard_cf_target(&self, rva: u32) -> bool {
-        let Some(cfg) = self.guard_cf else {
-            return false;
-        };
-        let Some(table_raw) = self.rva_to_raw(cfg.table_rva) else {
-            return false;
-        };
-        let total = cfg.count.saturating_mul(cfg.entry_stride);
-        let Some(table) = self.mmap.get(table_raw..table_raw.saturating_add(total)) else {
-            return false;
-        };
-        let mut lo = 0usize;
-        let mut hi = cfg.count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let off = mid * cfg.entry_stride;
-            let val = u32::from_le_bytes([table[off], table[off + 1], table[off + 2], table[off + 3]]);
-            if rva < val {
-                hi = mid;
-            } else if rva > val {
-                lo = mid + 1;
-            } else {
-                return true;
-            }
-        }
-        false
     }
 
     pub fn enumerate_imports(&self) -> Vec<ImportEntry> {
@@ -491,14 +483,6 @@ impl PeImage {
             pos += 20;
         }
         out
-    }
-
-    pub fn find_import_iat_rva(&self, dll_name: &str, fn_name: &str) -> Option<u32> {
-        let dll_lower = dll_name.to_ascii_lowercase();
-        self.enumerate_imports()
-            .into_iter()
-            .find(|e| e.dll.eq_ignore_ascii_case(&dll_lower) && e.name == fn_name)
-            .map(|e| e.iat_rva)
     }
 
     pub fn read_cstr_rva(&self, rva: u32) -> Option<String> {
@@ -696,12 +680,6 @@ impl PeImage {
             schema_version: LOCATOR_SCHEMA_VERSION,
         }
     }
-
-    pub fn compute_full_sha256(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.raw_bytes());
-        hex::encode(hasher.finalize())
-    }
 }
 
 fn extract_utf16_string_info(rsrc: &[u8], key: &str) -> Option<String> {
@@ -775,7 +753,7 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64, HooksError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const E_LFANEW: usize = 0x80;
@@ -783,12 +761,12 @@ mod tests {
     const OPT_SIZE: usize = 0xF0;
     const SEC_TABLE_OFF: usize = OPT_OFF + OPT_SIZE;
 
-    struct SectionSpec<'a> {
-        name: &'a [u8],
-        virtual_size: u32,
-        virtual_address: u32,
-        raw_size: u32,
-        raw_offset: u32,
+    pub(crate) struct SectionSpec<'a> {
+        pub name: &'a [u8],
+        pub virtual_size: u32,
+        pub virtual_address: u32,
+        pub raw_size: u32,
+        pub raw_offset: u32,
     }
 
     fn write_u16(buf: &mut [u8], off: usize, val: u16) {
@@ -803,7 +781,7 @@ mod tests {
         buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
     }
 
-    fn build_minimal_pe(file_len: usize, sections: &[SectionSpec<'_>]) -> Vec<u8> {
+    pub(crate) fn build_minimal_pe(file_len: usize, sections: &[SectionSpec<'_>]) -> Vec<u8> {
         let mut buf = vec![0u8; file_len];
         write_u16(&mut buf, 0, IMAGE_DOS_SIGNATURE);
         write_u32(&mut buf, 0x3C, E_LFANEW as u32);
@@ -828,7 +806,7 @@ mod tests {
         buf
     }
 
-    fn open_pe_from_bytes(bytes: &[u8]) -> Result<PeImage, HooksError> {
+    pub(crate) fn open_pe_from_bytes(bytes: &[u8]) -> Result<PeImage, HooksError> {
         let file = tempfile::NamedTempFile::new().expect("create temp PE");
         std::fs::write(file.path(), bytes).expect("write temp PE");
         PeImage::open_readonly(file.path())

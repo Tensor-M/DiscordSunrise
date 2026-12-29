@@ -6,6 +6,7 @@ pub mod injector;
 pub mod job;
 pub mod launch;
 pub mod links;
+pub mod old_discord;
 pub mod phoenix_locator;
 pub mod privacy;
 pub mod registry;

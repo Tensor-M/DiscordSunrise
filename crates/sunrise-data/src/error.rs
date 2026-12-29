@@ -13,16 +13,12 @@ pub enum DataError {
     RateLimited { retry_after_ms: u64 },
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
-    #[error("wrong dispatch thread")]
-    WrongThread,
-    #[error("queue full")]
-    QueueFull,
     #[error("codec error: {0}")]
     Codec(String),
     #[error("tls error: {0}")]
     Tls(String),
-    #[error("proxy error: {0}")]
-    Proxy(String),
+    #[error("network error: {0}")]
+    Network(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("vault error: {0}")]
@@ -43,8 +39,6 @@ impl From<DataError> for BridgeError {
                 BridgeError::RateLimited { retry_after_ms }
             }
             DataError::QuotaExceeded(msg) => BridgeError::QuotaExceeded(msg),
-            DataError::WrongThread => BridgeError::Unavailable(value.to_string()),
-            DataError::QueueFull => BridgeError::Unavailable(value.to_string()),
             DataError::Io(err) => BridgeError::Io(err.to_string()),
             other => BridgeError::Internal(other.to_string()),
         }

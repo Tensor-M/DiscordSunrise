@@ -32,7 +32,7 @@ fn discords_own_code_takes_the_hooks_and_reads_the_new_limit() {
     }
     let temp = tempfile::tempdir().expect("temp dir");
     let cache = temp.path().join("locators.json");
-    let locators: LocatorTable = resolve_binary_with_report(&exe, Some(&cache), None, None)
+    let locators: LocatorTable = resolve_binary_with_report(&exe, Some(&cache))
         .expect("solve")
         .locators;
     assert!(locators.caps().contains(SunriseCaps::VOICE_VOLUME));

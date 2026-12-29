@@ -818,12 +818,16 @@ let changed: (key: string) => void = () => {};
 export default definePlugin({
   id: "translate",
   name: "Translate",
-  version: "1.1.2",
+  version: "1.1.3",
   description:
     "Translates messages, and what you write before it is sent. The text goes to the service you choose, Google by default.",
   authors: ["Sunrise"],
   permissions: [
     "EXTERNAL_FETCH",
+    "network:translate.googleapis.com",
+    "network:translation.googleapis.com",
+    "network:api-free.deepl.com",
+    "network:api.deepl.com",
     "MESSAGE_SEND",
     "GATEWAY_LISTEN",
     "STORE_READ",

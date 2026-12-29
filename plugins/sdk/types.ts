@@ -1,4 +1,5 @@
 import type { RawAccount } from "./api/account.ts";
+import type { MenuTarget, RawContextMenu } from "./api/context-menu.ts";
 import type { RawDecorate } from "./api/decorate.ts";
 import type { RawExpressions } from "./api/expressions.ts";
 import type { RawPresences } from "./api/presences.ts";
@@ -31,7 +32,6 @@ export const CANONICAL_SLOTS = [
   "user_area.button",
   "server_list.item",
   "profile.badge",
-  "context_menu",
   "settings.page",
 ] as const;
 
@@ -214,6 +214,7 @@ export type UiEvent =
   | { Submit: string }
   | { TabChange: string }
   | { Radio: string }
+  | { MenuClick: MenuTarget }
   | "Dismiss";
 
 export type ExprValue =
@@ -618,14 +619,6 @@ export interface EndpointRuleSpec {
   action: EndpointRuleAction;
 }
 
-export interface ContextMenuItemSpec {
-  item_id: string;
-  plugin_id: string;
-  label: string;
-  danger: boolean;
-  handler_id: HandlerId;
-}
-
 export interface PluginSettingsSectionSpec {
   section_id: string;
   plugin_id: string;
@@ -693,7 +686,7 @@ export interface RawSunriseHost {
     onEvent(handlerId: number, handler: (eventJson: string) => void): void;
     offEvent?(handlerId: number): void;
   };
-  gui?: RawDecorate & RawTitleBar & {
+  gui?: RawContextMenu & RawDecorate & RawTitleBar & {
     prepend(ruleId: string, selector: string, nodesJson: string): void;
     append(ruleId: string, selector: string, nodesJson: string): void;
     insertBefore(ruleId: string, selector: string, name: string, nodesJson: string): void;
@@ -705,7 +698,6 @@ export interface RawSunriseHost {
     registerSvgAsset(assetPath: string, svgSource: string): void;
     addChatbarButton(buttonJson: string): void;
     removeChatbarButton(buttonId: string): void;
-    addContextMenuItem(itemJson: string): void;
     registerSettingsSection(sectionJson: string): void;
     registerSettingsSchema?(defsJson: string): void;
     openModal?(modalJson: string): void;

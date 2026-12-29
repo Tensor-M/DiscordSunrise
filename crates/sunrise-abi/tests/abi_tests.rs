@@ -12,16 +12,15 @@ fn sunrise_caps_roundtrip_and_tiers() {
     assert_eq!(all, parsed);
     assert!(all.contains(SunriseCaps::OVERLAY_DCOMP));
     assert!(all.contains(SunriseCaps::GATEWAY_DISPATCH));
-    assert!(all.contains(SunriseCaps::WEB_STUDIO));
-    assert_eq!(all.names().len(), 21);
+    assert_eq!(all.names().len(), 14);
     for name in all.names() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
     let components = SunriseCaps::tier_components();
-    assert_eq!(components.names().len(), 22);
+    assert_eq!(components.names().len(), 20);
     let full = SunriseCaps::all_verified();
     assert_eq!(full, all | components);
-    assert_eq!(full.names().len(), 43);
+    assert_eq!(full.names().len(), 34);
     assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
     assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
@@ -67,9 +66,9 @@ fn locator_table_and_style_map_validation() {
         ("visibility", 1),
     ]));
 
-    assert_eq!(LOCATOR_SCHEMA_VERSION, 37);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 206);
-    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 80);
+    assert_eq!(LOCATOR_SCHEMA_VERSION, 41);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 176);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 78);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {
@@ -81,6 +80,7 @@ fn locator_table_and_style_map_validation() {
         }),
         resolved_caps: 0,
         quarantined_hooks: Vec::new(),
+        hook_problems: BTreeMap::from([("chat_plan".to_owned(), "moved".to_owned())]),
         rvas: BTreeMap::new(),
         globals: BTreeMap::new(),
         struct_offsets: BTreeMap::new(),
@@ -200,6 +200,7 @@ fn css_stylesheet_serde_with_arc_font_bytes() {
     let sym = sheet.interner.intern("message-time-");
     assert_eq!(sheet.interner.resolve(sym), Some("message-time-"));
     sheet.fonts.push(FontFaceSpec {
+        own_name: String::new(),
         family: "TestMono".to_owned(),
         ttf_bytes: Arc::from([1u8, 2, 3, 4]),
         weight: 400,

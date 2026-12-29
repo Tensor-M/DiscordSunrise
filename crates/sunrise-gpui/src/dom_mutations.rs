@@ -26,14 +26,6 @@ use crate::splicer::{
     global_materializer, patch_div_style_with, push_child_into_phoenix_div,
 };
 
-pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
-pub const PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8,
-];
-pub const PHOENIX_DIV_LAYOUT_CORE_RVA: u32 = 0x0B84_0FC0;
-pub const PHOENIX_DIV_LAYOUT_CORE_PROLOGUE: [u8; 16] = [
-    0x55, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0x6C, 0x24, 0x60, 0x48, 0xC7, 0x45,
-];
 pub const DRAWABLE_DIV_INNER_OFFSET: usize = 0x88;
 pub const INTERACTIVITY_ELEMENT_ID_OFFSET: usize = 0x3C8;
 const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -50,7 +42,6 @@ static GLOBAL_MUTATION_ENGINE: OnceLock<Arc<GuiMutationEngine>> = OnceLock::new(
 static ORIG_DIV_REQUEST_LAYOUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DIV_LAYOUT_CORE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DOM_MUTATIONS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DOM_MUTATION_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum ElementSelector {
@@ -163,7 +154,7 @@ impl ElementSelector {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GuiMutationOp {
     Prepend {
         root: NodeId,
@@ -198,6 +189,10 @@ pub enum GuiMutationOp {
     PatchStyle {
         style: StyleProps,
     },
+    Restyle {
+        taffy: TaffyPatch,
+        visual: VisualStylePatch,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -228,16 +223,18 @@ impl GuiMutationOp {
             Self::InsertBeforeName { name, root, nodes } => {
                 Some((*root, nodes, Place::Before(name.clone())))
             }
-            Self::ReplaceChildren { .. } | Self::Remove | Self::Hide | Self::PatchStyle { .. } => {
-                None
-            }
+            Self::ReplaceChildren { .. }
+            | Self::Remove
+            | Self::Hide
+            | Self::PatchStyle { .. }
+            | Self::Restyle { .. } => None,
         }
     }
 
     fn works_on_nodes(&self) -> bool {
         match self {
             Self::Hide => true,
-            Self::PatchStyle { .. } => can_style_nodes(),
+            Self::PatchStyle { .. } | Self::Restyle { .. } => can_style_nodes(),
             _ => self.addition().is_some(),
         }
     }
@@ -332,6 +329,9 @@ impl Drawing {
             }
             let style = match &rule.op {
                 GuiMutationOp::PatchStyle { style } => Some(Arc::new(StylePatch::new(style))),
+                GuiMutationOp::Restyle { taffy, visual } => {
+                    Some(Arc::new(StylePatch::of(taffy, visual)))
+                }
                 _ => None,
             };
             index.rules.push(IndexedRule {
@@ -440,6 +440,35 @@ impl GuiMutationEngine {
         self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
         removed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
         removed.len()
+    }
+
+    pub(crate) fn replace_plugin_rules(&self, plugin_id: &str, new: Vec<GuiMutationRule>) -> bool {
+        let old = self.rules.read();
+        let is_same = |rule: &GuiMutationRule| {
+            old.get(&(rule.plugin_id.clone(), rule.rule_id.clone())).is_some_and(|old| {
+                (old.priority, &old.op, old.selector.canonical_text())
+                    == (rule.priority, &rule.op, rule.selector.canonical_text())
+            })
+        };
+        let count = old.values().filter(|rule| rule.plugin_id == plugin_id).count();
+        if count == new.len() && new.iter().all(is_same) {
+            return false;
+        }
+        drop(old);
+        let new: Vec<Arc<GuiMutationRule>> = new.into_iter().map(Arc::new).collect();
+        let mut changed = self.change(|rules| {
+            let is_old = |rule: &Arc<GuiMutationRule>| rule.plugin_id == plugin_id;
+            let old: Vec<_> = rules.values().filter(|rule| is_old(rule)).cloned().collect();
+            rules.retain(|_, rule| !is_old(rule));
+            rules.extend(new.iter().map(|rule| {
+                ((rule.plugin_id.clone(), rule.rule_id.clone()), rule.clone())
+            }));
+            old
+        });
+        self.draws.lock().retain(|(pid, _), _| pid != plugin_id);
+        changed.extend(new);
+        changed.iter().for_each(|rule| crate::sidebar::rule_changed(rule));
+        true
     }
 
     pub fn set_rule_enabled(&self, plugin_id: &str, rule_id: &str, enabled: bool) -> bool {
@@ -571,7 +600,14 @@ impl GuiMutationEngine {
         // Discord also draws without a new frame, at addresses it used before. What is added must
         // not be there twice, but a look has to be there every time.
         if !rules.is_empty() && !drawing.mutated_divs.insert(div_addr) {
-            rules.retain(|rule| matches!(rule.op, GuiMutationOp::Hide | GuiMutationOp::PatchStyle { .. }));
+            rules.retain(|rule| {
+                matches!(
+                    rule.op,
+                    GuiMutationOp::Hide
+                        | GuiMutationOp::PatchStyle { .. }
+                        | GuiMutationOp::Restyle { .. }
+                )
+            });
         }
         rules
     }
@@ -615,7 +651,6 @@ impl GuiMutationEngine {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
                             self.count_match(&rule.plugin_id, &rule.rule_id);
-                            DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     None => match style {
@@ -810,10 +845,12 @@ fn apply_rules(
                     applied += 1;
                 }
             }
+            GuiMutationOp::Restyle { taffy, visual } => {
+                if patch_div_style_refinement(host, div_buf, taffy, visual, patcher, tokens) {
+                    applied += 1;
+                }
+            }
         }
-    }
-    if applied > 0 {
-        DOM_MUTATION_HITS.fetch_add(applied as u64, Ordering::Relaxed);
     }
     applied
 }
@@ -836,10 +873,6 @@ pub fn are_dom_mutations_active() -> bool {
         || crate::native_settings::is_window_dialog_shown()
 }
 
-pub fn dom_mutation_hits() -> u64 {
-    DOM_MUTATION_HITS.load(Ordering::Relaxed)
-}
-
 pub fn div_request_layout_hook_target() -> *const c_void {
     sunrise_div_request_layout_detour as *const c_void
 }
@@ -848,20 +881,6 @@ pub fn install_div_request_layout_orig_ptr(orig: *mut c_void) {
     if !orig.is_null() {
         ORIG_DIV_REQUEST_LAYOUT.store(orig, Ordering::Release);
     }
-}
-
-pub unsafe fn verify_div_request_layout_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_DIV_REQUEST_LAYOUT_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            addr as *const u8,
-            PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE.len(),
-        )
-    };
-    bytes == PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE
 }
 
 pub unsafe fn read_phoenix_element_id_borrowed<'a>(elem_ptr: *const u8) -> Option<&'a str> {
@@ -1153,6 +1172,7 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
     sunrise_abi::ffi_guard!(
         "sunrise_div_request_layout_detour",
         {
+            crate::seams::note_gpui_app(app);
             if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
                 let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
                 let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };

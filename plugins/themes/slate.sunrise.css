@@ -1,0 +1,41 @@
+/**
+ * @name Slate
+ * @description Blue grey
+ */
+
+:root {
+  --background-primary: #1a1d24;
+  --background-secondary: #15181e;
+  --background-secondary-alt: #12151b;
+  --background-tertiary: #101218;
+  --background-floating: #20242d;
+  --background-accent: #2a2f3a;
+  --background-modifier-hover: rgba(130, 145, 175, 0.12);
+  --background-modifier-active: rgba(130, 145, 175, 0.2);
+  --background-modifier-selected: rgba(130, 145, 175, 0.26);
+  --background-modifier-accent: rgba(130, 145, 175, 0.16);
+  --input-background: #14171d;
+  --channeltextarea-background: #222630;
+  --modal-background: #1c2028;
+  --text-normal: #e4e7ee;
+  --text-muted: #8c95a8;
+  --text-link: #70a8ff;
+  --header-primary: #f2f4f8;
+  --header-secondary: #a2aab9;
+  --channels-default: #97a0b3;
+  --text-positive: #43d17a;
+  --text-warning: #f0b232;
+  --text-danger: #f25f6a;
+  --brand-500: #5865f2;
+  --brand-560: #4b57d6;
+  --brand-600: #3f4ac2;
+  --interactive-normal: #b5bcc9;
+  --interactive-hover: #ebedf2;
+  --interactive-active: #ffffff;
+  --interactive-muted: #586070;
+  --status-positive: #23a55a;
+  --status-warning: #f0b232;
+  --status-danger: #da373c;
+  --scrollbar-thin-thumb: #313744;
+  --scrollbar-auto-thumb: #313744;
+}

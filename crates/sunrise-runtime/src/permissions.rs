@@ -2,7 +2,7 @@ use http::Uri;
 use parking_lot::RwLock;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use sunrise_abi::{
     BindTarget, HttpMethod, PluginManifest, PluginPermission, RestRequest, UiNode, UiOp,
     is_forbidden_plugin_header,
@@ -10,6 +10,10 @@ use sunrise_abi::{
 };
 
 use crate::error::RuntimeError;
+
+static DISCORD_HOSTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../plugins/discord-hosts.json")).expect("a list of names")
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkAccess {
@@ -79,6 +83,7 @@ impl PermissionBroker {
                 .or_else(|| scope.strip_prefix("http:external:"))
             {
                 let host = normalize_host(host)?;
+                refuse_discord(&host)?;
                 permissions |= PluginPermission::EXTERNAL_FETCH;
                 allowed_hosts.insert(host.clone());
                 declared_scopes.insert(format!("network:{host}"));
@@ -200,8 +205,9 @@ impl PermissionBroker {
         S: AsRef<str>,
     {
         for raw in hosts {
-            let host = normalize_host(raw.as_ref())?;
-            self.allowed_hosts.insert(host.clone());
+            let host = raw.as_ref();
+            check_plugin_host(host)?;
+            self.allowed_hosts.insert(host.to_owned());
             self.declared_scopes.insert(format!("network:{host}"));
         }
         Ok(self)
@@ -209,11 +215,6 @@ impl PermissionBroker {
 
     pub fn with_typed_server(mut self, server: TypedServer) -> Self {
         self.typed_server = server;
-        self
-    }
-
-    pub fn with_plugin_id(mut self, plugin_id: impl Into<String>) -> Self {
-        self.plugin_id = plugin_id.into();
         self
     }
 
@@ -346,6 +347,7 @@ impl PermissionBroker {
             }
             other => other,
         })?;
+        refuse_discord(&parsed.host)?;
         if self.typed_server.host().as_ref() == Some(&parsed.host) {
             return Ok(NetworkAccess {
                 host: parsed.host,
@@ -477,6 +479,27 @@ fn is_valid_http_header_name(name: &str) -> bool {
                         | b'~'
                 )
         })
+}
+
+fn refuse_discord(host: &str) -> Result<(), RuntimeError> {
+    let is_discord = DISCORD_HOSTS.iter().any(|known| {
+        host.strip_suffix(known.as_str()).is_some_and(|start| start.is_empty() || start.ends_with('.'))
+    });
+    if is_discord {
+        return Err(RuntimeError::PermissionDenied(format!("{host} belongs to Discord")));
+    }
+    Ok(())
+}
+
+pub fn check_plugin_host(host: &str) -> Result<(), RuntimeError> {
+    let ending = host.rsplit_once('.').map_or("", |(_, ending)| ending);
+    let is_public = ending.starts_with(|c: char| c.is_ascii_lowercase()) && !is_local_host(host);
+    if !is_public || normalize_host(host).ok().as_deref() != Some(host) {
+        return Err(RuntimeError::PermissionDenied(format!(
+            "{host} is not the exact name of a public server"
+        )));
+    }
+    refuse_discord(host)
 }
 
 fn is_local_host(host: &str) -> bool {

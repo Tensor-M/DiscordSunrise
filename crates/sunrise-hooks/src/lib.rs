@@ -7,21 +7,25 @@ mod chat_commands;
 mod chat_delete;
 mod chat_edits;
 mod chat_reply;
+mod context_menus;
 pub mod detour;
 pub mod error;
 mod expressions;
+mod fonts;
 pub mod gateway;
 pub mod gateway_login;
 pub mod cached_servers;
 pub mod iat;
+mod hook_check;
+pub mod hook_list;
 mod icon_table;
 mod kept_messages;
 mod loaded_messages;
 mod image_element;
-pub mod manifest;
 pub mod update;
 pub mod net;
 mod node_render;
+mod palettes;
 pub mod pe;
 mod menu_translate;
 mod read_all;
@@ -35,15 +39,15 @@ pub mod solver;
 pub mod style_recovery;
 pub mod telemetry_guard;
 mod timeline;
+mod unwind;
 pub mod veh;
 mod voice_volume;
 mod zoom;
 
 pub use actions::{
-    ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
-    ProcessLaunchHook, classify_process_launch, classify_process_launch_with_env,
-    has_crash_reporter_env, parse_windows_env_block, prepend_action_node, restart_through_launcher,
-    walk_action_list,
+    ProcessLaunchDecision, ProcessLaunchHook, classify_process_launch,
+    classify_process_launch_with_env, has_crash_reporter_env, parse_windows_env_block,
+    restart_through_launcher,
 };
 pub use allocator::{
     TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,
@@ -65,6 +69,7 @@ pub use gateway::{
     register_gw_thunk_slot, reset_gw_thunk_slots, set_gateway_interceptor,
     validate_hashbrown_header,
 };
+pub use hook_list::{HOOKS, Hook, find_hook, missing_features};
 pub use iat::{
     IatHook, IatHookTable, current_exe_module_base, find_iat_slot, find_iat_slots_any_dll,
 };
@@ -81,14 +86,12 @@ pub use loaded_messages::{
 pub use removed_messages::{
     install_remove_message_orig, remove_message_hook_target, set_removed_message_callback,
 };
-pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{
-    CertVerifyPinHook, EndpointRuleRegistry, HttpPollHooks, HttpPollObserver, HttpTypingPollFn,
+    EndpointRuleRegistry, HttpTypingPollFn,
     HttpTypingPollHook, clear_all_endpoint_rules, clear_plugin_endpoint_rules,
-    is_allowed_discord_host, is_typing_drop_fast_path_active, list_endpoint_rules,
+    is_typing_drop_fast_path_active, list_endpoint_rules,
     remove_endpoint_rule, report_dropped_request, reset_suppressed_endpoint_count,
-    set_dropped_request_callback, set_http_poll_observer,
-    set_pinned_loopback_ca_thumbprint, should_allow_pinned_loopback_cert, should_drop_endpoint,
+    set_dropped_request_callback, should_drop_endpoint,
     suppressed_endpoint_count, try_suppress_typing_future, upsert_endpoint_rule,
 };
 pub use pe::{
@@ -104,14 +107,13 @@ pub use sandbox_shield::{
 };
 pub use shared_number::SharedNumber;
 pub use solver::{
-    ResolveReport, StageTimingsMs, TelemetryChokePoints, resolve_binary,
+    ResolveReport, StageTimingsMs, TelemetryChokePoints, read_cached_locators, resolve_binary,
     resolve_binary_with_report, resolve_telemetry_choke_points,
 };
 pub use style_recovery::{DivLayoutInfo, recover_div_layout, recover_style_offset_map};
 pub use telemetry_guard::{
     ENV_DISABLE_CRASH_REPORTS, ENV_DISABLE_TELEMETRY, TelemetryBlockRecord, TelemetryGuard,
     blocked_analytics_count, blocked_telemetry_count, blocked_telemetry_records,
-    clear_telemetry_block_records,
     is_blocked_telemetry_request, is_blocked_telemetry_url, is_crash_reporter_spawn,
     is_telemetry_guard_enabled, record_telemetry_block, set_telemetry_guard_enabled,
     should_enable_telemetry_guard_from_env, suppress_live_minidump_stub,
@@ -120,7 +122,7 @@ pub use telemetry_guard::{
 pub use veh::{
     STATUS_ACCESS_VIOLATION, STATUS_ILLEGAL_INSTRUCTION, STATUS_PRIV_INSTRUCTION,
     STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW, VehGuard, attribute_fault_raw,
-    configure_veh_context, is_fatal_exception_code, register_patched_prologue,
+    configure_veh_context, is_fatal_exception_code, register_detour, register_patched_prologue,
     reset_prologue_registry,
 };
 

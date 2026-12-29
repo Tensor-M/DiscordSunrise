@@ -3,10 +3,11 @@ import { join } from "node:path";
 import type { SunrisePlugin } from "./sdk/index.ts";
 import { builtinPlugins } from "./builtin/index.ts";
 import type { MarketplaceCategory, PluginCatalogMeta } from "./catalog-metadata.ts";
+import DISCORD_HOSTS from "./discord-hosts.json";
 
 const CATEGORIES: MarketplaceCategory[] = ["Privacy", "Utility", "Chat", "Appearance"];
-// Sunrise gives a plugin these when it is installed. EXTERNAL_FETCH is missing because only
-// built-in plugins have a list of servers they may talk to.
+// Sunrise gives a plugin these when it is installed. EXTERNAL_FETCH is missing because
+// `network:` names the servers.
 const PERMISSIONS = new Set([
   "STORE_READ",
   "GATEWAY_LISTEN",
@@ -34,6 +35,11 @@ const RESERVED_IDS = /^(code-highlight|con|prn|aux|nul|com\d|lpt\d)$/;
 const MAX_README_BYTES = 64 * 1024;
 const MAX_NAME_LENGTH = 40;
 const MAX_DESCRIPTION_LENGTH = 200;
+const MIN_SUNRISE_VERSION = "0.4.2";
+const HOST = "network:";
+const HOST_NAME = /^(?!.*\.(localhost|local|lan|internal|home\.arpa)$)([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/;
+const USES_FETCH = /\.fetch\b|\bfetch\s*[(,}]/;
+const FETCHED_URL = /\bfetch\s*\(\s*["'`](\w+):\/\/([^"'`$/?#]+)(?=["'`/?#])/g;
 const INVITE = /^https:\/\/discord\.gg\/[A-Za-z0-9-]{1,64}$/;
 
 export interface CommunityPlugin {
@@ -45,6 +51,35 @@ export interface CommunityPlugin {
 
 function isText(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
+}
+
+export function findHostProblems(permissions: string[], code: string): string[] {
+  const hosts = permissions.filter((name) => name.startsWith(HOST)).map((name) => name.slice(HOST.length));
+  const problems: string[] = [];
+  for (const host of hosts) {
+    if (DISCORD_HOSTS.some((known) => host === known || host.endsWith(`.${known}`))) {
+      problems.push(`${host} belongs to Discord, so plugins cannot connect to it`);
+    } else if (!HOST_NAME.test(host)) {
+      problems.push(`${HOST}${host} must have the exact name of a public server, like ${HOST}api.example.com`);
+    }
+  }
+  if (USES_FETCH.test(code) && hosts.length === 0) {
+    problems.push(`fetch needs ${HOST} and the name of the server in permissions`);
+  }
+  for (const [, scheme, host] of code.matchAll(FETCHED_URL)) {
+    if (scheme !== "https") problems.push(`fetch can only use https, not ${scheme}://${host}`);
+    else if (hosts.length > 0 && !hosts.includes(host.toLowerCase())) {
+      problems.push(`${HOST}${host} is missing in permissions`);
+    }
+  }
+  return problems;
+}
+
+function readCode(folder: string): string {
+  return readdirSync(folder, { recursive: true, encoding: "utf8" })
+    .filter((file) => /\.[jt]sx?$/.test(file))
+    .map((file) => readFileSync(join(folder, file), "utf8"))
+    .join("\n");
 }
 
 /** Everything that is wrong with a plugin in plugins/community, in words for its author. */
@@ -78,7 +113,10 @@ export function findProblems(
     `description has more than ${MAX_DESCRIPTION_LENGTH} characters`,
   );
   for (const permission of plugin.permissions) {
-    need(PERMISSIONS.has(permission), `${permission} is not a permission a plugin can have here`);
+    need(
+      PERMISSIONS.has(permission) || permission.startsWith(HOST),
+      `${permission} is not a permission a plugin can have here`,
+    );
   }
   need(CATEGORIES.includes(meta?.category), `category must be one of ${CATEGORIES.join(", ")}`);
   need(
@@ -113,6 +151,7 @@ export async function loadCommunityPlugins(
     const readme = readFileSync(join(dir, "README.md"), "utf8").replaceAll("\r\n", "\n");
     const problems = findProblems(name, plugin, meta, taken);
     if (Buffer.byteLength(readme) > MAX_README_BYTES) problems.push("README.md is larger than 64 KB");
+    if (plugin) problems.push(...findHostProblems(plugin.permissions, readCode(dir)));
     if (!plugin || problems.length > 0) {
       throw new Error(`plugins/community/${name}: ${problems.join("; ")}`);
     }
@@ -125,6 +164,7 @@ export async function loadCommunityPlugins(
         authors: meta.authors.map((a: any) => ({ name: a.name, ...(isText(a.role) && { role: a.role }) })),
         discord_server: meta.discord_server ?? null,
         readme_markdown: readme,
+        min_sunrise_version: MIN_SUNRISE_VERSION,
       },
     });
   }

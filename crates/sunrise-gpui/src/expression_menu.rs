@@ -1,33 +1,32 @@
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
 use serde_json::json;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use sunrise_abi::{
-    ExpressionKind, ExpressionMenuItem, HandlerId, LocatorTable, MessageMenuItem,
-    OFF_MENU_EXPRESSION, OFF_MENU_MESSAGE, RVA_MENU_ITEM_NEW, RVA_MENU_ITEM_WITH_ICON,
-    RVA_MENU_ITEM_WITH_ID, RVA_PICKER_ITEM_NEW, Snowflake, UiEvent,
+    ExpressionKind, ExpressionMenuItem, LocatorTable, MenuTarget, MenuType, OFF_MENU_EXPRESSION,
+    OFF_MENU_MESSAGE, RVA_MENU_ITEM_NEW, RVA_MENU_ITEM_WITH_ICON, RVA_MENU_ITEM_WITH_ID,
+    RVA_PICKER_ITEM_NEW, Snowflake, UiEvent,
 };
 
+use crate::context_menu::add_items_for;
 use crate::ffi_guard::{bounded_raw_slice, checked_read_at, validate_typed_slice_bounds};
 use crate::interaction::emit_owned_ui_event;
 use crate::settings_nav::read_phoenix_shared_string_24;
-use crate::settings_shell::{PhoenixSharedString24, make_phoenix_shared_string_24};
+use crate::settings_shell::{
+    PhoenixSharedString24, make_counted_shared_string_24, make_phoenix_shared_string_24,
+};
 use crate::splicer::{PhoenixHostOps, global_materializer};
 use crate::title_bar::{ClickCounters, ClickVtable, drop_nothing};
 use crate::title_bar_buttons::discord_icon;
 use crate::wndproc::press_escape_in_discord;
 
-const ITEM_WORDS: usize = 0x220 / 8;
-const PROPS_AT: usize = 4;
+pub(crate) const ITEM_WORDS: usize = 0x220 / 8;
+pub(crate) const PROPS_AT: usize = 4;
 const ACTION: u64 = 2;
-const SEPARATOR: u64 = 4;
+pub(crate) const SEPARATOR: u64 = 4;
 const ITEM_ID: &str = "sunrise-clone";
 const MAX_ITEMS: usize = 256;
-const MESSAGE_ITEM_IDS: [&str; 4] =
-    ["sunrise-message-0", "sunrise-message-1", "sunrise-message-2", "sunrise-message-3"];
-const MAX_SHOWN_MESSAGES: usize = 10_000;
 
 const PICKER_ITEM_WORDS: usize = 0x4B0 / 8;
 const PICKER_ICON: usize = 0x496;
@@ -79,16 +78,16 @@ pub type FnPickerChosen =
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ItemList<const WORDS: usize> {
-    capacity: usize,
-    items: *mut [u64; WORDS],
-    len: usize,
+    pub(crate) capacity: usize,
+    pub(crate) items: *mut [u64; WORDS],
+    pub(crate) len: usize,
 }
 
-type MessageItems = ItemList<ITEM_WORDS>;
+pub(crate) type MessageItems = ItemList<ITEM_WORDS>;
 type PickerItems = ItemList<PICKER_ITEM_WORDS>;
 
 #[derive(Clone, Copy)]
-struct Bindings {
+pub(crate) struct Bindings {
     item_new: FnItemNew,
     with_id: FnItemWithId,
     with_icon: FnItemWithIcon,
@@ -110,22 +109,10 @@ struct Clicked {
     format: Format,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MessageClicked {
-    key: u64,
-    message: Snowflake,
-}
-
 #[repr(C)]
 pub struct ClickClosure<T> {
     counters: ClickCounters,
     clicked: T,
-}
-
-struct MessageItem {
-    key: u64,
-    item: MessageMenuItem,
-    shown: FxHashSet<Snowflake>,
 }
 
 static BINDINGS: OnceLock<Bindings> = OnceLock::new();
@@ -136,16 +123,6 @@ static ORIG_EMOJI_CHOSEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 static ORIG_STICKER_CHOSEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OWNER: Mutex<Option<ExpressionMenuItem>> = Mutex::new(None);
 static MESSAGE_OFF: OnceLock<usize> = OnceLock::new();
-static MESSAGE_ITEMS: Mutex<Vec<MessageItem>> = Mutex::new(Vec::new());
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
-static MESSAGE_CLICK_VTABLE: ClickVtable = ClickVtable {
-    drop_in_place: drop_nothing,
-    size: std::mem::size_of::<MessageClicked>(),
-    align: std::mem::align_of::<MessageClicked>(),
-    call_once: sunrise_message_item_clicked,
-    call_mut: sunrise_message_item_clicked,
-    call: sunrise_message_item_clicked,
-};
 static CLICK_VTABLE: ClickVtable = ClickVtable {
     drop_in_place: drop_nothing,
     size: std::mem::size_of::<Clicked>(),
@@ -220,6 +197,14 @@ pub fn install_expression_menu_from_locators(
     }
 }
 
+pub(crate) fn bindings() -> Option<&'static Bindings> {
+    BINDINGS.get()
+}
+
+pub(crate) fn is_message_known() -> bool {
+    MESSAGE_OFF.get().is_some_and(|off| *off >= 8)
+}
+
 pub fn is_expression_menu_installed() -> bool {
     BINDINGS.get().is_some() && !ORIG_ITEMS.load(Ordering::Acquire).is_null()
 }
@@ -240,49 +225,6 @@ pub fn show_expression_menu_item(item: ExpressionMenuItem) -> Result<(), String>
 
 pub fn hide_expression_menu_item(plugin_id: &str) {
     OWNER.lock().take_if(|item| item.plugin_id == plugin_id);
-}
-
-pub fn can_add_message_menu_items() -> bool {
-    is_expression_menu_installed() && MESSAGE_OFF.get().is_some()
-}
-
-pub fn add_message_menu_item(item: MessageMenuItem) {
-    let mut items = MESSAGE_ITEMS.lock();
-    items.retain(|it| !(it.item.plugin_id == item.plugin_id && it.item.handler_id == item.handler_id));
-    let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    items.push(MessageItem { key, item, shown: FxHashSet::default() });
-}
-
-pub fn show_message_menu_item(
-    plugin_id: &str,
-    handler_id: HandlerId,
-    ids: Option<Vec<Snowflake>>,
-    is_shown: bool,
-) {
-    let mut items = MESSAGE_ITEMS.lock();
-    let Some(it) = items
-        .iter_mut()
-        .find(|it| it.item.plugin_id == plugin_id && it.item.handler_id == handler_id)
-    else {
-        return;
-    };
-    match (ids, is_shown) {
-        (Some(ids), true) => {
-            let room = MAX_SHOWN_MESSAGES.saturating_sub(it.shown.len());
-            it.shown.extend(ids.into_iter().take(room));
-        }
-        (Some(ids), false) => ids.iter().for_each(|id| {
-            it.shown.remove(id);
-        }),
-        (None, false) => it.shown.clear(),
-        (None, true) => {}
-    }
-}
-
-pub fn remove_message_menu_items(plugin_id: &str, handler_id: Option<HandlerId>) {
-    MESSAGE_ITEMS.lock().retain(|it| {
-        it.item.plugin_id != plugin_id || handler_id.is_some_and(|id| it.item.handler_id != id)
-    });
 }
 
 unsafe fn read_clicked(at: usize) -> Option<Clicked> {
@@ -389,8 +331,10 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
     let message = sunrise_abi::ffi_guard!(
         "sunrise_message_menu_message",
         {
-            let off = MESSAGE_OFF.get().filter(|_| !MESSAGE_ITEMS.lock().is_empty());
-            off.and_then(|off| unsafe { checked_read_at::<u64>(props as usize, *off) })
+            let channel_off = MESSAGE_OFF.get().and_then(|off| off.checked_sub(8));
+            channel_off.and_then(|off| unsafe {
+                checked_read_at::<[Snowflake; 2]>(props as usize, off)
+            })
         },
         fallback => None
     );
@@ -417,51 +361,21 @@ pub unsafe extern "C" fn sunrise_message_menu_items_detour(
             fallback => ()
         );
     }
-    if let Some(message) = message {
+    if let Some([channel, message]) = message {
         sunrise_abi::ffi_guard!(
             "sunrise_message_menu_item",
-            if let (Some(bindings), Some(materializer)) = (BINDINGS.get(), global_materializer()) {
-                let host = materializer.host().as_ref();
-                unsafe { add_message_items(host, bindings, &mut *items, message) };
+            if let Some(materializer) = global_materializer() {
+                let target = MenuTarget {
+                    message_id: Some(message),
+                    channel_id: Some(channel),
+                    ..MenuTarget::new(MenuType::Message)
+                };
+                unsafe { add_items_for(materializer.host().as_ref(), &mut *items, target) };
             },
             fallback => ()
         );
     }
     returned
-}
-
-unsafe fn add_message_items(
-    host: &dyn PhoenixHostOps,
-    bindings: &Bindings,
-    items: &mut MessageItems,
-    message: Snowflake,
-) {
-    if !is_usable(items) {
-        return;
-    }
-    let shown: Vec<(u64, String, Option<String>)> = MESSAGE_ITEMS
-        .lock()
-        .iter()
-        .filter(|it| it.shown.contains(&message))
-        .map(|it| (it.key, it.item.label.clone(), it.item.icon.clone()))
-        .collect();
-    let listed = unsafe { std::slice::from_raw_parts(items.items, items.len) };
-    let mut at = listed.iter().rposition(|item| item[0] == SEPARATOR).unwrap_or(items.len);
-    for ((key, label, icon), id) in shown.into_iter().zip(MESSAGE_ITEM_IDS) {
-        let clicked = MessageClicked { key, message };
-        let len = items.len;
-        unsafe {
-            push(host, items, || {
-                let closure = new_closure(host, clicked)?;
-                let vtable = &MESSAGE_CLICK_VTABLE;
-                Some(new_item(bindings, id, &label, icon.as_deref(), closure as u64, vtable))
-            });
-        }
-        if items.len == len + 1 {
-            unsafe { std::slice::from_raw_parts_mut(items.items, items.len)[at..].rotate_right(1) };
-            at += 1;
-        }
-    }
 }
 
 pub unsafe extern "C" fn sunrise_picker_menu_detour(
@@ -569,7 +483,7 @@ fn build_picker_item(
     item
 }
 
-fn is_usable<const WORDS: usize>(list: &ItemList<WORDS>) -> bool {
+pub(crate) fn is_usable<const WORDS: usize>(list: &ItemList<WORDS>) -> bool {
     let (at, capacity) = (list.items as usize, list.capacity);
     list.len <= MAX_ITEMS
         && list.len <= capacity
@@ -577,7 +491,7 @@ fn is_usable<const WORDS: usize>(list: &ItemList<WORDS>) -> bool {
             || validate_typed_slice_bounds::<[u64; WORDS]>(at, capacity, usize::MAX))
 }
 
-unsafe fn push<const WORDS: usize>(
+pub(crate) unsafe fn push<const WORDS: usize>(
     host: &dyn PhoenixHostOps,
     list: &mut ItemList<WORDS>,
     build: impl FnOnce() -> Option<[u64; WORDS]>,
@@ -618,7 +532,7 @@ fn look(owner: &ExpressionMenuItem, kind: ExpressionKind) -> (&str, &'static str
 }
 
 /// Discord frees it together with the menu.
-fn new_closure<T>(host: &dyn PhoenixHostOps, clicked: T) -> Option<*mut ClickClosure<T>> {
+pub(crate) fn new_closure<T>(host: &dyn PhoenixHostOps, clicked: T) -> Option<*mut ClickClosure<T>> {
     let closure = host
         .tracking_alloc(std::mem::size_of::<ClickClosure<T>>(), 8)
         .cast::<ClickClosure<T>>();
@@ -648,15 +562,15 @@ unsafe fn build_item(
     Some(unsafe { new_item(bindings, ITEM_ID, label, Some(icon), closure as u64, &CLICK_VTABLE) })
 }
 
-unsafe fn new_item(
+pub(crate) unsafe fn new_item(
     bindings: &Bindings,
-    id: &'static str,
+    id: &str,
     label: &str,
     icon: Option<&str>,
     closure: u64,
     vtable: &'static ClickVtable,
 ) -> [u64; ITEM_WORDS] {
-    let label = make_phoenix_shared_string_24(label);
+    let label = make_counted_shared_string_24(label);
     let mut item = [0u64; ITEM_WORDS];
     let mut with_id = [0u64; ITEM_WORDS];
     unsafe {
@@ -687,30 +601,6 @@ unsafe extern "C" fn sunrise_clone_clicked(
     )
 }
 
-unsafe extern "C" fn sunrise_message_item_clicked(
-    clicked: *mut c_void,
-    _event: *mut c_void,
-    _window: *mut c_void,
-    _app: *mut c_void,
-) {
-    sunrise_abi::ffi_guard!(
-        "sunrise_message_item_clicked",
-        {
-            let MessageClicked { key, message } = unsafe { *clicked.cast::<MessageClicked>() };
-            let owner = MESSAGE_ITEMS
-                .lock()
-                .iter()
-                .find(|it| it.key == key)
-                .map(|it| (it.item.plugin_id.clone(), it.item.handler_id));
-            if let Some((plugin_id, handler_id)) = owner {
-                let event = UiEvent::Submit(message.to_string());
-                emit_owned_ui_event(Some(&plugin_id), handler_id, None, None, event);
-            }
-        },
-        fallback => ()
-    )
-}
-
 fn send_clicked(clicked: Clicked, name: Option<&str>) {
     if let Some(owner) = OWNER.lock().clone() {
         let event = UiEvent::Submit(clicked_json(clicked, name));
@@ -735,7 +625,7 @@ fn clicked_json(clicked: Clicked, name: Option<&str>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ffi_guard::{MAX_VALID_USER_PTR, MIN_VALID_USER_PTR};
     use crate::interaction::register_owned_ui_event_sink;
@@ -777,6 +667,13 @@ mod tests {
 
     fn bindings() -> Bindings {
         Bindings { item_new, with_id, with_icon, expression_off: 0x60 }
+    }
+
+    pub(crate) const ACTION_ITEM: u64 = ACTION;
+    pub(crate) const LABEL_WORD: usize = PROPS_AT + LABEL_AT;
+
+    pub(crate) fn use_test_bindings() {
+        let _ = BINDINGS.set(bindings());
     }
 
     fn owner() -> ExpressionMenuItem {
@@ -1021,7 +918,6 @@ mod tests {
                     is_built = true;
                     Some([ACTION; ITEM_WORDS])
                 });
-                add_message_items(&host, &bindings(), &mut list, 5);
             }
             assert!(!is_built);
             assert_eq!((list.capacity, list.items as usize, list.len), (2, at, 1));
@@ -1031,66 +927,5 @@ mod tests {
         unsafe { push(&host, &mut list, || Some([ACTION; ITEM_WORDS])) };
         assert_eq!((list.capacity, list.len), (4, 1));
         assert_eq!(unsafe { *list.items }, [ACTION; ITEM_WORDS]);
-    }
-
-    #[test]
-    fn a_plugins_item_is_only_in_the_menu_of_its_messages() {
-        const LOGGER: &str = "message-menu-test";
-        static SENT: Mutex<Vec<(u32, UiEvent)>> = Mutex::new(Vec::new());
-        register_owned_ui_event_sink(|event| {
-            if event.plugin_id == LOGGER {
-                SENT.lock().push((event.handler_id, event.event));
-            }
-        });
-        let host = SimulatedPhoenixHostOps::new(64);
-        let mut list = ItemList { capacity: 0, items: std::ptr::dangling_mut(), len: 0 };
-        for tag in [ACTION, SEPARATOR, ACTION] {
-            unsafe { push(&host, &mut list, || Some([tag; ITEM_WORDS])) };
-        }
-        let item = MessageMenuItem {
-            plugin_id: LOGGER.to_owned(),
-            handler_id: 4,
-            label: "Clear history".to_owned(),
-            icon: None,
-        };
-        add_message_menu_item(item.clone());
-        show_message_menu_item(LOGGER, 4, Some(vec![5, 6, 7]), true);
-        show_message_menu_item(LOGGER, 4, Some(vec![6]), false);
-        show_message_menu_item(LOGGER, 3, Some(vec![6]), true);
-        let open = |list: &mut MessageItems, message| unsafe {
-            add_message_items(&host, &bindings(), list, message);
-            list.len
-        };
-        assert_eq!(open(&mut list, 6), 3);
-        assert_eq!(open(&mut list, 5), 4);
-
-        let shown = unsafe { std::slice::from_raw_parts(list.items, list.len) };
-        let tags = shown.iter().map(|item| item[0]).collect::<Vec<_>>();
-        assert_eq!(tags, [ACTION, ACTION, SEPARATOR, ACTION]);
-        assert_eq!((shown[0], shown[3]), ([ACTION; ITEM_WORDS], [ACTION; ITEM_WORDS]));
-        let label = shown[1][PROPS_AT + LABEL_AT..].as_ptr().cast();
-        assert_eq!(unsafe { read_phoenix_shared_string_24(label) }, Some("Clear history"));
-        assert_eq!(shown[1][ID_AT + 1], MESSAGE_ITEM_IDS[0].len() as u64);
-        let data = shown[1][2] as usize + std::mem::size_of::<ClickCounters>();
-        let nothing = std::ptr::null_mut();
-        let click = || unsafe {
-            (MESSAGE_CLICK_VTABLE.call)(data as *mut c_void, nothing, nothing, nothing);
-        };
-        click();
-        remove_message_menu_items(LOGGER, Some(3));
-        click();
-        assert_eq!(
-            std::mem::take(&mut *SENT.lock()),
-            [(4, UiEvent::Submit("5".to_owned())), (4, UiEvent::Submit("5".to_owned()))]
-        );
-
-        show_message_menu_item(LOGGER, 4, None, false);
-        assert_eq!(open(&mut list, 7), 4);
-        show_message_menu_item(LOGGER, 4, Some(vec![7]), true);
-        add_message_menu_item(item);
-        assert_eq!(open(&mut list, 7), 4);
-        remove_message_menu_items(LOGGER, None);
-        click();
-        assert!(SENT.lock().is_empty());
     }
 }

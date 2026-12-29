@@ -74,6 +74,7 @@ const ICON_CLOSE: &str = "icons/XSmall.svg";
 const ICON_MORE: &str = "icons/MoreHorizontal.svg";
 const ICON_BACK: &str = "icons/ArrowSmallLeft.svg";
 const ICON_EXTERNAL: &str = "icons/LinkExternalSmall.svg";
+const SHOWN_NOTES: usize = 5;
 
 /// Discord's element that the page scrolls in. It has its own padding around the page.
 const PANE_ID: &str = "user-settings-content";
@@ -503,14 +504,29 @@ fn themes_view(snap: &NativeSettingsPageSnapshot, state: &SettingsUiState) -> Re
         .filter(|t| matches_search(state, [&t.name, &t.description, &t.id]))
         .map(theme_card)
         .collect();
-    let mut children = vec![toolbar(state, "Search themes", Vec::new())];
+    let folder = sized_button(
+        "sunrise-themes-folder",
+        "Open Themes Folder",
+        "secondary",
+        ControlSize::Large,
+        Some(ICON_EXTERNAL),
+        false,
+    );
+    let mut children = vec![toolbar(state, "Search themes", vec![folder])];
+    if !snap.can_theme_colors {
+        children.push(banner(
+            "sunrise-themes-banner",
+            ColorToken::Warning,
+            "Themes cannot change the colors of this version of Discord yet.",
+        ));
+    }
     if !cards.is_empty() {
         children.extend(cards);
     } else if snap.themes.is_empty() {
         children.push(empty_state(
             "sunrise-empty-themes",
             "No themes yet",
-            "Put .css files into your Sunrise themes folder to use them here.",
+            "Put .css files into the themes folder to use them here.",
         ));
     } else {
         children.push(no_results("sunrise-empty-themes"));
@@ -812,7 +828,7 @@ fn permission_text(scope: &str) -> String {
         "gateway:replay" => "Make Discord show things that nobody sent",
         "rest:send" => "Load public things from Discord",
         "rest:write" => "Send requests to Discord without your login",
-        "rest:intercept" => "Block requests of Discord",
+        "rest:intercept" => "Stop your typing signal, and change what plugins load",
         "styles:write" => "Change how Discord looks",
         "storage:kv" => "Save data on your PC",
         "storage:secrets" => "Save secrets on your PC",
@@ -830,12 +846,21 @@ fn permission_text(scope: &str) -> String {
 fn theme_card(theme: &NativeThemeRow) -> RetainedNode {
     let id = format!("sunrise-theme-toggle-{}", theme.id);
     let is_on = shown_bool(&id, theme.enabled);
+    let more = theme.notes.len().saturating_sub(SHOWN_NOTES);
+    let notes = (!theme.notes.is_empty()).then(|| {
+        let shown = theme.notes.iter().take(SHOWN_NOTES).cloned();
+        col()
+            .with_style(|s| s.w_full().gap(4.0))
+            .children(shown.map(wrapped_text).collect())
+            .child_opt((more > 0).then(|| muted(format!("And {more} more"))))
+    });
     item_card(
         format!("sunrise-theme-{}", theme.id),
         vec![heading(&theme.name, 2)],
         &theme.description,
         vec![on_card(switch(id, is_on, false, SwitchStyleMode::Drawn))],
     )
+    .child_opt(notes)
 }
 
 fn card_grid(cards: Vec<RetainedNode>, columns: usize) -> RetainedNode {
@@ -1066,7 +1091,7 @@ fn package_view(
         col()
             .with_style(|s| s.w_full().gap(8.0))
             .child(heading("Permissions", 3))
-            .child(permission_badges(entry.permissions.iter().cloned()))
+            .child(permission_badges(entry.permissions.iter().map(|name| permission_text(name))))
     });
     let readme = (!entry.readme_markdown.trim().is_empty()).then(|| {
         col()
@@ -1117,12 +1142,6 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
             button("sunrise-element-picker", "Inspect", "secondary", false),
         ))
         .child(setting_row(
-            "sunrise-tool-console",
-            "Phoenix Runtime & Console",
-            Some("See loaded plugins and run commands."),
-            button("sunrise-runtime-console", "Open", "secondary", false),
-        ))
-        .child(setting_row(
             "sunrise-tool-marketplace-status",
             "Marketplace Catalog",
             Some(&snap.marketplace_status),
@@ -1169,10 +1188,40 @@ fn active_dialog(
             plugin_dialog(&plugin, None, stage)
         });
     }
+    if let Some((plugin_id, hosts)) = &state.asked_install {
+        return snap.package(plugin_id).map(|entry| install_dialog(entry, hosts, stage));
+    }
     state
         .active_custom_modal
         .as_ref()
         .map(|spec| custom_dialog(spec, snap, stage))
+}
+
+fn install_dialog(
+    entry: &NativeMarketplaceEntry,
+    hosts: &[String],
+    stage: ModalStage,
+) -> RetainedNode {
+    let (verb, question) = if entry.installed {
+        ("Update", "The new version can also connect to:")
+    } else {
+        ("Install", "It can connect to:")
+    };
+    modal_shell(
+        "sunrise-modal-card",
+        format!("{verb} {}?", entry.name),
+        None,
+        440.0,
+        stage,
+        vec![
+            wrapped_text(question),
+            permission_badges(hosts.iter().cloned()),
+        ],
+        vec![
+            button("sunrise-modal-cancel", "Cancel", "secondary", false),
+            button("sunrise-modal-install", verb, "primary", false),
+        ],
+    )
 }
 
 fn plugin_dialog(

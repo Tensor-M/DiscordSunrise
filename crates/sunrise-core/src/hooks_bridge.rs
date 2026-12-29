@@ -12,23 +12,21 @@ use sunrise_abi::{
     RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
 };
 use sunrise_abi::{
-    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
+    BOOT_STATE_SIZE, BootPhase, BootStage, BootState,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
     RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
     RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE,
-    RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE, RVA_ELEM_ID_GUARD_DROP,
-    RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
-    RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
-    RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_MANA_CX_THEME, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80, RVA_NODE_V_FLEX,
+    RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE,
+    RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
+    RVA_GPUI_APP_REFRESH_WINDOWS,
+    RVA_HTTP_TYPING_POLL, RVA_MANA_PALETTE_BUILD, RVA_NODE_V_FLEX, RVA_RESOLVE_FONT,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
     RVA_TITLE_BAR, RVA_TITLE_BAR_BUTTON, RVA_NODE_RENDER, RVA_NODE_RENDER_PLAIN,
-    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_TRANSLATE_CLICK, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
+    GLOBAL_PERSON_PICTURE, RVA_AVATAR_AS_NODE, RVA_AVATAR_GPUI, RVA_CAN_TRANSLATE, RVA_MENU_BUILD, RVA_MENU_OPEN, RVA_MENU_TRANSLATE_CLICK, RVA_MESSAGE_MENU_ITEMS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_MENU, RVA_PICKER_STICKER_CHOSEN, RVA_AVATAR_IN_PANEL, RVA_SIDEBAR_WIDTH, RVA_PROFILE_WIDTH, RVA_AVATAR_NATIVE, RVA_PROFILE_AVATAR, RVA_PROFILE_AVATAR_OTHER, RVA_PROFILE_NAME,
     RVA_PROFILE_NAME_OTHER,
     RVA_EDIT_PLAN, RVA_EDIT_SAVE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE, RVA_TRACKING_ALLOC,
-    RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
+    RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT, RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK,
     RVA_US_NAV_ITEM_ON_CLICK, RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM,
     RVA_US_SIDEBAR_ROW_WRAP, RVA_TYPED_COMMAND, SunriseCaps,
 };
@@ -57,7 +55,9 @@ use sunrise_gpui::dom_mutations::{
     div_layout_core_hook_target, div_request_layout_hook_target, install_div_layout_core_orig_ptr,
     install_div_request_layout_orig_ptr,
 };
-use sunrise_gpui::fonts::{dwrite_hook_target, install_dwrite_orig_ptr};
+use sunrise_gpui::fonts::{
+    are_fonts_found, install_resolve_font_orig_ptr, resolve_font_hook_target,
+};
 use sunrise_gpui::live_overlay::live_overlay_rendered_frames;
 use sunrise_gpui::native_settings::{
     NativeSettingsBindings, activate_sunrise_settings_page, install_gpui_app_refresh_windows_fn,
@@ -72,8 +72,6 @@ use sunrise_gpui::prepaint::{
     div_prepaint_hook_target, install_div_prepaint_orig_ptr, install_stateful_div_paint_orig_ptr,
     stateful_div_paint_hook_target, visit_committed_bounds,
 };
-use sunrise_gpui::scope_tree::{install_seam3_orig_ptrs, is_seam3_active, seam3_hook_targets};
-use sunrise_gpui::seams::{install_seam1_orig_ptrs, seam1_hook_targets};
 use sunrise_gpui::settings_nav::{
     install_settings_sidebar_orig_ptrs, register_settings_click_callback,
     settings_sidebar_hook_target, settings_sidebar_splice_count,
@@ -81,6 +79,10 @@ use sunrise_gpui::settings_nav::{
 use sunrise_gpui::chat_edits::{
     install_plan_edit_orig_ptr, install_save_edit_orig_ptr, plan_edit_hook_target,
     save_edit_hook_target, set_chat_edits_hooked,
+};
+use sunrise_gpui::context_menu::{
+    install_menu_build_orig_ptr, install_menu_open_orig_ptr, menu_build_hook_target,
+    menu_open_hook_target,
 };
 use sunrise_gpui::expression_menu::{
     install_message_menu_items_orig_ptr, install_picker_emoji_chosen_orig_ptr,
@@ -105,6 +107,9 @@ use sunrise_gpui::node_tree::{
     install_profile_name_orig_ptr, node_render_hook_target, node_render_plain_hook_target,
     profile_name_hook_targets,
 };
+use sunrise_gpui::theme_colors::{
+    are_theme_colors_found, install_palette_build_orig_ptr, palette_build_hook_target,
+};
 use sunrise_gpui::voice_volume::{set_slider_max, volume_hooks};
 use sunrise_gpui::slash_commands::{
     chat_enter_hook_target, chat_plan_hook_target, chat_submit_hook_target,
@@ -114,7 +119,6 @@ use sunrise_gpui::slash_commands::{
     install_command_list_orig_ptr, install_command_selected_orig_ptr, install_typed_command_orig_ptr, typed_command_hook_target,
 };
 use sunrise_gpui::slots::BoundsTreeSnapshot;
-use sunrise_gpui::splicer::{install_leyline_menu_orig_ptr, leyline_menu_hook_target};
 use sunrise_gpui::title_bar::{
     install_title_bar_button_orig_ptr, install_title_bar_orig_ptr, title_bar_button_hook_target,
     title_bar_hook_target,
@@ -124,12 +128,12 @@ use sunrise_gpui::wndproc::{
     subclass_phoenix_window,
 };
 use sunrise_hooks::{
-    ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
-    GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
+    GatewayFallbackRegistryHook, GatewayInterceptor,
+    GatewaySingleHook, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
-    make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer,
+    find_hook, make_cfg_call_thunk, register_detour, register_global_allocator,
+    set_gateway_interceptor,
 };
 
 use crate::error::CoreError;
@@ -407,7 +411,7 @@ impl BootStateHandle {
     }
 }
 
-const TELEMETRY_CHOKES_VERSION: u32 = 2;
+const TELEMETRY_CHOKES_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedTelemetryChokes {
@@ -467,13 +471,11 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
 }
 
 pub struct ActiveHooksBundle {
-    pub http_polls: Option<HttpPollHooks>,
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
     pub gateway_login_detours: Vec<InlineDetour>,
     pub cached_server_detours: Vec<InlineDetour>,
     pub gateway_fallback: Option<GatewayFallbackRegistryHook>,
-    pub leyline_menu_detour: Option<InlineDetour>,
     pub asset_source_detour: Option<InlineDetour>,
     pub settings_sidebar_detour: Option<InlineDetour>,
     pub native_settings_detours: Vec<InlineDetour>,
@@ -500,14 +502,11 @@ pub struct ActiveHooksBundle {
     pub chat_edit_detours: Vec<InlineDetour>,
     pub command_option_detours: Vec<InlineDetour>,
     pub title_bar_detours: Vec<InlineDetour>,
-    pub seam3_detours: Vec<InlineDetour>,
-    pub seam1_detours: Vec<InlineDetour>,
-    pub cert_pin: Option<CertVerifyPinHook>,
+    pub palette_build_detour: Option<InlineDetour>,
+    pub resolve_font_detour: Option<InlineDetour>,
     pub peek_message_iat: IatHookTable,
     pub background_focus_iat: IatHookTable,
-    pub dwrite_iat: IatHookTable,
     pub dcomp_iat: IatHookTable,
-    pub action_registrar: Option<Arc<ActionListRegistrar>>,
     pub process_launch: Option<ProcessLaunchHook>,
     pub telemetry_guard: Option<TelemetryGuard>,
     pub sandbox_shield: Option<SandboxShield>,
@@ -517,13 +516,11 @@ pub struct ActiveHooksBundle {
 impl Default for ActiveHooksBundle {
     fn default() -> Self {
         Self {
-            http_polls: None,
             http_typing_poll: None,
             gateway_single: None,
             gateway_login_detours: Vec::new(),
             cached_server_detours: Vec::new(),
             gateway_fallback: None,
-            leyline_menu_detour: None,
             asset_source_detour: None,
             settings_sidebar_detour: None,
             native_settings_detours: Vec::new(),
@@ -550,14 +547,11 @@ impl Default for ActiveHooksBundle {
             chat_edit_detours: Vec::new(),
             command_option_detours: Vec::new(),
             title_bar_detours: Vec::new(),
-            seam3_detours: Vec::new(),
-            seam1_detours: Vec::new(),
-            cert_pin: None,
+            palette_build_detour: None,
+            resolve_font_detour: None,
             peek_message_iat: IatHookTable::new(),
             background_focus_iat: IatHookTable::new(),
-            dwrite_iat: IatHookTable::new(),
             dcomp_iat: IatHookTable::new(),
-            action_registrar: None,
             process_launch: None,
             telemetry_guard: None,
             sandbox_shield: None,
@@ -652,29 +646,6 @@ impl ActiveHooksBundle {
                     )
                 } {
                     unsafe { self.dcomp_iat.push_hook(hook) };
-                }
-            }
-        }
-
-        if !is_hook_quarantined(quarantined, "dwrite_iat") {
-            set_active(boot_state, 2, "dwrite_iat");
-            let target = dwrite_hook_target();
-            for slot in unsafe { find_iat_slots_any_dll(module_base, &["dwrite.dll"], "DWriteCreateFactory") } {
-                if let Ok(hook) = unsafe {
-                    IatHook::install_slot_with_publisher(slot, target as usize, |orig| {
-                        install_dwrite_orig_ptr(orig as *mut c_void);
-                    })
-                } {
-                    unsafe { self.dwrite_iat.push_hook(hook) };
-                }
-            }
-        }
-
-        if let Some(thumbprint) = session.ca_thumbprint_sha256() {
-            if !is_hook_quarantined(quarantined, "cert_verify_pin") {
-                set_active(boot_state, 3, "cert_verify_pin");
-                if let Ok(pin) = unsafe { CertVerifyPinHook::install(module_base, thumbprint) } {
-                    self.cert_pin = Some(pin);
                 }
             }
         }
@@ -805,7 +776,6 @@ impl ActiveHooksBundle {
                             dcomp_attached,
                             rendered_frames = live_overlay_rendered_frames(),
                             sidebar_splices = settings_sidebar_splice_count(),
-                            seam3_active = is_seam3_active(),
                             "live overlay state changed"
                         );
                     }
@@ -860,7 +830,6 @@ impl ActiveHooksBundle {
                         dcomp_attached,
                         dcomp_targets,
                         dcomp_fallbacks = set_root_fallback_count(),
-                        seam3_active = is_seam3_active(),
                         "first DComp frame committed; BootPhase::Healthy"
                     );
                 } else if commit_ticks.fetch_add(1, Ordering::Relaxed) & 0x3F == 0 {
@@ -890,149 +859,33 @@ impl ActiveHooksBundle {
     ) {
         let caps = locators.caps();
 
-        if caps.contains(SunriseCaps::THEME_TOKENS) && !is_hook_quarantined(quarantined, "seam1_mana") {
-            let targets = seam1_hook_targets();
-            let mut orig_cx = std::ptr::null_mut::<c_void>();
-            let mut orig_80 = std::ptr::null_mut::<c_void>();
-            let mut orig_64 = std::ptr::null_mut::<c_void>();
-
-            if let Some(rva) = locators.rva(RVA_MANA_CX_THEME) {
-                if let Some(d) = install_tracked_detour(
+        if caps.contains(SunriseCaps::THEME_TOKENS)
+            && are_theme_colors_found()
+            && !is_hook_quarantined(quarantined, "mana_palette_build")
+        {
+            if let Some(rva) = locators.rva(RVA_MANA_PALETTE_BUILD) {
+                self.palette_build_detour = install_tracked_detour(
                     module_base,
                     rva,
-                    targets.mana_cx_theme as usize,
+                    palette_build_hook_target() as usize,
                     10,
-                    "mana_cx_theme",
+                    "mana_palette_build",
                     boot_state,
-                    |tramp| {
-                        orig_cx = tramp as *mut c_void;
-                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
-                    },
-                ) {
-                    self.seam1_detours.push(d);
-                }
+                    |tramp| install_palette_build_orig_ptr(tramp as *mut c_void),
+                );
             }
-            if let Some(rva) = locators.rva(RVA_MANA_PALETTE_POOL_80) {
-                if let Some(d) = install_tracked_detour(
+        }
+
+        if are_fonts_found() && !is_hook_quarantined(quarantined, "resolve_font") {
+            if let Some(rva) = locators.rva(RVA_RESOLVE_FONT) {
+                self.resolve_font_detour = install_tracked_detour(
                     module_base,
                     rva,
-                    targets.mana_palette_pool_80 as usize,
+                    resolve_font_hook_target() as usize,
                     11,
-                    "mana_palette_pool_80",
+                    "resolve_font",
                     boot_state,
-                    |tramp| {
-                        orig_80 = tramp as *mut c_void;
-                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
-                    },
-                ) {
-                    self.seam1_detours.push(d);
-                }
-            }
-            if let Some(rva) = locators.rva(RVA_MANA_PALETTE_POOL_64) {
-                if let Some(d) = install_tracked_detour(
-                    module_base,
-                    rva,
-                    targets.mana_palette_pool_64 as usize,
-                    12,
-                    "mana_palette_pool_64",
-                    boot_state,
-                    |tramp| {
-                        orig_64 = tramp as *mut c_void;
-                        install_seam1_orig_ptrs(orig_cx, orig_80, orig_64);
-                    },
-                ) {
-                    self.seam1_detours.push(d);
-                }
-            }
-        }
-
-        if caps.contains(SunriseCaps::TAFFY_LAYOUT | SunriseCaps::ELEMENT_ID_STACK)
-            && !is_hook_quarantined(quarantined, "seam3_taffy")
-        {
-            let targets = seam3_hook_targets();
-            let mut orig_push = std::ptr::null_mut::<c_void>();
-            let mut orig_drop = std::ptr::null_mut::<c_void>();
-            let mut orig_style = std::ptr::null_mut::<c_void>();
-            let mut orig_compute = std::ptr::null_mut::<c_void>();
-
-            if let Some(rva) = locators.rva(RVA_ELEM_ID_PUSH) {
-                if let Some(d) = install_tracked_detour(
-                    module_base,
-                    rva,
-                    targets.elem_id_push as usize,
-                    20,
-                    "elem_id_push",
-                    boot_state,
-                    |tramp| {
-                        orig_push = tramp as *mut c_void;
-                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
-                    },
-                ) {
-                    self.seam3_detours.push(d);
-                }
-            }
-            if let Some(rva) = locators.rva(RVA_ELEM_ID_GUARD_DROP) {
-                if let Some(d) = install_tracked_detour(
-                    module_base,
-                    rva,
-                    targets.elem_id_guard_drop as usize,
-                    21,
-                    "elem_id_guard_drop",
-                    boot_state,
-                    |tramp| {
-                        orig_drop = tramp as *mut c_void;
-                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
-                    },
-                ) {
-                    self.seam3_detours.push(d);
-                }
-            }
-            if let Some(rva) = locators.rva(RVA_TAFFY_NODE_STYLE) {
-                if let Some(d) = install_tracked_detour(
-                    module_base,
-                    rva,
-                    targets.taffy_node_style as usize,
-                    22,
-                    "taffy_node_style",
-                    boot_state,
-                    |tramp| {
-                        orig_style = tramp as *mut c_void;
-                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
-                    },
-                ) {
-                    self.seam3_detours.push(d);
-                }
-            }
-            if let Some(rva) = locators.rva(RVA_TAFFY_COMPUTE_CHILD_LAYOUT) {
-                if let Some(d) = install_tracked_detour(
-                    module_base,
-                    rva,
-                    targets.taffy_compute_child_layout as usize,
-                    23,
-                    "taffy_compute_child_layout",
-                    boot_state,
-                    |tramp| {
-                        orig_compute = tramp as *mut c_void;
-                        install_seam3_orig_ptrs(orig_push, orig_drop, orig_style, orig_compute);
-                    },
-                ) {
-                    self.seam3_detours.push(d);
-                }
-            }
-        }
-
-        if caps.contains(SunriseCaps::LEYLINE_MENUS)
-            && !is_hook_quarantined(quarantined, "leyline_menu_copy")
-        {
-            if let Some(rva) = locators.rva(RVA_LEYLINE_MENU_COPY) {
-                self.leyline_menu_detour = install_tracked_detour(
-                    module_base,
-                    rva,
-                    leyline_menu_hook_target() as usize,
-                    30,
-                    "leyline_menu_copy",
-                    boot_state,
-                    |tramp| install_leyline_menu_orig_ptr(tramp as *mut c_void),
+                    |tramp| install_resolve_font_orig_ptr(tramp as *mut c_void),
                 );
             }
         }
@@ -1652,12 +1505,7 @@ impl ActiveHooksBundle {
                     if let Ok(hook) =
                         unsafe { GatewaySingleHook::install(module_base, dispatch_rva, lookup_rva) }
                     {
-                        let _ = register_patched_prologue(
-                            hook.target_va(),
-                            hook.stolen_len(),
-                            40,
-                            "gateway_dispatch_single",
-                        );
+                        register_detour(hook.detour(), 40, "gateway_dispatch_single");
                         self.gateway_single = Some(hook);
                         single_ok = true;
                     }
@@ -1669,6 +1517,7 @@ impl ActiveHooksBundle {
                     if let Ok(fallback) =
                         unsafe { GatewayFallbackRegistryHook::install(module_base, builder_rva) }
                     {
+                        register_detour(fallback.detour(), 41, "gateway_registry_builder");
                         self.gateway_fallback = Some(fallback);
                     }
                 }
@@ -1744,22 +1593,6 @@ impl ActiveHooksBundle {
         }
 
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)
-            && !is_hook_quarantined(quarantined, "http_poll_hooks")
-        {
-            set_active(boot_state, 50, "http_poll_hooks");
-            set_http_poll_observer(None);
-            if let Ok(hooks) = unsafe {
-                HttpPollHooks::install(
-                    module_base,
-                    locators.rva(RVA_HTTP_CLIENT_POLL),
-                    locators.rva(RVA_HTTP_RESPONSE_POLL),
-                )
-            } {
-                self.http_polls = Some(hooks);
-            }
-        }
-
-        if caps.contains(SunriseCaps::HTTP_TRANSPORT)
             && !is_hook_quarantined(quarantined, "http_typing_poll")
         {
             if let Some(typing_rva) = locators.rva(RVA_HTTP_TYPING_POLL) {
@@ -1768,28 +1601,10 @@ impl ActiveHooksBundle {
                 if let Ok(hook) =
                     unsafe { HttpTypingPollHook::install(module_base, typing_rva, dealloc_rva) }
                 {
-                    let _ = register_patched_prologue(
-                        module_base.wrapping_add(typing_rva as usize),
-                        16,
-                        51,
-                        "http_typing_poll",
-                    );
+                    for detour in hook.detours() {
+                        register_detour(detour, 51, "http_typing_poll");
+                    }
                     self.http_typing_poll = Some(hook);
-                }
-            }
-        }
-
-        if caps.contains(SunriseCaps::CUSTOM_ACTIONS)
-            && !is_hook_quarantined(quarantined, "action_list_head")
-        {
-            if let Some(head_rva) = locators.global(GLOBAL_ACTION_LIST_HEAD) {
-                set_active(boot_state, 60, "action_list_head");
-                if let Ok(reg) =
-                    unsafe { ActionListRegistrar::from_resolved(module_base, head_rva) }
-                {
-                    let arc_reg = Arc::new(reg);
-                    session.bridge().attach_action_registrar(arc_reg.clone());
-                    self.action_registrar = Some(arc_reg);
                 }
             }
         }
@@ -1952,9 +1767,15 @@ fn install_tracked_detour(
     }
     set_active(boot_state, hook_id, hook_name);
     let target_va = module_base.wrapping_add(rva as usize);
-    let detour = unsafe { InlineDetour::new(target_va, detour_va).ok()? };
+    if find_hook(hook_name).is_none() {
+        tracing::error!(hook = hook_name, "not in HOOKS, so nothing has checked it");
+        return None;
+    }
+    let detour = unsafe { InlineDetour::new(target_va, detour_va) }
+        .inspect_err(|error| tracing::warn!(hook = hook_name, %error, "cannot hook"))
+        .ok()?;
     let trampoline_va = detour.trampoline_va();
-    let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
+    register_detour(&detour, hook_id, hook_name);
     install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
 }
 
@@ -2009,7 +1830,7 @@ fn install_expression_menu_hooks(
     quarantined: &[String],
     boot_state: Option<&Arc<BootStateHandle>>,
 ) -> Vec<InlineDetour> {
-    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 4] = [
+    let hooks: [(&str, u32, *const c_void, fn(*mut c_void)); 6] = [
         (
             RVA_MESSAGE_MENU_ITEMS,
             110,
@@ -2029,6 +1850,8 @@ fn install_expression_menu_hooks(
             install_picker_sticker_chosen_orig_ptr,
         ),
         (RVA_PICKER_MENU, 111, picker_menu_hook_target(), install_picker_menu_orig_ptr),
+        (RVA_MENU_BUILD, 131, menu_build_hook_target(), install_menu_build_orig_ptr),
+        (RVA_MENU_OPEN, 130, menu_open_hook_target(), install_menu_open_orig_ptr),
     ];
     let install = |(key, id, target, set_orig): (&str, u32, *const c_void, fn(*mut c_void))| {
         install_tracked_detour(
@@ -2221,7 +2044,9 @@ fn install_volume_hooks(
 }
 
 pub fn is_hook_quarantined(quarantined: &[String], name: &str) -> bool {
-    quarantined.iter().any(|q| q.eq_ignore_ascii_case(name))
+    quarantined.iter().any(|off| {
+        off.eq_ignore_ascii_case(name) || find_hook(off).is_some_and(|hook| hook.group == name)
+    })
 }
 
 fn set_active(boot_state: Option<&Arc<BootStateHandle>>, hook_id: u32, name: &str) {

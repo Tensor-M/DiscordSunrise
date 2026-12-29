@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use sunrise_abi::LengthValue;
 
 use crate::dom_mutations::{ElementSelector, GuiMutationOp, GuiMutationRule, mutation_engine};
 use crate::redraw::{is_plausible_ptr, refresh_windows_now};
@@ -69,10 +70,15 @@ fn width_from_rules(name: &str) -> Option<f32> {
         return None;
     }
     let rules = mutation_engine()?.match_element_id(name);
-    rules.iter().rev().find_map(|rule| match &rule.op {
-        GuiMutationOp::PatchStyle { style } => style.width.filter(|width| width.is_finite() && *width >= 0.0),
+    let widths = rules.iter().rev().filter_map(|rule| match &rule.op {
+        GuiMutationOp::PatchStyle { style } => style.width,
+        GuiMutationOp::Restyle { taffy, .. } => match taffy.width {
+            Some(LengthValue::Px(width)) => Some(width),
+            _ => None,
+        },
         _ => None,
-    })
+    });
+    widths.into_iter().find(|width| width.is_finite() && *width >= 0.0)
 }
 
 pub unsafe extern "C" fn sunrise_sidebar_width_detour(workspace: *const u8, app: *mut c_void) -> f32 {

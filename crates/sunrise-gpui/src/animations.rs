@@ -1156,6 +1156,7 @@ mod tests {
 
     #[test]
     fn what_was_just_opened_starts_hidden() {
+        crate::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
         let mut engine = MotionTrackEngine::new();
         assert!(engine.open("dialog", 1.0, DIALOG_TIMING) < 0.01);
         engine.step_dt(0.1);

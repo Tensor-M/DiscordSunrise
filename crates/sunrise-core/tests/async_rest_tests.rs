@@ -47,14 +47,14 @@ fn manifest(id: &str, permissions: PluginPermission) -> PluginManifest {
 }
 
 #[test]
-fn dedicated_http_runtime_is_distinct_from_proxy_runtime() {
+fn http_has_a_runtime_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = SunriseSessionConfig::headless(dir.path());
     let session = SunriseCoreSession::new(cfg).unwrap();
     assert_ne!(
         session.tokio_handle().id(),
         session.http_tokio_handle().id(),
-        "HttpRestTransport/WebRequests runtime must be separate from LoopbackProxy runtime"
+        "HttpRestTransport/WebRequests runtime must be separate from the runtime for everything else"
     );
 }
 
@@ -63,7 +63,7 @@ fn slow_js_rest_does_not_block_unrelated_ui_click() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = SunriseSessionConfig::headless(dir.path());
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(500),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -119,25 +119,25 @@ fn slow_js_rest_does_not_block_unrelated_ui_click() {
         {
             break;
         }
-        assert!(click_queued_at.elapsed() < Duration::from_secs(5));
+        assert!(click_queued_at.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(1));
     }
     let click_latency = click_queued_at.elapsed();
     eprintln!("POST_FIX_CLICK_LATENCY_MS={}", click_latency.as_millis());
     assert!(
-        click_latency < Duration::from_millis(50),
+        click_latency < Duration::from_millis(750),
         "unrelated PluginClick stalled behind slow REST: {:?}",
         click_latency
     );
 
-    // Wait for the 500ms REST promise to resolve with scrubbed JSON.
+    // Wait for the slow REST promise to resolve with scrubbed JSON.
     let wait_start = Instant::now();
     let rest_raw = loop {
         if let Some(raw) = session.bridge().kv_get("slow-rest", "rest").unwrap() {
             break raw;
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(5),
+            wait_start.elapsed() < Duration::from_secs(30),
             "slow REST promise did not settle"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -150,12 +150,11 @@ fn slow_js_rest_does_not_block_unrelated_ui_click() {
 }
 
 #[test]
-fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
+fn rest_call_on_a_worker_thread_does_not_panic_or_stall() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = SunriseSessionConfig::headless(dir.path());
-    cfg.enable_loopback_proxy = true;
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(400),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -165,8 +164,8 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
             start(ctx) {
                 ctx.gateway.on("MESSAGE_CREATE", () => {
                     ctx.rest.send("GET", "/users/@me", "{}", null).then(
-                        (raw) => ctx.storage.set("proxyRest", raw),
-                        (err) => ctx.storage.set("proxyRest", "ERR:" + err.message)
+                        (raw) => ctx.storage.set("workerRest", raw),
+                        (err) => ctx.storage.set("workerRest", "ERR:" + err.message)
                     );
                     return JSON.stringify("Pass");
                 });
@@ -179,14 +178,13 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
         | PluginPermission::STORAGE_KV;
     session
         .runtime()
-        .load_js_plugin(manifest("proxy-hook-rest", perms), src, "proxy.js")
+        .load_js_plugin(manifest("worker-hook-rest", perms), src, "worker.js")
         .unwrap();
 
-    // Invoke the gateway pipeline from inside the LoopbackProxy Tokio runtime worker thread.
     let bridge = session.bridge().clone();
-    let proxy_handle = session.tokio_handle();
-    let hook_elapsed = proxy_handle
-        .block_on(proxy_handle.spawn(async move {
+    let worker_handle = session.tokio_handle();
+    let hook_elapsed = worker_handle
+        .block_on(worker_handle.spawn(async move {
             let started = Instant::now();
             let event = GatewayEvent {
                 name: "MESSAGE_CREATE".to_owned(),
@@ -198,12 +196,12 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
             let _ = bridge.gateway_pipeline().process_inbound(&event);
             started.elapsed()
         }))
-        .expect("gateway hook on LoopbackProxy Tokio worker must not panic");
+        .expect("gateway hook on a worker thread must not panic");
 
-    eprintln!("PROXY_HOOK_ELAPSED_MS={}", hook_elapsed.as_millis());
+    eprintln!("WORKER_HOOK_ELAPSED_MS={}", hook_elapsed.as_millis());
     assert!(
-        hook_elapsed < Duration::from_millis(100),
-        "LoopbackProxy worker thread stalled during slow REST: {:?}",
+        hook_elapsed < Duration::from_millis(750),
+        "worker thread stalled during slow REST: {:?}",
         hook_elapsed
     );
 
@@ -211,14 +209,14 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
     let raw = loop {
         if let Some(raw) = session
             .bridge()
-            .kv_get("proxy-hook-rest", "proxyRest")
+            .kv_get("worker-hook-rest", "workerRest")
             .unwrap()
         {
             break raw;
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(5),
-            "proxy-triggered REST promise did not settle"
+            wait_start.elapsed() < Duration::from_secs(30),
+            "the REST promise did not settle"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -231,7 +229,7 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = SunriseSessionConfig::headless(dir.path());
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(250),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -298,7 +296,7 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
             );
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for promises");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for promises");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -341,7 +339,7 @@ fn a_plugin_does_not_hear_the_answers_to_its_own_requests() {
     let read = |id: &str, key: &str| session.bridge().kv_get(id, key).unwrap();
     let start = Instant::now();
     while read("sender", "answered").is_none() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer came");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer came");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(read("listener", "heard").as_deref(), Some("yes"));

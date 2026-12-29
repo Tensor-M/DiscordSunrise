@@ -1,22 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 use sunrise_abi::LocatorTable;
+use sunrise_hooks::missing_features;
 
 use crate::error::LauncherError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub exe_path: String,
+    pub version: String,
     pub elapsed_ms: u64,
     pub resolved_caps: u64,
     pub cap_names: Vec<String>,
+    pub missing_features: Vec<String>,
     pub rva_count: usize,
     pub missing_rvas: Vec<String>,
     pub global_count: usize,
     pub missing_globals: Vec<String>,
     pub offset_count: usize,
     pub missing_offsets: Vec<String>,
+    pub missing_telemetry: Vec<String>,
+    pub hook_problems: BTreeMap<String, String>,
     pub style_struct_size: usize,
     pub style_field_count: usize,
     pub style_valid_bounds: bool,
@@ -24,140 +30,63 @@ pub struct VerifyReport {
     pub locators: LocatorTable,
 }
 
-fn parse_pubkey_hex(input: &str) -> Result<[u8; 32], LauncherError> {
-    let clean = input.trim();
-    if clean.len() != 64 || !clean.is_ascii() {
-        return Err(LauncherError::InvalidArg(
-            "pubkey hex must be exactly 64 ASCII hex characters".to_owned(),
-        ));
+impl VerifyReport {
+    pub fn find_problems(&self) -> Option<String> {
+        let changed: Vec<String> =
+            self.hook_problems.values().cloned().collect();
+        let parts = [
+            ("Features that are off", &self.missing_features),
+            ("Addresses not found", &self.missing_rvas),
+            ("Globals not found", &self.missing_globals),
+            ("Offsets not found", &self.missing_offsets),
+            ("Telemetry not found", &self.missing_telemetry),
+            ("Changed functions", &changed),
+        ];
+        let mut text = format!("Discord {} does not have everything Sunrise needs", self.version);
+        let mut has_problems = false;
+        for (title, names) in parts.into_iter().filter(|(_, names)| !names.is_empty()) {
+            has_problems = true;
+            text += &format!("\n\n{title}: {}\n  {}", names.len(), names.join("\n  "));
+        }
+        has_problems.then_some(text)
     }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(clean, &mut out)
-        .map_err(|err| LauncherError::InvalidArg(format!("invalid hex in pubkey: {err}")))?;
-    Ok(out)
 }
 
 pub fn verify_binary(
     exe_path: &Path,
     cache_path: Option<&Path>,
-    fallback_manifest_path: Option<&Path>,
-    pubkey_hex: Option<&str>,
 ) -> Result<VerifyReport, LauncherError> {
-    let manifest_bytes = match fallback_manifest_path {
-        Some(path) => Some(std::fs::read(path)?),
-        None => None,
-    };
-    let pubkey = match pubkey_hex {
-        Some(hex) => Some(parse_pubkey_hex(hex)?),
-        None => None,
-    };
-
     let started = Instant::now();
-    let locators = sunrise_hooks::resolve_binary(
-        exe_path,
-        cache_path,
-        manifest_bytes.as_deref(),
-        pubkey.as_ref(),
-    )
-    .map_err(|e| LauncherError::HookSolver(e.to_string()))?;
+    let report = sunrise_hooks::resolve_binary_with_report(exe_path, cache_path)
+        .map_err(|e| LauncherError::HookSolver(e.to_string()))?;
+    let locators = report.locators;
     let elapsed_ms = started.elapsed().as_millis() as u64;
-
-    let cap_names = locators
-        .caps()
-        .names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let missing_rvas = locators
-        .missing_rvas()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let missing_globals = locators
-        .missing_globals()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let missing_offsets = locators
-        .missing_offsets()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let missing_telemetry = if report.cache_hit {
+        Vec::new()
+    } else {
+        owned(report.telemetry_choke_points.missing())
+    };
 
     Ok(VerifyReport {
         exe_path: exe_path.to_string_lossy().into_owned(),
+        version: locators.fingerprint.as_ref().map(|build| build.file_version.clone()).unwrap_or_default(),
         elapsed_ms,
         resolved_caps: locators.resolved_caps,
-        cap_names,
+        cap_names: owned(locators.caps().names()),
+        missing_features: owned(missing_features(&locators)),
         rva_count: locators.rvas.len(),
-        missing_rvas,
+        missing_rvas: owned(locators.missing_rvas()),
         global_count: locators.globals.len(),
-        missing_globals,
+        missing_globals: owned(locators.missing_globals()),
         offset_count: locators.struct_offsets.len(),
-        missing_offsets,
+        missing_offsets: owned(locators.missing_offsets()),
+        missing_telemetry,
+        hook_problems: locators.hook_problems.clone(),
         style_struct_size: locators.style_map.struct_size,
         style_field_count: locators.style_map.fields.len(),
         style_valid_bounds: locators.style_map.validate_bounds(),
         quarantined_hooks: locators.quarantined_hooks.clone(),
         locators,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_pubkey_hex;
-    use crate::error::LauncherError;
-
-    #[test]
-    fn parse_pubkey_hex_accepts_valid_hex() {
-        let hex_str = "  0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789 \n";
-        let parsed = parse_pubkey_hex(hex_str).unwrap();
-        assert_eq!(parsed[0], 0x01);
-        assert_eq!(parsed[7], 0xef);
-        assert_eq!(parsed[8], 0xab);
-        assert_eq!(parsed[31], 0x89);
-    }
-
-    #[test]
-    fn parse_pubkey_hex_rejects_wrong_length_and_invalid_ascii() {
-        assert!(matches!(
-            parse_pubkey_hex("0123"),
-            Err(LauncherError::InvalidArg(_))
-        ));
-        assert!(matches!(
-            parse_pubkey_hex(&"a".repeat(66)),
-            Err(LauncherError::InvalidArg(_))
-        ));
-        assert!(matches!(
-            parse_pubkey_hex(&"g".repeat(64)),
-            Err(LauncherError::InvalidArg(_))
-        ));
-    }
-
-    #[test]
-    fn parse_pubkey_hex_rejects_64_byte_non_ascii_utf8_without_panicking() {
-        // 32 two-byte UTF-8 chars = 64 bytes
-        let two_byte = "é".repeat(32);
-        assert_eq!(two_byte.len(), 64);
-        assert!(matches!(
-            parse_pubkey_hex(&two_byte),
-            Err(LauncherError::InvalidArg(_))
-        ));
-
-        // 21 three-byte UTF-8 chars + 1 ASCII byte = 64 bytes (index 2 splits a char)
-        let three_byte = format!("{}a", "€".repeat(21));
-        assert_eq!(three_byte.len(), 64);
-        assert!(matches!(
-            parse_pubkey_hex(&three_byte),
-            Err(LauncherError::InvalidArg(_))
-        ));
-
-        // 16 four-byte UTF-8 chars = 64 bytes (index 2 splits a char)
-        let four_byte = "🔥".repeat(16);
-        assert_eq!(four_byte.len(), 64);
-        assert!(matches!(
-            parse_pubkey_hex(&four_byte),
-            Err(LauncherError::InvalidArg(_))
-        ));
-    }
 }

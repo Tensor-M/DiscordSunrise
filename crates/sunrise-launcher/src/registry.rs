@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ,
     RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::core::HSTRING;
@@ -67,12 +67,6 @@ pub fn write_text(key: &str, name: &str, value: &str) -> Result<(), LauncherErro
 
 pub fn write_number(key: &str, name: &str, value: u32) -> Result<(), LauncherError> {
     write(key, name, REG_DWORD, &value.to_le_bytes())
-}
-
-pub fn delete_value(key: &str, name: &str) {
-    let _ = unsafe {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name))
-    };
 }
 
 pub fn delete_key(key: &str) {

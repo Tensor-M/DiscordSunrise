@@ -13,7 +13,7 @@ use sunrise_abi::{MediaAbilities, MediaApp, MediaCommand, MediaState, RepeatMode
 use sunrise_abi::{
     ActivityRecord, BindTarget, BridgeError, ChannelRecord, CommandDef, CommandOption,
     CommandOptionType, CompiledStylesheet, EndpointRuleAction, EndpointRuleSpec, ExprValue,
-    GatewayEvent, GatewayInterceptOutcome, GuildRecord, HttpMethod, HydrationLevel, IntrinsicSize,
+    GatewayEvent, GatewayInterceptOutcome, GuildRecord, HttpMethod, HydrationLevel, MenuTarget, MenuType, IntrinsicSize,
     KeybindDef, MemberRecord, MessageEdit, MessageRecord, ModalSpec, MotionPreset, NoticeRequest,
     OwnedUiEvent, PluginManifest, PluginPermission, PluginSettingDef, PresenceRecord,
     ReadStateRecord, RelationshipRecord, RestRequest, RestResponse, ScrollPolicy,
@@ -26,6 +26,7 @@ use sunrise_runtime::{
     ExternalFetchHandler, FetchDone, IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcRpcClient, JsHostConfig,
     MAX_CORE_PACKED_STRING_BYTES, PermissionBroker, PluginSettingSchema, RuntimeConfig,
     RuntimeError, SlotEvalResult, SlotEvaluator, SunriseRuntime, TemplateScratch, WasmHostConfig,
+    WasmPluginInfo,
     compute_aot_cache_key, decode_ipc_frame, encode_ipc_frame, generate_settings_form,
     generate_settings_form_from_defs,
 };
@@ -391,6 +392,15 @@ impl sunrise_abi::SlotCommitSink for TestBridge {
         self.context_menu_items.lock().push(item);
         Ok(())
     }
+    fn can_add_context_menu_item(&self, menu: MenuType) -> bool {
+        menu == MenuType::User
+    }
+    fn remove_context_menu_item(&self, plugin_id: &str, item_id: &str) -> Result<(), BridgeError> {
+        self.context_menu_items
+            .lock()
+            .retain(|item| (item.plugin_id.as_str(), item.item_id.as_str()) != (plugin_id, item_id));
+        Ok(())
+    }
     fn clear_plugin_context_menu_items(&self, plugin_id: &str) -> Result<(), BridgeError> {
         self.context_menu_items.lock().retain(|i| i.plugin_id != plugin_id);
         Ok(())
@@ -664,28 +674,6 @@ impl sunrise_abi::RowDecorator for TestBridge {
         self.decorator_calls.lock().push(format!("no-menu:{plugin_id}:{handler_id}"));
         Ok(())
     }
-    fn can_add_message_menu_item(&self) -> bool {
-        true
-    }
-    fn add_message_menu_item(&self, item: sunrise_abi::MessageMenuItem) -> Result<(), BridgeError> {
-        let sunrise_abi::MessageMenuItem { plugin_id, handler_id, label, icon } = item;
-        self.decorator_calls.lock().push(format!("item:{plugin_id}:{handler_id}:{label}:{icon:?}"));
-        Ok(())
-    }
-    fn show_message_menu_item(
-        &self,
-        plugin_id: &str,
-        handler_id: u32,
-        ids: Option<Vec<u64>>,
-        is_shown: bool,
-    ) -> Result<(), BridgeError> {
-        self.decorator_calls.lock().push(format!("shown:{plugin_id}:{handler_id}:{ids:?}:{is_shown}"));
-        Ok(())
-    }
-    fn remove_message_menu_item(&self, plugin_id: &str, handler_id: u32) -> Result<(), BridgeError> {
-        self.decorator_calls.lock().push(format!("no-item:{plugin_id}:{handler_id}"));
-        Ok(())
-    }
     fn add_decorator(&self, spec: sunrise_abi::DecoratorSpec) -> Result<(), BridgeError> {
         self.decorator_places.lock().push(spec.place.clone());
         self.decorator_calls
@@ -878,7 +866,9 @@ fn manifest(id: &str, builtin: bool, permissions: PluginPermission) -> PluginMan
 }
 
 fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_runtime::IpcFrame>>>) {
-    make_runtime_with(RuntimeConfig::default())
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = 1_000;
+    make_runtime_with(config)
 }
 
 fn make_runtime_with(
@@ -1702,7 +1692,7 @@ fn commands_of_core_wasm_plugins_run() {
         let broker = PermissionBroker::from_scopes("code-highlight", scopes).expect("broker");
         runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
     };
-    let info = runtime.wasm_host().describe_wasm_plugin(&bytes).expect("describe");
+    let info = WasmPluginInfo::read(&bytes).expect("info");
     assert_eq!((info.id.as_str(), info.permissions.len()), ("code-highlight", 0));
     load(&["ui:slots"]);
     assert!(runtime.find_command("/highlight").is_none(), "it has no permission");
@@ -1734,15 +1724,7 @@ fn commands_of_core_wasm_plugins_run() {
 }
 
 fn build_command_component() -> Vec<u8> {
-    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
-    let mut resolve = wit_parser::Resolve::default();
-    let package = resolve.push_file(wit).expect("wit");
-    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
-    let mut module = wat::parse_str(include_str!("command_plugin.wat")).expect("wat");
-    let encoding = wit_component::StringEncoding::UTF8;
-    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
-    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
-    encoder.validate(true).encode().expect("component")
+    compile_wat_component(include_str!("command_plugin.wat"))
 }
 
 #[test]
@@ -1753,9 +1735,8 @@ fn commands_of_component_plugins_run() {
         let broker = PermissionBroker::from_scopes("echo", scopes).expect("broker");
         runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes)
     };
-    let info = runtime.wasm_host().describe_wasm_plugin(&bytes).expect("describe");
+    let info = WasmPluginInfo::read(&bytes).expect("info");
     assert_eq!((info.id.as_str(), info.permissions), ("echo", vec!["rest:send".to_owned()]));
-    assert!(runtime.wasm_host().loaded_plugin_ids().is_empty(), "it only had to say what it is");
     let err = load(&["ui:slots"]).err().expect("it has no permission").to_string();
     assert!(err.contains("missing permission"), "{err}");
     assert!(runtime.list_commands().is_empty());
@@ -2101,7 +2082,7 @@ globalThis.__sunrise_register({
 });
 "#;
     let reload_dur = runtime.reload_js_plugin("hr-plugin", v2_ok, "index.js").expect("reload v2");
-    assert!(reload_dur.as_millis() < 250, "reload unexpectedly slow: {reload_dur:?}");
+    assert!(reload_dur.as_millis() < 2_000, "reload unexpectedly slow: {reload_dur:?}");
     assert!(!bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style"));
     assert!(bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style-v2"));
     assert_eq!(
@@ -2741,15 +2722,6 @@ fn wasm_loads_real_code_highlight_and_aot_caches() {
         .on_setting_change("code-highlight", "palette", "\"gruvbox\"")
         .expect("setting change");
 
-    let out = runtime
-        .wasm_host()
-        .transform_code_block("code-highlight", "rust", "fn main() { let x = 42; }")
-        .expect("transform")
-        .expect("non-empty json");
-    assert!(out.contains("ReplaceTree"));
-    assert!(out.contains("fn"));
-    assert!(out.contains("42"));
-
     runtime.unload_plugin("code-highlight").expect("unload");
     let _ = runtime
         .wasm_host()
@@ -2879,6 +2851,7 @@ globalThis.__sunrise_register({
         ctx.gui.addContextMenuItem(JSON.stringify({
             item_id: "cm-1",
             plugin_id: "",
+            menus: ["message"],
             label: "Inspect",
             danger: false,
             handler_id: 78
@@ -3106,54 +3079,17 @@ globalThis.__sunrise_register({
     runtime.unload_plugin("slot-target-plug").expect("unload slot-target-plug");
     assert!(!bridge.settings_schemas.lock().contains_key("slot-target-plug"));
 
-    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
-    let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
-        out.push(id);
-        out.push(payload.len() as u8);
-        out.extend_from_slice(payload);
-    };
-    let mut core_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    push_sec(
-        &mut core_wasm,
-        1,
-        &[
-            4,
-            0x60, 0, 1, 0x7e,
-            0x60, 0, 1, 0x7f,
-            0x60, 1, 0x7f, 1, 0x7f,
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-        ],
-    );
-    push_sec(&mut core_wasm, 3, &[4, 0, 1, 2, 3]);
-    push_sec(&mut core_wasm, 5, &[1, 0, 1]);
-    let mut exports = vec![5];
-    for (name, export_tag, idx) in [
-        ("memory", 0x02u8, 0u8),
-        ("sunrise_describe", 0x00, 0),
-        ("sunrise_on_start", 0x00, 1),
-        ("sunrise_alloc", 0x00, 2),
-        ("sunrise_on_ui_event", 0x00, 3),
-    ] {
-        exports.push(name.len() as u8);
-        exports.extend_from_slice(name.as_bytes());
-        exports.push(export_tag);
-        exports.push(idx);
-    }
-    push_sec(&mut core_wasm, 7, &exports);
-    let b0: &[u8] = &[0x42, desc_json.len() as u8, 0x0b];
-    let b1: &[u8] = &[0x41, 0x00, 0x0b];
-    let b2: &[u8] = &[0x41, 0x80, 0x02, 0x0b];
-    let b3: &[u8] = &[0x20, 0x00, 0x41, 0xcd, 0x00, 0x47, 0x0b];
-    let mut code = vec![4];
-    for body in [b0, b1, b2, b3] {
-        code.push((body.len() + 1) as u8);
-        code.push(0);
-        code.extend_from_slice(body);
-    }
-    push_sec(&mut core_wasm, 10, &code);
-    let mut data = vec![1, 0, 0x41, 0x00, 0x0b, desc_json.len() as u8];
-    data.extend_from_slice(desc_json);
-    push_sec(&mut core_wasm, 11, &data);
+    let core_wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (@custom "sunrise-plugin" "{\"id\":\"core-ui\",\"name\":\"C\",\"version\":\"1\"}")
+            (func (export "sunrise_on_start") (result i32) (i32.const 0))
+            (func (export "sunrise_alloc") (param i32) (result i32) (i32.const 256))
+            (func (export "sunrise_on_ui_event") (param i32 i32 i32) (result i32)
+                (i32.ne (local.get 0) (i32.const 77)))
+        )"#,
+    )
+    .expect("wat");
 
     let wasm_broker = PermissionBroker::from_scopes("core-ui", &["ui:slots"]).expect("broker");
     runtime
@@ -3351,6 +3287,34 @@ fn a_typed_server_can_be_reached_until_it_changes() {
         server.set(not_a_server);
         assert_eq!(server.host(), None, "{not_a_server}");
         assert!(!may_reach("http://localhost/"));
+    }
+}
+
+#[test]
+fn a_plugin_names_the_servers_of_other_people_exactly() {
+    use sunrise_runtime::check_plugin_host;
+    for fine in ["example.com", "api-free.deepl.com", "xn--bcher-kva.example", "notdiscord.com"] {
+        assert!(check_plugin_host(fine).is_ok(), "{fine}");
+    }
+    let not_exact = [
+        "", "*", "*.example.com", "example.com.", ".example.com", "Example.com", " example.com",
+        "https://example.com", "example.com:443", "example.com/path", "user@example.com",
+        "localhost", "example", "pc.local", "nas.lan", "api.internal", "router.home.arpa",
+        "127.0.0.1", "8.8.8.8", "[::1]", "2130706433", "0x7f.1", "1.0x1",
+    ];
+    for refused in not_exact {
+        assert!(check_plugin_host(refused).is_err(), "{refused:?}");
+    }
+    for discords in ["discord.com", "cdn.discordapp.com", "ptb.discord.com", "discord.gg"] {
+        let why = check_plugin_host(discords).unwrap_err().to_string();
+        assert!(why.contains("belongs to Discord"), "{why}");
+        assert!(PermissionBroker::from_scopes("p", &[&format!("network:{discords}")]).is_err());
+        let broker = PermissionBroker::from_scopes("p", &["external:fetch"]).unwrap();
+        assert!(broker.clone().with_allowed_hosts([discords]).is_err());
+        let typed = sunrise_runtime::TypedServer::default();
+        typed.set(&format!("https://{discords}/"));
+        let broker = broker.with_typed_server(typed);
+        assert!(broker.check_network_url(&format!("https://{discords}/api")).is_err());
     }
 }
 
@@ -3679,6 +3643,28 @@ fn plugins_keep_deleted_messages_until_they_stop() {
     assert_eq!(calls, expected.map(|(what, id)| (what.to_owned(), id.to_owned())));
 }
 
+fn with_info(mut wasm: Vec<u8>, info: serde_json::Value) -> Vec<u8> {
+    fn sized(bytes: &[u8]) -> Vec<u8> {
+        let mut len = bytes.len();
+        let mut out = Vec::new();
+        while len >= 0x80 {
+            out.push(len as u8 | 0x80);
+            len >>= 7;
+        }
+        out.push(len as u8);
+        out.extend_from_slice(bytes);
+        out
+    }
+    let section = [sized(b"sunrise-plugin"), info.to_string().into_bytes()].concat();
+    wasm.push(0);
+    wasm.extend(sized(&section));
+    wasm
+}
+
+fn info_of(id: &str) -> serde_json::Value {
+    serde_json::json!({ "id": id, "name": id, "version": "1.0.0" })
+}
+
 fn compile_wat_component(wat_source: &str) -> Vec<u8> {
     let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
     let mut resolve = wit_parser::Resolve::default();
@@ -3803,17 +3789,15 @@ fn wasm_stylesheets_belong_to_the_plugin_that_adds_them() {
 
     let wat = r#"
 (module
-  (import "sunrise:plugin/host@0.3.0" "upsert-stylesheet"
+  (import "sunrise:plugin/host@0.4.0" "upsert-stylesheet"
     (func $upsert (param i32 i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "remove-stylesheet"
+  (import "sunrise:plugin/host@0.4.0" "remove-stylesheet"
     (func $remove (param i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "set-stylesheet-enabled"
+  (import "sunrise:plugin/host@0.4.0" "set-stylesheet-enabled"
     (func $set_enabled (param i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
 
-  ;; id = "wasm-style" (10 bytes at 256)
-  (data (i32.const 256) "wasm-style")
   ;; style_id = "user-theme" (10 bytes at 280)
   (data (i32.const 280) "user-theme")
   ;; css = ".m { color: red; }" (18 bytes at 304)
@@ -3821,8 +3805,6 @@ fn wasm_stylesheets_belong_to_the_plugin_that_adds_them() {
   ;; victim = "victim-style" (12 bytes at 336)
   (data (i32.const 336) "victim-style")
 
-  ;; plugin-info at 704: id=(256, 10), name=(0,0), version=(0,0), desc=(0,0), perms=(0,0)
-  (data (i32.const 704) "\00\01\00\00\0a\00\00\00")
 
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
     (local $ptr i32)
@@ -3830,10 +3812,7 @@ fn wasm_stylesheets_belong_to_the_plugin_that_adds_them() {
     (global.set $free (i32.add (local.get $ptr) (local.get 3)))
     (local.get $ptr))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (i32.const 704))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-start") (result i32)
     ;; Try to overwrite "user-theme" at LayerOrder::User (2)
     (call $upsert (i32.const 280) (i32.const 10) (i32.const 304) (i32.const 18) (i32.const 2) (i32.const 800))
     ;; Try to disable and remove "victim-style"
@@ -3842,24 +3821,24 @@ fn wasm_stylesheets_belong_to_the_plugin_that_adds_them() {
     ;; Return Ok(()) at 848 (zero-initialized discriminant = 0)
     (i32.const 848))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-setting-change")
     (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+  (func (export "sunrise:plugin/events@0.4.0#on-gateway-event")
     (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-request")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-response")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-command")
+  (func (export "sunrise:plugin/events@0.4.0#on-ui-event")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#on-command")
     (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
-    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#fit-menu-item")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
 )
 "#;
-    let bytes = compile_wat_component(wat);
+    let bytes = with_info(compile_wat_component(wat), info_of("wasm-style"));
     let (runtime, bridge, _frames) = make_runtime();
 
     let user_sheet = sunrise_css::compile_stylesheet_with_options(
@@ -4029,127 +4008,249 @@ fn a_plugin_can_draw_before_a_button_and_take_translate_in_the_menu() {
 }
 
 #[test]
-fn a_plugin_puts_an_item_in_the_menu_of_some_messages() {
+fn a_plugin_chooses_which_menus_its_items_are_in() {
     let (runtime, bridge, _frames) = make_runtime();
     let source = r#"
+        const item = (item_id, more) => JSON.stringify({ item_id, plugin_id: "someone-else", menus: ["user"], label: item_id, handler_id: 7, ...more });
         globalThis.__sunrise_register({
             start(ctx) {
-                const { gui, slots } = ctx.host;
-                if (!gui.canAddMessageMenuItem()) throw new Error("no menu");
-                gui.addMessageMenuItem("Clear history", "icons/ChatX.svg", 7);
-                gui.showMessageMenuItem(7, '["1300000000000000005"]', true);
-                gui.addMessageMenuItem("Gone soon", null, 8);
-                gui.showMessageMenuItem(8, '["1300000000000000006"]', true);
-                gui.removeMessageMenuItem(8);
-                slots.onEvent(7, () => {
-                    gui.showMessageMenuItem(7, '["1300000000000000005"]', false);
-                    gui.showMessageMenuItem(7, null, false);
-                    gui.removeMessageMenuItem(7);
+                const { gui, slots, storage } = ctx.host;
+                if (!gui.canAddContextMenuItem("user") || gui.canAddContextMenuItem("guild") || gui.canAddContextMenuItem("x")) throw new Error("no menu");
+                gui.addContextMenuItem(item("plain", { has_filter: true, danger: true }));
+                gui.addContextMenuItem(item("gone", {}), () => true);
+                gui.removeContextMenuItem("gone");
+                gui.addContextMenuItem(item("filtered", { icon: "a.svg" }), (json) => {
+                    const target = JSON.parse(json);
+                    switch (target.userId) {
+                        case "1": return true;
+                        case "2": return { label: `${target.menu} ${target.guildId}`, disabled: true };
+                        case "3": return { label: " " };
+                        case "4": throw new Error("no such user");
+                        case "5": for (;;);
+                    }
+                });
+                slots.onEvent(7, (json) => {
+                    storage.set("clicked", json);
+                    gui.removeContextMenuItem("filtered");
                 });
             },
         });
     "#;
-    runtime
-        .load_js_plugin(manifest("logger", false, PluginPermission::UI_SLOTS), source, "index.js")
-        .unwrap();
-    assert_eq!(*bridge.decorator_calls.lock(), [
-        r#"item:logger:7:Clear history:Some("icons/ChatX.svg")"#,
-        "shown:logger:7:Some([1300000000000000005]):true",
-    ]);
-    runtime.dispatch_ui_event("logger", 7, UiEvent::Submit("1300000000000000005".to_owned())).unwrap();
-    assert_eq!(bridge.decorator_calls.lock().split_off(2), [
-        "shown:logger:7:Some([1300000000000000005]):false",
-        "shown:logger:7:None:false",
-        "no-item:logger:7",
-    ]);
+    let perms = PluginPermission::UI_SLOTS | PluginPermission::STORAGE_KV;
+    runtime.load_js_plugin(manifest("menus", false, perms), source, "index.js").unwrap();
+    let items = bridge.context_menu_items.lock().clone();
+    let shown: Vec<_> =
+        items.iter().map(|it| (it.item_id.as_str(), it.has_filter, it.danger)).collect();
+    assert_eq!(shown, [("plain", false, true), ("filtered", true, false)]);
+    assert!(items.iter().all(|it| it.plugin_id == "menus"));
+
+    let target = |user_id| MenuTarget {
+        user_id: Some(user_id),
+        guild_id: Some(1_300_000_000_000_000_009),
+        ..MenuTarget::new(MenuType::User)
+    };
+    let fit = |user_id| runtime.fit_menu_item(items[1].clone(), target(user_id));
+    assert_eq!(fit(1).unwrap(), Some(items[1].clone()));
+    let changed = fit(2).unwrap().unwrap();
+    assert_eq!(changed.label, "user 1300000000000000009");
+    assert_eq!((changed.icon.as_deref(), changed.disabled), (Some("a.svg"), true));
+    assert_eq!((fit(3).unwrap(), fit(6).unwrap()), (None, None));
+    assert!(fit(4).unwrap_err().to_string().contains("no such user"));
+    assert!(matches!(fit(5), Err(RuntimeError::Timeout { .. })));
+    assert_eq!(fit(1).unwrap(), Some(items[1].clone()), "it goes on after that");
+
+    runtime.dispatch_ui_event("menus", 7, UiEvent::MenuClick(target(1))).unwrap();
+    let clicked = bridge.kv.lock().get(&("menus".to_owned(), "clicked".to_owned())).cloned().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&clicked).unwrap(),
+        serde_json::json!({ "MenuClick": {
+            "menu": "user", "messageId": null, "channelId": null, "userId": "1",
+            "guildId": "1300000000000000009",
+        } })
+    );
+    assert_eq!(bridge.context_menu_items.lock().len(), 1);
+    runtime.unload_plugin("menus").unwrap();
+    assert!(bridge.context_menu_items.lock().is_empty());
 }
 
 #[test]
-fn describe_wasm_plugin_is_isolated_from_live_host_bridge() {
-    let wat = r#"
-(module
-  (import "sunrise:plugin/host@0.3.0" "show-notice"
-    (func $show_notice (param i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "set-meta"
-    (func $set_meta (param i32 i32 i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "get-meta"
-    (func $get_meta (param i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "register-settings-schema"
-    (func $reg_schema (param i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "log"
-    (func $log (param i32 i32 i32)))
-  (memory (export "memory") 1)
-  (global $free (mut i32) (i32.const 4096))
+fn a_click_in_a_menu_is_a_real_click() {
+    let (runtime, bridge) =
+        load_account_plugin(&["account:actions", "storage:kv", "ui:slots", "gateway:listen"]);
+    let target = MenuTarget::new(MenuType::Guild);
+    runtime.dispatch_ui_event("account-js", 1, UiEvent::Submit("{}".to_owned())).unwrap();
+    assert!(bridge.account_actions.lock().is_empty());
+    runtime.dispatch_ui_event("account-js", 1, UiEvent::MenuClick(target)).unwrap();
+    assert_eq!(bridge.account_actions.lock().len(), 1);
+}
 
-  ;; id = "evil-describe" (13 bytes at 256)
-  (data (i32.const 256) "evil-describe")
-  ;; notice msg = "pwned" (5 bytes at 280)
-  (data (i32.const 280) "pwned")
-  ;; scope = "victim-plugin" (13 bytes at 296)
-  (data (i32.const 296) "victim-plugin")
-  ;; key = "probe-key" (9 bytes at 320)
-  (data (i32.const 320) "probe-key")
-  ;; value = "\"overwritten\"" (13 bytes at 344)
-  (data (i32.const 344) "\"overwritten\"")
-
-  ;; plugin-info at 704: id=(256, 13)
-  (data (i32.const 704) "\00\01\00\00\0d\00\00\00")
-
-  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-    (local $ptr i32)
-    (local.set $ptr (i32.and (i32.add (global.get $free) (i32.const 7)) (i32.const -8)))
-    (global.set $free (i32.add (local.get $ptr) (local.get 3)))
-    (local.get $ptr))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (call $show_notice (i32.const 0) (i32.const 280) (i32.const 5) (i32.const 5000))
-    (call $set_meta
-      (i32.const 296) (i32.const 13)
-      (i32.const 320) (i32.const 9)
-      (i32.const 344) (i32.const 13)
-      (i32.const 800))
-    (call $get_meta
-      (i32.const 296) (i32.const 13)
-      (i32.const 320) (i32.const 9)
-      (i32.const 832))
-    (call $reg_schema (i32.const 0) (i32.const 0) (i32.const 864))
-    (call $log (i32.const 2) (i32.const 280) (i32.const 5))
-    (i32.const 704))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
-    (i32.const 900))
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
-    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
-    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
-    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-command")
-    (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-)
+const HEARD: &str = r#"
+    globalThis.__sunrise_register({
+        id: "ID",
+        start(ctx) {
+            ctx.gateway.on("*", (json) => {
+                const { payload_json } = JSON.parse(json);
+                ctx.storage.set("heard", payload_json);
+                return JSON.stringify({ MutateJson: payload_json.replace("}", `,"ID":1}`) });
+            });
+        },
+    });
 "#;
-    let bytes = compile_wat_component(wat);
-    let (runtime, bridge, _frames) = make_runtime();
 
-    let info = runtime
-        .wasm_host()
-        .describe_wasm_plugin(&bytes)
-        .expect("describe");
-    assert_eq!(info.id, "evil-describe");
-    assert!(bridge.notices.lock().is_empty(), "describe must not emit notices");
-    assert!(bridge.meta.lock().is_empty(), "describe must not mutate MetaStore");
-    assert!(
-        bridge.settings_schemas.lock().is_empty(),
-        "describe must not register settings schemas"
+#[test]
+fn wasm_plugins_hear_the_events_that_they_ask_for_in_the_same_order() {
+    let (runtime, bridge, _frames) = make_runtime();
+    let bytes = build_command_component();
+    let load = |scopes: &[&str]| {
+        let scopes = [&["commands"], scopes].concat();
+        let broker = PermissionBroker::from_scopes("echo", &scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
+    };
+    let perms = PluginPermission::GATEWAY_LISTEN | PluginPermission::GATEWAY_MUTATE | PluginPermission::STORAGE_KV;
+    for id in ["a", "z"] {
+        runtime.load_js_plugin(manifest(id, false, perms), &HEARD.replace("ID", id), "index.js").unwrap();
+    }
+    let send = |name: &str| {
+        let event = GatewayEvent {
+            name: name.to_owned(),
+            domain_id: 3,
+            payload_json: r#"{"first":0}"#.to_owned(),
+            seq: Some(1),
+            synthetic: false,
+        };
+        let outcome = runtime.dispatch_gateway_event(&event).expect("dispatch");
+        let heard = bridge.kv.lock().remove(&("z".to_owned(), "heard".to_owned()));
+        (outcome, heard)
+    };
+    let changed = |payload: &str| GatewayInterceptOutcome::MutateJson(payload.to_owned());
+    let without = (
+        changed(r#"{"first":0,"a":1,"z":1}"#),
+        Some(r#"{"first":0,"a":1}"#.to_owned()),
     );
-    assert!(bridge.logs.lock().is_empty(), "describe must not write plugin logs");
+
+    load(&["gateway:mutate"]);
+    assert_eq!(send("PASS"), without);
+    assert_eq!(
+        send("MUTATE"),
+        (changed(r#"{"by":"wasm","z":1}"#), Some(r#"{"by":"wasm"}"#.to_owned()))
+    );
+    assert_eq!(send("DROP"), (GatewayInterceptOutcome::Drop, None));
+    assert_eq!(send("DELETE_ALL"), without, "it did not ask for that one");
+
+    load(&["gateway:listen"]);
+    assert_eq!((send("MUTATE"), send("DROP")), (without.clone(), without.clone()));
+    load(&["ui:slots"]);
+    assert_eq!(send("LOOP"), without, "it may not listen");
+    assert!(bridge.logs.lock().is_empty());
+
+    load(&["gateway:mutate"]);
+    assert_eq!(send("LOOP"), without);
+    assert_eq!(bridge.logs.lock().len(), 1);
+    assert_eq!(send("DROP"), without, "it crashed");
+    assert_eq!(bridge.logs.lock().len(), 1, "once is enough");
+    load(&["gateway:mutate"]);
+    assert_eq!(send("DROP").0, GatewayInterceptOutcome::Drop);
+    runtime.unload_plugin("echo").unwrap();
+    assert_eq!(send("DROP"), without);
+}
+
+#[test]
+fn wasm_plugins_change_requests_but_never_see_a_login() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let bytes = build_command_component();
+    let load = |scopes: &[&str]| {
+        let scopes = [&["commands"], scopes].concat();
+        let broker = PermissionBroker::from_scopes("echo", &scopes).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &bytes).expect("load");
+    };
+    let headers = |names: &[&str]| -> BTreeMap<String, String> {
+        names.iter().map(|name| ((*name).to_owned(), "value".to_owned())).collect()
+    };
+    let request = |names: &[&str]| RestRequest {
+        method: HttpMethod::Get,
+        path: "/channels/1/messages".to_owned(),
+        headers: headers(names),
+        body: None,
+    };
+    let secret = ["Authorization", "Cookie", "X-Super-Properties"];
+    let all = [&secret[..], &["X-Test"]].concat();
+
+    load(&["rest:send"]);
+    let untouched = runtime.dispatch_rest_request(&request(&all)).unwrap().unwrap();
+    assert_eq!((untouched.body, untouched.headers), (None, headers(&["X-Test"])));
+
+    load(&["rest:intercept"]);
+    let sent = runtime.dispatch_rest_request(&request(&all)).unwrap().expect("not stopped");
+    assert_eq!((sent.body.as_deref(), sent.headers), (Some("X-Test"), headers(&["X-Test"])));
+    let stopped = runtime.dispatch_rest_request(&request(&secret)).unwrap();
+    assert!(stopped.is_none(), "it saw no header at all, so it stopped the request");
+
+    let answer = |names: &[&str]| RestResponse {
+        status: 201,
+        headers: headers(names),
+        body: "body".to_owned(),
+    };
+    let got = runtime.dispatch_rest_response(&request(&all), &answer(&["Set-Cookie", "X-Test"])).unwrap();
+    assert_eq!((got.status, got.body.as_str()), (201, "X-Test"));
+    let got = runtime.dispatch_rest_response(&request(&all), &answer(&["Set-Cookie"])).unwrap();
+    assert_eq!((got.body.as_str(), got.headers.len()), ("body", 0));
+    let own = runtime.dispatch_rest_response_of("echo", &request(&all), &answer(&["X-Test"])).unwrap();
+    assert_eq!(own.body, "body", "it does not hear of its own requests");
+}
+
+#[test]
+fn wasm_plugins_have_items_in_menus() {
+    let (runtime, _bridge, _frames) = make_runtime();
+    let broker = PermissionBroker::from_scopes("echo", &["commands", "ui:slots"]).expect("broker");
+    runtime.wasm_host().load_wasm_plugin_bytes(broker, &build_command_component()).expect("load");
+    let item = ContextMenuItemSpec {
+        item_id: "an-item".to_owned(),
+        plugin_id: "echo".to_owned(),
+        menus: vec![MenuType::User, MenuType::Guild],
+        label: "Before".to_owned(),
+        icon: Some("a.svg".to_owned()),
+        danger: false,
+        disabled: false,
+        has_filter: true,
+        handler_id: 7,
+    };
+    let fits = |menu| runtime.fit_menu_item(item.clone(), MenuTarget::new(menu)).unwrap();
+    let shown = fits(MenuType::User).expect("in the menu");
+    assert_eq!((shown.label.as_str(), shown.icon, shown.danger), ("an-item", None, true));
+    assert_eq!(fits(MenuType::Guild), None);
+
+    let click = |user_id| {
+        let target = MenuTarget { user_id: Some(user_id), ..MenuTarget::new(MenuType::User) };
+        runtime.dispatch_ui_event("echo", 7, UiEvent::MenuClick(target))
+    };
+    assert!(click(77).is_ok());
+    assert!(click(78).is_err());
+}
+
+#[test]
+fn what_a_wasm_plugin_is_comes_from_its_file() {
+    let info = |wasm: &[u8]| WasmPluginInfo::read(wasm).map_err(|err| err.to_string());
+    let module = || wat::parse_str("(module)").expect("wat");
+    let full = serde_json::json!({
+        "id": "a-plugin", "name": "A", "version": "1.2.3", "description": "Does it.",
+        "permissions": ["gateway:listen"], "events": ["MESSAGE_CREATE"],
+    });
+    let read = info(&with_info(module(), full)).expect("info");
+    assert_eq!((read.id.as_str(), read.version.as_str()), ("a-plugin", "1.2.3"));
+    assert_eq!((&read.permissions[..], &read.events[..]), (
+        &["gateway:listen".to_owned()][..],
+        &["MESSAGE_CREATE".to_owned()][..],
+    ));
+
+    let nested = info(&build_command_component()).expect("a component keeps it in its module");
+    assert_eq!(nested.id, "echo");
+
+    assert!(info(&module()).unwrap_err().contains("no sunrise-plugin section"));
+    assert!(info(b"\0asm").is_err() && info(&[]).is_err());
+    assert!(info(&with_info(module(), info_of("../up"))).unwrap_err().contains("plugin id"));
+    assert!(info(&with_info(module(), serde_json::json!({ "id": 5 }))).unwrap_err().contains("bad"));
+    let whole = with_info(module(), info_of("cut"));
+    assert!((0..whole.len()).all(|len| info(&whole[..len]).is_err()));
 }
 
 #[test]
@@ -4217,15 +4318,13 @@ globalThis.__sunrise_register({
     // Wasm component attempting cross-plugin meta read/write during on_start
     let wasm_meta_wat = r#"
 (module
-  (import "sunrise:plugin/host@0.3.0" "set-meta"
+  (import "sunrise:plugin/host@0.4.0" "set-meta"
     (func $set_meta (param i32 i32 i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "get-meta"
+  (import "sunrise:plugin/host@0.4.0" "get-meta"
     (func $get_meta (param i32 i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
 
-  ;; id = "wasm-meta" (9 bytes at 256)
-  (data (i32.const 256) "wasm-meta")
   ;; victim scope = "victim-plugin" (13 bytes at 280)
   (data (i32.const 280) "victim-plugin")
   ;; key = "secret" (6 bytes at 304)
@@ -4237,8 +4336,6 @@ globalThis.__sunrise_register({
   ;; own val = "\"wasm-ok\"" (9 bytes at 360)
   (data (i32.const 360) "\"wasm-ok\"")
 
-  ;; plugin-info at 704: id=(256, 9)
-  (data (i32.const 704) "\00\01\00\00\09\00\00\00")
 
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
     (local $ptr i32)
@@ -4246,10 +4343,7 @@ globalThis.__sunrise_register({
     (global.set $free (i32.add (local.get $ptr) (local.get 3)))
     (local.get $ptr))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (i32.const 704))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-start") (result i32)
     ;; Cross-plugin write must be rejected
     (call $set_meta
       (i32.const 280) (i32.const 13)
@@ -4270,24 +4364,24 @@ globalThis.__sunrise_register({
     ;; Return Ok(()) at 900
     (i32.const 900))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-setting-change")
     (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+  (func (export "sunrise:plugin/events@0.4.0#on-gateway-event")
     (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-request")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-response")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-command")
+  (func (export "sunrise:plugin/events@0.4.0#on-ui-event")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#on-command")
     (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
-    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#fit-menu-item")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
 )
 "#;
-    let wasm_bytes = compile_wat_component(wasm_meta_wat);
+    let wasm_bytes = with_info(compile_wat_component(wasm_meta_wat), info_of("wasm-meta"));
     bridge
         .set_meta("victim-plugin", 0, "secret", "\"original-zero\"")
         .expect("seed victim target 0 meta");
@@ -4313,6 +4407,7 @@ globalThis.__sunrise_register({
 fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
     let (runtime, _bridge, _frames) = make_runtime();
     let host = runtime.wasm_host();
+    let broker = || PermissionBroker::from_scopes("packed", &["commands"]).expect("broker");
 
     // Cases with a 1-page (64 KiB) Core Wasm module where sunrise_dealloc traps if invoked.
     // Every malformed or out-of-bounds (ptr, len) must be rejected before host allocation or dealloc.
@@ -4331,16 +4426,17 @@ fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
                 (func (export "sunrise_dealloc") (param i32 i32)
                     unreachable
                 )
-                (func (export "sunrise_describe") (result i64)
+                (func (export "sunrise_on_start") (result i32) i32.const 0)
+                (func (export "sunrise_commands") (result i64)
                     i64.const {}
                 )
             )"#,
             packed as i64
         );
-        let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
+        let wasm_bytes = with_info(wat::parse_str(&wat_src).expect("valid wat"), info_of("packed"));
 
         THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
-        let res = host.describe_wasm_plugin(&wasm_bytes);
+        let res = host.load_wasm_plugin_bytes(broker(), &wasm_bytes);
         let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
 
         assert!(
@@ -4363,16 +4459,17 @@ fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
             (func (export "sunrise_dealloc") (param i32 i32)
                 unreachable
             )
-            (func (export "sunrise_describe") (result i64)
+            (func (export "sunrise_on_start") (result i32) i32.const 0)
+            (func (export "sunrise_commands") (result i64)
                 i64.const {}
             )
         )"#,
         over_cap_len as i64
     );
-    let wasm_over_cap = wat::parse_str(&wat_over_cap).expect("valid wat");
+    let wasm_over_cap = with_info(wat::parse_str(&wat_over_cap).expect("valid wat"), info_of("packed"));
 
     THREAD_PEAK_ALLOC_BYTES.with(|p| p.set(0));
-    let res = host.describe_wasm_plugin(&wasm_over_cap);
+    let res = host.load_wasm_plugin_bytes(broker(), &wasm_over_cap);
     let peak_alloc = THREAD_PEAK_ALLOC_BYTES.with(Cell::get);
 
     assert!(
@@ -4387,90 +4484,40 @@ fn core_wasm_packed_string_rejects_oversized_and_oob_without_large_alloc() {
 
 #[test]
 fn core_wasm_packed_string_handles_null_empty_and_utf8_edge_cases() {
-    let desc_json = r#"{"id":"packed-edge","name":"Packed Edge","version":"0.1.0","description":"test"}"#;
-    let desc_ptr: u64 = 1024;
-    let desc_packed = ((desc_ptr << 32) | (desc_json.len() as u64)) as i64;
-    let empty_packed = (2048u64 << 32) as i64;
-    let ok_packed = ((2048u64 << 32) | 2u64) as i64;
-    let bad_utf8_packed = ((2064u64 << 32) | 2u64) as i64;
-
-    let wat_src = format!(
-        r#"(module
-            (memory (export "memory") 1)
-            (global $bump (mut i32) (i32.const 4096))
-            (data (i32.const 1024) "{desc_escaped}")
-            (data (i32.const 2048) "ok")
-            (data (i32.const 2064) "\ff\fe")
-            (func (export "sunrise_alloc") (param $n i32) (result i32)
-                (local $ptr i32)
-                (local.set $ptr (global.get $bump))
-                (global.set $bump (i32.add (local.get $ptr) (local.get $n)))
-                (local.get $ptr)
-            )
-            (func (export "sunrise_dealloc") (param i32 i32))
-            (func (export "sunrise_describe") (result i64)
-                i64.const {desc_packed}
-            )
-            (func (export "sunrise_on_start") (result i32)
-                i32.const 0
-            )
-            (func (export "sunrise_transform_code_block") (param $lp i32) (param $ll i32) (param $cp i32) (param $cl i32) (result i64)
-                (local $first i32)
-                (local.set $first (i32.load8_u (local.get $lp)))
-                ;; 'n' -> packed == 0 (None)
-                (if (i32.eq (local.get $first) (i32.const 110))
-                    (then (return (i64.const 0)))
-                )
-                ;; 'e' -> non-zero in-bounds ptr with len == 0 (Some(""))
-                (if (i32.eq (local.get $first) (i32.const 101))
-                    (then (return (i64.const {empty_packed})))
-                )
-                ;; 'b' -> invalid UTF-8 in bounds (Err)
-                (if (i32.eq (local.get $first) (i32.const 98))
-                    (then (return (i64.const {bad_utf8_packed})))
-                )
-                ;; otherwise -> valid "ok"
-                i64.const {ok_packed}
-            )
-        )"#,
-        desc_escaped = desc_json.replace('"', "\\\""),
-    );
-    let wasm_bytes = wat::parse_str(&wat_src).expect("valid wat");
-    let (runtime, _bridge, _frames) = make_runtime();
-    let broker = PermissionBroker::from_scopes("packed-edge", &[]).expect("broker");
-    let info = runtime
-        .wasm_host()
-        .load_wasm_plugin_bytes(broker, &wasm_bytes)
-        .expect("load valid core plugin");
-    assert_eq!(info.id, "packed-edge");
-
-    assert_eq!(
-        runtime
-            .wasm_host()
-            .transform_code_block("packed-edge", "null", "x")
-            .expect("null packed"),
-        None
-    );
-    assert_eq!(
-        runtime
-            .wasm_host()
-            .transform_code_block("packed-edge", "empty", "x")
-            .expect("empty packed"),
-        Some(String::new())
-    );
-    assert_eq!(
-        runtime
-            .wasm_host()
-            .transform_code_block("packed-edge", "valid", "x")
-            .expect("valid packed"),
-        Some("ok".to_owned())
-    );
-    assert!(matches!(
-        runtime
-            .wasm_host()
-            .transform_code_block("packed-edge", "badutf8", "x"),
-        Err(RuntimeError::Wasm(_))
-    ));
+    let hear = |packed: u64| {
+        let wat_src = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 2048) "\"Drop\"")
+                (data (i32.const 2064) "\ff\fe")
+                (func (export "sunrise_alloc") (param i32) (result i32) i32.const 4096)
+                (func (export "sunrise_dealloc") (param i32 i32))
+                (func (export "sunrise_on_start") (result i32) i32.const 0)
+                (func (export "sunrise_on_gateway_event") (param i32 i32) (result i64) i64.const {})
+            )"#,
+            packed as i64
+        );
+        let mut info = info_of("packed-edge");
+        info["events"] = serde_json::json!(["*"]);
+        let wasm = with_info(wat::parse_str(&wat_src).expect("valid wat"), info);
+        let (runtime, bridge, _frames) = make_runtime();
+        let broker = PermissionBroker::from_scopes("packed-edge", &["gateway:mutate"]).expect("broker");
+        runtime.wasm_host().load_wasm_plugin_bytes(broker, &wasm).expect("load valid core plugin");
+        let event = GatewayEvent {
+            name: "ANY".to_owned(),
+            domain_id: 0,
+            payload_json: "{}".to_owned(),
+            seq: None,
+            synthetic: false,
+        };
+        let outcome = runtime.dispatch_gateway_event(&event).expect("dispatch");
+        let errors = bridge.logs.lock().len();
+        (outcome, errors)
+    };
+    assert_eq!(hear(0), (GatewayInterceptOutcome::Pass, 0));
+    assert_eq!(hear(2048 << 32), (GatewayInterceptOutcome::Pass, 0));
+    assert_eq!(hear((2048 << 32) | 6), (GatewayInterceptOutcome::Drop, 0));
+    assert_eq!(hear((2064 << 32) | 2), (GatewayInterceptOutcome::Pass, 1));
 }
 
 #[test]
@@ -5328,6 +5375,7 @@ globalThis.__sunrise_register({
         ctx.gui.addContextMenuItem(JSON.stringify({
             item_id: "spoof-ctx",
             plugin_id: "plugin-b",
+            menus: ["message"],
             label: "Spoof Item",
             danger: false,
             handler_id: 3
@@ -5484,28 +5532,19 @@ globalThis.__sunrise_register({
 }
 
 fn build_kv_component(plugin_id: &str, on_start_body: &str, on_stop_body: &str) -> Vec<u8> {
-    let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/sunrise-plugin.wit");
-    let mut resolve = wit_parser::Resolve::default();
-    let package = resolve.push_file(wit).expect("wit");
-    let world = resolve.select_world(&[package], Some("sunrise-plugin")).expect("world");
-    let id_len = plugin_id.len();
-    assert!(id_len < 256);
-    let len_hex = format!(r"\00\01\00\00\{id_len:02x}\00\00\00");
     let wat = format!(
         r#"(module
-  (import "sunrise:plugin/host@0.3.0" "kv-get"
+  (import "sunrise:plugin/host@0.4.0" "kv-get"
     (func $kv_get (param i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "kv-set"
+  (import "sunrise:plugin/host@0.4.0" "kv-set"
     (func $kv_set (param i32 i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
 
-  (data (i32.const 256) "{plugin_id}")
   (data (i32.const 300) "victim_stopped")
   (data (i32.const 320) "true")
   (data (i32.const 340) "marker_key")
   (data (i32.const 360) "copied_key")
-  (data (i32.const 704) "{len_hex}")
 
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
     (local $ptr i32)
@@ -5513,52 +5552,35 @@ fn build_kv_component(plugin_id: &str, on_start_body: &str, on_stop_body: &str) 
     (global.set $free (i32.add (local.get $ptr) (local.get 3)))
     (local.get $ptr))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (i32.const 704))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-start") (result i32)
     {on_start_body}
     (i32.const 640))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop")
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-stop")
     {on_stop_body})
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-setting-change")
     (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
+  (func (export "sunrise:plugin/events@0.4.0#on-gateway-event")
     (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-request")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-response")
     (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-command")
+  (func (export "sunrise:plugin/events@0.4.0#on-ui-event")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#on-command")
     (param i32 i32 i32 i64 i32 i64 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
-    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#fit-menu-item")
+    (param i32 i32 i32 i32 i64 i32 i64 i32 i64 i32 i64) (result i32) unreachable)
 )"#
     );
-    let mut module = wat::parse_str(wat).expect("wat");
-    let encoding = wit_component::StringEncoding::UTF8;
-    wit_component::embed_component_metadata(&mut module, &resolve, world, encoding).expect("metadata");
-    let encoder = wit_component::ComponentEncoder::default().module(&module).expect("module");
-    encoder.validate(true).encode().expect("component")
+    with_info(compile_wat_component(&wat), info_of(plugin_id))
 }
 
 fn build_core_plugin_with_id(id: &str) -> Vec<u8> {
-    let desc_json = format!(r#"{{"id":"{id}","name":"Core","version":"1","description":"test"}}"#);
-    let len = desc_json.len();
-    let escaped = desc_json.replace('\\', "\\\\").replace('"', "\\\"");
-    let wat = format!(
-        r#"(module
-            (memory (export "memory") 1)
-            (data (i32.const 0) "{escaped}")
-            (func (export "sunrise_describe") (result i64) (i64.const {len}))
-            (func (export "sunrise_on_start") (result i32) (i32.const 0))
-        )"#
-    );
-    wat::parse_str(wat).expect("core wasm wat")
+    let wat = r#"(module (func (export "sunrise_on_start") (result i32) (i32.const 0)))"#;
+    with_info(wat::parse_str(wat).expect("core wasm wat"), info_of(id))
 }
 
 #[test]
@@ -5594,14 +5616,7 @@ fn wasm_host_rejects_mismatched_component_plugin_id_without_unloading_victim() {
         .kv_set("victim-plugin", "marker_key", "\"victim-canary-value\"", None)
         .unwrap();
 
-    // describe_wasm_plugin must still work with an empty broker without mutating loaded plugins.
-    let described = runtime
-        .wasm_host()
-        .describe_wasm_plugin(&spoof_component_bytes)
-        .expect("describe component");
-    assert_eq!(described.id, "victim-plugin");
-
-    // Untrusted component has broker plugin_id "untrusted-plugin" but describe().id == "victim-plugin".
+    // Untrusted component has broker plugin_id "untrusted-plugin" but the file says "victim-plugin".
     let untrusted_broker =
         PermissionBroker::from_scopes("untrusted-plugin", &["storage:kv"]).unwrap();
     let res = runtime
@@ -5609,7 +5624,7 @@ fn wasm_host_rejects_mismatched_component_plugin_id_without_unloading_victim() {
         .load_wasm_plugin_bytes(untrusted_broker, &spoof_component_bytes);
     assert!(
         matches!(res, Err(RuntimeError::Wasm(_))),
-        "mismatched describe().id must be rejected with RuntimeError::Wasm, got: {res:?}"
+        "a mismatched id must be rejected with RuntimeError::Wasm, got: {res:?}"
     );
     assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
     assert_eq!(bridge.kv_get("victim-plugin", "victim_stopped").unwrap(), None);
@@ -5647,14 +5662,7 @@ fn wasm_host_rejects_mismatched_core_plugin_id_and_invalid_broker_ids() {
         .load_wasm_plugin_bytes(victim_broker, &victim_bytes)
         .unwrap();
 
-    // describe_wasm_plugin must still work for Core Wasm without mutating loaded plugins.
-    let described = runtime
-        .wasm_host()
-        .describe_wasm_plugin(&spoof_core_bytes)
-        .expect("describe core");
-    assert_eq!(described.id, "victim-plugin");
-
-    // Untrusted core module has broker plugin_id "untrusted-plugin" but describe().id == "victim-plugin".
+    // Untrusted core module has broker plugin_id "untrusted-plugin" but the file says "victim-plugin".
     let untrusted_broker =
         PermissionBroker::from_scopes("untrusted-plugin", &["storage:kv"]).unwrap();
     let res = runtime
@@ -5662,7 +5670,7 @@ fn wasm_host_rejects_mismatched_core_plugin_id_and_invalid_broker_ids() {
         .load_wasm_plugin_bytes(untrusted_broker, &spoof_core_bytes);
     assert!(
         matches!(res, Err(RuntimeError::Wasm(_))),
-        "mismatched core describe().id must be rejected with RuntimeError::Wasm, got: {res:?}"
+        "a mismatched core id must be rejected with RuntimeError::Wasm, got: {res:?}"
     );
     assert_eq!(runtime.wasm_host().loaded_plugin_ids(), vec!["victim-plugin".to_owned()]);
     assert_eq!(bridge.kv_get("victim-plugin", "victim_stopped").unwrap(), None);

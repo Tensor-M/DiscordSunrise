@@ -10,8 +10,6 @@ use crate::error::RuntimeError;
 pub const IPC_OP_HANDSHAKE: u32 = 0;
 pub const IPC_OP_FRAME: u32 = 1;
 pub const IPC_OP_CLOSE: u32 = 2;
-pub const IPC_OP_PING: u32 = 3;
-pub const IPC_OP_PONG: u32 = 4;
 pub const MAX_IPC_FRAME_LEN: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,10 +147,6 @@ impl IpcRpcClient {
 
     pub fn is_mock(&self) -> bool {
         matches!(self.transport, RpcTransport::Mock { .. })
-    }
-
-    pub fn connected_pipe_name(&self) -> Option<String> {
-        self.pipe_name.lock().clone()
     }
 
     pub fn last_activity(&self) -> Option<ActivityPayload> {

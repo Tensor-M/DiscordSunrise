@@ -60,10 +60,6 @@ pub struct SpawnedProcess {
 }
 
 impl SpawnedProcess {
-    pub fn process_handle(&self) -> HANDLE {
-        self.process.raw()
-    }
-
     pub fn try_exit_code(&self) -> Option<u32> {
         let mut code: u32 = 0;
         let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };

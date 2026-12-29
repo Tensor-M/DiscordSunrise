@@ -4,6 +4,7 @@ use sunrise_hooks::update::get_update_source;
 use sunrise_launcher::discord::{close_discord, find_running, open_without_sunrise};
 use sunrise_launcher::error::LauncherError;
 use sunrise_launcher::links::Places;
+use sunrise_launcher::old_discord::{keep_old_discord, use_new_discord};
 use sunrise_launcher::setup::{clear_crashes, install, uninstall};
 use sunrise_launcher::updates::{find_update, install_update};
 
@@ -35,6 +36,14 @@ pub fn do_action(
         Action::TryAgain => try_again_with(
             || close_discord(&places.discord_dir),
             || clear_crashes(places),
+            || open_discord(places),
+        ),
+        Action::KeepOldDiscord => {
+            keep_old_discord(places)?;
+            if find_running(&places.discord_dir).is_empty() { open_discord(places) } else { Ok(()) }
+        }
+        Action::UseNewDiscord => restart_discord_with(
+            || use_new_discord(places).and_then(|()| close_discord(&places.discord_dir)),
             || open_discord(places),
         ),
         Action::Uninstall => uninstall_with(

@@ -366,6 +366,8 @@ fn handlers_outside(clicked: Option<&ButtonName>) -> Vec<(String, HandlerId)> {
 mod tests {
     use super::*;
 
+    static CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn button(plugin_id: &str) -> TitleBarButtonSpec {
         TitleBarButtonSpec {
             button_id: "a".to_owned(),
@@ -423,6 +425,7 @@ mod tests {
 
     #[test]
     fn discord_can_call_the_listener_it_was_given() {
+        let _guard = CLICK_TEST_LOCK.lock();
         let target = click_target("listener", "a").expect("click target");
         assert!(std::ptr::eq(
             target,
@@ -479,6 +482,7 @@ mod tests {
 
     #[test]
     fn click_targets_and_button_quotas_stay_bounded() {
+        let _guard = CLICK_TEST_LOCK.lock();
         let plugin_id = "bounded-click-targets";
         let target_count = || {
             click_targets()

@@ -151,10 +151,6 @@ impl ElementPicker {
         Ok(Some(selector))
     }
 
-    pub fn paint_overlay(&self, ctx: &Context) {
-        self.paint_overlay_scaled(ctx, 1.0);
-    }
-
     pub fn paint_overlay_scaled(&self, ctx: &Context, pixels_per_point: f32) {
         if !self.active {
             return;

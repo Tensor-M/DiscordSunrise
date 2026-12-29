@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, InstructionBlock};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::ERROR_NOT_SUPPORTED;
-use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows::Win32::System::Diagnostics::Debug::{FlushInstructionCache, RtlLookupFunctionEntry};
 use windows::Win32::System::Memory::{
     CFG_CALL_TARGET_INFO, MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE,
     MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
@@ -19,6 +19,7 @@ use crate::error::HooksError;
 
 pub const ABS_JMP_LEN: usize = 14;
 const CFG_CALL_TARGET_VALID: usize = 0x0000_0001;
+const PROBE_LEN: usize = 48;
 
 #[derive(Debug, Clone)]
 pub struct RelocatedPrologue {
@@ -233,6 +234,19 @@ impl Drop for ExecutableSlab {
     }
 }
 
+fn readable_code_len(target_va: usize) -> Result<usize, HooksError> {
+    let mut image = 0u64;
+    let entry = unsafe { RtlLookupFunctionEntry(target_va as u64, &mut image, None).as_ref() };
+    let Some(entry) = entry else { return Ok(PROBE_LEN) };
+    let start = image as usize + entry.BeginAddress as usize;
+    if start != target_va {
+        return Err(HooksError::Detour(format!(
+            "0x{target_va:x} is inside the function at 0x{start:x}"
+        )));
+    }
+    Ok(PROBE_LEN.min((entry.EndAddress - entry.BeginAddress) as usize))
+}
+
 pub struct InlineDetour {
     target_va: usize,
     detour_va: usize,
@@ -251,12 +265,13 @@ impl InlineDetour {
                 "target_va and detour_va must be non-zero".to_owned(),
             ));
         }
+        let probe_len = readable_code_len(target_va)?;
         let alloc_size = 4096usize;
         let slab_ptr = virtual_alloc_near(Some(target_va), alloc_size);
         if slab_ptr.is_null() {
             return Err(HooksError::Detour("VirtualAlloc failed".to_owned()));
         }
-        let probe_bytes = unsafe { std::slice::from_raw_parts(target_va as *const u8, 48) };
+        let probe_bytes = unsafe { std::slice::from_raw_parts(target_va as *const u8, probe_len) };
         let relocated = match relocate_prologue(
             target_va as u64,
             probe_bytes,
@@ -316,6 +331,10 @@ impl InlineDetour {
 
     pub fn target_va(&self) -> usize {
         self.target_va
+    }
+
+    pub fn detour_va(&self) -> usize {
+        self.detour_va
     }
 
     pub fn stolen_len(&self) -> usize {
@@ -455,9 +474,6 @@ impl EntryPointDetour {
         &self.original_bytes
     }
 
-    pub fn restore_now(&self) -> Result<(), HooksError> {
-        restore_entrypoint_prologue()
-    }
 }
 
 pub fn restore_entrypoint_prologue() -> Result<(), HooksError> {
@@ -495,7 +511,6 @@ const CFG_THUNK_STRIDE: usize = 16;
 
 pub struct CfgCallThunkTable {
     base: *mut u8,
-    size: usize,
     entries: BTreeMap<usize, usize>,
 }
 
@@ -510,7 +525,6 @@ impl CfgCallThunkTable {
         if unique.is_empty() {
             return Ok(Self {
                 base: std::ptr::null_mut(),
-                size: 0,
                 entries: BTreeMap::new(),
             });
         }
@@ -574,7 +588,6 @@ impl CfgCallThunkTable {
         }
         Ok(Self {
             base: ptr as *mut u8,
-            size: alloc_size,
             entries,
         })
     }
@@ -591,9 +604,6 @@ impl CfgCallThunkTable {
         self.entries.is_empty()
     }
 
-    pub fn size_bytes(&self) -> usize {
-        self.size
-    }
 }
 
 impl Drop for CfgCallThunkTable {

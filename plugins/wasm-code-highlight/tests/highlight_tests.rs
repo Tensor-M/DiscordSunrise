@@ -1,6 +1,6 @@
 use sunrise_wasm_code_highlight::{
-    build_highlight_tree, describe, extract_fenced_blocks, highlight_markdown, highlight_spans,
-    on_command, on_setting_change, on_start, on_stop, tokenize, transform_code_block, Language,
+    build_highlight_tree, extract_fenced_blocks, highlight_markdown, highlight_spans,
+    on_command, on_setting_change, on_start, on_stop, tokenize, Language,
     PaletteName, TokenType, UiOp, WidgetType,
 };
 
@@ -67,18 +67,11 @@ fn extracts_fenced_blocks_and_emits_ui_nodes() {
 }
 
 #[test]
-fn lifecycle_settings_and_json_contract() {
-    assert_eq!(describe().id, "code-highlight");
+fn lifecycle_settings_and_commands() {
     assert!(on_start().is_ok());
     assert!(on_setting_change("palette", "\"gruvbox\"").is_ok());
     assert!(on_setting_change("showLineNumbers", "false").is_ok());
     assert!(on_setting_change("palette", "\"unknown\"").is_err());
-
-    let payload = transform_code_block("ts", "const ok = true;").expect("payload");
-    assert!(payload.contains("\"ReplaceTree\""));
-    assert!(payload.contains("\"CodeBlock\""));
-    assert!(payload.contains("\"Rgba\":["));
-    assert!(payload.contains("\"tok-keyword\""));
 
     let spans = highlight_spans("rust", "fn a() {}", PaletteName::Monokai);
     assert!(!spans.is_empty());

@@ -6,17 +6,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    BootPhase, BootStage, LocatorTable, NoticeLevel, NoticeRequest, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
-    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
+    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW,
+    RVA_MANA_CHECKBOX, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
-    OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
+    OFF_INTERACTIVITY_HITBOX, PluginNotifier, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
-use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
 use sunrise_gpui::chat_edits::is_chat_edits_hook_installed;
 use sunrise_gpui::slash_commands::is_slash_commands_hook_installed;
@@ -26,9 +24,10 @@ use sunrise_gpui::splicer::{
 use sunrise_hooks::{
     EntryPointDetour, ProcessLaunchHook, SandboxShield, TelemetryChokePoints, TelemetryGuard,
     VehGuard, current_exe_module_base, is_telemetry_guard_enabled, make_cfg_call_thunk,
-    prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
+    missing_features, prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
     restore_entrypoint_prologue, should_enable_telemetry_guard_from_env, unblocked_analytics,
 };
+use sunrise_runtime::JsHostConfig;
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
@@ -55,12 +54,6 @@ pub struct LiveCoreRuntime {
     pub hooks: ActiveHooksBundle,
     pub session: Option<Arc<SunriseCoreSession>>,
     pub qa_pipe: Option<QaPipeServer>,
-}
-
-pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
-    ACTIVE_STATE
-        .get()
-        .and_then(|cell| cell.lock().as_ref().and_then(|st| st.session.clone()))
 }
 
 #[unsafe(no_mangle)]
@@ -217,7 +210,7 @@ fn run_entrypoint_bootstrap() {
         .as_ref()
         .map(|bs| bs.stage())
         .unwrap_or(BootStage::NormalBoot);
-    let quarantined = boot_state
+    let mut quarantined = boot_state
         .as_ref()
         .map(|bs| bs.quarantined_hooks())
         .unwrap_or_default();
@@ -252,7 +245,7 @@ fn run_entrypoint_bootstrap() {
     let (mut locators, telemetry_chokes, build_version) = match std::env::current_exe()
         .ok()
         .and_then(|exe| {
-            let report = resolve_binary_with_report(&exe, Some(&cache_path), None, None).ok()?;
+            let report = resolve_binary_with_report(&exe, Some(&cache_path)).ok()?;
             Some((exe, report))
         })
     {
@@ -295,7 +288,15 @@ fn run_entrypoint_bootstrap() {
         bs.set_phase(BootPhase::LocatorsLoaded);
     }
 
+    for (hook, problem) in &locators.hook_problems {
+        tracing::warn!(hook, %problem, "Discord changed what this hook needs, so it stays off");
+    }
+    quarantined.extend(locators.hook_problems.keys().cloned());
     locators.quarantined_hooks = quarantined.clone();
+    let missing = missing_features(&locators);
+    if !missing.is_empty() {
+        tracing::warn!(features = missing.join(", "), "turned off in this Discord");
+    }
     if stage == BootStage::MinimalMode {
         let tier0 = locators.caps() & SunriseCaps::tier0();
         locators.set_caps(tier0);
@@ -359,10 +360,6 @@ fn run_entrypoint_bootstrap() {
         );
     }
 
-    let enable_proxy = std::env::var("SUNRISE_ENABLE_LOOPBACK_PROXY")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-
     // For trying out plugins that are not on GitHub yet.
     let local_catalog = std::env::var_os("SUNRISE_MARKETPLACE_DIR")
         .filter(|dir| !dir.is_empty())
@@ -383,13 +380,11 @@ fn run_entrypoint_bootstrap() {
         external_fetch: None,
         web_requests: true,
         rpc: None,
-        enable_loopback_proxy: enable_proxy,
-        upstream_override: None,
         sandbox_mode: isolated,
         telemetry_blocker_enabled: telemetry_enabled,
-        live_gateway_replay: true,
         boot_stage: stage,
         build_version,
+        js: JsHostConfig::default(),
     };
 
     let Ok(session) = SunriseCoreSession::new(session_cfg) else {
@@ -446,11 +441,9 @@ fn run_entrypoint_bootstrap() {
         global_count = locators.globals.len(),
         caps = locators.resolved_caps,
         dcomp_iat = hooks.dcomp_iat.len(),
-        dwrite_iat = hooks.dwrite_iat.len(),
         peek_message_iat = hooks.peek_message_iat.len(),
-        seam1 = hooks.seam1_detours.len(),
-        seam3 = hooks.seam3_detours.len(),
-        leyline = hooks.leyline_menu_detour.is_some(),
+        theme_colors = hooks.palette_build_detour.is_some(),
+        theme_fonts = hooks.resolve_font_detour.is_some(),
         asset_load = hooks.asset_source_detour.is_some(),
         settings_sidebar_sunrise = hooks.settings_sidebar_detour.is_some(),
         native_settings = hooks.native_settings_detours.len(),
@@ -476,9 +469,7 @@ fn run_entrypoint_bootstrap() {
         gateway_fallback = hooks.gateway_fallback.is_some(),
         gateway_login = hooks.gateway_login_detours.len(),
         cached_servers = hooks.cached_server_detours.len(),
-        http_polls = hooks.http_polls.is_some(),
         http_typing_poll = hooks.http_typing_poll.is_some(),
-        action_registrar = hooks.action_registrar.is_some(),
         telemetry_hooks = hooks
             .telemetry_guard
             .as_ref()
@@ -539,6 +530,12 @@ fn boot_plugins_and_themes_background(
     data_dir: &Path,
     boot_state: Option<&Arc<BootStateHandle>>,
 ) {
+    let themes_loaded = if session.keeps_plugins_off() {
+        tracing::warn!("plugins and themes stay off after a crash that no hook caused");
+        0
+    } else {
+        session.use_themes()
+    };
     let mut js_loaded = 0usize;
     if let Some(dist_dir) = discover_plugins_dist_dir(data_dir) {
         match session.load_plugins_from_dist(&dist_dir) {
@@ -583,38 +580,7 @@ fn boot_plugins_and_themes_background(
         }
     }
 
-    let mut themes_loaded = 0usize;
-    let mut watcher_active = false;
-    if let Some(themes_dir) = discover_themes_dir(data_dir) {
-        match session.load_themes_from_dir(&themes_dir, false) {
-            Ok(themes) => {
-                themes_loaded = themes.len();
-                tracing::info!(count = themes_loaded, dir = %themes_dir.display(), "loaded themes");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, dir = %themes_dir.display(), "failed to load themes");
-            }
-        }
-        let mut watch_sources = Vec::new();
-        let quick_css_path = data_dir.join("quick.sunrise.css");
-        if quick_css_path.is_file() {
-            watch_sources.push(WatchSource {
-                id: "quick-css.file".to_owned(),
-                path: quick_css_path,
-                layer: LayerOrder::User,
-                is_legacy_theme: false,
-                alias_map: None,
-            });
-        }
-        if !watch_sources.is_empty() {
-            watcher_active = session
-                .start_stylesheet_watcher(watch_sources, Duration::from_millis(25))
-                .is_ok();
-        }
-    } else {
-        tracing::warn!(data_dir = %data_dir.display(), "themes dir not found");
-    }
-
+    let watcher_active = session.use_quick_css();
     session.sync_native_settings_snapshot();
     let marketplace_entries = session
         .marketplace()
@@ -631,7 +597,6 @@ fn boot_plugins_and_themes_background(
         gui_mutation_rules = session.bridge().gpui().mutations.rule_count(),
         chatbar_buttons = session.bridge().gpui().chatbar.len(),
         endpoint_rules = sunrise_hooks::list_endpoint_rules().len(),
-        seam3_active = sunrise_gpui::scope_tree::is_seam3_active(),
         telemetry_blocker = session.bridge().telemetry_blocker().is_enabled(),
         telemetry_guard = is_telemetry_guard_enabled(),
         "sunrise runtime background boot complete"
@@ -639,6 +604,20 @@ fn boot_plugins_and_themes_background(
 
     if let Some(bs) = boot_state {
         bs.heartbeat();
+    }
+    let is_old = std::env::var("SUNRISE_OLD_DISCORD").is_ok_and(|value| value == "1");
+    let notice = if session.keeps_plugins_off() {
+        Some("Discord crashed, so plugins and themes are off until a restart.")
+    } else {
+        is_old.then_some("This is an old Discord. Open Sunrise to use the new one.")
+    };
+    if let Some(message) = notice {
+        session.bridge().show_notice(NoticeRequest {
+            plugin_id: "sunrise".to_owned(),
+            level: NoticeLevel::Info,
+            message: message.to_owned(),
+            duration_ms: 0,
+        });
     }
     // Last, because GitHub can take a while to answer.
     session.refresh_old_marketplace();
@@ -713,7 +692,7 @@ pub fn resolve_sunrise_data_dir() -> PathBuf {
     std::env::temp_dir().join("DiscordSunrise")
 }
 
-fn resolve_launcher_exe() -> Option<PathBuf> {
+pub(crate) fn resolve_launcher_exe() -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os("SUNRISE_LAUNCHER_EXE").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(env_path);
         if p.is_file() {
@@ -767,26 +746,6 @@ fn discover_marketplace_dir(data_dir: &Path) -> Option<PathBuf> {
         for ancestor in dll_dir.ancestors().take(4) {
             let candidate = ancestor.join("marketplace");
             if candidate.join("index.json").is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn discover_themes_dir(data_dir: &Path) -> Option<PathBuf> {
-    let in_data = data_dir.join("themes");
-    if in_data.is_dir() {
-        return Some(in_data);
-    }
-    if let Some(dll_dir) = current_dll_directory() {
-        let sibling = dll_dir.join("themes");
-        if sibling.is_dir() {
-            return Some(sibling);
-        }
-        for ancestor in dll_dir.ancestors().take(4) {
-            let candidate = ancestor.join("plugins").join("themes");
-            if candidate.is_dir() {
                 return Some(candidate);
             }
         }
@@ -875,14 +834,6 @@ fn resolve_tier_a_component_fns(
         switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
         checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
         radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
-        progress_bar_present: component_caps.contains(SunriseCaps::LEY_PROGRESS_BAR)
-            && locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
-        spinner_present: component_caps.contains(SunriseCaps::LEY_SPINNER)
-            && locators.rva(RVA_LEY_SPINNER).is_some(),
-        tooltip_present: component_caps.contains(SunriseCaps::LEY_TOOLTIP)
-            && locators.rva(RVA_LEY_TOOLTIP).is_some(),
-        mana_icon_present: component_caps.contains(SunriseCaps::MANA_ICON)
-            && locators.rva(RVA_MANA_ICON).is_some(),
     }
 }
 

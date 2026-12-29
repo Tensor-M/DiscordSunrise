@@ -22,49 +22,9 @@ use crate::splicer::{
 };
 use crate::wndproc::subclassed_hwnd;
 
-pub const PHOENIX_US_SIDEBAR_ROW_WRAP_RVA: u32 = 0x0004_6536;
-pub const PHOENIX_US_NAV_ITEM_ON_CLICK_RVA: u32 = 0x0024_2E50;
-pub const PHOENIX_GPUI_APP_REFRESH_WINDOWS_RVA: u32 = 0x0B92_68B0;
-pub const PHOENIX_US_RENDER_NAV_ITEM_RVA: u32 = 0x0009_906B;
-pub const PHOENIX_US_ITEM_CLICK_RVA: u32 = 0x0009_5E87;
-pub const PHOENIX_US_PANE_DISPATCH_RVA: u32 = 0x0009_CFDB;
-pub const PHOENIX_US_CONTENT_RVA: u32 = 0x0009_7D0D;
-pub const PHOENIX_US_CONTENT_HDR_RVA: u32 = 0x0009_718D;
-pub const PHOENIX_US_FRAME_RVA: u32 = 0x0009_BB4D;
-
-pub const PHOENIX_US_SIDEBAR_ROW_WRAP_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x98,
-];
-pub const PHOENIX_US_NAV_ITEM_ON_CLICK_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x08,
-];
-pub const PHOENIX_GPUI_APP_REFRESH_WINDOWS_PROLOGUE: [u8; 16] = [
-    0x55, 0x56, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0x6C, 0x24, 0x60, 0x48, 0xC7, 0x45, 0x00, 0xFE,
-];
-
-pub const PHOENIX_SETTINGS_PAGE_TITLE_RVA: u32 = 0x0779_7350;
-pub const PHOENIX_SETTINGS_PAGE_DESC_RVA: u32 = 0x0779_72AF;
-pub const PHOENIX_SETTINGS_ROW_BUILD_RVA: u32 = 0x0778_5728;
-pub const PHOENIX_SETTINGS_ROW_WRAP_RVA: u32 = 0x0778_F59D;
-pub const PHOENIX_SETTINGS_PAGE_SECTION_RVA: u32 = 0x0779_717A;
-pub const PHOENIX_SETTINGS_SECTION_APPEND_RVA: u32 = 0x0772_6AE9;
-pub const PHOENIX_NATIVE_BADGE_A_RVA: u32 = 0x0A45_A390;
-pub const PHOENIX_NATIVE_BADGE_B_RVA: u32 = 0x0755_4D0E;
-pub const PHOENIX_SETTINGS_SECONDARY_BTN_A_RVA: u32 = 0x077A_A582;
-pub const PHOENIX_SETTINGS_SECONDARY_BTN_B_RVA: u32 = 0x0772_6C5F;
-
-pub const PHOENIX_NODE_V_FLEX_RVA: u32 = 0x0AF9_7D60;
-pub const PHOENIX_NODE_H_FLEX_RVA: u32 = 0x0AF9_5D60;
-pub const PHOENIX_NODE_SET_ID_RVA: u32 = 0x0AB5_5530;
-pub const PHOENIX_NODE_PUSH_ANY_RVA: u32 = 0x0AB5_5750;
-
 pub const DEFAULT_SETTINGS_FRAME_MAX_WIDTH: f32 = 740.0;
 pub const DEFAULT_SETTINGS_FRAME_PADDING: f32 = 80.0;
 pub const SUNRISE_NATIVE_PAGE_HOST_ID: &str = "sunrise-native-page-host";
-pub const BADGE_DESC_SIZE: usize = 0x50;
-pub const BADGE_DESC_ICON_OFFSET: usize = 0x48;
-pub const BADGE_ICON_NONE: u16 = 0xFFFF;
-pub const SECONDARY_BTN_DESC_SIZE: usize = 0x168;
 pub const NAV_ENTRY_ELEMENT_ID_OFFSET: usize = 0x40;
 pub const US_CONTENT_HDR_COPY_SIZE: usize = 0x68;
 pub const US_CONTENT_HDR_TITLE_OFFSET: usize = 0x40;
@@ -76,74 +36,14 @@ pub const WRAP_CTX_THEME_OFFSET: usize = 0x20;
 pub const NAV_SECTION_ID_CUSTOM_TAG: u8 = 2;
 
 const MIN_VALID_USER_PTR: usize = crate::ffi_guard::MIN_VALID_USER_PTR;
-const MAX_PINNED_ACTION_SLOTS: usize = 128;
-const PINNED_REFCOUNT_SENTINEL: usize = 0x4000_0000;
 const MAX_INTERNED_STRINGS: usize = 16_384;
 const MAX_INTERNED_BYTES: usize = 1_048_576;
-
-#[repr(C, align(8))]
-pub struct PinnedActionSlot {
-    pub strong: AtomicUsize,
-    pub weak: AtomicUsize,
-    pub slot_index: usize,
-}
-
-const _: () = assert!(std::mem::size_of::<PinnedActionSlot>() == 24);
-
-static PINNED_ACTION_SLOTS: [PinnedActionSlot; MAX_PINNED_ACTION_SLOTS] = {
-    const fn make_slot(i: usize) -> PinnedActionSlot {
-        PinnedActionSlot {
-            strong: AtomicUsize::new(PINNED_REFCOUNT_SENTINEL),
-            weak: AtomicUsize::new(PINNED_REFCOUNT_SENTINEL),
-            slot_index: i,
-        }
-    }
-    let mut arr = [const { make_slot(0) }; MAX_PINNED_ACTION_SLOTS];
-    let mut i = 0;
-    while i < MAX_PINNED_ACTION_SLOTS {
-        arr[i] = make_slot(i);
-        i += 1;
-    }
-    arr
-};
-
-pub fn pinned_action_slot_ptr(idx: usize) -> Option<u64> {
-    if idx >= MAX_PINNED_ACTION_SLOTS {
-        return None;
-    }
-    Some(&PINNED_ACTION_SLOTS[idx] as *const PinnedActionSlot as u64)
-}
-
-pub fn resolve_pinned_action_slot_index(data: *mut c_void) -> Option<usize> {
-    let addr = data as usize;
-    let base = PINNED_ACTION_SLOTS.as_ptr() as usize;
-    let total_bytes = std::mem::size_of_val(&PINNED_ACTION_SLOTS);
-    if addr < base || addr >= base + total_bytes {
-        return None;
-    }
-    let idx = (addr - base) / std::mem::size_of::<PinnedActionSlot>();
-    if idx < MAX_PINNED_ACTION_SLOTS {
-        Some(idx)
-    } else {
-        None
-    }
-}
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
 pub struct PhoenixSharedString24(pub [u8; 24]);
 
 const _: () = assert!(std::mem::size_of::<PhoenixSharedString24>() == 24);
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct RawVecRcNode {
-    pub cap: usize,
-    pub ptr: *mut *mut c_void,
-    pub len: usize,
-}
-
-const _: () = assert!(std::mem::size_of::<RawVecRcNode>() == 24);
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
@@ -179,81 +79,8 @@ pub type FnUsContent = unsafe extern "C" fn(*const u8, usize, *mut c_void, u8) -
 pub type FnUsContentHdr =
     unsafe extern "C" fn(*const u8, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 pub type FnUsFrame = unsafe extern "C" fn(*mut c_void, f32, f32, u8) -> *mut c_void;
-pub type FnSettingsPageText =
-    unsafe extern "C" fn(*const PhoenixSharedString24, *const c_void) -> *mut c_void;
-pub type FnSettingsRowBuild = unsafe extern "C" fn(
-    *const PhoenixSharedString24,
-    *const PhoenixSharedString24,
-    *mut c_void,
-    *const c_void,
-) -> *mut c_void;
 pub type FnSettingsRowWrap = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> *mut c_void;
-pub type FnSettingsPageSection = unsafe extern "C" fn(*const RawVecRcNode) -> *mut c_void;
-pub type FnSettingsSectionAppend = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-pub type FnNativeBadgeA = unsafe extern "C" fn(
-    *mut [u8; BADGE_DESC_SIZE],
-    *const u8,
-    usize,
-    *const PhoenixSharedString24,
-) -> *mut [u8; BADGE_DESC_SIZE];
-pub type FnNativeBadgeB =
-    unsafe extern "C" fn(*const [u8; BADGE_DESC_SIZE], *const c_void) -> *mut c_void;
-pub type FnSettingsSecondaryBtnA = unsafe extern "C" fn(
-    *mut [u8; SECONDARY_BTN_DESC_SIZE],
-    *const u8,
-    usize,
-    u64,
-    u64,
-    *mut c_void,
-) -> *mut [u8; SECONDARY_BTN_DESC_SIZE];
-pub type FnSettingsSecondaryBtnB =
-    unsafe extern "C" fn(*mut c_void, *const [u8; SECONDARY_BTN_DESC_SIZE]) -> *mut c_void;
 pub type FnNodeFlex = unsafe extern "C" fn() -> *mut c_void;
-pub type FnNodeSetId = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> *mut c_void;
-pub type FnNodePushAny = unsafe extern "C" fn(*mut c_void, *const [u8; 32]) -> *mut c_void;
-
-pub type FnNativeActionClick =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void);
-
-#[repr(C, align(8))]
-pub struct NativeActionClickVtable {
-    pub drop_in_place: unsafe extern "C" fn(*mut c_void),
-    pub size: usize,
-    pub align: usize,
-    pub call_once: FnNativeActionClick,
-    pub call_mut: FnNativeActionClick,
-    pub call: FnNativeActionClick,
-}
-
-const _: () = assert!(std::mem::size_of::<NativeActionClickVtable>() == 48);
-
-unsafe extern "C" fn native_action_noop_drop(_data: *mut c_void) {
-    sunrise_abi::ffi_guard!("native_action_noop_drop", {}, fallback => ())
-}
-
-pub unsafe extern "C" fn sunrise_native_settings_action_click(
-    data: *mut c_void,
-    _arg1: *mut c_void,
-    _arg2: *mut c_void,
-    _arg3: *mut c_void,
-) {
-    sunrise_abi::ffi_guard!(
-        "sunrise_native_settings_action_click",
-        {
-        let _ = resolve_pinned_action_slot_index(data);
-    },
-        fallback => (),
-    )
-}
-
-pub static SUNRISE_NATIVE_ACTION_VTABLE: NativeActionClickVtable = NativeActionClickVtable {
-    drop_in_place: native_action_noop_drop,
-    size: 0,
-    align: 8,
-    call_once: sunrise_native_settings_action_click,
-    call_mut: sunrise_native_settings_action_click,
-    call: sunrise_native_settings_action_click,
-};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeSettingsBindings {
@@ -597,10 +424,6 @@ pub unsafe fn record_wrapped_cx_theme(ret: *const u8) {
     }
 }
 
-pub fn latest_phoenix_theme_ptr() -> *const c_void {
-    LATEST_THEME_PTR.load(Ordering::Acquire) as *const c_void
-}
-
 pub fn us_render_nav_item_hook_target() -> *const c_void {
     sunrise_us_render_nav_item_detour as *const c_void
 }
@@ -660,16 +483,8 @@ pub fn clear_phoenix_resync_posted() {
     PHOENIX_RESYNC_POSTED.store(false, Ordering::Release);
 }
 
-pub fn is_phoenix_resync_posted() -> bool {
-    PHOENIX_RESYNC_POSTED.load(Ordering::Acquire)
-}
-
 pub fn native_settings_page_renders() -> u64 {
     NATIVE_PAGE_RENDERS.load(Ordering::Relaxed)
-}
-
-pub fn increment_native_page_renders() -> u64 {
-    NATIVE_PAGE_RENDERS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Re-renders every Phoenix view. While Phoenix is in the middle of an update its windows cannot

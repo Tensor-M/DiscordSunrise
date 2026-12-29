@@ -26,3 +26,21 @@ bun scripts/release.ts --key <key file> --draft
 ```
 
 This uploads `sunrise.exe` and `update.json` as a draft release. Once you publish it, Sunrise finds it within five minutes and shows the update button after the download.
+
+## New versions of Discord
+
+GitHub Actions downloads the newest Discord every day and runs:
+
+```powershell
+bun scripts/check-discord.ts
+```
+
+It fails if Sunrise cannot find something in it, or if a function that Sunrise hooks has changed, and lists what. For a version you already have:
+
+```powershell
+cargo run --release -p sunrise-launcher -- verify-binary <path to Discord.exe>
+```
+
+The exit code is 2 if something is missing and 1 if the check itself failed.
+
+Each hook has a row in `crates/sunrise-hooks/src/hook_list.rs` with the number of arguments that Discord's function takes. A hook without a row stays off.

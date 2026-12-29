@@ -318,7 +318,7 @@ function open(ctx: SunriseClient, expression: ClickedExpression): void {
 export default definePlugin({
   id: "emoji-cloner",
   name: "EmojiCloner",
-  version: "1.0.0",
+  version: "1.0.1",
   description: "Right-click an emoji or sticker to add it to one of your servers.",
   authors: ["Sunrise"],
   permissions: ["ADD_EXPRESSIONS", "UI_SLOTS"],

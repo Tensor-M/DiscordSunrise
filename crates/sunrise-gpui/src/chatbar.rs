@@ -31,18 +31,9 @@ pub const ICON_EYE_SLASH: u16 = 290;
 pub const ICON_SHIELD_LOCK: u16 = 562;
 pub const ICON_CHAT_SHIELD: u16 = 103;
 
-pub const PHOENIX_COMPOSER_GIFT_RVA: u32 = 0x0188_9820;
-pub const PHOENIX_COMPOSER_GIFT_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8,
-];
-pub const PHOENIX_COMPOSER_APPS_RVA: u32 = 0x05D3_DEA0;
-pub const PHOENIX_COMPOSER_STICKER_RVA: u32 = 0x02F9_5750;
-pub const COMPOSER_APPS_ICON_BUTTON_RC_OFFSET: usize = 0x6C0;
 pub const COMPOSER_BUTTON_SIZE_PX: f32 = 32.0;
 pub const COMPOSER_BUTTON_RADIUS_PX: f32 = 8.0;
 pub const COMPOSER_ICON_SIZE_PX: f32 = 20.0;
-pub const COMPOSER_HOVER_ICON_SCALE: f32 = 1.0;
-pub const COMPOSER_HOVER_LIFT_PX: f32 = 0.0;
 pub const COMPOSER_ICON_RESTING_RGB: [u8; 3] = [0x96, 0x97, 0x9E];
 pub const COMPOSER_ICON_HOVER_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
 pub const COMPOSER_HOVER_PILL_RGB: [u8; 3] = [0x97, 0x97, 0x9F];
@@ -77,7 +68,6 @@ pub type FnComposerGiftRender = unsafe extern "C" fn(
 
 static ORIG_COMPOSER_GIFT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_COMPOSER_APPS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_COMPOSER_STICKER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CHATBAR_SPLICE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_SPLICED_ICON_ID: AtomicU16 = AtomicU16::new(0);
 static LAST_SPLICED_ICON_SIZE_BITS: AtomicU32 = AtomicU32::new(COMPOSER_ICON_SIZE_PX.to_bits());
@@ -767,16 +757,6 @@ pub fn install_composer_apps_orig_ptr(orig: *mut c_void) {
     }
 }
 
-pub fn composer_sticker_hook_target() -> *const c_void {
-    sunrise_composer_sticker_detour as *const c_void
-}
-
-pub fn install_composer_sticker_orig_ptr(orig: *mut c_void) {
-    if !orig.is_null() {
-        ORIG_COMPOSER_STICKER.store(orig, Ordering::Release);
-    }
-}
-
 pub fn chatbar_splice_count() -> u64 {
     CHATBAR_SPLICE_COUNT.load(Ordering::Relaxed)
 }
@@ -1175,41 +1155,6 @@ pub unsafe extern "C" fn sunrise_composer_apps_detour(
             unsafe {
                 splice_chatbar_buttons_around_any(ret, false, filter, window as *mut c_void, app_ptr)
             };
-            ret
-        },
-        fallback => out
-    )
-}
-
-pub unsafe extern "C" fn sunrise_composer_sticker_detour(
-    out: *mut PhoenixAnyElement,
-    composer: *const c_void,
-    flags: *const u8,
-    window: *const c_void,
-    cx: *mut c_void,
-) -> *mut PhoenixAnyElement {
-    sunrise_abi::ffi_guard!(
-        "sunrise_composer_sticker_detour",
-        {
-            let orig_raw = ORIG_COMPOSER_STICKER.load(Ordering::Acquire);
-            let ret = if !orig_raw.is_null() {
-                let orig: FnComposerButton = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(out, composer, flags, window, cx) }
-            } else {
-                out
-            };
-            if !is_composer_gift_hook_installed() {
-                let app_ptr = unsafe { resolve_app_ptr_from_cx(cx) };
-                unsafe {
-                    splice_chatbar_buttons_around_any(
-                        ret,
-                        false,
-                        None,
-                        window as *mut c_void,
-                        app_ptr,
-                    )
-                };
-            }
             ret
         },
         fallback => out

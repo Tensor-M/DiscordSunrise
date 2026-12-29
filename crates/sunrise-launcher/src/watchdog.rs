@@ -64,6 +64,21 @@ pub fn build_key(exe: &Path, dll: Option<&Path>) -> String {
     format!("{}/{}", stamp(exe), dll.map(stamp).unwrap_or_default())
 }
 
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), LauncherError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let payload = serde_json::to_vec_pretty(value)?;
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl QuarantineStore {
     pub fn load(path: &Path) -> Self {
         let Ok(mut file) = File::open(path) else {
@@ -77,18 +92,7 @@ impl QuarantineStore {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), LauncherError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let payload = serde_json::to_vec_pretty(self)?;
-        {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        save_json(path, self)
     }
 
     pub fn record_quarantine(&mut self, hook_name: &str) {
@@ -209,7 +213,12 @@ pub fn evaluate_boot_outcome(
     }
 
     let failures = prior_failures.saturating_add(1);
-    let next_stage = current_stage.next_on_failure(failures);
+    let was_on = |hook: &str| state.is_some_and(|state| !state.is_hook_quarantined(hook));
+    let next_stage = if failures < FAILURE_THRESHOLD_VANILLA && fault_hook.as_deref().is_some_and(was_on) {
+        current_stage
+    } else {
+        current_stage.next_on_failure(failures)
+    };
     let reason = match (phase, exit_code) {
         (BootPhase::Crashed, Some(c)) => format!("fault recorded in boot-state (exit {c})"),
         (BootPhase::Crashed, None) => "fault recorded in boot-state".to_owned(),

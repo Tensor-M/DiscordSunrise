@@ -80,41 +80,37 @@ pub fn resolve_phoenix_in_dir(base_dir: &Path) -> Result<PhoenixInstall, Launche
         }
     }
 
-    let mut best: Option<(VersionKey, String, PathBuf)> = None;
-    if let Ok(entries) = std::fs::read_dir(base_dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let Some(version) = name.strip_prefix("phoenix-") else {
-                continue;
-            };
-            let Some(key) = parse_version_key(version) else {
-                continue;
-            };
-            let exe = entry.path().join("Discord.exe");
-            if !exe.is_file() {
-                continue;
-            }
-            if best.as_ref().map(|(k, _, _)| key > *k).unwrap_or(true) {
-                best = Some((key, version.to_owned(), exe));
-            }
-        }
-    }
+    let newest = list_phoenix_versions(base_dir).into_iter().max_by_key(|(key, _)| *key);
+    newest.map(|(_, install)| install).ok_or_else(|| {
+        LauncherError::PhoenixNotFound(base_dir.to_string_lossy().into_owned())
+    })
+}
 
-    if let Some((_, version, exe_path)) = best {
-        return Ok(PhoenixInstall {
-            base_dir: base_dir.to_path_buf(),
-            version,
-            exe_path,
-            source: "semver-scan".to_owned(),
-        });
-    }
+fn list_phoenix_versions(base_dir: &Path) -> Vec<(VersionKey, PhoenixInstall)> {
+    let entries = std::fs::read_dir(base_dir).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| {
+            let version = entry.file_name().to_str()?.strip_prefix("phoenix-")?.to_owned();
+            let key = parse_version_key(&version)?;
+            Some((key, find_phoenix_version(base_dir, &version)?))
+        })
+        .collect()
+}
 
-    Err(LauncherError::PhoenixNotFound(
-        base_dir.to_string_lossy().into_owned(),
-    ))
+pub fn find_phoenix_version(base_dir: &Path, version: &str) -> Option<PhoenixInstall> {
+    let exe_path = base_dir.join(format!("phoenix-{version}")).join("Discord.exe");
+    exe_path.is_file().then(|| PhoenixInstall {
+        base_dir: base_dir.to_path_buf(),
+        version: version.to_owned(),
+        exe_path,
+        source: "semver-scan".to_owned(),
+    })
+}
+
+pub fn list_older_phoenix(base_dir: &Path, newest: &str) -> Vec<PhoenixInstall> {
+    let newest = parse_version_key(newest);
+    let versions = list_phoenix_versions(base_dir).into_iter();
+    versions.filter(|(key, _)| Some(*key) < newest).map(|(_, install)| install).collect()
 }
 
 pub fn default_discord_base_dir() -> Option<PathBuf> {

@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
 use parking_lot::RwLock;
 use regex::Regex;
@@ -26,17 +24,6 @@ pub fn is_scrubbed_header(name: &str) -> bool {
 
 pub fn scrub_btree_headers(headers: &mut BTreeMap<String, String>) {
     headers.retain(|name, _| !is_scrubbed_header(name));
-}
-
-pub fn scrub_header_map(headers: &mut HeaderMap) {
-    let to_remove: Vec<http::HeaderName> = headers
-        .keys()
-        .filter(|name| is_scrubbed_header(name.as_str()))
-        .cloned()
-        .collect();
-    for name in to_remove {
-        headers.remove(name);
-    }
 }
 
 pub fn scrub_request_for_plugin(request: &RestRequest) -> RestRequest {
@@ -271,16 +258,6 @@ impl RateLimitTracker {
         wait
     }
 
-    pub fn bucket_state(&self, route_key: &str) -> Option<BucketState> {
-        let guard = self.inner.read();
-        let bucket_key = guard
-            .route_to_bucket
-            .get(route_key)
-            .map(String::as_str)
-            .unwrap_or(route_key);
-        guard.buckets.get(bucket_key).cloned()
-    }
-
     pub fn update_from_response(
         &self,
         route_key: &str,
@@ -382,26 +359,22 @@ pub enum RestResponseHookOutcome {
     MutateResponse(RestResponse),
 }
 
-pub type RestHookId = u64;
 
 type RequestHookFn = Arc<dyn Fn(&str, &RestRequest) -> RestHookOutcome + Send + Sync>;
 type ResponseHookFn =
     Arc<dyn Fn(&str, &RestRequest, &RestResponse) -> RestResponseHookOutcome + Send + Sync>;
 
 struct RequestHookEntry {
-    id: RestHookId,
     plugin_id: String,
     handler: RequestHookFn,
 }
 
 struct ResponseHookEntry {
-    id: RestHookId,
     plugin_id: String,
     handler: ResponseHookFn,
 }
 
 pub struct RestPipeline {
-    next_id: AtomicU64,
     telemetry_blocker: Arc<TelemetryBlocker>,
     request_hooks: RwLock<Vec<RequestHookEntry>>,
     response_hooks: RwLock<Vec<ResponseHookEntry>>,
@@ -420,7 +393,6 @@ impl RestPipeline {
 
     pub fn with_telemetry_blocker(telemetry_blocker: Arc<TelemetryBlocker>) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
             telemetry_blocker,
             request_hooks: RwLock::new(Vec::new()),
             response_hooks: RwLock::new(Vec::new()),
@@ -431,44 +403,24 @@ impl RestPipeline {
         &self.telemetry_blocker
     }
 
-    pub fn register_request_hook<F>(&self, plugin_id: impl Into<String>, handler: F) -> RestHookId
+    pub fn register_request_hook<F>(&self, plugin_id: impl Into<String>, handler: F)
     where
         F: Fn(&str, &RestRequest) -> RestHookOutcome + Send + Sync + 'static,
     {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.request_hooks.write().push(RequestHookEntry {
-            id,
             plugin_id: plugin_id.into(),
             handler: Arc::new(handler),
         });
-        id
     }
 
-    pub fn register_response_hook<F>(&self, plugin_id: impl Into<String>, handler: F) -> RestHookId
+    pub fn register_response_hook<F>(&self, plugin_id: impl Into<String>, handler: F)
     where
         F: Fn(&str, &RestRequest, &RestResponse) -> RestResponseHookOutcome + Send + Sync + 'static,
     {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.response_hooks.write().push(ResponseHookEntry {
-            id,
             plugin_id: plugin_id.into(),
             handler: Arc::new(handler),
         });
-        id
-    }
-
-    pub fn unregister_request_hook(&self, id: RestHookId) -> bool {
-        let mut guard = self.request_hooks.write();
-        let before = guard.len();
-        guard.retain(|entry| entry.id != id);
-        guard.len() != before
-    }
-
-    pub fn unregister_response_hook(&self, id: RestHookId) -> bool {
-        let mut guard = self.response_hooks.write();
-        let before = guard.len();
-        guard.retain(|entry| entry.id != id);
-        guard.len() != before
     }
 
     pub fn unregister_plugin(&self, plugin_id: &str) {
@@ -478,10 +430,6 @@ impl RestPipeline {
         self.response_hooks
             .write()
             .retain(|entry| entry.plugin_id != plugin_id);
-    }
-
-    pub fn run_request_hooks(&self, caller: &str, raw_request: &RestRequest) -> RestHookOutcome {
-        self.run_request_hooks_for_host(caller, None, raw_request)
     }
 
     pub fn run_request_hooks_for_host(
@@ -628,10 +576,6 @@ impl TokenBlindRestClient {
         self.host_credentials
             .write()
             .insert(name.into(), value.into());
-    }
-
-    pub fn clear_host_secret_headers(&self) {
-        self.host_credentials.write().clear();
     }
 
     pub fn rate_limits(&self) -> &RateLimitTracker {
@@ -842,7 +786,7 @@ impl HttpRestTransport {
         let body_bytes = request.body.map(Bytes::from).unwrap_or_default();
         builder
             .body(Full::new(body_bytes))
-            .map_err(|err| DataError::Proxy(err.to_string()))
+            .map_err(|err| DataError::Network(err.to_string()))
     }
 
     async fn send_async(
@@ -857,8 +801,8 @@ impl HttpRestTransport {
         let authority = format_authority(&host, port, true);
         *req.uri_mut() = format!("https://{authority}{}", req.uri())
             .parse()
-            .map_err(|err: http::uri::InvalidUri| DataError::Proxy(err.to_string()))?;
-        let resp = send_request(&client, req, |err| DataError::Proxy(err.to_string())).await?;
+            .map_err(|err: http::uri::InvalidUri| DataError::Network(err.to_string()))?;
+        let resp = send_request(&client, req, |err| DataError::Network(err.to_string())).await?;
         let status = resp.status().as_u16();
         let mut headers = BTreeMap::new();
         for (name, value) in resp.headers() {
@@ -870,7 +814,7 @@ impl HttpRestTransport {
             .into_body()
             .collect()
             .await
-            .map_err(|err| DataError::Proxy(err.to_string()))?
+            .map_err(|err| DataError::Network(err.to_string()))?
             .to_bytes();
         Ok(RestResponse {
             status,
@@ -899,7 +843,7 @@ impl RestTransport for HttpRestTransport {
             let _ = tx.send(fut.await);
         });
         rx.recv()
-            .map_err(|_| DataError::Proxy("HTTP runtime shut down before response".to_owned()))?
+            .map_err(|_| DataError::Network("HTTP runtime shut down before response".to_owned()))?
     }
 
     fn send_async(
@@ -925,7 +869,7 @@ impl RestTransport for HttpRestTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hyper::body::Incoming;
     use hyper::server::conn::http1;
@@ -1303,9 +1247,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let proxy_rt = tokio::runtime::Builder::new_multi_thread()
+        let worker_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("test-proxy")
+            .thread_name("test-worker")
             .enable_all()
             .build()
             .unwrap();
@@ -1322,10 +1266,9 @@ mod tests {
             DEFAULT_POOL_MAX_IDLE_PER_HOST,
         ));
 
-        // Simulate a LoopbackProxy Tokio worker thread invoking both send() and send_async().
         let t_sync = Arc::clone(&transport);
-        let sync_resp = proxy_rt
-            .block_on(proxy_rt.spawn(async move {
+        let sync_resp = worker_rt
+            .block_on(worker_rt.spawn(async move {
                 t_sync.send(
                     &RestRequest {
                         method: HttpMethod::Get,
@@ -1336,13 +1279,13 @@ mod tests {
                     &BTreeMap::new(),
                 )
             }))
-            .expect("sync send inside proxy tokio thread must not panic")
+            .expect("sync send on a worker thread must not panic")
             .expect("sync send ok");
         assert_eq!(sync_resp.status, 200);
 
         let t_async = Arc::clone(&transport);
-        let async_resp = proxy_rt
-            .block_on(proxy_rt.spawn(async move {
+        let async_resp = worker_rt
+            .block_on(worker_rt.spawn(async move {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 t_async.send_async(
                     RestRequest {
@@ -1358,7 +1301,7 @@ mod tests {
                 );
                 rx.await.expect("oneshot")
             }))
-            .expect("async send inside proxy tokio thread must not panic")
+            .expect("async send on a worker thread must not panic")
             .expect("async send ok");
         assert_eq!(async_resp.status, 200);
 

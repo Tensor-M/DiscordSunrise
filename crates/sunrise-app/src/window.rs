@@ -6,7 +6,7 @@ use gpui::{
 use std::time::Duration;
 use sunrise_launcher::error::LauncherError;
 use sunrise_launcher::links::{Places, point_to_sunrise};
-use sunrise_launcher::setup::{Status, count_missing_features, get_status, is_installed};
+use sunrise_launcher::setup::{Status, find_missing_features, get_status, is_installed};
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
@@ -17,7 +17,7 @@ use crate::components::{
     ButtonLook, avatar, button, checkbox, detail_row, error_notice, title_bar,
 };
 use crate::payload::core_hash;
-use crate::summary::{APP_VERSION, Action, Dot, Summary, new_version, summarize};
+use crate::summary::{APP_VERSION, Action, Dot, Summary, list_features, new_version, summarize};
 use crate::theme;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
@@ -29,7 +29,7 @@ pub struct SunriseWindow {
     places: Places,
     core_hash: Option<String>,
     status: Option<Status>,
-    missing_features: Option<usize>,
+    missing_features: Option<Vec<&'static str>>,
     busy: Option<Action>,
     error: Option<SharedString>,
     asks_uninstall: bool,
@@ -152,7 +152,7 @@ impl SunriseWindow {
         let places = self.places.clone();
         cx.spawn(async move |this, cx| {
             let missing = cx
-                .background_spawn(async move { count_missing_features(&places) })
+                .background_spawn(async move { find_missing_features(&places) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.missing_features = missing;
@@ -246,24 +246,28 @@ impl SunriseWindow {
             return APP_VERSION.to_owned();
         };
         match new_version(status, self.core_hash.as_deref()) {
-            Some(new) if new != installed.version => format!("{} → {new}", installed.version),
+            Some(new) if new != installed.version => format!("{} to {new}", installed.version),
             _ => installed.version.clone(),
         }
     }
 
     fn details(&self, status: &Status) -> Div {
         let mut rows = Vec::new();
-        if let Some(version) = &status.discord_version {
+        if let Some(offer) = &status.offer {
+            rows.push(detail_row("Discord version", format!("{} to {}", offer.old, offer.new)));
+        } else if let Some(version) = &status.discord_version {
             rows.push(detail_row("Discord version", version.clone()));
         }
-        rows.push(detail_row("Sunrise version", self.sunrise_version(status)));
+        if status.offer.is_none() {
+            rows.push(detail_row("Sunrise version", self.sunrise_version(status)));
+        }
         if status.discord_version.is_some() {
-            let features: SharedString = match self.missing_features {
-                None => "Checking".into(),
-                Some(0) => "All available".into(),
-                Some(missing) => format!("{missing} turned off").into(),
-            };
-            rows.push(detail_row("Features", features));
+            let lost = status.offer.as_ref().map(|offer| offer.lost.as_slice());
+            rows.push(match lost.or(self.missing_features.as_deref()) {
+                None => detail_row("Features", "Checking"),
+                Some([]) => detail_row("Features", "All available"),
+                Some(missing) => detail_row("Features off", list_features(missing)),
+            });
         }
         let mut panel = div()
             .flex()
@@ -296,7 +300,18 @@ impl SunriseWindow {
                 .on_click(cx.listener(move |this, _, _, cx| this.start(action, cx))),
             );
         }
-        if status.installed.is_some() && self.busy.is_none() {
+        if status.offer.is_some() && self.busy.is_none() {
+            row = row.child(
+                button(
+                    "use-new-discord",
+                    Action::UseNewDiscord.label(),
+                    ButtonLook::Secondary,
+                    false,
+                )
+                .flex_1()
+                .on_click(cx.listener(|this, _, _, cx| this.start(Action::UseNewDiscord, cx))),
+            );
+        } else if status.installed.is_some() && self.busy.is_none() {
             row = row.child(
                 button("uninstall", "Uninstall", ButtonLook::CriticalText, false).on_click(
                     cx.listener(|this, _, window, cx| {
@@ -416,6 +431,15 @@ impl Render for SunriseWindow {
                 Some(error) => page.child(error_notice(error).mt_4()),
                 None => page.child(self.details(status).mt_4()),
             };
+            if status.offer.is_some() {
+                page = page.child(
+                    div()
+                        .mt_4()
+                        .mx(theme::EDGE)
+                        .text_color(theme::text_subtle())
+                        .child("Discord can stop supporting the old version at any time."),
+                );
+            }
             page = page.child(div().flex_1());
             if dialog.is_none() {
                 page = page.child(self.buttons(status, summary, cx));

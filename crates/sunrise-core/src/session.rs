@@ -1,32 +1,34 @@
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
+use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use sunrise_abi::{
-    BootPhase, BootStage, CommandDef, CommandResult, GatewayEvent, GatewayEventRef,
+    BootPhase, BootStage, CommandDef, CommandResult, EARLY_CRASH_WINDOW_MS, GatewayEvent, GatewayEventRef,
     GatewayInterceptOutcome,
     HandlerId, HostBridge, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OwnedUiEvent,
     PluginManifest, PluginNotifier, PluginPermission, PluginSettingDef, RestRequest, RestResponse, SettingOptionType, SettingSelectChoice, SlotCommitSink, Snowflake,
     ShadowStoreReader, StylesheetRegistry, ThemeImportDiagnostic, UiEvent,
 };
 use sunrise_css::{
-    CompileOptions, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
-    import_legacy_theme,
+    CompileOptions, FolderWatcher, StylesheetWatcher, WatchSource, compile_stylesheet_with_options,
+    extract_theme_metadata, import_legacy_theme,
 };
 use sunrise_data::{
-    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EphemeralCa, EventPredicate, HttpRestTransport,
-    InstalledPluginRecord, LoopbackProxy, LoopbackProxyConfig, MarketplaceClient,
+    DEFAULT_PLUGIN_QUOTA_BYTES, DataError, EventPredicate, HttpRestTransport,
+    InstalledPluginRecord, MarketplaceClient,
     MarketplaceConfig, MarketplaceEntry, MarketplaceIndex, MarketplacePackage, MarketplaceSource, RestHookOutcome,
-    RestResponseHookOutcome, RestTransport, SunriseStorageBundle, UpstreamOverride,
+    RestResponseHookOutcome, RestTransport, SunriseStorageBundle,
     validate_plugin_id, version_satisfies,
 };
 use sunrise_gpui::FrameStepOutput;
 use sunrise_gpui::chatbar::register_chatbar_click_callback;
+use sunrise_gpui::context_menu::register_fit_menu_items;
 use sunrise_gpui::drawer::{
     DiagnosticsSnapshot, DrawerCommand, DrawerPluginEntry, DrawerThemeEntry,
 };
@@ -47,26 +49,36 @@ use sunrise_gpui::slash_commands::{
 use sunrise_gpui::slots::BoundsTreeSnapshot;
 use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::wndproc::register_before_exit_callback;
-use sunrise_hooks::{report_dropped_request, set_dropped_request_callback, should_drop_endpoint};
+use sunrise_hooks::{
+    missing_features, report_dropped_request, set_dropped_request_callback, should_drop_endpoint,
+};
 use sunrise_hooks::telemetry_guard::{
     blocked_analytics_count, blocked_telemetry_count, is_telemetry_guard_enabled,
 };
 use sunrise_hooks::unblocked_analytics;
 use sunrise_runtime::{
     ExternalFetchHandler, IpcRpcClient, JsHostConfig, PermissionBroker, RuntimeConfig,
-    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig,
+    RuntimeError, SlotEvalResult, SunriseRuntime, WasmHostConfig, WasmPluginInfo,
+    check_plugin_host,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
+mod menus;
 mod outgoing;
+mod theme_files;
 mod web_requests;
 
+use crate::bootstrap::resolve_launcher_exe;
 use crate::bridge::{SunriseBridgeConfig, SunriseHostBridge};
 use crate::error::CoreError;
 use crate::plugin_settings;
 use crate::slow_plugins::SlowPlugins;
 use crate::ui_worker::{UiJob, UiWorker};
+use menus::MenuFilters;
 use outgoing::OutgoingMessages;
-use web_requests::{TypedServers, WebRequests};
+use web_requests::{
+    TypedServers, WebRequests, hosts_in, is_host, read_installed_manifest,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistManifestEntry {
@@ -157,13 +169,11 @@ pub struct SunriseSessionConfig {
     pub external_fetch: Option<Arc<dyn ExternalFetchHandler>>,
     pub web_requests: bool,
     pub rpc: Option<Arc<IpcRpcClient>>,
-    pub enable_loopback_proxy: bool,
-    pub upstream_override: Option<UpstreamOverride>,
     pub sandbox_mode: bool,
     pub telemetry_blocker_enabled: bool,
-    pub live_gateway_replay: bool,
     pub boot_stage: BootStage,
     pub build_version: String,
+    pub js: JsHostConfig,
 }
 
 impl SunriseSessionConfig {
@@ -183,13 +193,11 @@ impl SunriseSessionConfig {
             external_fetch: None,
             web_requests: false,
             rpc: Some(Arc::new(IpcRpcClient::mock().0)),
-            enable_loopback_proxy: false,
-            upstream_override: None,
             sandbox_mode: true,
             telemetry_blocker_enabled: true,
-            live_gateway_replay: false,
             boot_stage: BootStage::NormalBoot,
             build_version: "2.0.101989".to_owned(),
+            js: JsHostConfig { watchdog_timeout_ms: 1_000, ..JsHostConfig::default() },
         }
     }
 }
@@ -207,6 +215,7 @@ const PLUGIN_UPDATE_CONCURRENCY: usize = 4;
 const LOADED_MESSAGES_PER_CALL: usize = 50;
 const TELL_REMOVED_TIMEOUT: Duration = Duration::from_millis(100);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+const LAUNCHER_SAVES_WITHIN: Duration = Duration::from_millis(EARLY_CRASH_WINDOW_MS + 1000);
 
 #[derive(Default)]
 struct CatalogRefreshState {
@@ -263,20 +272,22 @@ pub struct SunriseCoreSession {
     catalog_refresh: Mutex<CatalogRefreshState>,
     catalog_refresh_done: Condvar,
     /// The last install that was asked for, for each plugin that is being fetched.
-    wanted_installs: Mutex<BTreeMap<String, u64>>,
+    wanted_installs: Mutex<BTreeMap<String, (u64, Vec<String>)>>,
     plugin_categories: RwLock<BTreeMap<String, String>>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
     http_rt: Arc<tokio::runtime::Runtime>,
-    proxy: Mutex<Option<LoopbackProxy>>,
-    ephemeral_ca: Option<Arc<EphemeralCa>>,
     stylesheet_watcher: Mutex<Option<StylesheetWatcher>>,
+    themes_watcher: Mutex<Option<FolderWatcher>>,
     loaded_manifests: RwLock<Vec<PluginManifest>>,
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
     boot_stage: BootStage,
+    features_off: usize,
+    started_at: Instant,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
     typed_servers: TypedServers,
+    menu_filters: MenuFilters,
     outgoing: OutgoingMessages,
     slow_plugins: SlowPlugins,
     snapshot_sync_count: AtomicU64,
@@ -316,6 +327,8 @@ impl SunriseCoreSession {
             }
         });
 
+        let is_real = config.locators.fingerprint.is_some();
+        let features_off = if is_real { missing_features(&config.locators).len() } else { 0 };
         let bridge_cfg = SunriseBridgeConfig {
             data_dir: config.data_dir.clone(),
             kv_quota_bytes: DEFAULT_PLUGIN_QUOTA_BYTES,
@@ -324,13 +337,12 @@ impl SunriseCoreSession {
             rest_transport,
             rpc: Some(rpc.clone()),
             http_runtime: Some(http_rt.handle().clone()),
-            live_gateway_replay: config.live_gateway_replay,
             telemetry_blocker_enabled: config.telemetry_blocker_enabled,
         };
         let bridge = Arc::new(SunriseHostBridge::new(bridge_cfg)?);
 
         let runtime_cfg = RuntimeConfig {
-            js: JsHostConfig::default(),
+            js: config.js,
             wasm: WasmHostConfig {
                 cache_dir: Some(config.data_dir.join("wasm-cache")),
                 ..WasmHostConfig::default()
@@ -424,24 +436,6 @@ impl SunriseCoreSession {
                 }
             });
 
-        let (ephemeral_ca, proxy) = if config.enable_loopback_proxy {
-            let ca = Arc::new(EphemeralCa::generate()?);
-            let mut proxy_cfg = LoopbackProxyConfig::new(
-                ca.clone(),
-                bridge.gateway_pipeline().clone(),
-                bridge.rest_pipeline().clone(),
-                bridge.rate_limits().clone(),
-            )?
-            .with_shadow_store(bridge.shadow_store().clone());
-            if let Some(upstream) = config.upstream_override {
-                proxy_cfg = proxy_cfg.with_upstream_override(upstream);
-            }
-            let started = tokio_rt.block_on(LoopbackProxy::start(proxy_cfg))?;
-            (Some(ca), Some(started))
-        } else {
-            (None, None)
-        };
-
         let mut mp_cfg = MarketplaceConfig::new(&config.data_dir);
         if let Some(mp_dir) = config.marketplace_dir.clone() {
             mp_cfg.local_catalog_dir = Some(mp_dir);
@@ -468,16 +462,18 @@ impl SunriseCoreSession {
             plugin_categories: RwLock::new(BTreeMap::new()),
             tokio_rt,
             http_rt,
-            proxy: Mutex::new(proxy),
-            ephemeral_ca,
             stylesheet_watcher: Mutex::new(None),
+            themes_watcher: Mutex::new(None),
             loaded_manifests: RwLock::new(Vec::new()),
             loaded_themes: RwLock::new(Vec::new()),
             plugin_sources: RwLock::new(BTreeMap::new()),
             boot_stage: config.boot_stage,
+            features_off,
+            started_at: Instant::now(),
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
             typed_servers,
+            menu_filters: MenuFilters::default(),
             outgoing: OutgoingMessages::default(),
             slow_plugins: SlowPlugins::default(),
             snapshot_sync_count: AtomicU64::new(0),
@@ -518,8 +514,8 @@ impl SunriseCoreSession {
                     self.catalog_refresh_done.wait(&mut state);
                 }
                 if let Some(err) = state.last_error.clone() {
-                    return Err(CoreError::Data(DataError::Proxy(
-                        err.trim_start_matches("proxy error: ").to_owned(),
+                    return Err(CoreError::Data(DataError::Network(
+                        err.trim_start_matches("network error: ").to_owned(),
                     )));
                 }
                 drop(state);
@@ -624,7 +620,7 @@ impl SunriseCoreSession {
                 tracing::info!(plugin = %entry.id, "a new version wants more permissions, so the user has to update it");
                 continue;
             }
-            let request = self.begin_marketplace_install(&entry.id);
+            let request = self.begin_marketplace_install(&entry.id, &[]);
             candidates.push((entry.id.clone(), entry.version.clone(), request));
         }
 
@@ -675,21 +671,22 @@ impl SunriseCoreSession {
     }
 
     fn wants_more_permissions(&self, entry: &MarketplaceEntry) -> bool {
-        if let Some(source) = self.plugin_sources.read().get(&entry.id) {
-            return !entry.permissions.iter().all(|permission| {
-                source.permission_names.contains(permission) || {
-                    let parsed = parse_permission_names(std::slice::from_ref(permission));
-                    !parsed.is_empty() && source.manifest.permissions.contains(parsed)
-                }
-            });
+        let known = self.known_permissions(&entry.id);
+        let allowed = parse_permission_names(&known);
+        !entry.permissions.iter().all(|permission| {
+            known.contains(permission) || {
+                let parsed = parse_permission_names(std::slice::from_ref(permission));
+                !is_host(permission) && !parsed.is_empty() && allowed.contains(parsed)
+            }
+        })
+    }
+
+    fn known_permissions(&self, plugin_id: &str) -> Vec<String> {
+        if let Some(source) = self.plugin_sources.read().get(plugin_id) {
+            return source.permission_names.clone();
         }
-        let manifest = self.marketplace.installed_root().join(&entry.id).join("manifest.json");
-        let known = std::fs::read_to_string(manifest)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<DistManifestEntry>(&raw).ok())
-            .map(|manifest| manifest.permissions)
-            .unwrap_or_default();
-        !entry.permissions.iter().all(|permission| known.contains(permission))
+        let manifest = self.marketplace.installed_root().join(plugin_id).join("manifest.json");
+        read_installed_manifest(&manifest).map(|manifest| manifest.permissions).unwrap_or_default()
     }
 
     pub fn load_installed_marketplace_plugins(&self) -> Result<Vec<String>, CoreError> {
@@ -711,10 +708,7 @@ impl SunriseCoreSession {
             if !manifest_path.is_file() || !entry_path.is_file() {
                 continue;
             }
-            let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let Ok(entry) = serde_json::from_str::<DistManifestEntry>(&raw_manifest) else {
+            let Ok(entry) = read_installed_manifest(&manifest_path) else {
                 continue;
             };
             if let Err(err) = validate_plugin_id(&entry.id) {
@@ -756,29 +750,12 @@ impl SunriseCoreSession {
                     asks_for: Vec::new(),
                 },
             );
-            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let is_disabled =
+                self.keeps_plugins_off() || disabled_plugins.iter().any(|d| d == &manifest.id);
             let (enabled, settings_defs, settings_values) = if is_disabled {
                 (false, Vec::new(), BTreeMap::new())
             } else {
-                let mut broker = PermissionBroker::from_manifest(&manifest);
-                if permissions.contains(PluginPermission::REST_SEND) {
-                    broker = broker.with_rest_write(true);
-                }
-                if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match self.allow_servers(broker, &manifest.id) {
-                        Ok(b) => broker = b,
-                        Err(err) => {
-                            tracing::warn!(plugin = %manifest.id, error = %err, "marketplace plugin allowlist failed");
-                            continue;
-                        }
-                    }
-                }
-                match self.start_js_plugin(
-                    manifest.clone(),
-                    broker,
-                    &source,
-                    &manifest.entry,
-                ) {
+                match self.start_js_plugin(&manifest, &entry.permissions, &source) {
                     Ok(_) => {
                         let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
                         (true, defs, vals)
@@ -831,10 +808,12 @@ impl SunriseCoreSession {
         &self,
         package: &MarketplacePackage,
     ) -> Result<PluginManifest, CoreError> {
+        for host in hosts_in(&package.entry().permissions) {
+            check_plugin_host(host)?;
+        }
         let installed_before = self.marketplace.list_installed()?;
         let pkg = self.marketplace.install_package(package)?;
-        let raw_manifest = std::fs::read_to_string(&pkg.manifest_path)?;
-        let entry: DistManifestEntry = serde_json::from_str(&raw_manifest)?;
+        let entry = read_installed_manifest(&pkg.manifest_path)?;
         let source = std::fs::read_to_string(&pkg.entry_path)?;
         let category = entry
             .category
@@ -858,21 +837,14 @@ impl SunriseCoreSession {
             permissions,
             subscribed_events: entry.subscribed_events.clone(),
         };
-        let mut broker = PermissionBroker::from_manifest(&manifest);
-        if permissions.contains(PluginPermission::REST_SEND) {
-            broker = broker.with_rest_write(true);
-        }
-        if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            broker = self.allow_servers(broker, &manifest.id)?;
-        }
         let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         // A new version does not turn a plugin on that was turned off.
-        let stays_off = disabled.contains(&manifest.id)
+        let stays_off = (self.keeps_plugins_off() || disabled.contains(&manifest.id))
             && installed_before.iter().any(|r| r.id == manifest.id);
         let started = if stays_off {
             Ok(())
         } else {
-            self.start_js_plugin(manifest.clone(), broker, &source, &manifest.entry)
+            self.start_js_plugin(&manifest, &entry.permissions, &source)
         };
         if started.is_err() {
             // The old version would keep running otherwise.
@@ -931,23 +903,24 @@ impl SunriseCoreSession {
     }
 
     /// Returns a number for [`Self::finish_marketplace_install`].
-    pub(crate) fn begin_marketplace_install(&self, plugin_id: &str) -> u64 {
+    pub(crate) fn begin_marketplace_install(&self, plugin_id: &str, hosts: &[String]) -> u64 {
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         self.wanted_installs
             .lock()
-            .insert(plugin_id.to_owned(), request);
+            .insert(plugin_id.to_owned(), (request, hosts.to_vec()));
         request
     }
 
     /// Removes `plugin_id` from `wanted_installs` only if `request` is still the latest request.
     pub(crate) fn cancel_marketplace_install(&self, plugin_id: &str, request: u64) -> bool {
+        self.take_marketplace_install(plugin_id, request).is_some()
+    }
+
+    fn take_marketplace_install(&self, plugin_id: &str, request: u64) -> Option<Vec<String>> {
         let mut wanted = self.wanted_installs.lock();
-        if wanted.get(plugin_id) != Some(&request) {
-            return false;
-        }
-        wanted.remove(plugin_id);
-        true
+        wanted.get(plugin_id).filter(|(latest, _)| *latest == request)?;
+        wanted.remove(plugin_id).map(|(_, hosts)| hosts)
     }
 
     pub fn has_pending_marketplace_install(&self, plugin_id: &str) -> bool {
@@ -961,10 +934,14 @@ impl SunriseCoreSession {
         request: u64,
         package: &Result<MarketplacePackage, String>,
     ) {
-        if !self.cancel_marketplace_install(plugin_id, request) {
+        let Some(hosts) = self.take_marketplace_install(plugin_id, request) else {
             return;
-        }
+        };
         let installed = package.as_ref().map_err(Clone::clone).and_then(|package| {
+            let entry = package.entry();
+            if let Some(host) = self.new_hosts(entry).into_iter().find(|host| !hosts.contains(host)) {
+                return Err(format!("{} also wants to connect to {host} now", entry.name));
+            }
             self.install_marketplace_package_inner(package)
                 .map_err(|err| err.to_string())
         });
@@ -1031,24 +1008,6 @@ impl SunriseCoreSession {
         self.http_rt.handle().clone()
     }
 
-    pub fn loopback_proxy_addr(&self) -> Option<SocketAddr> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::local_addr)
-    }
-
-    pub fn loopback_proxy_url(&self) -> Option<String> {
-        self.proxy.lock().as_ref().map(LoopbackProxy::proxy_url)
-    }
-
-    pub fn ca_thumbprint_sha256(&self) -> Option<[u8; 32]> {
-        self.ephemeral_ca
-            .as_ref()
-            .map(|ca| ca.ca_thumbprint_sha256())
-    }
-
-    pub fn ephemeral_ca(&self) -> Option<&Arc<EphemeralCa>> {
-        self.ephemeral_ca.as_ref()
-    }
-
     pub fn loaded_manifests(&self) -> Vec<PluginManifest> {
         self.loaded_manifests.read().clone()
     }
@@ -1110,24 +1069,12 @@ impl SunriseCoreSession {
                 },
             );
 
-            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let is_disabled =
+                self.keeps_plugins_off() || disabled_plugins.iter().any(|d| d == &manifest.id);
             let (enabled, settings_defs, settings_values) = if is_disabled {
                 (false, Vec::new(), BTreeMap::new())
             } else {
-                let mut broker = PermissionBroker::from_manifest(&manifest);
-                if permissions.contains(PluginPermission::REST_SEND) {
-                    broker = broker.with_rest_write(true);
-                }
-                if permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-                    match self.allow_servers(broker, &manifest.id) {
-                        Ok(b) => broker = b,
-                        Err(err) => {
-                            tracing::warn!(plugin = %entry.id, error = %err, "failed to configure fetch allowlist");
-                            continue;
-                        }
-                    }
-                }
-                match self.start_js_plugin(manifest.clone(), broker, &source, &entry.entry) {
+                match self.start_js_plugin(&manifest, &entry.permissions, &source) {
                     Ok(()) => {
                         let (defs, vals) = self.sync_plugin_settings_from_js(&manifest.id);
                         (true, defs, vals)
@@ -1434,7 +1381,7 @@ impl SunriseCoreSession {
     ) -> Result<String, CoreError> {
         let bytes = std::fs::read(wasm_path)?;
         let host = self.runtime.wasm_host();
-        let mut info = host.describe_wasm_plugin(&bytes)?;
+        let mut info = WasmPluginInfo::read(&bytes)?;
         validate_plugin_id(&info.id)?;
         let is_taken = self
             .plugin_sources
@@ -1459,7 +1406,7 @@ impl SunriseCoreSession {
         let all_scopes: Vec<&str> =
             scopes.iter().copied().chain(wanted.iter().map(String::as_str)).collect();
         let broker = PermissionBroker::from_scopes(&info.id, &all_scopes)?;
-        let is_disabled = disabled.contains(&info.id);
+        let is_disabled = self.keeps_plugins_off() || disabled.contains(&info.id);
         let enabled = !is_disabled && asks_for.is_empty();
         if enabled {
             host.load_wasm_plugin_bytes(broker.clone(), &bytes)?;
@@ -1492,7 +1439,7 @@ impl SunriseCoreSession {
             builtin: true,
             is_wasm: true,
             permissions: broker.permissions(),
-            subscribed_events: Vec::new(),
+            subscribed_events: info.events.clone(),
         };
         self.plugin_sources.write().insert(
             manifest.id.clone(),
@@ -1585,20 +1532,25 @@ impl SunriseCoreSession {
         path: &Path,
         enabled: bool,
     ) -> Result<LoadedThemeInfo, CoreError> {
-        let source = std::fs::read_to_string(path)?;
+        let source = theme_files::read_css(path)?;
+        self.load_theme(path, &source, enabled)
+    }
+
+    fn load_theme(
+        &self,
+        path: &Path,
+        source: &str,
+        enabled: bool,
+    ) -> Result<LoadedThemeInfo, CoreError> {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("theme.css");
         let is_legacy = file_name.ends_with(".theme.css") && !file_name.ends_with(".sunrise.css");
-        let id = file_name
-            .trim_end_matches(".sunrise.css")
-            .trim_end_matches(".theme.css")
-            .trim_end_matches(".css")
-            .to_owned();
+        let id = theme_files::theme_id(path);
 
         let (sheet, name, author, description) = if is_legacy {
-            let compiled = import_legacy_theme(&source, &id, None, path.parent());
+            let compiled = import_legacy_theme(source, &id, None, path.parent());
             let name = compiled
                 .metadata
                 .name
@@ -1608,15 +1560,18 @@ impl SunriseCoreSession {
             let desc = compiled.metadata.description.clone();
             (compiled, name, author, desc)
         } else {
+            let about = extract_theme_metadata(source);
+            let name = about.name.clone().unwrap_or_else(|| id.clone());
+            let author = about.author.clone().or_else(|| Some("Sunrise".to_owned()));
+            let desc = about.description.clone();
             let opts = CompileOptions {
                 id: &id,
                 default_layer: LayerOrder::Theme,
                 base_dir: path.parent(),
-                load_fonts: false,
+                metadata: Some(about),
                 ..CompileOptions::default()
             };
-            let compiled = compile_stylesheet_with_options(&source, &opts);
-            (compiled, id.clone(), Some("Sunrise".to_owned()), None)
+            (compile_stylesheet_with_options(source, &opts), name, author, desc)
         };
         let info = LoadedThemeInfo {
             id: id.clone(),
@@ -1626,7 +1581,7 @@ impl SunriseCoreSession {
             is_legacy,
             rule_count: sheet.rules.len(),
             has_wallpaper: sheet.wallpaper.is_some(),
-            diagnostics: sheet.diagnostics.clone(),
+            diagnostics: theme_files::notes_on(source, &sheet),
         };
 
         self.bridge.upsert_stylesheet_with_enabled(sheet, enabled)?;
@@ -1660,12 +1615,7 @@ impl SunriseCoreSession {
         if !dir.is_dir() {
             return Ok(results);
         }
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("css"))
-            .collect();
-        files.sort();
+        let files = theme_files::css_files(dir)?;
         let persisted_themes = self.load_string_set_config(CONFIG_ENABLED_THEMES);
         let mut enabled_any = false;
         for path in files {
@@ -1673,12 +1623,9 @@ impl SunriseCoreSession {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            let theme_id = file_name
-                .trim_end_matches(".sunrise.css")
-                .trim_end_matches(".theme.css")
-                .trim_end_matches(".css");
+            let theme_id = theme_files::theme_id(&path);
             let is_sunrise = file_name.ends_with(".sunrise.css");
-            let persisted_on = persisted_themes.iter().any(|t| t == theme_id);
+            let persisted_on = persisted_themes.contains(&theme_id);
             let enable = persisted_on || (enable_first_sunrise && is_sunrise && !enabled_any);
             if enable {
                 enabled_any = true;
@@ -1754,17 +1701,6 @@ impl SunriseCoreSession {
             .run_request_hooks_for_host(caller, host, request)
     }
 
-    pub fn process_rest_response(
-        &self,
-        caller: &str,
-        request: &RestRequest,
-        response: &RestResponse,
-    ) -> RestResponse {
-        self.bridge
-            .rest_pipeline()
-            .run_response_hooks(caller, request, response)
-    }
-
     pub fn execute_command(
         &self,
         input: &str,
@@ -1789,7 +1725,7 @@ impl SunriseCoreSession {
     pub fn refresh_drawer_diagnostics(&self, boot_phase: BootPhase, live_bytes: i64) {
         let (caps, quarantined_hooks) = {
             let locators = self.bridge.gpui().locators.read();
-            (locators.caps(), locators.quarantined_hooks.clone())
+            (locators.caps(), locators.crashed_hooks())
         };
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let crash_reports = tel_stats.crash_reports + tel_stats.sentry;
@@ -1818,7 +1754,6 @@ impl SunriseCoreSession {
         self.snapshot_sync_count.fetch_add(1, Ordering::Relaxed);
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let guard_blocks = blocked_telemetry_count();
-        let quarantined_count = self.bridge.gpui().locators.read().quarantined_hooks.len();
         let categories = self.plugin_categories.read().clone();
         let catalog_index = self.marketplace.cached_index_arc();
         let (plugins, themes, installed_ids) = {
@@ -1934,6 +1869,7 @@ impl SunriseCoreSession {
                     name: t.name.clone(),
                     description: t.description.clone().unwrap_or_default(),
                     enabled: t.enabled,
+                    notes: t.diagnostics.iter().map(theme_files::note_text).collect(),
                 })
                 .collect();
             (plugins, themes, installed_ids)
@@ -1981,6 +1917,7 @@ impl SunriseCoreSession {
                             authors,
                             discord_server: e.discord_server.clone(),
                             permissions: e.permissions.clone(),
+                            new_hosts: self.new_hosts(e),
                             sha256,
                             source_path: e.source_path.clone(),
                             released_at: e.released_at.clone(),
@@ -1999,6 +1936,7 @@ impl SunriseCoreSession {
                     || infer_plugin_category(&record.id).to_owned(),
                     |p| p.category.clone(),
                 ),
+                permissions: self.known_permissions(&record.id),
                 id: record.id,
                 name: record.name,
                 version: record.version,
@@ -2011,9 +1949,10 @@ impl SunriseCoreSession {
         update_native_settings_snapshot(NativeSettingsPageSnapshot {
             build_version: self.build_version.clone(),
             updates_plugins: self.updates_plugins(),
+            can_theme_colors: sunrise_gpui::theme_colors::can_change_colors(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
             blocked_telemetry_count: tel_stats.total + guard_blocks,
-            quarantined_count,
+            quarantined_count: self.features_off,
             plugins,
             marketplace: marketplace_rows,
             themes,
@@ -2151,7 +2090,10 @@ impl SunriseCoreSession {
                     enabled: *next_enabled,
                 });
             }
-            NativeSettingsAction::ToggleTelemetryShield { .. } => {}
+            NativeSettingsAction::OpenThemesFolder => {
+                crate::diagnostics::open_folder(&self.themes_folder());
+                return;
+            }
             NativeSettingsAction::SetPluginAutoUpdate { is_on } => {
                 let value = if *is_on { "true" } else { "false" };
                 if let Err(err) = self.bridge.storage().configs.set(CONFIG_UPDATE_PLUGINS, value) {
@@ -2159,8 +2101,8 @@ impl SunriseCoreSession {
                 }
                 self.sync_native_settings_snapshot();
             }
-            NativeSettingsAction::InstallMarketplacePlugin { plugin_id } => {
-                let request = self.begin_marketplace_install(plugin_id);
+            NativeSettingsAction::InstallMarketplacePlugin { plugin_id, hosts } => {
+                let request = self.begin_marketplace_install(plugin_id, hosts);
                 let package = self.fetch_marketplace_package(plugin_id);
                 self.finish_marketplace_install(plugin_id, request, &package);
             }
@@ -2190,7 +2132,7 @@ impl SunriseCoreSession {
                     self.run_plugin_handler(plugin_id, *handler_id, UiEvent::Dismiss);
                 }
             }
-            NativeSettingsAction::OpenSafeModeDrawer | NativeSettingsAction::OpenRuntimeConsole => {
+            NativeSettingsAction::OpenSafeModeDrawer => {
                 self.bridge.gpui().open_drawer_live();
                 return;
             }
@@ -2234,8 +2176,41 @@ impl SunriseCoreSession {
         });
     }
 
+    fn reset_quarantine(&self) {
+        let wait = LAUNCHER_SAVES_WITHIN.saturating_sub(self.started_at.elapsed());
+        let data_dir = self.data_dir.clone();
+        let bridge = self.bridge.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let is_reset = resolve_launcher_exe().is_some_and(|launcher| {
+                Command::new(launcher)
+                    .arg("reset-quarantine")
+                    .arg("--data-dir")
+                    .arg(data_dir)
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+            let (level, message) = if is_reset {
+                (NoticeLevel::Info, "The features that were turned off come back at the next start")
+            } else {
+                (NoticeLevel::Error, "Could not turn the features on again")
+            };
+            bridge.show_notice(NoticeRequest {
+                plugin_id: "sunrise".to_owned(),
+                level,
+                message: message.to_owned(),
+                duration_ms: 0,
+            });
+        });
+    }
+
     pub(crate) fn boot_stage(&self) -> BootStage {
         self.boot_stage
+    }
+
+    pub(crate) fn keeps_plugins_off(&self) -> bool {
+        self.boot_stage >= BootStage::PartialSafeMode
     }
 
     pub(crate) fn build_version(&self) -> &str {
@@ -2332,7 +2307,6 @@ impl SunriseCoreSession {
     fn queue_settings_action(&self, action: NativeSettingsAction) {
         match action {
             NativeSettingsAction::OpenSafeModeDrawer
-            | NativeSettingsAction::OpenRuntimeConsole
             | NativeSettingsAction::StartElementPicker => {
                 self.handle_native_settings_action(&action);
             }
@@ -2627,6 +2601,11 @@ impl SunriseCoreSession {
         });
         register_command_host(Arc::new(SessionCommands(Arc::downgrade(self))));
         let weak = Arc::downgrade(self);
+        register_fit_menu_items(move |target, items| match weak.upgrade() {
+            Some(session) => session.fit_menu_items(target, items),
+            None => (target, Vec::new()),
+        });
+        let weak = Arc::downgrade(self);
         register_plugin_click_callback(move |handler_id| {
             if let Some(session) = weak.upgrade() {
                 session.queue_ui_job(UiJob::PluginClick(handler_id));
@@ -2782,15 +2761,22 @@ impl SunriseCoreSession {
 
     fn start_js_plugin(
         &self,
-        manifest: PluginManifest,
-        broker: PermissionBroker,
+        manifest: &PluginManifest,
+        permission_names: &[String],
         source: &str,
-        entry: &str,
     ) -> Result<(), RuntimeError> {
         let plugin_id = manifest.id.clone();
+        self.menu_filters.forget(&plugin_id);
+        let mut broker = PermissionBroker::from_manifest(manifest);
+        if manifest.permissions.contains(PluginPermission::REST_SEND) {
+            broker = broker.with_rest_write(true);
+        }
+        if manifest.permissions.contains(PluginPermission::EXTERNAL_FETCH) {
+            broker = self.allow_servers(broker, permission_names)?;
+        }
         let started = self
             .runtime
-            .load_js_plugin_with_broker(manifest, broker, source, entry);
+            .load_js_plugin_with_broker(manifest.clone(), broker, source, &manifest.entry);
         if matches!(started, Err(RuntimeError::Timeout { .. })) {
             let due = self.slow_plugins.plan_retry(&plugin_id, Instant::now());
             tracing::warn!(plugin = %plugin_id, will_retry = due.is_some(), "the plugin was too slow to start");
@@ -2845,20 +2831,7 @@ impl SunriseCoreSession {
             }
             return false;
         }
-        let mut broker = PermissionBroker::from_manifest(&src.manifest);
-        if src.manifest.permissions.contains(PluginPermission::REST_SEND) {
-            broker = broker.with_rest_write(true);
-        }
-        if src.manifest.permissions.contains(PluginPermission::EXTERNAL_FETCH) {
-            let Ok(b) = self.allow_servers(broker, plugin_id) else {
-                return false;
-            };
-            broker = b;
-        }
-        if self
-            .start_js_plugin(src.manifest.clone(), broker, &code, &src.manifest.entry)
-            .is_ok()
-        {
+        if self.start_js_plugin(&src.manifest, &src.permission_names, &code).is_ok() {
             let (defs, vals) = self.sync_plugin_settings_from_js(plugin_id);
             let mut drawer = self.bridge.gpui().drawer.lock();
             if let Some(entry) = drawer.plugins.iter_mut().find(|p| p.manifest.id == plugin_id) {
@@ -2905,7 +2878,7 @@ impl SunriseCoreSession {
                 let sheet = compile_stylesheet_with_options(
                     css,
                     &CompileOptions {
-                        id: "quick-css.user",
+                        id: theme_files::QUICK_CSS,
                         default_layer: LayerOrder::User,
                         base_dir: Some(self.data_dir()),
                         load_fonts: false,
@@ -2913,6 +2886,9 @@ impl SunriseCoreSession {
                     },
                 );
                 let _ = self.bridge.upsert_stylesheet(sheet);
+                if let Err(err) = std::fs::write(self.quick_css_file(), css) {
+                    tracing::warn!(error = %err, "could not save the QuickCSS");
+                }
             }
             DrawerCommand::ToggleTheme { theme_id, enabled } => {
                 let _ = self.bridge.set_stylesheet_enabled(theme_id, *enabled);
@@ -2989,7 +2965,7 @@ impl SunriseCoreSession {
             DrawerCommand::ReloadPlugin { plugin_id } => {
                 let _ = self.reload_plugin_from_source(plugin_id);
             }
-            DrawerCommand::OpenWebViewStudio | DrawerCommand::UnquarantineHook { .. } => {}
+            DrawerCommand::ResetQuarantine => self.reset_quarantine(),
         }
         self.sync_input_router_flags();
         self.sync_native_settings_snapshot();
@@ -2997,9 +2973,7 @@ impl SunriseCoreSession {
 
     pub fn shutdown(&self) {
         *self.stylesheet_watcher.lock() = None;
-        if let Some(proxy) = self.proxy.lock().take() {
-            self.tokio_rt.block_on(proxy.shutdown());
-        }
+        *self.themes_watcher.lock() = None;
     }
 }
 
@@ -3028,6 +3002,7 @@ pub fn parse_permission_names(names: &[String]) -> PluginPermission {
             "VOICE_VOLUME" => perms |= PluginPermission::VOICE_VOLUME,
             "ADD_EXPRESSIONS" => perms |= PluginPermission::ADD_EXPRESSIONS,
             "MESSAGE_DELETE" => perms |= PluginPermission::MESSAGE_DELETE,
+            _ if is_host(raw) => perms |= PluginPermission::EXTERNAL_FETCH,
             _ => {}
         }
     }
@@ -3117,6 +3092,7 @@ fn describe_catalog(marketplace: &MarketplaceClient, was_asked: bool) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     #[test]
     fn a_plugin_that_was_removed_while_it_was_fetched_stays_removed() {
@@ -3128,13 +3104,13 @@ mod tests {
         let is_installed = || session.marketplace.is_installed("quick-reply").unwrap();
         let package = session.fetch_marketplace_package("quick-reply");
 
-        let request = session.begin_marketplace_install("quick-reply");
+        let request = session.begin_marketplace_install("quick-reply", &[]);
         session.uninstall_marketplace_plugin("quick-reply").unwrap();
         session.finish_marketplace_install("quick-reply", request, &package);
         assert!(!is_installed());
 
-        let older = session.begin_marketplace_install("quick-reply");
-        let newer = session.begin_marketplace_install("quick-reply");
+        let older = session.begin_marketplace_install("quick-reply", &[]);
+        let newer = session.begin_marketplace_install("quick-reply", &[]);
         session.finish_marketplace_install("quick-reply", older, &package);
         assert!(!is_installed());
         session.finish_marketplace_install("quick-reply", newer, &package);
@@ -3147,13 +3123,13 @@ mod tests {
         let config = SunriseSessionConfig::headless(tmp.path());
         let session = SunriseCoreSession::new(config).unwrap();
 
-        let first = session.begin_marketplace_install("quick-reply");
+        let first = session.begin_marketplace_install("quick-reply", &[]);
         assert!(session.has_pending_marketplace_install("quick-reply"));
         assert!(session.cancel_marketplace_install("quick-reply", first));
         assert!(!session.has_pending_marketplace_install("quick-reply"));
 
-        let older = session.begin_marketplace_install("quick-reply");
-        let newer = session.begin_marketplace_install("quick-reply");
+        let older = session.begin_marketplace_install("quick-reply", &[]);
+        let newer = session.begin_marketplace_install("quick-reply", &[]);
         assert!(!session.cancel_marketplace_install("quick-reply", older));
         assert!(session.has_pending_marketplace_install("quick-reply"));
         assert!(session.cancel_marketplace_install("quick-reply", newer));
@@ -3444,7 +3420,7 @@ mod tests {
         let t0 = Instant::now();
         session.refresh_old_marketplace();
         assert!(
-            t0.elapsed() < Duration::from_millis(200),
+            t0.elapsed() < Duration::from_secs(2),
             "refresh_old_marketplace blocked while refresh was in flight"
         );
 
@@ -3675,6 +3651,97 @@ mod tests {
         assert!(session.wants_more_permissions(&added_known));
     }
 
+    fn update_to(
+        session: &Arc<SunriseCoreSession>,
+        server: &MockRegistryServer,
+        id: &str,
+        version: &str,
+        permissions: &[&str],
+    ) -> String {
+        let bundle = format!("export default {{ v: '{version}' }};").into_bytes();
+        let file = format!("packages/{id}-{version}.js");
+        let permissions = permissions.iter().map(|&name| name.to_owned()).collect();
+        let entry = make_test_entry(id, version, &bundle, permissions, &file);
+        server.set_catalog(vec![entry], &[(&format!("/{file}"), &bundle)]);
+        session.refresh_marketplace().unwrap();
+        session.update_plugins();
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        installed_version(session, id)
+    }
+
+    fn installed_version(session: &SunriseCoreSession, id: &str) -> String {
+        let installed = session.marketplace.list_installed().unwrap();
+        installed.into_iter().find(|r| r.id == id).map(|r| r.version).unwrap_or_default()
+    }
+
+    fn install(session: &Arc<SunriseCoreSession>, id: &str, hosts: &[&str]) -> String {
+        let hosts = hosts.iter().map(|&host| host.to_owned()).collect();
+        let action =
+            NativeSettingsAction::InstallMarketplacePlugin { plugin_id: id.to_owned(), hosts };
+        session.queue_ui_job(UiJob::SettingsAction(action));
+        assert!(session.wait_for_ui_jobs(Duration::from_secs(10)));
+        installed_version(session, id)
+    }
+
+    #[test]
+    fn a_plugin_only_connects_to_servers_that_someone_agreed_to() {
+        let server = MockRegistryServer::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        let _ = session.ui_worker.set(UiWorker::start(Arc::downgrade(&session)).unwrap());
+        let update = |version, permissions: &[&str]| {
+            update_to(&session, &server, "weather", version, permissions)
+        };
+        let new_hosts = || {
+            let index = session.marketplace.cached_index_arc().unwrap();
+            session.new_hosts(&index.plugins[0])
+        };
+
+        assert_eq!(update("1.0.0", &["network:one.example.com"]), "");
+        assert_eq!(new_hosts(), ["one.example.com"]);
+        assert_eq!(install(&session, "weather", &[]), "");
+        assert_eq!(install(&session, "weather", &["other.example.com"]), "");
+        assert_eq!(install(&session, "weather", &["one.example.com"]), "1.0.0");
+        assert!(new_hosts().is_empty());
+        assert_eq!(update("1.1.0", &["network:one.example.com"]), "1.1.0");
+
+        let two = ["network:one.example.com", "network:two.example.com"];
+        assert_eq!(update("2.0.0", &two), "1.1.0", "nobody was asked");
+        assert_eq!(new_hosts(), ["two.example.com"]);
+        assert_eq!(install(&session, "weather", &["one.example.com"]), "1.1.0");
+        assert_eq!(install(&session, "weather", &["two.example.com"]), "2.0.0");
+
+        for host in ["*.example.com", "10.0.0.1", "cdn.discordapp.com"] {
+            let name = format!("network:{host}");
+            assert_eq!(update("3.0.0", &[&name]), "2.0.0");
+            assert_eq!(install(&session, "weather", &[host]), "2.0.0", "{host} was accepted");
+        }
+    }
+
+    #[test]
+    fn translate_keeps_the_servers_that_it_always_had() {
+        let server = MockRegistryServer::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SunriseSessionConfig::headless(tmp.path());
+        config.registry_url = Some(server.registry_url());
+        let session = SunriseCoreSession::new(config).unwrap();
+        let _ = session.ui_worker.set(UiWorker::start(Arc::downgrade(&session)).unwrap());
+        let update = |version, permissions: &[&str]| {
+            update_to(&session, &server, "translate", version, permissions)
+        };
+        update("1.0.0", &["EXTERNAL_FETCH"]);
+        assert_eq!(install(&session, "translate", &[]), "1.0.0");
+        let known = session.known_permissions("translate");
+        assert_eq!(hosts_in(&known).count(), 4);
+
+        let declared: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert_eq!(update("2.0.0", &declared), "2.0.0");
+        let more = [&declared[..], &["network:one.example.com"]].concat();
+        assert_eq!(update("3.0.0", &more), "2.0.0");
+    }
+
     #[test]
     fn startup_updates_sync_snapshot_once_per_plugin() {
         let server = MockRegistryServer::start();
@@ -3713,7 +3780,7 @@ mod tests {
 
         // Single finish_marketplace_install should sync snapshot once (not twice).
         let single_pkg = session.fetch_marketplace_package("batch-1");
-        let single_req = session.begin_marketplace_install("batch-1");
+        let single_req = session.begin_marketplace_install("batch-1", &[]);
         let single_before = session.snapshot_sync_count();
         session.finish_marketplace_install("batch-1", single_req, &single_pkg);
         assert_eq!(

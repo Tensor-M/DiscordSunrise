@@ -1,6 +1,7 @@
 import { parseJsonOrNull } from "../json.ts";
 import type { HandlerId, NodeId, Snowflake, StyleProps, UiEvent, UiNode } from "../types.ts";
 import { allocateHandlerId, normalizeStyle, type VNode, type VNodeStyle } from "../ui.ts";
+import type { ContextMenuClient } from "./context-menu.ts";
 import type { DrawnHandlers } from "./drawn-handlers.ts";
 
 export interface Decorator {
@@ -52,14 +53,11 @@ export interface RawDecorate {
   canShowMenuTranslate?(): boolean;
   showMenuTranslate?(handlerId: HandlerId): void;
   hideMenuTranslate?(handlerId: HandlerId): void;
-  canAddMessageMenuItem?(): boolean;
-  addMessageMenuItem?(label: string, icon: string | null, handlerId: HandlerId): void;
-  showMessageMenuItem?(handlerId: HandlerId, idsJson: string | null, isShown: boolean): void;
-  removeMessageMenuItem?(handlerId: HandlerId): void;
 }
 
 interface DecorateHost {
   raw(): RawDecorate | undefined;
+  menu: ContextMenuClient;
   onEvent(handlerId: HandlerId, handler: (event: UiEvent) => void): void;
   flatten(tree: VNode | null): { root: NodeId | null; nodes: UiNode[]; handlers: Map<HandlerId, unknown> };
   handlers(): DrawnHandlers;
@@ -106,34 +104,20 @@ export function createDecorate(host: DecorateHost): DecorateClient {
       return item.stop;
     },
     addMessageMenuItem({ label, icon, onClick }) {
-      const raw = host.raw();
-      if (!raw?.canAddMessageMenuItem?.()) return null;
-      const handlerId = allocateHandlerId();
-      const running = host.running();
-      const listener = host.handlers().drawings();
-      host.onEvent(handlerId, (event) => {
-        if (!running.has(item) || typeof event !== "object" || !("Submit" in event)) return;
-        onClick(event.Submit);
+      if (!host.menu.canAddContextMenuItem("message")) return null;
+      const shown = new Set<Snowflake>();
+      const stop = host.menu.addContextMenuItem({
+        id: `message-${allocateHandlerId()}`,
+        label,
+        icon,
+        show: ({ messageId }) => shown.has(messageId!),
+        onClick: ({ messageId }) => onClick(messageId!),
       });
-      host.handlers().bound(handlerId);
-      listener.set("message-menu", [handlerId]);
-      raw.addMessageMenuItem!(label, icon ?? null, handlerId);
-      const idsJson = (ids: Snowflake | Snowflake[]) => JSON.stringify([ids].flat().map(String));
-      const item: Decorator = {
-        refresh() {},
-        stop() {
-          if (!running.delete(item)) return;
-          host.raw()?.removeMessageMenuItem?.(handlerId);
-          listener.dropAll();
-        },
-      };
-      running.add(item);
       return {
-        show: (ids) => void (running.has(item) && host.raw()?.showMessageMenuItem?.(handlerId, idsJson(ids), true)),
+        show: (ids) => [ids].flat().forEach((id) => shown.add(String(id))),
         hide: (ids) =>
-          void (running.has(item) &&
-            host.raw()?.showMessageMenuItem?.(handlerId, ids === undefined ? null : idsJson(ids), false)),
-        stop: item.stop,
+          ids === undefined ? shown.clear() : [ids].flat().forEach((id) => shown.delete(String(id))),
+        stop,
       };
     },
     decorate(prefix, draw, options) {

@@ -28,6 +28,10 @@ pub enum LauncherError {
     SandboxViolation(String),
     #[error("hook solver error: {0}")]
     HookSolver(String),
+    #[error("the new Discord turns features off, open sunrise.exe to choose")]
+    AsksForVersion,
+    #[error("{0}")]
+    NotEverythingFound(String),
     #[error("win32 api failed ({api}): code {code}")]
     Win32 { api: &'static str, code: u32 },
     #[error("short write in {api}: wrote {written} of {expected} bytes")]
@@ -40,8 +44,6 @@ pub enum LauncherError {
     InvalidArg(String),
     #[error("update error: {0}")]
     Update(#[from] sunrise_hooks::HooksError),
-    #[error("timed out: {0}")]
-    Timeout(String),
     #[error("failed to close Discord: {0}")]
     CloseDiscord(String),
 }

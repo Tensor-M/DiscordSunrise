@@ -1,0 +1,47 @@
+/**
+ * @name Minimal
+ * @description Almost black, without the Nitro, Shop and Quests rows
+ */
+
+:root {
+  --background-primary: #141416;
+  --background-secondary: #18181b;
+  --background-secondary-alt: #161619;
+  --background-tertiary: #111113;
+  --background-floating: #202024;
+  --background-accent: #2c2c32;
+  --background-modifier-hover: rgba(255, 255, 255, 0.06);
+  --background-modifier-active: rgba(255, 255, 255, 0.11);
+  --background-modifier-selected: rgba(255, 255, 255, 0.14);
+  --background-modifier-accent: rgba(255, 255, 255, 0.1);
+  --input-background: #1c1c20;
+  --channeltextarea-background: #1e1e22;
+  --modal-background: #19191d;
+  --text-normal: #ededef;
+  --text-muted: #8a8a93;
+  --text-link: #8fb8ff;
+  --header-primary: #fafafa;
+  --header-secondary: #a1a1aa;
+  --channels-default: #94949e;
+  --text-positive: #4ade80;
+  --text-warning: #fbbf24;
+  --text-danger: #f87171;
+  --brand-500: #6366f1;
+  --brand-560: #7578f5;
+  --brand-600: #4f52d6;
+  --interactive-normal: #b4b4bd;
+  --interactive-hover: #f4f4f5;
+  --interactive-active: #ffffff;
+  --interactive-muted: #52525b;
+  --status-positive: #22c55e;
+  --status-warning: #eab308;
+  --status-danger: #ef4444;
+  --scrollbar-thin-thumb: #303036;
+  --scrollbar-auto-thumb: #303036;
+}
+
+#dm-nitro-row,
+#dm-shop-row,
+#dm-quests {
+  display: none;
+}

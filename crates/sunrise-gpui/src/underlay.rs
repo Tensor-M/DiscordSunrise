@@ -224,32 +224,6 @@ impl UnderlayWallpaper {
         })
     }
 
-    pub fn set_solid_test_frame(
-        &mut self,
-        width: u32,
-        height: u32,
-        rgba: [u8; 4],
-        opacity: f32,
-        blur_px: f32,
-    ) {
-        let count = (width as usize).saturating_mul(height as usize);
-        let mut raw = Vec::with_capacity(count * 4);
-        for _ in 0..count {
-            raw.extend_from_slice(&rgba);
-        }
-        self.frames = vec![DecodedWallpaperFrame {
-            width,
-            height,
-            rgba_premultiplied: premultiply_rgba(&raw),
-            delay_ms: 0,
-        }];
-        self.current_frame = 0;
-        self.elapsed_ms = 0;
-        self.opacity = opacity.clamp(0.0, 1.0);
-        self.blur_px = blur_px.max(0.0);
-        self.dirty = true;
-    }
-
     pub fn clear(&mut self) {
         self.frames.clear();
         self.current_frame = 0;

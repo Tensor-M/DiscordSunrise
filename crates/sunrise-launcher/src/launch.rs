@@ -7,12 +7,15 @@ use crate::discord::{find_running, open_without_sunrise, phoenix_args, uses_phoe
 use crate::error::LauncherError;
 use crate::injector::SpawnRequest;
 use crate::links::{Places, point_to_sunrise};
+use crate::old_discord::pick_to_open;
 use crate::phoenix_locator::{
     boot_state_path, quarantine_store_path, resolve_core_dll, resolve_phoenix_in_dir,
 };
 use crate::setup::{delete_old_files, is_installed};
 use crate::updates::install_update;
 use crate::watchdog::{LaunchOutcome, WatchdogConfig, run_watched_launch};
+
+const OLD_DISCORD_VAR: &str = "SUNRISE_OLD_DISCORD";
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
@@ -34,7 +37,12 @@ pub enum Opened {
 
 pub fn open_discord(options: &LaunchOptions, places: &Places) -> Result<Opened, LauncherError> {
     if let Some(exe) = &options.exe {
-        return open_with_sunrise(options, places, exe, options.args.clone())
+        let newest = resolve_phoenix_in_dir(&places.discord_dir).ok();
+        let exe = match newest.filter(|newest| is_installed(places) && newest.exe_path == *exe) {
+            Some(newest) => pick_to_open(places, newest)?.exe_path,
+            None => exe.clone(),
+        };
+        return open_with_sunrise(options, places, &exe, options.args.clone())
             .map(Opened::WithSunrise);
     }
 
@@ -46,6 +54,9 @@ pub fn open_discord(options: &LaunchOptions, places: &Places) -> Result<Opened, 
         let _ = point_to_sunrise(places);
     }
     let opened = open_newest(options, places).or_else(|err| {
+        if matches!(err, LauncherError::AsksForVersion) {
+            return Err(err);
+        }
         tracing::warn!(%err, "opening Discord without Sunrise");
         open_without_sunrise(&places.discord_exe(), &options.args)
             .map(|pid| Opened::WithoutSunrise { pid })
@@ -71,7 +82,11 @@ fn open_newest(options: &LaunchOptions, places: &Places) -> Result<Opened, Launc
         let pid = open_without_sunrise(&places.discord_exe(), &options.args)?;
         return Ok(Opened::WithoutSunrise { pid });
     }
-    let exe = resolve_phoenix_in_dir(&places.discord_dir)?.exe_path;
+    let mut phoenix = resolve_phoenix_in_dir(&places.discord_dir)?;
+    if is_installed(places) {
+        phoenix = pick_to_open(places, phoenix)?;
+    }
+    let exe = phoenix.exe_path;
     let args = phoenix_args(&options.args);
     if !find_running(&places.discord_dir).is_empty() {
         let pid = open_without_sunrise(&exe, &args)?;
@@ -106,6 +121,9 @@ fn open_with_sunrise(
             self_exe.to_string_lossy().into_owned(),
         );
     }
+    let is_old = is_installed(places)
+        && resolve_phoenix_in_dir(&places.discord_dir).is_ok_and(|newest| newest.exe_path != exe);
+    env_overrides.insert(OLD_DISCORD_VAR.to_owned(), u8::from(is_old).to_string());
     if options.background {
         env_overrides.insert("SUNRISE_BACKGROUND".to_owned(), "1".to_owned());
     }

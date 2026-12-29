@@ -1,17 +1,14 @@
-pub mod ca;
 mod current_call;
 pub mod error;
 pub mod fetch;
 pub(crate) mod http_client;
 pub mod marketplace;
 pub mod proto;
-pub mod proxy;
 pub mod rest;
 mod presences;
 mod server_mutes;
 pub mod shadow_store;
 pub mod storage;
-pub mod stream_codec;
 pub mod telemetry_blocker;
 pub mod vault;
 
@@ -20,10 +17,6 @@ use std::sync::Arc;
 
 use sunrise_abi::{BridgeError, StorageProvider};
 
-pub use ca::{
-    ALLOWED_PROXY_HOSTS, EphemeralCa, LeafCertBundle, is_allowed_proxy_host,
-    is_valid_dns_hostname, normalize_dns_host, sha256_bytes,
-};
 pub use error::DataError;
 pub use fetch::{FETCH_TIMEOUT, FetchOptions, FetchReply, PluginHttp};
 pub use marketplace::{
@@ -36,15 +29,14 @@ pub use marketplace::{
     validate_plugin_id, validate_relative_path, verify_sha256_hex, version_satisfies,
 };
 pub use proto::{
-    DEFAULT_SYNTHETIC_QUEUE_CAP, EventPredicate, GatewayDirection, GatewayHook, GatewayMeta,
+    EventPredicate, GatewayHook, GatewayMeta,
     GatewayPipeline, GatewayPipelineMetrics, HIGH_FREQUENCY_EVENTS, HookRegistrationId,
     extract_gateway_meta, is_high_frequency_event, parse_snowflake_value,
 };
-pub use proxy::{LoopbackProxy, LoopbackProxyConfig, UpstreamOverride};
 pub use rest::{
-    BucketState, HttpRestTransport, RateLimitTracker, RestAllowlist, RestHookId, RestHookOutcome,
+    BucketState, HttpRestTransport, RateLimitTracker, RestAllowlist, RestHookOutcome,
     RestPipeline, RestResponseHookOutcome, RestTransport, TokenBlindRestClient, TransportDone,
-    is_scrubbed_header, route_bucket_key, scrub_btree_headers, scrub_header_map,
+    is_scrubbed_header, route_bucket_key, scrub_btree_headers,
     scrub_request_for_plugin, scrub_response_for_plugin,
 };
 pub use shadow_store::{
@@ -54,10 +46,6 @@ pub use shadow_store::{
 pub use storage::{
     DEFAULT_MAX_CONFIG_BYTES, DEFAULT_PLUGIN_QUOTA_BYTES, JsonConfigStore, MAX_SEGMENT_BYTES,
     RedbKvStore, atomic_write_file, validate_segment,
-};
-pub use stream_codec::{
-    GatewayCompression, GatewayStreamRelay, InboundWireResult, SeqTracker, ZLIB_FLUSH_SUFFIX,
-    ZlibStreamCompressor, ZlibStreamDecompressor, ZstdStreamCompressor, ZstdStreamDecompressor,
 };
 pub use telemetry_blocker::{
     BLOCKED_TELEMETRY_HOSTS, BLOCKED_TELEMETRY_PATH_PREFIXES, BlockedCategory, TelemetryBlockStats,

@@ -25,6 +25,8 @@ pub struct WallpaperSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontFaceSpec {
     pub family: String,
+    #[serde(default)]
+    pub own_name: String,
     pub ttf_bytes: Arc<[u8]>,
     pub weight: u16,
     pub italic: bool,
@@ -312,6 +314,10 @@ pub struct CompiledStylesheet {
     pub metadata: ThemeMetadata,
     pub interner: SymbolInterner,
     pub tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    pub light_tokens: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub root_font: Option<String>,
     pub wallpaper: Option<WallpaperSpec>,
     pub fonts: Vec<FontFaceSpec>,
     pub keyframes: BTreeMap<String, KeyframeDef>,
@@ -327,6 +333,8 @@ impl Default for CompiledStylesheet {
             metadata: ThemeMetadata::default(),
             interner: SymbolInterner::default(),
             tokens: BTreeMap::new(),
+            light_tokens: None,
+            root_font: None,
             wallpaper: None,
             fonts: Vec::new(),
             keyframes: BTreeMap::new(),

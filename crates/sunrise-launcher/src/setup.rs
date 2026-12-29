@@ -7,15 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use sunrise_abi::{BootStage, SunriseCaps};
+use sunrise_abi::BootStage;
+use sunrise_hooks::missing_features;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::discord::{RunningDiscord, find_running, uses_phoenix};
 use crate::error::LauncherError;
 use crate::links::{Places, point_to_discord, point_to_sunrise};
-use crate::phoenix_locator::{
-    PhoenixInstall, locator_cache_path, quarantine_store_path, resolve_phoenix_in_dir,
+use crate::old_discord::{
+    CHOICE_FILE, NEXT_CACHE_FILE, Offer, Pick, find_locators, pick_discord,
 };
+use crate::phoenix_locator::{PhoenixInstall, quarantine_store_path, resolve_phoenix_in_dir};
 use crate::registry;
 use crate::shortcut::{Shortcut, save_shortcut};
 use crate::updates::find_update;
@@ -36,6 +38,8 @@ const LEFTOVER_FILES: &[&str] = &[
     "boot-state.mmap",
     "locators.cache.json",
     "quarantine.json",
+    CHOICE_FILE,
+    NEXT_CACHE_FILE,
     "telemetry_chokes.cache.json",
 ];
 const LEFTOVER_FOLDERS: &[&str] = &["logs", "update", "wasm-cache"];
@@ -64,6 +68,8 @@ pub struct Status {
     pub running: Vec<RunningDiscord>,
     pub needs_restart: bool,
     pub new_version: Option<String>,
+    pub keeps_old_discord: bool,
+    pub offer: Option<Offer>,
 }
 
 fn read_record(places: &Places) -> Option<InstallRecord> {
@@ -83,8 +89,20 @@ fn find_phoenix(places: &Places) -> Option<PhoenixInstall> {
 }
 
 pub fn get_status(places: &Places) -> Status {
-    let phoenix = find_phoenix(places);
+    let mut phoenix = find_phoenix(places);
     let installed = read_record(places);
+    let mut keeps_old_discord = false;
+    let mut offer = None;
+    if let Some(newest) = phoenix.as_ref().filter(|_| installed.is_some()) {
+        match pick_discord(places, newest, false) {
+            Pick::Newest => {}
+            Pick::Ask(asked) => offer = Some(asked),
+            Pick::Old(old) => {
+                keeps_old_discord = true;
+                phoenix = Some(old);
+            }
+        }
+    }
     let core = places.sunrise_dir.join(CORE_DLL);
     let state = if !places.discord_exe().is_file() {
         State::NoDiscord
@@ -120,17 +138,25 @@ pub fn get_status(places: &Places) -> Status {
                 .iter()
                 .any(|discord| discord.has_sunrise && discord.started_ms >= core_changed),
         running,
+        keeps_old_discord,
+        offer,
     }
 }
 
-pub fn count_missing_features(places: &Places) -> Option<usize> {
-    let phoenix = find_phoenix(places)?;
-    let cache = locator_cache_path(&places.sunrise_dir);
-    let cache = is_installed(places).then_some(cache.as_path());
-    let found = sunrise_hooks::resolve_binary(&phoenix.exe_path, cache, None, None).ok()?;
-    let missing = SunriseCaps::all_verified() - found.caps();
+pub fn find_missing_features(places: &Places) -> Option<Vec<&'static str>> {
+    let mut phoenix = find_phoenix(places)?;
+    if is_installed(places)
+        && let Pick::Old(old) = pick_discord(places, &phoenix, true)
+    {
+        phoenix = old;
+    }
+    let mut found = find_locators(places, &phoenix.exe_path, true)?;
     let crashes = QuarantineStore::load(&quarantine_store_path(&places.sunrise_dir));
-    Some(missing.names().len() + crashes.quarantined_hooks.len())
+    let core = places.sunrise_dir.join(CORE_DLL);
+    if crashes.made_for == build_key(&phoenix.exe_path, Some(&core)) {
+        found.quarantined_hooks = crashes.quarantined_hooks;
+    }
+    Some(missing_features(&found))
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +325,7 @@ fn put_everything(
     cleanup_backups(backups);
     backups.clear();
     QuarantineStore::default().save_atomic(&quarantine_store_path(&places.sunrise_dir))?;
+    let _ = std::fs::remove_file(places.sunrise_dir.join(NEXT_CACHE_FILE));
     std::fs::create_dir_all(&places.start_menu)?;
     save_shortcut(
         &app_shortcut(places),
