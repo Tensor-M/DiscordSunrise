@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use sunrise_abi::{
-    A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir, FontFaceSpec,
+    A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir,
     IntrinsicSize, KeyframeDef, KeyframeStop, LayerOrder, LengthValue, LocatorTable, OverflowValue,
     PluginManifest, PluginPermission, PluginSettingDef, PositionValue, SLOT_CONTEXT_MENU,
     SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
@@ -21,20 +21,16 @@ use sunrise_gpui::dcomp::{
     patch_swapchain_desc_for_underlay, root_clear_color, sanitize_present_parameters,
 };
 use sunrise_gpui::drawer::{DrawerPluginEntry, DrawerTab, DrawerThemeEntry};
-use sunrise_gpui::fonts::{FontManager, is_valid_sfnt_font};
 use sunrise_gpui::picker::{ElementPicker, build_sunrise_selector, compute_box_model};
 use sunrise_gpui::scope_tree::{
     PHOENIX_TAFFY_DISPLAY_NONE_BYTE, ScopeTree, TaffyGeometrySnapshot, extract_trailing_snowflake,
 };
 use sunrise_gpui::seams::{
     A11Y_NODE_ROLE_OFFSET, A11Y_NODE_STATE_OFFSET, A11Y_NODE_STRIDE, A11Y_STATE_MODAL_BIT,
-    BoxModelOwner, MANA_PALETTE_STRUCT_SIZE, ManaPalettePoolEntry64, ManaPalettePoolEntry80,
-    ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher, TAFFY_NODE_CACHE_DIRTY_OFFSET,
-    TAFFY_NODE_DISPLAY_OFFSET, TAFFY_NODE_GENERATION_OFFSET, TAFFY_SLOTMAP_NODE_STRIDE,
-    canonical_phoenix_style_map, encode_gpui_length, flush_mana_palette_pool_64,
-    flush_mana_palette_pool_80, parse_a11y_tree_node, patch_mana_palette_buffer,
-    patch_taffy_slot_node,
+    BoxModelOwner, ManaThemeTokens, STYLE_REFINEMENT_SIZE, StyleRefinementPatcher,
+    canonical_phoenix_style_map, encode_gpui_length, parse_a11y_tree_node,
 };
+use sunrise_gpui::theme_colors::ThemeColors;
 use sunrise_gpui::slots::{
     BoundsTreeSnapshot, MapTemplateContext, SlotRegistry, TemplateEvalContext,
     evaluate_template_to_node, evaluate_template_tree,
@@ -421,18 +417,6 @@ fn style_refinement_640b_patcher_and_single_owner_handoff() {
     assert_eq!(visual_only_buf[631], 0);
     assert_eq!(u32::from_le_bytes(visual_only_buf[336..340].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(visual_only_buf[340..344].try_into().unwrap()), 0);
-
-    let mut taffy_slot = vec![0u8; TAFFY_SLOTMAP_NODE_STRIDE];
-    taffy_slot[TAFFY_NODE_GENERATION_OFFSET..TAFFY_NODE_GENERATION_OFFSET + 4]
-        .copy_from_slice(&7u32.to_le_bytes());
-    let hide = TaffyPatch {
-        display: Some(DisplayValue::None),
-        ..Default::default()
-    };
-    assert!(!patch_taffy_slot_node(&mut taffy_slot, 99, &hide));
-    assert!(patch_taffy_slot_node(&mut taffy_slot, 7, &hide));
-    assert_eq!(taffy_slot[TAFFY_NODE_DISPLAY_OFFSET], 4);
-    assert_eq!(taffy_slot[TAFFY_NODE_CACHE_DIRTY_OFFSET], 1);
 }
 
 #[test]
@@ -817,7 +801,7 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
 }
 
 #[test]
-fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio() {
+fn underlay_png_decoding_animation_clock_picker_wndproc_and_webview_studio() {
     // Other tests turn motion off for the whole process.
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
@@ -899,21 +883,6 @@ fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio
     assert!((op - 0.5).abs() < 0.05);
     assert!((CubicBezier::EASE.sample(0.5) - 0.8).abs() < 0.15);
 
-    let fm = FontManager::new();
-    assert!(!is_valid_sfnt_font(b"not a font"));
-    let fake_ttf = [0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    assert!(is_valid_sfnt_font(&fake_ttf));
-    let key = fm
-        .register_font(&FontFaceSpec {
-            family: "SunriseMono".to_owned(),
-            ttf_bytes: Arc::from(fake_ttf),
-            weight: 400,
-            italic: false,
-        })
-        .expect("register sfnt font");
-    assert!(key >= 1);
-    assert_eq!(fm.font_count(), 1);
-
     let mut raw_a11y = vec![0u8; A11Y_NODE_STRIDE];
     raw_a11y[A11Y_NODE_ROLE_OFFSET] = 7;
     raw_a11y[A11Y_NODE_STATE_OFFSET..A11Y_NODE_STATE_OFFSET + 4]
@@ -921,32 +890,6 @@ fn underlay_png_decoding_animation_clock_fonts_picker_wndproc_and_webview_studio
     let parsed_a11y = parse_a11y_tree_node(&raw_a11y, Some("Settings".to_owned())).unwrap();
     assert!(parsed_a11y.is_modal);
     assert_eq!(parsed_a11y.role_name, "dialog");
-
-    let mut pool80 = vec![ManaPalettePoolEntry80 {
-        hash_key: 1,
-        arc_palette_ptr: std::ptr::null_mut(),
-        saturation_bps: 100,
-        theme_mode: 0,
-        lru_stamp: 1,
-        reserved: [0; 48],
-    }];
-    let mut pool64 = vec![ManaPalettePoolEntry64 {
-        hash_key: 2,
-        arc_palette_ptr: std::ptr::null_mut(),
-        saturation_bps: 100,
-        theme_mode: 0,
-        lru_stamp: 1,
-        reserved: [0; 32],
-    }];
-    assert_eq!(flush_mana_palette_pool_80(&mut pool80), 1);
-    assert_eq!(flush_mana_palette_pool_64(&mut pool64), 1);
-
-    let mut palette_buf = vec![0u8; MANA_PALETTE_STRUCT_SIZE];
-    let mut offsets = BTreeMap::new();
-    offsets.insert("bg.primary".to_owned(), 64);
-    let mut tokens = ManaThemeTokens::default();
-    tokens.translucent_root_alpha = Some(0.6);
-    assert_eq!(patch_mana_palette_buffer(&mut palette_buf, &tokens, &offsets), 1);
 
     let mut picker_tree = ScopeTree::new();
     picker_tree.begin_frame();
@@ -1076,16 +1019,6 @@ fn animated_gif_underlay_directwrite_com_registration_and_three_layer_invalidati
     assert!(wp.tick(60));
     assert_eq!(wp.current_frame, 0);
 
-    let dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory = unsafe {
-        windows::Win32::Graphics::DirectWrite::DWriteCreateFactory(
-            windows::Win32::Graphics::DirectWrite::DWRITE_FACTORY_TYPE_SHARED,
-        )
-    }
-    .expect("create shared IDWriteFactory");
-    let fm = FontManager::new();
-    fm.attach_factory(dwrite_factory)
-        .expect("register custom IDWriteFontCollectionLoader on real DirectWrite factory");
-
     let mut locators = LocatorTable::default();
     locators.set_caps(SunriseCaps::tier0() | SunriseCaps::tier1() | SunriseCaps::tier2());
     let sub = GpuiSubsystem::new(locators, None);
@@ -1104,16 +1037,11 @@ fn animated_gif_underlay_directwrite_com_registration_and_three_layer_invalidati
 }
 
 #[test]
-fn phoenix_element_id_sso_static_arc_and_live_detour_abis() {
+fn phoenix_element_id_sso_static_and_arc() {
     let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     use sunrise_gpui::scope_tree::{
         PHOENIX_ELEMENT_ID_SIZE, PHOENIX_ELEMENT_ID_TAG_NAME, PHOENIX_SHARED_STRING_ARC_FLAG,
-        PHOENIX_SHARED_STRING_STATIC_FLAG, install_seam3_orig_ptrs, read_phoenix_element_id,
-        sunrise_taffy_compute_child_layout_detour,
-    };
-    use sunrise_gpui::seams::{
-        install_seam1_orig_ptrs, sunrise_mana_palette_pool_64_detour,
-        sunrise_mana_palette_pool_80_detour,
+        PHOENIX_SHARED_STRING_STATIC_FLAG, read_phoenix_element_id,
     };
 
     let mut sso_buf = [0u8; PHOENIX_ELEMENT_ID_SIZE];
@@ -1162,73 +1090,6 @@ fn phoenix_element_id_sso_static_arc_and_live_detour_abis() {
     invalid_tag_buf[8] = 99;
     assert_eq!(unsafe { read_phoenix_element_id(invalid_tag_buf.as_ptr()) }, None);
 
-    unsafe extern "C" fn mock_pool(
-        out_sret: *mut u8,
-        pool_ctx: *mut u8,
-        key_ptr: *const u8,
-    ) -> *mut u8 {
-        unsafe {
-            *(out_sret as *mut usize) = pool_ctx as usize;
-            *(out_sret.add(8) as *mut usize) = key_ptr as usize;
-        }
-        out_sret
-    }
-
-    install_seam1_orig_ptrs(
-        std::ptr::null_mut(),
-        mock_pool as *mut std::ffi::c_void,
-        mock_pool as *mut std::ffi::c_void,
-    );
-    let mut sret_80 = [0u8; 48];
-    let mut sret_64 = [0u8; 48];
-    let fake_ctx = 0x1234_5678_9abcusize as *mut u8;
-    let fake_key = 0x7fff_0001_2345usize as *const u8;
-    let r80 = unsafe { sunrise_mana_palette_pool_80_detour(sret_80.as_mut_ptr(), fake_ctx, fake_key) };
-    let r64 = unsafe { sunrise_mana_palette_pool_64_detour(sret_64.as_mut_ptr(), fake_ctx, fake_key) };
-    assert_eq!(r80, sret_80.as_mut_ptr());
-    assert_eq!(r64, sret_64.as_mut_ptr());
-    assert_eq!(usize::from_le_bytes(sret_80[0..8].try_into().unwrap()), fake_ctx as usize);
-    assert_eq!(usize::from_le_bytes(sret_80[8..16].try_into().unwrap()), fake_key as usize);
-    assert_eq!(usize::from_le_bytes(sret_64[8..16].try_into().unwrap()), fake_key as usize);
-
-    unsafe extern "C" fn mock_compute_child(
-        out_layout: *mut u8,
-        ctx_arg: *mut u8,
-        tree_ref: *mut u8,
-        node_id: u64,
-        inputs: *const u8,
-    ) -> *mut u8 {
-        unsafe {
-            *(out_layout as *mut usize) = ctx_arg as usize;
-            *(out_layout.add(8) as *mut usize) = tree_ref as usize;
-            *(out_layout.add(16) as *mut u64) = node_id;
-            *(out_layout.add(24) as *mut usize) = inputs as usize;
-        }
-        out_layout
-    }
-
-    install_seam3_orig_ptrs(
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        mock_compute_child as *mut std::ffi::c_void,
-    );
-    let mut out_layout = [0u8; 32];
-    let fake_inputs = 0x7fff_dead_beefusize as *const u8;
-    let r_layout = unsafe {
-        sunrise_taffy_compute_child_layout_detour(
-            out_layout.as_mut_ptr(),
-            0x1111usize as *mut u8,
-            0x2222usize as *mut u8,
-            0x5555_6666_7777u64,
-            fake_inputs,
-        )
-    };
-    assert_eq!(r_layout, out_layout.as_mut_ptr());
-    assert_eq!(usize::from_le_bytes(out_layout[0..8].try_into().unwrap()), 0x1111);
-    assert_eq!(usize::from_le_bytes(out_layout[8..16].try_into().unwrap()), 0x2222);
-    assert_eq!(u64::from_le_bytes(out_layout[16..24].try_into().unwrap()), 0x5555_6666_7777u64);
-    assert_eq!(usize::from_le_bytes(out_layout[24..32].try_into().unwrap()), fake_inputs as usize);
 }
 
 #[test]
@@ -1307,124 +1168,6 @@ fn dcomp_multi_device_isolation_and_per_vtable_commit_dispatch() {
         dev2_as_dev3.Commit().expect("dev2 dev3 commit");
     }
     assert_eq!(commit_hits.load(Ordering::Acquire), 5);
-}
-
-#[test]
-fn seam3_idle_fast_path_and_once_per_frame_compute_gate() {
-    let _detour_guard = GLOBAL_DETOUR_TEST_LOCK.lock();
-    use parking_lot::RwLock;
-    use sunrise_gpui::scope_tree::{
-        PHOENIX_ELEMENT_ID_SIZE, PHOENIX_ELEMENT_ID_TAG_NAME, is_seam3_active,
-        on_seam3_frame_committed, register_global_scope_tree, seam3_eval_count, set_seam3_active,
-        sunrise_elem_id_guard_drop_detour, sunrise_elem_id_push_detour,
-        sunrise_taffy_compute_child_layout_detour, sunrise_taffy_node_style_detour,
-    };
-
-    let tree = Arc::new(RwLock::new(ScopeTree::new()));
-    register_global_scope_tree(tree.clone());
-
-    let mut sso_buf = [0u8; PHOENIX_ELEMENT_ID_SIZE];
-    let label = b"message-row-42";
-    sso_buf[0] = PHOENIX_ELEMENT_ID_TAG_NAME;
-    sso_buf[8] = label.len() as u8;
-    sso_buf[9..9 + label.len()].copy_from_slice(label);
-
-    set_seam3_active(false);
-    assert!(!is_seam3_active());
-    let eval_before_idle = seam3_eval_count();
-    let mut out_layout = [0u8; 64];
-    for i in 0..1000u64 {
-        unsafe {
-            sunrise_elem_id_push_detour(std::ptr::null_mut(), sso_buf.as_ptr());
-            let _ = sunrise_taffy_node_style_detour(
-                std::ptr::null_mut(),
-                i + 1,
-                std::ptr::null(),
-                16.0,
-                1.0,
-                std::ptr::null(),
-                0,
-            );
-            sunrise_elem_id_guard_drop_detour(std::ptr::null_mut());
-            let _ = sunrise_taffy_compute_child_layout_detour(
-                out_layout.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                i + 1,
-                std::ptr::null(),
-            );
-        }
-    }
-    assert_eq!(seam3_eval_count(), eval_before_idle);
-    assert!(tree.read().nodes().is_empty());
-
-    let mut sheet = compile_stylesheet(r#"[id^="message-row-"] { margin: 4px; }"#);
-    sheet.id = "perf-gate-test".to_owned();
-    sheet.layer_order = LayerOrder::User;
-    tree.write().upsert_stylesheet(sheet);
-
-    set_seam3_active(true);
-    on_seam3_frame_committed();
-    unsafe {
-        sunrise_elem_id_push_detour(std::ptr::null_mut(), sso_buf.as_ptr());
-        let _ = sunrise_taffy_node_style_detour(
-            std::ptr::null_mut(),
-            77,
-            std::ptr::null(),
-            16.0,
-            1.0,
-            std::ptr::null(),
-            0,
-        );
-        sunrise_elem_id_guard_drop_detour(std::ptr::null_mut());
-    }
-    assert_eq!(tree.read().nodes().len(), 1);
-
-    let eval_before_frame1 = seam3_eval_count();
-    for i in 0..500u64 {
-        unsafe {
-            let _ = sunrise_taffy_compute_child_layout_detour(
-                out_layout.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                77 + (i % 3),
-                std::ptr::null(),
-            );
-        }
-    }
-    assert_eq!(seam3_eval_count(), eval_before_frame1 + 1);
-    assert_eq!(tree.read().eval_count(), 1);
-
-    on_seam3_frame_committed();
-    unsafe {
-        sunrise_elem_id_push_detour(std::ptr::null_mut(), sso_buf.as_ptr());
-        let _ = sunrise_taffy_node_style_detour(
-            std::ptr::null_mut(),
-            88,
-            std::ptr::null(),
-            16.0,
-            1.0,
-            std::ptr::null(),
-            0,
-        );
-        sunrise_elem_id_guard_drop_detour(std::ptr::null_mut());
-    }
-    assert_eq!(tree.read().nodes().len(), 1);
-    let eval_before_frame2 = seam3_eval_count();
-    for _ in 0..250 {
-        unsafe {
-            let _ = sunrise_taffy_compute_child_layout_detour(
-                out_layout.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                88,
-                std::ptr::null(),
-            );
-        }
-    }
-    assert_eq!(seam3_eval_count(), eval_before_frame2 + 1);
-    assert_eq!(tree.read().eval_count(), 2);
-    set_seam3_active(false);
 }
 
 #[test]
@@ -7789,7 +7532,7 @@ fn batch_upsert_stylesheets_rebuilds_index_and_side_effects_once_preserving_casc
         "GpuiSubsystem::upsert_stylesheets must apply merged side effects once"
     );
     assert_eq!(
-        sub.seams.theme_tokens.read().background_primary,
+        ThemeColors::of(sub.scope_tree.read().merged_stylesheet()).dark["bg-primary"],
         [0x44, 0x55, 0x66, 255]
     );
     assert_eq!(

@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use sunrise_abi::{ColorValue, LocatorTable, OFF_MANA_PALETTE_SIZE, RVA_MANA_PALETTE_GET_TOKEN};
+use sunrise_abi::{
+    ColorValue, LocatorTable, OFF_MANA_PALETTE_SIZE, RVA_MANA_CX_THEME, RVA_MANA_PALETTE_GET_TOKEN,
+};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
@@ -18,9 +20,11 @@ pub const DEFAULT_MANA_PALETTE_SIZE: usize = 3012;
 pub const DEFAULT_THEME_REDUCED_MOTION_OFFSET: usize = 0xB3;
 const PALETTE_PROBE_TOKEN: &str = "background-base-lower";
 
+pub type FnManaCxTheme = unsafe extern "C" fn(app: *mut u8) -> *mut u8;
 pub type FnManaPaletteGetToken =
     unsafe extern "C" fn(palette: *const c_void, name_ptr: *const u8, name_len: usize) -> *const u32;
 
+static MANA_CX_THEME_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static MANA_PALETTE_GET_TOKEN_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static LIVE_PALETTE_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static LIVE_THEME_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -32,7 +36,6 @@ static HAS_REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static KNOWN_REDUCED_MOTION: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 const REDUCED_MOTION_MAX_AGE: Duration = Duration::from_millis(250);
 
-/// Tokens as Discord's current theme defines them, without the user's CSS on top.
 static LIVE_BASE_TOKENS: RwLock<Option<ManaThemeTokens>> = RwLock::new(None);
 static LIVE_PALETTE_HASH: AtomicU64 = AtomicU64::new(0);
 
@@ -345,7 +348,6 @@ pub struct ManaThemeTokens {
     pub status_positive: [u8; 4],
     pub status_warning: [u8; 4],
     pub status_danger: [u8; 4],
-    pub translucent_root_alpha: Option<f32>,
     pub custom_overrides: BTreeMap<String, [u8; 4]>,
     pub background_base: [u8; 4],
     pub background_surface_high: [u8; 4],
@@ -388,7 +390,6 @@ impl Default for ManaThemeTokens {
             status_positive: [0x3D, 0x9E, 0x60, 0xFF],
             status_warning: [0xFD, 0xB8, 0x33, 0xFF],
             status_danger: [0xDA, 0x3E, 0x44, 0xFF],
-            translucent_root_alpha: None,
             custom_overrides: BTreeMap::new(),
             background_base: [0x1A, 0x1A, 0x1E, 0xFF],
             background_surface_high: [0x24, 0x24, 0x29, 0xFF],
@@ -419,75 +420,6 @@ impl Default for ManaThemeTokens {
 }
 
 impl ManaThemeTokens {
-    pub fn apply_token_map(&mut self, tokens: &BTreeMap<String, String>) {
-        for (key, value) in tokens {
-            let Some(rgba) = parse_css_rgba_token(value) else {
-                continue;
-            };
-            let norm = key
-                .trim_start_matches("--")
-                .replace(['-', '.'], "_")
-                .to_ascii_lowercase();
-            match norm.as_str() {
-                "background_base" | "bg_base" | "background_base_lower" => {
-                    self.background_base = rgba;
-                }
-                "background_primary" | "bg_primary" => self.background_primary = rgba,
-                "background_secondary" | "bg_secondary" | "bg_secondary_alt" => {
-                    self.background_secondary = rgba;
-                    self.surface_card = rgba;
-                }
-                "background_tertiary" | "bg_tertiary" | "bg_floating" => {
-                    self.background_tertiary = rgba;
-                }
-                "background_surface_high" | "surface_high" => self.background_surface_high = rgba,
-                "background_surface_higher" | "surface_higher" => {
-                    self.background_surface_higher = rgba;
-                }
-                "background_surface_highest" | "surface_highest" => {
-                    self.background_surface_highest = rgba;
-                }
-                "modal_background" | "modal_bg" => self.modal_background = rgba,
-                "modal_footer_background" | "modal_footer_bg" => {
-                    self.modal_footer_background = rgba;
-                }
-                "background_scrim" | "scrim" => self.background_scrim = rgba,
-                "surface_card" => self.surface_card = rgba,
-                "surface_hover" => self.surface_hover = rgba,
-                "text_normal" | "text_primary" | "text_header_primary" | "text_default" => {
-                    self.text_normal = rgba;
-                }
-                "text_secondary" | "text_header_secondary" | "text_subtle" => {
-                    self.text_secondary = rgba;
-                }
-                "text_muted" | "text_channels_default" => self.text_muted = rgba,
-                "brand_experiment" | "brand_500" | "brand_primary" | "accent" => {
-                    self.brand_experiment = rgba;
-                }
-                "brand_hover" | "brand_560" => self.brand_hover = rgba,
-                "interactive_normal" => self.interactive_normal = rgba,
-                "interactive_text_default" => self.interactive_text_default = rgba,
-                "interactive_hover" | "interactive_active" => self.interactive_hover = rgba,
-                "channeltextarea_background" | "bg_channel_textarea" | "bg_input" => {
-                    self.channeltextarea_background = rgba;
-                    self.input_background = rgba;
-                }
-                "border_subtle" => self.border_subtle = rgba,
-                "border_normal" => self.border_normal = rgba,
-                "border_strong" => self.border_strong = rgba,
-                "border_focus" | "input_border_active" => self.border_focus = rgba,
-                "status_positive" | "text_positive" => self.status_positive = rgba,
-                "status_warning" | "text_warning" => self.status_warning = rgba,
-                "status_danger" | "text_danger" => self.status_danger = rgba,
-                "green_toggle" => self.green_toggle = rgba,
-                "green_toggle_hover" => self.green_toggle_hover = rgba,
-                _ => {
-                    self.custom_overrides.insert(norm, rgba);
-                }
-            }
-        }
-    }
-
     pub fn color(&self, token: &ColorToken) -> [u8; 4] {
         match token {
             ColorToken::BgBase => self.background_base,
@@ -609,11 +541,13 @@ pub fn install_mana_palette_resolver_from_locators(
     wrap: impl Fn(usize) -> Option<usize>,
 ) {
     if module_base >= MIN_VALID_USER_PTR {
-        if let Some(rva) = locators.rva(RVA_MANA_PALETTE_GET_TOKEN) {
-            if rva > 0 {
-                if let Some(va) = wrap(module_base.saturating_add(rva as usize)) {
-                    MANA_PALETTE_GET_TOKEN_FN.store(va as *mut c_void, Ordering::Release);
-                }
+        for (key, slot) in [
+            (RVA_MANA_PALETTE_GET_TOKEN, &MANA_PALETTE_GET_TOKEN_FN),
+            (RVA_MANA_CX_THEME, &MANA_CX_THEME_FN),
+        ] {
+            let rva = locators.rva(key).filter(|rva| *rva > 0);
+            if let Some(va) = rva.and_then(|rva| wrap(module_base.saturating_add(rva as usize))) {
+                slot.store(va as *mut c_void, Ordering::Release);
             }
         }
     }
@@ -713,7 +647,7 @@ pub fn current_live_tokens() -> ManaThemeTokens {
     }
 }
 
-/// Discord's theme without user CSS, or the built-in Darker colours before one has been seen.
+/// Discord's theme as it is now, or the built-in Darker colours before one has been seen.
 pub fn live_base_tokens() -> ManaThemeTokens {
     LIVE_BASE_TOKENS.read().clone().unwrap_or_default()
 }
@@ -739,8 +673,6 @@ unsafe fn unwrap_theme_fields(theme: *const u8) -> *const c_void {
     unwrapped as *const c_void
 }
 
-/// Called with every theme lookup Discord makes, thousands of times per frame, so the common
-/// case has to stay at two loads and a compare.
 pub unsafe fn record_live_cx_theme(theme: *const u8) -> Option<*const c_void> {
     if (theme as usize) < MIN_VALID_USER_PTR {
         return None;
@@ -761,14 +693,29 @@ pub unsafe fn record_live_cx_theme(theme: *const u8) -> Option<*const c_void> {
     }
     LIVE_PALETTE_PTR.store(palette as *mut c_void, Ordering::Release);
     if LIVE_PALETTE_HASH.load(Ordering::Acquire) == 0 {
-        sync_live_tokens_if_changed();
+        read_live_tokens();
     }
     Some(palette)
+}
+
+fn look_up_theme() {
+    let app = crate::seams::latest_gpui_app_ptr();
+    let look_up = MANA_CX_THEME_FN.load(Ordering::Acquire);
+    if app.is_null() || look_up.is_null() || !crate::wndproc::is_on_ui_thread() {
+        return;
+    }
+    let look_up: FnManaCxTheme = unsafe { std::mem::transmute(look_up) };
+    unsafe { crate::settings_shell::record_wrapped_cx_theme(look_up(app.cast())) };
 }
 
 /// Re-reads Discord's palette if its colours changed. A theme switch can reuse the same memory,
 /// so the pointer alone does not tell.
 pub fn sync_live_tokens_if_changed() -> bool {
+    look_up_theme();
+    read_live_tokens()
+}
+
+fn read_live_tokens() -> bool {
     let palette = LIVE_PALETTE_PTR.load(Ordering::Acquire) as *const u8;
     let size = MANA_PALETTE_RESOLVED_SIZE.load(Ordering::Acquire);
     if MANA_PALETTE_GET_TOKEN_FN.load(Ordering::Acquire).is_null()

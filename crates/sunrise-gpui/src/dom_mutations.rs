@@ -1153,6 +1153,7 @@ pub unsafe extern "C" fn sunrise_div_request_layout_detour(
     sunrise_abi::ffi_guard!(
         "sunrise_div_request_layout_detour",
         {
+            crate::seams::note_gpui_app(app);
             if are_dom_mutations_active() && (drawable_div as usize) >= MIN_VALID_USER_PTR {
                 let div_ptr = unsafe { drawable_div.add(DRAWABLE_DIV_INNER_OFFSET) };
                 let inter_ptr = unsafe { *(div_ptr.add(8) as *const *const u8) };

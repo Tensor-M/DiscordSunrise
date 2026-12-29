@@ -38,6 +38,8 @@ pub mod slots;
 pub mod sidebar;
 mod smooth_scroll;
 pub mod splicer;
+pub mod theme_colors;
+pub mod theme_paint;
 pub mod theme_tokens;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -73,15 +75,14 @@ use crate::dcomp::{
 use crate::dom_mutations::{GuiMutationEngine, register_global_mutation_engine};
 use crate::drawer::{DrawerCommand, SafeModeDrawer};
 use crate::error::GpuiError;
-use crate::fonts::{FontManager, register_global_font_manager};
+use crate::fonts::{ThemeFonts, set_theme_fonts};
 use crate::live_overlay::{LiveOverlayHost, set_live_overlay_active_fast};
 use crate::picker::{ElementPicker, copy_text_to_windows_clipboard};
-use crate::scope_tree::{
-    ScopeTree, TopDownEvalReport, on_seam3_frame_committed, set_seam3_active,
-};
+use crate::scope_tree::{ScopeTree, TopDownEvalReport};
 use crate::seams::{SeamCoordinator, StyleRefinementPatcher};
 use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
+use crate::theme_colors::{ThemeColors, set_theme_colors, show_theme_soon};
 use crate::underlay::UnderlayWallpaper;
 use crate::webview_studio::{StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir};
 use crate::wndproc::{
@@ -109,7 +110,6 @@ pub struct GpuiSubsystem {
     pub underlay: Arc<RwLock<UnderlayWallpaper>>,
     pub scope_tree: Arc<RwLock<ScopeTree>>,
     pub seams: Arc<SeamCoordinator>,
-    pub fonts: Arc<FontManager>,
     pub animations: Arc<Mutex<AnimationClock>>,
     pub splicer: Arc<VNodeMaterializer>,
     pub mutations: Arc<GuiMutationEngine>,
@@ -136,7 +136,6 @@ impl GpuiSubsystem {
         let splicer = Arc::new(VNodeMaterializer::new(host, style_patcher));
         let slots = Arc::new(SlotRegistry::new(caps, quarantined));
         let dcomp = Arc::new(Mutex::new(DCompSandwich::new()));
-        let fonts = Arc::new(FontManager::new());
         let input_router = Arc::new(Mutex::new(InputRouter::new()));
         let (ui_event_tx, ui_event_rx) = unbounded();
 
@@ -146,7 +145,6 @@ impl GpuiSubsystem {
             underlay: Arc::new(RwLock::new(UnderlayWallpaper::empty())),
             scope_tree: Arc::new(RwLock::new(ScopeTree::new())),
             seams,
-            fonts,
             animations: Arc::new(Mutex::new(AnimationClock::new())),
             splicer,
             mutations: Arc::new(GuiMutationEngine::new()),
@@ -168,9 +166,7 @@ impl GpuiSubsystem {
 
     pub fn install_global_singletons(&self) {
         register_global_sandwich(self.dcomp.clone());
-        register_global_font_manager(self.fonts.clone());
         register_global_input_router(self.input_router.clone());
-        crate::scope_tree::register_global_scope_tree(self.scope_tree.clone());
         crate::seams::register_global_seam_coordinator(self.seams.clone());
         crate::splicer::register_global_materializer(self.splicer.clone());
         register_global_mutation_engine(self.mutations.clone());
@@ -221,6 +217,8 @@ impl GpuiSubsystem {
             &locators,
             wrap,
         );
+        crate::theme_colors::install_theme_colors_from_locators(module_base, &locators, wrap);
+        crate::fonts::install_fonts_from_locators(module_base, &locators, wrap);
         crate::redraw::install_window_redraw_from_locators(module_base, &locators, wrap);
         crate::smooth_scroll::install_from_locators(&locators);
         crate::zoom::install_from_locators(module_base, &locators, wrap);
@@ -244,10 +242,7 @@ impl GpuiSubsystem {
     }
 
     pub fn sync_fast_path_flags(&self) {
-        let picker_on = self.picker.lock().active;
-        let has_gutters = self.scope_tree.read().has_active_gutters();
-        crate::prepaint::set_picker_active_fast(picker_on);
-        set_seam3_active(picker_on || has_gutters);
+        crate::prepaint::set_picker_active_fast(self.picker.lock().active);
     }
 
     pub fn sync_post_command_state(&self, has_fallback_batches: bool) -> bool {
@@ -279,7 +274,7 @@ impl GpuiSubsystem {
     }
 
     pub fn on_dcomp_commit_frame_end(&self) {
-        on_seam3_frame_committed();
+        crate::theme_colors::on_frame_end();
         self.mutations.on_frame_end();
         crate::decorate::global_decorations().on_frame_end();
         crate::prepaint::on_prepaint_frame_committed();
@@ -547,17 +542,15 @@ impl GpuiSubsystem {
         self.stylesheet_side_effects_count.load(Ordering::Relaxed)
     }
 
-    pub fn apply_merged_stylesheet_side_effects(&self, hwnd: Option<HWND>) {
+    pub fn apply_merged_stylesheet_side_effects(&self) {
         self.stylesheet_side_effects_count
             .fetch_add(1, Ordering::Relaxed);
         let merged = self.scope_tree.read().merged_stylesheet().clone();
-        let translucent = merged
-            .wallpaper
-            .as_ref()
-            .map(|w| (1.0 - w.opacity * 0.5).clamp(0.15, 0.95));
-        self.seams
-            .update_theme_tokens(&merged.tokens, translucent, hwnd);
-        let _ = self.fonts.replace_fonts(&merged.fonts);
+        let colors = ThemeColors::of(&merged);
+        self.seams.set_own_colors(colors.own_colors());
+        if set_theme_fonts(ThemeFonts::of(&merged)) | set_theme_colors(colors) {
+            show_theme_soon();
+        }
         self.animations
             .lock()
             .set_keyframes(merged.keyframes.clone());
@@ -582,8 +575,7 @@ impl GpuiSubsystem {
             return Ok(());
         }
         self.scope_tree.write().upsert_stylesheets(sheets);
-        let hwnd = self.dcomp.lock().hwnd();
-        self.apply_merged_stylesheet_side_effects(hwnd);
+        self.apply_merged_stylesheet_side_effects();
         Ok(())
     }
 }
@@ -603,16 +595,14 @@ impl StylesheetRegistry for GpuiSubsystem {
             .write()
             .upsert_stylesheet_with_enabled(sheet, enabled);
         if enabled || prev_enabled {
-            let hwnd = self.dcomp.lock().hwnd();
-            self.apply_merged_stylesheet_side_effects(hwnd);
+            self.apply_merged_stylesheet_side_effects();
         }
         Ok(())
     }
 
     fn remove_stylesheet(&self, stylesheet_id: &str) -> Result<(), BridgeError> {
         self.scope_tree.write().remove_stylesheet(stylesheet_id);
-        let hwnd = self.dcomp.lock().hwnd();
-        self.apply_merged_stylesheet_side_effects(hwnd);
+        self.apply_merged_stylesheet_side_effects();
         Ok(())
     }
 
@@ -620,8 +610,7 @@ impl StylesheetRegistry for GpuiSubsystem {
         self.scope_tree
             .write()
             .set_stylesheet_enabled(stylesheet_id, enabled);
-        let hwnd = self.dcomp.lock().hwnd();
-        self.apply_merged_stylesheet_side_effects(hwnd);
+        self.apply_merged_stylesheet_side_effects();
         Ok(())
     }
 

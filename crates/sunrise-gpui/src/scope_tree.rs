@@ -1,12 +1,7 @@
 use dashmap::DashMap;
-use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use sunrise_abi::{
     A11yMeta, CompiledStylesheet, DisplayValue, Edges, EffectPatch, LengthValue, SymbolId,
     TaffyPatch, VisualStylePatch, parse_snowflake_element_id,
@@ -14,49 +9,7 @@ use sunrise_abi::{
 use sunrise_css::{MatchNode, SelectorIndex, merge_stylesheets, state_flags};
 
 use crate::dcomp::ClipRectF;
-use crate::ffi_guard::{
-    bounded_typed_slice, checked_read_at, is_valid_user_addr, read_phoenix_shared_string,
-};
-
-pub type FnElemIdPush = unsafe extern "C" fn(*mut u8, *const u8);
-pub type FnElemIdGuardDrop = unsafe extern "C" fn(*mut u8);
-pub type FnTaffyNodeStyle =
-    unsafe extern "C" fn(*mut u8, u64, *const u8, f32, f32, *const u64, usize) -> u64;
-pub type FnTaffyComputeChildLayout =
-    unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, u64, *const u8) -> *mut u8;
-
-static GLOBAL_SCOPE_TREE: OnceLock<Arc<RwLock<ScopeTree>>> = OnceLock::new();
-static ORIG_ELEM_ID_PUSH: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_ELEM_ID_GUARD_DROP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_TAFFY_NODE_STYLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static ORIG_TAFFY_COMPUTE_CHILD: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static SEAM3_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SEAM3_FRAME_EVALUATED: AtomicBool = AtomicBool::new(false);
-static SEAM3_PENDING_RESET: AtomicBool = AtomicBool::new(false);
-static SEAM3_EVAL_COUNT: AtomicU64 = AtomicU64::new(0);
-const SEAM3_MAX_FRAME_NODES: usize = 16_384;
-
-pub fn set_seam3_active(active: bool) {
-    SEAM3_ACTIVE.store(active, Ordering::Release);
-    if !active {
-        SEAM3_FRAME_EVALUATED.store(false, Ordering::Release);
-    }
-}
-
-pub fn is_seam3_active() -> bool {
-    SEAM3_ACTIVE.load(Ordering::Relaxed)
-}
-
-pub fn on_seam3_frame_committed() {
-    if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-        SEAM3_FRAME_EVALUATED.store(false, Ordering::Release);
-        SEAM3_PENDING_RESET.store(true, Ordering::Release);
-    }
-}
-
-pub fn seam3_eval_count() -> u64 {
-    SEAM3_EVAL_COUNT.load(Ordering::Relaxed)
-}
+use crate::ffi_guard::{checked_read_at, is_valid_user_addr, read_phoenix_shared_string};
 
 pub const PHOENIX_ELEMENT_ID_SIZE: usize = 40;
 pub const PHOENIX_ELEMENT_ID_TAG_NAME: u8 = 2;
@@ -64,7 +17,7 @@ pub const PHOENIX_SHARED_STRING_STATIC_FLAG: u8 = 24;
 pub const PHOENIX_SHARED_STRING_ARC_FLAG: u8 = 25;
 pub const PHOENIX_INLINE_STACK_CAP: usize = 32;
 pub const PHOENIX_TAFFY_DISPLAY_NONE_BYTE: u8 = 4;
-const MAX_TAFFY_SYNC_CHILDREN: usize = 65_535;
+const MAX_FRAME_NODES: usize = 16_384;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaffyGeometrySnapshot {
@@ -363,7 +316,7 @@ impl ScopeTree {
         self.selector_index = SelectorIndex::build(&self.merged_sheet);
     }
 
-    pub fn has_active_gutters(&self) -> bool {
+    fn has_active_gutters(&self) -> bool {
         !self.gutter_reservations.is_empty() || !self.static_gutter_reservations.is_empty()
     }
 
@@ -372,7 +325,7 @@ impl ScopeTree {
     }
 
     pub fn on_scope_push(&mut self, element_id: impl Into<String>) {
-        if self.nodes.len() >= SEAM3_MAX_FRAME_NODES {
+        if self.nodes.len() >= MAX_FRAME_NODES {
             self.begin_frame();
         }
         let element_id = element_id.into();
@@ -401,7 +354,7 @@ impl ScopeTree {
         children: &[u64],
         geometry: TaffyGeometrySnapshot,
     ) {
-        if self.nodes.len() >= SEAM3_MAX_FRAME_NODES {
+        if self.nodes.len() >= MAX_FRAME_NODES {
             self.begin_frame();
         }
         let is_new = !self.nodes.contains_key(&node_id);
@@ -937,195 +890,6 @@ fn apply_gutter_to_taffy(taffy: &mut TaffyPatch, gutter: Edges) {
     add_edge(&mut margin[2], gutter.bottom);
     add_edge(&mut margin[3], gutter.left);
     taffy.margin = Some(margin);
-}
-
-pub fn register_global_scope_tree(tree: Arc<RwLock<ScopeTree>>) {
-    let _ = GLOBAL_SCOPE_TREE.set(tree);
-}
-
-pub struct Seam3HookTargets {
-    pub elem_id_push: *const c_void,
-    pub elem_id_guard_drop: *const c_void,
-    pub taffy_node_style: *const c_void,
-    pub taffy_compute_child_layout: *const c_void,
-}
-
-pub fn seam3_hook_targets() -> Seam3HookTargets {
-    Seam3HookTargets {
-        elem_id_push: sunrise_elem_id_push_detour as *const c_void,
-        elem_id_guard_drop: sunrise_elem_id_guard_drop_detour as *const c_void,
-        taffy_node_style: sunrise_taffy_node_style_detour as *const c_void,
-        taffy_compute_child_layout: sunrise_taffy_compute_child_layout_detour as *const c_void,
-    }
-}
-
-pub fn install_seam3_orig_ptrs(
-    elem_id_push: *mut c_void,
-    elem_id_guard_drop: *mut c_void,
-    taffy_node_style: *mut c_void,
-    taffy_compute_child_layout: *mut c_void,
-) {
-    if !elem_id_push.is_null() {
-        ORIG_ELEM_ID_PUSH.store(elem_id_push, Ordering::Release);
-    }
-    if !elem_id_guard_drop.is_null() {
-        ORIG_ELEM_ID_GUARD_DROP.store(elem_id_guard_drop, Ordering::Release);
-    }
-    if !taffy_node_style.is_null() {
-        ORIG_TAFFY_NODE_STYLE.store(taffy_node_style, Ordering::Release);
-    }
-    if !taffy_compute_child_layout.is_null() {
-        ORIG_TAFFY_COMPUTE_CHILD.store(taffy_compute_child_layout, Ordering::Release);
-    }
-}
-
-pub unsafe extern "C" fn sunrise_elem_id_push_detour(stack: *mut u8, elem_id: *const u8) {
-    sunrise_abi::ffi_guard!(
-        "sunrise_elem_id_push_detour",
-        {
-            if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-                    if let Some(name) = unsafe { read_phoenix_element_id(elem_id) } {
-                        if let Some(mut guard) = tree.try_write() {
-                            if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
-                                guard.begin_frame();
-                            }
-                            guard.on_scope_push(name);
-                        }
-                    }
-                }
-            }
-            let orig_raw = ORIG_ELEM_ID_PUSH.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnElemIdPush = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(stack, elem_id) };
-            }
-        },
-        fallback => {
-            let orig_raw = ORIG_ELEM_ID_PUSH.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnElemIdPush = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(stack, elem_id) };
-            }
-        },
-    )
-}
-
-pub unsafe extern "C" fn sunrise_elem_id_guard_drop_detour(guard: *mut u8) {
-    sunrise_abi::ffi_guard!(
-        "sunrise_elem_id_guard_drop_detour",
-        {
-            if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-                    if let Some(mut tree_guard) = tree.try_write() {
-                        if !guard.is_null() {
-                            let saved_depth = unsafe { *(guard.add(8) as *const usize) };
-                            tree_guard.on_scope_drop_to_depth(saved_depth);
-                        } else {
-                            tree_guard.on_scope_drop();
-                        }
-                    }
-                }
-            }
-            let orig_raw = ORIG_ELEM_ID_GUARD_DROP.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnElemIdGuardDrop = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(guard) };
-            }
-        },
-        fallback => {
-            let orig_raw = ORIG_ELEM_ID_GUARD_DROP.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnElemIdGuardDrop = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(guard) };
-            }
-        },
-    )
-}
-
-#[inline]
-unsafe fn taffy_children_slice<'a>(children_ptr: *const u64, children_len: usize) -> &'a [u64] {
-    unsafe { bounded_typed_slice::<u64>(children_ptr, children_len, MAX_TAFFY_SYNC_CHILDREN) }
-        .unwrap_or(&[])
-}
-
-pub unsafe extern "C" fn sunrise_taffy_node_style_detour(
-    engine: *mut u8,
-    key: u64,
-    style: *const u8,
-    rem_size: f32,
-    scale_factor: f32,
-    children_ptr: *const u64,
-    children_len: usize,
-) -> u64 {
-    let done = Cell::new(None);
-    sunrise_abi::ffi_guard!(
-        "sunrise_taffy_node_style_detour",
-        {
-        let orig_raw = ORIG_TAFFY_NODE_STYLE.load(Ordering::Acquire);
-        let node_id = if !orig_raw.is_null() {
-            let orig: FnTaffyNodeStyle = unsafe { std::mem::transmute(orig_raw) };
-            unsafe { orig(engine, key, style, rem_size, scale_factor, children_ptr, children_len) }
-        } else {
-            key
-        };
-        done.set(Some(node_id));
-        if SEAM3_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-                let children = unsafe { taffy_children_slice(children_ptr, children_len) };
-                if let Some(mut guard) = tree.try_write() {
-                    if SEAM3_PENDING_RESET.swap(false, Ordering::AcqRel) {
-                        guard.begin_frame();
-                    }
-                    guard.on_taffy_node_sync(node_id, children, TaffyGeometrySnapshot::default());
-                }
-            }
-        }
-        node_id
-    },
-        fallback => done.get().unwrap_or(key)
-    )
-}
-
-pub unsafe extern "C" fn sunrise_taffy_compute_child_layout_detour(
-    out_layout: *mut u8,
-    ctx_arg: *mut u8,
-    taffy_tree_ref: *mut u8,
-    node_id: u64,
-    inputs: *const u8,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "sunrise_taffy_compute_child_layout_detour",
-        {
-            if SEAM3_ACTIVE.load(Ordering::Relaxed)
-                && !SEAM3_FRAME_EVALUATED.swap(true, Ordering::AcqRel)
-            {
-                if let Some(tree) = GLOBAL_SCOPE_TREE.get() {
-                    if let Some(mut guard) = tree.try_write() {
-                        if !guard.nodes().is_empty() && guard.has_active_rules_or_gutters() {
-                            SEAM3_EVAL_COUNT.fetch_add(1, Ordering::Relaxed);
-                            let _ = guard.evaluate_top_down_before_compute();
-                        }
-                    }
-                }
-            }
-            let orig_raw = ORIG_TAFFY_COMPUTE_CHILD.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnTaffyComputeChildLayout = unsafe { std::mem::transmute(orig_raw) };
-                return unsafe { orig(out_layout, ctx_arg, taffy_tree_ref, node_id, inputs) };
-            }
-            out_layout
-        },
-        fallback => {
-            let orig_raw = ORIG_TAFFY_COMPUTE_CHILD.load(Ordering::Acquire);
-            if !orig_raw.is_null() {
-                let orig: FnTaffyComputeChildLayout = unsafe { std::mem::transmute(orig_raw) };
-                unsafe { orig(out_layout, ctx_arg, taffy_tree_ref, node_id, inputs) }
-            } else {
-                out_layout
-            }
-        },
-    )
 }
 
 #[cfg(test)]
