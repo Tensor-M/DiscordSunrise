@@ -246,7 +246,7 @@ impl SunriseWindow {
             return APP_VERSION.to_owned();
         };
         match new_version(status, self.core_hash.as_deref()) {
-            Some(new) if new != installed.version => format!("{} → {new}", installed.version),
+            Some(new) if new != installed.version => format!("{} to {new}", installed.version),
             _ => installed.version.clone(),
         }
     }
@@ -254,7 +254,7 @@ impl SunriseWindow {
     fn details(&self, status: &Status) -> Div {
         let mut rows = Vec::new();
         if let Some(offer) = &status.offer {
-            rows.push(detail_row("Discord version", format!("{} → {}", offer.old, offer.new)));
+            rows.push(detail_row("Discord version", format!("{} to {}", offer.old, offer.new)));
         } else if let Some(version) = &status.discord_version {
             rows.push(detail_row("Discord version", version.clone()));
         }
