@@ -42,8 +42,8 @@ use sunrise_abi::{
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
     RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEBUG_FMT,
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
-    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
-    RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
+    RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW,
+    RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY,
     RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
     RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
@@ -107,8 +107,6 @@ const RS_ANCHOR_SUFFIXES: &[&str] = &[
 ];
 
 const RS_DOMAINS_MOD: usize = 0;
-const RS_HTTP_CLIENT: usize = 1;
-const RS_CLIENT_CHALLENGE: usize = 2;
 const RS_GPUI_TAFFY: usize = 3;
 const RS_TAFFY_TREE: usize = 4;
 const RS_GPUI_WINDOW: usize = 6;
@@ -180,7 +178,6 @@ const TAG_STR_BASE: u16 = 0;
 const TAG_LOC_BASE: u16 = 1000;
 
 const STR_NO_DOMAINS: u16 = TAG_STR_BASE;
-const STR_WEBAUTHN_CREDS: u16 = TAG_STR_BASE + 1;
 const STR_TAFFY_ERR: u16 = TAG_STR_BASE + 2;
 const STR_SECONDARY_MAP: u16 = TAG_STR_BASE + 3;
 const STR_SLOT_MAP: u16 = TAG_STR_BASE + 4;
@@ -390,19 +387,6 @@ pub fn resolve_binary_with_report(
 
     let lazylock_vtable_rva =
         gw_builder.and_then(|b| find_gateway_lazylock_vtable(&pe, b, &text_ptr_relocs));
-
-    let http_client_poll = solve_http_client_poll(&pe, &xrefs_by_tag);
-    if let Some(rva) = http_client_poll {
-        table
-            .rvas
-            .insert(RVA_HTTP_CLIENT_POLL.to_owned(), rva as u64);
-    }
-    let http_response_poll = http_client_poll.and_then(|rva| solve_http_response_poll(&pe, rva));
-    if let Some(rva) = http_response_poll {
-        table
-            .rvas
-            .insert(RVA_HTTP_RESPONSE_POLL.to_owned(), rva as u64);
-    }
 
     let taffy_node_style = solve_taffy_node_style(&pe, &xrefs_by_tag);
     if let Some(rva) = taffy_node_style {
@@ -1145,7 +1129,7 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::GATEWAY_DISPATCH;
     }
-    if table.rva(RVA_HTTP_CLIENT_POLL).is_some() && table.rva(RVA_HTTP_RESPONSE_POLL).is_some() {
+    if table.rva(RVA_HTTP_TYPING_POLL).is_some() {
         caps |= SunriseCaps::HTTP_TRANSPORT;
     }
     if table.rva(RVA_MANA_CX_THEME).is_some()
@@ -2656,57 +2640,6 @@ fn solve_gateway_dispatch_single(
         .max_by_key(|&(_, cnt)| cnt)
         .filter(|&(_, cnt)| cnt >= 2)
         .map(|(rva, _)| rva)
-}
-
-fn solve_http_client_poll(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let by_client = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_HTTP_CLIENT as u16);
-    let by_webauthn = funcs_for_tag(pe, xrefs, STR_WEBAUTHN_CREDS);
-    let both = intersect_funcs(&by_client, &by_webauthn);
-    if both.len() == 1 {
-        return Some(both[0]);
-    }
-    let by_challenge = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_CLIENT_CHALLENGE as u16);
-    let both2 = intersect_funcs(&by_client, &by_challenge);
-    if both2.len() == 1 {
-        return Some(both2[0]);
-    }
-    both.first().copied().or_else(|| both2.first().copied())
-}
-
-fn solve_http_response_poll(pe: &PeImage, http_client_poll_rva: u32) -> Option<u32> {
-    let func = pe.find_function(http_client_poll_rva)?;
-    let cf_dispatch = pe.guard_cf.map(|g| g.cf_dispatch_rva).unwrap_or(0);
-    for callee in direct_callees(pe, func) {
-        let Some(cf) = pe.find_function(callee) else {
-            continue;
-        };
-        if !(50..=200).contains(&cf.len()) {
-            continue;
-        }
-        let Some(code) = pe.function_bytes(cf) else {
-            continue;
-        };
-        let mut dec = Decoder::with_ip(64, code, cf.begin_rva as u64, DecoderOptions::NONE);
-        let mut calls_cfg = false;
-        let mut direct_calls = 0usize;
-        while dec.can_decode() {
-            let instr = dec.decode();
-            if instr.mnemonic() == Mnemonic::Call {
-                if instr.op0_kind() == OpKind::NearBranch64 {
-                    direct_calls += 1;
-                } else if instr.is_ip_rel_memory_operand()
-                    && cf_dispatch != 0
-                    && (instr.ip_rel_memory_address() as u32) == cf_dispatch
-                {
-                    calls_cfg = true;
-                }
-            }
-        }
-        if calls_cfg && (1..=3).contains(&direct_calls) {
-            return Some(callee);
-        }
-    }
-    None
 }
 
 fn solve_taffy_node_style(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {

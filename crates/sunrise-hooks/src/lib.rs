@@ -81,11 +81,11 @@ pub use removed_messages::{
 };
 pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{
-    EndpointRuleRegistry, HttpPollHooks, HttpPollObserver, HttpTypingPollFn,
+    EndpointRuleRegistry, HttpTypingPollFn,
     HttpTypingPollHook, clear_all_endpoint_rules, clear_plugin_endpoint_rules,
     is_typing_drop_fast_path_active, list_endpoint_rules,
     remove_endpoint_rule, report_dropped_request, reset_suppressed_endpoint_count,
-    set_dropped_request_callback, set_http_poll_observer, should_drop_endpoint,
+    set_dropped_request_callback, should_drop_endpoint,
     suppressed_endpoint_count, try_suppress_typing_future, upsert_endpoint_rule,
 };
 pub use pe::{

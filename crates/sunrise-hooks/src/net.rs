@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 use sunrise_abi::{
-    DispatchPhase, EndpointRuleAction, EndpointRuleSpec, HttpMethod, RestRequest, RestResponse,
+    DispatchPhase, EndpointRuleAction, EndpointRuleSpec, HttpMethod,
     normalize_endpoint_path,
 };
 
@@ -13,8 +13,6 @@ use crate::allocator::global_allocator;
 use crate::detour::{InlineDetour, make_cfg_call_thunk};
 use crate::error::HooksError;
 
-type HttpClientPollFn = unsafe extern "C" fn(future: *mut u8, cx: *mut u8) -> usize;
-type HttpResponsePollFn = unsafe extern "C" fn(out: *mut u8, future: *mut u8, cx: *mut u8) -> *mut u8;
 pub type HttpTypingPollFn = unsafe extern "C" fn(fut_ptr: *mut u8, waker_ctx: *mut u8) -> u8;
 
 const TYPING_FUTURE_CHANNEL_ID_OFFSET: usize = 0x10;
@@ -215,25 +213,8 @@ pub fn report_dropped_request(method: HttpMethod, path: &str) {
     }
 }
 
-pub trait HttpPollObserver: Send + Sync {
-    fn on_client_poll(&self, future_ptr: usize);
-    fn on_response_poll(&self, future_ptr: usize);
-    fn on_scrubbed_request(&self, _req: &RestRequest) {}
-    fn on_scrubbed_response(&self, _resp: &RestResponse) {}
-}
-
-static ORIG_HTTP_CLIENT_POLL: AtomicUsize = AtomicUsize::new(0);
-static ORIG_HTTP_RESPONSE_POLL: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HTTP_TYPING_POLL: AtomicUsize = AtomicUsize::new(0);
 static TYPING_DEALLOC_FN: AtomicUsize = AtomicUsize::new(0);
-static HTTP_OBSERVER: RwLock<Option<Arc<dyn HttpPollObserver>>> = RwLock::new(None);
-static HTTP_OBSERVER_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_http_poll_observer(observer: Option<Arc<dyn HttpPollObserver>>) {
-    let active = observer.is_some();
-    *HTTP_OBSERVER.write() = observer;
-    HTTP_OBSERVER_ACTIVE.store(active, Ordering::Release);
-}
 
 #[inline(never)]
 fn set_phase(phase: &mut DispatchPhase, next: DispatchPhase) {
@@ -247,129 +228,6 @@ fn set_phase(phase: &mut DispatchPhase, next: DispatchPhase) {
 fn read_phase(phase: &DispatchPhase) -> DispatchPhase {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
     unsafe { std::ptr::read_volatile(phase as *const DispatchPhase) }
-}
-
-pub struct HttpPollHooks {
-    client_detour: Option<InlineDetour>,
-    response_detour: Option<InlineDetour>,
-}
-
-impl HttpPollHooks {
-    pub unsafe fn install(
-        module_base: usize,
-        http_client_poll_rva: Option<u64>,
-        http_response_poll_rva: Option<u64>,
-    ) -> Result<Self, HooksError> {
-        let client_detour = if let Some(rva) = http_client_poll_rva {
-            let va = module_base.wrapping_add(rva as usize);
-            let d = unsafe { InlineDetour::new(va, http_client_poll_detour as *const () as usize)? };
-            ORIG_HTTP_CLIENT_POLL.store(d.trampoline_va(), Ordering::Release);
-            d.install()?;
-            Some(d)
-        } else {
-            None
-        };
-
-        let response_detour = if let Some(rva) = http_response_poll_rva {
-            let va = module_base.wrapping_add(rva as usize);
-            let d = unsafe { InlineDetour::new(va, http_response_poll_detour as *const () as usize)? };
-            ORIG_HTTP_RESPONSE_POLL.store(d.trampoline_va(), Ordering::Release);
-            d.install()?;
-            Some(d)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            client_detour,
-            response_detour,
-        })
-    }
-
-    pub fn has_client_hook(&self) -> bool {
-        self.client_detour.is_some()
-    }
-
-    pub fn has_response_hook(&self) -> bool {
-        self.response_detour.is_some()
-    }
-}
-
-impl Drop for HttpPollHooks {
-    fn drop(&mut self) {
-        if let Some(d) = self.client_detour.take() {
-            let _ = d.remove();
-        }
-        if let Some(d) = self.response_detour.take() {
-            let _ = d.remove();
-        }
-        ORIG_HTTP_CLIENT_POLL.store(0, Ordering::Release);
-        ORIG_HTTP_RESPONSE_POLL.store(0, Ordering::Release);
-    }
-}
-
-unsafe extern "C" fn http_client_poll_detour(future: *mut u8, cx: *mut u8) -> usize {
-    sunrise_abi::ffi_guard!(
-        "http_client_poll_detour",
-        {
-            if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(obs) = HTTP_OBSERVER.read().clone() {
-                        obs.on_client_poll(future as usize);
-                    }
-                }));
-            }
-            let orig_addr = ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                return 0;
-            }
-            let orig: HttpClientPollFn = unsafe { std::mem::transmute(orig_addr) };
-            unsafe { orig(future, cx) }
-        },
-        fallback => {
-            let orig_addr = ORIG_HTTP_CLIENT_POLL.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                0
-            } else {
-                let orig: HttpClientPollFn = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(future, cx) }
-            }
-        }
-    )
-}
-
-unsafe extern "C" fn http_response_poll_detour(
-    out: *mut u8,
-    future: *mut u8,
-    cx: *mut u8,
-) -> *mut u8 {
-    sunrise_abi::ffi_guard!(
-        "http_response_poll_detour",
-        {
-            if HTTP_OBSERVER_ACTIVE.load(Ordering::Relaxed) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(obs) = HTTP_OBSERVER.read().clone() {
-                        obs.on_response_poll(future as usize);
-                    }
-                }));
-            }
-            let orig_addr = ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                return out;
-            }
-            let orig: HttpResponsePollFn = unsafe { std::mem::transmute(orig_addr) };
-            unsafe { orig(out, future, cx) }
-        },
-        fallback => {
-            let orig_addr = ORIG_HTTP_RESPONSE_POLL.load(Ordering::Acquire);
-            if orig_addr == 0 {
-                out
-            } else {
-                let orig: HttpResponsePollFn = unsafe { std::mem::transmute(orig_addr) };
-                unsafe { orig(out, future, cx) }
-            }
-        }
-    )
 }
 
 struct StackPathBuf {

@@ -18,8 +18,6 @@ pub const RVA_CACHED_CHANNEL: &str = "cached_channel";
 pub const RVA_GATEWAY_LOOKUP: &str = "gateway_lookup";
 pub const RVA_GATEWAY_REGISTRY_BUILDER: &str = "gateway_registry_builder";
 
-pub const RVA_HTTP_CLIENT_POLL: &str = "http_client_poll";
-pub const RVA_HTTP_RESPONSE_POLL: &str = "http_response_poll";
 
 pub const RVA_TAFFY_NODE_STYLE: &str = "taffy_node_style";
 pub const RVA_TAFFY_COMPUTE_CHILD_LAYOUT: &str = "taffy_compute_child_layout";
@@ -276,8 +274,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_CACHED_CHANNEL,
     RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER,
-    RVA_HTTP_CLIENT_POLL,
-    RVA_HTTP_RESPONSE_POLL,
     RVA_TAFFY_NODE_STYLE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
     RVA_ELEM_ID_PUSH,
