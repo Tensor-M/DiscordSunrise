@@ -85,38 +85,26 @@ use crate::style_recovery::{
 
 const RS_ANCHOR_SUFFIXES: &[&str] = &[
     "state-core/src/domains/mod.rs",
-    "crates/http/src/client.rs",
-    "crates/client/src/ops/challenge.rs",
     "vendor/gpui/src/taffy.rs",
     "src/tree/taffy_tree.rs",
-    "src/tree/cache.rs",
     "vendor/gpui/src/window.rs",
     "vendor/gpui/src/arena.rs",
-    "vendor/gpui/src/window/a11y/debug.rs",
-    "vendor/gpui/src/element.rs",
     "leyline/src/el.rs",
     "mana-gpui/src/theme.rs",
     "mana-gpui/src/palette.rs",
-    "vendor/gpui/src/window/discord_cached_views.rs",
-    "vendor/gpui/src/damage/discord_damage_diff.rs",
-    "vendor/gpui/src/discord_bounds_tree.rs",
-    "mana-gpui/src/a11y_tree/snapshot.rs",
-    "vendor/gpui/src/action.rs",
-    "directx_renderer/discord_frame_latency.rs",
-    "gpui_platform_windows/src/direct_write.rs",
 ];
 
 const RS_DOMAINS_MOD: usize = 0;
-const RS_GPUI_TAFFY: usize = 3;
-const RS_TAFFY_TREE: usize = 4;
-const RS_GPUI_WINDOW: usize = 6;
-const RS_GPUI_ARENA: usize = 7;
-const RS_LEYLINE_EL: usize = 10;
-const RS_MANA_THEME: usize = 11;
-const RS_MANA_PALETTE: usize = 12;
+const RS_GPUI_TAFFY: usize = 1;
+const RS_TAFFY_TREE: usize = 2;
+const RS_GPUI_WINDOW: usize = 3;
+const RS_GPUI_ARENA: usize = 4;
+const RS_LEYLINE_EL: usize = 5;
+const RS_MANA_THEME: usize = 6;
+const RS_MANA_PALETTE: usize = 7;
+
 const STR_ANCHORS: &[&[u8]] = &[
     b"no domains::ALL row has this name",
-    b"/users/@me/mfa/webauthn/credentials",
     b"we should avoid taffy layout errors by construction if possible",
     b"invalid SecondaryMap key used",
     b"invalid SlotMap key used",
@@ -124,17 +112,8 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"attempted to dereference an ArenaRef after its Arena was cleared",
     b"StyleRefinement",
     b"allow_concurrent_scroll",
-    b"internal error: entered unreachable code: a body that ran set its result",
-    b"no entry found for key",
-    b"leyline::hosted::menu::Menu",
-    b"leyline::hosted::text_input::TextInput",
     b"logout_sidebar_item",
     b"us-sidebar-fixed",
-    b"frame latency: the swap chain gave no waitable",
-    b"IDXGISwapChain3",
-    b"SetColorSpace1",
-    b"devices missing",
-    b"multiselectable",
     b"hook minidump kept: crash reports off",
     b"live minidump not created",
     b"/metrics/v2",
@@ -148,7 +127,6 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"opacityscale",
     b"quest-bar-bounty-shadow",
     b"apps-button",
-    b"STICKER_BUTTON_LABEL",
     b"\n/channels/\xc0\x07/typing\x00",
     b"typing failed",
     b"discord_desktop_user_settings::nav::settings::user::host::state::HostState",
@@ -162,65 +140,63 @@ const STR_ANCHORS: &[&[u8]] = &[
     b"mana_gpui::components::switch::SwitchIndicator",
     b"mana_gpui::components::checkbox_indicator::CheckboxIndicator",
     b"mana_gpui::components::radio_indicator::RadioIndicator",
-    b"leyline::progress::ProgressBar",
-    b"leyline::spinner_native::Spinner",
-    b"leyline::tooltip_view::Tooltip",
-    b"mana_gpui::components::icon::IconArt",
     b"TOAST_IMAGE_SAVED",
     b"title-bar-update-bounce",
     b"UPDATE_DOWNLOADED",
     b"/science",
     b"/beaker",
     b"mana-tooltip-hover",
+    b"leyline::hosted::menu::Menu",
+    b"leyline::hosted::text_input::TextInput",
 ];
 
 const TAG_STR_BASE: u16 = 0;
 const TAG_LOC_BASE: u16 = 1000;
 
 const STR_NO_DOMAINS: u16 = TAG_STR_BASE;
-const STR_TAFFY_ERR: u16 = TAG_STR_BASE + 2;
-const STR_SECONDARY_MAP: u16 = TAG_STR_BASE + 3;
-const STR_SLOT_MAP: u16 = TAG_STR_BASE + 4;
-const STR_ARENA_CB: u16 = TAG_STR_BASE + 5;
-const STR_ARENA_DEREF: u16 = TAG_STR_BASE + 6;
-const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 7;
-const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 8;
-const STR_LEYLINE_MENU: u16 = TAG_STR_BASE + 11;
-const STR_LEYLINE_TEXT_INPUT: u16 = TAG_STR_BASE + 12;
-const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 13;
-const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 14;
-const STR_HOOK_MINIDUMP_KEPT: u16 = TAG_STR_BASE + 20;
-const STR_LIVE_MINIDUMP_NOT_CREATED: u16 = TAG_STR_BASE + 21;
-const STR_METRICS_V2: u16 = TAG_STR_BASE + 22;
-const STR_CAT_ILLOCON: u16 = TAG_STR_BASE + 23;
-const STR_US_CONTENT_ANCHOR: u16 = TAG_STR_BASE + 24;
-const STR_US_PANEL_BOTTOM: u16 = TAG_STR_BASE + 25;
-const STR_US_TOOLS_ROOM: u16 = TAG_STR_BASE + 26;
-const STR_US_CONTENT_HEADER: u16 = TAG_STR_BASE + 27;
-const STR_US_SECTIONS: u16 = TAG_STR_BASE + 28;
-const STR_PHOENIX_CANCEL_SWITCH: u16 = TAG_STR_BASE + 29;
-const STR_OPACITY_SCALE: u16 = TAG_STR_BASE + 30;
-const STR_QUEST_BAR_BOUNTY_SHADOW: u16 = TAG_STR_BASE + 31;
-const STR_APPS_BUTTON: u16 = TAG_STR_BASE + 32;
-const STR_TYPING_ROUTE: u16 = TAG_STR_BASE + 34;
-const STR_TYPING_FAILED: u16 = TAG_STR_BASE + 35;
-const STR_US_HOST_STATE: u16 = TAG_STR_BASE + 36;
-const STR_GIFT_BUTTON_MOUNT: u16 = TAG_STR_BASE + 37;
-const STR_GIFT_BUTTON_WRAP: u16 = TAG_STR_BASE + 38;
-const STR_SEND_MESSAGE: u16 = TAG_STR_BASE + 39;
-const STR_STATEFUL_DIV: u16 = TAG_STR_BASE + 40;
-const STR_TEXT_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 41;
-const STR_PALETTE_TIMEBAR_BG: u16 = TAG_STR_BASE + 42;
-const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 43;
-const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 44;
-const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 45;
-const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 46;
-const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 51;
-const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 52;
-const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
-const STR_SCIENCE: u16 = TAG_STR_BASE + 54;
-const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 55;
-const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 56;
+const STR_TAFFY_ERR: u16 = TAG_STR_BASE + 1;
+const STR_SECONDARY_MAP: u16 = TAG_STR_BASE + 2;
+const STR_SLOT_MAP: u16 = TAG_STR_BASE + 3;
+const STR_ARENA_CB: u16 = TAG_STR_BASE + 4;
+const STR_ARENA_DEREF: u16 = TAG_STR_BASE + 5;
+const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 6;
+const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 7;
+const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 8;
+const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 9;
+const STR_HOOK_MINIDUMP_KEPT: u16 = TAG_STR_BASE + 10;
+const STR_LIVE_MINIDUMP_NOT_CREATED: u16 = TAG_STR_BASE + 11;
+const STR_METRICS_V2: u16 = TAG_STR_BASE + 12;
+const STR_CAT_ILLOCON: u16 = TAG_STR_BASE + 13;
+const STR_US_CONTENT_ANCHOR: u16 = TAG_STR_BASE + 14;
+const STR_US_PANEL_BOTTOM: u16 = TAG_STR_BASE + 15;
+const STR_US_TOOLS_ROOM: u16 = TAG_STR_BASE + 16;
+const STR_US_CONTENT_HEADER: u16 = TAG_STR_BASE + 17;
+const STR_US_SECTIONS: u16 = TAG_STR_BASE + 18;
+const STR_PHOENIX_CANCEL_SWITCH: u16 = TAG_STR_BASE + 19;
+const STR_OPACITY_SCALE: u16 = TAG_STR_BASE + 20;
+const STR_QUEST_BAR_BOUNTY_SHADOW: u16 = TAG_STR_BASE + 21;
+const STR_APPS_BUTTON: u16 = TAG_STR_BASE + 22;
+const STR_TYPING_ROUTE: u16 = TAG_STR_BASE + 23;
+const STR_TYPING_FAILED: u16 = TAG_STR_BASE + 24;
+const STR_US_HOST_STATE: u16 = TAG_STR_BASE + 25;
+const STR_GIFT_BUTTON_MOUNT: u16 = TAG_STR_BASE + 26;
+const STR_GIFT_BUTTON_WRAP: u16 = TAG_STR_BASE + 27;
+const STR_SEND_MESSAGE: u16 = TAG_STR_BASE + 28;
+const STR_STATEFUL_DIV: u16 = TAG_STR_BASE + 29;
+const STR_TEXT_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 30;
+const STR_PALETTE_TIMEBAR_BG: u16 = TAG_STR_BASE + 31;
+const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 32;
+const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 33;
+const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 34;
+const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 35;
+const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 36;
+const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 37;
+const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 38;
+const STR_SCIENCE: u16 = TAG_STR_BASE + 39;
+const STR_CLIENT_TELEMETRY: u16 = TAG_STR_BASE + 40;
+const STR_TOOLTIP_HOVER: u16 = TAG_STR_BASE + 41;
+const STR_LEYLINE_MENU: u16 = TAG_STR_BASE + 42;
+const STR_LEYLINE_TEXT_INPUT: u16 = TAG_STR_BASE + 43;
 
 const INTERACTIVITY_FIELDS: std::ops::Range<usize> = 0x100..0x1000;
 
