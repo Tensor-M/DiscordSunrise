@@ -217,7 +217,6 @@ pub enum NativeSettingsAction {
     ResetPluginSettings { plugin_id: String },
     ToggleTheme { theme_id: String, next_enabled: bool },
     OpenThemesFolder,
-    ToggleTelemetryShield { next_enabled: bool },
     InstallMarketplacePlugin { plugin_id: String },
     UninstallMarketplacePlugin { plugin_id: String },
     RefreshMarketplace,
@@ -226,7 +225,6 @@ pub enum NativeSettingsAction {
     CloseCustomModal { plugin_id: String, modal_id: String, on_close: Option<HandlerId> },
     OpenSafeModeDrawer,
     StartElementPicker,
-    OpenRuntimeConsole,
     ProduceDiagnostics { with_log: bool },
     SetPluginAutoUpdate { is_on: bool },
 }
@@ -1187,9 +1185,6 @@ fn dispatch_view_control(element_id: &str) -> bool {
         }
         "sunrise-element-picker" => {
             emit_native_settings_action(NativeSettingsAction::StartElementPicker);
-        }
-        "sunrise-runtime-console" => {
-            emit_native_settings_action(NativeSettingsAction::OpenRuntimeConsole);
         }
         _ => return false,
     }

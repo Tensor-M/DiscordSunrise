@@ -107,12 +107,6 @@ impl UiStyle {
         self
     }
 
-    pub fn gap_xy(mut self, x: f32, y: f32) -> Self {
-        self.taffy.gap_x = Some(LengthValue::Px(x));
-        self.taffy.gap_y = Some(LengthValue::Px(y));
-        self
-    }
-
     pub fn p(mut self, px: f32) -> Self {
         self.taffy.padding = Some([Some(LengthValue::Px(px)); 4]);
         self
@@ -478,16 +472,6 @@ impl RetainedNode {
         self
     }
 
-    pub fn with_disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn with_hovered(mut self, hovered: bool) -> Self {
-        self.hovered = hovered;
-        self
-    }
-
     pub fn with_style(mut self, f: impl FnOnce(UiStyle) -> UiStyle) -> Self {
         self.style = f(self.style);
         self
@@ -526,11 +510,6 @@ impl RetainedNode {
 
     pub fn on_change(mut self, cb: impl Fn(UiEvent) + Send + Sync + 'static) -> Self {
         self.on_change = Some(Arc::new(cb));
-        self
-    }
-
-    pub fn bind_to(mut self, bind: BindTarget) -> Self {
-        self.bind = Some(bind);
         self
     }
 
@@ -579,13 +558,6 @@ pub fn grid(items: Vec<RetainedNode>, gap_px: f32) -> RetainedNode {
     RetainedNode::default()
         .with_style(|s| s.row().wrap().gap(gap_px).w_full())
         .children(items)
-}
-
-pub fn scroll_box(id: impl Into<String>, children: Vec<RetainedNode>) -> RetainedNode {
-    col()
-        .with_id(id)
-        .with_style(|s| s.w_full().scroll_y().gap(8.0))
-        .children(children)
 }
 
 pub fn text(content: impl Into<String>) -> RetainedNode {
@@ -671,19 +643,6 @@ pub fn icon_svg(
             size: size_px,
             color,
             hover_motion: None,
-        },
-        style: UiStyle::default().flex_shrink(0.0),
-        ..Default::default()
-    }
-}
-
-pub fn mana_icon(id: impl Into<String>, icon_id: u16, size_px: f32, active: bool) -> RetainedNode {
-    RetainedNode {
-        id: id.into(),
-        content: UiContent::ManaIcon {
-            icon_id,
-            size: size_px,
-            active,
         },
         style: UiStyle::default().flex_shrink(0.0),
         ..Default::default()

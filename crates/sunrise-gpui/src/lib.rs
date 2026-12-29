@@ -50,7 +50,6 @@ pub mod toast;
 pub mod ui_kit;
 pub mod underlay;
 pub mod voice_volume;
-pub mod webview_studio;
 pub mod wndproc;
 pub mod zoom;
 
@@ -62,7 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sunrise_abi::{
     BridgeError, CompiledStylesheet, HandlerId, LocatorTable, ModalSpec,
     SlotCommitBatch, SlotCommitSink, SlotDiagnostics, SlotStatus, Snowflake, StylesheetRegistry,
-    SunriseCaps, TemplateDef, UiEvent,
+    TemplateDef, UiEvent,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -80,13 +79,12 @@ use crate::fonts::{ThemeFonts, set_theme_fonts};
 use crate::live_overlay::{LiveOverlayHost, set_live_overlay_active_fast};
 use crate::picker::{ElementPicker, copy_text_to_windows_clipboard};
 use crate::scope_tree::{ScopeTree, TopDownEvalReport};
-use crate::seams::{SeamCoordinator, StyleRefinementPatcher};
+use crate::seams::SeamCoordinator;
 use crate::slots::{BoundsTreeSnapshot, SlotRegistry, TemplateContextProvider};
 use crate::splicer::{PhoenixHostOps, SimulatedPhoenixHostOps, VNodeMaterializer};
 use crate::theme_colors::{ThemeColors, set_theme_colors, show_theme_soon};
 use crate::theme_rules::{THEME_RULES, theme_rules};
 use crate::underlay::UnderlayWallpaper;
-use crate::webview_studio::{StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir};
 use crate::wndproc::{
     HotkeyAction, InputRouter, register_global_input_router, request_overlay_redraw,
     subclassed_hwnd,
@@ -99,7 +97,6 @@ pub fn crate_name() -> &'static str {
 pub struct FrameStepOutput {
     pub egui_output: FullOutput,
     pub drawer_commands: Vec<DrawerCommand>,
-    pub studio_messages: Vec<StudioInboundMessage>,
     pub animations: AnimationTickOutput,
     pub underlay_dirty: bool,
     pub overlay_active: bool,
@@ -120,7 +117,6 @@ pub struct GpuiSubsystem {
     pub drawer: Arc<Mutex<SafeModeDrawer>>,
     pub picker: Arc<Mutex<ElementPicker>>,
     pub input_router: Arc<Mutex<InputRouter>>,
-    pub studio: Arc<Mutex<WebViewStudioHost>>,
     pub live_overlay: Arc<Mutex<LiveOverlayHost>>,
     pub egui_ctx: Mutex<Context>,
     ui_event_tx: Sender<(HandlerId, UiEvent)>,
@@ -155,9 +151,6 @@ impl GpuiSubsystem {
             drawer: Arc::new(Mutex::new(SafeModeDrawer::new())),
             picker: Arc::new(Mutex::new(ElementPicker::new())),
             input_router,
-            studio: Arc::new(Mutex::new(WebViewStudioHost::new(
-                resolve_studio_user_data_dir(),
-            ))),
             live_overlay: Arc::new(Mutex::new(LiveOverlayHost::new())),
             egui_ctx: Mutex::new(Context::default()),
             ui_event_tx,
@@ -196,12 +189,6 @@ impl GpuiSubsystem {
                 request_overlay_redraw(h);
             }
         });
-    }
-
-    pub fn update_caps(&self, caps: SunriseCaps) {
-        self.locators.write().set_caps(caps);
-        self.slots.set_caps(caps);
-        let _ = self.splicer.configure_native_settings_page(caps);
     }
 
     pub fn drain_ui_events(&self) -> Vec<(HandlerId, UiEvent)> {
@@ -253,17 +240,11 @@ impl GpuiSubsystem {
             (d.open, d.last_panel_rect)
         };
         let picker_active = self.picker.lock().active;
-        let (studio_open, studio_rect) = {
-            let s = self.studio.lock();
-            (s.is_open(), if s.is_open() { Some(s.bounds()) } else { None })
-        };
         {
             let mut router = self.input_router.lock();
             router.drawer_open = drawer_open;
             router.drawer_rect = drawer_rect;
             router.picker_active = picker_active;
-            router.studio_open = studio_open;
-            router.studio_rect = studio_rect;
             if !drawer_open {
                 router.egui_wants_keyboard = false;
             }
@@ -349,14 +330,6 @@ impl GpuiSubsystem {
         report
     }
 
-    pub fn sync_style_patcher_from_locators(&self) {
-        let map = self.locators.read().style_map.clone();
-        if let Ok(patcher) = StyleRefinementPatcher::from_map(map) {
-            *self.seams.style_patcher.write() = patcher.clone();
-            self.splicer.update_style_patcher(patcher);
-        }
-    }
-
     pub fn tick_frame(
         &self,
         viewport_w: f32,
@@ -397,7 +370,6 @@ impl GpuiSubsystem {
                 HotkeyAction::EscapeClose => {
                     self.drawer.lock().set_open(false);
                     self.picker.lock().set_active(false);
-                    self.studio.lock().close();
                 }
             }
         }
@@ -465,14 +437,6 @@ impl GpuiSubsystem {
             raw_events
         };
 
-        let studio_mouse = self.input_router.lock().drain_studio_mouse();
-        if !studio_mouse.is_empty() {
-            let studio = self.studio.lock();
-            for (msg, x, y, delta) in studio_mouse {
-                studio.forward_mouse_message(msg, x, y, delta);
-            }
-        }
-
         crate::theme_tokens::sync_live_tokens_if_changed();
         let tokens = self.seams.theme_tokens.read().clone();
         let mut drawer_commands = Vec::new();
@@ -526,13 +490,11 @@ impl GpuiSubsystem {
             }
         }
 
-        let studio_messages = self.studio.lock().drain_messages();
         let overlay_active = self.sync_post_command_state(fallback_batch_count > 0);
 
         FrameStepOutput {
             egui_output,
             drawer_commands,
-            studio_messages,
             animations: anim_out,
             underlay_dirty,
             overlay_active,

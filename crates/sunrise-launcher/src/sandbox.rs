@@ -295,7 +295,6 @@ fn ensure_sandbox_dirs(paths: &SandboxPaths) -> Result<(), LauncherError> {
         &paths.local_dir,
         &paths.known_folders_dir,
         &user_profile,
-        &paths.webview_dir,
         &paths.secrets_dir,
     ] {
         fs::create_dir_all(dir)?;

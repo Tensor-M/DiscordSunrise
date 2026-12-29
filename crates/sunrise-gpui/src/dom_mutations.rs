@@ -26,14 +26,6 @@ use crate::splicer::{
     global_materializer, patch_div_style_with, push_child_into_phoenix_div,
 };
 
-pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
-pub const PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8,
-];
-pub const PHOENIX_DIV_LAYOUT_CORE_RVA: u32 = 0x0B84_0FC0;
-pub const PHOENIX_DIV_LAYOUT_CORE_PROLOGUE: [u8; 16] = [
-    0x55, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0x6C, 0x24, 0x60, 0x48, 0xC7, 0x45,
-];
 pub const DRAWABLE_DIV_INNER_OFFSET: usize = 0x88;
 pub const INTERACTIVITY_ELEMENT_ID_OFFSET: usize = 0x3C8;
 const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -50,7 +42,6 @@ static GLOBAL_MUTATION_ENGINE: OnceLock<Arc<GuiMutationEngine>> = OnceLock::new(
 static ORIG_DIV_REQUEST_LAYOUT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_DIV_LAYOUT_CORE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DOM_MUTATIONS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static DOM_MUTATION_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum ElementSelector {
@@ -660,7 +651,6 @@ impl GuiMutationEngine {
                             plan.hosts.extend(is_measured.then_some(ruler));
                             plan.hosts.push(host);
                             self.count_match(&rule.plugin_id, &rule.rule_id);
-                            DOM_MUTATION_HITS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     None => match style {
@@ -862,9 +852,6 @@ fn apply_rules(
             }
         }
     }
-    if applied > 0 {
-        DOM_MUTATION_HITS.fetch_add(applied as u64, Ordering::Relaxed);
-    }
     applied
 }
 
@@ -886,10 +873,6 @@ pub fn are_dom_mutations_active() -> bool {
         || crate::native_settings::is_window_dialog_shown()
 }
 
-pub fn dom_mutation_hits() -> u64 {
-    DOM_MUTATION_HITS.load(Ordering::Relaxed)
-}
-
 pub fn div_request_layout_hook_target() -> *const c_void {
     sunrise_div_request_layout_detour as *const c_void
 }
@@ -898,20 +881,6 @@ pub fn install_div_request_layout_orig_ptr(orig: *mut c_void) {
     if !orig.is_null() {
         ORIG_DIV_REQUEST_LAYOUT.store(orig, Ordering::Release);
     }
-}
-
-pub unsafe fn verify_div_request_layout_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_DIV_REQUEST_LAYOUT_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            addr as *const u8,
-            PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE.len(),
-        )
-    };
-    bytes == PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE
 }
 
 pub unsafe fn read_phoenix_element_id_borrowed<'a>(elem_ptr: *const u8) -> Option<&'a str> {

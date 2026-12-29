@@ -180,7 +180,6 @@ pub enum SandwichLayerSlot {
     UnderlayLayer,
     PhoenixGpuiRoot,
     OverlayLayer,
-    StudioLayer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +189,6 @@ pub struct LayerTreeState {
     pub ordered_children: Vec<SandwichLayerSlot>,
     pub underlay_active: bool,
     pub hdr_alpha_overridden: bool,
-    pub studio_attached: bool,
     pub mode: CompositionMode,
 }
 
@@ -206,7 +204,6 @@ impl Default for LayerTreeState {
             ],
             underlay_active: false,
             hdr_alpha_overridden: false,
-            studio_attached: false,
             mode: detect_composition_mode(),
         }
     }
@@ -366,7 +363,6 @@ struct TargetSandwichEntry {
     underlay_layer: Option<IDCompositionVisual>,
     gpui_root_layer: Option<IDCompositionVisual>,
     overlay_layer: Option<IDCompositionVisual>,
-    studio_layer: Option<IDCompositionVisual>,
     fallback_passthrough: bool,
 }
 
@@ -395,7 +391,6 @@ impl TargetSandwichEntry {
             underlay_layer: None,
             gpui_root_layer: None,
             overlay_layer: None,
-            studio_layer: None,
             fallback_passthrough: false,
         }
     }
@@ -445,7 +440,6 @@ pub struct DCompSandwich {
     underlay_layer: Option<IDCompositionVisual>,
     gpui_root_layer: Option<IDCompositionVisual>,
     overlay_layer: Option<IDCompositionVisual>,
-    studio_layer: Option<IDCompositionVisual>,
     underlay_blur: Option<IDCompositionGaussianBlurEffect>,
     overlay_clip: Option<IDCompositionRectangleClip>,
     underlay_swapchain: Option<IDXGISwapChain1>,
@@ -477,7 +471,6 @@ impl DCompSandwich {
             underlay_layer: None,
             gpui_root_layer: None,
             overlay_layer: None,
-            studio_layer: None,
             underlay_blur: None,
             overlay_clip: None,
             underlay_swapchain: None,
@@ -520,10 +513,6 @@ impl DCompSandwich {
 
     pub fn underlay_layer(&self) -> Option<&IDCompositionVisual> {
         self.underlay_layer.as_ref()
-    }
-
-    pub fn studio_layer(&self) -> Option<&IDCompositionVisual> {
-        self.studio_layer.as_ref()
     }
 
     pub fn target_count(&self) -> usize {
@@ -642,7 +631,6 @@ impl DCompSandwich {
             self.underlay_layer = entry.underlay_layer.clone();
             self.gpui_root_layer = entry.gpui_root_layer.clone();
             self.overlay_layer = entry.overlay_layer.clone();
-            self.studio_layer = entry.studio_layer.clone();
         }
     }
 
@@ -792,44 +780,6 @@ impl DCompSandwich {
         Ok(())
     }
 
-    pub fn attach_studio_layer(&mut self) -> Result<IDCompositionVisual, GpuiError> {
-        self.ensure_sandwich_layers()?;
-        if let Some(existing) = &self.studio_layer {
-            return Ok(existing.clone());
-        }
-        let studio = self.create_layer()?;
-        if let (Some(container), Some(overlay)) = (&self.container_root, &self.overlay_layer) {
-            unsafe {
-                container
-                    .AddVisual(&studio, true, overlay)
-                    .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-            }
-        }
-        if let Some(active_key) = self.active_target_key {
-            if let Some(entry) = self.target_entries.get_mut(&active_key) {
-                entry.studio_layer = Some(studio.clone());
-            }
-        }
-        self.studio_layer = Some(studio.clone());
-        self.state.studio_attached = true;
-        self.sync_logical_order();
-        Ok(studio)
-    }
-
-    pub fn detach_studio_layer(&mut self) -> Result<(), GpuiError> {
-        if let (Some(container), Some(studio)) = (&self.container_root, self.studio_layer.take()) {
-            let _ = unsafe { container.RemoveVisual(&studio) };
-        }
-        if let Some(active_key) = self.active_target_key {
-            if let Some(entry) = self.target_entries.get_mut(&active_key) {
-                entry.studio_layer = None;
-            }
-        }
-        self.state.studio_attached = false;
-        self.sync_logical_order();
-        self.commit()
-    }
-
     pub fn wrap_gpui_root_on_target(
         &mut self,
         target: IDCompositionTarget,
@@ -899,11 +849,6 @@ impl DCompSandwich {
             container
                 .AddVisual(&overlay, true, &phoenix_root)
                 .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-            if let Some(studio) = &entry.studio_layer {
-                container
-                    .AddVisual(studio, true, &overlay)
-                    .map_err(|e| GpuiError::DirectComposition(e.to_string()))?;
-            }
         }
 
         entry.gpui_root_layer = Some(phoenix_root);
@@ -914,10 +859,9 @@ impl DCompSandwich {
         Ok(Some(container))
     }
 
-    pub fn simulate_rewrap(&mut self, include_studio: bool) {
+    pub fn simulate_rewrap(&mut self) {
         self.state.attached = true;
         self.state.rewrap_count = self.state.rewrap_count.saturating_add(1);
-        self.state.studio_attached = include_studio;
         self.sync_logical_order();
     }
 
@@ -961,11 +905,6 @@ impl DCompSandwich {
         self.state
             .ordered_children
             .push(SandwichLayerSlot::OverlayLayer);
-        if self.state.studio_attached {
-            self.state
-                .ordered_children
-                .push(SandwichLayerSlot::StudioLayer);
-        }
     }
 }
 

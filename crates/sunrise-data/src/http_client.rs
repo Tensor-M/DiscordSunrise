@@ -219,8 +219,6 @@ fn clone_data_error(err: &DataError) -> DataError {
             retry_after_ms: *retry_after_ms,
         },
         DataError::QuotaExceeded(msg) => DataError::QuotaExceeded(msg.clone()),
-        DataError::WrongThread => DataError::WrongThread,
-        DataError::QueueFull => DataError::QueueFull,
         DataError::Codec(msg) => DataError::Codec(msg.clone()),
         DataError::Tls(msg) => DataError::Tls(msg.clone()),
         DataError::Proxy(msg) => DataError::Proxy(msg.clone()),

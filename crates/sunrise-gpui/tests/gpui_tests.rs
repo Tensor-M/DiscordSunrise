@@ -41,9 +41,6 @@ use sunrise_gpui::splicer::{
 };
 use sunrise_gpui::test_support::{MockPrepaintDiv, mock_div_prepaint_noop};
 use sunrise_gpui::underlay::UnderlayWallpaper;
-use sunrise_gpui::webview_studio::{
-    StudioInboundMessage, WebViewStudioHost, resolve_studio_user_data_dir,
-};
 use sunrise_gpui::wndproc::{HotkeyAction, InputRouter, OverlayHitRect, WindowInputDecision};
 use sunrise_gpui::{GpuiSubsystem, rect_from_xywh};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -757,7 +754,7 @@ fn native_vnode_materializer_smallvec_spill_and_tracking_allocator_zero_leak() {
 #[test]
 fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
     let mut sandwich = DCompSandwich::new();
-    sandwich.simulate_rewrap(false);
+    sandwich.simulate_rewrap();
     assert_eq!(
         sandwich.state.ordered_children,
         vec![
@@ -766,12 +763,8 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
             SandwichLayerSlot::OverlayLayer,
         ]
     );
-    sandwich.simulate_rewrap(true);
+    sandwich.simulate_rewrap();
     assert_eq!(sandwich.state.rewrap_count, 2);
-    assert_eq!(
-        sandwich.state.ordered_children.last(),
-        Some(&SandwichLayerSlot::StudioLayer)
-    );
 
     let mut hdr_desc = DXGI_SWAP_CHAIN_DESC1 {
         Format: DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -801,7 +794,7 @@ fn dcomp_hdr_underlay_override_present_fallback_and_rewrap_order() {
 }
 
 #[test]
-fn underlay_png_decoding_animation_clock_picker_wndproc_and_webview_studio() {
+fn underlay_png_decoding_animation_clock_picker_and_wndproc() {
     // Other tests turn motion off for the whole process.
     let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
     sunrise_gpui::theme_tokens::set_reduced_motion_override_for_tests(Some(false));
@@ -956,18 +949,6 @@ fn underlay_png_decoding_animation_clock_picker_wndproc_and_webview_studio() {
     let hk = router.route_key_down(b'I' as u32, true, true, false);
     assert!(matches!(hk, WindowInputDecision::ConsumeByOverlay { .. }));
     assert_eq!(router.drain_hotkeys(), vec![HotkeyAction::TogglePicker]);
-
-    let studio = WebViewStudioHost::new(resolve_studio_user_data_dir());
-    assert!(!studio.is_open());
-    assert_eq!(studio.browser_pid(), None);
-    let parsed_msg: StudioInboundMessage =
-        serde_json::from_str(r##"{"op_type":"apply_css","css":"#x { width: 10px; }"}"##).unwrap();
-    assert_eq!(
-        parsed_msg,
-        StudioInboundMessage::ApplyCss {
-            css: "#x { width: 10px; }".to_owned()
-        }
-    );
 
     let tpl_false = TemplateDef {
         plugin_id: "p".to_owned(),
@@ -1365,7 +1346,6 @@ fn wndproc_queued_message_interception_swallows_hotkeys_and_typing_as_wm_null() 
     assert!(copy_evs.iter().any(|e| matches!(e, egui::Event::Copy)));
 
     let outside_click = router.lock().route_pointer_button(
-        0x0201,
         100.0,
         100.0,
         egui::PointerButton::Primary,
@@ -2890,11 +2870,10 @@ fn prepaint_prefixed_settings_row_union_and_qa_pipe_helpers() {
         clear_committed_hitboxes, hit_test_native_clickable, install_div_prepaint_orig_ptr,
         list_committed_hitboxes, record_native_hitbox_for_frame,
     };
-    use sunrise_gpui::wndproc::{post_background_client_click, post_ui_thread_task};
+    use sunrise_gpui::wndproc::post_ui_thread_task;
     use windows::Win32::Foundation::HWND;
 
     assert!(!post_ui_thread_task(HWND(std::ptr::null_mut()), |_| {}));
-    assert!(!post_background_client_click(HWND(std::ptr::null_mut()), 10, 10));
 
     install_div_prepaint_orig_ptr(mock_div_prepaint_noop as *mut c_void);
     clear_committed_hitboxes();
@@ -4017,7 +3996,6 @@ fn native_settings_tab_renders_runtime_sections_without_telemetry() {
     let settings_texts = render_native_settings_page_texts(&sim_host, &mut test_div);
     assert!(settings_texts.iter().any(|t| t == "QuickCSS & Live Diagnostics"));
     assert!(settings_texts.iter().any(|t| t == "GPUI Element Picker"));
-    assert!(settings_texts.iter().any(|t| t == "Phoenix Runtime & Console"));
     assert!(settings_texts.iter().any(|t| t == "Marketplace Catalog"));
     assert!(!settings_texts.iter().any(|t| t.to_ascii_lowercase().contains("telemetry")));
 
@@ -5692,7 +5670,6 @@ fn native_settings_page_controls_take_the_pointer() {
         "sunrise-auto-update",
         "sunrise-quickcss-drawer",
         "sunrise-element-picker",
-        "sunrise-runtime-console",
         "sunrise-market-refresh",
         "sunrise-diagnostics",
         "sunrise-diagnostics-with-log",

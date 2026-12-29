@@ -12,14 +12,14 @@ use sunrise_abi::{
     RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
 };
 use sunrise_abi::{
-    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
+    BOOT_STATE_SIZE, BootPhase, BootStage, BootState,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
     RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
     RVA_COMMAND_LIST, RVA_COMMAND_SELECTED_EVENT, RVA_ESCAPE_CHANNELS, RVA_SCROLL_TO_MESSAGE,
     RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER, RVA_DIV_LAYOUT_CORE,
     RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP, RVA_GATEWAY_REGISTRY_BUILDER,
-    RVA_GPUI_APP_REFRESH_WINDOWS, RVA_HTTP_CLIENT_POLL, RVA_HTTP_RESPONSE_POLL,
+    RVA_GPUI_APP_REFRESH_WINDOWS,
     RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_MANA_PALETTE_BUILD, RVA_NODE_V_FLEX, RVA_RESOLVE_FONT,
     RVA_SETTINGS_ROW_WRAP, RVA_SETTINGS_SIDEBAR_COMMIT, RVA_SETTINGS_SIDEBAR_GROW,
@@ -126,12 +126,12 @@ use sunrise_gpui::wndproc::{
     subclass_phoenix_window,
 };
 use sunrise_hooks::{
-    ActionListRegistrar, CertVerifyPinHook, GatewayFallbackRegistryHook, GatewayInterceptor,
-    GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
+    GatewayFallbackRegistryHook, GatewayInterceptor,
+    GatewaySingleHook, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
     make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
-    set_gateway_interceptor, set_http_poll_observer,
+    set_gateway_interceptor,
 };
 
 use crate::error::CoreError;
@@ -469,7 +469,6 @@ impl GatewayInterceptor for SessionGatewayInterceptor {
 }
 
 pub struct ActiveHooksBundle {
-    pub http_polls: Option<HttpPollHooks>,
     pub http_typing_poll: Option<HttpTypingPollHook>,
     pub gateway_single: Option<GatewaySingleHook>,
     pub gateway_login_detours: Vec<InlineDetour>,
@@ -504,11 +503,9 @@ pub struct ActiveHooksBundle {
     pub title_bar_detours: Vec<InlineDetour>,
     pub palette_build_detour: Option<InlineDetour>,
     pub resolve_font_detour: Option<InlineDetour>,
-    pub cert_pin: Option<CertVerifyPinHook>,
     pub peek_message_iat: IatHookTable,
     pub background_focus_iat: IatHookTable,
     pub dcomp_iat: IatHookTable,
-    pub action_registrar: Option<Arc<ActionListRegistrar>>,
     pub process_launch: Option<ProcessLaunchHook>,
     pub telemetry_guard: Option<TelemetryGuard>,
     pub sandbox_shield: Option<SandboxShield>,
@@ -518,7 +515,6 @@ pub struct ActiveHooksBundle {
 impl Default for ActiveHooksBundle {
     fn default() -> Self {
         Self {
-            http_polls: None,
             http_typing_poll: None,
             gateway_single: None,
             gateway_login_detours: Vec::new(),
@@ -553,11 +549,9 @@ impl Default for ActiveHooksBundle {
             title_bar_detours: Vec::new(),
             palette_build_detour: None,
             resolve_font_detour: None,
-            cert_pin: None,
             peek_message_iat: IatHookTable::new(),
             background_focus_iat: IatHookTable::new(),
             dcomp_iat: IatHookTable::new(),
-            action_registrar: None,
             process_launch: None,
             telemetry_guard: None,
             sandbox_shield: None,
@@ -652,15 +646,6 @@ impl ActiveHooksBundle {
                     )
                 } {
                     unsafe { self.dcomp_iat.push_hook(hook) };
-                }
-            }
-        }
-
-        if let Some(thumbprint) = session.ca_thumbprint_sha256() {
-            if !is_hook_quarantined(quarantined, "cert_verify_pin") {
-                set_active(boot_state, 3, "cert_verify_pin");
-                if let Ok(pin) = unsafe { CertVerifyPinHook::install(module_base, thumbprint) } {
-                    self.cert_pin = Some(pin);
                 }
             }
         }
@@ -1628,22 +1613,6 @@ impl ActiveHooksBundle {
         }
 
         if caps.contains(SunriseCaps::HTTP_TRANSPORT)
-            && !is_hook_quarantined(quarantined, "http_poll_hooks")
-        {
-            set_active(boot_state, 50, "http_poll_hooks");
-            set_http_poll_observer(None);
-            if let Ok(hooks) = unsafe {
-                HttpPollHooks::install(
-                    module_base,
-                    locators.rva(RVA_HTTP_CLIENT_POLL),
-                    locators.rva(RVA_HTTP_RESPONSE_POLL),
-                )
-            } {
-                self.http_polls = Some(hooks);
-            }
-        }
-
-        if caps.contains(SunriseCaps::HTTP_TRANSPORT)
             && !is_hook_quarantined(quarantined, "http_typing_poll")
         {
             if let Some(typing_rva) = locators.rva(RVA_HTTP_TYPING_POLL) {
@@ -1659,21 +1628,6 @@ impl ActiveHooksBundle {
                         "http_typing_poll",
                     );
                     self.http_typing_poll = Some(hook);
-                }
-            }
-        }
-
-        if caps.contains(SunriseCaps::CUSTOM_ACTIONS)
-            && !is_hook_quarantined(quarantined, "action_list_head")
-        {
-            if let Some(head_rva) = locators.global(GLOBAL_ACTION_LIST_HEAD) {
-                set_active(boot_state, 60, "action_list_head");
-                if let Ok(reg) =
-                    unsafe { ActionListRegistrar::from_resolved(module_base, head_rva) }
-                {
-                    let arc_reg = Arc::new(reg);
-                    session.bridge().attach_action_registrar(arc_reg.clone());
-                    self.action_registrar = Some(arc_reg);
                 }
             }
         }

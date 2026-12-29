@@ -1141,12 +1141,6 @@ fn tools_view(snap: &NativeSettingsPageSnapshot) -> RetainedNode {
             button("sunrise-element-picker", "Inspect", "secondary", false),
         ))
         .child(setting_row(
-            "sunrise-tool-console",
-            "Phoenix Runtime & Console",
-            Some("See loaded plugins and run commands."),
-            button("sunrise-runtime-console", "Open", "secondary", false),
-        ))
-        .child(setting_row(
             "sunrise-tool-marketplace-status",
             "Marketplace Catalog",
             Some(&snap.marketplace_status),
