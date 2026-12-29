@@ -995,19 +995,23 @@ pub fn resolve_telemetry_choke_points(exe_path: &Path) -> Result<TelemetryChokeP
 }
 
 pub fn read_cached_locators(exe_path: &Path, cache_path: &Path) -> Option<LocatorTable> {
+    let cached = load_cache(cache_path)?;
     let pe = PeImage::open_readonly(exe_path).ok()?;
-    try_load_cache(cache_path, &pe.compute_fingerprint())
+    is_made_for(&cached, &pe.compute_fingerprint()).then_some(cached)
 }
 
 fn try_load_cache(path: &Path, expected: &BuildFingerprint) -> Option<LocatorTable> {
-    let raw = fs::read(path).ok()?;
-    let table: LocatorTable = serde_json::from_slice(&raw).ok()?;
-    let fp = table.fingerprint.as_ref()?;
-    if fp.schema_version == LOCATOR_SCHEMA_VERSION && fp.matches(expected) {
-        Some(table)
-    } else {
-        None
-    }
+    load_cache(path).filter(|table| is_made_for(table, expected))
+}
+
+fn load_cache(path: &Path) -> Option<LocatorTable> {
+    let table: LocatorTable = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let version = table.fingerprint.as_ref()?.schema_version;
+    (version == LOCATOR_SCHEMA_VERSION).then_some(table)
+}
+
+fn is_made_for(table: &LocatorTable, build: &BuildFingerprint) -> bool {
+    table.fingerprint.as_ref().is_some_and(|fingerprint| fingerprint.matches(build))
 }
 
 fn save_cache_atomic(path: &Path, table: &LocatorTable) -> Result<(), HooksError> {

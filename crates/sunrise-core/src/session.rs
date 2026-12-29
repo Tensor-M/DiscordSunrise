@@ -282,6 +282,7 @@ pub struct SunriseCoreSession {
     loaded_themes: RwLock<Vec<LoadedThemeInfo>>,
     plugin_sources: RwLock<BTreeMap<String, LoadedPluginSource>>,
     boot_stage: BootStage,
+    features_off: usize,
     started_at: Instant,
     build_version: String,
     ui_worker: OnceLock<UiWorker>,
@@ -326,6 +327,8 @@ impl SunriseCoreSession {
             }
         });
 
+        let is_real = config.locators.fingerprint.is_some();
+        let features_off = if is_real { missing_features(&config.locators).len() } else { 0 };
         let bridge_cfg = SunriseBridgeConfig {
             data_dir: config.data_dir.clone(),
             kv_quota_bytes: DEFAULT_PLUGIN_QUOTA_BYTES,
@@ -465,6 +468,7 @@ impl SunriseCoreSession {
             loaded_themes: RwLock::new(Vec::new()),
             plugin_sources: RwLock::new(BTreeMap::new()),
             boot_stage: config.boot_stage,
+            features_off,
             started_at: Instant::now(),
             build_version: config.build_version,
             ui_worker: OnceLock::new(),
@@ -1750,11 +1754,6 @@ impl SunriseCoreSession {
         self.snapshot_sync_count.fetch_add(1, Ordering::Relaxed);
         let tel_stats = self.bridge.telemetry_blocker().stats();
         let guard_blocks = blocked_telemetry_count();
-        let quarantined_count = {
-            let locators = self.bridge.gpui().locators.read();
-            let is_real = locators.fingerprint.is_some();
-            if is_real { missing_features(&locators).len() } else { 0 }
-        };
         let categories = self.plugin_categories.read().clone();
         let catalog_index = self.marketplace.cached_index_arc();
         let (plugins, themes, installed_ids) = {
@@ -1953,7 +1952,7 @@ impl SunriseCoreSession {
             can_theme_colors: sunrise_gpui::theme_colors::can_change_colors(),
             telemetry_shield_enabled: tel_stats.enabled && is_telemetry_guard_enabled(),
             blocked_telemetry_count: tel_stats.total + guard_blocks,
-            quarantined_count,
+            quarantined_count: self.features_off,
             plugins,
             marketplace: marketplace_rows,
             themes,
