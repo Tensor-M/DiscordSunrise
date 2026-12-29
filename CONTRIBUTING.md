@@ -83,6 +83,39 @@ A person reads the code before it is merged. These rules keep that possible:
 
 To update your plugin, raise its `version` and open another pull request. People who have the plugin then get an **Update** button in the Marketplace.
 
+## Make a theme
+
+A theme is one `.css` file. Put it into the themes folder, which **Open Themes Folder** opens under **Themes** on Sunrise's page in Discord's settings, and turn it on there. Every time you save the file, Discord shows the new look, and the page lists the lines that do nothing.
+
+```css
+/**
+ * @name Forest
+ * @description Dark green
+ */
+@font-face {
+  font-family: "My Font";
+  src: url("fonts/my-font.woff2");
+}
+
+:root {
+  --background-primary: #101a14;
+  --text-link: #7ee0a0;
+  --font-primary: "My Font", "Segoe UI";
+}
+
+#dm-shop-row {
+  display: none;
+}
+
+[id^="message-avatar-"] {
+  border-radius: 8px;
+}
+```
+
+- Colors have the names that Discord, Vencord and BetterDiscord use. Colors you leave out follow the ones you set. `.theme-dark` and `.theme-light` can have their own.
+- `--font-primary` is the font of the interface, `--font-code` that of code and `--font-headline` that of big titles. A font has to be on the PC or next to the theme. Sunrise downloads nothing for a theme.
+- **GPUI Element Picker** in the settings of Sunrise copies the name of a part of Discord. A theme can hide it with `display: none` and change its size, spacing, background, border, corners and opacity. Only single names work, without `:hover`, classes or names inside each other.
+
 ## Report a plugin
 
 Choose **Report Plugin** in the plugin's menu in the Marketplace, or [open an issue](https://github.com/Tensor-M/DiscordSunrise/issues/new?template=plugin-report.yml).
