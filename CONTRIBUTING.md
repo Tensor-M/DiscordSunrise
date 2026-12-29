@@ -107,8 +107,8 @@ A theme is one `.css` file. Put it into the themes folder, which **Open Themes F
   display: none;
 }
 
-[id^="message-avatar-"] {
-  border-radius: 8px;
+#user-panels {
+  border-radius: 0;
 }
 ```
 
