@@ -12,8 +12,6 @@ pub enum HooksError {
     RvaOutOfRange(u32),
     #[error("cache error: {0}")]
     Cache(String),
-    #[error("manifest verification failed: {0}")]
-    ManifestVerification(String),
     #[error("update failed: {0}")]
     Update(String),
     #[error("anchor resolution failed: {0}")]

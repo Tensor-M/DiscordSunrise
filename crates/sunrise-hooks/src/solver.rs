@@ -78,7 +78,6 @@ use crate::chat_reply::solve_chat_reply;
 use crate::image_element::solve_image_element;
 use crate::loaded_messages::insert_messages;
 use crate::error::HooksError;
-use crate::manifest::verify_fallback_manifest;
 use crate::node_render::{insert_node_render, resolves_node_render};
 use crate::pe::{PeImage, RdataRelocIndex, RuntimeFunction};
 use crate::style_recovery::{
@@ -296,7 +295,6 @@ pub struct ResolveReport {
     pub locators: LocatorTable,
     pub telemetry_choke_points: TelemetryChokePoints,
     pub cache_hit: bool,
-    pub fallback_manifest_used: bool,
     pub timings: StageTimingsMs,
 }
 
@@ -310,17 +308,13 @@ struct RdataXref {
 pub fn resolve_binary(
     exe_path: &Path,
     cache_path: Option<&Path>,
-    fallback_manifest: Option<&[u8]>,
-    pubkey: Option<&[u8; 32]>,
 ) -> Result<LocatorTable, HooksError> {
-    resolve_binary_with_report(exe_path, cache_path, fallback_manifest, pubkey).map(|r| r.locators)
+    resolve_binary_with_report(exe_path, cache_path).map(|r| r.locators)
 }
 
 pub fn resolve_binary_with_report(
     exe_path: &Path,
     cache_path: Option<&Path>,
-    fallback_manifest: Option<&[u8]>,
-    pubkey: Option<&[u8; 32]>,
 ) -> Result<ResolveReport, HooksError> {
     let total_start = Instant::now();
     let pe = PeImage::open_readonly(exe_path)?;
@@ -335,7 +329,6 @@ pub fn resolve_binary_with_report(
                 locators: cached,
                 telemetry_choke_points: TelemetryChokePoints::default(),
                 cache_hit: true,
-                fallback_manifest_used: false,
                 timings: StageTimingsMs {
                     fingerprint_ms,
                     reloc_and_strings_ms: 0.0,
@@ -1245,20 +1238,6 @@ pub fn resolve_binary_with_report(
 
     table.set_caps(compute_resolved_caps(&table));
 
-    let mut fallback_manifest_used = false;
-    if !table.missing_rvas().is_empty()
-        || !table.missing_globals().is_empty()
-        || !table.missing_offsets().is_empty()
-    {
-        if let (Some(manifest_bytes), Some(pk)) = (fallback_manifest, pubkey) {
-            let full_sha256 = pe.compute_full_sha256();
-            let fallback = verify_fallback_manifest(manifest_bytes, &full_sha256, pk)?;
-            merge_fallback_locators(&mut table, &fallback);
-            table.set_caps(compute_resolved_caps(&table));
-            fallback_manifest_used = true;
-        }
-    }
-
     if let Some(cpath) = cache_path {
         let _ = save_cache_atomic(cpath, &table);
     }
@@ -1268,7 +1247,6 @@ pub fn resolve_binary_with_report(
         locators: table,
         telemetry_choke_points,
         cache_hit: false,
-        fallback_manifest_used,
         timings: StageTimingsMs {
             fingerprint_ms,
             reloc_and_strings_ms,
@@ -1281,7 +1259,7 @@ pub fn resolve_binary_with_report(
 }
 
 pub fn resolve_telemetry_choke_points(exe_path: &Path) -> Result<TelemetryChokePoints, HooksError> {
-    let report = resolve_binary_with_report(exe_path, None, None, None)?;
+    let report = resolve_binary_with_report(exe_path, None)?;
     Ok(report.telemetry_choke_points)
 }
 
@@ -1309,21 +1287,6 @@ fn save_cache_atomic(path: &Path, table: &LocatorTable) -> Result<(), HooksError
     let _ = fs::remove_file(path);
     fs::rename(&tmp, path)?;
     Ok(())
-}
-
-fn merge_fallback_locators(dst: &mut LocatorTable, src: &LocatorTable) {
-    for (k, &v) in &src.rvas {
-        dst.rvas.entry(k.clone()).or_insert(v);
-    }
-    for (k, &v) in &src.globals {
-        dst.globals.entry(k.clone()).or_insert(v);
-    }
-    for (k, &v) in &src.struct_offsets {
-        dst.struct_offsets.entry(k.clone()).or_insert(v);
-    }
-    if dst.style_map.fields.is_empty() && src.style_map.validate_bounds() {
-        dst.style_map = src.style_map.clone();
-    }
 }
 
 fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
@@ -6664,7 +6627,7 @@ mod tests {
         let text_xref_before = TEXT_XREF_SCAN_PASSES.load(Ordering::Relaxed);
         let pdata_before = PDATA_SWEEP_PASSES.load(Ordering::Relaxed);
 
-        let cold = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
+        let cold = resolve_binary_with_report(&fixture.path, Some(&cache_path))
             .expect("cold resolve");
 
         let rdata_anchor_after_cold = RDATA_ANCHOR_SCAN_PASSES.load(Ordering::Relaxed);
@@ -6688,7 +6651,7 @@ mod tests {
             "cold resolve must run exactly 1 fused .pdata sweep"
         );
 
-        let warm = resolve_binary_with_report(&fixture.path, Some(&cache_path), None, None)
+        let warm = resolve_binary_with_report(&fixture.path, Some(&cache_path))
             .expect("warm resolve");
 
         assert!(warm.cache_hit);

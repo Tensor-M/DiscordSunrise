@@ -771,12 +771,3 @@ impl LocatorTable {
             .collect()
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedFallbackManifest {
-    pub image_sha256: String,
-    pub schema_version: u32,
-    pub issued_at_unix: u64,
-    pub locators: LocatorTable,
-    pub signature_hex: String,
-}

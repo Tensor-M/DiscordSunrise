@@ -42,10 +42,6 @@ pub enum Command {
         #[arg(long)]
         cache: Option<PathBuf>,
         #[arg(long)]
-        fallback: Option<PathBuf>,
-        #[arg(long)]
-        pubkey_hex: Option<String>,
-        #[arg(long)]
         pretty: bool,
     },
     SandboxPrepare {

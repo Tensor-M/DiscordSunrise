@@ -4,7 +4,6 @@ use std::path::Path;
 
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
-use sha2::{Digest, Sha256};
 use sunrise_abi::{BuildFingerprint, LOCATOR_SCHEMA_VERSION};
 
 use crate::error::HooksError;
@@ -695,12 +694,6 @@ impl PeImage {
             sampled_blake3: hasher.finalize().to_hex().to_string(),
             schema_version: LOCATOR_SCHEMA_VERSION,
         }
-    }
-
-    pub fn compute_full_sha256(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.raw_bytes());
-        hex::encode(hasher.finalize())
     }
 }
 

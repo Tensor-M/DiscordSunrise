@@ -9,7 +9,7 @@ use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
     CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome,
-    LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
+    OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
     OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
@@ -111,10 +111,9 @@ fn real_phoenix_binary_solver_full_verification() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let cache_path = temp_dir.path().join("locators.cache.json");
 
-    let cold = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+    let cold = resolve_binary_with_report(exe_path, Some(&cache_path))
         .expect("cold solve against phoenix binary");
     assert!(!cold.cache_hit);
-    assert!(!cold.fallback_manifest_used);
 
     let loc = &cold.locators;
     let expected_rvas: &[(&str, u64)] = &[
@@ -498,7 +497,7 @@ fn real_phoenix_binary_solver_full_verification() {
     assert_eq!(cold.telemetry_choke_points.metrics, send(0x0c585ff0, 0x338));
     assert_eq!(cold.telemetry_choke_points.as_rva_list().len(), 5);
 
-    let warm = resolve_binary_with_report(exe_path, Some(&cache_path), None, None)
+    let warm = resolve_binary_with_report(exe_path, Some(&cache_path))
         .expect("warm cache load");
     assert!(warm.cache_hit);
     assert_eq!(warm.locators, cold.locators);
@@ -600,35 +599,6 @@ fn iced_x86_relocation_and_live_trampoline_execution() {
     assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
     assert_eq!(unsafe { entry_fn(11, 22) }, 40);
     assert_eq!(ENTRY_CALLBACK_FIRED.load(Ordering::Acquire), 1);
-}
-
-#[test]
-fn ed25519_signed_fallback_manifest_verification() {
-    let secret_bytes = [7u8; 32];
-    let signing_key = SigningKey::from_bytes(&secret_bytes);
-    let pubkey_bytes = signing_key.verifying_key().to_bytes();
-
-    let mut locators = LocatorTable::default();
-    locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x069901c0);
-    let sha = "a".repeat(64);
-
-    let signed = sign_fallback_manifest(&sha, 1_766_000_000, locators.clone(), &signing_key)
-        .expect("sign manifest");
-    let raw = serde_json::to_vec(&signed).expect("serialize manifest");
-
-    let verified = verify_fallback_manifest(&raw, &sha, &pubkey_bytes).expect("verify manifest");
-    assert_eq!(verified, locators);
-
-    assert!(verify_fallback_manifest(&raw, &"b".repeat(64), &pubkey_bytes).is_err());
-
-    let mut wrong_key = pubkey_bytes;
-    wrong_key[0] ^= 0xFF;
-    assert!(verify_fallback_manifest(&raw, &sha, &wrong_key).is_err());
-
-    let mut tampered = signed.clone();
-    tampered.locators.rvas.insert(RVA_TRACKING_ALLOC.to_owned(), 0x1234);
-    let tampered_raw = serde_json::to_vec(&tampered).expect("serialize tampered");
-    assert!(verify_fallback_manifest(&tampered_raw, &sha, &pubkey_bytes).is_err());
 }
 
 #[test]

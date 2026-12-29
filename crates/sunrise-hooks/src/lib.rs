@@ -17,7 +17,6 @@ mod icon_table;
 mod kept_messages;
 mod loaded_messages;
 mod image_element;
-pub mod manifest;
 pub mod update;
 pub mod net;
 mod node_render;
@@ -80,7 +79,6 @@ pub use loaded_messages::{
 pub use removed_messages::{
     install_remove_message_orig, remove_message_hook_target, set_removed_message_callback,
 };
-pub use manifest::{canonical_manifest_payload, sign_fallback_manifest, verify_fallback_manifest};
 pub use net::{
     CertVerifyPinHook, EndpointRuleRegistry, HttpPollHooks, HttpPollObserver, HttpTypingPollFn,
     HttpTypingPollHook, clear_all_endpoint_rules, clear_plugin_endpoint_rules,

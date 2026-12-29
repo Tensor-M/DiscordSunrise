@@ -127,7 +127,7 @@ pub fn count_missing_features(places: &Places) -> Option<usize> {
     let phoenix = find_phoenix(places)?;
     let cache = locator_cache_path(&places.sunrise_dir);
     let cache = is_installed(places).then_some(cache.as_path());
-    let found = sunrise_hooks::resolve_binary(&phoenix.exe_path, cache, None, None).ok()?;
+    let found = sunrise_hooks::resolve_binary(&phoenix.exe_path, cache).ok()?;
     let missing = SunriseCaps::all_verified() - found.caps();
     let crashes = QuarantineStore::load(&quarantine_store_path(&places.sunrise_dir));
     Some(missing.names().len() + crashes.quarantined_hooks.len())

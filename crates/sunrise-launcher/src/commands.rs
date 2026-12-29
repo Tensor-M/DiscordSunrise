@@ -102,16 +102,9 @@ pub fn run(cli: Cli) -> Result<(), LauncherError> {
         Command::VerifyBinary {
             exe_path,
             cache,
-            fallback,
-            pubkey_hex,
             pretty,
         } => {
-            let report = verify_binary(
-                &exe_path,
-                cache.as_deref(),
-                fallback.as_deref(),
-                pubkey_hex.as_deref(),
-            )?;
+            let report = verify_binary(&exe_path, cache.as_deref())?;
             print_json(&report, pretty)?;
         }
         Command::SandboxPrepare {

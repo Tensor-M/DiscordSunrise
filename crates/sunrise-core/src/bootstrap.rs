@@ -252,7 +252,7 @@ fn run_entrypoint_bootstrap() {
     let (mut locators, telemetry_chokes, build_version) = match std::env::current_exe()
         .ok()
         .and_then(|exe| {
-            let report = resolve_binary_with_report(&exe, Some(&cache_path), None, None).ok()?;
+            let report = resolve_binary_with_report(&exe, Some(&cache_path)).ok()?;
             Some((exe, report))
         })
     {
