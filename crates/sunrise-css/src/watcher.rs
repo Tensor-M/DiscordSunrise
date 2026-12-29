@@ -204,6 +204,38 @@ impl Drop for StylesheetWatcher {
     }
 }
 
+pub struct FolderWatcher {
+    _watcher: RecommendedWatcher,
+}
+
+pub fn watch_folder(
+    folder: &Path,
+    wait: Duration,
+    on_change: impl Fn() + Send + 'static,
+) -> Result<FolderWatcher, CssError> {
+    let (sender, changes) = unbounded::<()>();
+    let is_change = |event: &Event| !matches!(event.kind, EventKind::Access(_));
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        if event.as_ref().map_or(true, is_change) {
+            let _ = sender.send(());
+        }
+    })
+    .map_err(|e| CssError::Watch(format!("failed to create file watcher: {e}")))?;
+    watcher
+        .watch(folder, RecursiveMode::Recursive)
+        .map_err(|e| CssError::Watch(format!("failed to watch '{}': {e}", folder.display())))?;
+    thread::Builder::new()
+        .name("sunrise-themes".to_owned())
+        .spawn(move || {
+            while changes.recv().is_ok() {
+                while changes.recv_timeout(wait).is_ok() {}
+                on_change();
+            }
+        })
+        .map_err(|e| CssError::Watch(format!("failed to spawn watcher thread: {e}")))?;
+    Ok(FolderWatcher { _watcher: watcher })
+}
+
 fn execute_reload(
     sources: &[WatchSource],
     state: &SharedState,

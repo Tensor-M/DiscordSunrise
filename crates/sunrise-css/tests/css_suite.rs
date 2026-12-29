@@ -14,8 +14,9 @@ use sunrise_css::{
     AliasMap, CompileOptions, CssError, FontFormat, INFINITE_ITERATIONS,
     MAX_DECOMPRESSED_FONT_BYTES, MatchNode, SelectorIndex, StylesheetWatcher, WatchSource,
     compile_stylesheet, compile_stylesheet_with_options, decode_font_spec, decode_font_to_sfnt,
-    eval_calc, eval_color_mix, extract_theme_metadata, import_legacy_theme, load_font_src,
-    merge_stylesheets, parse_nth_child, state_flags,
+    eval_calc, eval_color_mix, extract_theme_metadata, import_legacy_theme, is_variable_used,
+    load_font_src, merge_stylesheets, page_variables, parse_nth_child, parse_stylesheet,
+    state_flags, what_does_nothing,
 };
 use tempfile::TempDir;
 use ttf_parser::Face;
@@ -1956,4 +1957,47 @@ fn dark_and_light_colors_and_the_page_font_are_kept_apart() {
     let light = merged.light_tokens.expect("one of them has two modes");
     assert_eq!(merged.tokens["--background-primary"], "#444444");
     assert_eq!((&*light["--background-primary"], &*light["--both"]), ("#444444", "#333333"));
+}
+
+#[test]
+fn what_does_nothing_is_said_with_its_line() {
+    let css = r#":root { --a: #111111; --b: var(--a); --c: 1; --ab: #222222; color: red; }
+#title-bar { height: 40px; order: 2; width: 10vw; border: 1px solid var(--b); }
+#rail:hover { height: 1px; }
+#rail #home, .chat { height: 1px; }
+#rail { display: none; }
+#home { display: flex; padding: 4px calc(100% - 4px); --d: 4px; margin: var(--d); }
+[id^="msg-"], .chat { padding-top: 0; transition: all 1s; }
+@keyframes spin { from { opacity: 0; } }"#;
+    let ast = parse_stylesheet(css);
+    let sheet = compile_stylesheet(css);
+    let notes: Vec<(usize, String)> = what_does_nothing(&ast, &sheet.tokens)
+        .into_iter()
+        .map(|note| (note.line, note.message))
+        .collect();
+    let single = |selector: &str| {
+        format!("\"{selector}\" does nothing, only single names like #title-bar work")
+    };
+    let nothing = |style: &str| format!("\"{style}\" does nothing");
+    assert_eq!(
+        notes,
+        [
+            (1, "\"color\" does nothing here, set a color variable instead".to_owned()),
+            (2, nothing("order: 2")),
+            (2, nothing("width: 10vw")),
+            (3, single("#rail:hover")),
+            (4, single("#rail #home")),
+            (4, single(".chat")),
+            (6, nothing("display: flex")),
+            (6, nothing("padding: 4px calc(100% - 4px)")),
+            (7, single(".chat")),
+            (7, nothing("transition: all 1s")),
+            (8, "Animations do not work yet".to_owned()),
+        ]
+    );
+    let names: Vec<&str> = page_variables(&ast).iter().map(|decl| decl.name.as_str()).collect();
+    assert_eq!(names, ["--a", "--b", "--c", "--ab"]);
+    let used: Vec<&str> =
+        names.into_iter().filter(|name| is_variable_used(&ast, name)).collect();
+    assert_eq!(used, ["--a", "--b"]);
 }

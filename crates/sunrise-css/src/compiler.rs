@@ -486,7 +486,7 @@ fn color_mode(rule: &RuleAst) -> Option<ColorMode> {
     modes.all(|other| other == Some(first)).then_some(first)
 }
 
-fn is_root_selector(sel: &SelectorAst) -> bool {
+pub(crate) fn is_root_selector(sel: &SelectorAst) -> bool {
     if !sel.chain.is_empty() {
         return false;
     }
@@ -2282,7 +2282,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn split_css_values(s: &str) -> Vec<&str> {
+pub(crate) fn split_css_values(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;

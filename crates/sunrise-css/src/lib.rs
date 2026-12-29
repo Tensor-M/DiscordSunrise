@@ -5,6 +5,7 @@ pub mod legacy_theme;
 pub mod lexer;
 pub mod matcher;
 pub mod parser;
+pub mod unused;
 pub mod watcher;
 
 pub use compiler::{
@@ -28,7 +29,8 @@ pub use parser::{
     PredicateAst, RuleAst, SelectorAst, StylesheetAst, WallpaperAst, parse_nth_child,
     parse_selector_list, parse_single_selector, parse_stylesheet, parse_stylesheet_with_options,
 };
-pub use watcher::{ReloadEvent, StylesheetWatcher, WatchSource};
+pub use unused::{is_variable_used, page_variables, what_does_nothing};
+pub use watcher::{FolderWatcher, ReloadEvent, StylesheetWatcher, WatchSource, watch_folder};
 
 pub fn crate_name() -> &'static str {
     "sunrise-css"
