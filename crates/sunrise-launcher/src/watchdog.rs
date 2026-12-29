@@ -209,7 +209,12 @@ pub fn evaluate_boot_outcome(
     }
 
     let failures = prior_failures.saturating_add(1);
-    let next_stage = current_stage.next_on_failure(failures);
+    let was_on = |hook: &str| state.is_some_and(|state| !state.is_hook_quarantined(hook));
+    let next_stage = if failures < FAILURE_THRESHOLD_VANILLA && fault_hook.as_deref().is_some_and(was_on) {
+        current_stage
+    } else {
+        current_stage.next_on_failure(failures)
+    };
     let reason = match (phase, exit_code) {
         (BootPhase::Crashed, Some(c)) => format!("fault recorded in boot-state (exit {c})"),
         (BootPhase::Crashed, None) => "fault recorded in boot-state".to_owned(),

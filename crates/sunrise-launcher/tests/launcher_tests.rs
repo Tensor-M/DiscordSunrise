@@ -226,14 +226,20 @@ fn watchdog_escalation_and_quarantine_persistence() {
     assert_eq!(
         d1,
         WatchdogDecision::Retry {
-            next_stage: BootStage::PartialSafeMode,
+            next_stage: BootStage::NormalBoot,
             failures: 1,
             quarantined_hook: Some("taffy_node_style".to_owned()),
             reason: "fault recorded in boot-state (exit 1)".to_owned(),
         }
     );
 
-    let d2 = evaluate_boot_outcome(BootStage::PartialSafeMode, 1, Some(1), 2000, Some(&reread), 15_000);
+    let nobody = BootState::new(1234, 0);
+    let d1 = evaluate_boot_outcome(BootStage::NormalBoot, 0, Some(1), 2000, Some(&nobody), 15_000);
+    assert!(matches!(d1, WatchdogDecision::Retry { next_stage: BootStage::PartialSafeMode, failures: 1, .. }));
+
+    let mut again = reread;
+    assert!(again.quarantine_active_hook());
+    let d2 = evaluate_boot_outcome(BootStage::PartialSafeMode, 1, Some(1), 2000, Some(&again), 15_000);
     assert!(matches!(d2, WatchdogDecision::Retry { next_stage: BootStage::MinimalMode, failures: 2, .. }));
 
     let d4 = evaluate_boot_outcome(BootStage::MinimalMode, 3, Some(1), 2000, Some(&reread), 15_000);

@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use sunrise_abi::{
-    BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
+    BootPhase, BootStage, LayerOrder, LocatorTable, NoticeLevel, NoticeRequest, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
     RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
     RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
-    OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
+    OFF_INTERACTIVITY_HITBOX, PluginNotifier, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
 use sunrise_css::WatchSource;
 use sunrise_data::CATALOG_URL;
@@ -593,7 +593,9 @@ fn boot_plugins_and_themes_background(
 
     let mut themes_loaded = 0usize;
     let mut watcher_active = false;
-    if let Some(themes_dir) = discover_themes_dir(data_dir) {
+    if session.keeps_plugins_off() {
+        tracing::warn!("plugins and themes stay off after a crash that no hook caused");
+    } else if let Some(themes_dir) = discover_themes_dir(data_dir) {
         match session.load_themes_from_dir(&themes_dir, false) {
             Ok(themes) => {
                 themes_loaded = themes.len();
@@ -647,6 +649,14 @@ fn boot_plugins_and_themes_background(
 
     if let Some(bs) = boot_state {
         bs.heartbeat();
+    }
+    if session.keeps_plugins_off() {
+        session.bridge().show_notice(NoticeRequest {
+            plugin_id: "sunrise".to_owned(),
+            level: NoticeLevel::Info,
+            message: "Discord crashed, so plugins and themes are off until a restart.".to_owned(),
+            duration_ms: 0,
+        });
     }
     // Last, because GitHub can take a while to answer.
     session.refresh_old_marketplace();

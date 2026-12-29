@@ -758,7 +758,8 @@ impl SunriseCoreSession {
                     asks_for: Vec::new(),
                 },
             );
-            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let is_disabled =
+                self.keeps_plugins_off() || disabled_plugins.iter().any(|d| d == &manifest.id);
             let (enabled, settings_defs, settings_values) = if is_disabled {
                 (false, Vec::new(), BTreeMap::new())
             } else {
@@ -869,7 +870,7 @@ impl SunriseCoreSession {
         }
         let mut disabled = self.load_string_set_config(CONFIG_DISABLED_PLUGINS);
         // A new version does not turn a plugin on that was turned off.
-        let stays_off = disabled.contains(&manifest.id)
+        let stays_off = (self.keeps_plugins_off() || disabled.contains(&manifest.id))
             && installed_before.iter().any(|r| r.id == manifest.id);
         let started = if stays_off {
             Ok(())
@@ -1112,7 +1113,8 @@ impl SunriseCoreSession {
                 },
             );
 
-            let is_disabled = disabled_plugins.iter().any(|d| d == &manifest.id);
+            let is_disabled =
+                self.keeps_plugins_off() || disabled_plugins.iter().any(|d| d == &manifest.id);
             let (enabled, settings_defs, settings_values) = if is_disabled {
                 (false, Vec::new(), BTreeMap::new())
             } else {
@@ -1461,7 +1463,7 @@ impl SunriseCoreSession {
         let all_scopes: Vec<&str> =
             scopes.iter().copied().chain(wanted.iter().map(String::as_str)).collect();
         let broker = PermissionBroker::from_scopes(&info.id, &all_scopes)?;
-        let is_disabled = disabled.contains(&info.id);
+        let is_disabled = self.keeps_plugins_off() || disabled.contains(&info.id);
         let enabled = !is_disabled && asks_for.is_empty();
         if enabled {
             host.load_wasm_plugin_bytes(broker.clone(), &bytes)?;
@@ -2242,6 +2244,10 @@ impl SunriseCoreSession {
 
     pub(crate) fn boot_stage(&self) -> BootStage {
         self.boot_stage
+    }
+
+    pub(crate) fn keeps_plugins_off(&self) -> bool {
+        self.boot_stage >= BootStage::PartialSafeMode
     }
 
     pub(crate) fn build_version(&self) -> &str {
