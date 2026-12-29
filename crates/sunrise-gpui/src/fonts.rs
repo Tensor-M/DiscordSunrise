@@ -146,8 +146,14 @@ fn has_windows_font(family: &str) -> bool {
         _: u32,
         is_there: LPARAM,
     ) -> i32 {
-        unsafe { *(is_there.0 as *mut bool) = true };
-        0
+        sunrise_abi::ffi_guard!(
+            "found",
+            {
+                unsafe { *(is_there.0 as *mut bool) = true };
+                0
+            },
+            fallback => 0
+        )
     }
     let mut wanted = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
     let last = wanted.lfFaceName.len() - 1;
