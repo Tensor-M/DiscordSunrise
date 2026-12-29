@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 sunrise-abi.workspace = true
-bitflags.workspace = true
 blake3.workspace = true
 crossbeam-channel.workspace = true
 ed25519-dalek.workspace = true

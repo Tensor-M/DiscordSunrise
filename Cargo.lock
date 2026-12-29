@@ -6141,7 +6141,6 @@ name = "sunrise-gpui"
 version = "0.4.1"
 dependencies = [
  "ab_glyph",
- "bitflags",
  "bytemuck",
  "crossbeam-channel",
  "dashmap",
@@ -6151,7 +6150,6 @@ dependencies = [
  "parking_lot",
  "regex",
  "rustc-hash 2.1.5",
- "serde",
  "serde_json",
  "slotmap",
  "smallvec",
@@ -6168,7 +6166,6 @@ dependencies = [
 name = "sunrise-hooks"
 version = "0.4.1"
 dependencies = [
- "bitflags",
  "blake3",
  "crossbeam-channel",
  "ed25519-dalek",
@@ -6215,7 +6212,6 @@ dependencies = [
 name = "sunrise-runtime"
 version = "0.4.1"
 dependencies = [
- "bitflags",
  "crossbeam-channel",
  "hex",
  "http",
@@ -6231,7 +6227,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
  "sunrise-abi",
  "sunrise-css",
  "tempfile",
