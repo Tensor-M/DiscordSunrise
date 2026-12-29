@@ -216,7 +216,6 @@ pub enum NativeSettingsAction {
     RunPluginAction { plugin_id: String, key: String },
     ResetPluginSettings { plugin_id: String },
     ToggleTheme { theme_id: String, next_enabled: bool },
-    ToggleTelemetryShield { next_enabled: bool },
     InstallMarketplacePlugin { plugin_id: String },
     UninstallMarketplacePlugin { plugin_id: String },
     RefreshMarketplace,

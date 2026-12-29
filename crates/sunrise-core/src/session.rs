@@ -2110,7 +2110,6 @@ impl SunriseCoreSession {
                     enabled: *next_enabled,
                 });
             }
-            NativeSettingsAction::ToggleTelemetryShield { .. } => {}
             NativeSettingsAction::SetPluginAutoUpdate { is_on } => {
                 let value = if *is_on { "true" } else { "false" };
                 if let Err(err) = self.bridge.storage().configs.set(CONFIG_UPDATE_PLUGINS, value) {
