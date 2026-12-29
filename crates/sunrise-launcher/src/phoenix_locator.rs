@@ -107,10 +107,10 @@ pub fn find_phoenix_version(base_dir: &Path, version: &str) -> Option<PhoenixIns
     })
 }
 
-pub fn find_older_phoenix(base_dir: &Path, newest: &str) -> Option<PhoenixInstall> {
-    let newest = parse_version_key(newest)?;
+pub fn list_older_phoenix(base_dir: &Path, newest: &str) -> Vec<PhoenixInstall> {
+    let newest = parse_version_key(newest);
     let versions = list_phoenix_versions(base_dir).into_iter();
-    versions.filter(|(key, _)| *key < newest).max_by_key(|(key, _)| *key).map(|(_, install)| install)
+    versions.filter(|(key, _)| Some(*key) < newest).map(|(_, install)| install).collect()
 }
 
 pub fn default_discord_base_dir() -> Option<PathBuf> {

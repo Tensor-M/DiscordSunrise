@@ -255,7 +255,11 @@ fn the_old_discord_stays_only_if_the_user_wants_it_and_while_the_new_one_lacks_f
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     let mut changed = fs::read(&old).unwrap();
     changed.push(0);
-    fs::write(&new, changed).unwrap();
+    fs::write(&new, &changed).unwrap();
+    let skipped = dir.join(r"phoenix-2.0.102000\Discord.exe");
+    fs::create_dir_all(skipped.parent().unwrap()).unwrap();
+    changed.push(0);
+    fs::write(&skipped, changed).unwrap();
     fs::write(dir.join(r"install-state\phoenix.toml"), "next = \"2.0.102170\"\n").unwrap();
     let asks = open_discord(&LaunchOptions::default(), &pc.places);
     assert!(matches!(asks, Err(LauncherError::AsksForVersion)), "{asks:?}");

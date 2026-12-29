@@ -6,7 +6,7 @@ use sunrise_hooks::{missing_features, read_cached_locators, resolve_binary};
 use crate::error::LauncherError;
 use crate::links::Places;
 use crate::phoenix_locator::{
-    PhoenixInstall, find_phoenix_version, find_older_phoenix, locator_cache_path,
+    PhoenixInstall, find_phoenix_version, list_older_phoenix, locator_cache_path,
     resolve_phoenix_in_dir,
 };
 use crate::setup::is_installed;
@@ -43,9 +43,15 @@ fn read_choice(places: &Places) -> Option<Choice> {
     serde_json::from_slice(&std::fs::read(choice_path(places)).ok()?).ok()
 }
 
+fn find_last_used(places: &Places, newest: &str) -> Option<PhoenixInstall> {
+    let used = locator_cache_path(&places.sunrise_dir);
+    let mut older = list_older_phoenix(&places.discord_dir, newest).into_iter();
+    older.find(|old| read_cached_locators(&old.exe_path, &used).is_some())
+}
+
 pub fn keep_old_discord(places: &Places) -> Result<(), LauncherError> {
     let newest = resolve_phoenix_in_dir(&places.discord_dir)?.version;
-    let old = find_older_phoenix(&places.discord_dir, &newest)
+    let old = find_last_used(places, &newest)
         .ok_or_else(|| LauncherError::PhoenixNotFound(places.discord_dir.display().to_string()))?;
     save_json(&choice_path(places), &Choice { newest, keeps: Some(old.version) })
 }
@@ -73,18 +79,12 @@ pub fn pick_discord(places: &Places, newest: &PhoenixInstall, may_search: bool) 
     let kept = choice.as_ref().and_then(|choice| choice.keeps.as_deref());
     let old = match kept {
         Some(version) => find_phoenix_version(&places.discord_dir, version),
-        None => find_older_phoenix(&places.discord_dir, &newest.version),
+        None if choice.as_ref().is_some_and(|choice| choice.newest == newest.version) => None,
+        None => find_last_used(places, &newest.version),
     };
     let Some(old) = old.filter(|old| old.version != newest.version) else {
         return Pick::Newest;
     };
-    if kept.is_none() {
-        let was_chosen = choice.as_ref().is_some_and(|choice| choice.newest == newest.version);
-        let used = locator_cache_path(&places.sunrise_dir);
-        if was_chosen || read_cached_locators(&old.exe_path, &used).is_none() {
-            return Pick::Newest;
-        }
-    }
     let missing = |build: &PhoenixInstall| {
         find_locators(places, &build.exe_path, may_search).map(|found| missing_features(&found))
     };
