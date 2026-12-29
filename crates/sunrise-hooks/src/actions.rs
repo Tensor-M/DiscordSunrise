@@ -494,10 +494,6 @@ impl ProcessLaunchHook {
         }
         Ok(Self { hooks })
     }
-
-    pub fn installed_count(&self) -> usize {
-        self.hooks.len()
-    }
 }
 
 impl Drop for ProcessLaunchHook {

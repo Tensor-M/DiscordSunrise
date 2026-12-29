@@ -57,12 +57,6 @@ pub struct LiveCoreRuntime {
     pub qa_pipe: Option<QaPipeServer>,
 }
 
-pub fn active_session() -> Option<Arc<SunriseCoreSession>> {
-    ACTIVE_STATE
-        .get()
-        .and_then(|cell| cell.lock().as_ref().and_then(|st| st.session.clone()))
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(
     hinst: HMODULE,

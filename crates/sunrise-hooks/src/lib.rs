@@ -108,7 +108,6 @@ pub use style_recovery::{DivLayoutInfo, recover_div_layout, recover_style_offset
 pub use telemetry_guard::{
     ENV_DISABLE_CRASH_REPORTS, ENV_DISABLE_TELEMETRY, TelemetryBlockRecord, TelemetryGuard,
     blocked_analytics_count, blocked_telemetry_count, blocked_telemetry_records,
-    clear_telemetry_block_records,
     is_blocked_telemetry_request, is_blocked_telemetry_url, is_crash_reporter_spawn,
     is_telemetry_guard_enabled, record_telemetry_block, set_telemetry_guard_enabled,
     should_enable_telemetry_guard_from_env, suppress_live_minidump_stub,
