@@ -13,11 +13,6 @@ use crate::ffi_guard::{alloc_non_empty_copy, bounded_raw_slice};
 use crate::pictures::picture;
 use crate::splicer::global_materializer;
 
-pub const PHOENIX_COMPOSITE_ASSET_LOAD_RVA: u32 = 0x0B4B_7D30;
-pub const PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00,
-];
-
 pub const COW_OPTION_NONE_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 pub const COW_OPTION_BORROWED_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
@@ -479,20 +474,6 @@ pub fn lookup_custom_asset(path: &str) -> Option<&'static [u8]> {
         return Some(SUNRISE_ICON_SVG_BYTES);
     }
     registry().read().lookup(path)
-}
-
-pub unsafe fn verify_composite_asset_load_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_COMPOSITE_ASSET_LOAD_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            addr as *const u8,
-            PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE.len(),
-        )
-    };
-    bytes == PHOENIX_COMPOSITE_ASSET_LOAD_PROLOGUE
 }
 
 fn edited_icon(path: &str) -> Option<&'static [u8]> {

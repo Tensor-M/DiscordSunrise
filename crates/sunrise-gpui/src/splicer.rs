@@ -44,12 +44,6 @@ pub const PHOENIX_DIV_CHILDREN_TAG_OFFSET: usize = 128;
 pub const PHOENIX_DIV_CHILDREN_INLINE_CAP: usize = 2;
 pub const LEYLINE_MENU_DESCRIPTOR_SIZE: usize = 176;
 pub const VALID_DIV_CHILDREN_OFFSETS: &[usize] = &[16, 32, 48, 64, 128];
-pub const PHOENIX_GPUI_SVG_NEW_RVA: u32 = 0x0CFD_52A0;
-pub const PHOENIX_GPUI_SVG_INTO_ANY_RVA: u32 = 0x0B52_6590;
-pub const PHOENIX_MANA_ICON_INTO_ANY_RVA: u32 = 0x0798_16D9;
-pub const PHOENIX_MANA_ICON_INTO_ANY_PROLOGUE: [u8; 16] = [
-    0x56, 0x57, 0x48, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00, 0x48, 0x89, 0xCE, 0xF3, 0x0F, 0x10, 0x84,
-];
 pub const SVG_STYLE_PTR_OFFSET: usize = 0x448;
 pub const SVG_PATH_OFFSET: usize = 0x550;
 pub const PHOENIX_IMAGE_SIZE: usize = 0x568;
@@ -500,7 +494,6 @@ pub type FnManaIconIntoAny = unsafe extern "C" fn(
     u8,
     *mut c_void,
 ) -> *mut PhoenixAnyElement;
-pub const PHOENIX_SHARED_STRING_INTO_ANY_RVA: u32 = 0x0CE9_DFE0;
 
 pub type FnTrackingAlloc = unsafe extern "C" fn(usize, usize) -> *mut u8;
 pub type FnTrackingDealloc = unsafe extern "C" fn(*mut u8, usize, usize);

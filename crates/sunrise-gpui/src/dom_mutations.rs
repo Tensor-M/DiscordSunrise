@@ -26,14 +26,6 @@ use crate::splicer::{
     global_materializer, patch_div_style_with, push_child_into_phoenix_div,
 };
 
-pub const PHOENIX_DIV_REQUEST_LAYOUT_RVA: u32 = 0x0CF9_45E0;
-pub const PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xB8,
-];
-pub const PHOENIX_DIV_LAYOUT_CORE_RVA: u32 = 0x0B84_0FC0;
-pub const PHOENIX_DIV_LAYOUT_CORE_PROLOGUE: [u8; 16] = [
-    0x55, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0x6C, 0x24, 0x60, 0x48, 0xC7, 0x45,
-];
 pub const DRAWABLE_DIV_INNER_OFFSET: usize = 0x88;
 pub const INTERACTIVITY_ELEMENT_ID_OFFSET: usize = 0x3C8;
 const MIN_VALID_USER_PTR: usize = 0x10000;
@@ -848,20 +840,6 @@ pub fn install_div_request_layout_orig_ptr(orig: *mut c_void) {
     if !orig.is_null() {
         ORIG_DIV_REQUEST_LAYOUT.store(orig, Ordering::Release);
     }
-}
-
-pub unsafe fn verify_div_request_layout_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_DIV_REQUEST_LAYOUT_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            addr as *const u8,
-            PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE.len(),
-        )
-    };
-    bytes == PHOENIX_DIV_REQUEST_LAYOUT_PROLOGUE
 }
 
 pub unsafe fn read_phoenix_element_id_borrowed<'a>(elem_ptr: *const u8) -> Option<&'a str> {

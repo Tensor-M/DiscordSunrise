@@ -3,12 +3,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub const PHOENIX_SETTINGS_SIDEBAR_BUILD_RVA: u32 = 0x0025_6368;
-pub const PHOENIX_RAW_VEC_168_GROW_RVA: u32 = 0x0025_F600;
-pub const PHOENIX_SETTINGS_SIDEBAR_PROLOGUE: [u8; 16] = [
-    0x55, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80,
-];
-
 pub const SIDEBAR_ENTRY_SIZE: usize = 168;
 pub const SIDEBAR_ENTRY_TAG_BUTTON: u32 = 0;
 pub const SIDEBAR_ENTRY_TAG_EXPANDABLE: u32 = 5;
@@ -153,15 +147,6 @@ pub fn settings_sidebar_splice_count() -> u64 {
 
 pub fn settings_sidebar_click_count() -> u64 {
     SETTINGS_CLICK_COUNT.load(Ordering::Relaxed)
-}
-
-pub unsafe fn verify_settings_sidebar_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_SETTINGS_SIDEBAR_BUILD_RVA as usize);
-    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, PHOENIX_SETTINGS_SIDEBAR_PROLOGUE.len()) };
-    bytes == PHOENIX_SETTINGS_SIDEBAR_PROLOGUE
 }
 
 pub unsafe fn read_phoenix_shared_string_24<'a>(ptr: *const u8) -> Option<&'a str> {

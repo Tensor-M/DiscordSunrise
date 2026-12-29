@@ -13,12 +13,6 @@ use crate::dom_mutations::{
 };
 use crate::native_settings::is_sunrise_settings_page_active;
 
-pub const PHOENIX_DIV_PREPAINT_RVA: u32 = 0x0CF9_40D0;
-pub const PHOENIX_STATEFUL_DIV_PAINT_RVA: u32 = 0x0CF9_07C0;
-pub const PHOENIX_DIV_PREPAINT_PROLOGUE: [u8; 16] = [
-    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE0, 0x01, 0x00,
-];
-pub const PHOENIX_STATEFUL_DIV_PAINT_PROLOGUE: [u8; 16] = PHOENIX_DIV_PREPAINT_PROLOGUE;
 pub const DRAWABLE_DIV_STATE_READY: u8 = 3;
 pub const DRAWABLE_DIV_BOUNDS_OFFSET: usize = 0x28;
 pub const DRAWABLE_DIV_INTERACTIVITY_OFFSET: usize = 0x90;
@@ -279,17 +273,6 @@ pub fn dispatch_plugin_click_handler(handler_id: HandlerId) -> bool {
         return true;
     }
     false
-}
-
-pub unsafe fn verify_div_prepaint_prologue(module_base: usize) -> bool {
-    if module_base < MIN_VALID_USER_PTR {
-        return false;
-    }
-    let addr = module_base.saturating_add(PHOENIX_DIV_PREPAINT_RVA as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts(addr as *const u8, PHOENIX_DIV_PREPAINT_PROLOGUE.len())
-    };
-    bytes == PHOENIX_DIV_PREPAINT_PROLOGUE
 }
 
 pub fn record_native_hitbox_for_frame(element_id: &str, rect: ClipRectF) {
