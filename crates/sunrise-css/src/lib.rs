@@ -20,7 +20,7 @@ pub use fonts::{
     decode_font_to_sfnt, detect_font_format, load_font_src,
 };
 pub use legacy_theme::{
-    AliasMap, extract_theme_metadata, import_legacy_theme, map_legacy_token,
+    AliasMap, discord_colors_for, extract_theme_metadata, import_legacy_theme, map_legacy_token,
 };
 pub use matcher::{MatchNode, SelectorIndex, state_flags};
 pub use parser::{

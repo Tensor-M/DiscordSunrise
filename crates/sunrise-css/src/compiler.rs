@@ -97,6 +97,8 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
         metadata: options.metadata.clone().unwrap_or_default(),
         interner: SymbolInterner::default(),
         tokens: BTreeMap::new(),
+        light_tokens: None,
+        root_font: None,
         wallpaper: None,
         fonts: Vec::new(),
         keyframes: BTreeMap::new(),
@@ -120,23 +122,32 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
     }
     ordered_rules.sort_by_key(|&(_, layer, idx)| (layer, idx));
 
+    let mut light_vars = vars.clone();
+    let mut has_modes = false;
+    let mut root_font = None;
     for &(rule, _layer, _idx) in &ordered_rules {
         if is_var_scope_rule(rule) {
-            for decl in &rule.declarations {
-                if decl.name.starts_with("--") {
+            let mode = color_mode(rule);
+            has_modes |= mode.is_some();
+            if let Some(font) = rule.declarations.iter().rfind(|decl| decl.name == "font-family") {
+                root_font = Some(font);
+            }
+            for decl in rule.declarations.iter().filter(|decl| decl.name.starts_with("--")) {
+                if mode != Some(ColorMode::Light) {
                     vars.insert(decl.name.clone(), decl.value.clone());
+                }
+                if mode != Some(ColorMode::Dark) {
+                    light_vars.insert(decl.name.clone(), decl.value.clone());
                 }
             }
         }
     }
 
-    for (key, val) in &vars {
-        let resolved = resolve_vars(val, &vars, &mut sheet.diagnostics, 0);
-        if key.starts_with("--sunrise-") {
-            sheet.tokens.insert(key.trim_start_matches("--sunrise-").to_owned(), resolved);
-        } else {
-            sheet.tokens.insert(key.clone(), resolved);
-        }
+    sheet.tokens = resolve_tokens(&vars, &mut sheet.diagnostics);
+    sheet.root_font =
+        root_font.map(|font| resolve_vars(&font.value, &vars, &mut sheet.diagnostics, font.line));
+    if has_modes {
+        sheet.light_tokens = Some(resolve_tokens(&light_vars, &mut Vec::new()));
     }
 
     apply_wallpaper_from_vars(&vars, options.base_dir, &mut sheet.wallpaper, &mut sheet.diagnostics);
@@ -271,6 +282,28 @@ pub fn compile_ast(ast: &StylesheetAst, options: &CompileOptions<'_>) -> Compile
     sheet
 }
 
+fn resolve_tokens(
+    vars: &BTreeMap<String, String>,
+    diagnostics: &mut Vec<ThemeImportDiagnostic>,
+) -> BTreeMap<String, String> {
+    vars.iter()
+        .map(|(key, val)| {
+            let resolved = resolve_vars(val, vars, diagnostics, 0);
+            (key.strip_prefix("--sunrise-").unwrap_or(key).to_owned(), resolved)
+        })
+        .collect()
+}
+
+fn merge_tokens<'a>(
+    sheets: impl Iterator<Item = &'a BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut merged: HashMap<String, (&str, &str)> = HashMap::new();
+    for (key, val) in sheets.flatten() {
+        merged.insert(canonical_token_alias_key(key), (key, val));
+    }
+    merged.into_values().map(|(key, val)| (key.to_owned(), val.to_owned())).collect()
+}
+
 pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> CompiledStylesheet {
     let mut out = CompiledStylesheet {
         id: merged_id.to_owned(),
@@ -278,6 +311,8 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
         metadata: ThemeMetadata::default(),
         interner: SymbolInterner::default(),
         tokens: BTreeMap::new(),
+        light_tokens: None,
+        root_font: None,
         wallpaper: None,
         fonts: Vec::new(),
         keyframes: BTreeMap::new(),
@@ -290,16 +325,19 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
 
     let mut next_rule_id = 0u32;
     let mut next_order = 0u32;
-    let mut canonical_tokens: HashMap<String, (&str, &str)> = HashMap::new();
+    out.tokens = merge_tokens(indices.iter().map(|&i| &sheets[i].tokens));
+    if sheets.iter().any(|sheet| sheet.light_tokens.is_some()) {
+        let light = |&i: &usize| sheets[i].light_tokens.as_ref().unwrap_or(&sheets[i].tokens);
+        out.light_tokens = Some(merge_tokens(indices.iter().map(light)));
+    }
 
     for idx in indices {
         let src = &sheets[idx];
         if src.metadata.name.is_some() {
             out.metadata = src.metadata.clone();
         }
-        for (k, v) in &src.tokens {
-            let norm = canonical_token_alias_key(k);
-            canonical_tokens.insert(norm, (k.as_str(), v.as_str()));
+        if src.root_font.is_some() {
+            out.root_font = src.root_font.clone();
         }
         if let Some(wp) = &src.wallpaper {
             out.wallpaper = Some(wp.clone());
@@ -332,11 +370,6 @@ pub fn merge_stylesheets(sheets: &[CompiledStylesheet], merged_id: &str) -> Comp
             next_order += 1;
         }
     }
-
-    out.tokens = canonical_tokens
-        .into_values()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
 
     out.rules
         .sort_by_key(|r| (r.layer, r.selector.specificity, r.order_index));
@@ -434,6 +467,23 @@ fn remap_predicate(
 
 pub fn is_var_scope_rule(rule: &RuleAst) -> bool {
     rule.selectors.iter().any(is_root_selector)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorMode {
+    Dark,
+    Light,
+}
+
+fn color_mode(rule: &RuleAst) -> Option<ColorMode> {
+    let mode = |sel: &SelectorAst| match sel.raw.trim().to_ascii_lowercase().as_str() {
+        ".theme-dark" => Some(ColorMode::Dark),
+        ".theme-light" => Some(ColorMode::Light),
+        _ => None,
+    };
+    let mut modes = rule.selectors.iter().filter(|sel| is_root_selector(sel)).map(mode);
+    let first = modes.next()??;
+    modes.all(|other| other == Some(first)).then_some(first)
 }
 
 fn is_root_selector(sel: &SelectorAst) -> bool {

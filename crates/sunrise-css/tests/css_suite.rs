@@ -1937,3 +1937,23 @@ fn has_large_subtree_linear_scaling_benchmark() {
 
 
 
+
+#[test]
+fn dark_and_light_colors_and_the_page_font_are_kept_apart() {
+    let css = r#":root { --both: #111111; --accent: var(--both); font-family: "Inter", sans-serif; }
+        .theme-dark { --background-primary: #222222; }
+        .theme-light { --background-primary: #eeeeee; --both: #333333; }"#;
+    let sheet = compile_stylesheet(css);
+    let light = sheet.light_tokens.as_ref().expect("two modes");
+    assert_eq!(sheet.tokens["--background-primary"], "#222222");
+    assert_eq!(light["--background-primary"], "#eeeeee");
+    assert_eq!((&*sheet.tokens["--accent"], &*light["--accent"]), ("#111111", "#333333"));
+    assert_eq!(sheet.root_font.as_deref(), Some(r#""Inter", sans-serif"#));
+
+    let plain = compile_stylesheet(".theme-dark, .theme-light { --background-primary: #444444; }");
+    assert!(plain.light_tokens.is_none());
+    let merged = merge_stylesheets(&[sheet, plain], "merged");
+    let light = merged.light_tokens.expect("one of them has two modes");
+    assert_eq!(merged.tokens["--background-primary"], "#444444");
+    assert_eq!((&*light["--background-primary"], &*light["--both"]), ("#444444", "#333333"));
+}

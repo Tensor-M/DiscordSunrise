@@ -200,6 +200,7 @@ fn css_stylesheet_serde_with_arc_font_bytes() {
     let sym = sheet.interner.intern("message-time-");
     assert_eq!(sheet.interner.resolve(sym), Some("message-time-"));
     sheet.fonts.push(FontFaceSpec {
+        own_name: String::new(),
         family: "TestMono".to_owned(),
         ttf_bytes: Arc::from([1u8, 2, 3, 4]),
         weight: 400,

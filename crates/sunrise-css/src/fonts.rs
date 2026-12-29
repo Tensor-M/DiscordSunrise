@@ -90,23 +90,24 @@ pub fn decode_font_spec(
     let face = Face::parse(&sfnt, 0)
         .map_err(|e| CssError::FontDecode(format!("invalid SFNT structure: {e}")))?;
 
-    let extracted_family = face
-        .names()
-        .into_iter()
-        .find(|n| n.name_id == name_id::TYPOGRAPHIC_FAMILY || n.name_id == name_id::FAMILY)
-        .and_then(|n| n.to_string());
+    let name = |id: u16| {
+        let names = face.names().into_iter().filter(|name| name.name_id == id);
+        names.filter_map(|name| name.to_string()).find(|name| !name.is_empty())
+    };
+    let own_name = name(name_id::TYPOGRAPHIC_FAMILY).or_else(|| name(name_id::FAMILY));
 
     let family = family_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or(extracted_family)
+        .or_else(|| own_name.clone())
         .unwrap_or_else(|| "SunriseCustomFont".to_owned());
 
     let weight = weight_hint.unwrap_or_else(|| face.weight().to_number());
     let italic = italic_hint.unwrap_or_else(|| face.is_italic() || face.is_oblique());
 
     Ok(FontFaceSpec {
+        own_name: own_name.unwrap_or_else(|| family.clone()),
         family,
         ttf_bytes: Arc::from(sfnt),
         weight,
