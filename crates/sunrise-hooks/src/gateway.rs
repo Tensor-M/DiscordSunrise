@@ -181,12 +181,8 @@ impl GatewaySingleHook {
         Ok(Self { detour })
     }
 
-    pub fn target_va(&self) -> usize {
-        self.detour.target_va()
-    }
-
-    pub fn stolen_len(&self) -> usize {
-        self.detour.stolen_len()
+    pub fn detour(&self) -> &InlineDetour {
+        &self.detour
     }
 }
 
@@ -503,6 +499,10 @@ impl GatewayFallbackRegistryHook {
         ORIG_REGISTRY_BUILDER.store(detour.trampoline_va(), Ordering::Release);
         detour.install()?;
         Ok(Self { detour })
+    }
+
+    pub fn detour(&self) -> &InlineDetour {
+        &self.detour
     }
 }
 

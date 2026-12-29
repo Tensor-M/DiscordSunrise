@@ -9,7 +9,7 @@ use crate::detour::InlineDetour;
 use crate::error::HooksError;
 use crate::pe::PeImage;
 use crate::telemetry_guard::{is_telemetry_guard_enabled, record_analytics_block};
-use crate::veh::register_patched_prologue;
+use crate::veh::register_detour;
 
 const NOT_STARTED: u8 = 0;
 const DONE: u64 = u64::MAX;
@@ -294,7 +294,7 @@ impl AnalyticsBlock {
             blocked.original.store(0, Ordering::Release);
             return Err(err);
         }
-        let _ = register_patched_prologue(target_va, detour.stolen_len(), HOOK_ID, HOOK_NAME);
+        register_detour(&detour, HOOK_ID, HOOK_NAME);
         Ok(detour)
     }
 

@@ -556,6 +556,10 @@ impl HttpPollHooks {
         })
     }
 
+    pub fn detours(&self) -> impl Iterator<Item = &InlineDetour> {
+        self.client_detour.iter().chain(&self.response_detour)
+    }
+
     pub fn has_client_hook(&self) -> bool {
         self.client_detour.is_some()
     }
@@ -805,6 +809,10 @@ impl HttpTypingPollHook {
         Ok(Self {
             detour: Some(detour),
         })
+    }
+
+    pub fn detours(&self) -> impl Iterator<Item = &InlineDetour> {
+        self.detour.iter()
     }
 
     pub fn is_installed(&self) -> bool {

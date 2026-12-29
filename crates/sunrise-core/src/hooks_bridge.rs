@@ -128,7 +128,7 @@ use sunrise_hooks::{
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
-    find_hook, make_cfg_call_thunk, register_global_allocator, register_patched_prologue,
+    find_hook, make_cfg_call_thunk, register_detour, register_global_allocator,
     set_gateway_interceptor, set_http_poll_observer,
 };
 
@@ -1652,12 +1652,7 @@ impl ActiveHooksBundle {
                     if let Ok(hook) =
                         unsafe { GatewaySingleHook::install(module_base, dispatch_rva, lookup_rva) }
                     {
-                        let _ = register_patched_prologue(
-                            hook.target_va(),
-                            hook.stolen_len(),
-                            40,
-                            "gateway_dispatch_single",
-                        );
+                        register_detour(hook.detour(), 40, "gateway_dispatch_single");
                         self.gateway_single = Some(hook);
                         single_ok = true;
                     }
@@ -1669,6 +1664,7 @@ impl ActiveHooksBundle {
                     if let Ok(fallback) =
                         unsafe { GatewayFallbackRegistryHook::install(module_base, builder_rva) }
                     {
+                        register_detour(fallback.detour(), 41, "gateway_registry_builder");
                         self.gateway_fallback = Some(fallback);
                     }
                 }
@@ -1755,6 +1751,9 @@ impl ActiveHooksBundle {
                     locators.rva(RVA_HTTP_RESPONSE_POLL),
                 )
             } {
+                for detour in hooks.detours() {
+                    register_detour(detour, 50, "http_poll_hooks");
+                }
                 self.http_polls = Some(hooks);
             }
         }
@@ -1768,12 +1767,9 @@ impl ActiveHooksBundle {
                 if let Ok(hook) =
                     unsafe { HttpTypingPollHook::install(module_base, typing_rva, dealloc_rva) }
                 {
-                    let _ = register_patched_prologue(
-                        module_base.wrapping_add(typing_rva as usize),
-                        16,
-                        51,
-                        "http_typing_poll",
-                    );
+                    for detour in hook.detours() {
+                        register_detour(detour, 51, "http_typing_poll");
+                    }
                     self.http_typing_poll = Some(hook);
                 }
             }
@@ -1960,7 +1956,7 @@ fn install_tracked_detour(
         .inspect_err(|error| tracing::warn!(hook = hook_name, %error, "cannot hook"))
         .ok()?;
     let trampoline_va = detour.trampoline_va();
-    let _ = register_patched_prologue(detour.target_va(), detour.stolen_len(), hook_id, hook_name);
+    register_detour(&detour, hook_id, hook_name);
     install_detour_with_rollback(detour, trampoline_va, InlineDetour::install, on_trampoline)
 }
 
