@@ -14,8 +14,8 @@ use sunrise_abi::{
     LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
-    OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR, OFF_LEY_PROGRESS_BAR_DESC_SIZE,
-    OFF_LEY_SPINNER_DESC_SIZE, OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
+    OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR,
+    OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
     OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
@@ -46,8 +46,8 @@ use sunrise_abi::{
     RVA_GPUI_IMAGE_INTO_ANY, RVA_GPUI_IMAGE_NEW,
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
-    RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
+    RVA_LEYLINE_TEXT_INPUT_COPY,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON_INTO_ANY,
     RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE,
     RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
@@ -238,10 +238,6 @@ const STR_PALETTE_LAUNCHER_CARD: u16 = TAG_STR_BASE + 43;
 const STR_VE_SWITCH_INDICATOR: u16 = TAG_STR_BASE + 44;
 const STR_VE_CHECKBOX_INDICATOR: u16 = TAG_STR_BASE + 45;
 const STR_VE_RADIO_INDICATOR: u16 = TAG_STR_BASE + 46;
-const STR_VE_PROGRESS_BAR: u16 = TAG_STR_BASE + 47;
-const STR_VE_SPINNER: u16 = TAG_STR_BASE + 48;
-const STR_VE_TOOLTIP: u16 = TAG_STR_BASE + 49;
-const STR_VE_MANA_ICON: u16 = TAG_STR_BASE + 50;
 const STR_TOAST_IMAGE_SAVED: u16 = TAG_STR_BASE + 51;
 const STR_UPDATE_BOUNCE: u16 = TAG_STR_BASE + 52;
 const STR_UPDATE_DOWNLOADED: u16 = TAG_STR_BASE + 53;
@@ -1376,22 +1372,12 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
     {
         caps |= SunriseCaps::MANA_RADIO;
     }
-    if table.rva(RVA_LEY_PROGRESS_BAR).is_some()
-        && table.offset(OFF_LEY_PROGRESS_BAR_DESC_SIZE) == Some(192)
-    {
-        caps |= SunriseCaps::LEY_PROGRESS_BAR;
-    }
-    if table.rva(RVA_LEY_SPINNER).is_some()
-        && table.offset(OFF_LEY_SPINNER_DESC_SIZE) == Some(144)
-    {
-        caps |= SunriseCaps::LEY_SPINNER;
-    }
     if table.rva(RVA_DIV_SET_TOOLTIP).is_some()
         && table.offset(OFF_TOOLTIP_OPTIONS_SIZE) == Some(264)
     {
         caps |= SunriseCaps::LEY_TOOLTIP;
     }
-    if table.rva(RVA_MANA_ICON).is_some() || table.rva(RVA_MANA_ICON_INTO_ANY).is_some() {
+    if table.rva(RVA_MANA_ICON_INTO_ANY).is_some() {
         caps |= SunriseCaps::MANA_ICON;
     }
     if [
@@ -5973,20 +5959,6 @@ fn solve_view_element_components(
             Some(OFF_MANA_RADIO_DESC_SIZE),
             2000,
         ),
-        (
-            STR_VE_PROGRESS_BAR,
-            RVA_LEY_PROGRESS_BAR,
-            Some(OFF_LEY_PROGRESS_BAR_DESC_SIZE),
-            2000,
-        ),
-        (
-            STR_VE_SPINNER,
-            RVA_LEY_SPINNER,
-            Some(OFF_LEY_SPINNER_DESC_SIZE),
-            2000,
-        ),
-        (STR_VE_TOOLTIP, RVA_LEY_TOOLTIP, None, 200),
-        (STR_VE_MANA_ICON, RVA_MANA_ICON, None, 2000),
     ];
 
     for &(tag, rva_key, off_key_opt, min_len) in specs {
@@ -6084,8 +6056,6 @@ mod tests {
         table.struct_offsets.insert(OFF_MANA_SWITCH_DESC_SIZE.to_owned(), 48);
         table.struct_offsets.insert(OFF_MANA_CHECKBOX_DESC_SIZE.to_owned(), 56);
         table.struct_offsets.insert(OFF_MANA_RADIO_DESC_SIZE.to_owned(), 88);
-        table.struct_offsets.insert(OFF_LEY_PROGRESS_BAR_DESC_SIZE.to_owned(), 192);
-        table.struct_offsets.insert(OFF_LEY_SPINNER_DESC_SIZE.to_owned(), 144);
         table.style_map.struct_size = 640;
         table.style_map.interactivity_style_ptr_offset = 0x448;
         table.style_map.fields.insert("display".to_owned(), 631);

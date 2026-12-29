@@ -11,8 +11,8 @@ use sunrise_abi::{
     BootPhase, BootStage, LayerOrder, LocatorTable, OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, RVA_ANY_ELEMENT_DROP,
     RVA_DIV_SET_ID_STR, RVA_DIV_SET_TEXT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_IMAGE_INTO_ANY, RVA_MANA_SCALE_FADE,
-    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
+    RVA_GPUI_IMAGE_NEW, RVA_GPUI_SVG_NEW,
+    RVA_MANA_CHECKBOX, RVA_MANA_ICON_INTO_ANY, RVA_MANA_RADIO, RVA_MANA_SWITCH,
     RVA_MANA_TEXT, RVA_SHARED_STRING_INTO_ANY, SunriseCaps, is_sandbox_isolated,
     OFF_INTERACTIVITY_HITBOX, RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
 };
@@ -868,14 +868,6 @@ fn resolve_tier_a_component_fns(
         switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
         checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
         radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
-        progress_bar_present: component_caps.contains(SunriseCaps::LEY_PROGRESS_BAR)
-            && locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
-        spinner_present: component_caps.contains(SunriseCaps::LEY_SPINNER)
-            && locators.rva(RVA_LEY_SPINNER).is_some(),
-        tooltip_present: component_caps.contains(SunriseCaps::LEY_TOOLTIP)
-            && locators.rva(RVA_LEY_TOOLTIP).is_some(),
-        mana_icon_present: component_caps.contains(SunriseCaps::MANA_ICON)
-            && locators.rva(RVA_MANA_ICON).is_some(),
     }
 }
 

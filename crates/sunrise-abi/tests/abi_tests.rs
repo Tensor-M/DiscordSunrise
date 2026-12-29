@@ -17,10 +17,10 @@ fn sunrise_caps_roundtrip_and_tiers() {
         assert_eq!(SunriseCaps::from_name(name), Some(SunriseCaps::from_name(name).unwrap()));
     }
     let components = SunriseCaps::tier_components();
-    assert_eq!(components.names().len(), 22);
+    assert_eq!(components.names().len(), 20);
     let full = SunriseCaps::all_verified();
     assert_eq!(full, all | components);
-    assert_eq!(full.names().len(), 41);
+    assert_eq!(full.names().len(), 39);
     assert!(full.contains(SunriseCaps::MANA_CHECKBOX));
     assert!(full.contains(SunriseCaps::MANA_PALETTE_TOKENS));
     assert_eq!(SunriseCaps::from_name("NONEXISTENT_CAP"), None);
@@ -67,8 +67,8 @@ fn locator_table_and_style_map_validation() {
     ]));
 
     assert_eq!(LOCATOR_SCHEMA_VERSION, 36);
-    assert_eq!(CANONICAL_RVA_KEYS.len(), 193);
-    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 75);
+    assert_eq!(CANONICAL_RVA_KEYS.len(), 189);
+    assert_eq!(CANONICAL_OFFSET_KEYS.len(), 73);
 
     let mut table = LocatorTable {
         fingerprint: Some(BuildFingerprint {

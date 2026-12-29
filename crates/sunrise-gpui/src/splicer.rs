@@ -12,7 +12,7 @@ use sunrise_abi::{
     OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE, OverflowValue, RVA_ANY_ELEMENT_DROP,
     RVA_GPUI_DIV_INTO_ANY, RVA_GPUI_DIV_NEW, RVA_GPUI_STYLE_DEFAULT, OFF_INTERACTIVITY_HITBOX,
     RVA_DIV_SET_LABEL, RVA_DIV_SET_TOOLTIP,
-    RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP, RVA_MANA_CHECKBOX, RVA_MANA_ICON,
+    RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, StyleProps,
     SunriseCaps, TaffyPatch, UiNode, VisualStylePatch, WidgetType,
 };
@@ -615,10 +615,6 @@ pub struct TierAComponentFns {
     pub switch_desc_size: usize,
     pub checkbox_desc_size: usize,
     pub radio_desc_size: usize,
-    pub progress_bar_present: bool,
-    pub spinner_present: bool,
-    pub tooltip_present: bool,
-    pub mana_icon_present: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -928,10 +924,6 @@ impl LivePhoenixHostOps {
             switch_desc_size: locators.offset(OFF_MANA_SWITCH_DESC_SIZE).unwrap_or(0x30),
             checkbox_desc_size: locators.offset(OFF_MANA_CHECKBOX_DESC_SIZE).unwrap_or(0x30),
             radio_desc_size: locators.offset(OFF_MANA_RADIO_DESC_SIZE).unwrap_or(0x58),
-            progress_bar_present: locators.rva(RVA_LEY_PROGRESS_BAR).is_some(),
-            spinner_present: locators.rva(RVA_LEY_SPINNER).is_some(),
-            tooltip_present: locators.rva(RVA_LEY_TOOLTIP).is_some(),
-            mana_icon_present: locators.rva(RVA_MANA_ICON).is_some(),
         };
 
         unsafe {

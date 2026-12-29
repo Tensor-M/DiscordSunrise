@@ -107,10 +107,6 @@ pub const RVA_DIV_SET_LABEL: &str = "div_set_label";
 pub const RVA_DIV_SET_TOOLTIP: &str = "div_set_tooltip";
 pub const RVA_MANA_CHECKBOX: &str = "mana_checkbox";
 pub const RVA_MANA_RADIO: &str = "mana_radio";
-pub const RVA_LEY_PROGRESS_BAR: &str = "ley_progress_bar";
-pub const RVA_LEY_SPINNER: &str = "ley_spinner";
-pub const RVA_LEY_TOOLTIP: &str = "ley_tooltip";
-pub const RVA_MANA_ICON: &str = "mana_icon";
 pub const RVA_TOAST_NEW: &str = "toast_new";
 pub const RVA_TOAST_SHOW_FOR: &str = "toast_show_for";
 pub const RVA_TITLE_BAR: &str = "title_bar";
@@ -289,8 +285,6 @@ pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
 pub const OFF_MANA_SWITCH_DESC_SIZE: &str = "mana_switch_desc_size";
 pub const OFF_MANA_CHECKBOX_DESC_SIZE: &str = "mana_checkbox_desc_size";
 pub const OFF_MANA_RADIO_DESC_SIZE: &str = "mana_radio_desc_size";
-pub const OFF_LEY_PROGRESS_BAR_DESC_SIZE: &str = "ley_progress_bar_desc_size";
-pub const OFF_LEY_SPINNER_DESC_SIZE: &str = "ley_spinner_desc_size";
 
 pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_TRACKING_ALLOC,
@@ -372,10 +366,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_DIV_SET_TOOLTIP,
     RVA_MANA_CHECKBOX,
     RVA_MANA_RADIO,
-    RVA_LEY_PROGRESS_BAR,
-    RVA_LEY_SPINNER,
-    RVA_LEY_TOOLTIP,
-    RVA_MANA_ICON,
     RVA_TOAST_NEW,
     RVA_TOAST_SHOW_FOR,
     RVA_TITLE_BAR,
@@ -572,8 +562,6 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_MANA_SWITCH_DESC_SIZE,
     OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE,
-    OFF_LEY_PROGRESS_BAR_DESC_SIZE,
-    OFF_LEY_SPINNER_DESC_SIZE,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

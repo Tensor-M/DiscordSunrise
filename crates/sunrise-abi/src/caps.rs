@@ -33,8 +33,6 @@ bitflags! {
         const MANA_SWITCH         = 1 << 32;
         const MANA_CHECKBOX       = 1 << 33;
         const MANA_RADIO          = 1 << 34;
-        const LEY_PROGRESS_BAR    = 1 << 35;
-        const LEY_SPINNER         = 1 << 36;
         const LEY_TOOLTIP         = 1 << 37;
         const MANA_ICON           = 1 << 38;
         const CHAT_COMMANDS       = 1 << 39;
@@ -88,8 +86,6 @@ impl SunriseCaps {
             | Self::MANA_SWITCH
             | Self::MANA_CHECKBOX
             | Self::MANA_RADIO
-            | Self::LEY_PROGRESS_BAR
-            | Self::LEY_SPINNER
             | Self::LEY_TOOLTIP
             | Self::MANA_ICON
             | Self::CHAT_COMMANDS
