@@ -5,16 +5,32 @@ use sunrise_runtime::{FetchDone, TypedServer};
 const TYPED_SERVERS: &str = "_sunrise_typed_servers";
 const SERVER_SETTINGS: [(&str, &str); 1] = [("translate", "server")];
 
-fn default_fetch_hosts(plugin_id: &str) -> &'static [&'static str] {
-    match plugin_id {
-        "translate" => &[
-            "translate.googleapis.com",
-            "translation.googleapis.com",
-            "api-free.deepl.com",
-            "api.deepl.com",
-        ],
-        _ => &[],
+const HOST: &str = "network:";
+const OLD_TRANSLATE_HOSTS: [&str; 4] = [
+    "network:translate.googleapis.com",
+    "network:translation.googleapis.com",
+    "network:api-free.deepl.com",
+    "network:api.deepl.com",
+];
+
+pub(super) fn is_host(permission: &str) -> bool {
+    permission.starts_with(HOST)
+}
+
+pub(super) fn hosts_in(permissions: &[String]) -> impl Iterator<Item = &str> {
+    permissions.iter().filter_map(|permission| permission.strip_prefix(HOST))
+}
+
+pub(super) fn read_installed_manifest(path: &Path) -> Result<DistManifestEntry, CoreError> {
+    let mut manifest: DistManifestEntry = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let permissions = &mut manifest.permissions;
+    if manifest.id == "translate"
+        && permissions.iter().any(|permission| permission == "EXTERNAL_FETCH")
+        && !permissions.iter().any(|permission| is_host(permission))
+    {
+        permissions.extend(OLD_TRANSLATE_HOSTS.map(str::to_owned));
     }
+    Ok(manifest)
 }
 
 #[derive(Default)]
@@ -65,11 +81,21 @@ impl SunriseCoreSession {
     pub(super) fn allow_servers(
         &self,
         broker: PermissionBroker,
-        plugin_id: &str,
+        permissions: &[String],
     ) -> Result<PermissionBroker, RuntimeError> {
-        Ok(broker
-            .with_allowed_hosts(default_fetch_hosts(plugin_id))?
-            .with_typed_server(self.typed_servers.of(plugin_id)))
+        let server = self.typed_servers.of(broker.plugin_id());
+        Ok(broker.with_allowed_hosts(hosts_in(permissions))?.with_typed_server(server))
+    }
+
+    pub(super) fn new_hosts(&self, entry: &MarketplaceEntry) -> Vec<String> {
+        if !entry.permissions.iter().any(|permission| is_host(permission)) {
+            return Vec::new();
+        }
+        let known = self.known_permissions(&entry.id);
+        hosts_in(&entry.permissions)
+            .filter(|host| !hosts_in(&known).any(|known| known == *host))
+            .map(str::to_owned)
+            .collect()
     }
 }
 

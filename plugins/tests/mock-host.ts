@@ -172,7 +172,10 @@ function refuseWithoutPermission(host: Record<string, any>, permissions: string[
       continue;
     }
     const needed = name in NEEDED_PERMISSIONS ? NEEDED_PERMISSIONS[name] : NEEDED_PERMISSIONS[group];
-    if (typeof value === "function" && needed && !permissions.includes(needed)) {
+    const isAllowed =
+      permissions.includes(needed ?? "") ||
+      (needed === "EXTERNAL_FETCH" && permissions.some((name) => name.startsWith("network:")));
+    if (typeof value === "function" && needed && !isAllowed) {
       host[key] = () => {
         throw new Error(`${name} needs ${needed} in permissions`);
       };
@@ -185,10 +188,10 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
   const account = createMockAccount();
   const expressions = createMockExpressions((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const decorate = createMockDecorate((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
+  const contextMenu = createMockContextMenu((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const loaded = createMockLoaded();
   const media = createMockMedia();
   const outgoing = createMockOutgoing();
-  const contextMenu = createMockContextMenu((handlerId, eventJson) => state.uiHandlers.get(handlerId)?.(eventJson));
   const timers = createMockTimers();
   const titleBar = createMockTitleBar();
   const voice = createMockVoice();
@@ -283,6 +286,10 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     async fetch(url, optionsJson) {
+      const host = `network:${url.split("/")[2]}`;
+      if (!permissions.includes("EXTERNAL_FETCH") && !permissions.includes(host)) {
+        throw new Error(`fetch needs ${host} in permissions`);
+      }
       const options = optionsJson ? JSON.parse(optionsJson) : undefined;
       state.fetchCalls.push({ url, options });
       const resp = state.fetchResponder
@@ -469,6 +476,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
     },
     gui: {
+      ...contextMenu.raw,
       ...decorate.raw,
       ...titleBar.raw,
       prepend(ruleId, selector, nodesJson) {
@@ -476,7 +484,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
       },
       append(ruleId, selector, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "append", payload: JSON.parse(nodesJson) });
-      ...contextMenu.raw,
       },
       insertBefore(ruleId, selector, name, nodesJson) {
         state.guiRules.set(ruleId, { ruleId, selector, mode: "insertBefore", name, payload: JSON.parse(nodesJson) });
@@ -638,6 +645,7 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     raw,
     account,
     expressions,
+    contextMenu,
     decorate,
     loaded,
     media,
@@ -645,7 +653,6 @@ export function createMockHost(pluginId = "test-plugin", permissions = ALL_PERMI
     presences,
     timers,
     titleBar,
-    contextMenu,
     voice,
     emitGateway(name: string, payload: Record<string, any>, synthetic = false): string {
       const event: GatewayEvent = {

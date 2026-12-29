@@ -691,6 +691,8 @@ fn settings_hitbox_priority(id: &str) -> u8 {
         4
     } else if id == "sunrise-modal-close"
         || id == "sunrise-modal-done"
+        || id == "sunrise-modal-cancel"
+        || id == "sunrise-modal-install"
         || id.starts_with("sunrise-modal-reset-")
         || id.starts_with("sunrise-modal-btn-")
         || id.starts_with("sunrise-modal-switch-")

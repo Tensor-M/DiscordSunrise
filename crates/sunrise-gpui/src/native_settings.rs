@@ -217,7 +217,7 @@ pub enum NativeSettingsAction {
     ResetPluginSettings { plugin_id: String },
     ToggleTheme { theme_id: String, next_enabled: bool },
     ToggleTelemetryShield { next_enabled: bool },
-    InstallMarketplacePlugin { plugin_id: String },
+    InstallMarketplacePlugin { plugin_id: String, hosts: Vec<String> },
     UninstallMarketplacePlugin { plugin_id: String },
     RefreshMarketplace,
     /// The Marketplace is on screen now.
@@ -281,6 +281,7 @@ pub struct NativeMarketplaceEntry {
     pub authors: Vec<NativeAuthorBadge>,
     pub discord_server: Option<String>,
     pub permissions: Vec<String>,
+    pub new_hosts: Vec<String>,
     pub sha256: String,
     /// Where its code is in Sunrise's repository.
     pub source_path: String,
@@ -376,6 +377,7 @@ struct SettingsUiState {
     sort: PluginSort,
     sort_dropdown_open: bool,
     active_plugin_modal_id: Option<String>,
+    asked_install: Option<(String, Vec<String>)>,
     /// `{plugin}__{setting}` of the select list that is open in the plugin's settings.
     modal_open_select_key: Option<String>,
     active_custom_modal: Option<ModalSpec>,
@@ -404,7 +406,7 @@ impl SettingsUiState {
 
     /// Closes every dialog of the page itself. Returns whether one was open.
     fn close_dialogs(&mut self) -> bool {
-        self.active_plugin_modal_id.take().is_some()
+        self.active_plugin_modal_id.take().is_some() | self.asked_install.take().is_some()
     }
 
     fn reset_overlays(&mut self) {
@@ -788,6 +790,9 @@ pub fn active_modal_id() -> Option<String> {
     if let Some(pid) = &st.active_plugin_modal_id {
         return Some(format!("plugin-settings:{pid}"));
     }
+    if let Some((pid, _)) = &st.asked_install {
+        return Some(format!("plugin-install:{pid}"));
+    }
     st.active_custom_modal
         .as_ref()
         .map(|spec| spec.modal_id.clone())
@@ -811,6 +816,7 @@ pub fn open_custom_modal(spec: ModalSpec) -> Result<(), BridgeError> {
             .active_plugin_modal_id
             .as_deref()
             .is_some_and(|id| id != spec.plugin_id)
+            || st.asked_install.is_some()
         {
             return Err(BridgeError::PermissionDenied(
                 "cannot open modal while Sunrise settings dialog is open".to_owned(),
@@ -1194,6 +1200,7 @@ fn dispatch_dialog_control(element_id: &str) -> bool {
     match element_id {
         "sunrise-modal-scrim"
         | "sunrise-modal-close"
+        | "sunrise-modal-cancel"
         | "sunrise-modal-done" => close_active_modal(),
         "sunrise-modal-card" => {
             if update_state(SettingsUiState::close_menus) {
@@ -1251,6 +1258,14 @@ fn dispatch_plugin_control(element_id: &str) -> bool {
                 next_value,
             }
         });
+    }
+    if element_id == "sunrise-modal-install" {
+        let Some((pid, hosts)) = update_state(|st| st.asked_install.take()) else {
+            return false;
+        };
+        start_install(&pid, hosts);
+        invalidate_phoenix_window();
+        return true;
     }
     if let Some(pid) = element_id.strip_prefix("sunrise-modal-reset-") {
         set_focused_input_key(None);
@@ -1319,6 +1334,30 @@ fn toggle(
     true
 }
 
+fn ask_before_install(plugin_id: &str, hosts: Vec<String>) {
+    let replaced = update_state(|st| {
+        st.reset_overlays();
+        st.asked_install = Some((plugin_id.to_owned(), hosts));
+        st.active_custom_modal.take()
+    });
+    set_focused_input_key(None);
+    notify_custom_modal_closed(replaced);
+    invalidate_phoenix_window();
+}
+
+fn start_install(plugin_id: &str, hosts: Vec<String>) {
+    update_state(|st| {
+        st.close_menus();
+        st.error_banner = None;
+    });
+    global_motion_engine().lock().start_install(plugin_id);
+    emit_native_settings_action(NativeSettingsAction::InstallMarketplacePlugin {
+        plugin_id: plugin_id.to_owned(),
+        hosts,
+    });
+    redraw_page();
+}
+
 fn dispatch_package_control(element_id: &str) -> bool {
     match element_id {
         "sunrise-market-back" => {
@@ -1353,15 +1392,13 @@ fn dispatch_package_control(element_id: &str) -> bool {
         return true;
     }
     if let Some(pid) = rest.strip_prefix("install-") {
-        update_state(|st| {
-            st.close_menus();
-            st.error_banner = None;
-        });
-        global_motion_engine().lock().start_install(pid);
-        emit_native_settings_action(NativeSettingsAction::InstallMarketplacePlugin {
-            plugin_id: pid.to_owned(),
-        });
-        redraw_page();
+        let hosts =
+            snapshot_store().read().package(pid).map(|p| p.new_hosts.clone()).unwrap_or_default();
+        if hosts.is_empty() {
+            start_install(pid, hosts);
+        } else {
+            ask_before_install(pid, hosts);
+        }
         return true;
     }
     if let Some(pid) = rest.strip_prefix("uninstall-") {

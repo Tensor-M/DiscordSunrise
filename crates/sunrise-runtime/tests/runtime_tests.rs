@@ -3249,6 +3249,34 @@ fn a_typed_server_can_be_reached_until_it_changes() {
 }
 
 #[test]
+fn a_plugin_names_the_servers_of_other_people_exactly() {
+    use sunrise_runtime::check_plugin_host;
+    for fine in ["example.com", "api-free.deepl.com", "xn--bcher-kva.example", "notdiscord.com"] {
+        assert!(check_plugin_host(fine).is_ok(), "{fine}");
+    }
+    let not_exact = [
+        "", "*", "*.example.com", "example.com.", ".example.com", "Example.com", " example.com",
+        "https://example.com", "example.com:443", "example.com/path", "user@example.com",
+        "localhost", "example", "pc.local", "nas.lan", "api.internal", "router.home.arpa",
+        "127.0.0.1", "8.8.8.8", "[::1]", "2130706433", "0x7f.1", "1.0x1",
+    ];
+    for refused in not_exact {
+        assert!(check_plugin_host(refused).is_err(), "{refused:?}");
+    }
+    for discords in ["discord.com", "cdn.discordapp.com", "ptb.discord.com", "discord.gg"] {
+        let why = check_plugin_host(discords).unwrap_err().to_string();
+        assert!(why.contains("belongs to Discord"), "{why}");
+        assert!(PermissionBroker::from_scopes("p", &[&format!("network:{discords}")]).is_err());
+        let broker = PermissionBroker::from_scopes("p", &["external:fetch"]).unwrap();
+        assert!(broker.clone().with_allowed_hosts([discords]).is_err());
+        let typed = sunrise_runtime::TypedServer::default();
+        typed.set(&format!("https://{discords}/"));
+        let broker = broker.with_typed_server(typed);
+        assert!(broker.check_network_url(&format!("https://{discords}/api")).is_err());
+    }
+}
+
+#[test]
 fn permission_broker_enforces_strict_uri_parsing_and_private_ip_policy() {
     let broker =
         PermissionBroker::from_scopes("probe-plugin", &["network:plugin-api.example"]).unwrap();

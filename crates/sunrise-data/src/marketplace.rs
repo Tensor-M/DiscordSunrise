@@ -163,6 +163,12 @@ pub struct MarketplacePackage {
     assets: Vec<(PathBuf, Vec<u8>)>,
 }
 
+impl MarketplacePackage {
+    pub fn entry(&self) -> &MarketplaceEntry {
+        &self.entry
+    }
+}
+
 impl std::fmt::Debug for MarketplacePackage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MarketplacePackage")
