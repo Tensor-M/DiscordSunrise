@@ -2,14 +2,11 @@ use sunrise_abi::BridgeError;
 use sunrise_css::CssError;
 use sunrise_data::DataError;
 use sunrise_gpui::error::GpuiError;
-use sunrise_hooks::HooksError;
 use sunrise_runtime::RuntimeError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("hooks error: {0}")]
-    Hooks(#[from] HooksError),
     #[error("gpui error: {0}")]
     Gpui(#[from] GpuiError),
     #[error("css error: {0}")]
@@ -26,6 +23,4 @@ pub enum CoreError {
     Json(#[from] serde_json::Error),
     #[error("bootstrap error: {0}")]
     Bootstrap(String),
-    #[error("core runtime not initialized")]
-    NotInitialized,
 }

@@ -12,7 +12,7 @@ use sunrise_abi::{
     RVA_VOLUME_MAX_MENU, RVA_VOLUME_MAX_PERCENT,
 };
 use sunrise_abi::{
-    BOOT_STATE_SIZE, BootPhase, BootStage, BootState, GLOBAL_ACTION_LIST_HEAD,
+    BOOT_STATE_SIZE, BootPhase, BootStage, BootState,
     GLOBAL_TRACKING_LIVE_BYTES, HOOK_NAME_CAP, LocatorTable, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_STATEFUL_DIV_PAINT, RVA_ASSET_SOURCE_LOAD,
     RVA_CHAT_EDIT_LAST, RVA_CHAT_ENTER, RVA_CHAT_PLAN, RVA_CHAT_SUBMIT, RVA_COMMAND_BY_ID,
@@ -124,7 +124,7 @@ use sunrise_gpui::wndproc::{
     subclass_phoenix_window,
 };
 use sunrise_hooks::{
-    ActionListRegistrar, GatewayFallbackRegistryHook, GatewayInterceptor,
+    GatewayFallbackRegistryHook, GatewayInterceptor,
     GatewaySingleHook, HttpPollHooks, HttpTypingPollHook, IatHook, IatHookTable, InlineDetour,
     ProcessLaunchHook, SandboxShield, SharedNumber, TelemetryChokePoints, TelemetryGuard,
     TrackingAllocatorBridge, VehGuard, find_iat_slots_any_dll, is_telemetry_guard_enabled,
@@ -506,7 +506,6 @@ pub struct ActiveHooksBundle {
     pub background_focus_iat: IatHookTable,
     pub dwrite_iat: IatHookTable,
     pub dcomp_iat: IatHookTable,
-    pub action_registrar: Option<Arc<ActionListRegistrar>>,
     pub process_launch: Option<ProcessLaunchHook>,
     pub telemetry_guard: Option<TelemetryGuard>,
     pub sandbox_shield: Option<SandboxShield>,
@@ -555,7 +554,6 @@ impl Default for ActiveHooksBundle {
             background_focus_iat: IatHookTable::new(),
             dwrite_iat: IatHookTable::new(),
             dcomp_iat: IatHookTable::new(),
-            action_registrar: None,
             process_launch: None,
             telemetry_guard: None,
             sandbox_shield: None,
@@ -1764,21 +1762,6 @@ impl ActiveHooksBundle {
                         "http_typing_poll",
                     );
                     self.http_typing_poll = Some(hook);
-                }
-            }
-        }
-
-        if caps.contains(SunriseCaps::CUSTOM_ACTIONS)
-            && !is_hook_quarantined(quarantined, "action_list_head")
-        {
-            if let Some(head_rva) = locators.global(GLOBAL_ACTION_LIST_HEAD) {
-                set_active(boot_state, 60, "action_list_head");
-                if let Ok(reg) =
-                    unsafe { ActionListRegistrar::from_resolved(module_base, head_rva) }
-                {
-                    let arc_reg = Arc::new(reg);
-                    session.bridge().attach_action_registrar(arc_reg.clone());
-                    self.action_registrar = Some(arc_reg);
                 }
             }
         }

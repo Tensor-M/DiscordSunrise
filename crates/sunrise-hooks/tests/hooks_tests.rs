@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -6,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use ed25519_dalek::SigningKey;
 use sunrise_abi::{
     BOOT_STATE_SIZE, BootPhase, BootState, CANONICAL_GLOBAL_KEYS, CANONICAL_OFFSET_KEYS,
-    CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec, GLOBAL_ACTION_LIST_HEAD,
+    CANONICAL_RVA_KEYS, EndpointRuleAction, EndpointRuleSpec,
     GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES, GatewayEvent, GatewayInterceptOutcome,
     LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
@@ -323,7 +322,6 @@ fn real_phoenix_binary_solver_full_verification() {
     let expected_globals: &[(&str, u64)] = &[
         (GLOBAL_TRACKING_LIVE_BYTES, 0x206674c8),
         (GLOBAL_GATEWAY_HASHMAP, 0x205607d0),
-        (GLOBAL_ACTION_LIST_HEAD, 0x20667ba0),
         (GLOBAL_VOLUME_SLIDERS, 0x2054be48),
         (GLOBAL_NAME_LINE, 0x148fd9f8),
         (GLOBAL_NAME_LINE_OTHER, 0x148fda28),
@@ -1252,7 +1250,7 @@ fn restart_after_update_goes_through_launcher() {
 }
 
 #[test]
-fn relaunch_bounce_actions_and_telemetry_guard() {
+fn relaunch_bounce_and_telemetry_guard() {
     let launcher = Path::new(r"C:\Sunrise\sunrise-launcher.exe");
     match classify_process_launch(
         Some(r"C:\Users\User\AppData\Local\Discord\phoenix-2.0.101989\Discord.exe"),
@@ -1348,63 +1346,6 @@ fn relaunch_bounce_actions_and_telemetry_guard() {
     };
     assert_eq!(ret_ptr, dump_sret.as_mut_ptr() as *mut u8);
     assert_eq!(dump_sret[0], u64::MAX);
-
-    static ACTION_NAME_A: &[u8] = b"sunrise::ToggleDrawer";
-    static ACTION_NAME_B: &[u8] = b"sunrise::OpenPicker";
-    unsafe extern "C" fn dummy_action_builder() {}
-    unsafe extern "C" fn ctor_a() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_A.as_ptr(),
-            name_len: ACTION_NAME_A.len(),
-            builder_ptr: dummy_action_builder as *const () as usize,
-            type_id_or_vtable: 0x1111,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_b() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_B.as_ptr(),
-            name_len: ACTION_NAME_B.len(),
-            builder_ptr: dummy_action_builder as *const () as usize,
-            type_id_or_vtable: 0x2222,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_invalid() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: ACTION_NAME_A.as_ptr(),
-            name_len: ACTION_NAME_A.len(),
-            builder_ptr: 0,
-            type_id_or_vtable: 0,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-
-    let mut head: *mut ActionListNode = std::ptr::null_mut();
-    let registrar = unsafe { ActionListRegistrar::from_raw_head(&mut head) }.unwrap();
-    assert!(registrar.register_action(ctor_invalid).is_err());
-    registrar.register_action(ctor_a).unwrap();
-    registrar.register_action(ctor_b).unwrap();
-    assert_eq!(registrar.registered_count(), 2);
-    assert!(!head.is_null());
-    let first_ctor_slot = unsafe { (*head).ctor_slot };
-    assert!(!first_ctor_slot.is_null());
-    assert_eq!(unsafe { *first_ctor_slot } as usize, ctor_b as *const () as usize);
-    let walked = unsafe { walk_action_list(&head) };
-    assert_eq!(walked.len(), 2);
-    let names: Vec<String> = walked
-        .iter()
-        .map(|d| {
-            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
-            String::from_utf8_lossy(s).into_owned()
-        })
-        .collect();
-    assert_eq!(names, vec!["sunrise::OpenPicker", "sunrise::ToggleDrawer"]);
-
-    let _unused: BTreeMap<String, usize> = BTreeMap::new();
 }
 
 #[test]
@@ -1749,96 +1690,4 @@ fn tracking_allocator_bridge_rejects_misaligned_and_overflowing_inputs() {
     }
     assert_eq!(ALLOC_CALLS.load(Ordering::Acquire), 0);
     assert_eq!(DEALLOC_CALLS.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn action_list_rejects_misaligned_pointers_and_skips_zeroed_ctor_slot() {
-    static NAME_ONE: &[u8] = b"sunrise::FirstValid";
-    static NAME_TWO: &[u8] = b"sunrise::SecondValid";
-    unsafe extern "C" fn dummy_builder() {}
-
-    unsafe extern "C" fn ctor_one() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: NAME_ONE.as_ptr(),
-            name_len: NAME_ONE.len(),
-            builder_ptr: dummy_builder as *const () as usize,
-            type_id_or_vtable: 1,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-    unsafe extern "C" fn ctor_two() -> ActionDescriptor {
-        ActionDescriptor {
-            name_ptr: NAME_TWO.as_ptr(),
-            name_len: NAME_TWO.len(),
-            builder_ptr: dummy_builder as *const () as usize,
-            type_id_or_vtable: 2,
-            aliases_ptr: std::ptr::null(),
-            aliases_len: 0,
-        }
-    }
-
-    // Misaligned head_slot and node pointers must return HooksError::Gateway.
-    let mut raw_buf = [0u64; 8];
-    let misaligned_head =
-        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut *mut ActionListNode;
-    let misaligned_node =
-        unsafe { (raw_buf.as_mut_ptr() as *mut u8).add(1) } as *mut ActionListNode;
-    let mut valid_head: *mut ActionListNode = std::ptr::null_mut();
-    let mut valid_node = ActionListNode::new(std::ptr::null());
-
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_raw_head(misaligned_head) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_resolved(0x1000_0000, 0x1001) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { ActionListRegistrar::from_resolved(usize::MAX - 8, 0x100) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { prepend_action_node(misaligned_head, &mut valid_node) },
-        Err(HooksError::Gateway(_))
-    ));
-    assert!(matches!(
-        unsafe { prepend_action_node(&mut valid_head, misaligned_node) },
-        Err(HooksError::Gateway(_))
-    ));
-
-    // walk_action_list must return empty on misaligned head_slot.
-    let empty_walk = unsafe { walk_action_list(misaligned_head as *const *mut ActionListNode) };
-    assert!(empty_walk.is_empty());
-
-    // Build a list: valid_one -> zeroed_ctor -> misaligned_ctor -> valid_two -> misaligned_next.
-    let ctor_slot_one: Option<ActionCtorFn> = Some(ctor_one);
-    let ctor_slot_zeroed: Option<ActionCtorFn> = None;
-    let ctor_slot_two: Option<ActionCtorFn> = Some(ctor_two);
-    let misaligned_ctor_slot =
-        unsafe { (raw_buf.as_ptr() as *const u8).add(1) } as *const ActionCtorFn;
-
-    let mut node_two = ActionListNode::new(&ctor_slot_two as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_two.next.store(misaligned_node, Ordering::Release);
-
-    let mut node_misaligned_ctor = ActionListNode::new(misaligned_ctor_slot);
-    node_misaligned_ctor.next.store(&mut node_two, Ordering::Release);
-
-    let mut node_zeroed = ActionListNode::new(&ctor_slot_zeroed as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_zeroed.next.store(&mut node_misaligned_ctor, Ordering::Release);
-
-    let mut node_one = ActionListNode::new(&ctor_slot_one as *const Option<ActionCtorFn> as *const ActionCtorFn);
-    node_one.next.store(&mut node_zeroed, Ordering::Release);
-
-    let head: *mut ActionListNode = &mut node_one;
-    let walked = unsafe { walk_action_list(&head) };
-    let names: Vec<String> = walked
-        .iter()
-        .map(|d| {
-            let s = unsafe { std::slice::from_raw_parts(d.name_ptr, d.name_len) };
-            String::from_utf8_lossy(s).into_owned()
-        })
-        .collect();
-    assert_eq!(names, vec!["sunrise::FirstValid", "sunrise::SecondValid"]);
 }

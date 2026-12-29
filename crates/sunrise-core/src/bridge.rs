@@ -52,7 +52,7 @@ use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostO
 use sunrise_gpui::title_bar_buttons;
 use sunrise_hooks::cached_servers::CachedRow;
 use sunrise_hooks::{
-    ActionCtorFn, ActionListRegistrar, SyntheticReplayQueue, clear_plugin_endpoint_rules,
+    SyntheticReplayQueue, clear_plugin_endpoint_rules,
     remove_endpoint_rule, upsert_endpoint_rule,
 };
 use sunrise_runtime::{FastMetaLookup, FastMetaStore, IpcRpcClient, parse_expr_value_json};
@@ -221,7 +221,6 @@ pub struct SunriseHostBridge {
     rest_client: Arc<TokenBlindRestClient>,
     gateway_pipeline: Arc<GatewayPipeline>,
     synthetic_replay_queue: SyntheticReplayQueue,
-    action_registrar: RwLock<Option<Arc<ActionListRegistrar>>>,
     keybinds: RwLock<Vec<KeybindDef>>,
     commands: RwLock<BTreeMap<String, CommandDef>>,
     rpc: Arc<IpcRpcClient>,
@@ -278,7 +277,6 @@ impl SunriseHostBridge {
             rest_client,
             gateway_pipeline,
             synthetic_replay_queue,
-            action_registrar: RwLock::new(None),
             keybinds: RwLock::new(Vec::new()),
             commands: RwLock::new(BTreeMap::new()),
             rpc,
@@ -344,19 +342,6 @@ impl SunriseHostBridge {
             }
         }
         *self.runtime_meta.write() = Some(meta);
-    }
-
-    pub fn attach_action_registrar(&self, registrar: Arc<ActionListRegistrar>) {
-        *self.action_registrar.write() = Some(registrar);
-    }
-
-    pub fn register_native_action(&self, ctor: ActionCtorFn) -> Result<(), CoreError> {
-        let guard = self.action_registrar.read();
-        let Some(registrar) = guard.as_ref() else {
-            return Err(CoreError::NotInitialized);
-        };
-        registrar.register_action(ctor)?;
-        Ok(())
     }
 
     pub fn sync_plugin_setting(&self, plugin_id: &str, key: &str, value: serde_json::Value) {

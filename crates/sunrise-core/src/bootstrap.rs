@@ -471,7 +471,6 @@ fn run_entrypoint_bootstrap() {
         cached_servers = hooks.cached_server_detours.len(),
         http_polls = hooks.http_polls.is_some(),
         http_typing_poll = hooks.http_typing_poll.is_some(),
-        action_registrar = hooks.action_registrar.is_some(),
         telemetry_hooks = hooks
             .telemetry_guard
             .as_ref()

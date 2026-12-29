@@ -39,10 +39,9 @@ mod voice_volume;
 mod zoom;
 
 pub use actions::{
-    ActionCtorFn, ActionDescriptor, ActionListNode, ActionListRegistrar, ProcessLaunchDecision,
-    ProcessLaunchHook, classify_process_launch, classify_process_launch_with_env,
-    has_crash_reporter_env, parse_windows_env_block, prepend_action_node, restart_through_launcher,
-    walk_action_list,
+    ProcessLaunchDecision, ProcessLaunchHook, classify_process_launch,
+    classify_process_launch_with_env, has_crash_reporter_env, parse_windows_env_block,
+    restart_through_launcher,
 };
 pub use allocator::{
     TrackingAllocFn, TrackingAllocation, TrackingAllocatorBridge, TrackingDeallocFn,

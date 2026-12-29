@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sunrise_abi::{
-    BuildFingerprint, GLOBAL_ACTION_LIST_HEAD, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
+    BuildFingerprint, GLOBAL_GATEWAY_HASHMAP, GLOBAL_TRACKING_LIVE_BYTES,
     LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
     OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
@@ -125,7 +125,6 @@ const RS_CACHED_VIEWS: usize = 13;
 const RS_DAMAGE_DIFF: usize = 14;
 const RS_BOUNDS_TREE: usize = 15;
 const RS_A11Y_SNAPSHOT: usize = 16;
-const RS_GPUI_ACTION: usize = 17;
 const RS_FRAME_LATENCY: usize = 18;
 const RS_DIRECT_WRITE: usize = 19;
 
@@ -567,11 +566,6 @@ pub fn resolve_binary_with_report(
                 .rvas
                 .insert(RVA_SETTINGS_SIDEBAR_GROW.to_owned(), g as u64);
         }
-    }
-    if let Some(rva) = solve_action_list_head(&pe, &xrefs_by_tag) {
-        table
-            .globals
-            .insert(GLOBAL_ACTION_LIST_HEAD.to_owned(), rva as u64);
     }
     if let Some(rva) = solve_dcomp_sdr_swapchain(&pe, &xrefs_by_tag) {
         table
@@ -1284,9 +1278,6 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         && table.rva(RVA_MANA_PALETTE_POOL_64).is_some()
     {
         caps |= SunriseCaps::THEME_TOKENS;
-    }
-    if table.global(GLOBAL_ACTION_LIST_HEAD).is_some() {
-        caps |= SunriseCaps::CUSTOM_ACTIONS;
     }
     if table.rva(RVA_TAFFY_NODE_STYLE).is_some()
         && table.rva(RVA_TAFFY_COMPUTE_CHILD_LAYOUT).is_some()
@@ -3628,41 +3619,6 @@ fn is_sidebar_commit_helper(rva: u32, code: &[u8]) -> bool {
         }
     }
     saw_vtable_118 && xmm_moves >= 4 && indirect_calls >= 1 && direct_calls >= 1
-}
-
-fn solve_action_list_head(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let cands = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_ACTION as u16);
-    for rva in cands {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if !(1000..=4000).contains(&f.len()) {
-            continue;
-        }
-        let Some(code) = pe.function_bytes(f) else {
-            continue;
-        };
-        let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
-        let data_start = pe.data.virtual_address;
-        let data_end = data_start.saturating_add(pe.data.virtual_size);
-        let mut data_loads = Vec::new();
-        while dec.can_decode() {
-            let instr = dec.decode();
-            if instr.mnemonic() == Mnemonic::Mov
-                && instr.op0_kind() == OpKind::Register
-                && instr.is_ip_rel_memory_operand()
-            {
-                let t = instr.ip_rel_memory_address() as u32;
-                if t >= data_start && t < data_end {
-                    data_loads.push(t);
-                }
-            }
-        }
-        if data_loads.len() == 1 {
-            return Some(data_loads[0]);
-        }
-    }
-    None
 }
 
 fn solve_dcomp_sdr_swapchain(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {

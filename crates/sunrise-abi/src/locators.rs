@@ -62,7 +62,6 @@ pub const RVA_LEYLINE_TEXT_INPUT_COPY: &str = "leyline_text_input_copy";
 pub const RVA_SETTINGS_SIDEBAR: &str = "settings_sidebar";
 pub const RVA_SETTINGS_SIDEBAR_COMMIT: &str = "settings_sidebar_commit";
 pub const RVA_SETTINGS_SIDEBAR_GROW: &str = "settings_sidebar_grow";
-pub const GLOBAL_ACTION_LIST_HEAD: &str = "action_list_head";
 pub const GLOBAL_VOLUME_SLIDERS: &str = "volume_sliders_slot";
 pub const GLOBAL_NAME_LINE: &str = "name_line";
 pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
@@ -481,7 +480,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
 pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_TRACKING_LIVE_BYTES,
     GLOBAL_GATEWAY_HASHMAP,
-    GLOBAL_ACTION_LIST_HEAD,
     GLOBAL_VOLUME_SLIDERS,
     GLOBAL_NAME_LINE,
     GLOBAL_NAME_LINE_OTHER,

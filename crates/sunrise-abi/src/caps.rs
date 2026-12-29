@@ -14,7 +14,6 @@ bitflags! {
         const GATEWAY_DISPATCH   = 1 << 11;
         const HTTP_TRANSPORT     = 1 << 12;
         const THEME_TOKENS       = 1 << 13;
-        const CUSTOM_ACTIONS     = 1 << 14;
         const TAFFY_LAYOUT       = 1 << 15;
         const ELEMENT_ID_STACK   = 1 << 16;
 
@@ -63,7 +62,6 @@ impl SunriseCaps {
             | Self::GATEWAY_DISPATCH
             | Self::HTTP_TRANSPORT
             | Self::THEME_TOKENS
-            | Self::CUSTOM_ACTIONS
             | Self::TAFFY_LAYOUT
             | Self::ELEMENT_ID_STACK
     }
