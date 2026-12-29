@@ -35,7 +35,7 @@ use sunrise_abi::{
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
-    RVA_COMPOSER_STICKER, RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
+    RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
     RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
     RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
     RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
@@ -49,10 +49,9 @@ use sunrise_abi::{
     RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
     RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
     RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
-    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
-    RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
-    RVA_SETTINGS_BTN_A, RVA_SETTINGS_BTN_B, RVA_SETTINGS_PAGE_DESC, RVA_SETTINGS_PAGE_SECTION,
-    RVA_SETTINGS_PAGE_TITLE, RVA_SETTINGS_ROW_BUILD, RVA_SETTINGS_ROW_WRAP,
+    RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE,
+    RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
+    RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
     RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY, RVA_TAFFY_CACHE_STORE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE,
@@ -226,7 +225,6 @@ const STR_PHOENIX_CANCEL_SWITCH: u16 = TAG_STR_BASE + 29;
 const STR_OPACITY_SCALE: u16 = TAG_STR_BASE + 30;
 const STR_QUEST_BAR_BOUNTY_SHADOW: u16 = TAG_STR_BASE + 31;
 const STR_APPS_BUTTON: u16 = TAG_STR_BASE + 32;
-const STR_STICKER_BUTTON_LABEL: u16 = TAG_STR_BASE + 33;
 const STR_TYPING_ROUTE: u16 = TAG_STR_BASE + 34;
 const STR_TYPING_FAILED: u16 = TAG_STR_BASE + 35;
 const STR_US_HOST_STATE: u16 = TAG_STR_BASE + 36;
@@ -736,8 +734,8 @@ pub fn resolve_binary_with_report(
         table.rvas.insert(RVA_NODE_V_FLEX.to_owned(), rva as u64);
     }
 
-    let (us_sidebar_row_wrap, us_render_nav_item, node_h_flex, rc_make_mut) =
-        solve_us_render_nav_and_h_flex(&pe, &xrefs_by_tag, node_v_flex);
+    let (us_sidebar_row_wrap, us_render_nav_item, rc_make_mut) =
+        solve_us_render_nav(&pe, &xrefs_by_tag, node_v_flex);
     if let Some(rva) = us_sidebar_row_wrap {
         table
             .rvas
@@ -748,82 +746,29 @@ pub fn resolve_binary_with_report(
             .rvas
             .insert(RVA_US_RENDER_NAV_ITEM.to_owned(), rva as u64);
     }
-    if let Some(rva) = node_h_flex {
-        table.rvas.insert(RVA_NODE_H_FLEX.to_owned(), rva as u64);
-    }
     if let Some(rva) = solve_us_nav_item_on_click(&pe, &xrefs_by_tag, &text_ptr_relocs) {
         table
             .rvas
             .insert(RVA_US_NAV_ITEM_ON_CLICK.to_owned(), rva as u64);
     }
 
-    let mut smallvec_push = None;
     if let (Some(pp_rva), Some(v_flex)) = (phoenix_page, node_v_flex) {
         let pp = solve_phoenix_page_components(&pe, pp_rva, v_flex);
-        if let Some(rva) = pp.row_build {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_ROW_BUILD.to_owned(), rva as u64);
-        }
         if let Some(rva) = pp.row_wrap {
             table
                 .rvas
                 .insert(RVA_SETTINGS_ROW_WRAP.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.page_title {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_PAGE_TITLE.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.page_desc {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_PAGE_DESC.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.page_section {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_PAGE_SECTION.to_owned(), rva as u64);
         }
         if let Some(rva) = pp.section_append {
             table
                 .rvas
                 .insert(RVA_SETTINGS_SECTION_APPEND.to_owned(), rva as u64);
         }
-        if let Some(rva) = pp.btn_a {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_BTN_A.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.btn_b {
-            table
-                .rvas
-                .insert(RVA_SETTINGS_BTN_B.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.badge_a {
-            table
-                .rvas
-                .insert(RVA_NATIVE_BADGE_A.to_owned(), rva as u64);
-        }
-        if let Some(rva) = pp.badge_b {
-            table
-                .rvas
-                .insert(RVA_NATIVE_BADGE_B.to_owned(), rva as u64);
-        }
-        smallvec_push = pp.smallvec_push;
     }
 
     if let (Some(content_rva), Some(rc_mut)) = (us_content, rc_make_mut) {
         if let Some(rva) = solve_node_set_id(&pe, content_rva, rc_mut) {
             table.rvas.insert(RVA_NODE_SET_ID.to_owned(), rva as u64);
-        }
-    }
-
-    if let (Some(click_rva), Some(pane_rva), Some(rc_mut), Some(sv_push)) =
-        (us_item_click, us_pane_dispatch, rc_make_mut, smallvec_push)
-    {
-        if let Some(rva) = solve_node_push_any(&pe, click_rva, pane_rva, rc_mut, sv_push) {
-            table.rvas.insert(RVA_NODE_PUSH_ANY.to_owned(), rva as u64);
         }
     }
 
@@ -1120,11 +1065,6 @@ pub fn resolve_binary_with_report(
         .next();
     if let Some(rva) = composer_apps {
         table.rvas.insert(RVA_COMPOSER_APPS.to_owned(), rva as u64);
-    }
-    if let Some(rva) = solve_composer_sticker(&pe, &xrefs_by_tag, composer_apps) {
-        table
-            .rvas
-            .insert(RVA_COMPOSER_STICKER.to_owned(), rva as u64);
     }
     if let Some(rva) = solve_composer_gift_mount_render(&pe, &xrefs_by_tag) {
         table
@@ -3973,19 +3913,19 @@ fn solve_node_v_flex(
     None
 }
 
-fn solve_us_render_nav_and_h_flex(
+fn solve_us_render_nav(
     pe: &PeImage,
     xrefs: &FxHashMap<u16, Vec<RdataXref>>,
     node_v_flex: Option<u32>,
-) -> (Option<u32>, Option<u32>, Option<u32>, Option<u32>) {
+) -> (Option<u32>, Option<u32>, Option<u32>) {
     let Some(v_flex) = node_v_flex else {
-        return (None, None, None, None);
+        return (None, None, None);
     };
     let Some(us_sections_rva) = funcs_for_tag(pe, xrefs, STR_US_SECTIONS).into_iter().next() else {
-        return (None, None, None, None);
+        return (None, None, None);
     };
     let Some(us_sections_fn) = pe.find_function(us_sections_rva) else {
-        return (None, None, None, None);
+        return (None, None, None);
     };
 
     let mut sidebar_nav = None;
@@ -4014,7 +3954,7 @@ fn solve_us_render_nav_and_h_flex(
     }
 
     let Some(nav_fn) = sidebar_nav else {
-        return (None, None, None, None);
+        return (None, None, None);
     };
 
     for wrap_rva in direct_callees(pe, nav_fn) {
@@ -4049,13 +3989,13 @@ fn solve_us_render_nav_and_h_flex(
                 let h_callees = direct_callees(pe, hf);
                 if h_callees.len() == 2 && h_callees.contains(&v_flex) {
                     let rc_mut = h_callees.into_iter().find(|&c| c != v_flex);
-                    return (Some(wrap_rva), Some(item_rva), Some(h_cand), rc_mut);
+                    return (Some(wrap_rva), Some(item_rva), rc_mut);
                 }
             }
         }
     }
 
-    (None, None, None, None)
+    (None, None, None)
 }
 
 fn solve_us_nav_item_on_click(
@@ -4108,17 +4048,8 @@ fn solve_us_nav_item_on_click(
 
 #[derive(Default)]
 struct PhoenixPageComponents {
-    row_build: Option<u32>,
     row_wrap: Option<u32>,
-    page_title: Option<u32>,
-    page_desc: Option<u32>,
-    page_section: Option<u32>,
     section_append: Option<u32>,
-    btn_a: Option<u32>,
-    btn_b: Option<u32>,
-    badge_a: Option<u32>,
-    badge_b: Option<u32>,
-    smallvec_push: Option<u32>,
 }
 
 fn solve_phoenix_page_components(
@@ -4130,10 +4061,10 @@ fn solve_phoenix_page_components(
     let Some(pp_fn) = pe.find_function(phoenix_page_rva) else {
         return out;
     };
-    let ordered = direct_callees_ordered(pe, pp_fn);
-    let mut unique: Vec<u32> = ordered.clone();
+    let mut unique = direct_callees_ordered(pe, pp_fn);
     unique.sort_unstable();
     unique.dedup();
+    let mut row_build = None;
 
     for &c in &unique {
         let Some(cf) = pe.find_function(c) else {
@@ -4142,16 +4073,14 @@ fn solve_phoenix_page_components(
         if !direct_callees(pe, cf).contains(&node_v_flex) {
             continue;
         }
-        if out.row_build.is_none() && fn_rdata_starts_with(pe, cf, b"button-row") {
-            out.row_build = Some(c);
+        if row_build.is_none() && fn_rdata_starts_with(pe, cf, b"button-row") {
+            row_build = Some(c);
         } else if out.row_wrap.is_none() && fn_rdata_starts_with(pe, cf, b"control") {
             out.row_wrap = Some(c);
-        } else if out.page_section.is_none() && fn_rdata_starts_with(pe, cf, b"settings") {
-            out.page_section = Some(c);
         }
     }
 
-    if let (Some(rb), Some(rw)) = (out.row_build, out.row_wrap) {
+    if let (Some(rb), Some(rw)) = (row_build, out.row_wrap) {
         if let (Some(rbf), Some(rwf)) = (pe.find_function(rb), pe.find_function(rw)) {
             let shared_rb_rw = intersect_funcs(&direct_callees(pe, rbf), &direct_callees(pe, rwf));
             let shared_all = intersect_funcs(&shared_rb_rw, &unique);
@@ -4165,100 +4094,6 @@ fn solve_phoenix_page_components(
                 }
             }
         }
-    }
-
-    let mut rc_wrap = None;
-    if let Some(sec_app) = out.section_append {
-        if let Some(sf) = pe.find_function(sec_app) {
-            let sc = direct_callees_ordered(pe, sf);
-            if sc.len() >= 2 {
-                rc_wrap = Some(sc[0]);
-                out.smallvec_push = Some(sc[1]);
-            }
-        }
-    }
-
-    if let (Some(rc_w), Some(sv_p)) = (rc_wrap, out.smallvec_push) {
-        for &c in &unique {
-            if Some(c) == out.section_append {
-                continue;
-            }
-            let Some(cf) = pe.find_function(c) else {
-                continue;
-            };
-            if !(110..=260).contains(&cf.len()) {
-                continue;
-            }
-            let cs = direct_callees(pe, cf);
-            if (3..=6).contains(&cs.len()) && cs.contains(&rc_w) && cs.contains(&sv_p) {
-                out.btn_b = Some(c);
-                break;
-            }
-        }
-    }
-
-    if let Some(btn_b) = out.btn_b {
-        for w in ordered.windows(2) {
-            if w[1] == btn_b {
-                if let Some(af) = pe.find_function(w[0]) {
-                    if (140..=400).contains(&af.len()) && (2..=6).contains(&direct_callees(pe, af).len()) {
-                        out.btn_a = Some(w[0]);
-                        break;
-                    }
-                }
-            }
-        }
-        for &c in &unique {
-            let Some(cf) = pe.find_function(c) else {
-                continue;
-            };
-            if (100..=320).contains(&cf.len()) {
-                let cs = direct_callees(pe, cf);
-                if cs.contains(&node_v_flex) && cs.contains(&btn_b) {
-                    out.badge_b = Some(c);
-                    break;
-                }
-            }
-        }
-    }
-
-    if let Some(badge_b) = out.badge_b {
-        for w in ordered.windows(2) {
-            if w[1] == badge_b {
-                if let Some(af) = pe.find_function(w[0]) {
-                    if (70..=240).contains(&af.len()) && (1..=4).contains(&direct_callees(pe, af).len()) {
-                        out.badge_a = Some(w[0]);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut text_builders: Vec<(u32, usize)> = Vec::new();
-    for &c in &unique {
-        if Some(c) == out.row_build
-            || Some(c) == out.row_wrap
-            || Some(c) == out.page_section
-            || Some(c) == out.badge_b
-        {
-            continue;
-        }
-        let Some(cf) = pe.find_function(c) else {
-            continue;
-        };
-        if !(60..=300).contains(&cf.len()) {
-            continue;
-        }
-        let cs = direct_callees(pe, cf);
-        if cs.contains(&node_v_flex) {
-            text_builders.push((c, cs.len()));
-        }
-    }
-    text_builders.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-    if text_builders.len() >= 2 {
-        out.page_title = Some(text_builders[0].0);
-        out.page_desc = Some(text_builders[1].0);
     }
 
     out
@@ -4279,31 +4114,6 @@ fn solve_node_set_id(pe: &PeImage, us_content_rva: u32, rc_make_mut: u32) -> Opt
             && ordered.first().copied() != Some(rc_make_mut)
             && unique.contains(&rc_make_mut)
         {
-            return Some(c);
-        }
-    }
-    None
-}
-
-fn solve_node_push_any(
-    pe: &PeImage,
-    us_item_click: u32,
-    us_pane_dispatch: u32,
-    rc_make_mut: u32,
-    smallvec_push: u32,
-) -> Option<u32> {
-    let f1 = pe.find_function(us_item_click)?;
-    let f2 = pe.find_function(us_pane_dispatch)?;
-    let shared = intersect_funcs(&direct_callees(pe, f1), &direct_callees(pe, f2));
-    for c in shared {
-        let Some(cf) = pe.find_function(c) else {
-            continue;
-        };
-        if !(70..=200).contains(&cf.len()) {
-            continue;
-        }
-        let cs = direct_callees(pe, cf);
-        if cs.len() == 2 && cs.contains(&rc_make_mut) && cs.contains(&smallvec_push) {
             return Some(c);
         }
     }
@@ -4667,39 +4477,6 @@ fn solve_mana_text_and_div_setters(
         }
     }
     (None, None, None)
-}
-
-fn solve_composer_sticker(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-    composer_apps: Option<u32>,
-) -> Option<u32> {
-    let cands = funcs_for_tag(pe, xrefs, STR_STICKER_BUTTON_LABEL);
-    if cands.len() == 1 {
-        return Some(cands[0]);
-    }
-    let apps_callees: FxHashSet<u32> = composer_apps
-        .and_then(|r| pe.find_function(r))
-        .map(|f| direct_callees(pe, f).into_iter().collect())
-        .unwrap_or_default();
-
-    cands
-        .into_iter()
-        .filter(|&rva| {
-            pe.find_function(rva)
-                .map(|f| !fn_rdata_starts_with(pe, f, b"expression-picker"))
-                .unwrap_or(true)
-        })
-        .max_by_key(|&rva| {
-            pe.find_function(rva)
-                .map(|f| {
-                    direct_callees(pe, f)
-                        .into_iter()
-                        .filter(|c| apps_callees.contains(c))
-                        .count()
-                })
-                .unwrap_or(0)
-        })
 }
 
 fn solve_composer_gift_mount_render(

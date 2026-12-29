@@ -81,20 +81,10 @@ pub const RVA_US_PANE_DISPATCH: &str = "us_pane_dispatch";
 pub const RVA_US_CONTENT: &str = "us_content";
 pub const RVA_US_CONTENT_HDR: &str = "us_content_hdr";
 pub const RVA_US_FRAME: &str = "us_frame";
-pub const RVA_SETTINGS_ROW_BUILD: &str = "settings_row_build";
 pub const RVA_SETTINGS_ROW_WRAP: &str = "settings_row_wrap";
-pub const RVA_SETTINGS_PAGE_TITLE: &str = "settings_page_title";
-pub const RVA_SETTINGS_PAGE_DESC: &str = "settings_page_desc";
-pub const RVA_SETTINGS_PAGE_SECTION: &str = "settings_page_section";
 pub const RVA_SETTINGS_SECTION_APPEND: &str = "settings_section_append";
-pub const RVA_SETTINGS_BTN_A: &str = "settings_btn_a";
-pub const RVA_SETTINGS_BTN_B: &str = "settings_btn_b";
-pub const RVA_NATIVE_BADGE_A: &str = "native_badge_a";
-pub const RVA_NATIVE_BADGE_B: &str = "native_badge_b";
 pub const RVA_NODE_V_FLEX: &str = "node_v_flex";
-pub const RVA_NODE_H_FLEX: &str = "node_h_flex";
 pub const RVA_NODE_SET_ID: &str = "node_set_id";
-pub const RVA_NODE_PUSH_ANY: &str = "node_push_any";
 pub const RVA_ANY_DIV_REQUEST_LAYOUT: &str = "any_div_request_layout";
 pub const RVA_ANY_DIV_PREPAINT: &str = "any_div_prepaint";
 pub const RVA_ANY_STATEFUL_DIV_PAINT: &str = "any_stateful_div_paint";
@@ -106,7 +96,6 @@ pub const RVA_MANA_SWITCH: &str = "mana_switch";
 pub const RVA_MANA_TEXT: &str = "mana_text";
 pub const RVA_MANA_ICON_INTO_ANY: &str = "mana_icon_into_any";
 pub const RVA_COMPOSER_APPS: &str = "composer_apps";
-pub const RVA_COMPOSER_STICKER: &str = "composer_sticker";
 pub const RVA_COMPOSER_GIFT_MOUNT_RENDER: &str = "composer_gift_mount_render";
 pub const RVA_HTTP_TYPING_POLL: &str = "http_typing_poll";
 pub const RVA_TEXT_STYLE_DEBUG_FMT: &str = "text_style_debug_fmt";
@@ -357,20 +346,10 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_US_CONTENT,
     RVA_US_CONTENT_HDR,
     RVA_US_FRAME,
-    RVA_SETTINGS_ROW_BUILD,
     RVA_SETTINGS_ROW_WRAP,
-    RVA_SETTINGS_PAGE_TITLE,
-    RVA_SETTINGS_PAGE_DESC,
-    RVA_SETTINGS_PAGE_SECTION,
     RVA_SETTINGS_SECTION_APPEND,
-    RVA_SETTINGS_BTN_A,
-    RVA_SETTINGS_BTN_B,
-    RVA_NATIVE_BADGE_A,
-    RVA_NATIVE_BADGE_B,
     RVA_NODE_V_FLEX,
-    RVA_NODE_H_FLEX,
     RVA_NODE_SET_ID,
-    RVA_NODE_PUSH_ANY,
     RVA_ANY_DIV_REQUEST_LAYOUT,
     RVA_ANY_DIV_PREPAINT,
     RVA_ANY_STATEFUL_DIV_PAINT,
@@ -382,7 +361,6 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_TEXT,
     RVA_MANA_ICON_INTO_ANY,
     RVA_COMPOSER_APPS,
-    RVA_COMPOSER_STICKER,
     RVA_COMPOSER_GIFT_MOUNT_RENDER,
     RVA_HTTP_TYPING_POLL,
     RVA_TEXT_STYLE_DEBUG_FMT,
