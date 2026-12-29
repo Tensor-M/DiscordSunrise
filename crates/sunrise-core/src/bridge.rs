@@ -159,7 +159,7 @@ impl RestTransport for OfflineRestTransport {
         request: &RestRequest,
         _host_headers: &BTreeMap<String, String>,
     ) -> Result<RestResponse, DataError> {
-        Err(DataError::Proxy(format!(
+        Err(DataError::Network(format!(
             "offline rest transport rejected {} {}",
             request.method.as_str(),
             request.path

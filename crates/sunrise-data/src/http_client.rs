@@ -221,10 +221,10 @@ fn clone_data_error(err: &DataError) -> DataError {
         DataError::QuotaExceeded(msg) => DataError::QuotaExceeded(msg.clone()),
         DataError::Codec(msg) => DataError::Codec(msg.clone()),
         DataError::Tls(msg) => DataError::Tls(msg.clone()),
-        DataError::Proxy(msg) => DataError::Proxy(msg.clone()),
+        DataError::Network(msg) => DataError::Network(msg.clone()),
         DataError::Storage(msg) => DataError::Storage(msg.clone()),
         DataError::Vault(msg) => DataError::Vault(msg.clone()),
-        DataError::Json(e) => DataError::Proxy(e.to_string()),
+        DataError::Json(e) => DataError::Network(e.to_string()),
         DataError::Io(e) => DataError::Io(io::Error::new(e.kind(), e.to_string())),
     }
 }
@@ -254,7 +254,7 @@ impl Service<Uri> for TlsConnectorService {
         Box::pin(async move {
             let host = uri
                 .host()
-                .ok_or_else(|| DataError::Proxy("missing host in request uri".to_string()))?
+                .ok_or_else(|| DataError::Network("missing host in request uri".to_string()))?
                 .trim_matches(['[', ']'])
                 .to_string();
             let port = uri.port_u16().unwrap_or(443);

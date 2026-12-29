@@ -162,7 +162,7 @@ fn plain(err: DataError) -> String {
     match err {
         DataError::InvalidArgument(message)
         | DataError::DisallowedHost(message)
-        | DataError::Proxy(message)
+        | DataError::Network(message)
         | DataError::Tls(message) => message,
         other => other.to_string(),
     }

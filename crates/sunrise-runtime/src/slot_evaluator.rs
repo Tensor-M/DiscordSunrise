@@ -536,20 +536,12 @@ impl SlotEvaluator {
             .unwrap_or(1)
     }
 
-    pub fn set_slot_status(&self, slot_id: &str, status: SlotStatus) {
-        self.slot_statuses.write().insert(slot_id.to_owned(), status);
-    }
-
     pub fn slot_status(&self, slot_id: &str) -> SlotStatus {
         self.slot_statuses
             .read()
             .get(slot_id)
             .copied()
             .unwrap_or(SlotStatus::ActiveNative)
-    }
-
-    pub fn precommit_batch(&self, batch: SlotCommitBatch) -> Result<Vec<ArenaKey>, RuntimeError> {
-        self.commit_ops(batch)
     }
 
     pub fn commit_ops(&self, batch: SlotCommitBatch) -> Result<Vec<ArenaKey>, RuntimeError> {

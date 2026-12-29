@@ -444,7 +444,7 @@ impl PooledDownloader {
                 return Ok(bytes);
             }
         }
-        Err(busy.unwrap_or_else(|| DataError::Proxy(format!("too many redirects from {url}"))))
+        Err(busy.unwrap_or_else(|| DataError::Network(format!("too many redirects from {url}"))))
     }
 
     async fn get_moved(
@@ -483,11 +483,11 @@ impl PooledDownloader {
             .header(http::header::HOST, &authority)
             .header(http::header::ACCEPT, accept)
             .body(Full::new(Bytes::new()))
-            .map_err(|err| DataError::Proxy(err.to_string()))?;
+            .map_err(|err| DataError::Network(err.to_string()))?;
 
         let fetch_fut = async {
             let resp: hyper::Response<Incoming> =
-                send_request(&self.client, req, |err| DataError::Proxy(err.to_string())).await?;
+                send_request(&self.client, req, |err| DataError::Network(err.to_string())).await?;
 
             let status = resp.status();
             let moved_to = resp
@@ -502,7 +502,7 @@ impl PooledDownloader {
                 return Ok(Reply::Moved(next));
             }
             if !status.is_success() {
-                let err = DataError::Proxy(format!(
+                let err = DataError::Network(format!(
                     "marketplace fetch failed: HTTP {} for {}://{}",
                     status.as_u16(),
                     parsed.scheme,
@@ -529,7 +529,7 @@ impl PooledDownloader {
             let mut body = resp.into_body();
             let mut out = Vec::new();
             while let Some(frame_res) = body.frame().await {
-                let frame = frame_res.map_err(|err| DataError::Proxy(err.to_string()))?;
+                let frame = frame_res.map_err(|err| DataError::Network(err.to_string()))?;
                 if let Ok(chunk) = frame.into_data() {
                     if out.len().saturating_add(chunk.len()) > max_bytes {
                         return Err(DataError::QuotaExceeded(format!(
@@ -546,7 +546,7 @@ impl PooledDownloader {
 
         tokio::time::timeout(timeout_dur, fetch_fut)
             .await
-            .map_err(|_| DataError::Proxy(format!("marketplace request timed out for {url}")))?
+            .map_err(|_| DataError::Network(format!("marketplace request timed out for {url}")))?
     }
 }
 
@@ -977,7 +977,7 @@ impl MarketplaceClient {
             if tokio::runtime::Handle::try_current().is_ok() {
                 std::thread::spawn(move || handle.block_on(fut))
                     .join()
-                    .map_err(|_| DataError::Proxy("marketplace fetch worker panicked".to_owned()))?
+                    .map_err(|_| DataError::Network("marketplace fetch worker panicked".to_owned()))?
             } else {
                 handle.block_on(fut)
             }
@@ -990,7 +990,7 @@ impl MarketplaceClient {
                 rt.block_on(fut)
             })
             .join()
-            .map_err(|_| DataError::Proxy("marketplace fetch worker panicked".to_owned()))?
+            .map_err(|_| DataError::Network("marketplace fetch worker panicked".to_owned()))?
         } else {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1026,7 +1026,7 @@ impl MarketplaceClient {
                 return Ok(bytes);
             }
         }
-        Err(busy.unwrap_or_else(|| DataError::Proxy(format!("too many redirects from {url}"))))
+        Err(busy.unwrap_or_else(|| DataError::Network(format!("too many redirects from {url}"))))
     }
 
     async fn http_get_moved(
@@ -1067,7 +1067,7 @@ impl MarketplaceClient {
                 let io = TokioIo::new(tls);
                 let (sender, conn) = hyper::client::conn::http1::handshake(io)
                     .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
+                    .map_err(|err| DataError::Network(err.to_string()))?;
                 let handle = tokio::spawn(async move {
                     let _ = conn.await;
                 });
@@ -1076,7 +1076,7 @@ impl MarketplaceClient {
                 let io = TokioIo::new(tcp);
                 let (sender, conn) = hyper::client::conn::http1::handshake(io)
                     .await
-                    .map_err(|err| DataError::Proxy(err.to_string()))?;
+                    .map_err(|err| DataError::Network(err.to_string()))?;
                 let handle = tokio::spawn(async move {
                     let _ = conn.await;
                 });
@@ -1103,12 +1103,12 @@ impl MarketplaceClient {
                 .header(http::header::HOST, host_header)
                 .header(http::header::ACCEPT, accept)
                 .body(Empty::<Bytes>::new())
-                .map_err(|err| DataError::Proxy(err.to_string()))?;
+                .map_err(|err| DataError::Network(err.to_string()))?;
 
             let resp: hyper::Response<Incoming> = sender
                 .send_request(req)
                 .await
-                .map_err(|err| DataError::Proxy(err.to_string()))?;
+                .map_err(|err| DataError::Network(err.to_string()))?;
 
             let status = resp.status();
             let moved_to = resp
@@ -1128,7 +1128,7 @@ impl MarketplaceClient {
             }
             if !status.is_success() {
                 conn_handle.abort();
-                let err = DataError::Proxy(format!(
+                let err = DataError::Network(format!(
                     "marketplace fetch failed: HTTP {} for {}://{}",
                     status.as_u16(),
                     parsed.scheme,
@@ -1156,7 +1156,7 @@ impl MarketplaceClient {
             let mut body = resp.into_body();
             let mut out = Vec::new();
             while let Some(frame_res) = body.frame().await {
-                let frame = frame_res.map_err(|err| DataError::Proxy(err.to_string()))?;
+                let frame = frame_res.map_err(|err| DataError::Network(err.to_string()))?;
                 if let Ok(chunk) = frame.into_data() {
                     if out.len().saturating_add(chunk.len()) > max_bytes {
                         conn_handle.abort();
@@ -1173,7 +1173,7 @@ impl MarketplaceClient {
 
         tokio::time::timeout(timeout_dur, fetch_fut)
             .await
-            .map_err(|_| DataError::Proxy(format!("marketplace request timed out for {url}")))?
+            .map_err(|_| DataError::Network(format!("marketplace request timed out for {url}")))?
     }
 
     /// Leaves out the entries this version of Sunrise cannot use, so that one of them does not

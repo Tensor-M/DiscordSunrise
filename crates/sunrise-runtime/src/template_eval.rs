@@ -744,16 +744,6 @@ impl FastMetaStore {
         list.push((k_id, value));
     }
 
-    pub fn set_setting_json(&self, plugin_id: &str, key: &str, value_json: &str) {
-        self.set_setting_value(plugin_id, key, parse_expr_value_json(value_json));
-    }
-
-    pub fn clear_settings(&self, plugin_id: &str) {
-        if let Some(p_id) = self.plugin_ids.read().lookup(plugin_id) {
-            self.settings.write().remove(&p_id);
-        }
-    }
-
     /// Provides a read-only, plugin-scoped lookup view for `(plugin_id, target_id)`.
     ///
     /// Acquires only read locks for the duration of `f` (never write locks), matching the

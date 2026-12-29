@@ -16,7 +16,7 @@ pub use commands::{CommandHandler, CommandRegistry, tokenize_slash_command};
 pub use error::RuntimeError;
 pub use ipc_rpc::{
     ActivityAssets, ActivityButton, ActivityPayload, ActivityTimestamps, IPC_OP_CLOSE,
-    IPC_OP_FRAME, IPC_OP_HANDSHAKE, IPC_OP_PING, IPC_OP_PONG, IpcFrame, IpcRpcClient,
+    IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcFrame, IpcRpcClient,
     MAX_IPC_FRAME_LEN, RpcTransport, decode_ipc_frame, encode_ipc_frame,
 };
 pub use js_host::{

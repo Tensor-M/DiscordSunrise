@@ -176,7 +176,7 @@ async fn resolve_addresses(
     }
     let found = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| DataError::Proxy(format!("{host} was not found")))?;
+        .map_err(|_| DataError::Network(format!("{host} was not found")))?;
     let addresses: Vec<SocketAddr> = found
         .filter(|address| {
             if allow_private_ips {
@@ -296,7 +296,7 @@ impl Service<Uri> for PluginConnector {
             });
             let (tcp, _) = select_ok(attempts)
                 .await
-                .map_err(|_| DataError::Proxy(format!("{host} cannot be reached")))?;
+                .map_err(|_| DataError::Network(format!("{host} cannot be reached")))?;
             if is_https {
                 let name = ServerName::try_from(host)
                     .map_err(|err| DataError::Tls(err.to_string()))?;
@@ -367,13 +367,13 @@ impl PluginHttp {
                     None => return Ok(reply),
                 }
             }
-            Err(DataError::Proxy(format!("{host} redirects in circles")))
+            Err(DataError::Network(format!("{host} redirects in circles")))
         };
         tokio::time::timeout(self.timeout, exchange)
             .await
             .unwrap_or_else(|_| {
                 let seconds = self.timeout.as_secs();
-                Err(DataError::Proxy(format!("{host} did not answer within {seconds} seconds")))
+                Err(DataError::Network(format!("{host} did not answer within {seconds} seconds")))
             })
     }
 
@@ -409,7 +409,7 @@ impl PluginHttp {
             .body(Full::new(body))
             .map_err(|err| DataError::InvalidArgument(err.to_string()))?;
         let response = send_request(client, request, |_| {
-            DataError::Proxy(format!("the connection to {} broke", target.host))
+            DataError::Network(format!("the connection to {} broke", target.host))
         })
         .await?;
         read_reply(&target.host, response).await
@@ -429,7 +429,7 @@ async fn read_reply(
     let body = Limited::new(response.into_body(), MAX_BODY_BYTES)
         .collect()
         .await
-        .map_err(|_| DataError::Proxy(format!("the answer of {host} is broken or too long")))?;
+        .map_err(|_| DataError::Network(format!("the answer of {host} is broken or too long")))?;
     Ok(FetchReply {
         status,
         headers,

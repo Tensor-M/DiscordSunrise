@@ -503,8 +503,8 @@ impl SunriseCoreSession {
                     self.catalog_refresh_done.wait(&mut state);
                 }
                 if let Some(err) = state.last_error.clone() {
-                    return Err(CoreError::Data(DataError::Proxy(
-                        err.trim_start_matches("proxy error: ").to_owned(),
+                    return Err(CoreError::Data(DataError::Network(
+                        err.trim_start_matches("network error: ").to_owned(),
                     )));
                 }
                 drop(state);
@@ -1686,17 +1686,6 @@ impl SunriseCoreSession {
         self.bridge
             .rest_pipeline()
             .run_request_hooks_for_host(caller, host, request)
-    }
-
-    pub fn process_rest_response(
-        &self,
-        caller: &str,
-        request: &RestRequest,
-        response: &RestResponse,
-    ) -> RestResponse {
-        self.bridge
-            .rest_pipeline()
-            .run_response_hooks(caller, request, response)
     }
 
     pub fn execute_command(
