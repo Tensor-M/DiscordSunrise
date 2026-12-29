@@ -149,6 +149,11 @@ fn real_phoenix_binary_solver_full_verification() {
         (RVA_MANA_PALETTE_POOL_80, 0x0b572bf0),
         (RVA_MANA_PALETTE_POOL_64, 0x0b5731e0),
         (RVA_MANA_THEME_UPDATE, 0x0b5688d0),
+        (sunrise_abi::RVA_MANA_PALETTE_BUILD, 0x0b6d8410),
+        (sunrise_abi::RVA_SET_THEME_SATURATION, 0x0b569650),
+        (sunrise_abi::RVA_BUILT_IN_THEMES, 0x0d3b1002),
+        (sunrise_abi::RVA_RESOLVE_FONT, 0x0cf774a0),
+        (sunrise_abi::RVA_ADD_FONTS, 0x0ee86760),
         (RVA_DISCORD_CACHED_VIEWS_A, 0x0b80d400),
         (RVA_DISCORD_CACHED_VIEWS_B, 0x0b883000),
         (RVA_DISCORD_DAMAGE_DIFF, 0x0b99a0d0),
@@ -345,6 +350,7 @@ fn real_phoenix_binary_solver_full_verification() {
         (GLOBAL_NAME_LINE, 0x148fd9f8),
         (GLOBAL_NAME_LINE_OTHER, 0x148fda28),
         (GLOBAL_PERSON_PICTURE, 0x0da98870),
+        (sunrise_abi::GLOBAL_TEXT_SYSTEM_METHODS, 0x18a4b0b8),
     ];
     assert_eq!(expected_globals.len(), CANONICAL_GLOBAL_KEYS.len());
     for &(key, want) in expected_globals {
@@ -429,6 +435,11 @@ fn real_phoenix_binary_solver_full_verification() {
         (OFF_CLICKABLE_NO_DRAG, 0x2d4),
         (OFF_TITLE_BAR_UPDATE_ICON, 166),
         (OFF_MANA_PALETTE_SIZE, 3012),
+        (sunrise_abi::OFF_THEME_SATURATION, 0xa8),
+        (sunrise_abi::OFF_FONTS_VERSION, 0x10),
+        (sunrise_abi::OFF_BUILT_IN_THEME_SIZE, 0xc28),
+        (sunrise_abi::OFF_BUILT_IN_THEME_COUNT, 4),
+        (sunrise_abi::OFF_BUILT_IN_THEME_PALETTE, 0x60),
         (OFF_MANA_SWITCH_DESC_SIZE, 48),
         (OFF_MANA_CHECKBOX_DESC_SIZE, 48),
         (OFF_MANA_RADIO_DESC_SIZE, 88),

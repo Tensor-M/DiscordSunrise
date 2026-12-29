@@ -47,7 +47,7 @@ use sunrise_abi::{
     RVA_GPUI_STYLE_DEFAULT, RVA_GPUI_SVG_INTO_ANY, RVA_GPUI_SVG_NEW, RVA_HTTP_CLIENT_POLL,
     RVA_HTTP_RESPONSE_POLL, RVA_HTTP_TYPING_POLL, RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY, RVA_LEY_PROGRESS_BAR, RVA_LEY_SPINNER, RVA_LEY_TOOLTIP,
-    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY,
+    RVA_MANA_CHECKBOX, RVA_MANA_CX_THEME, RVA_MANA_ICON, RVA_MANA_ICON_INTO_ANY, RVA_MANA_PALETTE_BUILD,
     RVA_MANA_PALETTE_GET_TOKEN, RVA_MANA_PALETTE_POOL_64, RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_RADIO, RVA_MANA_SWITCH, RVA_MANA_TEXT, RVA_MANA_THEME_UPDATE, RVA_NATIVE_BADGE_A,
     RVA_NATIVE_BADGE_B, RVA_NODE_H_FLEX, RVA_NODE_PUSH_ANY, RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
@@ -1094,6 +1094,8 @@ pub fn resolve_binary_with_report(
     voice_volume::add_volume_locators(&pe, &section_index, &mut table);
     crate::zoom::add_locators(&pe, &section_index, &mut table);
     crate::sidebar::add_locators(&pe, &section_index, &mut table);
+    crate::palettes::add_locators(&pe, &section_index, &mut table);
+    crate::fonts::add_locators(&pe, &section_index, &mut table);
 
     insert_node_render(&pe, &section_index, &mut table);
     solve_view_element_components(&pe, &xrefs_by_tag, &mut table);
@@ -1344,8 +1346,8 @@ fn compute_resolved_caps(table: &LocatorTable) -> SunriseCaps {
         caps |= SunriseCaps::HTTP_TRANSPORT;
     }
     if table.rva(RVA_MANA_CX_THEME).is_some()
-        && table.rva(RVA_MANA_PALETTE_POOL_80).is_some()
-        && table.rva(RVA_MANA_PALETTE_POOL_64).is_some()
+        && table.rva(RVA_MANA_PALETTE_GET_TOKEN).is_some()
+        && table.rva(RVA_MANA_PALETTE_BUILD).is_some()
     {
         caps |= SunriseCaps::THEME_TOKENS;
     }
@@ -1659,6 +1661,9 @@ fn all_static_rdata_anchors() -> Vec<&'static [u8]> {
         push(s);
     }
     for &s in crate::expressions::RDATA_ANCHORS {
+        push(s);
+    }
+    for &s in crate::fonts::RDATA_ANCHORS {
         push(s);
     }
     for &s in crate::gateway_login::RDATA_ANCHORS {

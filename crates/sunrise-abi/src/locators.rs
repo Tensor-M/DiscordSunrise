@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::caps::SunriseCaps;
 
-pub const LOCATOR_SCHEMA_VERSION: u32 = 36;
+pub const LOCATOR_SCHEMA_VERSION: u32 = 37;
 
 pub const RVA_TRACKING_ALLOC: &str = "tracking_alloc";
 pub const RVA_TRACKING_DEALLOC: &str = "tracking_dealloc";
@@ -50,6 +50,12 @@ pub const RVA_MANA_CX_THEME: &str = "mana_cx_theme";
 pub const RVA_MANA_PALETTE_POOL_80: &str = "mana_palette_pool_80";
 pub const RVA_MANA_PALETTE_POOL_64: &str = "mana_palette_pool_64";
 pub const RVA_MANA_THEME_UPDATE: &str = "mana_theme_update";
+pub const RVA_MANA_PALETTE_BUILD: &str = "mana_palette_build";
+pub const RVA_SET_THEME_SATURATION: &str = "set_theme_saturation";
+pub const RVA_BUILT_IN_THEMES: &str = "built_in_themes";
+pub const RVA_RESOLVE_FONT: &str = "resolve_font";
+pub const RVA_ADD_FONTS: &str = "add_fonts";
+pub const GLOBAL_TEXT_SYSTEM_METHODS: &str = "text_system_methods";
 
 pub const RVA_DISCORD_CACHED_VIEWS_A: &str = "discord_cached_views_a";
 pub const RVA_DISCORD_CACHED_VIEWS_B: &str = "discord_cached_views_b";
@@ -297,6 +303,11 @@ pub const OFF_CLICKABLE_ON_CLICK: &str = "clickable_on_click";
 pub const OFF_CLICKABLE_NO_DRAG: &str = "clickable_no_drag";
 pub const OFF_TITLE_BAR_UPDATE_ICON: &str = "title_bar_update_icon";
 pub const OFF_MANA_PALETTE_SIZE: &str = "mana_palette_size";
+pub const OFF_THEME_SATURATION: &str = "theme_saturation";
+pub const OFF_FONTS_VERSION: &str = "fonts_version";
+pub const OFF_BUILT_IN_THEME_SIZE: &str = "built_in_theme_size";
+pub const OFF_BUILT_IN_THEME_COUNT: &str = "built_in_theme_count";
+pub const OFF_BUILT_IN_THEME_PALETTE: &str = "built_in_theme_palette";
 pub const OFF_MANA_SWITCH_DESC_SIZE: &str = "mana_switch_desc_size";
 pub const OFF_MANA_CHECKBOX_DESC_SIZE: &str = "mana_checkbox_desc_size";
 pub const OFF_MANA_RADIO_DESC_SIZE: &str = "mana_radio_desc_size";
@@ -335,6 +346,11 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_PALETTE_POOL_64,
     RVA_MANA_THEME_UPDATE,
+    RVA_MANA_PALETTE_BUILD,
+    RVA_SET_THEME_SATURATION,
+    RVA_BUILT_IN_THEMES,
+    RVA_RESOLVE_FONT,
+    RVA_ADD_FONTS,
     RVA_DISCORD_CACHED_VIEWS_A,
     RVA_DISCORD_CACHED_VIEWS_B,
     RVA_DISCORD_DAMAGE_DIFF,
@@ -518,6 +534,7 @@ pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
     GLOBAL_NAME_LINE,
     GLOBAL_NAME_LINE_OTHER,
     GLOBAL_PERSON_PICTURE,
+    GLOBAL_TEXT_SYSTEM_METHODS,
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
@@ -591,6 +608,11 @@ pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
     OFF_CLICKABLE_NO_DRAG,
     OFF_TITLE_BAR_UPDATE_ICON,
     OFF_MANA_PALETTE_SIZE,
+    OFF_THEME_SATURATION,
+    OFF_FONTS_VERSION,
+    OFF_BUILT_IN_THEME_SIZE,
+    OFF_BUILT_IN_THEME_COUNT,
+    OFF_BUILT_IN_THEME_PALETTE,
     OFF_MANA_SWITCH_DESC_SIZE,
     OFF_MANA_CHECKBOX_DESC_SIZE,
     OFF_MANA_RADIO_DESC_SIZE,
