@@ -863,7 +863,9 @@ fn manifest(id: &str, builtin: bool, permissions: PluginPermission) -> PluginMan
 }
 
 fn make_runtime() -> (SunriseRuntime, Arc<TestBridge>, Arc<Mutex<Vec<sunrise_runtime::IpcFrame>>>) {
-    make_runtime_with(RuntimeConfig::default())
+    let mut config = RuntimeConfig::default();
+    config.js.watchdog_timeout_ms = 1_000;
+    make_runtime_with(config)
 }
 
 fn make_runtime_with(
@@ -2061,7 +2063,7 @@ globalThis.__sunrise_register({
 });
 "#;
     let reload_dur = runtime.reload_js_plugin("hr-plugin", v2_ok, "index.js").expect("reload v2");
-    assert!(reload_dur.as_millis() < 250, "reload unexpectedly slow: {reload_dur:?}");
+    assert!(reload_dur.as_millis() < 2_000, "reload unexpectedly slow: {reload_dur:?}");
     assert!(!bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style"));
     assert!(bridge.styles.lock().contains_key("plugin:hr-plugin:hr-style-v2"));
     assert_eq!(

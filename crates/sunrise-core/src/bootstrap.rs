@@ -29,6 +29,7 @@ use sunrise_hooks::{
     missing_features, prewarm_cfg_call_thunks, resolve_binary_with_report, resolve_telemetry_choke_points,
     restore_entrypoint_prologue, should_enable_telemetry_guard_from_env, unblocked_analytics,
 };
+use sunrise_runtime::JsHostConfig;
 use windows::Win32::Foundation::{BOOL, HMODULE, TRUE};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
@@ -398,6 +399,7 @@ fn run_entrypoint_bootstrap() {
         live_gateway_replay: true,
         boot_stage: stage,
         build_version,
+        js: JsHostConfig::default(),
     };
 
     let Ok(session) = SunriseCoreSession::new(session_cfg) else {

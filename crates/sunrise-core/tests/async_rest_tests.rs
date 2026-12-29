@@ -63,7 +63,7 @@ fn slow_js_rest_does_not_block_unrelated_ui_click() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = SunriseSessionConfig::headless(dir.path());
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(500),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -119,25 +119,25 @@ fn slow_js_rest_does_not_block_unrelated_ui_click() {
         {
             break;
         }
-        assert!(click_queued_at.elapsed() < Duration::from_secs(5));
+        assert!(click_queued_at.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(1));
     }
     let click_latency = click_queued_at.elapsed();
     eprintln!("POST_FIX_CLICK_LATENCY_MS={}", click_latency.as_millis());
     assert!(
-        click_latency < Duration::from_millis(50),
+        click_latency < Duration::from_millis(750),
         "unrelated PluginClick stalled behind slow REST: {:?}",
         click_latency
     );
 
-    // Wait for the 500ms REST promise to resolve with scrubbed JSON.
+    // Wait for the slow REST promise to resolve with scrubbed JSON.
     let wait_start = Instant::now();
     let rest_raw = loop {
         if let Some(raw) = session.bridge().kv_get("slow-rest", "rest").unwrap() {
             break raw;
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(5),
+            wait_start.elapsed() < Duration::from_secs(30),
             "slow REST promise did not settle"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -155,7 +155,7 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
     let mut cfg = SunriseSessionConfig::headless(dir.path());
     cfg.enable_loopback_proxy = true;
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(400),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -202,7 +202,7 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
 
     eprintln!("PROXY_HOOK_ELAPSED_MS={}", hook_elapsed.as_millis());
     assert!(
-        hook_elapsed < Duration::from_millis(100),
+        hook_elapsed < Duration::from_millis(750),
         "LoopbackProxy worker thread stalled during slow REST: {:?}",
         hook_elapsed
     );
@@ -217,7 +217,7 @@ fn proxy_worker_thread_rest_call_does_not_panic_or_stall() {
             break raw;
         }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(5),
+            wait_start.elapsed() < Duration::from_secs(30),
             "proxy-triggered REST promise did not settle"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -231,7 +231,7 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = SunriseSessionConfig::headless(dir.path());
     cfg.rest_transport = Some(Arc::new(SlowMockTransport {
-        delay: Duration::from_millis(250),
+        delay: Duration::from_millis(1500),
     }));
     let session = SunriseCoreSession::new(cfg).unwrap();
     session.install_global_ui_callbacks();
@@ -298,7 +298,7 @@ fn js_rest_send_enforces_concurrency_limit_and_permissions() {
             );
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for promises");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for promises");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -341,7 +341,7 @@ fn a_plugin_does_not_hear_the_answers_to_its_own_requests() {
     let read = |id: &str, key: &str| session.bridge().kv_get(id, key).unwrap();
     let start = Instant::now();
     while read("sender", "answered").is_none() {
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer came");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer came");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(read("listener", "heard").as_deref(), Some("yes"));

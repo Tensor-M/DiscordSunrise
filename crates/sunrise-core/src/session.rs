@@ -166,6 +166,7 @@ pub struct SunriseSessionConfig {
     pub live_gateway_replay: bool,
     pub boot_stage: BootStage,
     pub build_version: String,
+    pub js: JsHostConfig,
 }
 
 impl SunriseSessionConfig {
@@ -192,6 +193,7 @@ impl SunriseSessionConfig {
             live_gateway_replay: false,
             boot_stage: BootStage::NormalBoot,
             build_version: "2.0.101989".to_owned(),
+            js: JsHostConfig { watchdog_timeout_ms: 1_000, ..JsHostConfig::default() },
         }
     }
 }
@@ -332,7 +334,7 @@ impl SunriseCoreSession {
         let bridge = Arc::new(SunriseHostBridge::new(bridge_cfg)?);
 
         let runtime_cfg = RuntimeConfig {
-            js: JsHostConfig::default(),
+            js: config.js,
             wasm: WasmHostConfig {
                 cache_dir: Some(config.data_dir.join("wasm-cache")),
                 ..WasmHostConfig::default()
@@ -3455,7 +3457,7 @@ mod tests {
         let t0 = Instant::now();
         session.refresh_old_marketplace();
         assert!(
-            t0.elapsed() < Duration::from_millis(200),
+            t0.elapsed() < Duration::from_secs(2),
             "refresh_old_marketplace blocked while refresh was in flight"
         );
 

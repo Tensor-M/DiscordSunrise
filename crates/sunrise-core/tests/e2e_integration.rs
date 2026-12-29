@@ -1038,6 +1038,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             let _ = conn.await;
         });
 
+        sender.ready().await.unwrap();
         let sci_resp = sender
             .send_request(
                 Request::builder()
@@ -1051,6 +1052,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             .unwrap();
         assert_eq!(sci_resp.status(), StatusCode::NO_CONTENT);
 
+        sender.ready().await.unwrap();
         let typing_resp = sender
             .send_request(
                 Request::builder()
@@ -1064,6 +1066,7 @@ fn e2e_loopback_proxy_tls_cert_pin_telemetry_block_and_zlib_zstd_ws_relay() {
             .unwrap();
         assert_eq!(typing_resp.status(), StatusCode::NO_CONTENT);
 
+        sender.ready().await.unwrap();
         let allowed_resp = sender
             .send_request(
                 Request::builder()
