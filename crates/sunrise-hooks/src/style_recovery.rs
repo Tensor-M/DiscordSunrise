@@ -71,7 +71,6 @@ pub struct DivLayoutInfo {
     pub div_children_offset: usize,
     pub div_children_tag_offset: usize,
     pub interactivity_style_ptr_offset: usize,
-    pub drawable_div_inner_offset: usize,
     pub any_element_drop_rva: Option<u32>,
 }
 
@@ -436,27 +435,15 @@ pub fn recover_div_layout(
     let mut div_children_offset = None;
     let mut div_children_tag_offset = None;
     let mut any_element_drop_rva = None;
-    let mut drawable_div_size = None;
 
     if let Some(into_any_fn) = pe.find_function(div_into_any_rva) {
         if let Some(into_bytes) = pe.function_bytes(into_any_fn) {
             let mut dec = Decoder::with_ip(64, into_bytes, into_any_fn.begin_rva as u64, DecoderOptions::NONE);
             let mut callees = Vec::new();
-            let rdata_start = pe.rdata.virtual_address;
-            let rdata_end = rdata_start.saturating_add(pe.rdata.virtual_size);
             while dec.can_decode() {
                 let instr = dec.decode();
                 if instr.mnemonic() == Mnemonic::Call && instr.op0_kind() == OpKind::NearBranch64 {
                     callees.push(instr.near_branch64() as u32);
-                } else if instr.mnemonic() == Mnemonic::Lea && instr.is_ip_rel_memory_operand() {
-                    let vt = instr.ip_rel_memory_address() as u32;
-                    if vt >= rdata_start && vt < rdata_end {
-                        let sz = pe.read_u64_rva(vt + 0x08).unwrap_or(0);
-                        let align = pe.read_u64_rva(vt + 0x10).unwrap_or(0);
-                        if (192..=512).contains(&sz) && align == 8 {
-                            drawable_div_size = Some(sz as usize);
-                        }
-                    }
                 }
             }
             for callee in callees {
@@ -491,18 +478,12 @@ pub fn recover_div_layout(
         ));
     }
 
-    let drawable_div_inner_offset = drawable_div_size
-        .and_then(|total| total.checked_sub(div_size))
-        .filter(|&off| (64..=256).contains(&off))
-        .unwrap_or(div_size);
-
     Ok(DivLayoutInfo {
         div_size,
         interactivity_size,
         div_children_offset,
         div_children_tag_offset,
         interactivity_style_ptr_offset,
-        drawable_div_inner_offset,
         any_element_drop_rva,
     })
 }

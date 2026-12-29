@@ -23,15 +23,9 @@ pub const RVA_HTTP_RESPONSE_POLL: &str = "http_response_poll";
 
 pub const RVA_TAFFY_NODE_STYLE: &str = "taffy_node_style";
 pub const RVA_TAFFY_COMPUTE_CHILD_LAYOUT: &str = "taffy_compute_child_layout";
-pub const RVA_TAFFY_MARK_DIRTY: &str = "taffy_mark_dirty";
-pub const RVA_TAFFY_CACHE_STORE: &str = "taffy_cache_store";
 
 pub const RVA_ELEM_ID_PUSH: &str = "elem_id_push";
-pub const RVA_ELEM_ID_AS_SLICE: &str = "elem_id_as_slice";
 pub const RVA_ELEM_ID_GUARD_DROP: &str = "elem_id_guard_drop";
-pub const OFF_WINDOW_ELEM_ID_STACK: &str = "window_elem_id_stack";
-pub const OFF_WINDOW_ELEM_HASH_STACK: &str = "window_elem_hash_stack";
-pub const OFF_WINDOW_LAYOUT_FRAME_STACK: &str = "window_layout_frame_stack";
 
 pub const RVA_GPUI_DIV_NEW: &str = "gpui_div_new";
 pub const RVA_GPUI_DIV_INTO_ANY: &str = "gpui_div_into_any";
@@ -49,11 +43,6 @@ pub const RVA_MANA_PALETTE_POOL_80: &str = "mana_palette_pool_80";
 pub const RVA_MANA_PALETTE_POOL_64: &str = "mana_palette_pool_64";
 pub const RVA_MANA_THEME_UPDATE: &str = "mana_theme_update";
 
-pub const RVA_DISCORD_CACHED_VIEWS_A: &str = "discord_cached_views_a";
-pub const RVA_DISCORD_CACHED_VIEWS_B: &str = "discord_cached_views_b";
-pub const RVA_DISCORD_DAMAGE_DIFF: &str = "discord_damage_diff";
-pub const RVA_DISCORD_BOUNDS_TREE: &str = "discord_bounds_tree";
-pub const RVA_A11Y_TREE_SNAPSHOT: &str = "a11y_tree_snapshot";
 
 pub const RVA_LEYLINE_MENU_COPY: &str = "leyline_menu_copy";
 pub const RVA_LEYLINE_TEXT_INPUT_COPY: &str = "leyline_text_input_copy";
@@ -65,9 +54,6 @@ pub const GLOBAL_NAME_LINE: &str = "name_line";
 pub const GLOBAL_NAME_LINE_OTHER: &str = "name_line_other";
 pub const GLOBAL_PERSON_PICTURE: &str = "person_picture";
 
-pub const RVA_DCOMP_SDR_SWAPCHAIN: &str = "dcomp_sdr_swapchain";
-pub const RVA_DCOMP_HDR_SWAPCHAIN: &str = "dcomp_hdr_swapchain";
-pub const RVA_DWRITE_INIT: &str = "dwrite_init";
 
 pub const RVA_ASSET_SOURCE_LOAD: &str = "asset_source_load";
 pub const RVA_US_RENDER_NAV_ITEM: &str = "us_render_nav_item";
@@ -216,13 +202,9 @@ pub const RVA_VOLUME_MAX_FILL: &str = "volume_max_fill";
 pub const RVA_ZOOMED_SIZE: &str = "zoomed_size";
 
 pub const OFF_STYLE_SIZE: &str = "style_size";
-pub const OFF_INTERACTIVITY_STYLE_PTR: &str = "interactivity_style_ptr";
-pub const OFF_INTERACTIVITY_ELEMENT_ID: &str = "interactivity_element_id";
 pub const OFF_INTERACTIVITY_HITBOX: &str = "interactivity_hitbox";
 pub const OFF_INTERACTIVITY_SCROLL_OFFSET: &str = "interactivity_scroll_offset";
 pub const OFF_INTERACTIVITY_CONTENT_SIZE: &str = "interactivity_content_size";
-pub const OFF_DRAWABLE_DIV_INNER: &str = "drawable_div_inner";
-pub const OFF_DRAWABLE_DIV_INTERACTIVITY: &str = "drawable_div_interactivity";
 pub const OFF_WINDOW_INVALIDATOR: &str = "window_invalidator";
 pub const OFF_INVALIDATOR_DIRTY: &str = "invalidator_dirty";
 pub const OFF_APP_WINDOWS: &str = "app_windows";
@@ -298,10 +280,7 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_HTTP_RESPONSE_POLL,
     RVA_TAFFY_NODE_STYLE,
     RVA_TAFFY_COMPUTE_CHILD_LAYOUT,
-    RVA_TAFFY_MARK_DIRTY,
-    RVA_TAFFY_CACHE_STORE,
     RVA_ELEM_ID_PUSH,
-    RVA_ELEM_ID_AS_SLICE,
     RVA_ELEM_ID_GUARD_DROP,
     RVA_GPUI_DIV_NEW,
     RVA_GPUI_DIV_INTO_ANY,
@@ -314,19 +293,11 @@ pub const CANONICAL_RVA_KEYS: &[&str] = &[
     RVA_MANA_PALETTE_POOL_80,
     RVA_MANA_PALETTE_POOL_64,
     RVA_MANA_THEME_UPDATE,
-    RVA_DISCORD_CACHED_VIEWS_A,
-    RVA_DISCORD_CACHED_VIEWS_B,
-    RVA_DISCORD_DAMAGE_DIFF,
-    RVA_DISCORD_BOUNDS_TREE,
-    RVA_A11Y_TREE_SNAPSHOT,
     RVA_LEYLINE_MENU_COPY,
     RVA_LEYLINE_TEXT_INPUT_COPY,
     RVA_SETTINGS_SIDEBAR,
     RVA_SETTINGS_SIDEBAR_COMMIT,
     RVA_SETTINGS_SIDEBAR_GROW,
-    RVA_DCOMP_SDR_SWAPCHAIN,
-    RVA_DCOMP_HDR_SWAPCHAIN,
-    RVA_DWRITE_INIT,
     RVA_ASSET_SOURCE_LOAD,
     RVA_US_RENDER_NAV_ITEM,
     RVA_US_SIDEBAR_ROW_WRAP,
@@ -483,20 +454,13 @@ pub const CANONICAL_GLOBAL_KEYS: &[&str] = &[
 ];
 
 pub const CANONICAL_OFFSET_KEYS: &[&str] = &[
-    OFF_WINDOW_ELEM_ID_STACK,
-    OFF_WINDOW_ELEM_HASH_STACK,
-    OFF_WINDOW_LAYOUT_FRAME_STACK,
     OFF_DIV_SIZE,
     OFF_INTERACTIVITY_SIZE,
     OFF_DIV_CHILDREN,
     OFF_STYLE_SIZE,
-    OFF_INTERACTIVITY_STYLE_PTR,
-    OFF_INTERACTIVITY_ELEMENT_ID,
     OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_SCROLL_OFFSET,
     OFF_INTERACTIVITY_CONTENT_SIZE,
-    OFF_DRAWABLE_DIV_INNER,
-    OFF_DRAWABLE_DIV_INTERACTIVITY,
     OFF_WINDOW_INVALIDATOR,
     OFF_INVALIDATOR_DIRTY,
     OFF_APP_WINDOWS,

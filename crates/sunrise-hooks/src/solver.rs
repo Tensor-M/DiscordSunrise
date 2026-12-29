@@ -11,13 +11,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sunrise_abi::{
     BuildFingerprint, GLOBAL_TRACKING_LIVE_BYTES,
-    LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE, OFF_DRAWABLE_DIV_INNER,
-    OFF_DRAWABLE_DIV_INTERACTIVITY, OFF_INTERACTIVITY_ELEMENT_ID, OFF_INTERACTIVITY_HITBOX,
+    LOCATOR_SCHEMA_VERSION, LocatorTable, OFF_DIV_CHILDREN, OFF_DIV_SIZE,
+    OFF_INTERACTIVITY_HITBOX,
     OFF_INTERACTIVITY_CONTENT_SIZE, OFF_INTERACTIVITY_SCROLL_OFFSET,
-    OFF_INTERACTIVITY_SIZE, OFF_INTERACTIVITY_STYLE_PTR,
+    OFF_INTERACTIVITY_SIZE,
     OFF_MANA_CHECKBOX_DESC_SIZE, OFF_MANA_PALETTE_SIZE,
     OFF_MANA_RADIO_DESC_SIZE, OFF_MANA_SWITCH_DESC_SIZE, OFF_STYLE_SIZE,
-    OFF_WINDOW_ELEM_HASH_STACK, OFF_WINDOW_ELEM_ID_STACK, OFF_WINDOW_INVALIDATOR,
+    OFF_WINDOW_INVALIDATOR,
     OFF_APP_ENTITIES, OFF_APP_PENDING_UPDATES, OFF_APP_WINDOWS, OFF_CHAT_BOX,
     OFF_CHAT_BOX_TEXT, OFF_CHAT_ENTER_PICKS, OFF_CHAT_FOCUS_MESSAGE, OFF_CHAT_ITEMS, OFF_CHAT_LIST_ROW, OFF_CHAT_STATE,
     OFF_CHAT_STATE_EDIT, RVA_EDIT_HAS_BLANK, RVA_EDIT_PLAN, RVA_EDIT_SAVE,
@@ -25,7 +25,7 @@ use sunrise_abi::{
     OFF_MESSAGE_TYPE, RVA_CHAT_EDIT_LAST, RVA_EDIT_LAST_ACTION, RVA_LAYER_OPEN, RVA_MESSAGE_ACTION,
     RVA_REPLY_CANCEL, RVA_CHAT_IN_SLOT, RVA_ESCAPE_CHANNELS, RVA_ESCAPE_CHANNELS_ACTION,
     RVA_REPLY_JUMP, RVA_SCROLL_TO_MESSAGE, RVA_WORKSPACE_CHATS, RVA_WINDOW_DISPATCH_ACTION, OFF_INVALIDATOR_DIRTY, OFF_TOAST_ID,
-    OFF_TOAST_KIND, OFF_TOOLTIP_OPTIONS_SIZE, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_LAYOUT_FRAME_STACK, OFF_WINDOW_VIEW_STACK_LEN, RVA_A11Y_TREE_SNAPSHOT, RVA_ANY_DIV_PREPAINT,
+    OFF_TOAST_KIND, OFF_TOOLTIP_OPTIONS_SIZE, OFF_WINDOW_CONTENT_MASK_LEN, OFF_WINDOW_VIEW_STACK_LEN, RVA_ANY_DIV_PREPAINT,
     RVA_ANY_DIV_REQUEST_LAYOUT, RVA_ANY_ELEMENT_DROP, RVA_ANY_STATEFUL_DIV_PAINT,
     RVA_APP_BORROW_DROP, RVA_APP_ENTITY, RVA_APP_FINISH_UPDATE, RVA_CHAT_ENTER, RVA_CHAT_PLAN,
     RVA_CHAT_OPTIONS, RVA_CHAT_OPTIONS_DROP, RVA_CHAT_PLAN_DROP, RVA_CHAT_SHOW_WRONG_OPTION,
@@ -35,10 +35,8 @@ use sunrise_abi::{
     RVA_CLICKABLE_INTO_ANY, RVA_CLICKABLE_OCCLUDE, RVA_CLICKABLE_PUSH_CHILD, RVA_TITLE_BAR,
     RVA_TITLE_BAR_BUTTON, RVA_TITLE_BAR_UPDATE_STATE, RVA_ICON_TABLE,
     RVA_ASSET_SOURCE_LOAD, RVA_COMPOSER_APPS, RVA_COMPOSER_GIFT_MOUNT_RENDER,
-    RVA_DCOMP_HDR_SWAPCHAIN, RVA_DCOMP_SDR_SWAPCHAIN,
-    RVA_DISCORD_BOUNDS_TREE, RVA_DISCORD_CACHED_VIEWS_A, RVA_DISCORD_CACHED_VIEWS_B,
-    RVA_DISCORD_DAMAGE_DIFF, RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
-    RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP, RVA_DWRITE_INIT, RVA_ELEM_ID_AS_SLICE,
+    RVA_DIV_LAYOUT_CORE, RVA_DIV_SET_ID_STR, RVA_DIV_SET_LABEL,
+    RVA_DIV_SET_TEXT, RVA_DIV_SET_TOOLTIP,
     RVA_ELEM_ID_GUARD_DROP,
     RVA_ELEM_ID_PUSH, RVA_GATEWAY_DISPATCH_SINGLE, RVA_GATEWAY_LOOKUP,
     RVA_GATEWAY_REGISTRY_BUILDER, RVA_GPUI_APP_REFRESH_WINDOWS, RVA_GPUI_DIV_INTO_ANY,
@@ -53,8 +51,8 @@ use sunrise_abi::{
     RVA_NODE_SET_ID, RVA_NODE_V_FLEX,
     RVA_SETTINGS_ROW_WRAP,
     RVA_SETTINGS_SECTION_APPEND, RVA_SETTINGS_SIDEBAR, RVA_SETTINGS_SIDEBAR_COMMIT,
-    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY, RVA_TAFFY_CACHE_STORE,
-    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_MARK_DIRTY, RVA_TAFFY_NODE_STYLE,
+    RVA_SETTINGS_SIDEBAR_GROW, RVA_SHARED_STRING_INTO_ANY,
+    RVA_TAFFY_COMPUTE_CHILD_LAYOUT, RVA_TAFFY_NODE_STYLE,
     RVA_TEXT_STYLE_DEBUG_FMT, RVA_TRACKING_ALLOC, RVA_TRACKING_DEALLOC, RVA_US_CONTENT,
     RVA_US_CONTENT_HDR, RVA_US_FRAME, RVA_US_ITEM_CLICK, RVA_US_NAV_ITEM_ON_CLICK,
     RVA_US_PANE_DISPATCH, RVA_US_RENDER_NAV_ITEM, RVA_US_SIDEBAR_ROW_WRAP, RVA_WINDOW_REFRESH,
@@ -113,20 +111,11 @@ const RS_HTTP_CLIENT: usize = 1;
 const RS_CLIENT_CHALLENGE: usize = 2;
 const RS_GPUI_TAFFY: usize = 3;
 const RS_TAFFY_TREE: usize = 4;
-const RS_TAFFY_CACHE: usize = 5;
 const RS_GPUI_WINDOW: usize = 6;
 const RS_GPUI_ARENA: usize = 7;
-const RS_GPUI_ELEMENT: usize = 9;
 const RS_LEYLINE_EL: usize = 10;
 const RS_MANA_THEME: usize = 11;
 const RS_MANA_PALETTE: usize = 12;
-const RS_CACHED_VIEWS: usize = 13;
-const RS_DAMAGE_DIFF: usize = 14;
-const RS_BOUNDS_TREE: usize = 15;
-const RS_A11Y_SNAPSHOT: usize = 16;
-const RS_FRAME_LATENCY: usize = 18;
-const RS_DIRECT_WRITE: usize = 19;
-
 const STR_ANCHORS: &[&[u8]] = &[
     b"no domains::ALL row has this name",
     b"/users/@me/mfa/webauthn/credentials",
@@ -199,17 +188,10 @@ const STR_ARENA_CB: u16 = TAG_STR_BASE + 5;
 const STR_ARENA_DEREF: u16 = TAG_STR_BASE + 6;
 const STR_STYLE_REFINEMENT: u16 = TAG_STR_BASE + 7;
 const STR_ALLOW_CONCURRENT_SCROLL: u16 = TAG_STR_BASE + 8;
-const STR_BODY_RAN: u16 = TAG_STR_BASE + 9;
-const STR_NO_ENTRY: u16 = TAG_STR_BASE + 10;
 const STR_LEYLINE_MENU: u16 = TAG_STR_BASE + 11;
 const STR_LEYLINE_TEXT_INPUT: u16 = TAG_STR_BASE + 12;
 const STR_LOGOUT_SIDEBAR: u16 = TAG_STR_BASE + 13;
 const STR_US_SIDEBAR_FIXED: u16 = TAG_STR_BASE + 14;
-const STR_FRAME_LATENCY: u16 = TAG_STR_BASE + 15;
-const STR_DXGI_SWAPCHAIN3: u16 = TAG_STR_BASE + 16;
-const STR_SET_COLOR_SPACE1: u16 = TAG_STR_BASE + 17;
-const STR_DEVICES_MISSING: u16 = TAG_STR_BASE + 18;
-const STR_MULTISELECTABLE: u16 = TAG_STR_BASE + 19;
 const STR_HOOK_MINIDUMP_KEPT: u16 = TAG_STR_BASE + 20;
 const STR_LIVE_MINIDUMP_NOT_CREATED: u16 = TAG_STR_BASE + 21;
 const STR_METRICS_V2: u16 = TAG_STR_BASE + 22;
@@ -422,16 +404,11 @@ pub fn resolve_binary_with_report(
             .insert(RVA_HTTP_RESPONSE_POLL.to_owned(), rva as u64);
     }
 
-    let (taffy_node_style, taffy_mark_dirty) = solve_taffy_node_and_mark_dirty(&pe, &xrefs_by_tag);
+    let taffy_node_style = solve_taffy_node_style(&pe, &xrefs_by_tag);
     if let Some(rva) = taffy_node_style {
         table
             .rvas
             .insert(RVA_TAFFY_NODE_STYLE.to_owned(), rva as u64);
-    }
-    if let Some(rva) = taffy_mark_dirty {
-        table
-            .rvas
-            .insert(RVA_TAFFY_MARK_DIRTY.to_owned(), rva as u64);
     }
 
     let taffy_compute = solve_taffy_compute_child_layout(&pe, &xrefs_by_tag);
@@ -439,13 +416,6 @@ pub fn resolve_binary_with_report(
         table
             .rvas
             .insert(RVA_TAFFY_COMPUTE_CHILD_LAYOUT.to_owned(), rva as u64);
-    }
-
-    let taffy_cache = solve_taffy_cache_store(&pe, &xrefs_by_tag, tracking_dealloc);
-    if let Some(rva) = taffy_cache {
-        table
-            .rvas
-            .insert(RVA_TAFFY_CACHE_STORE.to_owned(), rva as u64);
     }
 
     let gpui_style_debug_fmt = solve_gpui_style_debug_fmt(&pe, &xrefs_by_tag);
@@ -463,37 +433,14 @@ pub fn resolve_binary_with_report(
             .insert(RVA_GPUI_STYLE_DEFAULT.to_owned(), rva as u64);
     }
 
-    let (elem_id_as_slice, elem_id_push, elem_id_guard_drop, win_elem_stack, win_hash_stack) =
-        solve_elem_id_family(&pe, &xrefs_by_tag, tracking_alloc);
+    let (elem_id_push, elem_id_guard_drop) = solve_elem_id_family(&pe, &xrefs_by_tag, tracking_alloc);
     if let Some(rva) = elem_id_push {
         table.rvas.insert(RVA_ELEM_ID_PUSH.to_owned(), rva as u64);
-    }
-    if let Some(rva) = elem_id_as_slice {
-        table
-            .rvas
-            .insert(RVA_ELEM_ID_AS_SLICE.to_owned(), rva as u64);
     }
     if let Some(rva) = elem_id_guard_drop {
         table
             .rvas
             .insert(RVA_ELEM_ID_GUARD_DROP.to_owned(), rva as u64);
-    }
-    if let Some(off) = win_elem_stack {
-        table
-            .struct_offsets
-            .insert(OFF_WINDOW_ELEM_ID_STACK.to_owned(), off);
-    }
-    if let Some(off) = win_hash_stack {
-        table
-            .struct_offsets
-            .insert(OFF_WINDOW_ELEM_HASH_STACK.to_owned(), off);
-    }
-    if let (Some(push_rva), Some(elem_off)) = (elem_id_push, win_elem_stack) {
-        if let Some(frame_off) = solve_window_layout_frame_stack(&pe, &xrefs_by_tag, push_rva, elem_off) {
-            table
-                .struct_offsets
-                .insert(OFF_WINDOW_LAYOUT_FRAME_STACK.to_owned(), frame_off);
-        }
     }
 
     let (mana_pool_80, mana_pool_64) = solve_mana_palette_pools(&pe, &xrefs_by_tag, tracking_alloc);
@@ -516,33 +463,6 @@ pub fn resolve_binary_with_report(
             .insert(RVA_MANA_THEME_UPDATE.to_owned(), rva as u64);
     }
 
-    let (cached_views_a, cached_views_b) = solve_discord_cached_views(&pe, &xrefs_by_tag);
-    if let Some(rva) = cached_views_a {
-        table
-            .rvas
-            .insert(RVA_DISCORD_CACHED_VIEWS_A.to_owned(), rva as u64);
-    }
-    if let Some(rva) = cached_views_b {
-        table
-            .rvas
-            .insert(RVA_DISCORD_CACHED_VIEWS_B.to_owned(), rva as u64);
-    }
-
-    if let Some(rva) = solve_discord_damage_diff(&pe, &xrefs_by_tag) {
-        table
-            .rvas
-            .insert(RVA_DISCORD_DAMAGE_DIFF.to_owned(), rva as u64);
-    }
-    if let Some(rva) = solve_discord_bounds_tree(&pe, &xrefs_by_tag) {
-        table
-            .rvas
-            .insert(RVA_DISCORD_BOUNDS_TREE.to_owned(), rva as u64);
-    }
-    if let Some(rva) = solve_a11y_tree_snapshot(&pe, &xrefs_by_tag) {
-        table
-            .rvas
-            .insert(RVA_A11Y_TREE_SNAPSHOT.to_owned(), rva as u64);
-    }
     if let Some(rva) = solve_settings_sidebar(&pe, &xrefs_by_tag) {
         table
             .rvas
@@ -559,20 +479,6 @@ pub fn resolve_binary_with_report(
                 .insert(RVA_SETTINGS_SIDEBAR_GROW.to_owned(), g as u64);
         }
     }
-    if let Some(rva) = solve_dcomp_sdr_swapchain(&pe, &xrefs_by_tag) {
-        table
-            .rvas
-            .insert(RVA_DCOMP_SDR_SWAPCHAIN.to_owned(), rva as u64);
-    }
-    if let Some(rva) = solve_dcomp_hdr_swapchain(&pe, &xrefs_by_tag) {
-        table
-            .rvas
-            .insert(RVA_DCOMP_HDR_SWAPCHAIN.to_owned(), rva as u64);
-    }
-    if let Some(rva) = solve_dwrite_init(&pe, &xrefs_by_tag) {
-        table.rvas.insert(RVA_DWRITE_INIT.to_owned(), rva as u64);
-    }
-
     let analytics_send = |tag: u16, answer: Answer| {
         let functions = funcs_for_whole_text(&pe, &xrefs_by_tag, tag);
         solve_send(&pe, &functions, answer, &text_ptr_relocs)
@@ -810,11 +716,6 @@ pub fn resolve_binary_with_report(
         }
         if let Some(rva) = div_set_id_str {
             table.rvas.insert(RVA_DIV_SET_ID_STR.to_owned(), rva as u64);
-            if let Some(elem_id_off) = extract_interactivity_elem_id_offset(&pe, rva) {
-                table
-                    .struct_offsets
-                    .insert(OFF_INTERACTIVITY_ELEMENT_ID.to_owned(), elem_id_off);
-            }
         }
         if let Some(rva) = div_set_text {
             table.rvas.insert(RVA_DIV_SET_TEXT.to_owned(), rva as u64);
@@ -1120,17 +1021,6 @@ pub fn resolve_binary_with_report(
             table
                 .struct_offsets
                 .insert(OFF_DIV_CHILDREN.to_owned(), div_layout.div_children_offset);
-            table
-                .struct_offsets
-                .insert(OFF_DRAWABLE_DIV_INNER.to_owned(), div_layout.drawable_div_inner_offset);
-            table.struct_offsets.insert(
-                OFF_DRAWABLE_DIV_INTERACTIVITY.to_owned(),
-                div_layout.drawable_div_inner_offset + 8,
-            );
-            table.struct_offsets.insert(
-                OFF_INTERACTIVITY_STYLE_PTR.to_owned(),
-                div_layout.interactivity_style_ptr_offset,
-            );
             let style_sz = style_struct_size.unwrap_or(640);
             table
                 .struct_offsets
@@ -2819,69 +2709,20 @@ fn solve_http_response_poll(pe: &PeImage, http_client_poll_rva: u32) -> Option<u
     None
 }
 
-fn solve_taffy_node_and_mark_dirty(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-) -> (Option<u32>, Option<u32>) {
+fn solve_taffy_node_style(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
     let by_err = funcs_for_tag(pe, xrefs, STR_TAFFY_ERR);
     let by_sec = funcs_for_tag(pe, xrefs, STR_SECONDARY_MAP);
     let by_slot = funcs_for_tag(pe, xrefs, STR_SLOT_MAP);
     let by_taffy = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_TAFFY as u16);
     let node_candidates = intersect_funcs(&intersect_funcs(&by_err, &by_sec), &by_slot);
     let node_with_taffy = intersect_funcs(&node_candidates, &by_taffy);
-    let taffy_node_style = if !node_with_taffy.is_empty() {
+    if !node_with_taffy.is_empty() {
         node_with_taffy
     } else {
         node_candidates
     }
     .into_iter()
-    .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0));
-
-    let node_callees: FxHashSet<u32> = taffy_node_style
-        .and_then(|rva| pe.find_function(rva))
-        .map(|f| direct_callees(pe, f).into_iter().collect())
-        .unwrap_or_default();
-
-    let mut wrapper_set: FxHashSet<u32> = by_err.into_iter().collect();
-    for r in by_taffy {
-        wrapper_set.insert(r);
-    }
-
-    let mut wrapper_callees: FxHashMap<u32, usize> = FxHashMap::default();
-    for w in wrapper_set {
-        if Some(w) == taffy_node_style {
-            continue;
-        }
-        if let Some(wf) = pe.find_function(w) {
-            for c in direct_callees(pe, wf) {
-                *wrapper_callees.entry(c).or_insert(0) += 1;
-            }
-        }
-    }
-
-    let mut mark_dirty = None;
-    let mut best_cnt = 0usize;
-    for (callee, cnt) in wrapper_callees {
-        if cnt < 3 || Some(callee) == taffy_node_style {
-            continue;
-        }
-        let Some(cf) = pe.find_function(callee) else {
-            continue;
-        };
-        if !(24..=160).contains(&cf.len()) {
-            continue;
-        }
-        let sub = direct_callees(pe, cf);
-        if (1..=3).contains(&sub.len())
-            && sub.iter().any(|c| node_callees.contains(c))
-            && cnt > best_cnt
-        {
-            best_cnt = cnt;
-            mark_dirty = Some(callee);
-        }
-    }
-
-    (taffy_node_style, mark_dirty)
+    .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0))
 }
 
 fn solve_taffy_compute_child_layout(
@@ -2916,30 +2757,6 @@ fn solve_taffy_compute_child_layout(
         }
     }
     None
-}
-
-fn solve_taffy_cache_store(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-    tracking_dealloc: Option<u32>,
-) -> Option<u32> {
-    let cands = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_TAFFY_CACHE as u16);
-    if cands.len() == 1 {
-        return Some(cands[0]);
-    }
-    for &rva in &cands {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if let Some(dealloc) = tracking_dealloc {
-            if direct_callees(pe, f).contains(&dealloc) && (800..=5000).contains(&f.len()) {
-                return Some(rva);
-            }
-        }
-    }
-    cands
-        .into_iter()
-        .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0))
 }
 
 fn solve_gpui_style_debug_fmt(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
@@ -3096,13 +2913,7 @@ fn solve_elem_id_family(
     pe: &PeImage,
     xrefs: &FxHashMap<u16, Vec<RdataXref>>,
     tracking_alloc: Option<u32>,
-) -> (
-    Option<u32>,
-    Option<u32>,
-    Option<u32>,
-    Option<usize>,
-    Option<usize>,
-) {
+) -> (Option<u32>, Option<u32>) {
     let win_funcs = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_WINDOW as u16);
     for rva in win_funcs {
         let Some(f) = pe.find_function(rva) else {
@@ -3118,65 +2929,25 @@ fn solve_elem_id_family(
             }
         }
 
-        let mut as_slice = None;
         let mut push = None;
         let mut guard_drop = None;
-        let mut stack_off = None;
-        let mut hash_off = None;
 
         for &callee in &callees {
-            if as_slice.is_none() && pe.find_function(callee).is_none() {
-                if let Some(bytes) = pe.slice_rva(callee, 32) {
-                    if is_elem_id_as_slice_leaf(callee, bytes) {
-                        as_slice = Some(callee);
-                    }
-                }
-            }
             if let Some(cf) = pe.find_function(callee) {
                 if push.is_none() && (200..=800).contains(&cf.len()) && is_elem_id_push(pe, cf) {
                     push = Some(callee);
                 }
-                if guard_drop.is_none() && (80..=300).contains(&cf.len()) {
-                    if let Some((so, ho)) = inspect_elem_id_guard_drop(pe, cf) {
-                        guard_drop = Some(callee);
-                        stack_off = Some(so);
-                        hash_off = Some(ho);
-                    }
+                if guard_drop.is_none() && (80..=300).contains(&cf.len()) && is_elem_id_guard_drop(pe, cf) {
+                    guard_drop = Some(callee);
                 }
             }
         }
 
         if push.is_some() && guard_drop.is_some() {
-            return (as_slice, push, guard_drop, stack_off, hash_off);
+            return (push, guard_drop);
         }
     }
-    (None, None, None, None, None)
-}
-
-fn is_elem_id_as_slice_leaf(rva: u32, bytes: &[u8]) -> bool {
-    let mut dec = Decoder::with_ip(64, bytes, rva as u64, DecoderOptions::NONE);
-    let mut saw_500 = false;
-    let mut saw_cmp_21 = false;
-    let mut instr_count = 0usize;
-    while dec.can_decode() && instr_count < 12 {
-        let instr = dec.decode();
-        instr_count += 1;
-        if (instr.mnemonic() == Mnemonic::Mov || instr.mnemonic() == Mnemonic::Cmp)
-            && instr.memory_displacement64() == 0x500
-        {
-            saw_500 = true;
-        }
-        if instr.mnemonic() == Mnemonic::Cmp
-            && matches!(instr.op1_kind(), OpKind::Immediate8 | OpKind::Immediate8to64)
-            && instr.immediate(1) == 0x21
-        {
-            saw_cmp_21 = true;
-        }
-        if instr.mnemonic() == Mnemonic::Ret {
-            return saw_500 && saw_cmp_21;
-        }
-    }
-    false
+    (None, None)
 }
 
 fn is_elem_id_push(pe: &PeImage, func: RuntimeFunction) -> bool {
@@ -3204,8 +2975,10 @@ fn is_elem_id_push(pe: &PeImage, func: RuntimeFunction) -> bool {
     saw_508 && saw_rol_26
 }
 
-fn inspect_elem_id_guard_drop(pe: &PeImage, func: RuntimeFunction) -> Option<(usize, usize)> {
-    let code = pe.function_bytes(func)?;
+fn is_elem_id_guard_drop(pe: &PeImage, func: RuntimeFunction) -> bool {
+    let Some(code) = pe.function_bytes(func) else {
+        return false;
+    };
     let mut dec = Decoder::with_ip(64, code, func.begin_rva as u64, DecoderOptions::NONE);
     let mut len_off: Option<usize> = None;
     let mut hash_len_off: Option<usize> = None;
@@ -3226,72 +2999,7 @@ fn inspect_elem_id_guard_drop(pe: &PeImage, func: RuntimeFunction) -> Option<(us
             }
         }
     }
-    let elem_len = len_off?;
-    let hash_len = hash_len_off?;
-    let elem_stack = elem_len.checked_sub(0x500)?;
-    let hash_stack = hash_len.checked_sub(0x100)?;
-    if hash_stack == elem_len + 8 {
-        Some((elem_stack, hash_stack))
-    } else {
-        None
-    }
-}
-
-fn solve_window_layout_frame_stack(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-    elem_id_push_rva: u32,
-    window_elem_id_stack: usize,
-) -> Option<usize> {
-    let elem_funcs = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_GPUI_ELEMENT as u16);
-    for rva in elem_funcs {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if !(300..=2000).contains(&f.len()) {
-            continue;
-        }
-        let Some(code) = pe.function_bytes(f) else {
-            continue;
-        };
-        let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
-        let mut window_reg: Option<Register> = None;
-        let mut saw_push_call = false;
-        let mut after_push_steps = 0usize;
-        while dec.can_decode() {
-            let instr = dec.decode();
-            if instr.mnemonic() == Mnemonic::Lea
-                && instr.op1_kind() == OpKind::Memory
-                && (instr.memory_displacement64() as usize) == window_elem_id_stack
-                && instr.memory_base() != Register::RIP
-                && instr.memory_base() != Register::RSP
-                && instr.memory_base() != Register::RBP
-            {
-                window_reg = Some(instr.memory_base());
-            } else if instr.mnemonic() == Mnemonic::Call
-                && instr.op0_kind() == OpKind::NearBranch64
-                && (instr.near_branch64() as u32) == elem_id_push_rva
-            {
-                saw_push_call = true;
-                after_push_steps = 0;
-            } else if saw_push_call {
-                after_push_steps += 1;
-                if after_push_steps > 25 {
-                    break;
-                }
-                if instr.mnemonic() == Mnemonic::Lea
-                    && instr.op1_kind() == OpKind::Memory
-                    && Some(instr.memory_base()) == window_reg
-                {
-                    let disp = instr.memory_displacement64() as usize;
-                    if disp >= 0x400 && disp < window_elem_id_stack && (disp % 8 == 0) {
-                        return Some(disp);
-                    }
-                }
-            }
-        }
-    }
-    None
+    matches!((len_off, hash_len_off), (Some(len), Some(hash_len)) if hash_len == len + 0x108)
 }
 
 fn solve_mana_palette_pools(
@@ -3365,74 +3073,6 @@ fn solve_mana_theme_update(pe: &PeImage, theme_funcs: &[u32]) -> Option<u32> {
         })
         .max_by_key(|&(_, cnt, len)| (cnt, len))
         .map(|(rva, _, _)| rva)
-}
-
-fn solve_discord_cached_views(
-    pe: &PeImage,
-    xrefs: &FxHashMap<u16, Vec<RdataXref>>,
-) -> (Option<u32>, Option<u32>) {
-    let by_file = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_CACHED_VIEWS as u16);
-    let by_body = funcs_for_tag(pe, xrefs, STR_BODY_RAN);
-    let by_no_entry = funcs_for_tag(pe, xrefs, STR_NO_ENTRY);
-    let a = intersect_funcs(&by_file, &by_body).into_iter().next();
-    let b = intersect_funcs(&by_file, &by_no_entry).into_iter().next();
-    (a, b)
-}
-
-fn solve_discord_damage_diff(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let counts = func_tag_counts(pe, xrefs, TAG_LOC_BASE + RS_DAMAGE_DIFF as u16);
-    counts
-        .into_iter()
-        .filter(|&(rva, _)| {
-            pe.find_function(rva)
-                .map(|f| (500..=3000).contains(&f.len()))
-                .unwrap_or(false)
-        })
-        .max_by_key(|&(rva, cnt)| (cnt, pe.find_function(rva).map(|f| f.len()).unwrap_or(0)))
-        .map(|(rva, _)| rva)
-}
-
-fn solve_discord_bounds_tree(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let cands = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_BOUNDS_TREE as u16);
-    for &rva in &cands {
-        let Some(f) = pe.find_function(rva) else {
-            continue;
-        };
-        if (900..=2500).contains(&f.len()) {
-            let has_grid_helper = direct_callees(pe, f).iter().any(|&c| {
-                pe.find_function(c)
-                    .map(|cf| (300..=700).contains(&cf.len()))
-                    .unwrap_or(false)
-            });
-            if has_grid_helper {
-                return Some(rva);
-            }
-        }
-    }
-    cands
-        .into_iter()
-        .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0))
-}
-
-fn solve_a11y_tree_snapshot(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let by_snap = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_A11Y_SNAPSHOT as u16);
-    let by_multi = funcs_for_tag(pe, xrefs, STR_MULTISELECTABLE);
-    let both = intersect_funcs(&by_snap, &by_multi);
-    if !both.is_empty() {
-        return both
-            .into_iter()
-            .max_by_key(|&rva| pe.find_function(rva).map(|f| f.len()).unwrap_or(0));
-    }
-    let counts = func_tag_counts(pe, xrefs, TAG_LOC_BASE + RS_A11Y_SNAPSHOT as u16);
-    counts
-        .into_iter()
-        .filter(|&(rva, _)| {
-            pe.find_function(rva)
-                .map(|f| (2000..=8000).contains(&f.len()))
-                .unwrap_or(false)
-        })
-        .max_by_key(|&(rva, cnt)| (cnt, pe.find_function(rva).map(|f| f.len()).unwrap_or(0)))
-        .map(|(rva, _)| rva)
 }
 
 fn find_leyline_copy_candidates(
@@ -3585,49 +3225,6 @@ fn is_sidebar_commit_helper(rva: u32, code: &[u8]) -> bool {
         }
     }
     saw_vtable_118 && xmm_moves >= 4 && indirect_calls >= 1 && direct_calls >= 1
-}
-
-fn solve_dcomp_sdr_swapchain(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let a = funcs_for_tag(pe, xrefs, STR_FRAME_LATENCY);
-    let b = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_FRAME_LATENCY as u16);
-    let both = intersect_funcs(&a, &b);
-    both.first().copied().or_else(|| a.first().copied())
-}
-
-fn solve_dcomp_hdr_swapchain(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let a = funcs_for_tag(pe, xrefs, STR_DXGI_SWAPCHAIN3);
-    let b = funcs_for_tag(pe, xrefs, STR_SET_COLOR_SPACE1);
-    let c = funcs_for_tag(pe, xrefs, STR_DEVICES_MISSING);
-    let all = intersect_funcs(&intersect_funcs(&a, &b), &c);
-    all.first()
-        .copied()
-        .or_else(|| intersect_funcs(&a, &b).into_iter().next())
-}
-
-fn solve_dwrite_init(pe: &PeImage, xrefs: &FxHashMap<u16, Vec<RdataXref>>) -> Option<u32> {
-    let dwrite_iat = pe.find_import_iat_rva("dwrite.dll", "DWriteCreateFactory");
-    let cands = funcs_for_tag(pe, xrefs, TAG_LOC_BASE + RS_DIRECT_WRITE as u16);
-    if let Some(iat_rva) = dwrite_iat {
-        for &rva in &cands {
-            let Some(f) = pe.find_function(rva) else {
-                continue;
-            };
-            let Some(code) = pe.function_bytes(f) else {
-                continue;
-            };
-            let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
-            while dec.can_decode() {
-                let instr = dec.decode();
-                if instr.mnemonic() == Mnemonic::Call
-                    && instr.is_ip_rel_memory_operand()
-                    && (instr.ip_rel_memory_address() as u32) == iat_rva
-                {
-                    return Some(rva);
-                }
-            }
-        }
-    }
-    cands.first().copied()
 }
 
 fn pick_highest_caller(
@@ -4679,26 +4276,6 @@ fn resolve_mana_palette_token_and_size(
                         }
                     }
                 }
-            }
-        }
-    }
-    None
-}
-
-fn extract_interactivity_elem_id_offset(pe: &PeImage, div_set_id_str_rva: u32) -> Option<usize> {
-    let f = pe.find_function(div_set_id_str_rva)?;
-    let code = pe.function_bytes(f)?;
-    let mut dec = Decoder::with_ip(64, code, f.begin_rva as u64, DecoderOptions::NONE);
-    while dec.can_decode() {
-        let instr = dec.decode();
-        if instr.mnemonic() == Mnemonic::Cmp
-            && instr.op0_kind() == OpKind::Memory
-            && instr.op1_kind() == OpKind::Immediate8
-            && instr.immediate(1) == 0xFF
-        {
-            let disp = instr.memory_displacement64() as usize;
-            if (0x300..=0x480).contains(&disp) {
-                return Some(disp);
             }
         }
     }
@@ -5965,7 +5542,6 @@ mod tests {
         for &k in sunrise_abi::CANONICAL_GLOBAL_KEYS {
             table.globals.insert(k.to_owned(), 0x2000);
         }
-        table.struct_offsets.insert(OFF_WINDOW_ELEM_ID_STACK.to_owned(), 0x3c60);
         table.struct_offsets.insert(OFF_DIV_SIZE.to_owned(), 136);
         table.struct_offsets.insert(OFF_INTERACTIVITY_SIZE.to_owned(), 1272);
         table.struct_offsets.insert(OFF_DIV_CHILDREN.to_owned(), 64);
