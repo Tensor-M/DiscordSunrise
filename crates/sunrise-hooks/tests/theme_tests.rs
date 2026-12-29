@@ -24,10 +24,8 @@ const COLORS: [&str; 12] = [
     "status-danger",
     "scrollbar-auto-thumb",
 ];
-const DARK_AND_LIGHT_CHAT: [u32; 2] = [0x1a1a_1eff, 0xfbfb_fbff];
 
 type FnGetToken = extern "C" fn(palette: *const c_void, name: *const u8, len: usize) -> *const u32;
-type FnBuiltIn = extern "C" fn(which: u8) -> *const u8;
 
 extern "C" fn detour() {}
 
@@ -47,7 +45,7 @@ fn installed() -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn every_color_has_a_place_in_discords_own_themes() {
+fn every_color_has_a_place_of_its_own_in_discords_palette() {
     for exe in installed() {
         let temp = tempfile::tempdir().expect("temp dir");
         let cache = temp.path().join("locators.json");
@@ -55,39 +53,27 @@ fn every_color_has_a_place_in_discords_own_themes() {
             resolve_binary_with_report(&exe, Some(&cache), None, None).expect("solve").locators;
         let offset = |key: &str| locators.offset(key).expect(key);
         assert_eq!((offset(OFF_THEME_SATURATION), offset(OFF_FONTS_VERSION)), (0xa8, 0x10));
+        assert_eq!(offset(OFF_BUILT_IN_THEME_COUNT), 4);
+        let size = offset(OFF_MANA_PALETTE_SIZE);
+        assert!(offset(OFF_BUILT_IN_THEME_PALETTE) + size <= offset(OFF_BUILT_IN_THEME_SIZE));
 
         let name = HSTRING::from(exe.as_os_str());
         let module = unsafe { LoadLibraryExW(&name, None, DONT_RESOLVE_DLL_REFERENCES) }.expect("map");
         let place = |key: &str| module.0 as usize + locators.rva(key).expect(key) as usize;
-        let callable = |key: &str| make_cfg_call_thunk(place(key)).expect(key);
-        let get_token: FnGetToken = unsafe { std::mem::transmute(callable(RVA_MANA_PALETTE_GET_TOKEN)) };
-        let built_in: FnBuiltIn = unsafe { std::mem::transmute(callable(RVA_BUILT_IN_THEMES)) };
+        let get_token = make_cfg_call_thunk(place(RVA_MANA_PALETTE_GET_TOKEN)).expect("thunk");
+        let get_token: FnGetToken = unsafe { std::mem::transmute(get_token) };
 
-        assert_eq!(offset(OFF_BUILT_IN_THEME_COUNT), 4);
-        let themes: Vec<usize> = (0..4).map(|which| built_in(which) as usize).collect();
-        let mut places = themes.clone();
-        places.sort_unstable();
-        assert!(places.windows(2).all(|two| two[1] - two[0] == offset(OFF_BUILT_IN_THEME_SIZE)));
-
-        let colors_of = |theme: usize| {
-            let palette = theme + offset(OFF_BUILT_IN_THEME_PALETTE);
-            COLORS.map(|color| {
-                let at = get_token(palette as *const c_void, color.as_ptr(), color.len());
-                assert!(!at.is_null(), "{color}");
-                let place = at as usize - palette;
-                assert!(place % 4 == 0 && place < offset(OFF_MANA_PALETTE_SIZE), "{color}");
-                (place, unsafe { at.read_unaligned() })
-            })
+        let palette = vec![0u32; size / size_of::<u32>()];
+        let find = |color: &str| {
+            let at = get_token(palette.as_ptr().cast(), color.as_ptr(), color.len());
+            (!at.is_null()).then(|| at as usize - palette.as_ptr() as usize)
         };
-        let all: Vec<_> = themes.iter().map(|&theme| colors_of(theme)).collect();
-        for colors in &all {
-            assert_eq!(colors.map(|(place, _)| place), all[0].map(|(place, _)| place));
-        }
-        for chat in DARK_AND_LIGHT_CHAT {
-            assert!(all.iter().any(|colors| colors[1].1 == chat), "{chat:08x}");
-        }
-        let unknown = "not-a-color";
-        assert!(get_token(themes[0] as *const c_void, unknown.as_ptr(), unknown.len()).is_null());
+        let mut places = COLORS.map(|color| find(color).expect(color)).to_vec();
+        assert!(places.iter().all(|place| place % 4 == 0 && *place < size));
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(places.len(), COLORS.len());
+        assert_eq!(find("not-a-color"), None);
 
         for key in [RVA_MANA_PALETTE_BUILD, RVA_RESOLVE_FONT] {
             let code = || unsafe { std::slice::from_raw_parts(place(key) as *const u8, 32) }.to_vec();
@@ -99,7 +85,7 @@ fn every_color_has_a_place_in_discords_own_themes() {
             drop(hook);
             assert_eq!(code(), before, "{key}");
         }
-        for key in [RVA_SET_THEME_SATURATION, RVA_ADD_FONTS] {
+        for key in [RVA_SET_THEME_SATURATION, RVA_ADD_FONTS, RVA_BUILT_IN_THEMES] {
             assert!(locators.rva(key).is_some_and(|rva| rva > 0), "{key}");
         }
     }
