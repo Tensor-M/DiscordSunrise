@@ -32,6 +32,7 @@ const COMMANDS: &str = "Slash commands";
 const REPLY: &str = "Quick replies";
 const TRANSLATE: &str = "Translate button";
 const EXPRESSIONS: &str = "Emoji menus";
+const MENUS: &str = "Context menus";
 const DELETED: &str = "Deleted messages";
 const ACTIVITY: &str = "Activity button";
 const SIDEBAR: &str = "Sidebar width";
@@ -53,7 +54,6 @@ pub const HOOKS: &[Hook] = &[
     hook(THEMES, "taffy_compute_child_layout", RVA_TAFFY_COMPUTE_CHILD_LAYOUT, 5)
         .part_of("seam3_taffy")
         .runs_everything(),
-    hook("Context menus", "leyline_menu_copy", RVA_LEYLINE_MENU_COPY, 2),
     hook("Plugin icons", "composite_asset_load", RVA_ASSET_SOURCE_LOAD, 4),
     hook(SETTINGS, "us_render_nav_item", RVA_US_RENDER_NAV_ITEM, 4).part_of("native_settings_page"),
     hook(SETTINGS, "us_item_click", RVA_US_ITEM_CLICK, 3).part_of("native_settings_page"),
@@ -94,6 +94,8 @@ pub const HOOKS: &[Hook] = &[
     hook(EXPRESSIONS, RVA_PICKER_EMOJI_CHOSEN, RVA_PICKER_EMOJI_CHOSEN, 3),
     hook(EXPRESSIONS, RVA_PICKER_STICKER_CHOSEN, RVA_PICKER_STICKER_CHOSEN, 3),
     hook(EXPRESSIONS, RVA_PICKER_MENU, RVA_PICKER_MENU, 3),
+    hook(MENUS, RVA_MENU_BUILD, RVA_MENU_BUILD, 5),
+    hook(MENUS, RVA_MENU_OPEN, RVA_MENU_OPEN, 10),
     hook(DELETED, "message_from_json", RVA_MESSAGE_FROM_JSON, 3),
     hook(DELETED, "message_slices", RVA_MESSAGE_SLICES, 2),
     hook(DELETED, "timeline_rows", RVA_TIMELINE_ROWS, 7),

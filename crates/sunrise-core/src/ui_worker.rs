@@ -243,8 +243,10 @@ fn run(shared: &Arc<Shared>, session: &Weak<SunriseCoreSession>) {
                 }
                 UiJob::SettingsAction(NativeSettingsAction::InstallMarketplacePlugin {
                     plugin_id,
+                    hosts,
                 }) => {
-                    fetch_plugin(shared.clone(), Arc::clone(&session), plugin_id.clone());
+                    let request = session.begin_marketplace_install(plugin_id, hosts);
+                    fetch_plugin(shared.clone(), Arc::clone(&session), plugin_id.clone(), request);
                 }
                 _ => session.run_ui_job(&job),
             }
@@ -313,8 +315,12 @@ where
     true
 }
 
-fn fetch_plugin(shared: Arc<Shared>, session: Arc<SunriseCoreSession>, plugin_id: String) {
-    let request = session.begin_marketplace_install(&plugin_id);
+fn fetch_plugin(
+    shared: Arc<Shared>,
+    session: Arc<SunriseCoreSession>,
+    plugin_id: String,
+    request: u64,
+) {
     let fetch_plugin_id = plugin_id.clone();
     fetch_plugin_with(
         shared,

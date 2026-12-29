@@ -16,7 +16,8 @@ impl ClickPass {
         event: &UiEvent,
         is_expression_menu_click: bool,
     ) -> Self {
-        let is_click = matches!(event, UiEvent::Click | UiEvent::Toggle(_));
+        let is_click =
+            matches!(event, UiEvent::Click | UiEvent::Toggle(_) | UiEvent::MenuClick(_));
         CLICKED.set(is_click.then(|| plugin_id.to_owned()));
         let is_modal_gesture =
             is_click || (is_expression_menu_click && matches!(event, UiEvent::Submit(_)));

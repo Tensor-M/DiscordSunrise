@@ -5,7 +5,6 @@ import {
   ChannelStore,
   ChatButtons,
   Commands,
-  ContextMenu,
   DataStore,
   Devs,
   Forms,
@@ -46,7 +45,7 @@ import {
 import { createMockHost } from "./mock-host.ts";
 
 describe("@sunrise/vencord-compat", () => {
-  test("maps Vencord stores, events, slots, context menus, commands, styles, and datastore onto host ABI", async () => {
+  test("maps Vencord stores, events, slots, commands, styles, and datastore onto host ABI", async () => {
     resetCompatStoreState();
     const host = createMockHost("vc-compat-test");
     host.state.users.set("100000000000000001", {
@@ -178,8 +177,8 @@ describe("@sunrise/vencord-compat", () => {
           execute: ([sides]) => `${sides.name} ${sides.value}`,
         },
       ],
-      contextMenus: {
-        message: (items) => [...items, ui.text("Inspect")],
+      onBeforeMessageSend: (_channelId, message) => {
+        message.content = message.content.replace("colour", "color");
       },
       renderMessageDecoration: () => ui.badge("VC"),
       renderMessageAccessory: () => ui.text("Accessory"),
@@ -204,17 +203,19 @@ describe("@sunrise/vencord-compat", () => {
         ],
       },
     ]);
-    expect(ContextMenu.build("message").length).toBe(1);
+    expect(await host.outgoing.send("colour")).toBe("color");
     expect(MessageDecorations.renderAll("900").length).toBe(1);
     expect(MessageAccessories.renderAll("900").length).toBe(1);
     expect(MessagePopover.list().length).toBe(1);
 
-    const offPre = MessageEvents.addPreSendListener((_ch, m) => {
-      if (m.content === "block") return { cancel: true };
+    const offPre = MessageEvents.addPreSendListener(async (channelId, m) => {
+      if (m.content === `block in ${channelId}`) return { cancel: true };
     });
-    expect(MessageEvents.runPreSend("200", { content: "block" })).toBe(false);
-    expect(MessageEvents.runPreSend("200", { content: "ok" })).toBe(true);
+    expect(await host.outgoing.send("block in 200")).toBeNull();
+    expect(await host.outgoing.send("ok")).toBe("ok");
+    expect(await host.outgoing.send("block in 200", { editedId: "900" })).toBe("block in 200");
     offPre();
+    expect(await host.outgoing.send("block in 200")).toBe("block in 200");
 
     const offStyle = Styles.enableStyle("compat.css", ".x { opacity: 0.9; }");
     expect(host.state.styles.has("compat.css")).toBe(true);
@@ -241,7 +242,7 @@ describe("@sunrise/vencord-compat", () => {
 
     plugin.stop();
     expect(host.state.commands.size).toBe(0);
-    expect(ContextMenu.build("message")).toEqual([]);
+    expect(host.outgoing.listening).toBe(0);
     expect(MessageDecorations.list()).toEqual([]);
     expect(MessageAccessories.list()).toEqual([]);
     expect(MessagePopover.list()).toEqual([]);
@@ -249,11 +250,10 @@ describe("@sunrise/vencord-compat", () => {
     expect(HeaderBar.list()).toEqual([]);
     expect(Badges.list()).toEqual([]);
     expect(host.state.styles.size).toBe(0);
-    expect(MessageEvents.runPreSend("200", { content: "block" })).toBe(true);
     host.cleanup();
   });
 
-  test("cleans up on stop() and restores all registrations on remount", () => {
+  test("cleans up on stop() and restores all registrations on remount", async () => {
     resetCompatStoreState();
     const host = createMockHost("vc-remount-test");
     let startCount = 0;
@@ -281,9 +281,7 @@ describe("@sunrise/vencord-compat", () => {
           execute: () => {},
         },
       ],
-      contextMenus: {
-        user: (items) => [...items, ui.text("UserAction")],
-      },
+      onBeforeMessageEdit: () => ({ cancel: true }),
       renderUserAreaButton: () => ui.button("UABtn"),
       renderUserAreaPanel: () => ui.text("UAPanel"),
       renderServerListItem: () => ui.badge("Srv"),
@@ -304,7 +302,8 @@ describe("@sunrise/vencord-compat", () => {
       expect(host.state.styles.has("compat-remount.managed")).toBe(true);
       expect(host.state.commands.has("noop")).toBe(true);
       expect(host.runCommand("noop").reply_text).toBeNull();
-      expect(ContextMenu.build("user").length).toBe(1);
+      expect(await host.outgoing.send("hi")).toBe("hi");
+      expect(await host.outgoing.send("hi", { editedId: "900" })).toBeNull();
       expect(UserArea.buttons.list().length).toBe(1);
       expect(UserArea.panels.list().length).toBe(1);
       expect(ServerList.list().length).toBe(1);
@@ -314,7 +313,7 @@ describe("@sunrise/vencord-compat", () => {
       expect(stopCount).toBe(cycle);
       expect(host.state.styles.size).toBe(0);
       expect(host.state.commands.size).toBe(0);
-      expect(ContextMenu.build("user")).toEqual([]);
+      expect(host.outgoing.listening).toBe(0);
       expect(UserArea.buttons.list()).toEqual([]);
       expect(UserArea.panels.list()).toEqual([]);
       expect(ServerList.list()).toEqual([]);
@@ -332,13 +331,18 @@ describe("@sunrise/vencord-compat", () => {
     expect(makeDev("Bob", "456")).toEqual({ name: "Bob", id: 456n });
 
     // PreEdit listeners
-    const offEdit = MessageEvents.addPreEditListener((_ch, _id, m) => {
+    const listener = (_channelId: string, id: string, m: { content: string }) => {
       if (m.content === "deny") return { cancel: true };
-    });
-    expect(MessageEvents.runPreEdit("200", "900", { content: "deny" })).toBe(false);
-    expect(MessageEvents.runPreEdit("200", "900", { content: "allow" })).toBe(true);
-    offEdit();
-    expect(MessageEvents.runPreEdit("200", "900", { content: "deny" })).toBe(true);
+      m.content += ` ${id}`;
+    };
+    MessageEvents.addPreEditListener(listener);
+    MessageEvents.addPreEditListener(listener);
+    expect(host.outgoing.listening).toBe(1);
+    expect(await host.outgoing.send("deny", { editedId: "900" })).toBeNull();
+    expect(await host.outgoing.send("allow", { editedId: "900" })).toBe("allow 900");
+    expect(await host.outgoing.send("deny")).toBe("deny");
+    MessageEvents.removePreEditListener(listener);
+    expect(host.outgoing.listening).toBe(0);
 
     // Slot registry with targetId + remove()
     const offTarget = MessageDecorations.add("targeted", () => ui.badge("T"), { targetId: "900" });
@@ -370,7 +374,7 @@ describe("@sunrise/vencord-compat", () => {
     offBtn();
     expect(host.state.chatbarButtons.size).toBe(0);
     Gui.addContextMenuItem({ id: "cm-1", label: "Item" });
-    expect(host.state.contextMenuItems.length).toBe(1);
+    expect(host.contextMenu.state.items.length).toBe(1);
     Gui.registerSettingsSection({ id: "sec-1", title: "Sec", tree: ui.text("body") });
     expect(host.state.settingsSections.length).toBe(1);
     Gui.openModal({ id: "m1", title: "M1", body: ui.text("b") });
@@ -410,7 +414,6 @@ describe("@sunrise/vencord-compat", () => {
     expect(await DataStore.keys("k")).toEqual(["k1"]);
     await DataStore.del("k1");
     expect(await DataStore.get("k1")).toBeNull();
-    Notices.popNotice();
 
     // Stores coverage
     host.state.users.set("100000000000000001", {

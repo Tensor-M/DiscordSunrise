@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findProblems, loadCommunityPlugins } from "../community.ts";
+import { findHostProblems, findProblems, loadCommunityPlugins } from "../community.ts";
 import { definePlugin, type SunriseClient, type SunrisePlugin } from "../sdk/index.ts";
 import { createMockHost } from "./mock-host.ts";
 
@@ -36,6 +36,17 @@ describe("starting a new plugin", () => {
     expect(starts(["STYLESHEETS"], addsStyle)).not.toThrow();
     expect(starts([], addsStyle)).toThrow("styles.add needs STYLESHEETS");
     expect(starts([], (ctx) => void ctx.notices.info("Hello!"))).not.toThrow();
+  });
+
+  test("only reaches the servers it names", async () => {
+    const ask = (permissions: string[], url: string) => {
+      let answer: Promise<unknown> | undefined;
+      starts(permissions, (ctx) => void (answer = ctx.fetch(url)))();
+      return answer;
+    };
+    expect(ask([], "https://example.com/")).rejects.toThrow("fetch needs EXTERNAL_FETCH");
+    expect(ask(["network:example.com"], "https://example.com/")).resolves.toMatchObject({ status: 200 });
+    expect(ask(["network:example.com"], "https://api.example.com/")).rejects.toThrow("network:api.example.com");
   });
 
   test("fails with what Sunrise does not have", () => {
@@ -75,6 +86,37 @@ describe("the check for new plugins", () => {
   });
 });
 
+describe("the servers of a plugin", () => {
+  const problems = (hosts: string[], code = "") =>
+    findHostProblems(["STORE_READ", ...hosts.map((host) => `network:${host}`)], code);
+
+  test("have exact public names", () => {
+    expect(problems(["example.com", "api-free.example.com", "xn--bcher-kva.example", "notdiscord.com"])).toEqual([]);
+    const wrong = [
+      "", "*", "*.example.com", "example.com.", "Example.com", "https://example.com", "example.com/path",
+      "example.com:443", "user@example.com", "127.0.0.1", "8.8.8.8", "[::1]", "2130706433", "0x7f.1", "localhost",
+      "nas.local", "nas.lan", "api.internal", "router.home.arpa",
+    ];
+    for (const host of wrong) expect(problems([host])).toEqual([expect.stringContaining("exact name")]);
+    for (const host of ["discord.com", "cdn.discordapp.com", "discord.gg"]) {
+      expect(problems([host])).toEqual([expect.stringContaining("belongs to Discord")]);
+    }
+  });
+
+  test("are all in permissions", () => {
+    const ask = (url: string) => `ctx.fetch(${url})`;
+    expect(problems([], ask("url"))).toHaveLength(1);
+    expect(problems([], "const { fetch } = ctx;")).toHaveLength(1);
+    expect(problems([], "ctx.log('info', 'could not fetch it');")).toEqual([]);
+    expect(problems(["example.com"], ask("`https://example.com/${id}`"))).toEqual([]);
+    expect(problems(["example.com"], ask("`https://${host}/`"))).toEqual([]);
+    expect(problems(["example.com"], ask('"https://api.example.com/x"'))).toEqual([
+      "network:api.example.com is missing in permissions",
+    ]);
+    expect(problems(["example.com"], ask("'http://example.com'"))).toEqual([expect.stringContaining("https")]);
+  });
+});
+
 describe("loading a folder of plugins", () => {
   let folder = "";
   const write = (id: string, files: Record<string, string>) => {
@@ -103,7 +145,15 @@ describe("loading a folder of plugins", () => {
       authors: [{ name: "octocat" }],
       discord_server: null,
       readme_markdown: "# Hello\n",
+      min_sunrise_version: "0.4.2",
     });
+  });
+
+  test("reads all of the code", async () => {
+    write("hello", files);
+    mkdirSync(join(folder, "hello", "api"));
+    writeFileSync(join(folder, "hello", "api", "load.ts"), 'export const load = (ctx) => ctx.fetch("https://a.example/");');
+    expect(loadCommunityPlugins(folder)).rejects.toThrow("fetch needs network:");
   });
 
   test("does not take a huge README", async () => {

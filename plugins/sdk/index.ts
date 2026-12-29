@@ -41,6 +41,7 @@ const guiFacade: GuiClient = {
   updateTitleBarButton: (opts) => guiClient().updateTitleBarButton(opts),
   unmountTitleBarButton: (buttonId) => guiClient().unmountTitleBarButton(buttonId),
   addContextMenuItem: (opts) => guiClient().addContextMenuItem(opts),
+  canAddContextMenuItem: (menu) => guiClient().canAddContextMenuItem(menu),
   registerSettingsSection: (opts) => guiClient().registerSettingsSection(opts),
   openModal: (opts) => guiClient().openModal(opts),
   closeModal: (modalId) => guiClient().closeModal(modalId),
@@ -100,7 +101,6 @@ export {
   type ChatbarButtonOptions,
   type ChatClient,
   type CommandsClient,
-  type ContextMenuItemOptions,
   type EndpointRuleOptions,
   type FetchOptions,
   type FetchResponse,
@@ -124,6 +124,7 @@ export {
   type SunriseClient,
 } from "./host.ts";
 export type * from "./api/account.ts";
+export type * from "./api/context-menu.ts";
 export type * from "./api/expressions.ts";
 export type * from "./api/decorate.ts";
 export type * from "./api/loaded.ts";

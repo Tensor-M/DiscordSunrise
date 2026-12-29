@@ -544,33 +544,6 @@ fn e2e_loads_all_js_plugins_wasm_and_5_themes_and_drives_gateway_rest_slots() {
     assert_eq!(recorded_reqs.len(), 1);
     assert!(!recorded_reqs[0].headers.contains_key("Authorization"));
 
-    for (lang, snippet, expected_token) in [
-        ("rust", "pub fn sunrise() -> u32 { 42 }", "pub"),
-        ("javascript", "const total = 123; return total;", "const"),
-        ("json", r#"{"theme":"frosted","enabled":true}"#, "frosted"),
-    ] {
-        let highlighted = session
-            .runtime()
-            .wasm_host()
-            .transform_code_block("code-highlight", lang, snippet)
-            .expect("wasm highlight call")
-            .expect("highlighted json");
-        let parsed: Value = serde_json::from_str(&highlighted).expect("valid transform payload json");
-        let ui_op: sunrise_abi::UiOp =
-            serde_json::from_value(parsed["ui_op"].clone()).expect("valid UiOp ReplaceTree");
-        let sunrise_abi::UiOp::ReplaceTree { root, nodes } = ui_op else {
-            panic!("expected ReplaceTree for {lang}");
-        };
-        assert!(root.is_some());
-        assert!(nodes.len() >= 3, "expected colored token spans for {lang}");
-        let spans = parsed["spans"].as_array().expect("spans array");
-        assert!(!spans.is_empty(), "expected colored spans for {lang}");
-        assert!(
-            highlighted.contains(expected_token),
-            "token {expected_token} missing in {lang} highlight output"
-        );
-    }
-
     session.bridge().gpui().drawer.lock().set_open(true);
     let frame_out = session.tick_ui_frame(1280.0, 720.0, 1.0, 1000, 16, &BoundsTreeSnapshot::new());
     assert!(frame_out.overlay_active);
@@ -1351,57 +1324,25 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
     assert!(synced_defs.iter().any(|d| d.key == "customView" && d.option_type == SettingOptionType::Custom));
     assert!(session.bridge().plugin_settings_schemas("owner-a").is_some());
 
-    let desc_json = br#"{"id":"core-ui","name":"C","version":"1","description":"u"}"#;
-    let push_sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
-        out.push(id);
-        out.push(payload.len() as u8);
-        out.extend_from_slice(payload);
-    };
-    let mut core_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    push_sec(
-        &mut core_wasm,
-        1,
-        &[
-            4,
-            0x60, 0, 1, 0x7e,
-            0x60, 0, 1, 0x7f,
-            0x60, 1, 0x7f, 1, 0x7f,
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-        ],
-    );
-    push_sec(&mut core_wasm, 3, &[4, 0, 1, 2, 3]);
-    push_sec(&mut core_wasm, 5, &[1, 0, 1]);
-    let mut exports = vec![5];
-    for (name, export_tag, idx) in [
-        ("memory", 0x02u8, 0u8),
-        ("sunrise_describe", 0x00, 0),
-        ("sunrise_on_start", 0x00, 1),
-        ("sunrise_alloc", 0x00, 2),
-        ("sunrise_on_ui_event", 0x00, 3),
-    ] {
-        exports.push(name.len() as u8);
-        exports.extend_from_slice(name.as_bytes());
-        exports.push(export_tag);
-        exports.push(idx);
-    }
-    push_sec(&mut core_wasm, 7, &exports);
-    let b0: &[u8] = &[0x42, desc_json.len() as u8, 0x0b];
-    let b1: &[u8] = &[0x41, 0x00, 0x0b];
-    let b2: &[u8] = &[0x41, 0x80, 0x02, 0x0b];
-    let b3: &[u8] = &[0x20, 0x00, 0x41, 0xcd, 0x00, 0x47, 0x0b];
-    let mut code = vec![4];
-    for body in [b0, b1, b2, b3] {
-        code.push((body.len() + 1) as u8);
-        code.push(0);
-        code.extend_from_slice(body);
-    }
-    push_sec(&mut core_wasm, 10, &code);
-    let mut data = vec![1, 0, 0x41, 0x00, 0x0b, desc_json.len() as u8];
-    data.extend_from_slice(desc_json);
-    push_sec(&mut core_wasm, 11, &data);
+    let core_wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (@custom "sunrise-plugin" "{\"id\":\"core-ui\",\"name\":\"C\",\"version\":\"1\"}")
+            (func (export "sunrise_on_start") (result i32) (i32.const 0))
+            (func (export "sunrise_alloc") (param i32) (result i32) (i32.const 256))
+            (global $saved (mut i32) (i32.const 0))
+            (func (export "sunrise_on_setting_change") (param i32 i32 i32 i32) (result i32)
+                (global.set $saved (i32.load8_u (local.get 2)))
+                (i32.const 0))
+            (func (export "sunrise_on_ui_event") (param i32 i32 i32) (result i32)
+                (i32.ne (local.get 0) (global.get $saved)))
+        )"#,
+    )
+    .expect("wat");
 
     let wasm_path = tmp.path().join("core_ui.wasm");
     std::fs::write(&wasm_path, &core_wasm).expect("write core wasm");
+    session.bridge().storage().configs.set("core-ui", r#"{"size":5}"#).expect("save a setting");
     session
         .load_wasm_plugin(&["ui:slots"], &wasm_path)
         .expect("load core wasm in session");
@@ -1419,12 +1360,12 @@ fn e2e_owner_scoped_owned_ui_events_target_unmount_and_extended_settings() {
         .runtime()
         .dispatch_owned_ui_event(&OwnedUiEvent {
             plugin_id: "core-ui".to_owned(),
-            handler_id: 77,
+            handler_id: u32::from(b'5'),
             surface_id: None,
             node_key: None,
             event: UiEvent::Radio("cozy".to_owned()),
         })
-        .expect("core-ui radio event via OwnedUiEvent");
+        .expect("it has its saved setting");
 
     let _ = session.tick_ui_frame(800.0, 600.0, 1.0, 100, 16, &BoundsTreeSnapshot::new());
     assert!(session.wait_for_ui_jobs(std::time::Duration::from_secs(10)));
@@ -1942,17 +1883,8 @@ fn e2e_what_a_plugin_changes_itself_is_kept_and_disabled_wasm_plugins_stay_off()
         let ids = session.runtime().wasm_host().loaded_plugin_ids();
         ids.contains(&"code-highlight".to_owned())
     };
-    let configs = &session.bridge().storage().configs;
-    configs.set("code-highlight", r#"{"palette":"gruvbox"}"#).expect("save");
     session.load_wasm_plugins_from_dir(&wasm_dir).expect("load");
     assert!(is_running());
-    let host = session.runtime().wasm_host();
-    let paint = || host.transform_code_block("code-highlight", "rust", "let x = 1;").expect("paint");
-    let saved = paint();
-    host.on_setting_change("code-highlight", "palette", "\"midnight\"").expect("setting");
-    assert_ne!(saved, paint(), "it did not get its saved settings");
-    host.on_setting_change("code-highlight", "palette", "\"gruvbox\"").expect("setting");
-    assert_eq!(saved, paint());
     let run = || session.execute_command("/highlight code:x language:CSS", Some(4001), None).expect("run");
     assert!(run().expect("a result").ok);
     session.handle_native_settings_action(&NativeSettingsAction::TogglePlugin {
@@ -1996,15 +1928,10 @@ fn e2e_wasm_plugins_get_the_permissions_that_someone_allowed() {
     };
 
     let asks_for_nothing = build_echo_plugin(|source| {
-        source.replace(r#""\58\01\00\00\01\00\00\00""#, r#""\58\01\00\00\00\00\00\00""#)
+        source.replace(r#"[\"rest:send\"]"#, "[]")
     });
     let sends = build_echo_plugin(str::to_owned);
-    let asks_for = |scope: &str| {
-        build_echo_plugin(|source| {
-            let len = format!(r"\48\01\00\00\{:02x}\00\00\00", scope.len());
-            source.replace("rest:send", scope).replace(r"\48\01\00\00\09\00\00\00", &len)
-        })
-    };
+    let asks_for = |scope: &str| build_echo_plugin(|source| source.replace("rest:send", scope));
     let writes = asks_for("rest:write");
     let has_typo = asks_for("rest:sent");
 
@@ -2418,10 +2345,7 @@ fn e2e_boot_loops_batch_snapshot_syncs_and_unchanged_clicks_skip_rebuilds() {
     let wasm_dir = tmp.path().join("wasm_batch");
     std::fs::create_dir_all(&wasm_dir).unwrap();
     for id in ["echo-a", "echo-b", "echo-c"] {
-        let bytes = build_echo_plugin(|wat| {
-            wat.replace("\"echo\"", &format!("\"{id}\""))
-                .replace(r"\00\01\00\00\04\00\00\00", r"\00\01\00\00\06\00\00\00")
-        });
+        let bytes = build_echo_plugin(|wat| wat.replace(r#"\"echo\""#, &format!(r#"\"{id}\""#)));
         std::fs::write(wasm_dir.join(format!("{id}.wasm")), bytes).unwrap();
     }
 

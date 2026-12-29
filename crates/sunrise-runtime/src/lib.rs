@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod error;
+mod events;
 pub mod ipc_rpc;
 pub mod js_host;
 pub mod permissions;
@@ -9,12 +10,13 @@ pub mod slot_evaluator;
 pub mod template_eval;
 pub mod ts_strip;
 pub mod wasm_host;
+mod wasm_info;
 
 pub use commands::{CommandHandler, CommandRegistry, tokenize_slash_command};
 pub use error::RuntimeError;
 pub use ipc_rpc::{
     ActivityAssets, ActivityButton, ActivityPayload, ActivityTimestamps, IPC_OP_CLOSE,
-    IPC_OP_FRAME, IPC_OP_HANDSHAKE, IPC_OP_PING, IPC_OP_PONG, IpcFrame, IpcRpcClient,
+    IPC_OP_FRAME, IPC_OP_HANDSHAKE, IpcFrame, IpcRpcClient,
     MAX_IPC_FRAME_LEN, RpcTransport, decode_ipc_frame, encode_ipc_frame,
 };
 pub use js_host::{
@@ -23,8 +25,8 @@ pub use js_host::{
     PluginRuntimeStatus,
 };
 pub use permissions::{
-    NetworkAccess, PermissionBroker, TypedServer, enforce_caller_scope, sanitize_ui_node,
-    sanitize_ui_nodes, sanitize_ui_ops,
+    NetworkAccess, PermissionBroker, TypedServer, check_plugin_host, enforce_caller_scope,
+    sanitize_ui_node, sanitize_ui_nodes, sanitize_ui_ops,
 };
 pub use runtime::{RuntimeConfig, SunriseRuntime};
 pub use settings_ui::{
@@ -48,6 +50,7 @@ pub use wasm_host::{
     DEFAULT_WASM_TABLE_ELEMENT_LIMIT, MAX_CORE_PACKED_STRING_BYTES, WasmArtifactFormat, WasmHost,
     WasmHostConfig, compute_aot_cache_key, detect_wasm_format,
 };
+pub use wasm_info::WasmPluginInfo;
 
 pub fn crate_name() -> &'static str {
     "sunrise-runtime"

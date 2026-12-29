@@ -1,9 +1,10 @@
 (module
-  (import "sunrise:plugin/host@0.3.0" "register-command"
+  (@custom "sunrise-plugin" "{\"id\":\"echo\",\"name\":\"\",\"version\":\"\",\"permissions\":[\"rest:send\"],\"events\":[\"PASS\",\"MUTATE\",\"DROP\",\"LOOP\"]}")
+  (import "sunrise:plugin/host@0.4.0" "register-command"
     (func $register (param i32 i32 i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "send-rest"
+  (import "sunrise:plugin/host@0.4.0" "send-rest"
     (func $send_rest (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-  (import "sunrise:plugin/host@0.3.0" "fetch-url"
+  (import "sunrise:plugin/host@0.4.0" "fetch-url"
     (func $fetch (param i32 i32 i32 i32 i32 i32)))
   (memory (export "memory") 1)
   (global $free (mut i32) (i32.const 4096))
@@ -15,11 +16,8 @@
   (data (i32.const 296) "twice")
   (data (i32.const 304) "GET")
   (data (i32.const 312) "/users/@me")
-  (data (i32.const 328) "rest:send")
-  (data (i32.const 344) "\48\01\00\00\09\00\00\00")
   (data (i32.const 400) "https://fetch.example/x")
-  (data (i32.const 704) "\00\01\00\00\04\00\00\00")
-  (data (i32.const 736) "\58\01\00\00\01\00\00\00")
+  (data (i32.const 432) "{\"by\":\"wasm\"}")
 
   (func $ask
     (call $send_rest
@@ -35,10 +33,7 @@
     (global.set $free (i32.add (local.get $ptr) (local.get 3)))
     (local.get $ptr))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#describe") (result i32)
-    (i32.const 704))
-
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-start") (result i32)
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-start") (result i32)
     (i32.store (i32.const 512) (i32.const 280))
     (i32.store (i32.const 516) (i32.const 5))
     (i32.store (i32.const 528) (i32.const 288))
@@ -59,9 +54,9 @@
       (i32.const 640))
     (i32.const 640))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-stop"))
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-stop"))
 
-  (func (export "sunrise:plugin/events@0.3.0#on-command")
+  (func (export "sunrise:plugin/events@0.4.0#on-command")
     (param $name i32) (param $name_len i32)
     (param $has_channel i32) (param $channel i64)
     (param $has_guild i32) (param $guild i64)
@@ -90,16 +85,67 @@
     (i32.store (i32.const 792) (local.get $args_len))
     (i32.const 768))
 
-  (func (export "sunrise:plugin/lifecycle@0.3.0#on-setting-change")
+  (func (export "sunrise:plugin/lifecycle@0.4.0#on-setting-change")
     (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-gateway-event")
-    (param i32 i32 i32 i32 i32 i32 i64 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-request")
-    (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-rest-response")
-    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#on-ui-event")
-    (param i32 i32 i32 i32) (result i32) unreachable)
-  (func (export "sunrise:plugin/events@0.3.0#transform-code-block")
-    (param i32 i32 i32 i32) (result i32) unreachable)
+  (func (export "sunrise:plugin/events@0.4.0#on-gateway-event")
+    (param $name i32) (param $name_len i32) (param i32 i32 i32 i32 i64 i32) (result i32)
+    (local $first i32)
+    (local.set $first (i32.load8_u (local.get $name)))
+    (if (i32.eq (local.get $first) (i32.const 76)) (then (loop $forever (br $forever))))
+    (i32.store8 (i32.const 1024) (i32.const 0))
+    (if (i32.eq (local.get $first) (i32.const 77)) (then (i32.store8 (i32.const 1024) (i32.const 1))))
+    (if (i32.eq (local.get $first) (i32.const 68)) (then (i32.store8 (i32.const 1024) (i32.const 2))))
+    (i32.store (i32.const 1028) (i32.const 432))
+    (i32.store (i32.const 1032) (i32.const 13))
+    (i32.const 1024))
+
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-request")
+    (param $method i32) (param $method_len i32) (param $path i32) (param $path_len i32)
+    (param $headers i32) (param $headers_len i32) (param i32 i32 i32) (result i32)
+    (i32.store8 (i32.const 1040) (select (i32.const 1) (i32.const 2) (local.get $headers_len)))
+    (i32.store (i32.const 1044) (local.get $method))
+    (i32.store (i32.const 1048) (local.get $method_len))
+    (i32.store (i32.const 1052) (local.get $path))
+    (i32.store (i32.const 1056) (local.get $path_len))
+    (i32.store (i32.const 1060) (local.get $headers))
+    (i32.store (i32.const 1064) (local.get $headers_len))
+    (if (local.get $headers_len)
+      (then
+        (i32.store8 (i32.const 1068) (i32.const 1))
+        (i32.store (i32.const 1072) (i32.load (local.get $headers)))
+        (i32.store (i32.const 1076) (i32.load offset=4 (local.get $headers)))))
+    (i32.const 1040))
+
+  (func (export "sunrise:plugin/events@0.4.0#on-rest-response")
+    (param i32 i32 i32 i32 i32 i32 i32 i32 i32)
+    (param $status i32) (param $headers i32) (param $headers_len i32) (param i32 i32) (result i32)
+    (i32.store8 (i32.const 1088) (i32.ne (local.get $headers_len) (i32.const 0)))
+    (i32.store16 (i32.const 1092) (local.get $status))
+    (i32.store (i32.const 1096) (local.get $headers))
+    (i32.store (i32.const 1100) (local.get $headers_len))
+    (if (local.get $headers_len)
+      (then
+        (i32.store (i32.const 1104) (i32.load (local.get $headers)))
+        (i32.store (i32.const 1108) (i32.load offset=4 (local.get $headers)))))
+    (i32.const 1088))
+
+  (func (export "sunrise:plugin/events@0.4.0#on-ui-event")
+    (param $handler i32) (param $event i32) (param $menu i32)
+    (param i32 i64 i32 i64) (param $has_user i32) (param $user i64) (param i32 i64) (result i32)
+    (i32.store8 (i32.const 1120)
+      (i32.eqz (i32.and
+        (i32.and (i32.eq (local.get $event) (i32.const 8)) (i32.eq (local.get $menu) (i32.const 1)))
+        (i32.and (local.get $has_user) (i64.eq (local.get $user) (i64.const 77))))))
+    (i32.store (i32.const 1124) (i32.const 296))
+    (i32.store (i32.const 1128) (i32.const 5))
+    (i32.const 1120))
+
+  (func (export "sunrise:plugin/events@0.4.0#fit-menu-item")
+    (param $item i32) (param $item_len i32) (param $menu i32)
+    (param i32 i64 i32 i64 i32 i64 i32 i64) (result i32)
+    (i32.store8 (i32.const 1136) (i32.eq (local.get $menu) (i32.const 1)))
+    (i32.store (i32.const 1140) (local.get $item))
+    (i32.store (i32.const 1144) (local.get $item_len))
+    (i32.store8 (i32.const 1160) (i32.const 1))
+    (i32.const 1136))
 )

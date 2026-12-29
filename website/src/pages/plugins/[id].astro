@@ -3,7 +3,7 @@ import "../../styles/prose.css";
 import Icon from "../../components/Icon.astro";
 import PageHeading from "../../components/PageHeading.astro";
 import { marketplacePlugins } from "../../data/catalog.ts";
-import { PERMISSION_MEANINGS } from "../../data/permissions.ts";
+import { permissionMeaning } from "../../data/permissions.ts";
 import Page from "../../layouts/Page.astro";
 import { renderMarkdown, withoutTitle } from "../../lib/markdown.ts";
 import { repositoryFile } from "../../site.ts";
@@ -33,7 +33,7 @@ const { plugin } = Astro.props;
         <h2>What it is allowed to do</h2>
         <ul>
           {plugin.permissions.map((permission) => (
-            <li title={permission}>{PERMISSION_MEANINGS[permission] ?? permission}</li>
+            <li title={permission}>{permissionMeaning(permission)}</li>
           ))}
         </ul>
       </section>

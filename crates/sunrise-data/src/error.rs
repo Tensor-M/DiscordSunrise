@@ -17,8 +17,8 @@ pub enum DataError {
     Codec(String),
     #[error("tls error: {0}")]
     Tls(String),
-    #[error("proxy error: {0}")]
-    Proxy(String),
+    #[error("network error: {0}")]
+    Network(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("vault error: {0}")]

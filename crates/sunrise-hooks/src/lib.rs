@@ -6,6 +6,7 @@ mod avatars;
 mod chat_commands;
 mod chat_edits;
 mod chat_reply;
+mod context_menus;
 pub mod detour;
 pub mod error;
 mod expressions;

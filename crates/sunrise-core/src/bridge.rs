@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sunrise_abi::{
     ActionKeybindRegistry, BridgeError, ChannelRecord, ChatbarButtonSpec, CommandDef,
-    CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent,
+    CompiledStylesheet, ContextMenuItemSpec, EndpointRuleSpec, ExprValue, GatewayEvent, MenuType,
     GatewayEventRef, GatewayInterceptOutcome, GuiMutationAction, GuiMutationRule, GuiSelector,
     GuildRecord,
     HandlerId, KeybindDef, LocatorTable, MemberRecord, MessageBox, MessageEdit, MessageRecord, MetaStore,
@@ -42,13 +42,14 @@ use sunrise_gpui::dom_mutations::{
 use sunrise_gpui::interaction::{register_handler_owner, unregister_handler_owner};
 use sunrise_gpui::chat_reply::move_reply;
 use sunrise_gpui::decorate::global_decorations;
-use sunrise_gpui::expression_menu::{hide_expression_menu_item, remove_message_menu_items};
+use sunrise_gpui::context_menu;
+use sunrise_gpui::expression_menu::hide_expression_menu_item;
 use sunrise_gpui::menu_translate::hide_menu_translate;
 use sunrise_gpui::keybinds::{Keybind, set_keybinds};
 use sunrise_gpui::native_settings::invalidate_phoenix_window;
 use sunrise_gpui::redraw::redraw_with_new_sizes;
 use sunrise_gpui::slots::{MapTemplateContext, TemplateEvalContext};
-use sunrise_gpui::splicer::{ContextMenuItem as GpuiContextMenuItem, PhoenixHostOps};
+use sunrise_gpui::splicer::PhoenixHostOps;
 use sunrise_gpui::title_bar_buttons;
 use sunrise_hooks::cached_servers::CachedRow;
 use sunrise_hooks::{
@@ -158,7 +159,7 @@ impl RestTransport for OfflineRestTransport {
         request: &RestRequest,
         _host_headers: &BTreeMap<String, String>,
     ) -> Result<RestResponse, DataError> {
-        Err(DataError::Proxy(format!(
+        Err(DataError::Network(format!(
             "offline rest transport rejected {} {}",
             request.method.as_str(),
             request.path
@@ -1027,7 +1028,6 @@ impl SlotCommitSink for SunriseHostBridge {
         global_decorations().remove_plugin(plugin_id);
         hide_menu_translate(plugin_id, None);
         hide_expression_menu_item(plugin_id);
-        remove_message_menu_items(plugin_id, None);
         self.expressions.remove_plugin(plugin_id);
         self.presence_watchers.remove_plugin(plugin_id);
         if self.gpui.mutations.unregister_plugin_rules(plugin_id) > 0 {
@@ -1121,21 +1121,25 @@ impl SlotCommitSink for SunriseHostBridge {
     }
 
     fn add_context_menu_item(&self, spec: ContextMenuItemSpec) -> Result<(), BridgeError> {
-        let host_handler_id = self.alloc_host_handler(&spec.plugin_id, spec.handler_id);
-        self.gpui
-            .splicer
-            .register_context_menu_item(GpuiContextMenuItem {
-                id: spec.item_id,
-                plugin_id: spec.plugin_id,
-                label: spec.label,
-                danger: spec.danger,
-                handler_id: host_handler_id,
-            });
+        if spec.label.trim().is_empty() || spec.menus.is_empty() {
+            return Err(BridgeError::InvalidArgument(
+                "a menu item needs a label and a menu".to_owned(),
+            ));
+        }
+        context_menu::add_context_menu_item(spec).map_err(BridgeError::InvalidArgument)
+    }
+
+    fn can_add_context_menu_item(&self, menu: MenuType) -> bool {
+        context_menu::can_add_items_to(menu)
+    }
+
+    fn remove_context_menu_item(&self, plugin_id: &str, item_id: &str) -> Result<(), BridgeError> {
+        context_menu::remove_context_menu_items(plugin_id, Some(item_id));
         Ok(())
     }
 
     fn clear_plugin_context_menu_items(&self, plugin_id: &str) -> Result<(), BridgeError> {
-        self.gpui.splicer.unregister_plugin_menu_items(plugin_id);
+        context_menu::remove_context_menu_items(plugin_id, None);
         Ok(())
     }
 

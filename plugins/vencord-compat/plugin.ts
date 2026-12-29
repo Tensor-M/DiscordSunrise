@@ -10,13 +10,15 @@ import {
   Badges,
   ChatButtons,
   Commands,
-  ContextMenu,
   HeaderBar,
   MessageAccessories,
   MessageDecorations,
+  MessageEvents,
   MessagePopover,
   ServerList,
   UserArea,
+  type PreEditListener,
+  type PreSendListener,
   type VencordCommand,
 } from "./apis.ts";
 import type { DevEntry } from "./devs.ts";
@@ -29,7 +31,8 @@ export interface VencordPluginDef<S extends SettingsDefMap = SettingsDefMap> {
   settings?: PluginSettings<S>;
   managedStyle?: string;
   commands?: VencordCommand[];
-  contextMenus?: Record<string, (children: VNode[], data: any) => VNode[] | void>;
+  onBeforeMessageSend?: PreSendListener;
+  onBeforeMessageEdit?: PreEditListener;
   renderMessageAccessory?: (props: any) => VNode | null;
   renderMessageDecoration?: (props: any) => VNode | null;
   renderChatBarButton?: (props: any) => VNode | null;
@@ -77,7 +80,11 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
     name: def.name,
     description: def.description,
     authors,
-    permissions: def.permissions ?? [...DEFAULT_PERMISSIONS, ...(def.flux ? ["GATEWAY_LISTEN"] : [])],
+    permissions: def.permissions ?? [
+      ...DEFAULT_PERMISSIONS,
+      ...(def.flux ? ["GATEWAY_LISTEN"] : []),
+      ...(def.onBeforeMessageSend || def.onBeforeMessageEdit ? ["MESSAGE_SEND"] : []),
+    ],
     subscribedEvents: def.flux ? Object.keys(def.flux) : undefined,
     settings: def.settings,
     managedStyle: def.managedStyle,
@@ -89,10 +96,11 @@ export default function definePlugin<S extends SettingsDefMap = SettingsDefMap>(
             disposers.push(Commands.registerCommand(cmd, ctx.pluginId));
           }
         }
-        if (def.contextMenus) {
-          for (const [navId, patch] of Object.entries(def.contextMenus)) {
-            disposers.push(ContextMenu.addContextMenuPatch(navId, patch));
-          }
+        if (def.onBeforeMessageSend) {
+          disposers.push(MessageEvents.addPreSendListener(def.onBeforeMessageSend));
+        }
+        if (def.onBeforeMessageEdit) {
+          disposers.push(MessageEvents.addPreEditListener(def.onBeforeMessageEdit));
         }
         if (def.renderMessageAccessory) {
           disposers.push(MessageAccessories.add(ctx.pluginId, def.renderMessageAccessory));

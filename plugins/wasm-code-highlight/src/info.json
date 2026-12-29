@@ -1,0 +1,6 @@
+{
+  "id": "code-highlight",
+  "name": "Code Highlight",
+  "version": "0.1.0",
+  "description": "Highlights code blocks in Rust, JavaScript, TypeScript, JSON, Python, CSS and Bash with /highlight."
+}

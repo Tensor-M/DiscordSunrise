@@ -4,7 +4,7 @@ use std::sync::Arc;
 use sunrise_abi::{
     A11yMeta, ColorValue, DisplayValue, Edges, EffectPatch, ExprValue, FlexDir, FontFaceSpec,
     IntrinsicSize, KeyframeDef, KeyframeStop, LayerOrder, LengthValue, LocatorTable, OverflowValue,
-    PluginManifest, PluginPermission, PluginSettingDef, PositionValue, SLOT_CONTEXT_MENU,
+    PluginManifest, PluginPermission, PluginSettingDef, PositionValue,
     SLOT_MESSAGE_ACCESSORY, SLOT_MESSAGE_TIME, SLOT_SETTINGS_PAGE, SLOT_USER_AREA_BUTTON,
     ScrollPolicy, SettingOptionType, SettingSelectChoice, SlotCommitBatch, SlotCommitSink,
     SlotStatus, StyleProps, StylesheetRegistry, SunriseCaps, TaffyPatch, TemplateChildSpec,
@@ -4301,6 +4301,7 @@ fn sample_marketplace_snapshot() -> sunrise_gpui::native_settings::NativeSetting
                 }],
                 discord_server: Some("https://discord.gg/sunrise".to_owned()),
                 permissions: vec!["ui.chatbar".to_owned(), "network.rule".to_owned()],
+                new_hosts: Vec::new(),
                 sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_owned(),
                 source_path: "plugins/community/owned-plugin".to_owned(),
@@ -4318,6 +4319,7 @@ fn sample_marketplace_snapshot() -> sunrise_gpui::native_settings::NativeSetting
                 authors: Vec::new(),
                 discord_server: None,
                 permissions: vec!["store.read".to_owned()],
+                new_hosts: Vec::new(),
                 sha256: "deadbeef".to_owned(),
                 source_path: "../elsewhere".to_owned(),
                 released_at: String::new(),
@@ -4493,7 +4495,7 @@ fn marketplace_detail_renders_metadata_overflow_menu_copy_hash_and_install() {
     assert!(actions.lock().iter().any(|a| {
         matches!(
             a,
-            NativeSettingsAction::InstallMarketplacePlugin { plugin_id }
+            NativeSettingsAction::InstallMarketplacePlugin { plugin_id, .. }
             if plugin_id == "owned-plugin"
         )
     }));
@@ -4641,6 +4643,7 @@ fn sample_responsive_settings_snapshot(
             authors: Vec::new(),
             discord_server: None,
             permissions: vec!["ui.chatbar".to_owned()],
+            new_hosts: Vec::new(),
             sha256: "abcdef0123456789".to_owned(),
             source_path: String::new(),
             released_at: String::new(),
@@ -4894,6 +4897,85 @@ fn settings_filter_dropdown_filters_enabled_plugins_and_closes_on_escape() {
     assert!(intercept_queued_message_with_mods(&mut esc_dd, false, false, false));
     assert!(!is_filter_dropdown_open());
     assert!(is_sunrise_settings_page_active());
+
+    let cleanup = sim_host.gpui_div_into_any(&mut page_div);
+    sim_host.release_any_element(cleanup);
+    deactivate_sunrise_settings_page();
+    reset_settings_ui_state_for_tests();
+}
+
+#[test]
+fn a_plugin_that_connects_to_new_servers_asks_first() {
+    let _guard = GLOBAL_DETOUR_TEST_LOCK.lock();
+    use parking_lot::Mutex;
+    use sunrise_gpui::native_settings::{
+        NativeSettingsAction, active_modal_id, deactivate_sunrise_settings_page,
+        dismiss_active_settings_overlay_on_escape, dispatch_native_settings_hit,
+        finish_marketplace_install, marketplace_install_progress,
+        register_native_settings_action_callback, reset_settings_ui_state_for_tests,
+        update_native_settings_snapshot,
+    };
+    use sunrise_gpui::splicer::{PHOENIX_DIV_SIZE, PhoenixHostOps, SimulatedPhoenixHostOps};
+
+    reset_settings_ui_state_for_tests();
+    open_settings_page_for_tests();
+    let show = |installed, hosts: &[&str]| {
+        let mut snapshot = sample_responsive_settings_snapshot(installed);
+        let entry = snapshot.marketplace.iter_mut().find(|entry| entry.id == "pkg-a").unwrap();
+        entry.new_version = installed.then(|| "2.0.0".to_owned());
+        entry.new_hosts = hosts.iter().map(|host| (*host).to_owned()).collect();
+        update_native_settings_snapshot(snapshot);
+    };
+    let installs: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let seen = installs.clone();
+    register_native_settings_action_callback(move |action| {
+        if let NativeSettingsAction::InstallMarketplacePlugin { hosts, .. } = action {
+            seen.lock().push(hosts);
+        }
+    });
+    let sim_host = SimulatedPhoenixHostOps::default();
+    let mut page_div = [0u8; PHOENIX_DIV_SIZE];
+    sim_host.gpui_div_new(&mut page_div);
+
+    assert!(dispatch_native_settings_hit("sunrise-tab-marketplace"));
+    show(false, &["one.example.com", "two.example.com"]);
+    for no in ["sunrise-modal-cancel", "sunrise-modal-close", "Escape"] {
+        assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
+        assert_eq!(active_modal_id().as_deref(), Some("plugin-install:pkg-a"));
+        assert!(if no == "Escape" {
+            dismiss_active_settings_overlay_on_escape()
+        } else {
+            dispatch_native_settings_hit(no)
+        });
+        assert_eq!(active_modal_id(), None, "{no}");
+    }
+    assert!(!dispatch_native_settings_hit("sunrise-modal-install"));
+    assert!(marketplace_install_progress("pkg-a").is_none());
+    assert!(installs.lock().is_empty());
+
+    assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
+    let (texts, _) = render_native_settings_page(&sim_host, &mut page_div);
+    for shown in ["It can connect to:", "one.example.com", "two.example.com"] {
+        assert!(texts.iter().any(|text| text == shown), "{shown} is missing");
+    }
+    show(false, &["three.example.com"]);
+    assert!(dispatch_native_settings_hit("sunrise-modal-install"));
+    assert_eq!(active_modal_id(), None);
+    assert!(marketplace_install_progress("pkg-a").is_some());
+    assert_eq!(*installs.lock(), [["one.example.com", "two.example.com"]]);
+    finish_marketplace_install("pkg-a", None);
+
+    show(true, &["two.example.com"]);
+    assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
+    let (texts, _) = render_native_settings_page(&sim_host, &mut page_div);
+    assert!(texts.iter().any(|text| text == "The new version can also connect to:"));
+    assert!(dispatch_native_settings_hit("sunrise-modal-close"));
+
+    show(true, &[]);
+    assert!(dispatch_native_settings_hit("sunrise-market-install-pkg-a"));
+    assert_eq!(active_modal_id(), None);
+    assert_eq!(installs.lock().len(), 2);
+    finish_marketplace_install("pkg-a", None);
 
     let cleanup = sim_host.gpui_div_into_any(&mut page_div);
     sim_host.release_any_element(cleanup);
@@ -8012,8 +8094,7 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
         | SunriseCaps::NATIVE_DIV_SPLICE
         | SunriseCaps::MESSAGE_SLOTS
         | SunriseCaps::SHELL_SLOTS
-        | SunriseCaps::SETTINGS_PAGE
-        | SunriseCaps::LEYLINE_MENUS;
+        | SunriseCaps::SETTINGS_PAGE;
     let registry = SlotRegistry::new(caps_full, vec!["message_slots".to_owned()]);
     assert_eq!(
         registry.slot_status(SLOT_MESSAGE_TIME),
@@ -8048,10 +8129,6 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
         registry.slot_status(SLOT_USER_AREA_BUTTON),
         SlotStatus::DegradedOverlay
     );
-    assert_eq!(
-        registry.slot_status(SLOT_CONTEXT_MENU),
-        SlotStatus::DegradedOverlay
-    );
     let diags = registry.slot_diagnostics();
     let shell_diag = diags
         .iter()
@@ -8068,22 +8145,6 @@ fn slot_diagnostics_preserves_exact_reason_strings_and_status_classification() {
             .as_str()
         )
     );
-    let ctx_diag = diags
-        .iter()
-        .find(|d| d.slot_id == SLOT_CONTEXT_MENU)
-        .expect("context_menu diag");
-    assert_eq!(ctx_diag.status, SlotStatus::DegradedOverlay);
-    assert_eq!(
-        ctx_diag.fallback_reason.as_deref(),
-        Some(
-            format!(
-                "missing native cap {:?}; degraded to OverlayLayer",
-                SunriseCaps::LEYLINE_MENUS
-            )
-            .as_str()
-        )
-    );
-
     // 3. No native cap and no OVERLAY_DCOMP -> Unavailable with exact reason.
     registry.set_caps(SunriseCaps::empty());
     assert_eq!(
@@ -8375,7 +8436,6 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
         is_handler_owned_by, lookup_handler_owner, register_handler_owner,
         unregister_handler_owner, unregister_handler_owners_for_plugin,
     };
-    use sunrise_gpui::splicer::{ContextMenuItem, SimulatedPhoenixHostOps, VNodeMaterializer};
 
     // 1. ChatbarButtonRegistry scoped by (plugin_id, button_id)
     let chatbar = global_chatbar_registry().unwrap_or_else(|| {
@@ -8471,31 +8531,7 @@ fn ui_registries_and_handler_owners_are_scoped_by_plugin_id() {
     assert_eq!(engine.unregister_plugin_rules("plugin-a"), 1);
     assert_eq!(engine.rule_count(), 0);
 
-    // 3. VNodeMaterializer context menu items scoped by (plugin_id, item_id)
-    let host = Arc::new(SimulatedPhoenixHostOps::default());
-    let materializer = VNodeMaterializer::new(host, StyleRefinementPatcher::canonical());
-    materializer.register_context_menu_item(ContextMenuItem {
-        id: "shared-item".to_owned(),
-        plugin_id: "plugin-a".to_owned(),
-        label: "A Action".to_owned(),
-        danger: false,
-        handler_id: 1,
-    });
-    materializer.register_context_menu_item(ContextMenuItem {
-        id: "shared-item".to_owned(),
-        plugin_id: "plugin-b".to_owned(),
-        label: "B Action".to_owned(),
-        danger: true,
-        handler_id: 1,
-    });
-    assert_eq!(materializer.context_menu_items().len(), 2);
-    materializer.unregister_plugin_menu_items("plugin-b");
-    let remaining_items = materializer.context_menu_items();
-    assert_eq!(remaining_items.len(), 1);
-    assert_eq!(remaining_items[0].plugin_id, "plugin-a");
-    assert_eq!(remaining_items[0].label, "A Action");
-
-    // 4. Interaction handler ownership scoped by (plugin_id, handler_id)
+    // 3. Interaction handler ownership scoped by (plugin_id, handler_id)
     let shared_hid = 77_701;
     unregister_handler_owners_for_plugin("plugin-a");
     unregister_handler_owners_for_plugin("plugin-b");

@@ -812,7 +812,7 @@ fn permission_text(scope: &str) -> String {
         "gateway:replay" => "Make Discord show things that nobody sent",
         "rest:send" => "Load public things from Discord",
         "rest:write" => "Send requests to Discord without your login",
-        "rest:intercept" => "Block requests of Discord",
+        "rest:intercept" => "Stop your typing signal, and change what plugins load",
         "styles:write" => "Change how Discord looks",
         "storage:kv" => "Save data on your PC",
         "storage:secrets" => "Save secrets on your PC",
@@ -1065,7 +1065,7 @@ fn package_view(
         col()
             .with_style(|s| s.w_full().gap(8.0))
             .child(heading("Permissions", 3))
-            .child(permission_badges(entry.permissions.iter().cloned()))
+            .child(permission_badges(entry.permissions.iter().map(|name| permission_text(name))))
     });
     let readme = (!entry.readme_markdown.trim().is_empty()).then(|| {
         col()
@@ -1162,10 +1162,40 @@ fn active_dialog(
             plugin_dialog(&plugin, None, stage)
         });
     }
+    if let Some((plugin_id, hosts)) = &state.asked_install {
+        return snap.package(plugin_id).map(|entry| install_dialog(entry, hosts, stage));
+    }
     state
         .active_custom_modal
         .as_ref()
         .map(|spec| custom_dialog(spec, snap, stage))
+}
+
+fn install_dialog(
+    entry: &NativeMarketplaceEntry,
+    hosts: &[String],
+    stage: ModalStage,
+) -> RetainedNode {
+    let (verb, question) = if entry.installed {
+        ("Update", "The new version can also connect to:")
+    } else {
+        ("Install", "It can connect to:")
+    };
+    modal_shell(
+        "sunrise-modal-card",
+        format!("{verb} {}?", entry.name),
+        None,
+        440.0,
+        stage,
+        vec![
+            wrapped_text(question),
+            permission_badges(hosts.iter().cloned()),
+        ],
+        vec![
+            button("sunrise-modal-cancel", "Cancel", "secondary", false),
+            button("sunrise-modal-install", verb, "primary", false),
+        ],
+    )
 }
 
 fn plugin_dialog(
